@@ -15,6 +15,7 @@ import threading
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -67,6 +68,7 @@ from .async_notifier import (
     enqueue_task_notification,
     has_pending_notifications,
     read_async_tasks_from_gateway,
+    read_bg_processes_from_gateway,
 )
 from .channel import (
     ChannelMessage,
@@ -1347,6 +1349,17 @@ def run_textual_interactive(
             and silently kill notification + channel dispatch.
             """
             target_tid = self._conversation_tid
+
+            async def _read_bg_processes() -> dict[str, dict] | None:
+                return await read_bg_processes_from_gateway(
+                    self._graph_gateway(),
+                    GraphTarget(
+                        local_graph=self._agent_loader.agent,
+                        **self._dirs.metadata(),
+                    ),
+                    target_tid,
+                )
+
             try:
                 if self._busy:
                     # The poll found the app free, but input handled since then
@@ -1354,13 +1367,14 @@ def run_textual_interactive(
                     return
                 try:
                     await consume_notifications(
-                        run_message=lambda text, notifs: self._inject_notification_tui(
-                            text, notifs, target_thread_id=target_tid
+                        run_message=partial(
+                            self._inject_notification_tui, target_thread_id=target_tid
                         ),
                         read_async_tasks_state=lambda: self._read_async_tasks_tui(
                             target_tid
                         ),
                         current_thread_id=target_tid,
+                        read_bg_processes_state=_read_bg_processes,
                     )
                 except Exception:
                     import logging
@@ -1409,6 +1423,7 @@ def run_textual_interactive(
             notifs: list,
             *,
             target_thread_id: str | None = None,
+            bg_processes: dict[str, dict] | None = None,
         ) -> None:
             """Run a synthetic user turn for the batched async-task notification.
 
@@ -1452,6 +1467,7 @@ def run_textual_interactive(
                     # A notifier turn only finishes a grading the thread deferred.
                     rubric_mode="followup",
                     on_request_sent=mark_sent,
+                    bg_processes=bg_processes,
                 )
                 # Read here, not in the done-callback: a turn started from the
                 # queue clears the stop flag before that callback runs.
@@ -1768,6 +1784,7 @@ def run_textual_interactive(
             rubric_mode: str | None = "thread",
             approve_all_at_start: bool = False,
             goal_request: dict[str, Any] | None = None,
+            bg_processes: dict[str, dict] | None = None,
             on_request_sent: Callable[[], None] | None = None,
         ) -> str:
             """Stream agent events and mount widgets.  Returns response text.
@@ -1822,6 +1839,9 @@ def run_textual_interactive(
             # correct position (between user input and model response).
             for w in file_warnings or []:
                 self._append_system(f"⚠ {w}", style="yellow")
+            # The wait runs before the spinner mounts, so an error or a stop
+            # here has no spinner to leave behind.
+            agent = await self._await_agent_ready()
             loading = LoadingWidget()
             await container.mount(loading)
             container.scroll_end(animate=False)
@@ -1871,7 +1891,6 @@ def run_textual_interactive(
 
             metadata = build_metadata(self._dirs, self._current_model)
             response = ""
-            agent = await self._await_agent_ready()
 
             async def _remove_w(w: Widget | None) -> None:
                 """Safely remove a transient indicator widget."""
@@ -2101,6 +2120,15 @@ def run_textual_interactive(
             _approve_all_carry = _turn_granted or self._hitl_auto_approve
             while True:
                 if is_stream_cancel_requested(cancel_scope):
+                    # A stop before the turn's first stream never enters
+                    # the try/finally that removes the spinner, so it goes
+                    # with the turn here.
+                    if not loading_removed:
+                        try:
+                            await loading.cleanup()
+                        except Exception:
+                            pass
+                        loading_removed = True
                     response = await _mark_cancelled_response()
                     break
                 # Loop-level total cap on the *completed* round count,
@@ -2151,6 +2179,7 @@ def run_textual_interactive(
                                 # Read only with the turn's first input; a
                                 # resume ignores it.
                                 goal_request=goal_request,
+                                bg_processes=bg_processes,
                             )
                         ),
                         cancel_scope,
@@ -2564,8 +2593,7 @@ def run_textual_interactive(
                                     model_retry_text(event), msg_style="yellow"
                                 )
                                 await container.mount(notice)
-                                # A spinner that is up stays the last line. Asked
-                                # of the widget: a paused round removes it unflagged.
+                                # A spinner that is up stays the last line.
                                 if loading.parent is container:
                                     container.move_child(loading, after=notice)
                         elif event_type == "rubric_evaluation_deferred":
@@ -2999,6 +3027,7 @@ def run_textual_interactive(
                                     await loading.cleanup()
                                 except Exception:
                                     pass
+                                loading_removed = True
                             # Clean up transient indicators. Inline narration is
                             # transcript content, so finalize it without removing
                             # the widget.
@@ -3207,6 +3236,7 @@ def run_textual_interactive(
             thread_id_override: str | None = None,
             rubric_mode: str | None = "thread",
             goal_request: dict[str, Any] | None = None,
+            bg_processes: dict[str, dict] | None = None,
             on_request_sent: Callable[[], None] | None = None,
         ) -> str:
             """Handle a user turn: stream agent response with widgets.
@@ -3277,6 +3307,7 @@ def run_textual_interactive(
                     thread_id_override=thread_id_override,
                     rubric_mode=rubric_mode,
                     goal_request=goal_request,
+                    bg_processes=bg_processes,
                     on_request_sent=on_request_sent,
                 )
             except asyncio.CancelledError:
