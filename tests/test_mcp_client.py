@@ -14,6 +14,7 @@ import pytest
 import yaml
 
 from EvoScientist import paths
+from EvoScientist.mcp import client as mcp_client
 from EvoScientist.mcp.client import (
     _build_connections,
     _filter_tools,
@@ -524,7 +525,7 @@ class TestBuildConnections:
         self, monkeypatch, node_rules, command
     ):
         """On Windows Node servers do not resolve programs from the current directory."""
-        monkeypatch.setattr(os, "name", "nt")
+        monkeypatch.setattr(mcp_client, "_WINDOWS", True)
         config = {"fs": {"transport": "stdio", "command": command, "args": []}}
         env = _build_connections(config)["fs"]["env"]
         assert env["NoDefaultCurrentDirectoryInExePath"] == "1"
@@ -532,7 +533,7 @@ class TestBuildConnections:
     def test_windows_non_node_server_gets_no_default_current_directory_unset(
         self, monkeypatch, node_rules
     ):
-        monkeypatch.setattr(os, "name", "nt")
+        monkeypatch.setattr(mcp_client, "_WINDOWS", True)
         config = {"py": {"transport": "stdio", "command": "uvx", "args": ["x"]}}
         env = _build_connections(config)["py"].get("env", {})
         assert "NoDefaultCurrentDirectoryInExePath" not in env
@@ -541,7 +542,7 @@ class TestBuildConnections:
     def test_posix_node_server_gets_no_default_current_directory_unset(
         self, monkeypatch, node_rules, command
     ):
-        monkeypatch.setattr(os, "name", "posix")
+        monkeypatch.setattr(mcp_client, "_WINDOWS", False)
         config = {"fs": {"transport": "stdio", "command": command, "args": []}}
         env = _build_connections(config)["fs"]["env"]
         assert "NoDefaultCurrentDirectoryInExePath" not in env
@@ -550,7 +551,7 @@ class TestBuildConnections:
         self, monkeypatch, node_rules
     ):
         """A configured value wins as written, whatever its capitalization."""
-        monkeypatch.setattr(os, "name", "nt")
+        monkeypatch.setattr(mcp_client, "_WINDOWS", True)
         config = {
             "fs": {
                 "transport": "stdio",

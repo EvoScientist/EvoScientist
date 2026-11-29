@@ -950,6 +950,7 @@ def _resolve_command(command: str, server_path: str | None = None) -> str:
 
 
 _NODE_COMMANDS = frozenset({"node", "npx", "npm"})
+_WINDOWS = os.name == "nt"
 
 
 def _ensure_node_for_stdio(config: dict[str, Any]) -> None:
@@ -1049,7 +1050,7 @@ def _node_server_env(command: str, env: dict[Any, Any]) -> dict[str, str]:
 
     env = {k: v for k, v in env.items() if isinstance(k, str) and isinstance(v, str)}
     extra = npm_network_env(os.environ)
-    if os.name == "nt" and not any(
+    if _WINDOWS and not any(
         k.upper() == "NODEFAULTCURRENTDIRECTORYINEXEPATH" for k in env
     ):
         extra["NoDefaultCurrentDirectoryInExePath"] = "1"
