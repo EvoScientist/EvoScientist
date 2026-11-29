@@ -519,6 +519,52 @@ class TestBuildConnections:
         env = _build_connections(config)["fs"]["env"]
         assert env["PATH"] == clean
 
+    @pytest.mark.parametrize("command", ["node", "npx", "npm"])
+    def test_windows_node_server_gets_no_default_current_directory(
+        self, monkeypatch, node_rules, command
+    ):
+        """On Windows Node servers do not resolve programs from the current directory."""
+        monkeypatch.setattr(os, "name", "nt")
+        config = {"fs": {"transport": "stdio", "command": command, "args": []}}
+        env = _build_connections(config)["fs"]["env"]
+        assert env["NoDefaultCurrentDirectoryInExePath"] == "1"
+
+    def test_windows_non_node_server_gets_no_default_current_directory_unset(
+        self, monkeypatch, node_rules
+    ):
+        monkeypatch.setattr(os, "name", "nt")
+        config = {"py": {"transport": "stdio", "command": "uvx", "args": ["x"]}}
+        env = _build_connections(config)["py"].get("env", {})
+        assert "NoDefaultCurrentDirectoryInExePath" not in env
+
+    @pytest.mark.parametrize("command", ["node", "npx", "npm"])
+    def test_posix_node_server_gets_no_default_current_directory_unset(
+        self, monkeypatch, node_rules, command
+    ):
+        monkeypatch.setattr(os, "name", "posix")
+        config = {"fs": {"transport": "stdio", "command": command, "args": []}}
+        env = _build_connections(config)["fs"]["env"]
+        assert "NoDefaultCurrentDirectoryInExePath" not in env
+
+    def test_windows_node_server_keeps_no_default_current_directory_from_mcp_yaml(
+        self, monkeypatch, node_rules
+    ):
+        """A configured value wins as written, whatever its capitalization."""
+        monkeypatch.setattr(os, "name", "nt")
+        config = {
+            "fs": {
+                "transport": "stdio",
+                "command": "npx",
+                "args": [],
+                "env": {"nodefaultcurrentdirectoryinexepath": "0"},
+            }
+        }
+        env = _build_connections(config)["fs"]["env"]
+        assert env["nodefaultcurrentdirectoryinexepath"] == "0"
+        assert [
+            key for key in env if key.upper() == "NODEFAULTCURRENTDIRECTORYINEXEPATH"
+        ] == ["nodefaultcurrentdirectoryinexepath"]
+
     @pytest.mark.parametrize("path_key", ["PATH", "Path"])
     def test_node_server_keeps_its_own_path_from_mcp_yaml(
         self, monkeypatch, tmp_path, path_key

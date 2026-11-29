@@ -1031,10 +1031,13 @@ def _node_server_env(command: str, env: dict[Any, Any]) -> dict[str, str]:
     set ``PATH`` in ``mcp.yaml``), the user's npm network settings, the
     npmmirror registry under ``mirror: cn`` (unless the user set a registry)
     and, for our private Node, the system-certificate and proxy switches for
-    Node's own requests. ``env`` is what the server gets so far, its
-    ``mcp.yaml`` env included, which still wins over all of it. Only its string
-    keys and values are read: a key with no value in ``mcp.yaml`` loads as
-    None, and fails that server alone.
+    Node's own requests. On Windows ``cmd.exe`` otherwise searches the current
+    directory before ``PATH``, so Node servers also get
+    ``NoDefaultCurrentDirectoryInExePath`` unless their ``mcp.yaml`` env sets it.
+    ``env`` is what the server gets so far, its ``mcp.yaml`` env included,
+    which still wins over all of it. Only its string keys and values are read:
+    a key with no value in ``mcp.yaml`` loads as None, and fails that server
+    alone.
     """
     from ..setup._install import clean_path
     from ..setup.node import (
@@ -1046,6 +1049,10 @@ def _node_server_env(command: str, env: dict[Any, Any]) -> dict[str, str]:
 
     env = {k: v for k, v in env.items() if isinstance(k, str) and isinstance(v, str)}
     extra = npm_network_env(os.environ)
+    if os.name == "nt" and not any(
+        k.upper() == "NODEFAULTCURRENTDIRECTORYINEXEPATH" for k in env
+    ):
+        extra["NoDefaultCurrentDirectoryInExePath"] = "1"
     if not any(_is_path_key(k) for k in env):
         extra["PATH"] = clean_path()
     # An unresolved command (no npx found) has no folder to read npm from; a
