@@ -268,7 +268,10 @@ class TestBuildConnections:
             }
         }
         conns = _build_connections(config)
-        assert conns["fs"]["env"] == {"FOO": "bar", "PATH": _install.clean_path()}
+        expected = {"FOO": "bar", "PATH": _install.clean_path()}
+        if os.name == "nt":
+            expected["NoDefaultCurrentDirectoryInExePath"] = "1"
+        assert conns["fs"]["env"] == expected
 
     def test_stdio_forwards_proxy_and_cert_env(self, monkeypatch):
         """Proxy and CA bundle env vars are forwarded to stdio subprocesses."""
