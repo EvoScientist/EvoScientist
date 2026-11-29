@@ -84,6 +84,9 @@ class IMessageChannelRpc(Channel):
         """
         from ..middleware import DedupMiddleware, GroupHistoryMiddleware
 
+        self._warn_if_open_dm_policy_ignores_allow_list(
+            getattr(self.config, "allowed_senders", None)
+        )
         middlewares = []
         middlewares.append(DedupMiddleware())
         middlewares.append(_IMessageAllowListMiddleware(self))

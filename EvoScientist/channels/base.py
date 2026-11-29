@@ -392,6 +392,14 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         # Build inbound middleware pipeline
         self._inbound_middlewares = self._build_inbound_middlewares()
 
+    def _warn_if_open_dm_policy_ignores_allow_list(self, allowed_senders) -> None:
+        """Warn when ``dm_policy: open`` makes the sender allow-list moot for DMs."""
+        if self.dm_policy == "open" and allowed_senders:
+            _logger.warning(
+                "%s: dm_policy is 'open', so allowed_senders is ignored for direct messages",
+                self.name,
+            )
+
     def _build_inbound_middlewares(self) -> list:
         """Build the inbound middleware chain from config and capabilities.
 
@@ -419,6 +427,7 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
             allowed_senders = set(allowed_senders)
         if allowed_channels and not isinstance(allowed_channels, set):
             allowed_channels = set(allowed_channels)
+        self._warn_if_open_dm_policy_ignores_allow_list(allowed_senders)
         middlewares.append(
             AllowListMiddleware(
                 allowed_senders=allowed_senders,

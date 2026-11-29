@@ -77,3 +77,21 @@ async def test_imessage_open_dm_policy_admits_unlisted_direct_messages():
     )
     assert await ch._build_inbound_async(dm) is not None
     assert await ch._build_inbound_async(group) is None
+
+
+@pytest.mark.parametrize(
+    ("name", "extra"),
+    [
+        ("telegram", {"telegram_allowed_senders": "123"}),
+        ("imessage", {"imessage_allowed_senders": "+15550001111"}),
+    ],
+)
+def test_open_dm_policy_with_allowed_senders_warns(name, extra, caplog):
+    with caplog.at_level("WARNING"):
+        create_channel(name, EvoScientistConfig(dm_policy="open", **extra))
+    assert "allowed_senders is ignored for direct messages" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        create_channel(name, EvoScientistConfig(dm_policy="allowlist", **extra))
+    assert "allowed_senders is ignored" not in caplog.text
