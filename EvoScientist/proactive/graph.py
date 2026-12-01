@@ -221,6 +221,18 @@ async def _check_thread(
         # Built here, after the gate passed: a thread the gate skips costs no
         # build, and a failing build cannot hide the gate's reason.
         try:
+            from .paper_only import paper_only_enabled, run_paper_only
+
+            if paper_only_enabled():
+                # Paper-only takes precedence and can decline without a build.
+                async def select(context: list[Any], paper_trigger: str) -> str | None:
+                    shadow = await asyncio.to_thread(_build_shadow, deps, dirs)
+                    return await run_shadow_turn(shadow, context, paper_trigger)
+
+                return await run_paper_only(
+                    messages=messages, shadow_turn=select, thread_id=thread_id
+                )
+
             shadow = await asyncio.to_thread(_build_shadow, deps, dirs)
             from .ranker import ranker_enabled
 
