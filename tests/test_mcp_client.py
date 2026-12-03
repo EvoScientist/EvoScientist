@@ -14,6 +14,7 @@ import pytest
 import yaml
 
 from EvoScientist import paths
+from EvoScientist.mcp import client as mcp_client
 from EvoScientist.mcp.client import (
     _build_connections,
     _filter_tools,
@@ -267,7 +268,10 @@ class TestBuildConnections:
             }
         }
         conns = _build_connections(config)
-        assert conns["fs"]["env"] == {"FOO": "bar", "PATH": _install.clean_path()}
+        expected = {"FOO": "bar", "PATH": _install.clean_path()}
+        if os.name == "nt":
+            expected["NoDefaultCurrentDirectoryInExePath"] = "1"
+        assert conns["fs"]["env"] == expected
 
     def test_stdio_forwards_proxy_and_cert_env(self, monkeypatch):
         """Proxy and CA bundle env vars are forwarded to stdio subprocesses."""
@@ -518,6 +522,58 @@ class TestBuildConnections:
         config = {"fs": {"transport": "stdio", "command": "npx", "args": []}}
         env = _build_connections(config)["fs"]["env"]
         assert env["PATH"] == clean
+
+    @pytest.mark.parametrize("command", ["node", "npx", "npm"])
+    def test_windows_node_server_gets_no_default_current_directory(
+        self, monkeypatch, node_rules, command
+    ):
+        """On Windows Node servers do not resolve programs from the current directory."""
+        monkeypatch.setattr(mcp_client, "_WINDOWS", True)
+        config = {"fs": {"transport": "stdio", "command": command, "args": []}}
+        env = _build_connections(config)["fs"]["env"]
+        assert env["NoDefaultCurrentDirectoryInExePath"] == "1"
+
+    def test_windows_non_node_server_gets_no_default_current_directory_unset(
+        self, monkeypatch, node_rules
+    ):
+        monkeypatch.setattr(mcp_client, "_WINDOWS", True)
+        config = {"py": {"transport": "stdio", "command": "uvx", "args": ["x"]}}
+        env = _build_connections(config)["py"].get("env", {})
+        assert "NoDefaultCurrentDirectoryInExePath" not in env
+
+    @pytest.mark.parametrize("command", ["node", "npx", "npm"])
+    def test_posix_node_server_gets_no_default_current_directory_unset(
+        self, monkeypatch, node_rules, command
+    ):
+        monkeypatch.setattr(mcp_client, "_WINDOWS", False)
+        config = {"fs": {"transport": "stdio", "command": command, "args": []}}
+        env = _build_connections(config)["fs"]["env"]
+        assert "NoDefaultCurrentDirectoryInExePath" not in env
+
+    @pytest.mark.parametrize(
+        "key",
+        ["NoDefaultCurrentDirectoryInExePath", "nodefaultcurrentdirectoryinexepath"],
+    )
+    def test_windows_node_server_keeps_no_default_current_directory_from_mcp_yaml(
+        self, monkeypatch, node_rules, key
+    ):
+        """A configured value wins as written, whatever its capitalization."""
+        monkeypatch.setattr(mcp_client, "_WINDOWS", True)
+        config = {
+            "fs": {
+                "transport": "stdio",
+                "command": "npx",
+                "args": [],
+                "env": {key: "0"},
+            }
+        }
+        env = _build_connections(config)["fs"]["env"]
+        assert env[key] == "0"
+        assert [
+            env_key
+            for env_key in env
+            if env_key.upper() == "NODEFAULTCURRENTDIRECTORYINEXEPATH"
+        ] == [key]
 
     @pytest.mark.parametrize("path_key", ["PATH", "Path"])
     def test_node_server_keeps_its_own_path_from_mcp_yaml(
