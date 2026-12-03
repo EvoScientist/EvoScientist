@@ -120,6 +120,18 @@ class TestLoadMcpConfig:
                 "newsrv:\n  transport: stdio\n  command: echo\n  expose_to:\n",
                 "expose_to",
             ),
+            ("newsrv:\n  transport: stdio\n  command: 123\n", "command"),
+            ("newsrv:\n  transport: stdio\n  command: echo\n  env: [A=1]\n", "env"),
+            (
+                "newsrv:\n  transport: stdio\n  command: echo\n  expose_to: 5\n",
+                "expose_to",
+            ),
+            ("newsrv:\n  transport: stdio\n  command: echo\n  tools: 5\n", "tools"),
+            (
+                "newsrv:\n  transport: stdio\n  command: echo\n  tools: 'read_*'\n",
+                "tools",
+            ),
+            ("newsrv:\n  transport: [stdio]\n  command: echo\n", "transport"),
         ],
     )
     def test_malformed_entry_skipped_others_load(
@@ -136,7 +148,7 @@ class TestLoadMcpConfig:
         messages = [r.getMessage() for r in caplog.records]
         assert any("newsrv" in m and field in m for m in messages)
 
-    @pytest.mark.parametrize("field", ["tools", "env"])
+    @pytest.mark.parametrize("field", ["tools", "env", "headers", "description"])
     def test_null_optional_field_keeps_server(self, mcp_config_file, field):
         mcp_config_file.write_text(
             f"srv:\n  transport: stdio\n  command: echo\n  {field}:\n"

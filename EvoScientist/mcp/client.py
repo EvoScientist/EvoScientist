@@ -873,8 +873,20 @@ def parse_mcp_edit_args(tokens: list[str]) -> tuple[str, dict]:
 # =============================================================================
 
 
-# Server fields whose empty (null) value is valid in mcp.yaml.
-_NULLABLE_FIELDS = frozenset({"tools", "env"})
+# Type each known server field must have. Other keys are not read, so they
+# are not checked.
+_FIELD_TYPES: dict[str, type | tuple[type, ...]] = {
+    "transport": str,
+    "command": str,
+    "url": str,
+    "args": list,
+    "env": dict,
+    "headers": dict,
+    "tools": list,
+    "expose_to": (str, list),
+}
+# Fields whose empty (null) value is valid: all tools, no env, no headers.
+_NULLABLE_FIELDS = frozenset({"tools", "env", "headers"})
 
 
 def load_mcp_config() -> dict[str, Any]:
@@ -905,19 +917,20 @@ def load_mcp_config() -> dict[str, Any]:
                 USER_MCP_CONFIG,
             )
             continue
-        # ``tools: null`` means "all tools" and ``env: null`` means no extra
-        # variables, so only an empty value in any other field is malformed.
-        empty = [
-            key
-            for key, value in server.items()
-            if value is None and key not in _NULLABLE_FIELDS
-        ]
-        if empty:
+        problems = []
+        for key, expected in _FIELD_TYPES.items():
+            value = server.get(key)
+            if value is None:
+                if key in server and key not in _NULLABLE_FIELDS:
+                    problems.append(f"{key} has no value")
+            elif not isinstance(value, expected):
+                problems.append(f"{key} has the wrong type ({type(value).__name__})")
+        if problems:
             logger.warning(
-                "Skipping MCP server %r in %s: %s has no value",
+                "Skipping MCP server %r in %s: %s",
                 name,
                 USER_MCP_CONFIG,
-                ", ".join(map(str, empty)),
+                ", ".join(problems),
             )
             continue
         servers[name] = server
