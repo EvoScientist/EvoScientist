@@ -2124,14 +2124,35 @@ def _serve_drain_notifications(
         text: str, notifs: list, *, bg_processes: dict[str, dict] | None = None
     ) -> None:
         """Synchronous wrapper: run the agent on the synthetic notification text."""
-        # Render the per-task visual frame (matches CLI/TUI aesthetic).
-        from EvoScientist.cli.async_notifier import format_notification_lines
+        from EvoScientist.cli.async_notifier import (
+            enqueue_task_notification,
+            format_notification_lines,
+        )
 
-        for line_text, line_style in format_notification_lines(notifs):
-            console.print(line_text, style=line_style, markup=False)
+        from ..gateway import ThreadBusyError
+
         # Use the current folders from runtime_state (updated by /resume's
         # session-rebind callback).
         tid = runtime_state.thread_id
+        gateway = runtime_state.runtime_gateways.graph_gateway
+
+        def requeue() -> None:
+            for notification in notifs:
+                enqueue_task_notification(notification)
+
+        async def _idle() -> bool:
+            return await gateway.wait_until_idle(
+                GraphTarget(**runtime_state.dirs.metadata()), tid, timeout=0
+            )
+
+        # A thread still busy with an earlier run would refuse the turn:
+        # keep the notifications for a later poll.
+        if not runtime_state.async_runtime.run_sync(_idle):
+            requeue()
+            return
+        # Render the per-task visual frame (matches CLI/TUI aesthetic).
+        for line_text, line_style in format_notification_lines(notifs):
+            console.print(line_text, style=line_style, markup=False)
         meta = _serve_turn_metadata(runtime_state.dirs, model, tid, channel_runtime)
         try:
             response = run_streaming(
@@ -2144,9 +2165,13 @@ def _serve_drain_notifications(
                 interactive=True,
                 metadata=meta,
                 configurable_extra=active_teams_configurable_extra(channel_runtime),
-                gateway=runtime_state.runtime_gateways.graph_gateway,
+                gateway=gateway,
                 runtime=runtime_state.async_runtime,
             )
+        except ThreadBusyError:
+            # The thread turned busy after the check.
+            requeue()
+            return
         except Exception as exc:
             _serve_logger.warning("Notification agent turn failed: %s", exc)
             return
