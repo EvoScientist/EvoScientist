@@ -168,6 +168,7 @@ def _single_shot(monkeypatch, tmp_path, *, load_agent, verdict=None):
     gateways = SimpleNamespace(
         graph_gateway=SimpleNamespace(create_thread=AsyncMock(return_value="t1"))
     )
+    seen["create_thread"] = gateways.graph_gateway.create_thread
     monkeypatch.setattr(
         cmd_mod,
         "_ensure_async_subagent_server",
@@ -207,6 +208,24 @@ def test_a_graded_run_does_not_make_the_running_server_look_out_of_date(
     assert seen["server"] == seen["plain"]
     assert seen["agent"].enable_async_subagents is False
     assert config.enable_async_subagents is True
+
+
+def test_a_single_shot_thread_is_created_with_its_folders(monkeypatch, tmp_path):
+    """The thread carries its folders from the start: the server writes a
+    thread's folders only from its binding, so ``--thread-id`` and ``/resume``
+    find them."""
+    from EvoScientist.paths import Workspace
+
+    class _Loaded(Exception):
+        pass
+
+    def _load(seen, kwargs):
+        raise _Loaded
+
+    _config, seen, _result = _single_shot(monkeypatch, tmp_path, load_agent=_load)
+
+    ((target,), _kwargs) = seen["create_thread"].call_args
+    assert target.workspace_dir == Workspace(tmp_path / "ws").key
 
 
 @pytest.mark.parametrize(

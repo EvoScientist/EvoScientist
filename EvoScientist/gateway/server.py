@@ -190,6 +190,23 @@ def _as_tuple(value: object) -> tuple[Any, ...]:
     return (value,)
 
 
+# The thread metadata fields that name its folders.
+_FOLDER_KEYS = ("workspace_dir", "run_dir")
+
+
+def _binding_stamp(state: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The folders a thread's newest checkpoint is stamped with, or ``None``.
+
+    The server stamps the folders a thread is bound to on every checkpoint it
+    writes and refuses runs for others, so these are the folders the thread
+    works in.
+    """
+    metadata = state.get("metadata")
+    if not isinstance(metadata, Mapping) or not metadata.get("workspace_dir"):
+        return None
+    return {key: metadata.get(key) for key in _FOLDER_KEYS}
+
+
 def _thread_state_as_snapshot(state: Mapping[str, Any]) -> SimpleNamespace:
     """Normalize SDK ``threads.get_state`` to the recovery snapshot surface.
 
@@ -1066,6 +1083,7 @@ class LangGraphServerGateway:
         stream: AsyncThreadStream,
         request: RunRequest,
         *,
+        binding: Mapping[str, Any] | None = None,
         thread_ready: bool = False,
         on_run_attempt: Callable[[], None],
         request_id: str,
@@ -1089,14 +1107,21 @@ class LangGraphServerGateway:
         # Best-effort: the graph is selected by the stream's assistant_id and
         # the workspace by server config, so a failed refresh only leaves
         # listing metadata stale until the next successful turn.
+        # The folders written are the thread's binding, never the request's:
+        # the server refuses a run for other folders, and that run must not
+        # relabel the thread. An unbound thread keeps the folders it was
+        # created with until a run binds it.
         metadata = _build_thread_metadata(
             graph_id=self._target_graph_id(request.target),
-            workspace_dir=(
-                request.target.workspace_dir if request.target is not None else None
-            ),
-            run_dir=request.target.run_dir if request.target is not None else None,
-            metadata=request.metadata,
+            workspace_dir=None,
+            metadata={
+                key: value
+                for key, value in (request.metadata or {}).items()
+                if key not in _FOLDER_KEYS
+            },
         )
+        if binding is not None:
+            metadata.update(binding)
         try:
             await self.thread_store.client.threads.update(
                 request.thread_id, metadata=metadata
@@ -1655,6 +1680,7 @@ class LangGraphServerGateway:
         existing_summarization_event: Mapping[str, object] | None = None
         process_value_messages = True
         thread_ready = False
+        binding: dict[str, Any] | None = None
         try:
             # Register the thread before the pre-run state read: a thread
             # whose checkpoints exist (shared checkpointer) but which is
@@ -1663,7 +1689,11 @@ class LangGraphServerGateway:
             # replaying prior turns on the next values snapshot (#490).
             await self._ensure_thread(request)
             thread_ready = True
-            state_values = await self._get_state_values(request.thread_id)
+            state = await self.thread_store.client.threads.get_state(request.thread_id)
+            values = state.get("values")
+            if isinstance(values, dict):
+                state_values = {str(key): value for key, value in values.items()}
+            binding = _binding_stamp(state)
             existing_summarization_event = _find_summarization_event_payload(
                 state_values
             )
@@ -1813,6 +1843,7 @@ class LangGraphServerGateway:
                 run_id = await self._start_or_resume(
                     stream,
                     request,
+                    binding=binding,
                     thread_ready=thread_ready,
                     on_run_attempt=mark_run_attempted,
                     request_id=request_id,
