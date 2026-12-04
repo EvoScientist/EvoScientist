@@ -39,6 +39,7 @@ from ..gateway import (
     GraphTarget,
     RunRequest,
     RuntimeGateways,
+    ThreadBusyError,
     create_runtime_gateways_for_config,
 )
 from ..paths import DATA_DIR, SessionDirs, Workspace
@@ -1441,6 +1442,22 @@ def run_textual_interactive(
             """
             from EvoScientist.cli.async_notifier import format_notification_lines
 
+            # A thread still busy with an earlier run would refuse the turn,
+            # and input handled during the awaits so far may have taken the
+            # app: keep the notifications for a later poll. Nothing below
+            # awaits before ``_own_app``.
+            if (
+                not await self._graph_gateway().wait_until_idle(
+                    GraphTarget(**self._dirs.metadata()),
+                    target_thread_id or self._conversation_tid,
+                    timeout=0,
+                )
+                or self._busy
+            ):
+                for notification in notifs:
+                    enqueue_task_notification(notification)
+                return
+
             for line_text, line_style in format_notification_lines(notifs):
                 self._append_system(line_text, style=line_style)
             # Fire-and-forget the turn as an INDEPENDENT task — matches the
@@ -1452,10 +1469,15 @@ def run_textual_interactive(
 
             sent = False
             stopped = False
+            refused = False
 
             def mark_sent() -> None:
                 nonlocal sent
                 sent = True
+
+            def mark_refused() -> None:
+                nonlocal refused
+                refused = True
 
             async def _run_and_publish() -> None:
                 nonlocal stopped
@@ -1467,11 +1489,15 @@ def run_textual_interactive(
                     # A notifier turn only finishes a grading the thread deferred.
                     rubric_mode="followup",
                     on_request_sent=mark_sent,
+                    on_request_refused=mark_refused,
                     bg_processes=bg_processes,
                 )
                 # Read here, not in the done-callback: a turn started from the
                 # queue clears the stop flag before that callback runs.
                 stopped = is_stream_cancel_requested()
+                if refused:
+                    # Retried with the requeued batch; the answer comes then.
+                    return
                 if _ch_mod.publish_to_channel_origin(effective_tid, response or ""):
                     # Mirror a normal channel turn's closing "Replied to" line
                     # so the forwarded notification reads as terminated.
@@ -1487,7 +1513,7 @@ def run_textual_interactive(
             self._own_app(_run_and_publish())
 
             def requeue_if_unsent(task: asyncio.Future) -> None:
-                if not sent and (task.cancelled() or stopped):
+                if refused or (not sent and (task.cancelled() or stopped)):
                     for notification in notifs:
                         enqueue_task_notification(notification)
 
@@ -1786,6 +1812,7 @@ def run_textual_interactive(
             goal_request: dict[str, Any] | None = None,
             bg_processes: dict[str, dict] | None = None,
             on_request_sent: Callable[[], None] | None = None,
+            on_request_refused: Callable[[], None] | None = None,
         ) -> str:
             """Stream agent events and mount widgets.  Returns response text.
 
@@ -2992,6 +3019,11 @@ def run_textual_interactive(
                     await _mark_cancelled_response()
                     raise
                 except Exception as exc:
+                    if (
+                        isinstance(exc, ThreadBusyError)
+                        and on_request_refused is not None
+                    ):
+                        on_request_refused()
                     error_msg = str(exc)
                     if (
                         "authentication" in error_msg.lower()
@@ -3238,6 +3270,7 @@ def run_textual_interactive(
             goal_request: dict[str, Any] | None = None,
             bg_processes: dict[str, dict] | None = None,
             on_request_sent: Callable[[], None] | None = None,
+            on_request_refused: Callable[[], None] | None = None,
         ) -> str:
             """Handle a user turn: stream agent response with widgets.
 
@@ -3264,6 +3297,8 @@ def run_textual_interactive(
                     and no message (*user_text* is empty).
                 on_request_sent: Called immediately before gateway iteration,
                     so a notifier can distinguish an unsent interrupted turn.
+                on_request_refused: Called when the gateway refused the turn
+                    because the thread is still busy, so a notifier can retry.
             """
             response = ""
             load_failed = False
@@ -3309,6 +3344,7 @@ def run_textual_interactive(
                     goal_request=goal_request,
                     bg_processes=bg_processes,
                     on_request_sent=on_request_sent,
+                    on_request_refused=on_request_refused,
                 )
             except asyncio.CancelledError:
                 self._append_system("\nInterrupted by user", style="dim italic #ffe082")

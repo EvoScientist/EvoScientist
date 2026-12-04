@@ -22,6 +22,7 @@ from .types import (
     GraphStateValues,
     GraphTarget,
     RunRequest,
+    ThreadBusyError,
     ThreadResolution,
     ThreadStore,
 )
@@ -80,6 +81,7 @@ __all__ = [
     "RunRequest",
     "RuntimeGatewayBackend",
     "RuntimeGateways",
+    "ThreadBusyError",
     "ThreadResolution",
     "ThreadStore",
     "background_runs",

@@ -2062,6 +2062,65 @@ class TestInboundConsumer:
         assert tid1 == "shared_thread:alice"
         assert tid2 == "shared_thread:bob"
 
+    @staticmethod
+    def _busy_once_gateway() -> FakeGraphGateway:
+        """Refuses the first turn as busy, answers the next."""
+        from EvoScientist.gateway import ThreadBusyError
+
+        def stream(request):
+            async def events():
+                if len(gateway.requests) == 1:
+                    raise ThreadBusyError("busy")
+                yield {"type": "done", "content": "ok", "response": "ok"}
+
+            return events()
+
+        gateway = FakeGraphGateway(stream=stream)
+        return gateway
+
+    async def _replies(self, consumer, count: int) -> list[str]:
+        await consumer.bus.publish_inbound(
+            BusInbound(channel="stub", sender_id="u1", chat_id="c1", content="hi")
+        )
+        task = asyncio.create_task(consumer.run())
+        replies = [
+            (
+                await asyncio.wait_for(consumer.bus.consume_outbound(), timeout=5.0)
+            ).content
+            for _ in range(count)
+        ]
+        await consumer.stop()
+        await task
+        return replies
+
+    async def test_message_refused_on_a_busy_thread_is_sent_once_idle(self, tmp_path):
+        from EvoScientist.channels.consumer import BUSY_THREAD_WAIT_NOTICE
+
+        gateway = self._busy_once_gateway()
+        consumer = self._make_consumer(tmp_path, graph_gateway=gateway)
+
+        replies = await self._replies(consumer, 2)
+
+        assert replies == [BUSY_THREAD_WAIT_NOTICE, "ok"]
+        assert [r.message for r in gateway.requests] == ["hi", "hi"]
+
+    async def test_message_refused_on_a_thread_that_stays_busy_is_given_up(
+        self, tmp_path
+    ):
+        from EvoScientist.channels.consumer import (
+            BUSY_THREAD_GAVE_UP_NOTICE,
+            BUSY_THREAD_WAIT_NOTICE,
+        )
+
+        gateway = self._busy_once_gateway()
+        gateway.idle = False
+        consumer = self._make_consumer(tmp_path, graph_gateway=gateway)
+
+        replies = await self._replies(consumer, 2)
+
+        assert replies == [BUSY_THREAD_WAIT_NOTICE, BUSY_THREAD_GAVE_UP_NOTICE]
+        assert len(gateway.requests) == 1
+
     async def test_run_request_targets_channel_workspace(self, tmp_path):
         gateway = FakeGraphGateway(events=[{"type": "done", "content": "ok"}])
         consumer = self._make_consumer(
