@@ -16,10 +16,21 @@ closes the gap without touching the middleware's write path, preserving
 cross-turn REPL persistence as ``langchain-ai/deepagents#3064`` shipped it.
 """
 
+import logging
+from contextlib import aclosing
+from typing import Any
+
+from langchain_core.runnables import RunnableConfig, ensure_config
+from langgraph._internal._constants import CONFIG_KEY_RESUMING, CONFIG_KEY_TASK_ID
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import PregelTask, StateSnapshot
+from langgraph.types import Command, PregelTask, StateSnapshot
 
 from EvoScientist.sessions import AGENT_NAME
+from EvoScientist.stream.events import (
+    _recover_interrupted_graph_state,
+    _snapshot_needs_recovery,
+)
 
 from .factories import served_graph
 
@@ -27,6 +38,8 @@ from .factories import served_graph
 # graph's source module and opts the served graph into the ``custom`` stream
 # mode; the logic lives in the sibling module so it stays unit-testable.
 from .stream_transformers import stream_transformers
+
+logger = logging.getLogger(__name__)
 
 _PRIVATE_STATE_FIELDS = frozenset({"_quickjs_snapshot_payload"})
 
@@ -147,8 +160,71 @@ def _strip_private(snap):
     return snap._replace(values=values, metadata=metadata, tasks=tasks)
 
 
+# What a repair checkpoint keeps of the run's ``configurable``. Not ``run_id``:
+# LangGraph takes a run whose ``run_id`` is the latest checkpoint's for a
+# re-entry and drops its input. ``graph_id`` is what the checkpointer stamps
+# and prunes the rows by.
+_REPAIR_CONFIG_KEYS = ("thread_id", "checkpoint_ns", "graph_id", "assistant_id")
+
+
+def _entry_repair_config(input: Any, config: RunnableConfig) -> dict | None:
+    """The config to repair the thread with before this run, ``None`` to skip.
+
+    Only new input on the root graph replaces the latest checkpoint's tasks:
+    ``None`` and a ``Command`` resume them, an addressed ``checkpoint_id``
+    forks, and a nested run (a namespace, a parent task, a parent's resume
+    flag) is not the thread's own run.
+    """
+    if input is None or isinstance(input, Command):
+        return None
+    configurable = config.get("configurable") or {}
+    if (
+        not configurable.get("thread_id")
+        or configurable.get("checkpoint_id")
+        or configurable.get("checkpoint_ns")
+        or CONFIG_KEY_TASK_ID in configurable
+        or CONFIG_KEY_RESUMING in configurable
+    ):
+        return None
+    return {
+        "configurable": {
+            key: configurable[key] for key in _REPAIR_CONFIG_KEYS if key in configurable
+        }
+    }
+
+
+async def _repair_before_run(graph: Any, input: Any, config: RunnableConfig) -> None:
+    """Close out a thread an earlier run left mid-step, before new input.
+
+    New input makes LangGraph drop the latest checkpoint's tasks, and with
+    them the results of calls that had finished; a run stopped from the
+    WebUI or cut by the server gateway leaves exactly that. Same repair as
+    the in-process path. A failure is logged and the run goes on.
+    """
+    repair_config = _entry_repair_config(input, config)
+    if repair_config is None or not isinstance(graph.checkpointer, BaseCheckpointSaver):
+        return
+    try:
+        snapshot = await graph.aget_state(repair_config)
+    except Exception as exc:
+        logger.warning(
+            "Could not read thread %s before its run to repair it: %s",
+            repair_config["configurable"]["thread_id"],
+            exc,
+        )
+        return
+    run_id = config["configurable"].get("run_id")
+    if not _snapshot_needs_recovery(snapshot) or (
+        run_id is not None and (snapshot.metadata or {}).get("run_id") == run_id
+    ):
+        return
+    await _recover_interrupted_graph_state(graph, repair_config, snapshot=snapshot)
+
+
 class _EvoFilteredGraph(CompiledStateGraph):
-    """Filters ``PrivateStateAttr``-marked state fields from checkpoint reads.
+    """Filters ``PrivateStateAttr``-marked state fields from checkpoint reads,
+    and repairs a thread left mid-step before a run applies new input
+    (``astream``, which every langgraph-api run path reaches).
 
     ``Pregel.copy`` uses ``self.__class__(**attrs)`` so this subclass
     survives the ``graph_obj.copy(update=...)`` call in
@@ -185,6 +261,13 @@ class _EvoFilteredGraph(CompiledStateGraph):
     def get_state_history(self, config, **kw):
         for snap in super().get_state_history(config, **kw):
             yield _strip_private(snap)
+
+    async def astream(self, input, config=None, **kw):
+        # ``ensure_config`` adds a parent run's config, which marks a nested run.
+        await _repair_before_run(self, input, ensure_config(config))
+        async with aclosing(super().astream(input, config, **kw)) as stream:
+            async for chunk in stream:
+                yield chunk
 
 
 # The main agent works in the access's project and run folder: a run on a
