@@ -1322,11 +1322,19 @@ class LangGraphServerGateway:
         (``_recover_interrupted_graph_state``): finished calls keep their
         results, unfinished ones get the interrupted result. Best-effort: the
         helper logs a failure, and the server repairs the thread when its next
-        run starts.
+        run starts. A thread deleted meanwhile needs nothing.
         """
+        try:
+            snapshot = await self.get_state_snapshot(target, thread_id)
+        except NotFoundError:
+            return
+        except Exception as exc:
+            logger.warning("Could not read thread %s to repair it: %s", thread_id, exc)
+            return
         await _recover_interrupted_graph_state(
             _GatewayCheckpointOps(self, target, thread_id),
             {"configurable": {"thread_id": thread_id}},
+            snapshot=snapshot,
         )
 
     def stream_events(self, request: RunRequest) -> AsyncIterator[GraphEvent]:
@@ -2096,8 +2104,8 @@ class LangGraphServerGateway:
             # Cancel this request's run, then repair, both before the first yield:
             # a consumer that stops iterating after the error event (aclose /
             # abandon) triggers GeneratorExit at the yield, so nothing after it
-            # runs and the thread keeps its non-empty ``next`` — the failed step
-            # would replay on the next request. A run that is over (see
+            # runs and the thread stays parked until its next run repairs it,
+            # holding back the background-process mark. A run that is over (see
             # ``run_ended``) or that the server no longer has needs no cancel,
             # so only the repair is left.
             cancelled_run_id = None
@@ -2117,7 +2125,7 @@ class LangGraphServerGateway:
             if cancelled_run_id is None and run_attempted:
                 # A synchronous start rejection creates no run to
                 # cancel. Preserve the existing repair in that safe case, but
-                # never clear state while any unidentified active run remains.
+                # never repair state while any unidentified active run remains.
                 can_repair = await self._list_active_runs(request.thread_id) == []
             if can_repair:
                 await self._repair_stuck_thread_state(request.target, request.thread_id)

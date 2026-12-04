@@ -787,11 +787,9 @@ class FakeLangGraphThreadsClient:
         states: dict[str, dict[str, Any]] | None = None,
         streams: dict[str, FakeLangGraphThreadStream] | None = None,
         copy_response: object = _DEFAULT_COPY_RESPONSE,
-        apply_updates: bool = True,
     ) -> None:
         self.threads = threads or []
         self.states = states or {}
-        self.apply_updates = apply_updates
         self.streams = streams or {}
         self.copy_response = copy_response
         self.created: list[dict[str, Any]] = []
@@ -942,7 +940,7 @@ class FakeLangGraphThreadsClient:
     ) -> dict[str, Any]:
         self.state_updates.append((thread_id, values, as_node))
         state = self.states.get(thread_id)
-        if self.apply_updates and state is not None:
+        if state is not None:
             # Enough of the server for the repair: messages are appended and
             # an ``__end__`` update ends the step.
             messages = (values or {}).get("messages") or []

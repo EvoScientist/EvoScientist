@@ -2800,6 +2800,48 @@ async def test_server_gateway_failure_closes_unanswered_calls_in_sdk_state():
     ]
 
 
+async def test_server_gateway_failure_on_a_deleted_thread_repairs_nothing(
+    caplog: pytest.LogCaptureFixture,
+):
+    """A thread deleted (e.g. from the WebUI) while its turn fails is left be,
+    without a WARNING."""
+    states = {"abc12345": {"values": {}, "next": ("tools",)}}
+
+    class _DeletedThenFailingStream(FakeLangGraphThreadStream):
+        async def _iter_events(self):
+            states.clear()
+            raise RuntimeError("provider connection lost")
+            yield  # pragma: no cover
+
+    threads = FakeLangGraphThreadsClient(
+        threads=[],
+        states=states,
+        streams={"abc12345": _DeletedThenFailingStream("abc12345", events=[])},
+    )
+    client = FakeLangGraphClient(threads)
+
+    class _FakeRunsClient:
+        async def list(self, thread_id: str, *, limit: int, offset: int, status: str):
+            return []
+
+        async def cancel_many(self, *, thread_id: str, run_ids):
+            pass
+
+    client.runs = _FakeRunsClient()
+    gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
+
+    with caplog.at_level("WARNING"):
+        with pytest.raises(RuntimeError, match="provider connection lost"):
+            async for _event in gateway.stream_events(
+                RunRequest(message="hi", thread_id="abc12345")
+            ):
+                pass
+
+    assert threads.state_updates == []
+    assert "repair" not in caplog.text
+    assert "recover" not in caplog.text
+
+
 def _run_lifecycle(phase: str, *, namespace=(), error=None) -> dict[str, Any]:
     data: dict[str, Any] = {"event": phase}
     if error is not None:

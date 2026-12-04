@@ -155,9 +155,10 @@ class _GatewayCheckpointOps:
     """Compiled-graph state ops backed by a GraphGateway.
 
     ``_recover_interrupted_graph_state`` talks to ``aget_state`` /
-    ``aupdate_state``. HITL close already has a gateway, and after #470
-    ``GraphTarget.local_graph`` may be None; this adapter is the seam so
-    recovery does not reach into the in-process graph.
+    ``aupdate_state``. HITL close and the server gateway's failed-turn repair
+    have a gateway, and after #470 ``GraphTarget.local_graph`` may be None;
+    this adapter is the seam so recovery does not reach into the in-process
+    graph. State read through the server holds messages as dicts.
     """
 
     def __init__(self, gateway: Any, target: Any, thread_id: str) -> None:
@@ -291,8 +292,9 @@ async def _recover_interrupted_graph_state(
     reported, not repaired.
 
     ``agent`` is any object with ``aget_state`` / ``aupdate_state`` — the
-    compiled graph on the crash-recovery path, or ``_GatewayCheckpointOps``
-    when HITL close drives recovery through ``GraphGateway``.
+    compiled graph on the crash-recovery path and at a served graph's run
+    entry, or ``_GatewayCheckpointOps`` when HITL close or the server
+    gateway's failed-turn repair drives recovery through ``GraphGateway``.
 
     Returns:
         ``True`` when the thread is safe to run: it was already clean, it is
