@@ -1672,6 +1672,7 @@ async def build_agent_stream_input(
     media: list[str] | None = None,
     rubric: str | None = None,
     bg_processes: dict[str, dict] | None = None,
+    notified_async_runs: dict[str, str] | None = None,
     goal_request: dict[str, Any] | None = None,
 ) -> LangGraphStreamInput:
     """Build the LangGraph run input shared by local and server gateways.
@@ -1746,6 +1747,8 @@ async def build_agent_stream_input(
         run_input["rubric"] = rubric
     if bg_processes is not None:
         run_input["bg_processes"] = bg_processes
+    if notified_async_runs is not None:
+        run_input["notified_async_runs"] = notified_async_runs
     return run_input
 
 
@@ -1761,6 +1764,7 @@ async def stream_agent_events(
     goal_request: dict[str, Any] | None = None,
     *,
     bg_processes: dict[str, dict] | None = None,
+    notified_async_runs: dict[str, str] | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Stream events from a DeepAgents/LangGraph v3 run.
 
@@ -1853,6 +1857,7 @@ async def stream_agent_events(
         rubric=rubric,
         goal_request=goal_request,
         bg_processes=bg_processes,
+        notified_async_runs=notified_async_runs,
     )
 
     stream: Any | None = None

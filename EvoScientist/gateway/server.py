@@ -1127,6 +1127,7 @@ class LangGraphServerGateway:
             rubric=request.rubric,
             goal_request=request.goal_request,
             bg_processes=request.bg_processes,
+            notified_async_runs=request.notified_async_runs,
         )
         on_run_attempt()
         result = await stream.run.start(

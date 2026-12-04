@@ -1424,6 +1424,7 @@ def run_textual_interactive(
             *,
             target_thread_id: str | None = None,
             bg_processes: dict[str, dict] | None = None,
+            notified_async_runs: dict[str, str] | None = None,
         ) -> None:
             """Run a synthetic user turn for the batched async-task notification.
 
@@ -1468,6 +1469,7 @@ def run_textual_interactive(
                     rubric_mode="followup",
                     on_request_sent=mark_sent,
                     bg_processes=bg_processes,
+                    notified_async_runs=notified_async_runs,
                 )
                 # Read here, not in the done-callback: a turn started from the
                 # queue clears the stop flag before that callback runs.
@@ -1500,14 +1502,11 @@ def run_textual_interactive(
             the start of the consume call so a mid-consume thread switch cannot
             make us read the wrong thread's state.
             """
-            agent = self._agent_loader.agent
-            if agent is None:
-                return {}
             try:
                 registry = await read_async_tasks_from_gateway(
                     self._graph_gateway(),
                     GraphTarget(
-                        local_graph=agent,
+                        local_graph=self._agent_loader.agent,
                         **self._dirs.metadata(),
                     ),
                     target_thread_id,
@@ -1785,6 +1784,7 @@ def run_textual_interactive(
             approve_all_at_start: bool = False,
             goal_request: dict[str, Any] | None = None,
             bg_processes: dict[str, dict] | None = None,
+            notified_async_runs: dict[str, str] | None = None,
             on_request_sent: Callable[[], None] | None = None,
         ) -> str:
             """Stream agent events and mount widgets.  Returns response text.
@@ -2180,6 +2180,7 @@ def run_textual_interactive(
                                 # resume ignores it.
                                 goal_request=goal_request,
                                 bg_processes=bg_processes,
+                                notified_async_runs=notified_async_runs,
                             )
                         ),
                         cancel_scope,
@@ -3237,6 +3238,7 @@ def run_textual_interactive(
             rubric_mode: str | None = "thread",
             goal_request: dict[str, Any] | None = None,
             bg_processes: dict[str, dict] | None = None,
+            notified_async_runs: dict[str, str] | None = None,
             on_request_sent: Callable[[], None] | None = None,
         ) -> str:
             """Handle a user turn: stream agent response with widgets.
@@ -3308,6 +3310,7 @@ def run_textual_interactive(
                     rubric_mode=rubric_mode,
                     goal_request=goal_request,
                     bg_processes=bg_processes,
+                    notified_async_runs=notified_async_runs,
                     on_request_sent=on_request_sent,
                 )
             except asyncio.CancelledError:

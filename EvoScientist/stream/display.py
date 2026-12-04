@@ -1919,6 +1919,7 @@ def _run_streaming(
     rubric: str | None = None,
     approve_all_at_start: bool = False,
     bg_processes: dict[str, dict] | None = None,
+    notified_async_runs: dict[str, str] | None = None,
     goal_request: dict[str, Any] | None = None,
     _state: StreamState | None = None,
     _media_sent: set[str] | None = None,
@@ -1996,6 +1997,7 @@ def _run_streaming(
                 approve_all_at_start=approve_all_at_start,
                 goal_request=goal_request,
                 bg_processes=bg_processes,
+                notified_async_runs=notified_async_runs,
                 _state=_state,
                 _media_sent=_media_sent,
                 _sent_thinking_text=_sent_thinking_text,
@@ -2041,6 +2043,7 @@ def _run_streaming(
                 # Read only with the turn's first input; a resume ignores it.
                 goal_request=goal_request,
                 bg_processes=bg_processes,
+                notified_async_runs=notified_async_runs,
             )
         )
         try:
