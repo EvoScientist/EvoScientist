@@ -294,3 +294,64 @@ async def test_unreadable_thread_is_logged_and_the_run_goes_on(saver, caplog):
         await _repair_before_run(agent, _message("hello"), _run_config("t1"))
 
     assert "database is locked" in caplog.text
+
+
+@pytest.mark.parametrize("parent_run", [True, False], ids=["nested", "root"])
+async def test_astream_reads_a_parent_runs_config(saver, monkeypatch, parent_run):
+    """A graph run inside another run's node gets the parent's config only
+    through ``ensure_config``; that config marks it nested, so no repair."""
+    from langchain_core.runnables.config import var_child_runnable_config
+    from langgraph.pregel import Pregel
+
+    import EvoScientist.langgraph_dev.main_graph as main_graph
+
+    repairs: list[dict] = []
+
+    async def spy(graph, config, snapshot=None):
+        repairs.append(config)
+        return True
+
+    async def no_run(self, input, config=None, **kw):
+        return
+        yield  # pragma: no cover
+
+    agent = _agent(saver)
+    await _cut_mid_batch(agent, "t1")
+    monkeypatch.setattr(main_graph, "_recover_interrupted_graph_state", spy)
+    monkeypatch.setattr(Pregel, "astream", no_run)
+    parent = {"configurable": {"thread_id": "t1", "run_id": "run-2"}}
+    if parent_run:
+        parent["configurable"]["__pregel_task_id"] = "parent-task"
+    token = var_child_runnable_config.set(parent)
+    try:
+        async for _ in agent.astream(_message("hello")):
+            pass
+    finally:
+        var_child_runnable_config.reset(token)
+
+    assert len(repairs) == (0 if parent_run else 1)
+
+
+async def test_graph_without_a_checkpointer_is_skipped_quietly(caplog):
+    from EvoScientist.langgraph_dev.main_graph import _repair_before_run
+
+    agent = _agent(None)
+    with caplog.at_level("WARNING"):
+        await _repair_before_run(agent, _message("hello"), _run_config("t1"))
+
+    assert caplog.text == ""
+
+
+async def test_config_without_a_thread_is_not_read(saver):
+    from EvoScientist.langgraph_dev.main_graph import _repair_before_run
+
+    agent = _agent(saver)
+    reads: list[dict] = []
+
+    async def read(config):
+        reads.append(config)
+
+    agent.aget_state = read
+    await _repair_before_run(agent, _message("hello"), _run_config(""))
+
+    assert reads == []
