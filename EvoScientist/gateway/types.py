@@ -124,6 +124,8 @@ class RunRequest:
     """A ``/goal`` request; the run then carries no message (``message`` is ``""``)."""
     bg_processes: dict[str, dict] | None = None
     """Terminal process records to checkpoint with a notification message."""
+    notified_async_runs: dict[str, str] | None = None
+    """Map of async run IDs to task IDs announced in this notification message."""
 
 
 @dataclass(frozen=True, slots=True)
