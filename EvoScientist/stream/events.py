@@ -201,7 +201,11 @@ def _every_call_answered(snapshot: Any) -> bool:
 
 
 def _interrupted_dangling_patch(messages: list) -> list[ToolMessage]:
-    """Synthetic error results for tool calls still unanswered in *messages*."""
+    """Synthetic error results for tool calls still unanswered in *messages*.
+
+    State read through the Threads API holds messages as dicts.
+    """
+    messages = list(convert_to_messages(messages))
     answered_ids = {
         m.tool_call_id
         for m in messages
@@ -218,7 +222,13 @@ def _interrupted_dangling_patch(messages: list) -> list[ToolMessage]:
         if isinstance(m, AIMessage)
         for call in (
             *m.tool_calls,
-            *(getattr(m, "invalid_tool_calls", None) or ()),
+            # ``convert_to_messages`` leaves a dict's ``invalid_tool_calls``
+            # in ``additional_kwargs``.
+            *(
+                m.invalid_tool_calls
+                or m.additional_kwargs.get("invalid_tool_calls")
+                or ()
+            ),
         )
         if call.get("id") and call["id"] not in answered_ids
     ]

@@ -30,6 +30,8 @@ from ..middleware.events import MIDDLEWARE_EVENT_TAG, MiddlewareEvent
 from ..sessions import _apply_summarization_event
 from ..stream.emitter import StreamEventEmitter
 from ..stream.events import (
+    _GatewayCheckpointOps,
+    _recover_interrupted_graph_state,
     _SubagentRegistry,
     _V3EventProcessor,
     build_agent_stream_input,
@@ -1311,60 +1313,20 @@ class LangGraphServerGateway:
             str(run.get("run_id") or "") != run_id for run in runs
         )
 
-    async def _repair_stuck_thread_state(self, thread_id: str) -> None:
-        """Clear a non-empty ``next`` left by a failed run, preserving HITL pauses.
+    async def _repair_stuck_thread_state(
+        self, target: GraphTarget | None, thread_id: str
+    ) -> None:
+        """Close out a thread a failed run left mid-step, preserving HITL pauses.
 
-        When an exception occurs mid-run the LangGraph checkpoint can be left
-        with a non-empty ``next`` tuple — the graph is stuck waiting to resume
-        at a specific node. On the next invocation the server replays the
-        broken step instead of starting a fresh turn. This mirrors the local
-        path's ``_clear_interrupted_graph_state`` (``stream/events.py``): it
-        fetches thread state, clears ``next`` via ``update_state(values=None,
-        as_node="__end__")`` — but only when the state is *not* a genuine
-        human-in-the-loop interrupt (those also leave ``next`` non-empty and
-        must be preserved). Best-effort: failures are logged at DEBUG.
+        Same repair as the in-process path and the server's run entry
+        (``_recover_interrupted_graph_state``): finished calls keep their
+        results, unfinished ones get the interrupted result. Best-effort: the
+        helper logs a failure, and the server repairs the thread when its next
+        run starts.
         """
-        try:
-            state = await self.thread_store.client.threads.get_state(thread_id)
-        except NotFoundError:
-            return
-        except Exception:
-            logger.debug(
-                "Could not read thread state for repair on thread %s",
-                thread_id,
-                exc_info=True,
-            )
-            return
-
-        next_nodes = state.get("next")
-        if not next_nodes:
-            return
-
-        if _state_interrupts(state):
-            logger.debug(
-                "Leaving interrupted thread state intact for thread %s "
-                "(pending human-in-the-loop interrupt)",
-                thread_id,
-            )
-            return
-
-        try:
-            await self.thread_store.client.threads.update_state(
-                thread_id,
-                values=None,
-                as_node="__end__",
-            )
-        except Exception:
-            logger.debug(
-                "Could not clear interrupted thread state for thread %s",
-                thread_id,
-                exc_info=True,
-            )
-            return
-        logger.debug(
-            "Cleared interrupted thread state for thread %s (was stuck at: %s)",
-            thread_id,
-            next_nodes,
+        await _recover_interrupted_graph_state(
+            _GatewayCheckpointOps(self, target, thread_id),
+            {"configurable": {"thread_id": thread_id}},
         )
 
     def stream_events(self, request: RunRequest) -> AsyncIterator[GraphEvent]:
@@ -2158,7 +2120,7 @@ class LangGraphServerGateway:
                 # never clear state while any unidentified active run remains.
                 can_repair = await self._list_active_runs(request.thread_id) == []
             if can_repair:
-                await self._repair_stuck_thread_state(request.thread_id)
+                await self._repair_stuck_thread_state(request.target, request.thread_id)
             yield emitter.error(str(exc)).data
             for event in tracker.finish():
                 yield event
