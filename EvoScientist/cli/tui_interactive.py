@@ -1442,12 +1442,17 @@ def run_textual_interactive(
             """
             from EvoScientist.cli.async_notifier import format_notification_lines
 
-            # A thread still busy with an earlier run would refuse the turn:
-            # keep the notifications for a later poll.
-            if not await self._graph_gateway().wait_until_idle(
-                GraphTarget(**self._dirs.metadata()),
-                target_thread_id or self._conversation_tid,
-                timeout=0,
+            # A thread still busy with an earlier run would refuse the turn,
+            # and input handled during the awaits so far may have taken the
+            # app: keep the notifications for a later poll. Nothing below
+            # awaits before ``_own_app``.
+            if (
+                not await self._graph_gateway().wait_until_idle(
+                    GraphTarget(**self._dirs.metadata()),
+                    target_thread_id or self._conversation_tid,
+                    timeout=0,
+                )
+                or self._busy
             ):
                 for notification in notifs:
                     enqueue_task_notification(notification)
