@@ -111,16 +111,19 @@ async def _cut_mid_batch(agent: Any, thread_id: str) -> None:
         _run(agent, _message("apply the edits"), _run_config(thread_id, "run-1"))
     )
     config = {"configurable": {"thread_id": thread_id}}
-    for _ in range(200):
-        messages = (await agent.aget_state(config)).values.get("messages") or []
-        if any(isinstance(m, ToolMessage) for m in messages):
-            break
-        await asyncio.sleep(0.05)
-    else:
-        raise AssertionError("a.py never finished")
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    finished = False
+    try:
+        for _ in range(200):
+            messages = (await agent.aget_state(config)).values.get("messages") or []
+            if any(isinstance(m, ToolMessage) for m in messages):
+                finished = True
+                break
+            await asyncio.sleep(0.05)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert finished, "a.py never finished"
     assert (await agent.aget_state(config)).next
 
 
