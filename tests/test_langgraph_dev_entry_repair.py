@@ -156,8 +156,9 @@ def _clean():
         _GATE.pop("held").set()
 
 
+@pytest.mark.parametrize("at_head", [False, True], ids=["latest", "head-addressed"])
 async def test_next_run_keeps_finished_results_and_closes_the_rest(
-    saver, tmp_path, workspace
+    saver, tmp_path, workspace, at_head
 ):
     from EvoScientist.middleware.tool_history_repair import _INTERRUPTED_RESULT
     from EvoScientist.paths import SessionDirs
@@ -167,8 +168,17 @@ async def test_next_run_keeps_finished_results_and_closes_the_rest(
     RESOLVED_FOLDERS.set(SessionDirs(workspace))
     agent = _agent(saver)
     await _cut_mid_batch(agent, "t1")
+    # The WebUI's ``useStream`` sends the thread head's checkpoint with every
+    # message, and langgraph-api copies it into the run's ``configurable``.
+    pinned = {}
+    if at_head:
+        head = await agent.aget_state({"configurable": {"thread_id": "t1"}})
+        pinned = {
+            "checkpoint_ns": "",
+            "checkpoint_id": head.config["configurable"]["checkpoint_id"],
+        }
 
-    await _run(agent, _message("hello"), _run_config("t1", "run-2"))
+    await _run(agent, _message("hello"), _run_config("t1", "run-2", **pinned))
 
     seen = _REQUESTS[-1]
     assert [
@@ -210,7 +220,6 @@ async def test_next_run_keeps_finished_results_and_closes_the_rest(
     [
         pytest.param(None, {}, id="none-input"),
         pytest.param(Command(resume="x"), {}, id="command"),
-        pytest.param(_message("hello"), {"checkpoint_id": "c"}, id="checkpoint-id"),
         pytest.param(_message("hello"), {"checkpoint_ns": "sub"}, id="namespace"),
         pytest.param(_message("hello"), {"__pregel_task_id": "t"}, id="parent-task"),
         pytest.param(_message("hello"), {"__pregel_resuming": True}, id="resuming"),
@@ -230,6 +239,33 @@ async def test_no_repair_where_the_run_keeps_or_does_not_own_the_tasks(
     configurable = {"run_id": "run-2", **configurable}
     await _repair_before_run(agent, input, _run_config("t1", **configurable))
 
+    after = await agent.aget_state(config)
+    assert after.config == before.config
+    assert after.next == before.next
+
+
+async def test_run_addressed_to_an_earlier_checkpoint_forks_unrepaired(saver):
+    """Editing or regenerating an earlier message forks from its checkpoint."""
+    from EvoScientist.langgraph_dev.main_graph import _repair_before_run
+
+    agent = _agent(saver)
+    await _cut_mid_batch(agent, "t1")
+    config = {"configurable": {"thread_id": "t1"}}
+    before = await agent.aget_state(config)
+    earlier = [snap async for snap in agent.aget_state_history(config)][1]
+    assert earlier.config != before.config
+
+    repaired = await _repair_before_run(
+        agent,
+        _message("hello"),
+        _run_config(
+            "t1",
+            checkpoint_ns="",
+            checkpoint_id=earlier.config["configurable"]["checkpoint_id"],
+        ),
+    )
+
+    assert repaired is False
     after = await agent.aget_state(config)
     assert after.config == before.config
     assert after.next == before.next

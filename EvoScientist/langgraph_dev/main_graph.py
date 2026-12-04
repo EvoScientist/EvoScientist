@@ -23,7 +23,12 @@ from contextlib import aclosing
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig, ensure_config
-from langgraph._internal._constants import CONFIG_KEY_RESUMING, CONFIG_KEY_TASK_ID
+from langgraph._internal._constants import (
+    CONFIG_KEY_CHECKPOINT_ID,
+    CONFIG_KEY_CHECKPOINT_MAP,
+    CONFIG_KEY_RESUMING,
+    CONFIG_KEY_TASK_ID,
+)
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, PregelTask, StateSnapshot
@@ -173,16 +178,16 @@ def _entry_repair_config(input: Any, config: RunnableConfig) -> dict | None:
     """The config to repair the thread with before this run, ``None`` to skip.
 
     Only new input on the root graph replaces the latest checkpoint's tasks:
-    ``None`` and a ``Command`` resume them, an addressed ``checkpoint_id``
-    forks, and a nested run (a namespace, a parent task, a parent's resume
-    flag) is not the thread's own run.
+    ``None`` and a ``Command`` resume them, and a nested run (a namespace, a
+    parent task, a parent's resume flag) is not the thread's own run. The
+    repair config leaves out ``checkpoint_id``, so it reads the latest
+    checkpoint even when the run addresses one.
     """
     if input is None or isinstance(input, Command):
         return None
     configurable = config.get("configurable") or {}
     if (
         not configurable.get("thread_id")
-        or configurable.get("checkpoint_id")
         or configurable.get("checkpoint_ns")
         or CONFIG_KEY_TASK_ID in configurable
         or CONFIG_KEY_RESUMING in configurable
@@ -195,17 +200,22 @@ def _entry_repair_config(input: Any, config: RunnableConfig) -> dict | None:
     }
 
 
-async def _repair_before_run(graph: Any, input: Any, config: RunnableConfig) -> None:
+async def _repair_before_run(graph: Any, input: Any, config: RunnableConfig) -> bool:
     """Close out a thread an earlier run left mid-step, before new input.
 
     New input makes LangGraph drop the latest checkpoint's tasks, and with
     them the results of calls that had finished; a run stopped from the
     WebUI or cut by the server gateway leaves exactly that. Same repair as
     the in-process path. A failure is logged and the run goes on.
+
+    A run addressed to an earlier checkpoint forks and is left alone. A run
+    addressed to the latest one is repaired: the WebUI's ``useStream``
+    sends the thread head's ``checkpoint_id`` with every message. Returns
+    whether the head moved, so the run must drop the id it addressed.
     """
     repair_config = _entry_repair_config(input, config)
     if repair_config is None or not isinstance(graph.checkpointer, BaseCheckpointSaver):
-        return
+        return False
     try:
         snapshot = await graph.aget_state(repair_config)
     except Exception as exc:
@@ -214,13 +224,29 @@ async def _repair_before_run(graph: Any, input: Any, config: RunnableConfig) -> 
             repair_config["configurable"]["thread_id"],
             exc,
         )
-        return
-    run_id = config["configurable"].get("run_id")
-    if not _snapshot_needs_recovery(snapshot) or (
-        run_id is not None and (snapshot.metadata or {}).get("run_id") == run_id
+        return False
+    configurable = config["configurable"]
+    addressed = configurable.get(CONFIG_KEY_CHECKPOINT_ID)
+    head = (snapshot.config or {}).get("configurable", {}).get(CONFIG_KEY_CHECKPOINT_ID)
+    run_id = configurable.get("run_id")
+    if (
+        (addressed and addressed != head)
+        or not _snapshot_needs_recovery(snapshot)
+        or (run_id is not None and (snapshot.metadata or {}).get("run_id") == run_id)
     ):
-        return
+        return False
     await _recover_interrupted_graph_state(graph, repair_config, snapshot=snapshot)
+    return bool(addressed)
+
+
+def _without_checkpoint(config: RunnableConfig) -> RunnableConfig:
+    """``config`` addressed to the thread's latest checkpoint."""
+    configurable = {
+        key: value
+        for key, value in config["configurable"].items()
+        if key not in (CONFIG_KEY_CHECKPOINT_ID, CONFIG_KEY_CHECKPOINT_MAP)
+    }
+    return {**config, "configurable": configurable}
 
 
 class _EvoFilteredGraph(CompiledStateGraph):
@@ -267,7 +293,10 @@ class _EvoFilteredGraph(CompiledStateGraph):
 
     async def astream(self, input, config=None, **kw):
         # ``ensure_config`` adds a parent run's config, which marks a nested run.
-        await _repair_before_run(self, input, ensure_config(config))
+        ensured = ensure_config(config)
+        if await _repair_before_run(self, input, ensured):
+            # Left on the pre-repair checkpoint, the run would undo the repair.
+            config = _without_checkpoint(ensured)
         async with aclosing(super().astream(input, config, **kw)) as stream:
             async for chunk in stream:
                 yield chunk
