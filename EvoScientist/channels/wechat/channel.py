@@ -263,7 +263,7 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
             raise RuntimeError(err_msg)
 
         self._access_token = data["access_token"]
-        register_secret(self._access_token)
+        register_secret(self._access_token, slot=f"{self.name}:access_token")
         expire = data.get("expires_in", 7200)
         # Refresh 5 minutes before expiry
         self._token_expires = time.monotonic() + expire - 300

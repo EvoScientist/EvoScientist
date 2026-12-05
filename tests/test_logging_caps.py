@@ -176,6 +176,74 @@ def test_secret_registered_after_redaction_started_is_redacted():
     )
 
 
+def test_rotating_slot_keeps_current_and_previous_only():
+    """A reconnect loop must not grow the registry (a ticket every 5 s)."""
+    register_secret("fake-config-secret")
+    register_secret("fake-ticket-000000", slot="dingtalk:ticket")
+    register_secret("fake-ticket-000001", slot="dingtalk:ticket")
+    size = len(logging_caps._registry._values)
+
+    for i in range(2, 1000):
+        register_secret(f"fake-ticket-{i:06d}", slot="dingtalk:ticket")
+        redact_secrets("a log line")
+
+    assert len(logging_caps._registry._values) == size
+    assert redact_secrets("fake-ticket-000999 fake-ticket-000998") == "*** ***"
+    assert redact_secrets("fake-ticket-000997") == "fake-ticket-000997"
+    assert redact_secrets("fake-ticket-000000") == "fake-ticket-000000"
+    assert redact_secrets("fake-config-secret") == "***"
+
+
+def test_slots_rotate_independently():
+    register_secret("fake-dingtalk-token-1", slot="dingtalk:access_token")
+    register_secret("fake-feishu-token-01", slot="feishu:access_token")
+    register_secret("fake-feishu-token-02", slot="feishu:access_token")
+    register_secret("fake-feishu-token-03", slot="feishu:access_token")
+
+    assert redact_secrets("fake-dingtalk-token-1") == "***"
+    assert redact_secrets("fake-feishu-token-01") == "fake-feishu-token-01"
+
+
+def test_reregistering_current_slot_value_keeps_previous():
+    register_secret("fake-access-token-a", slot="wechat:access_token")
+    register_secret("fake-access-token-b", slot="wechat:access_token")
+    register_secret("fake-access-token-b", slot="wechat:access_token")
+
+    assert redact_secrets("fake-access-token-a fake-access-token-b") == "*** ***"
+
+
+def test_slot_value_that_is_also_configured_stays_after_rotation():
+    register_secret("fake-shared-secret-value")
+    register_secret("fake-shared-secret-value", slot="x:access_token")
+    register_secret("fake-next-token-value-1", slot="x:access_token")
+    register_secret("fake-next-token-value-2", slot="x:access_token")
+
+    assert redact_secrets("fake-shared-secret-value") == "***"
+
+
+@pytest.mark.parametrize(
+    "logged",
+    [
+        "tok%2fwith%3acolon-12345",
+        "tok%2Fwith%3acolon-12345",
+        "tok%2fwith%3Acolon-12345",
+        "tok\\/with:colon-12345",
+    ],
+    ids=["lowercase-escapes", "mixed-1", "mixed-2", "json-escaped-slash"],
+)
+def test_secret_is_redacted_in_lowercase_percent_and_json_forms(logged):
+    register_secret("tok/with:colon-12345")
+
+    assert redact_secrets(f"url={logged}&x=1") == "url=***&x=1"
+
+
+def test_percent_escape_case_folding_does_not_widen_other_characters():
+    register_secret("Tok/With-Upper-12345")
+
+    assert redact_secrets("tok/with-upper-12345") == "tok/with-upper-12345"
+    assert redact_secrets("Tok%2fWith-Upper-12345") == "***"
+
+
 def test_secret_containing_another_is_redacted_whole():
     register_secret("fake-token-abcdef")
     register_secret("fake-token-abcdef-0123456789")
@@ -202,7 +270,8 @@ def test_register_secret_ignores_non_strings_and_empty(value):
 
 def test_concurrent_registration_loses_no_secret():
     secrets = [f"fake-thread-secret-{i:04d}" for i in range(400)]
-    barrier = threading.Barrier(9)
+    tickets = [f"fake-rotating-ticket-{i:04d}" for i in range(300)]
+    barrier = threading.Barrier(10)
     errors: list[BaseException] = []
 
     def register(chunk: list[str]) -> None:
@@ -210,17 +279,23 @@ def test_concurrent_registration_loses_no_secret():
         for value in chunk:
             register_secret(value)
 
+    def rotate() -> None:
+        barrier.wait()
+        for ticket in tickets:
+            register_secret(ticket, slot="fake:ticket")
+
     def read() -> None:
         barrier.wait()
         try:
             for _ in range(200):
-                redact_secrets(" ".join(secrets[:50]))
+                redact_secrets(" ".join(secrets[:50] + tickets[:50]))
         except BaseException as e:  # surfaced by the assertion below
             errors.append(e)
 
     threads = [
         threading.Thread(target=register, args=(secrets[i::8],)) for i in range(8)
     ]
+    threads.append(threading.Thread(target=rotate))
     threads.append(threading.Thread(target=read))
     for t in threads:
         t.start()
@@ -230,6 +305,10 @@ def test_concurrent_registration_loses_no_secret():
     assert not errors
     assert not any(t.is_alive() for t in threads)
     assert redact_secrets(" ".join(secrets)) == " ".join(["***"] * len(secrets))
+    # Rotation retired every ticket but the last two, even though readers
+    # compiled patterns while it ran.
+    assert redact_secrets(" ".join(tickets[-2:])) == "*** ***"
+    assert redact_secrets(tickets[-3]) == tickets[-3]
 
 
 def test_proxy_password_is_registered_raw_and_decoded():

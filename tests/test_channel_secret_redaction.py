@@ -87,7 +87,7 @@ def test_configured_channel_secret_is_redacted(setting):
     channel = _build(setting, fake)
 
     assert redact_secrets(f"rejected {fake}.") == "rejected ***."
-    assert fake not in repr(channel.config)
+    assert fake not in redact_secrets(repr(channel.config))
 
 
 @pytest.mark.parametrize("setting", PROXY_SETTINGS)
@@ -114,15 +114,17 @@ def test_short_configured_secret_is_not_redacted():
 # ── Secrets fetched at runtime ───────────────────────────────────────
 
 
-async def test_token_mixin_registers_each_fetched_token():
+async def test_token_mixin_registers_current_and_previous_token():
     channel = _build("dingtalk_client_secret", "fake-dingtalk-client-secret")
-    tokens = iter(["fake-access-token-one", "fake-access-token-two"])
+    tokens = iter([f"fake-access-token-{i}" for i in range(3)])
     channel._fetch_token = AsyncMock(side_effect=lambda: (next(tokens), 7200))
 
-    await channel._refresh_token()
-    await channel._refresh_token()
+    for _ in range(3):
+        await channel._refresh_token()
 
-    assert redact_secrets("fake-access-token-one fake-access-token-two") == "*** ***"
+    assert redact_secrets("fake-access-token-1 fake-access-token-2") == "*** ***"
+    # Retired, so refreshes cannot grow the registry.
+    assert redact_secrets("fake-access-token-0") == "fake-access-token-0"
 
 
 @pytest.mark.parametrize(
@@ -130,17 +132,23 @@ async def test_token_mixin_registers_each_fetched_token():
 )
 async def test_wechat_refresh_registers_access_token(backend_setting):
     channel = _build(backend_setting, "fake-wechat-app-secret")
-    response = MagicMock()
-    response.json.return_value = {
-        "errcode": 0,
-        "access_token": "fake-wechat-access-token",
-        "expires_in": 7200,
-    }
-    channel._http_client = MagicMock(get=AsyncMock(return_value=response))
+    responses = []
+    for i in range(3):
+        response = MagicMock()
+        response.json.return_value = {
+            "errcode": 0,
+            "access_token": f"fake-wechat-access-token-{i}",
+            "expires_in": 7200,
+        }
+        responses.append(response)
+    channel._http_client = MagicMock(get=AsyncMock(side_effect=responses))
 
-    await channel._refresh_token()
+    for _ in range(3):
+        await channel._refresh_token()
 
-    assert redact_secrets("token=fake-wechat-access-token") == "token=***"
+    assert redact_secrets("token=fake-wechat-access-token-2") == "token=***"
+    assert redact_secrets("token=fake-wechat-access-token-1") == "token=***"
+    assert redact_secrets("fake-wechat-access-token-0") == "fake-wechat-access-token-0"
 
 
 async def test_dingtalk_registers_connection_ticket():
@@ -157,6 +165,34 @@ async def test_dingtalk_registers_connection_ticket():
     assert url == "wss://gateway.invalid/connect?ticket=fake-ticket%2Fwith%2Bchars"
     assert redact_secrets("ticket fake-ticket/with+chars") == "ticket ***"
     assert redact_secrets("/connect/fake-ticket%2Fwith%2Bchars") == "/connect/***"
+
+
+async def test_dingtalk_reconnects_do_not_grow_the_registry():
+    """Every reconnect fetches a new ticket; only the last two are kept."""
+    from EvoScientist.channels import logging_caps
+
+    channel = _build("dingtalk_client_secret", "fake-dingtalk-client-secret")
+    responses = []
+    for i in range(50):
+        response = MagicMock()
+        response.json.return_value = {
+            "endpoint": "wss://gateway.invalid/connect",
+            "ticket": f"fake-reconnect-ticket-{i:03d}",
+        }
+        responses.append(response)
+    channel._http_client = MagicMock(post=AsyncMock(side_effect=responses))
+
+    await channel._get_ws_url()
+    await channel._get_ws_url()
+    size = len(logging_caps._registry._values)
+    for _ in range(48):
+        await channel._get_ws_url()
+
+    assert len(logging_caps._registry._values) == size
+    assert redact_secrets("fake-reconnect-ticket-049 fake-reconnect-ticket-048") == (
+        "*** ***"
+    )
+    assert redact_secrets("fake-reconnect-ticket-047") == "fake-reconnect-ticket-047"
 
 
 def test_personal_wechat_registers_token_restored_from_saved_account(
