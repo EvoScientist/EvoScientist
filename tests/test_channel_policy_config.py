@@ -3,7 +3,10 @@
 import pytest
 
 from EvoScientist.channels.base import RawIncoming
+from EvoScientist.channels.bus.message_bus import MessageBus
 from EvoScientist.channels.channel_manager import (
+    ChannelManager,
+    SharedWebhookServer,
     _ensure_channels_registered,
     available_channels,
     create_channel,
@@ -76,6 +79,28 @@ async def test_pairing_dm_policy_stops_the_channel(name, extra, setting):
     assert senders < error.index(f"EvoSci config set {setting} allowlist")
     assert "no allowed senders admits everyone" in error
     assert "'open'" in error
+
+
+async def test_pairing_channel_publishes_no_shared_webhook_routes(
+    monkeypatch, tmp_path
+):
+    published = []
+
+    async def start(self, routes):
+        published.extend(path for _, path, _ in routes)
+
+    monkeypatch.setattr(SharedWebhookServer, "start", start)
+    manager = ChannelManager(MessageBus(), media_dir=tmp_path, shared_webhook_port=9000)
+    wechat = create_channel(
+        "wechat", EvoScientistConfig(wechat_backend="wechatmp", dm_policy="pairing")
+    )
+    manager.register(wechat)
+    manager.register(create_channel("feishu", EvoScientistConfig()))
+
+    await manager._setup_shared_webhook()
+
+    assert published == ["/webhook/event"]
+    assert not getattr(wechat, "_shared_webhook_server", None)
 
 
 def test_personal_wechat_keeps_its_own_dm_policy():

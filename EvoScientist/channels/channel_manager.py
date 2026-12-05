@@ -22,7 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .base import Channel, OutboundMessage
+from .base import Channel, ChannelError, OutboundMessage
 from .bus import MessageBus
 from .logging_caps import scrub_url_secrets
 from .middleware import OutboundMiddlewareBase
@@ -842,6 +842,11 @@ class ChannelManager:
         for name, channel in self._channels.items():
             routes_fn = getattr(channel, "_webhook_routes", None)
             if routes_fn is None:
+                continue
+            try:
+                channel._refuse_removed_dm_policy()
+            except ChannelError:
+                # run() refuses it; live routes would queue messages nothing reads.
                 continue
             routes = routes_fn()
             if not routes:
