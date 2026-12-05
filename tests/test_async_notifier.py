@@ -510,6 +510,63 @@ def test_serve_drops_or_marks_a_queued_exit(monkeypatch, status):
     assert gateway.updated_states == []
 
 
+def _serve_drain(gateway) -> None:
+    from EvoScientist.cli.commands import _serve_drain_notifications
+    from EvoScientist.gateway import RuntimeGateways
+    from EvoScientist.runtime import AsyncRuntime
+    from tests.fakes.serve import runtime_state
+
+    with AsyncRuntime(thread_name="test-notifier-busy") as runtime:
+        state = runtime_state(
+            runtime_gateways=RuntimeGateways(
+                thread_store=gateway.thread_store, graph_gateway=gateway
+            ),
+            async_runtime=runtime,
+        )
+        state.agent = None
+        _serve_drain_notifications(runtime_state=state, model=None, show_thinking=False)
+
+
+def test_serve_keeps_notifications_while_the_thread_is_busy(monkeypatch):
+    """A thread still busy with an earlier run would refuse the turn."""
+    gateway = FakeGraphGateway(
+        state_values={"bg_processes": {"p1": {"status": "running"}}}
+    )
+    gateway.idle = False
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    _queue_exit("tid")
+
+    _serve_drain(gateway)
+
+    assert gateway.requests == []
+    assert async_notifier.has_pending_notifications("tid")
+    drain_notifications()
+
+
+def test_serve_requeues_notifications_a_busy_thread_refused(monkeypatch):
+    """The thread turned busy between the check and the run's start."""
+    from EvoScientist.gateway import ThreadBusyError
+
+    def refuse(request):
+        async def events():
+            raise ThreadBusyError("busy")
+            yield  # pragma: no cover
+
+        return events()
+
+    gateway = FakeGraphGateway(
+        stream=refuse, state_values={"bg_processes": {"p1": {"status": "running"}}}
+    )
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    _queue_exit("tid")
+
+    _serve_drain(gateway)
+
+    assert len(gateway.requests) == 1
+    assert async_notifier.has_pending_notifications("tid")
+    drain_notifications()
+
+
 @pytest.mark.parametrize("record_status", ["running", "untracked", None, "offline"])
 @pytest.mark.parametrize("status", ["success", "error", "interrupted", "untracked"])
 async def test_consumer_carries_only_terminal_process_marks(

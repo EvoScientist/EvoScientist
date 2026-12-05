@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import errno
+import logging
 import os
 import posixpath
 import re
@@ -679,6 +680,13 @@ def abandoned_tool_messages(
     return results
 
 
+# How long a close at the end of a turn waits for the paused run to stop
+# working on the other tasks of its step: the server refuses state writes
+# while it runs. It is short because the close is best effort: a pause left
+# open is closed by the next new message, which waits longer.
+PAUSE_CLOSE_WAIT_SECONDS = 10.0
+
+
 async def close_parked_checkpoint(
     gateway,
     target,
@@ -697,10 +705,20 @@ async def close_parked_checkpoint(
     Finished sibling writes (``ask_user`` beside another tool) stay in
     history; unanswered calls get results worded for ``reason``. A rejecting
     resume is not used: that resumes the agent. Raises when the thread is not
-    left closed with every call answered.
+    left closed with every call answered, and raises ``ThreadBusyError``
+    when the paused run is still working after ``PAUSE_CLOSE_WAIT_SECONDS``.
     """
+    from .gateway.types import ThreadBusyError
     from .stream.events import _GatewayCheckpointOps, _recover_interrupted_graph_state
 
+    wait_seconds = PAUSE_CLOSE_WAIT_SECONDS
+    if not await gateway.wait_until_idle(target, thread_id, timeout=wait_seconds):
+        message = (
+            f"Thread {thread_id} still has a run in flight after "
+            f"{wait_seconds:g} s; its pause was not closed"
+        )
+        logging.getLogger(__name__).warning(message)
+        raise ThreadBusyError(message)
     ok = await _recover_interrupted_graph_state(
         _GatewayCheckpointOps(gateway, target, thread_id),
         {"configurable": {"thread_id": thread_id}},

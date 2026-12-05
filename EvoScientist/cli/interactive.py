@@ -1294,34 +1294,53 @@ def cmd_interactive(
                 """
                 from EvoScientist.cli.async_notifier import format_notification_lines
 
+                from ..gateway import ThreadBusyError
+
+                _notif_tid = target_thread_id or state["thread_id"]
+
+                def _requeue() -> None:
+                    for notification in notifs:
+                        async_notifier.enqueue_task_notification(notification)
+
+                # A thread still busy with an earlier run would refuse the
+                # turn: keep the notifications for a later poll.
+                if not await runtime_gateways.graph_gateway.wait_until_idle(
+                    GraphTarget(**state["dirs"].metadata()), _notif_tid, timeout=0
+                ):
+                    _requeue()
+                    return
                 for line_text, line_style in format_notification_lines(notifs):
                     console.print(line_text, style=line_style, markup=False)
                 meta = build_metadata(state["dirs"], model)
                 await _refresh_status_snapshot(text, reset_streaming_text=True)
                 ready_agent = await _await_agent_ready()
-                response = await run_streaming_async(
-                    ui_backend=state["ui_backend"],
-                    agent=ready_agent,
-                    message=text,
-                    bg_processes=bg_processes,
-                    # Falls back to live state["thread_id"] if no override is
-                    # passed (legacy / direct-call paths). Dedup reader has no
-                    # fallback and returns {} for a falsey id; the asymmetry
-                    # is intentional — we'd rather inject into the live thread
-                    # than drop the notification entirely.
-                    thread_id=target_thread_id or state["thread_id"],
-                    show_thinking=show_thinking,
-                    interactive=True,
-                    metadata=meta,
-                    configurable_extra=_run_configurable_extra(
-                        "followup", target_thread_id or state["thread_id"]
-                    ),
-                    on_stream_event=_handle_stream_status_event,
-                    status_footer_builder=_stream_status_footer,
-                    gateway=runtime_gateways.graph_gateway,
-                    runtime=async_runtime,
-                )
-                _notif_tid = target_thread_id or state["thread_id"]
+                try:
+                    response = await run_streaming_async(
+                        ui_backend=state["ui_backend"],
+                        agent=ready_agent,
+                        message=text,
+                        bg_processes=bg_processes,
+                        # Falls back to live state["thread_id"] if no override is
+                        # passed (legacy / direct-call paths). Dedup reader has no
+                        # fallback and returns {} for a falsey id; the asymmetry
+                        # is intentional — we'd rather inject into the live thread
+                        # than drop the notification entirely.
+                        thread_id=target_thread_id or state["thread_id"],
+                        show_thinking=show_thinking,
+                        interactive=True,
+                        metadata=meta,
+                        configurable_extra=_run_configurable_extra(
+                            "followup", target_thread_id or state["thread_id"]
+                        ),
+                        on_stream_event=_handle_stream_status_event,
+                        status_footer_builder=_stream_status_footer,
+                        gateway=runtime_gateways.graph_gateway,
+                        runtime=async_runtime,
+                    )
+                except ThreadBusyError:
+                    # The thread turned busy after the check.
+                    _requeue()
+                    return
                 if _ch_mod.publish_to_channel_origin(_notif_tid, response):
                     # Forwarded to a channel — print the same closing
                     # "Replied to" line a normal channel turn shows, so the

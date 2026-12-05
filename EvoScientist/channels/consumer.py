@@ -17,7 +17,13 @@ from contextlib import aclosing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from ..gateway import GraphGateway, GraphRunInput, GraphTarget, RunRequest
+from ..gateway import (
+    GraphGateway,
+    GraphRunInput,
+    GraphTarget,
+    RunRequest,
+    ThreadBusyError,
+)
 from ..paths import SessionDirs, Workspace
 from .base import Channel
 from .bus import MessageBus
@@ -39,6 +45,17 @@ if TYPE_CHECKING:
     from ..stream.display import ReceivedFiles
 
 logger = logging.getLogger(__name__)
+
+# A message that finds the conversation's thread busy with an earlier run is
+# sent again once the run ends, for at most this long.
+BUSY_THREAD_RETRY_SECONDS = 600.0
+BUSY_THREAD_WAIT_NOTICE = (
+    "An earlier task is still running in this conversation. "
+    "Your message will be sent when it finishes."
+)
+BUSY_THREAD_GAVE_UP_NOTICE = (
+    "The earlier task is still running. Please send your message again later."
+)
 
 T = TypeVar("T")
 
@@ -485,6 +502,17 @@ class InboundConsumer:
                     refeed, channel, thread_id, session_key
                 )
 
+    async def _reply(self, msg: InboundMessage, text: str) -> None:
+        """Send *text* to the chat *msg* came from."""
+        await self.bus.publish_outbound(
+            OutboundMessage(
+                channel=msg.channel,
+                chat_id=msg.chat_id,
+                content=text,
+                metadata=msg.metadata,
+            )
+        )
+
     async def _send_media(self, msg: InboundMessage, path: str) -> None:
         """Queue the media file at *path* for the chat *msg* came from."""
         await self.bus.publish_outbound(
@@ -839,6 +867,16 @@ class InboundConsumer:
                     metadata=msg.metadata,
                 )
             )
+
+        except ThreadBusyError:
+            # The thread is still busy with an earlier run; the message is
+            # sent again once it is idle, still under this chat's lock.
+            await self._reply(msg, BUSY_THREAD_WAIT_NOTICE)
+            if await self.graph_gateway.wait_until_idle(
+                self._target, thread_id, timeout=BUSY_THREAD_RETRY_SECONDS
+            ):
+                return msg
+            await self._reply(msg, BUSY_THREAD_GAVE_UP_NOTICE)
 
         except Exception as e:
             self._metrics.total_failures += 1
