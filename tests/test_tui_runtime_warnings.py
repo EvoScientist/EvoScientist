@@ -212,6 +212,22 @@ async def test_error_toast_hides_url_secrets(session):
         assert not any("ticket=t1" in m for m in messages)
 
 
+async def test_error_toast_hides_registered_secret(session):
+    from EvoScientist.channels.logging_caps import register_secret
+
+    register_secret("123456:FAKE-bot-token")
+    async with session() as (app, pilot):
+        log = logging.getLogger("telegram.ext")
+        try:
+            raise RuntimeError("The token `123456:FAKE-bot-token` was rejected")
+        except RuntimeError:
+            log.exception("Channel telegram error")
+        await pilot.pause()
+        messages = [n.message for n in app._notifications]
+        assert any("Channel telegram error" in m for m in messages)
+        assert not any("FAKE-bot-token" in m for m in messages)
+
+
 async def test_warning_memory_is_bounded(session):
     async with session() as (app, pilot):
         for i in range(257):

@@ -18,7 +18,7 @@ import logging
 import time
 from typing import Any
 
-from .logging_caps import scrub_url_secrets
+from .logging_caps import redact_secrets, register_secret
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +48,7 @@ class TokenMixin:
 
     async def _refresh_token(self) -> None:
         token, expire = await self._fetch_token()
+        register_secret(token)
         self._access_token = token
         self._token_expires = time.monotonic() + expire - 300
         logger.debug(
@@ -256,8 +257,7 @@ class WebSocketMixin:
             except Exception as e:
                 # A connect timeout quotes the request URL too.
                 logger.error(
-                    f"{getattr(self, 'name', '?')} WS error: "
-                    f"{scrub_url_secrets(str(e))}"
+                    f"{getattr(self, 'name', '?')} WS error: {redact_secrets(str(e))}"
                 )
 
             await self._ws_cleanup_heartbeat()

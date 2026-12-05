@@ -7,15 +7,15 @@ from datetime import datetime
 
 from ..base import Channel, ChannelError, RawIncoming
 from ..capabilities import SLACK as SLACK_CAPS
-from ..config import BaseChannelConfig
+from ..config import BaseChannelConfig, secret_field
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass
 class SlackConfig(BaseChannelConfig):
-    bot_token: str = ""
-    app_token: str = ""
+    bot_token: str = secret_field()
+    app_token: str = secret_field()
     text_chunk_limit: int = 4096
 
 

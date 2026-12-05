@@ -13,10 +13,18 @@ those URLs.
 Caps cannot reach ERROR records or tracebacks whose exception text quotes a
 URL, such as a connect timeout to a ticketed WebSocket URL. The root handlers
 therefore also scrub the userinfo and query of every URL they write.
+
+Secrets outside a URL's query or userinfo, such as a token in a Bot API path or
+echoed back in a library's exception text, are caught by value instead: the
+channels register the secrets they know with ``register_secret()``, and the
+root handlers replace every registered value they write.
 """
 
 import logging
+import os
 import re
+import threading
+from urllib.parse import quote, quote_plus, unquote, urlsplit
 
 # Logger name -> cap level. The cap sits above the level at which the logger
 # prints the credential-bearing URL, which keeps the URL out of the log.
@@ -57,8 +65,99 @@ def scrub_url_secrets(text: str) -> str:
     return _URL_QUERY_RE.sub(lambda m: m[1] + ("?***" if m[2] else ""), text)
 
 
+# Shorter values are left alone so a short secret cannot blank out ordinary
+# words. The same floor as ``_API_KEY_MIN_LEN`` in ``llm/errors.py``.
+SECRET_MIN_LEN = 12
+
+# Proxies read from the environment by httpx, aiohttp (trust_env) and the SDKs.
+PROXY_ENV_VARS = (
+    "https_proxy",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "HTTP_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+)
+
+
+class _SecretRegistry:
+    """Secret values to replace with ``***``, usable from any thread.
+
+    Writers replace the value set under the lock. The pattern is compiled on
+    the next ``redact()`` rather than on every ``add()``: compiling grows with
+    the number of values, so compiling per add would cost quadratic time when
+    many secrets are registered in a row. Readers check the compiled pattern
+    without the lock; swapping one reference is atomic, so a reader sees an
+    old (values, pattern) pair or the new one, never a half-built one.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._values: frozenset[str] = frozenset()
+        self._compiled: tuple[frozenset[str], re.Pattern[str] | None] = (
+            self._values,
+            None,
+        )
+
+    def add(self, value: str) -> None:
+        # A secret also reaches the logs inside URLs, percent-encoded.
+        forms = {value, quote(value), quote(value, safe=""), quote_plus(value)}
+        with self._lock:
+            if not forms <= self._values:
+                self._values = self._values | forms
+
+    def _pattern(self) -> re.Pattern[str] | None:
+        compiled_for, pattern = self._compiled
+        if compiled_for is self._values:
+            return pattern
+        with self._lock:
+            values = self._values
+            if self._compiled[0] is not values:
+                # Longest first, so a secret that contains another is replaced whole.
+                ordered = sorted(values, key=len, reverse=True)
+                self._compiled = (values, re.compile("|".join(map(re.escape, ordered))))
+            return self._compiled[1]
+
+    def redact(self, text: str) -> str:
+        pattern = self._pattern()
+        return text if pattern is None else pattern.sub("***", text)
+
+
+_registry = _SecretRegistry()
+
+
+def register_secret(value: object) -> None:
+    """Replace *value* with ``***`` in everything the root handlers write.
+
+    Values that are not strings or are shorter than ``SECRET_MIN_LEN`` are
+    ignored. The formatter reads the registry when it formats a record, so a
+    secret registered after logging is set up is still redacted.
+    """
+    if isinstance(value, str) and len(value) >= SECRET_MIN_LEN:
+        _registry.add(value)
+
+
+def register_proxy_secrets(proxy: str | None = None) -> None:
+    """Register the password of *proxy* and of the proxies in the environment."""
+    for url in (proxy, *(os.environ.get(name) for name in PROXY_ENV_VARS)):
+        if not url or not isinstance(url, str):
+            continue
+        try:
+            password = urlsplit(url).password
+        except ValueError:  # a malformed proxy URL must not stop the channel
+            continue
+        if password:
+            register_secret(password)
+            register_secret(unquote(password))
+
+
+def redact_secrets(text: str) -> str:
+    """*text* with registered secrets and URL credentials replaced by ``***``."""
+    return scrub_url_secrets(_registry.redact(text))
+
+
 class RedactingFormatter(logging.Formatter):
-    """Format with *inner*, then scrub URL secrets from the whole text.
+    """Format with *inner*, then redact secrets from the whole text.
 
     Working on the formatted string covers the message, its arguments and the
     traceback, including exception text that third-party libraries build.
@@ -73,11 +172,11 @@ class RedactingFormatter(logging.Formatter):
             text = self._inner.format(record)
         else:
             text = super().format(record)
-        return scrub_url_secrets(text)
+        return redact_secrets(text)
 
 
 def redact_root_handlers() -> None:
-    """Scrub URL secrets from everything the root logger's handlers write."""
+    """Redact secrets from everything the root logger's handlers write."""
     for handler in logging.getLogger().handlers:
         if not isinstance(handler.formatter, RedactingFormatter):
             handler.setFormatter(RedactingFormatter(handler.formatter))

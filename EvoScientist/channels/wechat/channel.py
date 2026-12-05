@@ -34,7 +34,8 @@ if TYPE_CHECKING:
 
 from ..base import Channel, ChannelError, RawIncoming
 from ..capabilities import WECHAT as WECHAT_CAPS
-from ..config import BaseChannelConfig
+from ..config import BaseChannelConfig, secret_field
+from ..logging_caps import register_secret
 from ..mixins import TokenMixin, WebhookMixin
 
 logger = logging.getLogger(__name__)
@@ -73,9 +74,9 @@ class WeComConfig(BaseChannelConfig):
 
     corp_id: str = ""
     agent_id: str = ""
-    secret: str = ""
-    token: str = ""
-    encoding_aes_key: str = ""
+    secret: str = secret_field()
+    token: str = secret_field()
+    encoding_aes_key: str = secret_field()
     webhook_port: int = 9001
 
 
@@ -84,9 +85,9 @@ class WeChatMPConfig(BaseChannelConfig):
     """Configuration for WeChat Official Account (公众号) backend."""
 
     app_id: str = ""
-    app_secret: str = ""
-    token: str = ""
-    encoding_aes_key: str = ""
+    app_secret: str = secret_field()
+    token: str = secret_field()
+    encoding_aes_key: str = secret_field()
     webhook_port: int = 9001
 
 
@@ -262,6 +263,7 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
             raise RuntimeError(err_msg)
 
         self._access_token = data["access_token"]
+        register_secret(self._access_token)
         expire = data.get("expires_in", 7200)
         # Refresh 5 minutes before expiry
         self._token_expires = time.monotonic() + expire - 300
