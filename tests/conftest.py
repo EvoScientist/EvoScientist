@@ -323,10 +323,11 @@ def _restore_logging_setup():
 def _fresh_secret_registry(monkeypatch):
     """Building a channel registers its secrets for the whole process; start
     each test with an empty registry so one test's fake tokens never redact
-    another test's output."""
-    from EvoScientist.channels import logging_caps
-
-    monkeypatch.setattr(logging_caps, "_registry", logging_caps._SecretRegistry())
+    another test's output. A test that never loaded the module has nothing
+    to reset."""
+    logging_caps = sys.modules.get("EvoScientist.channels.logging_caps")
+    if logging_caps is not None:
+        monkeypatch.setattr(logging_caps, "_registry", logging_caps._SecretRegistry())
 
 
 @pytest.fixture(autouse=True)

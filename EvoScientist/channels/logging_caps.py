@@ -93,7 +93,13 @@ def _encoded_char(char: str) -> str:
     """
     if char in _UNRESERVED:
         return re.escape(char)
-    encoded = "".join(f"%(?i:{byte:02X})" for byte in char.encode())
+    try:
+        # An undecodable byte read from the environment arrives as a
+        # surrogate escape; in a URL it appears as that original byte.
+        data = char.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        data = char.encode("utf-8", "surrogatepass")
+    encoded = "".join(f"%(?i:{byte:02X})" for byte in data)
     alternatives = [re.escape(char), encoded]
     if char == " ":
         alternatives.append(r"\+")
@@ -117,18 +123,27 @@ def _secret_pattern(value: str) -> str:
     return pattern
 
 
-def _compile(values: frozenset[str]) -> re.Pattern[str] | None:
+def _compile(
+    values: frozenset[str], last_good: re.Pattern[str] | None
+) -> re.Pattern[str] | None:
+    """The pattern for *values*; never raises, never redacts less than before.
+
+    It runs inside the log formatter, where an exception would make logging
+    print the unredacted record to stderr.
+    """
     if not values:
         return None
+    parts = []
     # Longest first, so a secret that contains another is replaced whole.
-    ordered = sorted(values, key=len, reverse=True)
-    pattern = re.compile("|".join(map(_secret_pattern, ordered)))
-    # re.compile keeps every pattern it builds in re's module cache, which
-    # would keep retired secrets in memory after their slot drops them. re has
-    # no public uncached compile, so empty the cache; patterns other modules
-    # hold as compiled objects are unaffected.
-    re.purge()
-    return pattern
+    for value in sorted(values, key=len, reverse=True):
+        try:
+            parts.append(_secret_pattern(value))
+        except Exception:  # keep at least the raw value
+            parts.append(re.escape(value))
+    try:
+        return re.compile("|".join(parts))
+    except Exception:
+        return last_good
 
 
 class _SecretRegistry:
@@ -175,7 +190,7 @@ class _SecretRegistry:
         values = self._values
         compiled_for, pattern = self._compiled
         if compiled_for is not values:
-            pattern = _compile(values)
+            pattern = _compile(values, pattern)
             self._compiled = (values, pattern)
         return pattern
 

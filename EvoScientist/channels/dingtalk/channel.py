@@ -111,10 +111,11 @@ class DingTalkChannel(Channel, WebSocketMixin, TokenMixin):
         )
         data = resp.json()
         endpoint, ticket = data.get("endpoint"), data.get("ticket")
+        # A new ticket on every reconnect: the slot keeps the registry bounded.
+        # Registered before the error below, which quotes the response.
+        register_secret(ticket, slot=self._secret_slot("ticket"))
         if not endpoint or not ticket:
             raise ChannelError(f"DingTalk gateway failed: {data}")
-        # A new ticket on every reconnect: the slot keeps the registry bounded.
-        register_secret(ticket, slot=self._secret_slot("ticket"))
         return f"{endpoint}?ticket={quote_plus(ticket)}"
 
     async def _on_ws_message(self, data) -> None:

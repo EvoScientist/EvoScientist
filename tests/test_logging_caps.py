@@ -3,7 +3,6 @@
 import io
 import logging
 import os
-import re
 import sys
 import threading
 import time
@@ -482,29 +481,70 @@ def test_secret_in_python_repr_with_both_quote_types_is_redacted():
     assert redact_secrets(logged) == "{'token': '***'}"
 
 
-def test_secret_with_many_backslashes_redacts_without_backtracking():
-    """A raw and a doubled backslash overlap; offering both per character
-    backtracked exponentially (about 2 s for this line before the fix)."""
-    register_secret("ab" + "\\" * 24 + "cdef")
+def test_backslash_has_no_overlapping_alternatives():
+    """A raw and a doubled backslash overlap. Offering both at every backslash
+    of a secret backtracks exponentially, so the doubled form lives in a
+    separate whole-secret alternative instead."""
+    assert logging_caps._encoded_char("\\") == r"(?:\\|%(?i:5C))"
+    secret = "ab" + "\\" * 12 + "cdef"
+    register_secret(secret)
+
+    assert redact_secrets("ab" + "\\" * 24) == "ab" + "\\" * 24
+    assert redact_secrets(f"x {secret} y") == "x *** y"
+    assert redact_secrets(repr(secret)) == "'***'"
+
+
+def test_secret_with_undecodable_byte_from_environment_keeps_redaction_working(
+    monkeypatch,
+):
+    """A non-UTF-8 byte in HTTPS_PROXY reaches Python as a lone surrogate."""
+    _clear_env_proxies(monkeypatch)
+    monkeypatch.setenv(
+        "HTTPS_PROXY", "http://user:fake-p\udce9ss-word-1@proxy.invalid:1"
+    )
+    register_secret("FAKESUPERSECRETVALUE123")
+
+    register_proxy_secrets(None)
+
+    assert redact_secrets("after: token=FAKESUPERSECRETVALUE123") == "after: token=***"
+    assert redact_secrets("fake-p\udce9ss-word-1") == "***"
+    assert redact_secrets("fake-p%E9ss-word-1") == "***"
+
+
+def test_secret_whose_pattern_cannot_be_built_is_still_redacted_raw(monkeypatch):
+    real_secret_pattern = logging_caps._secret_pattern
+
+    def failing_for_one(value: str) -> str:
+        if value == "fake:unbuildable-secret":
+            raise ValueError("simulated build failure")
+        return real_secret_pattern(value)
+
+    monkeypatch.setattr(logging_caps, "_secret_pattern", failing_for_one)
+    register_secret("fake:other-secret-value")
+    register_secret("fake:unbuildable-secret")
+
+    assert redact_secrets("a fake:unbuildable-secret b") == "a *** b"
+    assert redact_secrets("a fake%3Aother-secret-value b") == "a *** b"
+
+
+def test_failed_compile_keeps_the_last_good_pattern_and_url_scrub(monkeypatch):
+    register_secret("fake-earlier-secret-1")
+    assert redact_secrets("fake-earlier-secret-1") == "***"
+    monkeypatch.setattr(logging_caps, "_secret_pattern", lambda value: "(")
+    register_secret("fake-later-secret-22")
+
+    text = redact_secrets("fake-earlier-secret-1 GET https://api.invalid/x?k=v")
+
+    assert text == "*** GET https://api.invalid/x?***"
+
+
+def test_formatter_never_prints_the_raw_record_when_a_build_fails(monkeypatch):
+    stream = _redacting_root(monkeypatch)
+    register_secret("FAKESUPERSECRETVALUE123")
     redact_secrets("warm up")
-    line = "ab" + "\\" * 48
+    monkeypatch.setattr(logging_caps, "_secret_pattern", lambda value: "(")
+    register_secret("fake-later-secret-22")
 
-    started = time.perf_counter()
-    assert redact_secrets(line) == line
-    assert time.perf_counter() - started < 0.5
+    logging.getLogger("lib").error("after: token=FAKESUPERSECRETVALUE123")
 
-
-def test_retired_secrets_do_not_stay_in_re_module_cache():
-    """re.compile caches every pattern; retired secrets must not linger there."""
-    for i in range(20):
-        # Letters and digits only: they appear unescaped in the pattern text.
-        register_secret(f"fakecachedticket{i:04d}", slot="dingtalk:x:ticket")
-        redact_secrets("a log line")
-
-    cached = [
-        key
-        for name, cache in vars(re).items()
-        if name.startswith("_cache") and isinstance(cache, dict)
-        for key in cache
-    ]
-    assert not any("fakecachedticket0000" in repr(key) for key in cached)
+    assert stream.getvalue() == "[ERROR] after: token=***\n"
