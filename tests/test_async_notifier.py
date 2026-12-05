@@ -472,10 +472,35 @@ async def test_consume_notifications_no_op_when_queue_empty():
     assert called is False
 
 
-def _queue_exit(tid: str) -> None:
+def _queue_exits(tid: str, *, with_agent: bool) -> None:
     async_notifier.enqueue_bg_process_notification(
         task_id="p1", agent_name="demo", status="success", origin_cli_thread_id=tid
     )
+    if with_agent:
+        # The original task finished while queued, then was revised and finished again.
+        for run_id in ("original", "revision"):
+            async_notifier.enqueue_task_notification(
+                async_notifier.AsyncTaskNotification(
+                    "child",
+                    "writer",
+                    "success",
+                    "",
+                    origin_cli_thread_id=tid,
+                    run_id=run_id,
+                )
+            )
+
+
+def _notification_state(status):
+    return {
+        "bg_processes": {"p1": {"status": status}},
+        "async_tasks": {"child": {"run_id": "revision", "status": "running"}},
+    }
+
+
+def _assert_only_revision_delivered(request):
+    assert request.notified_async_runs == {"revision": "child"}
+    assert request.message.count('"task_id": "child"') == 1
 
 
 @pytest.mark.parametrize(
@@ -488,11 +513,9 @@ def test_serve_drops_or_marks_a_queued_exit(monkeypatch, status):
     from EvoScientist.runtime import AsyncRuntime
     from tests.fakes.serve import runtime_state
 
-    gateway = FakeGraphGateway(
-        state_values={"bg_processes": {"p1": {"status": status}}}
-    )
+    gateway = FakeGraphGateway(state_values=_notification_state(status))
     monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
-    _queue_exit("tid")
+    _queue_exits("tid", with_agent=status == "running")
     with AsyncRuntime(thread_name="test-notifier-dedup") as runtime:
         state = runtime_state(
             runtime_gateways=RuntimeGateways(
@@ -505,6 +528,8 @@ def test_serve_drops_or_marks_a_queued_exit(monkeypatch, status):
 
     if status in {"running", "untracked"}:
         assert gateway.requests[0].bg_processes == {"p1": {"status": "success"}}
+        if status == "running":
+            _assert_only_revision_delivered(gateway.requests[0])
     else:
         assert gateway.requests == []
     assert gateway.updated_states == []
@@ -630,19 +655,18 @@ async def test_tui_notification_turn_carries_the_mark(monkeypatch, workspace, st
 
     monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
     app = await capture_app(monkeypatch, workspace)
-    gateway = FakeGraphGateway(
-        state_values={"bg_processes": {"p1": {"status": status}}}
-    )
+    gateway = FakeGraphGateway(state_values=_notification_state(status))
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
         prepare_app(app, workspace, gateway)
-        _queue_exit(app._conversation_tid)
+        _queue_exits(app._conversation_tid, with_agent=status == "running")
         await app._consume_notifications_tui()
         if status == "running":
             await app._run_task
     if status == "running":
         [request] = gateway.requests
         assert request.bg_processes == {"p1": {"status": "success"}}
+        _assert_only_revision_delivered(request)
     else:
         assert gateway.requests == []
     assert gateway.updated_states == []
@@ -658,7 +682,7 @@ def test_rich_notification_turn_carries_the_mark(monkeypatch, workspace):
     from EvoScientist.paths import SessionDirs
 
     gateway = FakeGraphGateway(
-        state_values={"bg_processes": {"p1": {"status": "running"}}},
+        state_values=_notification_state("running"),
         generated_thread_ids=["tid"],
     )
 
@@ -695,11 +719,12 @@ def test_rich_notification_turn_carries_the_mark(monkeypatch, workspace):
         lambda: SimpleNamespace(model_name="test"),
     )
     monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
-    _queue_exit("tid")
+    _queue_exits("tid", with_agent=True)
     interactive.cmd_interactive(
         dirs=SessionDirs(workspace), config=EvoScientistConfig()
     )
     assert gateway.requests[0].bg_processes == {"p1": {"status": "success"}}
+    _assert_only_revision_delivered(gateway.requests[0])
 
 
 # ============================================================================
