@@ -2,6 +2,7 @@
 
 import io
 import logging
+import os
 import sys
 import threading
 from unittest.mock import MagicMock
@@ -11,7 +12,6 @@ import pytest
 
 from EvoScientist.channels import logging_caps
 from EvoScientist.channels.logging_caps import (
-    PROXY_ENV_VARS,
     SECRET_MIN_LEN,
     RedactingFormatter,
     redact_root_handlers,
@@ -237,6 +237,41 @@ def test_secret_is_redacted_in_lowercase_percent_and_json_forms(logged):
     assert redact_secrets(f"url={logged}&x=1") == "url=***&x=1"
 
 
+def test_secret_is_redacted_in_yarl_query_encoding():
+    """yarl (aiohttp) leaves ":", "/" and "@" raw in a query but escapes "+"."""
+    from yarl import URL
+
+    secret = "fake:secret/with+pl=us@x"
+    register_secret(secret)
+    url = str(URL("https://api.invalid/token").with_query({"client_secret": secret}))
+    body = url.split("?", 1)[1]
+    assert body == "client_secret=fake:secret/with%2Bpl%3Dus@x"
+
+    assert redact_secrets(f"POST body {body}") == "POST body client_secret=***"
+
+
+@pytest.mark.parametrize(
+    "logged",
+    [
+        "fake%3asecret/with%2Bpl=us%40x tail",
+        "fake:secret%2fwith+pl%3Dus@x tail",
+        "fake:secret\\/with+pl=us@x tail",
+    ],
+    ids=["mixed-escapes", "mixed-hex-case", "json-slash"],
+)
+def test_secret_is_redacted_in_mixed_encodings(logged):
+    register_secret("fake:secret/with+pl=us@x")
+
+    assert redact_secrets(logged) == "*** tail"
+
+
+def test_space_matches_plus_and_quotes_match_json_escapes():
+    register_secret('fake "quoted" pass\\word')
+
+    assert redact_secrets("fake+%22quoted%22+pass%5Cword") == "***"
+    assert redact_secrets('fake \\"quoted\\" pass\\\\word') == "***"
+
+
 def test_percent_escape_case_folding_does_not_widen_other_characters():
     register_secret("Tok/With-Upper-12345")
 
@@ -318,12 +353,17 @@ def test_proxy_password_is_registered_raw_and_decoded():
     assert redact_secrets("fake-proxy-pass@word") == "***"
 
 
-def test_proxy_password_from_environment_is_registered(monkeypatch):
-    for name in PROXY_ENV_VARS:
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv(
-        "HTTPS_PROXY", "http://user:fake-env-proxy-pass@proxy.invalid:3128"
-    )
+def _clear_env_proxies(monkeypatch) -> None:
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy"):
+            monkeypatch.delenv(name)
+
+
+@pytest.mark.parametrize("name", ["HTTPS_PROXY", "wss_proxy", "Socks_Proxy"])
+def test_proxy_password_from_environment_is_registered(monkeypatch, name):
+    """Any <scheme>_proxy in any case, as httpx and websockets read them."""
+    _clear_env_proxies(monkeypatch)
+    monkeypatch.setenv(name, "http://user:fake-env-proxy-pass@proxy.invalid:3128")
 
     register_proxy_secrets(None)
 
@@ -342,8 +382,7 @@ def test_proxy_password_from_environment_is_registered(monkeypatch):
     ids=["malformed", "no-password", "empty", "bytes", "mock-config-attr"],
 )
 def test_proxy_without_password_or_malformed_is_ignored(monkeypatch, proxy):
-    for name in PROXY_ENV_VARS:
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(logging_caps, "getproxies", dict)
 
     register_proxy_secrets(proxy)
 

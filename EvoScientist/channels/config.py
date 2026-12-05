@@ -21,9 +21,11 @@ from .logging_caps import register_proxy_secrets, register_secret
 def secret_field() -> Any:
     """A ``str`` config field that holds a credential.
 
-    ``Channel`` registers its value for log redaction when it is built.
+    ``Channel`` registers its value for log redaction when it is built. The
+    value is also left out of the config's ``repr``, which covers values too
+    short to redact (an email app password, a WeCom token).
     """
-    return field(default="", metadata={"secret": True})
+    return field(default="", repr=False, metadata={"secret": True})
 
 
 def register_config_secrets(config: Any) -> None:

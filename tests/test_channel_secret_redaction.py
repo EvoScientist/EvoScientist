@@ -5,13 +5,14 @@ object, through the channel's registered factory.
 """
 
 import dataclasses
+import os
 import re
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from EvoScientist.channels.channel_manager import available_channels, create_channel
-from EvoScientist.channels.logging_caps import PROXY_ENV_VARS, redact_secrets
+from EvoScientist.channels.logging_caps import redact_secrets
 from EvoScientist.config.settings import EvoScientistConfig
 
 CHANNELS = set(available_channels())
@@ -48,8 +49,9 @@ def _build(setting: str, value: str):
 
 @pytest.fixture(autouse=True)
 def _no_env_proxies(monkeypatch):
-    for name in PROXY_ENV_VARS:
-        monkeypatch.delenv(name, raising=False)
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy"):
+            monkeypatch.delenv(name)
 
 
 def test_settings_scan_finds_every_secret_the_issue_lists():
@@ -87,7 +89,7 @@ def test_configured_channel_secret_is_redacted(setting):
     channel = _build(setting, fake)
 
     assert redact_secrets(f"rejected {fake}.") == "rejected ***."
-    assert fake not in redact_secrets(repr(channel.config))
+    assert fake not in repr(channel.config)
 
 
 @pytest.mark.parametrize("setting", PROXY_SETTINGS)

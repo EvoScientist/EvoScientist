@@ -21,10 +21,11 @@ root handlers replace every registered value they write.
 """
 
 import logging
-import os
 import re
+import string
 import threading
-from urllib.parse import quote, quote_plus, unquote, urlsplit
+from urllib.parse import unquote, urlsplit
+from urllib.request import getproxies
 
 # Logger name -> cap level. The cap sits above the level at which the logger
 # prints the credential-bearing URL, which keeps the URL out of the log.
@@ -69,37 +70,37 @@ def scrub_url_secrets(text: str) -> str:
 # words. The same floor as ``_API_KEY_MIN_LEN`` in ``llm/errors.py``.
 SECRET_MIN_LEN = 12
 
-# Proxies read from the environment by httpx, aiohttp (trust_env) and the SDKs.
-PROXY_ENV_VARS = (
-    "https_proxy",
-    "HTTPS_PROXY",
-    "http_proxy",
-    "HTTP_PROXY",
-    "all_proxy",
-    "ALL_PROXY",
-)
-
-
 # A rotating secret keeps its current and previous value: a token that was
 # just replaced can still be valid and in flight.
 _SLOT_DEPTH = 2
 
-_PERCENT_ESCAPE = re.compile(r"(%[0-9A-F]{2})")
+# RFC 3986 unreserved characters: no URL encoder escapes them.
+_UNRESERVED = frozenset(string.ascii_letters + string.digits + "-._~")
+# How JSON encoders may escape a character, besides \uXXXX.
+_JSON_ESCAPES = {"/": r"\\/", '"': r"\\\"", "\\": r"\\\\"}
 
 
-def _forms(value: str) -> set[str]:
-    """*value* as it can reach the logs: raw, percent-encoded, JSON-escaped."""
-    forms = {value, quote(value), quote(value, safe=""), quote_plus(value)}
-    # Some JSON encoders write "/" as "\/".
-    return forms | {form.replace("/", "\\/") for form in forms if "/" in form}
+def _char_pattern(char: str) -> str:
+    """Match *char* raw or in any of the encodings a logged value can carry.
+
+    Encoders disagree on which reserved characters they escape and on the
+    case of the hex digits (``%2f``/``%2F``), so every reserved character
+    matches either itself or its percent-encoded UTF-8 bytes. One value can
+    then mix encodings, as yarl's query encoding does.
+    """
+    if char in _UNRESERVED:
+        return re.escape(char)
+    encoded = "".join(f"%(?i:{byte:02X})" for byte in char.encode())
+    alternatives = [re.escape(char), encoded]
+    if char == " ":
+        alternatives.append(r"\+")
+    if char in _JSON_ESCAPES:
+        alternatives.append(_JSON_ESCAPES[char])
+    return f"(?:{'|'.join(alternatives)})"
 
 
-def _form_pattern(form: str) -> str:
-    # Encoders differ on %2f vs %2F, so percent escapes match in either case.
-    return "".join(
-        f"%(?i:{part[1:]})" if _PERCENT_ESCAPE.fullmatch(part) else re.escape(part)
-        for part in _PERCENT_ESCAPE.split(form)
-    )
+def _secret_pattern(value: str) -> str:
+    return "".join(map(_char_pattern, value))
 
 
 class _SecretRegistry:
@@ -130,18 +131,16 @@ class _SecretRegistry:
     def add(self, value: str, slot: str | None = None) -> None:
         with self._lock:
             if slot is None:
-                forms = _forms(value)
-                if forms <= self._permanent:
+                if value in self._permanent:
                     return
-                self._permanent = self._permanent | forms
+                self._permanent = self._permanent | {value}
             else:
                 history = self._slots.get(slot, ())
                 if history[-1:] == (value,):
                     return
                 kept = tuple(v for v in history if v != value)
                 self._slots[slot] = (*kept, value)[-_SLOT_DEPTH:]
-            rotating = (_forms(v) for vs in self._slots.values() for v in vs)
-            self._values = self._permanent.union(*rotating)
+            self._values = self._permanent.union(*self._slots.values())
 
     def _pattern(self) -> re.Pattern[str] | None:
         compiled_for, pattern = self._compiled
@@ -152,7 +151,7 @@ class _SecretRegistry:
             if self._compiled[0] is not values:
                 # Longest first, so a secret that contains another is replaced whole.
                 ordered = sorted(values, key=len, reverse=True)
-                pattern = re.compile("|".join(map(_form_pattern, ordered)))
+                pattern = re.compile("|".join(map(_secret_pattern, ordered)))
                 self._compiled = (values, pattern)
             return self._compiled[1]
 
@@ -167,9 +166,11 @@ _registry = _SecretRegistry()
 def register_secret(value: object, *, slot: str | None = None) -> None:
     """Replace *value* with ``***`` in everything the root handlers write.
 
-    Values that are not strings or are shorter than ``SECRET_MIN_LEN`` are
-    ignored. The formatter reads the registry when it formats a record, so a
-    secret registered after logging is set up is still redacted.
+    The value is matched raw, percent-encoded in any mix of escapes and hex
+    case, with ``+`` for a space, and JSON-escaped. Values that are not
+    strings or are shorter than ``SECRET_MIN_LEN`` are ignored. The formatter
+    reads the registry when it formats a record, so a secret registered after
+    logging is set up is still redacted.
 
     Pass *slot* for a secret that rotates, such as an access token or a
     connection ticket: a new value in a slot retires all but the previous one.
@@ -179,8 +180,12 @@ def register_secret(value: object, *, slot: str | None = None) -> None:
 
 
 def register_proxy_secrets(proxy: str | None = None) -> None:
-    """Register the password of *proxy* and of the proxies in the environment."""
-    for url in (proxy, *(os.environ.get(name) for name in PROXY_ENV_VARS)):
+    """Register the password of *proxy* and of the proxies in the environment.
+
+    ``getproxies()`` is what httpx and websockets read: every ``<scheme>_proxy``
+    variable in any case, and the system settings on macOS and Windows.
+    """
+    for url in (proxy, *getproxies().values()):
         if not url or not isinstance(url, str):
             continue
         try:
