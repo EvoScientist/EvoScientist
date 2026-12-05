@@ -303,6 +303,9 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
     _ready_attrs: tuple[str, ...] = ()
     # The config.yaml key this channel's ``dm_policy`` comes from.
     _dm_policy_setting: str = "dm_policy"
+    # Config fields that identify the account, so that each account's
+    # rotating secrets get their own redaction slot.
+    _account_fields: tuple[str, ...] = ()
 
     def __init__(self, config, *, queue_maxsize: int = 1000):
         ChannelPlugin.__init__(self)
@@ -463,6 +466,13 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
                 )
             )
         return middlewares
+
+    def _secret_slot(self, kind: str) -> str:
+        """The ``register_secret`` slot for this account's *kind* of secret."""
+        account = ":".join(
+            str(getattr(self.config, field, "")) for field in self._account_fields
+        )
+        return f"{self.name}:{account}:{kind}"
 
     def is_debug_trace_enabled(self) -> bool:
         """Return whether extra per-message diagnostics should be emitted."""

@@ -3,8 +3,10 @@
 import io
 import logging
 import os
+import re
 import sys
 import threading
+import time
 from unittest.mock import MagicMock
 from urllib.parse import quote, quote_plus
 
@@ -387,3 +389,122 @@ def test_proxy_without_password_or_malformed_is_ignored(monkeypatch, proxy):
     register_proxy_secrets(proxy)
 
     assert logging_caps._registry._values == frozenset()
+
+
+class _YieldingSet(frozenset):
+    """Gives up the GIL in the middle of a registry update.
+
+    That is where an unlocked writer would read the old set, lose the CPU,
+    and then overwrite another thread's addition.
+    """
+
+    def __or__(self, other):
+        time.sleep(0.0001)
+        return _YieldingSet(frozenset.__or__(self, other))
+
+
+def test_concurrent_adds_are_serialised_by_the_lock(monkeypatch):
+    registry = logging_caps._SecretRegistry()
+    registry._permanent = _YieldingSet()
+    monkeypatch.setattr(logging_caps, "_registry", registry)
+    values = [f"fake-lock-secret-{i:04d}" for i in range(400)]
+    barrier = threading.Barrier(8)
+
+    def register(chunk: list[str]) -> None:
+        barrier.wait()
+        for value in chunk:
+            register_secret(value)
+
+    threads = [
+        threading.Thread(target=register, args=(values[i::8],)) for i in range(8)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert not any(t.is_alive() for t in threads)
+    assert set(values) <= registry._values
+
+
+def test_redaction_reentered_while_compiling_does_not_deadlock(monkeypatch):
+    """A finalizer that logs during a compile re-enters the formatter.
+
+    Garbage collection can run inside ``re.compile`` and call ``__del__`` of
+    an unclosed asyncio task or aiohttp session, which logs on the same
+    thread. That nested redaction must complete, not wait on the outer one.
+    """
+    register_secret("fake-config-secret-1")
+    redact_secrets("warm up")
+    real_secret_pattern = logging_caps._secret_pattern
+    nested: list[str] = []
+
+    def secret_pattern_with_finalizer(value: str) -> str:
+        if not nested:
+            nested.append("")
+            nested[0] = redact_secrets("Task was destroyed: fake-config-secret-1")
+        return real_secret_pattern(value)
+
+    monkeypatch.setattr(logging_caps, "_secret_pattern", secret_pattern_with_finalizer)
+    register_secret("fake-rotated-token-1", slot="x:access_token")
+    outer: list[str] = []
+    thread = threading.Thread(
+        target=lambda: outer.append(redact_secrets("fake-rotated-token-1")),
+        daemon=True,
+    )
+
+    thread.start()
+    thread.join(timeout=10)
+
+    assert not thread.is_alive(), "nested redaction deadlocked"
+    assert nested == ["Task was destroyed: ***"]
+    assert outer == ["***"]
+
+
+def test_scheme_less_proxy_password_is_registered(monkeypatch):
+    """httpx reads "user:pass@host:port" as an http:// proxy."""
+    _clear_env_proxies(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", "user:fake-pw-secret-123456@proxy.invalid:3128")
+
+    register_proxy_secrets(None)
+
+    assert redact_secrets("auth fake-pw-secret-123456") == "auth ***"
+
+
+def test_secret_in_python_repr_with_both_quote_types_is_redacted():
+    secret = "fake'quote\"and\\slash-secret"
+    register_secret(secret)
+
+    logged = repr({"token": secret})
+    assert "\\'" in logged
+    assert "\\\\" in logged
+
+    assert redact_secrets(logged) == "{'token': '***'}"
+
+
+def test_secret_with_many_backslashes_redacts_without_backtracking():
+    """A raw and a doubled backslash overlap; offering both per character
+    backtracked exponentially (about 2 s for this line before the fix)."""
+    register_secret("ab" + "\\" * 24 + "cdef")
+    redact_secrets("warm up")
+    line = "ab" + "\\" * 48
+
+    started = time.perf_counter()
+    assert redact_secrets(line) == line
+    assert time.perf_counter() - started < 0.5
+
+
+def test_retired_secrets_do_not_stay_in_re_module_cache():
+    """re.compile caches every pattern; retired secrets must not linger there."""
+    for i in range(20):
+        # Letters and digits only: they appear unescaped in the pattern text.
+        register_secret(f"fakecachedticket{i:04d}", slot="dingtalk:x:ticket")
+        redact_secrets("a log line")
+
+    cached = [
+        key
+        for name, cache in vars(re).items()
+        if name.startswith("_cache") and isinstance(cache, dict)
+        for key in cache
+    ]
+    assert not any("fakecachedticket0000" in repr(key) for key in cached)

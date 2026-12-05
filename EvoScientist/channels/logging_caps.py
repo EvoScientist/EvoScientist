@@ -76,17 +76,20 @@ _SLOT_DEPTH = 2
 
 # RFC 3986 unreserved characters: no URL encoder escapes them.
 _UNRESERVED = frozenset(string.ascii_letters + string.digits + "-._~")
-# How JSON encoders may escape a character, besides \uXXXX.
-_JSON_ESCAPES = {"/": r"\\/", '"': r"\\\"", "\\": r"\\\\"}
+# Inside a JSON string or a Python repr, a backslash is always doubled; a
+# quote or "/" may or may not carry a backslash, depending on the encoder.
+_STRING_ESCAPES = {"\\": r"\\\\", '"': r'\\?"', "'": r"\\?'", "/": r"\\?/"}
 
 
-def _char_pattern(char: str) -> str:
-    """Match *char* raw or in any of the encodings a logged value can carry.
+def _encoded_char(char: str) -> str:
+    """Match *char* raw, percent-encoded, or escaped inside a string literal.
 
     Encoders disagree on which reserved characters they escape and on the
     case of the hex digits (``%2f``/``%2F``), so every reserved character
     matches either itself or its percent-encoded UTF-8 bytes. One value can
-    then mix encodings, as yarl's query encoding does.
+    then mix encodings, as yarl's query encoding does. A quote or "/" may
+    also carry a JSON or repr backslash. The alternatives for one character
+    all start with different characters, so matching never backtracks badly.
     """
     if char in _UNRESERVED:
         return re.escape(char)
@@ -94,13 +97,38 @@ def _char_pattern(char: str) -> str:
     alternatives = [re.escape(char), encoded]
     if char == " ":
         alternatives.append(r"\+")
-    if char in _JSON_ESCAPES:
-        alternatives.append(_JSON_ESCAPES[char])
+    if char in "\"'/":
+        alternatives.append(r"\\" + re.escape(char))
     return f"(?:{'|'.join(alternatives)})"
 
 
 def _secret_pattern(value: str) -> str:
-    return "".join(map(_char_pattern, value))
+    """Match *value* URL-encoded, or escaped inside a JSON string or repr.
+
+    A string literal doubles a backslash. That form is a second, separate
+    alternative rather than one more choice per character: a raw backslash
+    and a doubled one overlap, and offering both at every backslash
+    backtracks exponentially.
+    """
+    pattern = "".join(map(_encoded_char, value))
+    if "\\" in value:
+        escaped = "".join(_STRING_ESCAPES.get(c) or re.escape(c) for c in value)
+        pattern = f"{pattern}|{escaped}"
+    return pattern
+
+
+def _compile(values: frozenset[str]) -> re.Pattern[str] | None:
+    if not values:
+        return None
+    # Longest first, so a secret that contains another is replaced whole.
+    ordered = sorted(values, key=len, reverse=True)
+    pattern = re.compile("|".join(map(_secret_pattern, ordered)))
+    # re.compile keeps every pattern it builds in re's module cache, which
+    # would keep retired secrets in memory after their slot drops them. re has
+    # no public uncached compile, so empty the cache; patterns other modules
+    # hold as compiled objects are unaffected.
+    re.purge()
+    return pattern
 
 
 class _SecretRegistry:
@@ -108,14 +136,15 @@ class _SecretRegistry:
 
     Values without a slot (configured credentials) are kept for the life of
     the process. Values registered under a slot (tokens and tickets that
-    rotate) replace older values in that slot, so the registry stays bounded
-    however often they rotate.
+    rotate) replace older values in that slot, so the number of values stays
+    bounded however often they rotate.
 
-    Writers replace the value set under the lock. The pattern is compiled on
-    the next ``redact()`` rather than on every ``add()``, so a burst of
-    registrations costs one compile. Readers check the compiled pattern
-    without the lock; swapping one reference is atomic, so a reader sees an
-    old (values, pattern) pair or the new one, never a half-built one.
+    Writers replace the value set under the lock and never log. Readers never
+    take the lock: a finalizer that logs while a pattern compiles re-enters
+    the formatter on the same thread, and must not wait on itself. A reader
+    compiles a new pattern when the values changed and stores it with the
+    values it was built from. A pair stored late, after a newer one, only
+    costs one more compile, since it no longer matches the current values.
     """
 
     def __init__(self) -> None:
@@ -143,17 +172,12 @@ class _SecretRegistry:
             self._values = self._permanent.union(*self._slots.values())
 
     def _pattern(self) -> re.Pattern[str] | None:
+        values = self._values
         compiled_for, pattern = self._compiled
-        if compiled_for is self._values:
-            return pattern
-        with self._lock:
-            values = self._values
-            if self._compiled[0] is not values:
-                # Longest first, so a secret that contains another is replaced whole.
-                ordered = sorted(values, key=len, reverse=True)
-                pattern = re.compile("|".join(map(_secret_pattern, ordered)))
-                self._compiled = (values, pattern)
-            return self._compiled[1]
+        if compiled_for is not values:
+            pattern = _compile(values)
+            self._compiled = (values, pattern)
+        return pattern
 
     def redact(self, text: str) -> str:
         pattern = self._pattern()
@@ -167,10 +191,11 @@ def register_secret(value: object, *, slot: str | None = None) -> None:
     """Replace *value* with ``***`` in everything the root handlers write.
 
     The value is matched raw, percent-encoded in any mix of escapes and hex
-    case, with ``+`` for a space, and JSON-escaped. Values that are not
-    strings or are shorter than ``SECRET_MIN_LEN`` are ignored. The formatter
-    reads the registry when it formats a record, so a secret registered after
-    logging is set up is still redacted.
+    case, with ``+`` for a space, and escaped inside a JSON string or a
+    Python repr. Values that are not strings or are shorter than
+    ``SECRET_MIN_LEN`` are ignored. The formatter reads the registry when it
+    formats a record, so a secret registered after logging is set up is
+    still redacted.
 
     Pass *slot* for a secret that rotates, such as an access token or a
     connection ticket: a new value in a slot retires all but the previous one.
@@ -188,6 +213,10 @@ def register_proxy_secrets(proxy: str | None = None) -> None:
     for url in (proxy, *getproxies().values()):
         if not url or not isinstance(url, str):
             continue
+        # httpx reads "user:pass@host:port" as an http:// proxy; urlsplit
+        # would take "user" for the scheme and find no password.
+        if "://" not in url:
+            url = f"http://{url}"
         try:
             password = urlsplit(url).password
         except ValueError:  # a malformed proxy URL must not stop the channel

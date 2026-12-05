@@ -36,6 +36,7 @@ class DingTalkChannel(Channel, WebSocketMixin, TokenMixin):
     capabilities = DINGTALK_CAPS
     name = "dingtalk"
     _ready_attrs = ("_http_client", "_access_token")
+    _account_fields = ("client_id",)
     _non_retryable_patterns = (
         *Channel._non_retryable_patterns,
         "invalidauthentication",
@@ -113,7 +114,7 @@ class DingTalkChannel(Channel, WebSocketMixin, TokenMixin):
         if not endpoint or not ticket:
             raise ChannelError(f"DingTalk gateway failed: {data}")
         # A new ticket on every reconnect: the slot keeps the registry bounded.
-        register_secret(ticket, slot=f"{self.name}:ticket")
+        register_secret(ticket, slot=self._secret_slot("ticket"))
         return f"{endpoint}?ticket={quote_plus(ticket)}"
 
     async def _on_ws_message(self, data) -> None:

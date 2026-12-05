@@ -197,6 +197,30 @@ async def test_dingtalk_reconnects_do_not_grow_the_registry():
     assert redact_secrets("fake-reconnect-ticket-047") == "fake-reconnect-ticket-047"
 
 
+async def test_two_accounts_rotate_their_tokens_in_separate_slots():
+    first = create_channel(
+        "dingtalk", EvoScientistConfig(dingtalk_client_id="fake-client-a")
+    )
+    second = create_channel(
+        "dingtalk", EvoScientistConfig(dingtalk_client_id="fake-client-b")
+    )
+    first_tokens = iter(["fake-first-account-token-0", "fake-first-account-token-1"])
+    second_tokens = iter([f"fake-second-account-token-{i}" for i in range(3)])
+    first._fetch_token = AsyncMock(side_effect=lambda: (next(first_tokens), 7200))
+    second._fetch_token = AsyncMock(side_effect=lambda: (next(second_tokens), 7200))
+
+    for _ in range(2):
+        await first._refresh_token()
+    for _ in range(3):
+        await second._refresh_token()
+
+    # The second account's refreshes do not retire the first account's tokens.
+    assert redact_secrets("fake-first-account-token-0") == "***"
+    assert redact_secrets("fake-second-account-token-0") == (
+        "fake-second-account-token-0"
+    )
+
+
 def test_personal_wechat_registers_token_restored_from_saved_account(
     monkeypatch, tmp_path
 ):

@@ -48,7 +48,7 @@ class TokenMixin:
 
     async def _refresh_token(self) -> None:
         token, expire = await self._fetch_token()
-        register_secret(token, slot=f"{getattr(self, 'name', '?')}:access_token")
+        register_secret(token, slot=self._secret_slot("access_token"))
         self._access_token = token
         self._token_expires = time.monotonic() + expire - 300
         logger.debug(

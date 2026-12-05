@@ -2665,6 +2665,33 @@ class TestStoredErrorsHideRegisteredSecrets:
             "401 Unauthorized: invalid token ***"
         )
 
+    async def test_account_stop_error_hides_registered_secret(self):
+        from EvoScientist.channels.logging_caps import register_secret
+
+        register_secret("fake-access-token-0000")
+        error = self._ERROR
+
+        class _FailingStopPlugin:
+            id = "stub"
+            config_adapter = None
+
+            async def start(self, _config, *, account_id):
+                pass
+
+            async def stop(self, *, account_id):
+                raise RuntimeError(error)
+
+        accounts = AccountManager()
+        accounts.register_plugin(_FailingStopPlugin())
+        await accounts.start_account("stub", "a1")
+        state = accounts._states["stub:a1"]
+        state.snapshot = SimpleNamespace(mark_disconnected=MagicMock())
+        with pytest.raises(RuntimeError):
+            await accounts.stop_account("stub", "a1")
+        assert state.error == "401 Unauthorized: invalid token ***"
+        snapshot_error = state.snapshot.mark_disconnected.call_args.kwargs["error"]
+        assert snapshot_error == state.error
+
     def test_outbound_failure_error_hides_registered_secret(self, tmp_path):
         from EvoScientist.channels.logging_caps import register_secret
 

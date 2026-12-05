@@ -107,6 +107,7 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
     name = "wechat"
     _typing_interval: float = 5.0  # WeChat has no typing API, but keep for interface
     _ready_attrs = ("_http_client", "_access_token")
+    _account_fields = ("corp_id", "agent_id", "app_id")
     _rate_limit_patterns = ("45009", "frequency", "freq")
     _rate_limit_delay = 2.0
     _mention_pattern = r"@\S+\s*"
@@ -263,7 +264,7 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
             raise RuntimeError(err_msg)
 
         self._access_token = data["access_token"]
-        register_secret(self._access_token, slot=f"{self.name}:access_token")
+        register_secret(self._access_token, slot=self._secret_slot("access_token"))
         expire = data.get("expires_in", 7200)
         # Refresh 5 minutes before expiry
         self._token_expires = time.monotonic() + expire - 300

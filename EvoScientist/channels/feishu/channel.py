@@ -256,6 +256,7 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
     name = "feishu"
     _ready_attrs = ("_http_client", "_access_token")
+    _account_fields = ("app_id",)
     _non_retryable_patterns = (
         *Channel._non_retryable_patterns,
         "app_access_token is empty",  # invalid credentials
