@@ -148,6 +148,7 @@ def build_shadow_graph(
         config=shadow_cfg(cfg),
         chat_model=chat_model,
         workspace=dirs.workspace,
+        for_shadow=True,
     )
 
 
