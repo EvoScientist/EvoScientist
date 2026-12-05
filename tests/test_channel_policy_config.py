@@ -35,6 +35,49 @@ def test_channel_uses_configured_mention_and_dm_policy(name, extra):
             assert mw.dm_policy == "open"
 
 
+_PERSONAL = {"wechat_backend": "personal"}
+
+
+@pytest.mark.parametrize(
+    ("name", "extra", "setting"),
+    [(name, {"dm_policy": "pairing"}, "dm_policy") for name in available_channels()]
+    + [
+        ("wechat", {"wechat_backend": "wechatmp", "dm_policy": "pairing"}, "dm_policy"),
+        (
+            "wechat",
+            {**_PERSONAL, "wechat_personal_dm_policy": "pairing"},
+            "wechat_personal_dm_policy",
+        ),
+        # Any spelling: read as allowlist with no allowed senders it would
+        # admit everyone.
+        ("telegram", {"dm_policy": " Pairing "}, "dm_policy"),
+        (
+            "wechat",
+            {**_PERSONAL, "wechat_personal_dm_policy": "Pairing"},
+            "wechat_personal_dm_policy",
+        ),
+    ],
+)
+async def test_pairing_dm_policy_stops_the_channel(name, extra, setting):
+    ch = create_channel(name, EvoScientistConfig(**extra))
+
+    async def start():
+        pytest.fail("a channel set to 'pairing' must not start")
+
+    ch.start = start
+    await ch.run()
+
+    assert ch._running is False
+    assert ch._startup_event.is_set()
+    assert ch._startup_error.startswith(f"{setting}: 'pairing' is no longer supported")
+    error = ch._startup_error
+    senders = error.index(f"EvoSci config set {name}_allowed_senders <id1,id2>")
+    # Senders first: switching to allowlist with none listed admits everyone.
+    assert senders < error.index(f"EvoSci config set {setting} allowlist")
+    assert "no allowed senders admits everyone" in error
+    assert "'open'" in error
+
+
 def test_personal_wechat_keeps_its_own_dm_policy():
     cfg = EvoScientistConfig(
         wechat_backend="personal",
