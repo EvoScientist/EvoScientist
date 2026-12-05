@@ -873,6 +873,22 @@ def parse_mcp_edit_args(tokens: list[str]) -> tuple[str, dict]:
 # =============================================================================
 
 
+# Type each known server field must have. Other keys are not read, so they
+# are not checked.
+_FIELD_TYPES: dict[str, type | tuple[type, ...]] = {
+    "transport": str,
+    "command": str,
+    "url": str,
+    "args": list,
+    "env": dict,
+    "headers": dict,
+    "tools": list,
+    "expose_to": (str, list),
+}
+# Fields whose empty (null) value is valid: all tools, no env, no headers.
+_NULLABLE_FIELDS = frozenset({"tools", "env", "headers"})
+
+
 def load_mcp_config() -> dict[str, Any]:
     """Load MCP configuration from user config.
 
@@ -892,7 +908,34 @@ def load_mcp_config() -> dict[str, Any]:
         logger.warning("Failed to load MCP config %s: %s", USER_MCP_CONFIG, exc)
         return {}
 
-    return _interpolate_value(data)
+    servers: dict[str, Any] = {}
+    for name, server in data.items():
+        if not isinstance(server, dict):
+            logger.warning(
+                "Skipping MCP server %r in %s: it has no settings",
+                name,
+                USER_MCP_CONFIG,
+            )
+            continue
+        problems = []
+        for key, expected in _FIELD_TYPES.items():
+            value = server.get(key)
+            if value is None:
+                if key in server and key not in _NULLABLE_FIELDS:
+                    problems.append(f"{key} has no value")
+            elif not isinstance(value, expected):
+                problems.append(f"{key} has the wrong type ({type(value).__name__})")
+        if problems:
+            logger.warning(
+                "Skipping MCP server %r in %s: %s",
+                name,
+                USER_MCP_CONFIG,
+                ", ".join(problems),
+            )
+            continue
+        servers[name] = server
+
+    return _interpolate_value(servers)
 
 
 _WINDOWS = os.name == "nt"
