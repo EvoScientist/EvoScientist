@@ -38,7 +38,7 @@ from .summarization import (
     _find_summarization_event_payload,
     _summarization_event_signature,
 )
-from .tool_results import _extract_command_tool_content, _extract_tool_content
+from .tool_results import _command_tool_message, _extract_tool_content
 from .tool_selection import _ToolSelectionSuppressor
 from .utils import DisplayLimits, cut_middle, tool_result_succeeded
 
@@ -1443,6 +1443,11 @@ class _V3EventProcessor:
                         output = ToolMessage.model_validate(output_map)
                     except ValidationError:
                         pass
+                # A tool that returns a ``Command`` carries its message in it,
+                # under the name of the tool that ran.
+                command_message = _command_tool_message(output, tool_call_id)
+                if command_message is not None:
+                    output = command_message.model_copy(update={"name": None})
                 status: str | None = None
                 artifact: object = None
                 if isinstance(output, ToolMessage):
@@ -1450,13 +1455,6 @@ class _V3EventProcessor:
                     raw_content, _ = _extract_tool_content(output)
                     status = output.status
                     artifact = output.artifact
-                elif isinstance(output, Command):
-                    command_content = _extract_command_tool_content(
-                        output, tool_call_id
-                    )
-                    raw_content = (
-                        command_content if command_content is not None else str(output)
-                    )
                 else:
                     raw_content = "" if output is None else str(output)
                 content = cut_middle(

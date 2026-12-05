@@ -2,6 +2,7 @@
 
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
+from pydantic import ValidationError
 
 from .v3_payloads import _as_raw_map
 
@@ -53,10 +54,23 @@ def _extract_tool_content(msg: ToolMessage) -> tuple[str, bool]:
     return str(content), False
 
 
-def _extract_command_tool_content(output: Command, tool_call_id: str) -> str | None:
+def _command_tool_message(output: object, tool_call_id: str) -> ToolMessage | None:
+    """The result of call *tool_call_id* in a tool's ``Command`` output.
+
+    Tools such as ``ask_user`` and ``task`` return a ``Command`` whose update
+    carries their ``ToolMessage``. The local path hands over the ``Command``;
+    the server path hands over its serialized form, with the message as a
+    dict.
+    """
     if not tool_call_id:
         return None
-    update = _as_raw_map(output.update)
+    if isinstance(output, Command):
+        update = _as_raw_map(output.update)
+    else:
+        output_map = _as_raw_map(output)
+        if output_map is None:
+            return None
+        update = _as_raw_map(output_map.get("update"))
     if update is None:
         return None
     messages = update.get("messages")
@@ -64,9 +78,13 @@ def _extract_command_tool_content(output: Command, tool_call_id: str) -> str | N
         return None
     for msg in messages:
         if not isinstance(msg, ToolMessage):
-            continue
-        if msg.tool_call_id != tool_call_id:
-            continue
-        content, _ = _extract_tool_content(msg)
-        return content
+            msg_map = _as_raw_map(msg)
+            if msg_map is None or msg_map.get("type") != "tool":
+                continue
+            try:
+                msg = ToolMessage.model_validate(msg_map)
+            except ValidationError:
+                continue
+        if msg.tool_call_id == tool_call_id:
+            return msg
     return None

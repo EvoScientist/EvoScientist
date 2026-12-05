@@ -19,7 +19,7 @@ from EvoScientist.stream.summarization import (
     _find_summarization_event_payload,
 )
 from EvoScientist.stream.tool_results import (
-    _extract_command_tool_content,
+    _command_tool_message,
     _extract_tool_content,
 )
 from tests.fakes.stream_v3 import (
@@ -172,7 +172,9 @@ class TestExtractToolContent:
             }
         )
 
-        assert _extract_command_tool_content(output, "target") == "[OK] Image displayed"
+        message = _command_tool_message(output, "target")
+        assert message is not None
+        assert _extract_tool_content(message) == ("[OK] Image displayed", True)
 
 
 # =============================================================================
@@ -690,6 +692,75 @@ class TestV3ProtocolStreaming:
         assert tool_result["content"] == "File content"
         assert tool_result["success"] is True
         assert tool_result["id"] == "tc1"
+
+    @pytest.mark.parametrize(
+        ("name", "message"),
+        [
+            ("ask_user", {"content": "Q: Which colour?\nA: red", "artifact": None}),
+            (
+                "task",
+                {"content": "PONG", "artifact": {"checkpoint_ns": "tools:954e1ef1"}},
+            ),
+        ],
+    )
+    async def test_a_command_result_from_the_server_shows_its_message(
+        self, name, message
+    ):
+        """The server hands a tool's ``Command`` over in its serialized form."""
+        output = {
+            "graph": None,
+            "update": {
+                "messages": [
+                    {
+                        "type": "tool",
+                        "name": None,
+                        "id": None,
+                        "tool_call_id": "tc1",
+                        "status": "success",
+                        "additional_kwargs": {},
+                        "response_metadata": {},
+                        **message,
+                    }
+                ]
+            },
+            "resume": None,
+            "goto": [],
+            # A field a later langgraph may add.
+            "later_field": None,
+        }
+        agent = FakeV3Agent([tool_started(name, {}), tool_finished(output)])
+
+        events = await collect_events(agent)
+
+        tool_result = next(e for e in events if e.get("type") == "tool_result")
+        assert tool_result["name"] == name
+        assert tool_result["content"] == message["content"]
+        assert tool_result["success"] is True
+
+    async def test_a_command_result_keeps_the_name_of_the_tool_that_ran(self):
+        output = Command(
+            update={
+                "messages": [
+                    ToolMessage(content="done", name="read_file", tool_call_id="tc1")
+                ]
+            }
+        )
+        agent = FakeV3Agent([tool_started("wrapper", {}), tool_finished(output)])
+
+        events = await collect_events(agent)
+
+        tool_result = next(e for e in events if e.get("type") == "tool_result")
+        assert tool_result["name"] == "wrapper"
+        assert tool_result["content"] == "done"
+
+    async def test_a_dict_result_that_is_not_a_command_is_shown_as_is(self):
+        output = {"update": "nightly", "status": "ok"}
+        agent = FakeV3Agent([tool_started("lookup", {}), tool_finished(output)])
+
+        events = await collect_events(agent)
+
+        tool_result = next(e for e in events if e.get("type") == "tool_result")
+        assert tool_result["content"] == str(output)
 
     async def test_a_tool_result_with_error_status_is_a_failure(self):
         """An MCP server's error result reaches the stream as a handled
