@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import threading
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
@@ -16,6 +17,39 @@ DEFAULT_LANGGRAPH_DEV_PORT = 6174
 # through ``_probe_host``, so both this and "0.0.0.0" yield the same client URL.
 DEFAULT_LANGGRAPH_DEV_HOST = "127.0.0.1"
 LANGGRAPH_DEV_AUTH_HEADERS = {"x-auth-scheme": "langsmith"}
+
+
+def _retrieve_future_exception(future: asyncio.Future[Any]) -> None:
+    if not future.cancelled():
+        future.exception()
+
+
+def _patch_langgraph_sdk_sse_ready_future() -> None:
+    """Keep a failed raw SSE open from logging again when its future is GC'd.
+
+    langgraph-sdk 0.4.14's ``AsyncThreadStream.events`` exposes only the
+    handle's event iterator, so its caller cannot await the handle's ``ready``
+    future. A failure before the response headers is already handled as the
+    end of the stream; retrieving it here only stops asyncio's "Future
+    exception was never retrieved" report at process exit.
+    """
+    from langgraph_sdk.stream.transport import ProtocolSseTransport
+
+    original = ProtocolSseTransport.open_event_stream
+    if getattr(original, "_evoscientist_retrieves_ready", False):
+        return
+
+    @functools.wraps(original)
+    def open_event_stream(self: Any, *args: Any, **kwargs: Any) -> Any:
+        handle = original(self, *args, **kwargs)
+        handle.ready.add_done_callback(_retrieve_future_exception)
+        return handle
+
+    open_event_stream._evoscientist_retrieves_ready = True  # type: ignore[attr-defined]
+    ProtocolSseTransport.open_event_stream = open_event_stream
+
+
+_patch_langgraph_sdk_sse_ready_future()
 
 
 def langgraph_dev_url(

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import gc
+
+import httpx
 import pytest
 
 from EvoScientist.langgraph_dev import sdk
@@ -76,6 +80,46 @@ def test_different_headers_get_separate_clients(monkeypatch):
     assert default_again is default
     assert len(built) == 2
     assert built[1][2] == {"x-auth-scheme": "other"}
+
+
+@pytest.mark.parametrize("failure", ["read_error", "error_status"])
+async def test_thread_stream_pre_headers_failure_leaves_no_unretrieved_future(
+    failure,
+):
+    """A raw ``stream.events`` SSE that fails before its headers must not log
+    "Future exception was never retrieved" when its hidden ready future is GC'd."""
+    from langgraph_sdk._async.http import HttpClient
+    from langgraph_sdk._async.threads import ThreadsClient
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if failure == "read_error":
+            raise httpx.ReadError("boom", request=request)
+        return httpx.Response(503, request=request)
+
+    loop = asyncio.get_running_loop()
+    loop_errors = []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: loop_errors.append(context))
+    raw = httpx.AsyncClient(
+        base_url="http://test",
+        transport=httpx.MockTransport(respond),
+    )
+    try:
+        threads = ThreadsClient(HttpClient(raw))
+        stream = threads.stream(None, assistant_id="agent")
+        async with stream:
+            events = stream.events
+            assert [event async for event in events] == []
+        del stream, events
+        gc.collect()
+        await asyncio.sleep(0)
+
+        assert "Future exception was never retrieved" not in [
+            context.get("message") for context in loop_errors
+        ]
+    finally:
+        loop.set_exception_handler(previous_handler)
+        await raw.aclose()
 
 
 # --- #880: one client, several event loops -----------------------------------
