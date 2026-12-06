@@ -1837,9 +1837,9 @@ class TestMiniMaxProvider:
         assert "minimax" not in _OPENAI_ROUTED_PROVIDERS
 
     def test_minimax_models_registered(self):
-        """MiniMax lists the two models its API serves."""
+        """MiniMax lists the three models its API serves."""
         model_names = {name for name, _ in get_models_for_provider("minimax")}
-        assert model_names == {"minimax-m3.1-flash", "minimax-m3"}
+        assert model_names == {"minimax-m4", "minimax-m3.1-flash", "minimax-m3"}
 
     def test_minimax_model_ids_correct(self):
         """MiniMax model IDs should match the official API model names."""
