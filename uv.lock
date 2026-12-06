@@ -1377,7 +1377,7 @@ requires-dist = [
     { name = "langchain-nvidia-ai-endpoints", specifier = ">=1.5.0" },
     { name = "langchain-ollama", specifier = ">=1.1.0" },
     { name = "langchain-openai", specifier = ">=1.8.5" },
-    { name = "langchain-openrouter", specifier = ">=0.2.9" },
+    { name = "langchain-openrouter", specifier = ">=0.3.0" },
     { name = "langchain-quickjs", specifier = ">=0.4.0" },
     { name = "langgraph-api", specifier = ">=0.13.3" },
     { name = "langgraph-checkpoint-sqlite", specifier = ">=3.0" },
@@ -1388,7 +1388,7 @@ requires-dist = [
     { name = "lazy-loader", specifier = ">=0.5" },
     { name = "markdownify", specifier = ">=1.2" },
     { name = "openai", specifier = ">=3.0,<3.38" },
-    { name = "openrouter", specifier = ">=0.10.8,<0.11.0" },
+    { name = "openrouter", specifier = ">=1.3.73" },
     { name = "packaging", specifier = ">=24.0" },
     { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=3.5.0" },
     { name = "prompt-toolkit", specifier = ">=3.0" },
@@ -3513,7 +3513,7 @@ wheels = [
 
 [[package]]
 name = "openrouter"
-version = "0.10.8"
+version = "1.3.251"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpcore" },
@@ -3521,9 +3521,9 @@ dependencies = [
     { name = "jsonpath-python" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/38/4c/1fed3f4cbcf0962d8117b54f1740696c98d0dc2e3d5c34459d46effe8a3b/openrouter-0.10.8.tar.gz", hash = "sha256:ac7f4cea1ec1c2a063b0ad9792a8f64dde68ed053279b6c42bee849a50afc47c", size = 340259, upload-time = "2026-06-28T15:33:38.067Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f0/bf/80a33745db3f61c4ea69411b4de2524b31574935600e763f71eb7456a284/openrouter-1.3.251.tar.gz", hash = "sha256:576786f29c20c700eedf44d45f300d884fe4957918832268d20acce667137cdf", size = 749737, upload-time = "2026-12-05T20:28:41.533Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/15/ae/76fc8ad57f6717e9231fbd7313e5623733d86f1a2149baa458772164f456/openrouter-0.10.8-py3-none-any.whl", hash = "sha256:ff9b3cd2f55a3f905d21f56517344da9f9556ffbd2cb9d31ddc388c4b930aab6", size = 748497, upload-time = "2026-06-28T15:33:36.627Z" },
+    { url = "https://files.pythonhosted.org/packages/30/73/6b2bd38bc1a4b8b985668096df8e11680610c1c0c1e9e9568dd11a610205/openrouter-1.3.251-py3-none-any.whl", hash = "sha256:9914e965e38b2616440055b7ef0f6097ff4bfc6f314c2abecc851166700d6a5f", size = 1609370, upload-time = "2026-12-05T20:28:40.027Z" },
 ]
 
 [[package]]
