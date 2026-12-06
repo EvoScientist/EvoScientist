@@ -2655,6 +2655,42 @@ async def test_read_back_stays_off_after_a_model_retry(quiet_poll):
         await _turn(gateway, "hi")
 
 
+async def test_unavailable_checkpoint_releases_discard_before_error(quiet_poll):
+    """A replayed retry rolls back live text before the unavailable-reply
+    error, so the frontend can discard the failed text instead of keeping it."""
+    run = [
+        _lifecycle("run-1", "running"),
+        _model_call("call-1", "start", "1-0"),
+        _text("failed draft", "1-1"),
+        _model_call("call-1", "end", "1-2", status="error"),
+        _model_call("call-2", "start", "1-3"),
+        _values(_THIS_RUN_DONE["messages"], "1-4"),
+        _lifecycle("run-1", "completed"),
+    ]
+    stream = FakeLangGraphThreadStream(THREAD_ID, events=run, live_limit=3)
+    gateway, threads = _gateway(stream, values=_EARLIER_STATE)
+    _start_after_another_run(stream, threads, input_checkpoint=None)
+    events: list[dict] = []
+
+    async def collect() -> None:
+        async with asyncio.timeout(GUARD_SECONDS):
+            async for event in gateway.stream_events(
+                RunRequest(message="hi", thread_id=THREAD_ID)
+            ):
+                events.append(event)
+
+    with pytest.raises(RuntimeError, match=_UNSHOWN):
+        await collect()
+
+    assert [event["type"] for event in events] == [
+        "text",
+        "model_output_discarded",
+        "error",
+    ]
+    assert events[0]["content"] == "failed draft"
+    assert events[1]["discarded"]["text_chars"] == len("failed draft")
+
+
 async def test_read_back_without_input_checkpoint_still_shows_streamed_answer(
     quiet_poll,
 ):

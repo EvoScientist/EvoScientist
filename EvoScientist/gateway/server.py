@@ -2227,8 +2227,11 @@ class LangGraphServerGateway:
                         and not emitted_interrupt
                     ):
                         # The baseline was unusable, so value snapshots could
-                        # not supply the reply. The live loop already marked
-                        # this finished run as ended; only the reply is missing.
+                        # not supply the reply. Release held rollback events
+                        # first so the frontend discards failed live text; the
+                        # live loop already marked this finished run as ended.
+                        for turn_event in released(recovered):
+                            yield turn_event
                         raise RuntimeError(unshown_error) from stream_error
                     # A failed run ends the turn with its error, not a result.
                     if not told_late and _root_lifecycle_phase(end_event) != "failed":
