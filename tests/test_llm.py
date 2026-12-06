@@ -431,13 +431,6 @@ class TestSlashModelIdFallback:
 # =============================================================================
 
 
-def _sdk_retry_supports_status_codes_override() -> bool:
-    """openrouter>=0.11 only; the 429 override degrades to a no-op below that."""
-    from openrouter.utils.retries import RetryConfig
-
-    return "status_codes_override" in getattr(RetryConfig, "__annotations__", {})
-
-
 class TestThirdPartyRouting:
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_atlascloud_routes_through_openai(self, mock_init, monkeypatch):
@@ -742,65 +735,75 @@ class TestThirdPartyRouting:
         extra_body = mock_init.call_args[1]["extra_body"]
         assert extra_body["thinking"] == {"type": "disabled"}
 
-    # --- OpenRouter upstream 429 retry ---
+    # --- OpenRouter upstream 429 ---
 
-    @pytest.mark.skipif(
-        not _sdk_retry_supports_status_codes_override(),
-        reason="openrouter<0.11 RetryConfig lacks status_codes_override; "
-        "the 429 override no-ops there by design (models.py hasattr guard)",
-    )
-    def test_openrouter_429_added_to_retryable_status_codes(self, monkeypatch):
-        """Upstream 429s must become retryable on the real SDK client.
+    def test_openrouter_429_left_to_the_retry_budget(self, monkeypatch):
+        """A 429 reaches the caller after one request, whatever its Retry-After,
+        so ModelRetryMiddleware applies the operator's wait budget."""
+        import time
 
-        The openrouter SDK hardcodes per-operation retryable statuses to
-        ["5XX"], so a launch-day "temporarily rate-limited upstream" 429
-        (Retry-After: 1) fails the run outright instead of being retried.
-        """
+        import httpx
+        from openrouter.errors import TooManyRequestsResponseError
+
         monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
-
         model = get_chat_model("moonshotai/kimi-k3", provider="openrouter")
+        calls = []
+        monkeypatch.setattr(
+            time, "sleep", lambda seconds: calls.append(("sleep", seconds))
+        )
 
-        retry_config = model.client.sdk_configuration.retry_config
-        assert retry_config.status_codes_override == ["429", "5XX"]
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append("request")
+            if len(calls) > 1:  # an SDK retry would succeed here
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "gen-1",
+                        "object": "chat.completion",
+                        "created": 1,
+                        "model": "moonshotai/kimi-k3",
+                        "system_fingerprint": "fp-test",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "ok"},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                    },
+                )
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "3600"},
+                json={"error": {"message": "Provider returned error", "code": 429}},
+            )
 
-    def test_openrouter_429_override_not_injected_when_retries_disabled(
-        self, monkeypatch
-    ):
-        """max_retries=0 leaves the SDK retry config UNSET — no 429 override.
+        model.client.sdk_configuration.client = httpx.Client(
+            transport=httpx.MockTransport(handler)
+        )
 
-        Note this only asserts our override is absent; the SDK still applies
-        its own per-operation default (backoff on 5XX) when the config is
-        UNSET, so retries as such are not fully disabled at the SDK level.
-        """
-        monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+        with pytest.raises(TooManyRequestsResponseError):
+            model.invoke("hi")
 
-        model = get_chat_model("x-ai/grok-4.3", provider="openrouter", max_retries=0)
+        assert calls == ["request"]
 
-        retry_config = model.client.sdk_configuration.retry_config
-        assert getattr(retry_config, "status_codes_override", None) is None
-
-    @pytest.mark.skipif(
-        not _sdk_retry_supports_status_codes_override(),
-        reason="openrouter<0.11 RetryConfig lacks status_codes_override; "
-        "the 429 override no-ops there by design (models.py hasattr guard)",
+    @pytest.mark.parametrize(
+        ("kwargs", "read_timeout"),
+        [({}, 600.0), ({"timeout": 30_000}, 30.0), ({"request_timeout": 30_000}, 30.0)],
     )
-    def test_openrouter_429_retried_on_the_wire(self, monkeypatch):
-        """End-to-end: a 429 with Retry-After is retried and the retry succeeds."""
+    def test_openrouter_request_timeout_on_the_wire(
+        self, monkeypatch, kwargs, read_timeout
+    ):
+        """Without a timeout the SDK falls back to httpx's 5 s, which a quiet
+        reasoning model outlasts; an explicit timeout still wins."""
         import httpx
 
         monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
-        model = get_chat_model("moonshotai/kimi-k3", provider="openrouter")
-
-        calls = {"n": 0}
+        model = get_chat_model("moonshotai/kimi-k3", provider="openrouter", **kwargs)
+        timeouts = []
 
         def handler(request: httpx.Request) -> httpx.Response:
-            calls["n"] += 1
-            if calls["n"] == 1:
-                return httpx.Response(
-                    429,
-                    headers={"Retry-After": "1"},
-                    json={"error": {"message": "Provider returned error", "code": 429}},
-                )
+            timeouts.append(request.extensions["timeout"])
             return httpx.Response(
                 200,
                 json={
@@ -822,11 +825,9 @@ class TestThirdPartyRouting:
         model.client.sdk_configuration.client = httpx.Client(
             transport=httpx.MockTransport(handler)
         )
+        model.invoke("hi")
 
-        result = model.invoke("hi")
-
-        assert calls["n"] == 2
-        assert result.content == "ok"
+        assert timeouts[0]["read"] == read_timeout
 
     # --- OpenRouter structured output vs mandatory reasoning ---
 
@@ -1836,9 +1837,9 @@ class TestMiniMaxProvider:
         assert "minimax" not in _OPENAI_ROUTED_PROVIDERS
 
     def test_minimax_models_registered(self):
-        """MiniMax lists the two models its API serves."""
+        """MiniMax lists the three models its API serves."""
         model_names = {name for name, _ in get_models_for_provider("minimax")}
-        assert model_names == {"minimax-m3.1-flash", "minimax-m3"}
+        assert model_names == {"minimax-m4", "minimax-m3.1-flash", "minimax-m3"}
 
     def test_minimax_model_ids_correct(self):
         """MiniMax model IDs should match the official API model names."""
