@@ -1104,6 +1104,50 @@ class TestStdioKillOnCancelPatch:
 
         assert terminated == [process]
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX shell and signals")
+    async def test_load_tools_deadline_during_kill_cleans_up_grandchild(self, tmp_path):
+        """The discovery deadline must not interrupt SIGTERM-to-SIGKILL cleanup."""
+        import shlex
+
+        import psutil
+
+        script = tmp_path / "stubborn_server.py"
+        script.write_text(
+            "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            + _STUBBORN_STDIO_SERVER,
+            encoding="utf-8",
+        )
+        pidfile = tmp_path / "server.pid"
+        command = shlex.join([sys.executable, str(script), "0", str(pidfile)])
+        config = {
+            "stubborn": {
+                "transport": "stdio",
+                "command": "sh",
+                # Keep sh as the parent even on shells that exec a final command.
+                "args": ["-c", command + "; wait"],
+            }
+        }
+
+        try:
+            result = await asyncio.wait_for(
+                mcp_client._load_tools(config, timeout=3), timeout=9
+            )
+
+            assert result == {"stubborn": []}
+            pid = int(pidfile.read_text(encoding="utf-8"))
+            try:
+                await asyncio.to_thread(psutil.Process(pid).wait, timeout=2)
+            except psutil.NoSuchProcess:
+                pass  # Already gone.
+            except psutil.TimeoutExpired:
+                pytest.fail(f"stdio grandchild {pid} is still running after the kill")
+        finally:
+            if pidfile.exists():
+                try:
+                    psutil.Process(int(pidfile.read_text(encoding="utf-8"))).kill()
+                except psutil.NoSuchProcess:
+                    pass  # Already gone.
+
     async def test_wait_that_finishes_does_not_kill(self, monkeypatch):
         class _Exits:
             async def wait(self):
