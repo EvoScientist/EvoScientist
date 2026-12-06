@@ -2551,8 +2551,8 @@ async def test_read_back_without_an_input_checkpoint_skips_value_snapshots(
     run's checkpoints were pruned, or the checkpoint cannot supply a messages
     list. The pre-run read is then the only baseline, and it predates the other
     run's answer, so the read-back's value snapshots are skipped. This run's
-    answer exists only in those snapshots, so the turn ends as a successful,
-    empty ``done``."""
+    answer exists only in those snapshots, so the completed replay reports the
+    same unavailable-reply error as the lifecycle-miss path."""
     run = [
         _lifecycle("run-1", "running"),
         _values(_THIS_RUN_DONE["messages"][:-1], "1-0"),
@@ -2572,11 +2572,12 @@ async def test_read_back_without_an_input_checkpoint_skips_value_snapshots(
 
         threads.get_history = unreadable_input_checkpoint
 
-    with caplog.at_level("WARNING", logger="EvoScientist.gateway.server"):
-        events = await _turn(gateway, "hi")
+    with (
+        caplog.at_level("WARNING", logger="EvoScientist.gateway.server"),
+        pytest.raises(RuntimeError, match=_UNSHOWN),
+    ):
+        await _turn(gateway, "hi")
 
-    assert _texts(events) == []
-    assert events[-1] == {"type": "done", "content": "", "response": ""}
     assert warning in caplog.text
     assert "value-message processing disabled for the read-back" in caplog.text
 
@@ -2618,9 +2619,42 @@ async def test_read_back_stays_off_after_a_model_retry(quiet_poll):
     gateway, threads = _gateway(stream, values=_EARLIER_STATE)
     _start_after_another_run(stream, threads, input_checkpoint=None)
 
+    with pytest.raises(RuntimeError, match=_UNSHOWN):
+        await _turn(gateway, "hi")
+
+
+async def test_read_back_without_input_checkpoint_still_shows_streamed_answer(
+    quiet_poll,
+):
+    """Only value snapshots are disabled: an answer carried by ordinary
+    message events is still shown and completes normally."""
+    stream = FakeLangGraphThreadStream(THREAD_ID, events=_TEXT_RUN, live_limit=0)
+    gateway, threads = _gateway(stream, values=_EARLIER_STATE)
+    _start_after_another_run(stream, threads, input_checkpoint=None)
+
     events = await _turn(gateway, "hi")
 
-    assert _texts(events) == []
+    assert _texts(events) == ["Hello", " world"]
+    assert events[-1]["response"] == "Hello world"
+
+
+async def test_completed_read_back_with_input_checkpoint_keeps_empty_response(
+    quiet_poll,
+):
+    """A reliable baseline leaves value messages enabled, so a run that
+    produced no text can still complete with an empty response."""
+    run = [
+        _lifecycle("run-1", "running"),
+        _lifecycle("run-1", "completed"),
+    ]
+    stream = FakeLangGraphThreadStream(THREAD_ID, events=run, live_limit=0)
+    gateway, threads = _gateway(stream, values=_EARLIER_STATE)
+    _start_after_another_run(
+        stream, threads, input_checkpoint={"values": _EARLIER_STATE}
+    )
+
+    events = await _turn(gateway, "hi")
+
     assert events[-1] == {"type": "done", "content": "", "response": ""}
 
 
