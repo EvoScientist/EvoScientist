@@ -132,6 +132,14 @@ class TestLoadMcpConfig:
                 "tools",
             ),
             ("newsrv:\n  transport: [stdio]\n  command: echo\n", "transport"),
+            (
+                "newsrv:\n  transport: stdio\n  command: echo\n  tools: [null]\n",
+                "tools",
+            ),
+            (
+                "newsrv:\n  transport: stdio\n  command: echo\n  expose_to: [{main: null}]\n",
+                "expose_to",
+            ),
         ],
     )
     def test_malformed_entry_skipped_others_load(

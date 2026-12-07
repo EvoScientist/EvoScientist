@@ -925,6 +925,10 @@ def load_mcp_config() -> dict[str, Any]:
                     problems.append(f"{key} has no value")
             elif not isinstance(value, expected):
                 problems.append(f"{key} has the wrong type ({type(value).__name__})")
+            elif key in ("tools", "expose_to") and not all(
+                isinstance(item, str) for item in value
+            ):
+                problems.append(f"{key} has a non-string item")
         if problems:
             logger.warning(
                 "Skipping MCP server %r in %s: %s",
