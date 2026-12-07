@@ -189,18 +189,6 @@ def _result(content: str, **kwargs) -> dict:
     return history_events(messages)[-1]
 
 
-def test_history_events_marks_a_rejected_call():
-    result = _result(
-        "User rejected the tool call for `execute` with id c1.",
-        additional_kwargs={
-            "lc_source": "hitl_interrupt_decision",
-            "lc_data": {"decision": "reject"},
-        },
-    )
-
-    assert result["ended"] == "rejected"
-
-
 @pytest.mark.parametrize(
     ("reason", "ended"),
     [("rejected", "rejected"), ("unanswered", None), ("round_limit", None)],

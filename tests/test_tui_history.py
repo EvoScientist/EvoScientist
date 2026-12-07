@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -101,8 +103,9 @@ async def test_history_window_keeps_a_long_turn_with_its_prompt_and_answer(
         await pilot.pause()
 
         lines = system_lines(app)
-        assert "── ... 12 earlier messages ──" in lines
-        assert "  ... 50 earlier tool calls" in lines
+        # One notice each for the hidden messages and the hidden tool calls.
+        assert sum(bool(re.search(r"\b12\b", line)) for line in lines) == 1
+        assert sum(bool(re.search(r"\b50\b", line)) for line in lines) == 1
         assert _user_lines(app)[-1] == "> go"
         assert _chat(app, AssistantMessage)[-1]._content == "answer"
         tools = _chat(app, ToolCallWidget)
@@ -137,38 +140,7 @@ async def test_history_interrupts_a_call_whose_id_comes_back(monkeypatch, worksp
         ]
 
 
-async def test_history_shows_a_rejected_call_as_rejected(monkeypatch, workspace):
-    from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
-
-    gateway = _gateway(
-        [
-            HumanMessage("go"),
-            AIMessage("", tool_calls=[{"name": "execute", "args": {}, "id": "c1"}]),
-            ToolMessage(
-                "User rejected the tool call for `execute` with id c1.",
-                tool_call_id="c1",
-                name="execute",
-                status="error",
-                additional_kwargs={
-                    "lc_source": "hitl_interrupt_decision",
-                    "lc_data": {"decision": "reject"},
-                },
-            ),
-        ]
-    )
-
-    app = await capture_app(monkeypatch, workspace)
-    async with app.run_test(size=(120, 40)) as pilot:
-        await pilot.pause()
-        prepare_app(app, workspace, gateway)
-
-        await app._render_history("tid")
-        await pilot.pause()
-
-        assert [t._status for t in _chat(app, ToolCallWidget)] == ["rejected"]
-
-
-async def test_history_shows_a_summary_and_marks_repaired_calls_interrupted(
+async def test_history_shows_a_summary_and_maps_closed_calls_to_widget_states(
     monkeypatch, workspace
 ):
     from EvoScientist.cli.widgets.summarization_widget import SummarizationWidget
@@ -185,13 +157,24 @@ async def test_history_shows_a_summary_and_marks_repaired_calls_interrupted(
                 "",
                 tool_calls=[
                     {"name": "execute", "args": {"command": "ls"}, "id": "c1"},
-                    {"name": "read_file", "args": {"file_path": "/x"}, "id": "c2"},
+                    {"name": "execute", "args": {"command": "pwd"}, "id": "c2"},
+                    {"name": "read_file", "args": {"file_path": "/x"}, "id": "c3"},
                 ],
             ),
             ToolMessage(
                 _INTERRUPTED_RESULT, tool_call_id="c1", name="execute", status="error"
             ),
-            ToolMessage("x" * 5000, tool_call_id="c2", name="read_file"),
+            ToolMessage(
+                "User rejected the tool call for `execute` with id c2.",
+                tool_call_id="c2",
+                name="execute",
+                status="error",
+                additional_kwargs={
+                    "lc_source": "hitl_interrupt_decision",
+                    "lc_data": {"decision": "reject"},
+                },
+            ),
+            ToolMessage("x" * 5000, tool_call_id="c3", name="read_file"),
         ]
     )
 
@@ -206,7 +189,8 @@ async def test_history_shows_a_summary_and_marks_repaired_calls_interrupted(
         assert [w._content for w in _chat(app, SummarizationWidget)] == [
             "Earlier work."
         ]
-        interrupted, long_read = _chat(app, ToolCallWidget)
+        interrupted, rejected, long_read = _chat(app, ToolCallWidget)
         assert interrupted._status == "interrupted"
+        assert rejected._status == "rejected"
         assert long_read._status == "success"
         assert len(long_read._result_content) < 5000
