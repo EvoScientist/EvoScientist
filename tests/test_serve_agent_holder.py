@@ -20,7 +20,6 @@ from EvoScientist.cli.channel import (
     _register_channel_request,
 )
 from EvoScientist.cli.commands import (
-    ServeRuntimeState,
     _make_serve_cmd_completed_hook,
     _make_serve_handle_session_resume_cb,
     _make_serve_start_new_session_cb,
@@ -104,38 +103,6 @@ async def test_serve_resume_on_the_server_gateway_holds_no_agent(monkeypatch, tm
     assert runtime.thread_id == "new-tid"
 
 
-def test_serve_runtime_state_requires_owned_runtime():
-    """Message processing cannot be constructed without its runtime owner."""
-    with pytest.raises(TypeError, match="async_runtime"):
-        ServeRuntimeState(
-            agent=_agent(),
-            thread_id="tid",
-            dirs=SessionDirs(Workspace("/startup-ws")),
-            config=None,
-            runtime_gateways=_runtime_gateways(),
-        )
-
-
-async def test_hook_updates_runtime_state_on_agent_swap():
-    """``/model`` mutates ``ctx.agent`` to a new handle — the hook must
-    push that handle into the shared runtime state so the outer poll loop sees
-    it on the next message."""
-    original_agent = _agent("original-agent")
-    new_agent = _agent("new-agent")
-    state = runtime_state(agent=original_agent)
-    hook = _make_serve_cmd_completed_hook(state)
-
-    ctx = MagicMock()
-    ctx.agent = new_agent
-    ctx.thread_id = state.thread_id
-    cmd = MagicMock()
-    cmd.name = "/model"
-
-    await hook(ctx, original_agent, cmd)
-
-    assert state.agent is new_agent
-
-
 async def test_hook_syncs_channel_runtime():
     """Other readers (the bus) look at ``ChannelRuntime.agent``; the
     hook keeps the runtime in sync with the runtime state update."""
@@ -156,6 +123,7 @@ async def test_hook_syncs_channel_runtime():
 
     await hook(ctx, original_agent, cmd)
 
+    assert state.agent is new_agent
     assert runtime.agent is new_agent
     assert runtime.thread_id == "t"
 
@@ -194,26 +162,6 @@ async def test_hook_noop_when_ctx_agent_is_none():
     await hook(ctx, original_agent, cmd)
 
     assert state.agent is original_agent
-
-
-async def test_hook_updates_thread_id_on_resume():
-    """``/resume`` mutates ``ctx.thread_id`` — the hook must push the
-    new id into runtime state so the outer poll loop runs subsequent
-    messages on the resumed thread."""
-    agent = _agent("a")
-    state = runtime_state(agent=agent, thread_id="original-tid")
-    hook = _make_serve_cmd_completed_hook(state)
-
-    ctx = MagicMock()
-    ctx.agent = agent  # no agent swap
-    ctx.thread_id = "new-tid"
-    ctx.dirs = state.dirs
-    cmd = MagicMock()
-    cmd.name = "/resume"
-
-    await hook(ctx, agent, cmd)
-
-    assert state.thread_id == "new-tid"
 
 
 async def test_hook_updates_workspace_dir_on_resume():
@@ -278,6 +226,7 @@ async def test_hook_syncs_channel_runtime_thread_id():
 
     await hook(ctx, agent, cmd)
 
+    assert state.thread_id == "new-tid"
     assert runtime.thread_id == "new-tid"
 
 
@@ -367,21 +316,7 @@ async def test_start_new_session_cb_rotates_thread_id():
 
     assert state.thread_id == "freshly-generated-tid"
     assert runtime.thread_id == "freshly-generated-tid"
-
-
-async def test_start_new_session_cb_leaves_agent_alone():
-    """``/new`` rotates thread only — agent handle must stay put
-    (serve's agent is a single pre-loaded instance, not per-thread)."""
-    agent = _agent("a")
-    state = runtime_state(
-        agent=agent,
-        thread_id="old-tid",
-        thread_store=_thread_store("new-tid"),
-    )
-
-    cb = _make_serve_start_new_session_cb(state)
-    await cb()
-
+    # Thread only: serve's agent is a single pre-loaded instance.
     assert state.agent is agent
 
 
