@@ -11,6 +11,17 @@ class TestStreamEventEmitter:
         assert ev.data["content"] == "deep thought"
         assert ev.data["id"] == 1
 
+    def test_user_message_carries_a_label_only_when_harness_added(self):
+        assert StreamEventEmitter.user_message("hi").data == {
+            "type": "user_message",
+            "content": "hi",
+        }
+        assert StreamEventEmitter.user_message("", label="skill: a").data == {
+            "type": "user_message",
+            "content": "",
+            "label": "skill: a",
+        }
+
     def test_text(self):
         ev = StreamEventEmitter.text("hello")
         assert ev.type == "text"

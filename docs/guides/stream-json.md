@@ -51,6 +51,14 @@ EvoSci -p "Summarize the attention mechanism into notes.md" \
 - **`discarded` on retry/fallback events:** Object `{text_chars, thinking_chars, tool_call_ids}` telling UIs what streamed output from the failed attempt to roll back. On `model_retry`, `subagent` and `instance_id` are empty for the main agent; otherwise `subagent` is the sub-agent's name, or `rubric_grader` for the grader.
 - **`done.last_pass_response`:** Present once a `--rubric` run has been graded (absent when it stopped before any grading pass)—contains only the text written after the final revision feedback, empty when that pass wrote none (while `response` concatenates all passes separated by blank lines).
 
+### History Replay
+
+A frontend that restores a conversation replays the thread's stored messages as these same events, in order: `thinking`, `text`, `tool_call`, `tool_result`, `file_change` and `summarization`. Sub-agent work is not stored, so a `task` call replays as its call and final result. A replayed `tool_result` for a call that did not run to its end carries `ended`: `rejected` (refused at an approval) or `interrupted` (closed after a stopped or failed run). Replay adds one event a `stream-json` run never emits:
+
+| `type` | Fields | Meaning |
+|---|---|---|
+| `user_message` | `content`, `label` *(harness-added)* | A stored user message. One the harness added (a pinned skill, rubric feedback) has empty `content` and a short `label` instead |
+
 ## Example Transcript
 
 ```jsonl

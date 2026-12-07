@@ -1,0 +1,212 @@
+"""The TUI's restored conversation history, rendered through the real app."""
+
+from __future__ import annotations
+
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+pytest.importorskip("textual")
+
+from tests.fakes.tui import (
+    capture_app,
+    isolated_skills,  # noqa: F401  (autouse fixture)
+    prepare_app,
+    system_lines,
+)
+
+
+def _gateway(messages):
+    from tests.fakes.common import FakeGraphGateway, FakeThreadStore
+
+    return FakeGraphGateway(events=[], thread_store=FakeThreadStore(messages=messages))
+
+
+def _user_lines(app) -> list[str]:
+    from EvoScientist.cli.widgets.user_message import UserMessage
+
+    return [str(w.render()) for w in _chat(app, UserMessage)]
+
+
+def _chat(app, widget_type) -> list:
+    return [w for w in app.query_one("#chat").children if isinstance(w, widget_type)]
+
+
+async def test_history_shows_tool_calls_with_their_results(monkeypatch, workspace):
+    from EvoScientist.cli.widgets.assistant_message import AssistantMessage
+    from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
+
+    gateway = _gateway(
+        [
+            HumanMessage("list and read"),
+            AIMessage(
+                "Looking.",
+                tool_calls=[
+                    {"name": "execute", "args": {"command": "ls"}, "id": "c1"},
+                    {"name": "read_file", "args": {"file_path": "/x"}, "id": "c2"},
+                    {"name": "execute", "args": {"command": "pwd"}, "id": "c3"},
+                ],
+            ),
+            ToolMessage("a.txt", tool_call_id="c1", name="execute"),
+            ToolMessage(
+                "Error: missing", tool_call_id="c2", name="read_file", status="error"
+            ),
+            AIMessage("Done."),
+        ]
+    )
+
+    app = await capture_app(monkeypatch, workspace)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        prepare_app(app, workspace, gateway)
+
+        await app._render_history("tid")
+        await pilot.pause()
+
+        tools = _chat(app, ToolCallWidget)
+        assert [(t.tool_id, t._status) for t in tools] == [
+            ("c1", "success"),
+            ("c2", "error"),
+            ("c3", "interrupted"),
+        ]
+        assert tools[0]._result_content == "a.txt"
+        assert [w._content for w in _chat(app, AssistantMessage)] == [
+            "Looking.",
+            "Done.",
+        ]
+
+
+async def test_history_window_keeps_a_long_turn_with_its_prompt_and_answer(
+    monkeypatch, workspace
+):
+    from EvoScientist.cli.widgets.assistant_message import AssistantMessage
+    from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
+
+    messages: list = []
+    for i in range(30):
+        messages += [HumanMessage(f"q{i}"), AIMessage(f"a{i}")]
+    messages.append(HumanMessage("go"))
+    for i in range(60):
+        messages.append(
+            AIMessage("", tool_calls=[{"name": "execute", "args": {}, "id": f"c{i}"}])
+        )
+        messages.append(ToolMessage("ok", tool_call_id=f"c{i}", name="execute"))
+    messages.append(AIMessage("answer"))
+
+    app = await capture_app(monkeypatch, workspace)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        prepare_app(app, workspace, _gateway(messages))
+
+        await app._render_history("tid")
+        await pilot.pause()
+
+        lines = system_lines(app)
+        assert "── ... 12 earlier messages ──" in lines
+        assert "  ... 50 earlier tool calls" in lines
+        assert _user_lines(app)[-1] == "> go"
+        assert _chat(app, AssistantMessage)[-1]._content == "answer"
+        tools = _chat(app, ToolCallWidget)
+        assert [t.tool_id for t in tools] == [f"c{i}" for i in range(50, 60)]
+        assert all(t._status == "success" for t in tools)
+
+
+async def test_history_interrupts_a_call_whose_id_comes_back(monkeypatch, workspace):
+    from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
+
+    call = {"name": "execute", "args": {}, "id": "functions.execute:0"}
+    gateway = _gateway(
+        [
+            HumanMessage("go"),
+            AIMessage("", tool_calls=[call]),
+            AIMessage("", tool_calls=[call]),
+            ToolMessage("ok", tool_call_id="functions.execute:0", name="execute"),
+        ]
+    )
+
+    app = await capture_app(monkeypatch, workspace)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        prepare_app(app, workspace, gateway)
+
+        await app._render_history("tid")
+        await pilot.pause()
+
+        assert [t._status for t in _chat(app, ToolCallWidget)] == [
+            "interrupted",
+            "success",
+        ]
+
+
+async def test_history_shows_a_rejected_call_as_rejected(monkeypatch, workspace):
+    from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
+
+    gateway = _gateway(
+        [
+            HumanMessage("go"),
+            AIMessage("", tool_calls=[{"name": "execute", "args": {}, "id": "c1"}]),
+            ToolMessage(
+                "User rejected the tool call for `execute` with id c1.",
+                tool_call_id="c1",
+                name="execute",
+                status="error",
+                additional_kwargs={
+                    "lc_source": "hitl_interrupt_decision",
+                    "lc_data": {"decision": "reject"},
+                },
+            ),
+        ]
+    )
+
+    app = await capture_app(monkeypatch, workspace)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        prepare_app(app, workspace, gateway)
+
+        await app._render_history("tid")
+        await pilot.pause()
+
+        assert [t._status for t in _chat(app, ToolCallWidget)] == ["rejected"]
+
+
+async def test_history_shows_a_summary_and_marks_repaired_calls_interrupted(
+    monkeypatch, workspace
+):
+    from EvoScientist.cli.widgets.summarization_widget import SummarizationWidget
+    from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
+    from EvoScientist.middleware.tool_history_repair import _INTERRUPTED_RESULT
+
+    gateway = _gateway(
+        [
+            HumanMessage(
+                "<summary>Earlier work.</summary>",
+                additional_kwargs={"lc_source": "summarization"},
+            ),
+            AIMessage(
+                "",
+                tool_calls=[
+                    {"name": "execute", "args": {"command": "ls"}, "id": "c1"},
+                    {"name": "read_file", "args": {"file_path": "/x"}, "id": "c2"},
+                ],
+            ),
+            ToolMessage(
+                _INTERRUPTED_RESULT, tool_call_id="c1", name="execute", status="error"
+            ),
+            ToolMessage("x" * 5000, tool_call_id="c2", name="read_file"),
+        ]
+    )
+
+    app = await capture_app(monkeypatch, workspace)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        prepare_app(app, workspace, gateway)
+
+        await app._render_history("tid")
+        await pilot.pause()
+
+        assert [w._content for w in _chat(app, SummarizationWidget)] == [
+            "Earlier work."
+        ]
+        interrupted, long_read = _chat(app, ToolCallWidget)
+        assert interrupted._status == "interrupted"
+        assert long_read._status == "success"
+        assert len(long_read._result_content) < 5000
