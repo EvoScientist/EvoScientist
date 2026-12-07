@@ -46,10 +46,11 @@ logger = logging.getLogger(__name__)
 def _strip_markdown(text: str) -> str:
     """Strip Markdown formatting for plain-text WeChat messages."""
     # Remove code blocks, including the fence's info string (```python). Trim
-    # only the newlines next to the fences so the code keeps its indentation.
+    # only the line breaks next to the fences (and a closing fence's indent), so
+    # the code keeps its own leading and trailing spaces.
     text = re.sub(
         r"```(?:[^`\n]*\n)?([\s\S]*?)```",
-        lambda m: m.group(1).lstrip("\r\n").rstrip(),
+        lambda m: re.sub(r"(?:\r?\n[ \t]*)+$", "", m.group(1).lstrip("\r\n")),
         text,
     )
     # Remove inline code
@@ -610,12 +611,17 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
         text: str,
     ) -> None:
         """Send a text message via WeCom API."""
+        content = _strip_markdown(text)
+        if not content.strip():
+            # e.g. a chunk that held only an empty code fence: WeChat rejects
+            # empty text, so there is nothing to send.
+            return
         url = f"https://qyapi.weixin.qq.com/cgi-bin/message/send?access_token={token}"
         body = {
             "touser": user_id,
             "msgtype": "text",
             "agentid": int(self.config.agent_id),
-            "text": {"content": _strip_markdown(text)},
+            "text": {"content": content},
         }
         await self._post_api(url, body)
 
@@ -649,11 +655,16 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
         text: str,
     ) -> None:
         """Send a text message to a WeCom group chat."""
+        content = _strip_markdown(text)
+        if not content.strip():
+            # e.g. a chunk that held only an empty code fence: WeChat rejects
+            # empty text, so there is nothing to send.
+            return
         url = f"https://qyapi.weixin.qq.com/cgi-bin/appchat/send?access_token={token}"
         body = {
             "chatid": chatid,
             "msgtype": "text",
-            "text": {"content": _strip_markdown(text)},
+            "text": {"content": content},
         }
         await self._post_api(url, body)
 
@@ -681,6 +692,11 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
         text: str,
     ) -> None:
         """Send a text message via WeChat MP customer service API."""
+        content = _strip_markdown(text)
+        if not content.strip():
+            # e.g. a chunk that held only an empty code fence: WeChat rejects
+            # empty text, so there is nothing to send.
+            return
         url = (
             f"https://api.weixin.qq.com/cgi-bin/message/custom/send"
             f"?access_token={token}"
@@ -688,7 +704,7 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
         body = {
             "touser": openid,
             "msgtype": "text",
-            "text": {"content": _strip_markdown(text)},
+            "text": {"content": content},
         }
         await self._post_api(url, body)
 
