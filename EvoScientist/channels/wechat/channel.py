@@ -43,16 +43,22 @@ logger = logging.getLogger(__name__)
 # ── Markdown → plain text (fallback for WeChat text messages) ────
 
 
+def _fence_code(m: re.Match[str]) -> str:
+    """The code of a fenced block, without its fences and info string."""
+    code = m.group(1)
+    if "\n" not in m.group(0):
+        return code.strip()  # one-line fence: ``` x = 1 ```
+    # Trim only the line breaks next to the fences (and a closing fence's
+    # indent), so the code keeps its own leading and trailing spaces.
+    return re.sub(r"(?:\r?\n[ \t]*)+$", "", code.lstrip("\r\n"))
+
+
 def _strip_markdown(text: str) -> str:
     """Strip Markdown formatting for plain-text WeChat messages."""
-    # Remove code blocks, including the fence's info string (```python). Trim
-    # only the line breaks next to the fences (and a closing fence's indent), so
-    # the code keeps its own leading and trailing spaces.
-    text = re.sub(
-        r"```(?:[^`\n]*\n)?([\s\S]*?)```",
-        lambda m: re.sub(r"(?:\r?\n[ \t]*)+$", "", m.group(1).lstrip("\r\n")),
-        text,
-    )
+    # Remove code blocks, including the fence's info string (```python). A
+    # fence's own indent (a block nested under a list item) goes with it, so
+    # the first code line is not indented twice.
+    text = re.sub(r"(?m)(?:^[ \t]*)?```(?:[^`\n]*\n)?([\s\S]*?)```", _fence_code, text)
     # Remove inline code
     text = re.sub(r"`([^`]+)`", r"\1", text)
     # Remove bold
