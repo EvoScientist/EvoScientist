@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PureWindowsPath
@@ -556,7 +556,7 @@ def resolve_action_decision(
 # straight back to the model. Surfaces call ``close_parked_checkpoint`` so the
 # clear → patch → clear → verify sequence is shared with crash recovery, and
 # say why the turn ended.
-ParkedCloseReason = Literal["round_limit", "rejected", "unanswered"]
+ParkedCloseReason = Literal["round_limit", "rejected", "unanswered", "stopped"]
 
 HITL_ROUND_LIMIT_REJECT_MESSAGE = "approval round limit reached"
 
@@ -583,6 +583,11 @@ _ASKED_RESULT: dict[ParkedCloseReason, str] = {
         f"({HITL_ROUND_LIMIT_REJECT_MESSAGE}). The tool was not executed. "
         f"{_NO_RETRY}"
     ),
+    "stopped": (
+        "The approval request for the tool call `{name}` with id {call_id} was "
+        "withdrawn when the user stopped the turn. The tool was not executed. "
+        f"{_NO_RETRY}"
+    ),
 }
 # How the turn ended, for a call that did not run or did not finish: no retry ban.
 _TURN_ENDED: dict[ParkedCloseReason, str] = {
@@ -591,6 +596,7 @@ _TURN_ENDED: dict[ParkedCloseReason, str] = {
         "the turn ended with an approval request or question left unanswered"
     ),
     "round_limit": HITL_ROUND_LIMIT_REJECT_MESSAGE,
+    "stopped": "the turn ended when the user stopped it",
 }
 
 
@@ -685,6 +691,19 @@ def abandoned_tool_messages(
 # while it runs. The close is best effort: a pause left open is closed when
 # the next new message finds the thread idle.
 PAUSE_CLOSE_WAIT_SECONDS = 10.0
+# A decline waits up to an hour for the other tasks of the step; a stop
+# cancels them (``GraphGateway.cancel``).
+REJECT_WAIT_SECONDS = 3600.0
+_REJECT_WAIT = (
+    "Waiting for the other tasks of this step to finish before ending the turn"
+)
+REJECT_WAIT_NOTICE = f"{_REJECT_WAIT} (stop to cancel them)."
+# For a surface where a stop cannot reach the wait.
+REJECT_WAIT_NOTICE_NO_STOP = f"{_REJECT_WAIT}."
+REJECT_WAIT_GAVE_UP_NOTICE = (
+    "Stopped waiting for the other tasks; the approval is left open until the "
+    "next message."
+)
 
 
 async def close_parked_checkpoint(
@@ -694,6 +713,7 @@ async def close_parked_checkpoint(
     *,
     reason: ParkedCloseReason,
     wait_seconds: float | None = None,
+    on_busy: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
     """End a parked HITL/ask_user turn without another model step.
 
@@ -708,13 +728,20 @@ async def close_parked_checkpoint(
     resume is not used: that resumes the agent. Raises when the thread is not
     left closed with every call answered, and raises ``ThreadBusyError``
     when the paused run is still working after *wait_seconds* (by default
-    ``PAUSE_CLOSE_WAIT_SECONDS``).
+    ``PAUSE_CLOSE_WAIT_SECONDS``). *on_busy* is awaited once before the
+    wait when the run is still working.
     """
     from .gateway.types import ThreadBusyError
     from .stream.events import _GatewayCheckpointOps, _recover_interrupted_graph_state
 
     if wait_seconds is None:
         wait_seconds = PAUSE_CLOSE_WAIT_SECONDS
+    if (
+        on_busy is not None
+        and wait_seconds
+        and not await gateway.wait_until_idle(target, thread_id, timeout=0)
+    ):
+        await on_busy()
     if not await gateway.wait_until_idle(target, thread_id, timeout=wait_seconds):
         message = (
             f"Thread {thread_id} still has a run in flight after "

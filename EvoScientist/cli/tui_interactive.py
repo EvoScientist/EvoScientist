@@ -2101,19 +2101,64 @@ def run_textual_interactive(
 
                 A stopped turn does not wait for a paused run that is still
                 busy; the next message that finds the thread idle closes it.
+                A decline waits for the other tasks of the step; a stop during
+                that wait (Ctrl+C) cancels them. A chat's ``/stop`` does not
+                reach the wait, so a channel turn's chat is told without the
+                stop hint.
                 """
-                from ..backends import close_parked_checkpoint
+                from ..backends import (
+                    REJECT_WAIT_GAVE_UP_NOTICE,
+                    REJECT_WAIT_NOTICE,
+                    REJECT_WAIT_NOTICE_NO_STOP,
+                    REJECT_WAIT_SECONDS,
+                    close_parked_checkpoint,
+                )
 
                 _tid = thread_id_override or self._conversation_tid
+                _target = GraphTarget(local_graph=agent, **self._dirs.metadata())
+                declined = reason == "rejected" and not stopped
+                _channel_turn = (
+                    channel_hitl_fn is not None or channel_ask_user_fn is not None
+                )
+
+                def _tell_wait(notice: str, chat_notice: str) -> None:
+                    self._append_system(notice, style="yellow")
+                    if _channel_turn:
+                        _ch_mod.publish_to_channel_origin(_tid, chat_notice)
+
+                async def _show_wait_notice() -> None:
+                    _tell_wait(REJECT_WAIT_NOTICE, REJECT_WAIT_NOTICE_NO_STOP)
+
                 try:
                     await close_parked_checkpoint(
                         graph_gateway,
-                        GraphTarget(local_graph=agent, **self._dirs.metadata()),
+                        _target,
                         _tid,
                         reason=reason,
-                        wait_seconds=0 if stopped else None,
+                        wait_seconds=(
+                            0 if stopped else REJECT_WAIT_SECONDS if declined else None
+                        ),
+                        on_busy=_show_wait_notice if declined else None,
                     )
-                except Exception:
+                except asyncio.CancelledError:
+                    # Only this turn's stop (Ctrl+C sets the foreground turn's
+                    # default scope) cancels the other tasks; on quit the pause
+                    # is left for the next message.
+                    if declined and is_stream_cancel_requested(cancel_scope):
+                        try:
+                            await graph_gateway.cancel(_target, _tid)
+                        except Exception:
+                            _channel_logger.warning(
+                                "Could not stop the runs on thread %s",
+                                _tid,
+                                exc_info=True,
+                            )
+                    raise
+                except Exception as exc:
+                    if declined and isinstance(exc, ThreadBusyError):
+                        _tell_wait(
+                            REJECT_WAIT_GAVE_UP_NOTICE, REJECT_WAIT_GAVE_UP_NOTICE
+                        )
                     # The close has logged why; the turn ends either way.
                     _channel_logger.debug(
                         "Parked HITL checkpoint close failed on thread %s",

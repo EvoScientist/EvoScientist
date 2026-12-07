@@ -1696,7 +1696,8 @@ def _prompt_hitl_approval(
 ) -> list[dict] | None:
     """Display approval prompt and get user decision.
 
-    Returns list of decisions if approved, None if rejected.
+    Returns list of decisions if approved, None if rejected. Ctrl+C raises
+    ``_StreamPromptCancelled``: the turn stops at the approval.
 
     Uses ``questionary.select()`` for arrow-key navigation, matching the
     style used by ``_resolve_ask_user_prompt``. Imports are lazy so the
@@ -1751,12 +1752,11 @@ def _prompt_hitl_approval(
         console.print("[dim]  Left unanswered.[/dim]")
         raise _ApprovalUnanswered from None
     except KeyboardInterrupt:
-        console.print("[dim]  Rejected.[/dim]")
-        return None
+        raise _StreamPromptCancelled from None
 
     if selected is None:  # Ctrl+C inside questionary
-        console.print("[dim]  Rejected.[/dim]")
-        return None
+        # A stop, as Ctrl+C on the TUI's approval is; Reject is the decline.
+        raise _StreamPromptCancelled
 
     if selected == approve_label:
         return [{"type": "approve"} for _ in action_requests]
@@ -2138,6 +2138,9 @@ def _run_streaming(
         partial response gathered so far. At the round limit (issue #469) a
         notice is printed, and channel callers (``hitl_outcome_fn``) also get
         it in the returned text, because the console line never reaches them.
+        A decline (``"rejected"`` with no *wait_seconds*) waits for the other
+        tasks of the step; its notices go to the console and to the chat of
+        a channel turn as they happen. A stop during the wait cancels them.
         """
         # Stops made before the close begins must not cancel it; only a stop
         # made while it runs does.
@@ -2159,16 +2162,38 @@ def _run_streaming(
             _logger.warning("HITL loop reached max rounds (%d), stopping", limit)
         state.pending_interrupt = None
         state.pending_ask_user = None
+        from ..backends import (
+            REJECT_WAIT_GAVE_UP_NOTICE,
+            REJECT_WAIT_NOTICE,
+            REJECT_WAIT_SECONDS,
+        )
+        from ..gateway.types import ThreadBusyError
+
+        declined = reason == "rejected" and wait_seconds is None
+        if declined:
+            wait_seconds = REJECT_WAIT_SECONDS
+        target = _graph_target_for_local_agent(agent, metadata)
+
+        def _tell_wait(notice: str) -> None:
+            console.print(f"[yellow]{notice}[/yellow]")
+            if hitl_outcome_fn is not None:
+                from ..cli.channel import publish_to_channel_origin
+
+                publish_to_channel_origin(thread_id, notice)
+
+        async def _show_wait_notice() -> None:
+            _tell_wait(REJECT_WAIT_NOTICE)
 
         async def _run_close() -> None:
             from ..backends import close_parked_checkpoint
 
             await close_parked_checkpoint(
                 gateway,
-                _graph_target_for_local_agent(agent, metadata),
+                target,
                 thread_id,
                 reason=reason,
                 wait_seconds=wait_seconds,
+                on_busy=_show_wait_notice if declined else None,
             )
 
         close_handle: RuntimeHandle[None] | None = None
@@ -2186,7 +2211,18 @@ def _run_streaming(
             if not is_stream_cancel_requested(cancel_scope):
                 raise
             _stopped_response()
-        except Exception:
+            if declined:
+                try:
+                    runtime.run_sync(lambda: gateway.cancel(target, thread_id))
+                except Exception:
+                    _logger.warning(
+                        "Could not stop the runs on thread %s",
+                        thread_id,
+                        exc_info=True,
+                    )
+        except Exception as exc:
+            if declined and isinstance(exc, ThreadBusyError):
+                _tell_wait(REJECT_WAIT_GAVE_UP_NOTICE)
             # The close has logged why; the turn ends either way.
             _logger.debug(
                 "Parked HITL checkpoint close failed on thread %s",

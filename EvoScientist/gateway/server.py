@@ -62,6 +62,9 @@ _IDLE_POLL_SECONDS = 0.5
 # enough for a stop that is still landing (``cancel_many`` does not wait).
 _MESSAGE_WAIT_SECONDS = 5.0
 _BUSY_THREAD_NOTICE = "Waiting for the task still running on this thread."
+# The whole of ``cancel``: inside the 5 s the Rich CLI gives a stopped turn
+# to settle (``STREAM_CANCEL_SETTLE_TIMEOUT``).
+_CANCEL_SECONDS = 4.0
 _REPLAY_QUIET_SECONDS = 2.0
 _REPLAY_FIRST_EVENT_SECONDS = 5.0
 _REPLAY_MAX_SECONDS = 30.0
@@ -1285,6 +1288,36 @@ class LangGraphServerGateway:
                 return False
             await asyncio.sleep(_IDLE_POLL_SECONDS)
         return True
+
+    async def cancel(self, target: GraphTarget, thread_id: str) -> None:
+        from ..backends import close_parked_checkpoint
+
+        try:
+            async with asyncio.timeout(_CANCEL_SECONDS):
+                try:
+                    await _acancel_thread_runs(
+                        self.thread_store.client, thread_id, name="stop", strict=True
+                    )
+                except NotFoundError:
+                    # The listed runs have ended, or the thread is gone.
+                    pass
+                if not await self.wait_until_idle(
+                    target, thread_id, timeout=_CANCEL_SECONDS
+                ):
+                    raise TimeoutError
+                # Also closes calls a run cut mid-step left without a result;
+                # a clean thread gets no writes.
+                await close_parked_checkpoint(
+                    self, target, thread_id, reason="stopped", wait_seconds=0
+                )
+        except TimeoutError:
+            # The next message closes what is left once the thread is idle.
+            logger.warning(
+                "Stopping thread %s took more than %g s; its pause, if any, is "
+                "closed by the next message",
+                thread_id,
+                _CANCEL_SECONDS,
+            )
 
     async def _find_run_for_request(
         self, thread_id: str, request_id: str
