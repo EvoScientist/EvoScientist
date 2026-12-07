@@ -47,7 +47,7 @@ EvoSci -p "Summarize the attention mechanism into notes.md" \
 
 - **`tool_result.success`:** `false` when the tool errored, `execute` exited non-zero (even `grep` with no matches), `code_interpreter` raised, or output (other than `write_todos`) begins with `[FAILED]` / `[TOOL ERROR]` or shows an error in its first 3 lines.
 - **`discarded` on retry/fallback events:** Object `{text_chars, thinking_chars, tool_call_ids}` telling UIs what streamed output from the failed attempt to roll back. On `model_retry`, `subagent` and `instance_id` are empty for the main agent; otherwise `subagent` is the sub-agent's name, or `rubric_grader` for the grader.
-- **`subagent_end.paused`:** Only the sub-agent that raised the turn's `interrupt` or `ask_user` ends as paused; it continues once that is answered. The resumed run sends a new `subagent_start` with the same `instance_id`; treat it as the same sub-agent going on. On the server backend, when two sub-agents pause in the same step, only the first one's end is marked paused.
+- **`subagent_end.paused`:** Only the sub-agent that raised the turn's `interrupt` or `ask_user`, and any sub-agent it runs inside, ends as paused; it continues once that is answered. The resumed run sends a new `subagent_start` with the same `instance_id`; treat it as the same sub-agent going on. On the server backend, when two sub-agents pause in the same step, only the first one's end is marked paused.
 - **`done.last_pass_response`:** Present once a `--rubric` run has been graded (absent when it stopped before any grading pass)—contains only the text written after the final revision feedback, empty when that pass wrote none (while `response` concatenates all passes separated by blank lines).
 
 ## Example Transcript
