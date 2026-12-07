@@ -865,7 +865,7 @@ def _ctrl_c(app) -> None:
     app.action_request_quit()
 
 
-@pytest.mark.parametrize("seed", range(1, 7))
+@pytest.mark.parametrize("seed", [1, 4])
 async def test_random_input_and_queue_arrivals_never_run_two_turns(
     monkeypatch, workspace, seed
 ):

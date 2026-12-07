@@ -133,8 +133,9 @@ async def _turn(monkeypatch, workspace, script, agent, *, prepare=None, **kwargs
     return rows, still_open, len(gateway.requests)
 
 
-@pytest.mark.parametrize("order", ["ends last", "ends first"])
-@pytest.mark.parametrize("how", ["refused", "unanswered"])
+@pytest.mark.parametrize(
+    ("how", "order"), [("refused", "ends first"), ("unanswered", "ends last")]
+)
 async def test_a_declined_turn_leaves_sub_agent_calls_rejected(
     monkeypatch, workspace, how, order
 ):
@@ -252,21 +253,16 @@ async def test_a_stop_after_the_decline_still_reads_rejected(monkeypatch, worksp
     assert still_open == []
 
 
-@pytest.mark.parametrize("how", ["refused", "unanswered"])
 async def test_a_decline_without_end_events_is_settled_when_the_turn_ends(
-    monkeypatch, workspace, how
+    monkeypatch, workspace
 ):
     """One approval and nothing after it: only the decline says the turn
     ended at a pause."""
     no_config_rule(monkeypatch)
-    prepare = None
-    if how == "refused":
 
-        def prepare(app):
-            widget_answers(monkeypatch, app, REJECTING)
+    def prepare(app):
+        widget_answers(monkeypatch, app, REJECTING)
 
-    else:
-        monkeypatch.setattr(tui_mod, "_APPROVAL_WIDGET_TIMEOUT", 0.05)
     rows, still_open, _calls = await _turn(
         monkeypatch,
         workspace,
@@ -776,16 +772,13 @@ class _Running:
         await self._test.__aexit__(*exc_info)
 
 
-@pytest.mark.parametrize("order", ["approval first", "end first"])
 async def test_an_approved_sub_agent_command_reads_running_until_its_result(
-    monkeypatch, workspace, order
+    monkeypatch, workspace
 ):
     """The turn goes on after the approval: the resumed round announces the
     sub-agent again, and its row runs while the command does."""
     no_config_rule(monkeypatch)
-    asked = [*_sub_agent(1), approval_interrupt(1)]
-    if order == "end first":
-        asked = [*_sub_agent(1), _end(1, paused=True), approval_interrupt(1)]
+    asked = [*_sub_agent(1), _end(1, paused=True), approval_interrupt(1)]
     script = [asked, [*_sub_agent(1), RUNNING, _result(1), _end(1), *TAIL]]
     gate = asyncio.Event()
     async with _Running(

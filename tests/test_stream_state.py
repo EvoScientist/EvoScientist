@@ -644,6 +644,10 @@ class TestHasPendingWork:
             }
         )
         assert state.has_pending_work() is True
+        state.handle_event(
+            {"type": "subagent_end", "name": "agent", "instance_id": "task:agent"}
+        )
+        assert state.has_pending_work() is False
 
     def test_is_processing(self):
         state = StreamState()
@@ -725,6 +729,33 @@ class TestIsFinalResponseDelegation:
         state = StreamState()
         state.handle_event(
             {"type": "tool_call", "id": "tc1", "name": "execute", "args": {}}
+        )
+        assert _is_final_response(state) is False
+
+    def test_not_final_with_active_subagent(self):
+        from EvoScientist.cli.tui_interactive import _is_final_response
+
+        state = StreamState()
+        state.handle_event(
+            {
+                "type": "subagent_start",
+                "name": "research-agent",
+                "description": "",
+                "instance_id": "task:research",
+                "tool_call_id": "tc_task_research",
+            }
+        )
+        assert _is_final_response(state) is False
+
+    def test_not_final_while_processing(self):
+        from EvoScientist.cli.tui_interactive import _is_final_response
+
+        state = StreamState()
+        state.handle_event(
+            {"type": "tool_call", "id": "tc1", "name": "execute", "args": {}}
+        )
+        state.handle_event(
+            {"type": "tool_result", "id": "tc1", "name": "execute", "content": "ok"}
         )
         assert _is_final_response(state) is False
 
