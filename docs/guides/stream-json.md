@@ -65,7 +65,7 @@ The first row that matches decides:
 | The diff is over 64,000 characters | `{path, added, removed, created, truncated: true}` |
 | Otherwise | `{path, diff, added, removed, created}` |
 
-`diff` is a unified diff and `created` is `true` for a new file. Match the event to its `tool_result` on `id` and `instance_id`. It follows the tool's own status, so it can come with a `tool_result` whose `success` is `false` because its text looked like an error. The diff compares the file before and after the call, so another agent writing the same file at that moment shows up in it.
+`diff` is a unified diff and `created` is `true` for a new file. Match the event to its `tool_result` (`subagent_tool_result` inside a sub-agent) on `id` and `instance_id`. It follows the tool's own status, so it can come with a result whose `success` is `false` because its text looked like an error. The diff compares the file before and after the call, so another agent writing the same file at that moment shows up in it.
 
 ## Example Transcript
 
