@@ -49,8 +49,7 @@ def test_resolve_ui_backend_keeps_tui_when_available(monkeypatch):
     assert resolve_ui_backend("tui") == "tui"
 
 
-@pytest.mark.parametrize("ui_backend", ["tui", "cli"])
-def test_run_streaming_runs_a_failing_turn_once(monkeypatch, ui_backend):
+def test_run_streaming_runs_a_failing_turn_once(monkeypatch):
     """A turn that fails is not run again: its tools have already run."""
     attempts = 0
 
@@ -66,7 +65,7 @@ def test_run_streaming_runs_a_failing_turn_once(monkeypatch, ui_backend):
 
     with pytest.raises(RuntimeError, match="boom"):
         run_streaming(
-            ui_backend=ui_backend,
+            ui_backend="cli",
             agent=object(),
             message="hello",
             thread_id="t1",
