@@ -609,15 +609,25 @@ async def test_a_new_message_is_refused_while_the_paused_run_stays_busy(
     assert threads.streams["t-msg"].run.starts == []
 
 
-async def test_a_new_message_goes_ahead_when_an_idle_pause_cannot_be_closed():
-    """A failure that would repeat must not block the thread for good."""
+async def test_a_new_message_is_refused_when_an_idle_pause_cannot_be_closed():
+    """Sent anyway, the message would become the pause's answer."""
+    from EvoScientist.gateway import PauseNotClosedError
+
     gateway, threads = _message_on_a_paused_thread(_refusing_threads("interrupted"))
+    events: list[dict] = []
 
-    events = await _send(gateway, "never mind")
+    async def collect() -> None:
+        async for event in gateway.stream_events(
+            RunRequest(message="never mind", thread_id="t-msg")
+        ):
+            events.append(event)
 
-    (start,) = threads.streams["t-msg"].run.starts
-    assert "never mind" in repr(start["input"])
-    assert events[-1]["type"] == "done"
+    with pytest.raises(PauseNotClosedError, match="start a new conversation"):
+        await collect()
+
+    assert [event["type"] for event in events] == ["error"]
+    assert "/new" in events[0]["message"]
+    assert threads.streams["t-msg"].run.starts == []
 
 
 # -- completeness ----------------------------------------------------------------

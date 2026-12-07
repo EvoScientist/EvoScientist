@@ -176,6 +176,13 @@ class ThreadStore(Protocol):
         """Delete a thread and its persisted state."""
 
 
+class PauseNotClosedError(RuntimeError):
+    """A new message was refused because the thread's open pause could not be
+    closed: the server would take the message as the pause's answer. Sending
+    again may fail the same way; a new conversation works.
+    """
+
+
 class ThreadBusyError(RuntimeError):
     """A run is still in flight on the thread, so the request was refused.
 

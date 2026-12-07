@@ -42,6 +42,7 @@ from .types import (
     GraphEvent,
     GraphStateValues,
     GraphTarget,
+    PauseNotClosedError,
     RunRequest,
     ThreadBusyError,
     ThreadResolution,
@@ -201,6 +202,13 @@ def _busy_thread_message(thread_id: str) -> str:
     return (
         f"An earlier task is still running on thread {thread_id}. The message "
         "was not sent: send it again once that task finishes."
+    )
+
+
+def _pause_not_closed_message(thread_id: str) -> str:
+    return (
+        f"The open approval or question on thread {thread_id} could not be "
+        "closed, so the message was not sent: start a new conversation with /new."
     )
 
 
@@ -1760,14 +1768,16 @@ class LangGraphServerGateway:
                     raise ThreadBusyError(
                         _busy_thread_message(request.thread_id)
                     ) from None
-                except Exception:
-                    # It would fail the same way on every message, so the
-                    # message goes ahead as it did before.
+                except Exception as exc:
+                    # Sent anyway, the message would answer the pause.
                     logger.warning(
-                        "Could not close the pause on thread %s before a new "
-                        "message; sending it anyway",
+                        "Could not close the pause on thread %s before a new message",
                         request.thread_id,
+                        exc_info=True,
                     )
+                    raise PauseNotClosedError(
+                        _pause_not_closed_message(request.thread_id)
+                    ) from exc
                 state = await self.thread_store.client.threads.get_state(
                     request.thread_id
                 )
@@ -1775,7 +1785,7 @@ class LangGraphServerGateway:
             existing_summarization_event = _find_summarization_event_payload(
                 state_values
             )
-        except ThreadBusyError as exc:
+        except (ThreadBusyError, PauseNotClosedError) as exc:
             yield emitter.error(str(exc)).data
             raise
         except Exception:

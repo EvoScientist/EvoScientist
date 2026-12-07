@@ -21,6 +21,7 @@ from ..gateway import (
     GraphGateway,
     GraphRunInput,
     GraphTarget,
+    PauseNotClosedError,
     RunRequest,
     ThreadBusyError,
 )
@@ -55,6 +56,10 @@ BUSY_THREAD_WAIT_NOTICE = (
 )
 BUSY_THREAD_GAVE_UP_NOTICE = (
     "The earlier task is still running. Please send your message again later."
+)
+PAUSE_NOT_CLOSED_NOTICE = (
+    "The open approval or question in this conversation could not be closed, "
+    "so your message was not sent. Send it again to start a new conversation."
 )
 
 T = TypeVar("T")
@@ -884,6 +889,13 @@ class InboundConsumer:
                         msg, channel, thread_id, session_key, retry_if_busy=False
                     )
             await self._reply(msg, BUSY_THREAD_GAVE_UP_NOTICE)
+
+        except PauseNotClosedError:
+            # A chat has no /new: the sender's next message starts a new
+            # conversation instead of meeting the same pause.
+            if self._sessions.get(msg.sender_id) == thread_id:
+                del self._sessions[msg.sender_id]
+            await self._reply(msg, PAUSE_NOT_CLOSED_NOTICE)
 
         except Exception as e:
             self._metrics.total_failures += 1

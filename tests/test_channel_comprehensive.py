@@ -2161,6 +2161,43 @@ class TestInboundConsumer:
         assert replies == [BUSY_THREAD_WAIT_NOTICE, BUSY_THREAD_GAVE_UP_NOTICE]
         assert [r.message for r in gateway.requests] == ["hi", "hi"]
 
+    async def test_a_message_whose_pause_cannot_be_closed_gets_the_refusal(
+        self, tmp_path
+    ):
+        """A chat has no /new: no wait, and the sender's next message starts
+        a new conversation."""
+        from EvoScientist.channels.consumer import PAUSE_NOT_CLOSED_NOTICE
+        from EvoScientist.gateway import PauseNotClosedError
+
+        def stream(request):
+            async def events():
+                if len(gateway.requests) == 1:
+                    raise PauseNotClosedError("not closed")
+                yield {"type": "done", "content": "ok", "response": "ok"}
+
+            return events()
+
+        gateway = FakeGraphGateway(
+            stream=stream, generated_thread_ids=["paused", "fresh"]
+        )
+        consumer = self._make_consumer(tmp_path, graph_gateway=gateway)
+        task = asyncio.create_task(consumer.run())
+        replies = []
+        for content in ("first", "again"):
+            await consumer.bus.publish_inbound(
+                BusInbound(
+                    channel="stub", sender_id="u1", chat_id="c1", content=content
+                )
+            )
+            reply = await asyncio.wait_for(consumer.bus.consume_outbound(), timeout=5.0)
+            replies.append(reply.content)
+        await consumer.stop()
+        await task
+
+        assert replies == [PAUSE_NOT_CLOSED_NOTICE, "ok"]
+        assert gateway.idle_waits == []
+        assert [r.thread_id for r in gateway.requests] == ["paused", "fresh"]
+
     async def test_a_message_refused_as_busy_keeps_its_place_in_the_chat(
         self, tmp_path
     ):

@@ -1012,16 +1012,18 @@ async def test_input_typed_during_the_notifier_idle_check_keeps_its_turn(
             runs.finish_all()
 
 
-async def test_a_turn_refused_on_a_busy_thread_returns_the_refusal_as_is(
-    monkeypatch, workspace
+@pytest.mark.parametrize("refusal_type", ["ThreadBusyError", "PauseNotClosedError"])
+async def test_a_refused_turn_returns_the_refusal_as_is(
+    refusal_type, monkeypatch, workspace
 ):
     """A channel turn hosted by the TUI replies with the refusal's own wording."""
-    from EvoScientist.gateway import RuntimeGateways, ThreadBusyError
+    from EvoScientist import gateway as gateway_mod
+    from EvoScientist.gateway import RuntimeGateways
 
-    refusal = "An earlier task is still running on thread tid."
+    refusal = "The message was not sent."
 
     async def refuse(_request):
-        raise ThreadBusyError(refusal)
+        raise getattr(gateway_mod, refusal_type)(refusal)
         yield
 
     app = await capture_app(monkeypatch, workspace)

@@ -37,6 +37,7 @@ from ..commands import manager as cmd_manager
 from ..gateway import (
     GraphGateway,
     GraphTarget,
+    PauseNotClosedError,
     RunRequest,
     RuntimeGateways,
     ThreadBusyError,
@@ -3026,7 +3027,7 @@ def run_textual_interactive(
                         on_request_refused()
                     error_msg = str(exc)
                     response = f"Error: {exc}"
-                    if isinstance(exc, ThreadBusyError):
+                    if isinstance(exc, (ThreadBusyError, PauseNotClosedError)):
                         # An expected refusal, not a failure: returned (to a
                         # channel too) in its own wording; the server's error
                         # event already showed it.
