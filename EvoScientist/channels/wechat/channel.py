@@ -45,8 +45,16 @@ logger = logging.getLogger(__name__)
 
 def _strip_markdown(text: str) -> str:
     """Strip Markdown formatting for plain-text WeChat messages."""
-    # Remove code blocks
-    text = re.sub(r"```[\s\S]*?```", lambda m: m.group(0).strip("`").strip(), text)
+    code_blocks: list[str] = []
+    # The inline substitutions cannot introduce this many NULs.
+    marker = "\x00" * (text.count("\x00") + 1)
+
+    def save_code_block(match: re.Match[str]) -> str:
+        index = len(code_blocks)
+        code_blocks.append(match[0].strip("`").strip())
+        return f"{marker}{index}{marker}"
+
+    text = re.sub(r"```[\s\S]*?```", save_code_block, text)
     # Remove inline code
     text = re.sub(r"`([^`]+)`", r"\1", text)
     # Remove bold
@@ -61,7 +69,7 @@ def _strip_markdown(text: str) -> str:
     text = re.sub(r"^#{1,6}\s+", "", text, flags=re.MULTILINE)
     # Convert list items
     text = re.sub(r"^[\-\*]\s+", "• ", text, flags=re.MULTILINE)
-    return text
+    return re.sub(rf"{marker}([0-9]+){marker}", lambda m: code_blocks[int(m[1])], text)
 
 
 # ── Config dataclasses ───────────────────────────────────────────

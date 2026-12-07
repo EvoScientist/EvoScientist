@@ -164,6 +164,12 @@ class TestStripMarkdown:
         result = _strip_markdown(text)
         assert "print('hi')" in result
 
+    def test_fenced_code_is_not_processed_as_inline_markdown(self):
+        first = "# comment\nc = a**2 + b**2"
+        second = "- item\nfoo(_a_)"
+        text = f"**Example**\n```\n{first}\n```\n- Outside\n```\n{second}\n```"
+        assert _strip_markdown(text) == f"Example\n{first}\n• Outside\n{second}"
+
 
 # ── XML parsing tests ─────────────────────────────────────────────
 
