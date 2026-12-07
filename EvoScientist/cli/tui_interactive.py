@@ -69,6 +69,7 @@ from .async_notifier import (
     has_pending_notifications,
     read_async_tasks_from_gateway,
     read_bg_processes_from_gateway,
+    release_async_notification_reservations,
 )
 from .channel import (
     ChannelMessage,
@@ -1488,12 +1489,17 @@ def run_textual_interactive(
             # Taken in this step, so the next poll tick does not re-enter.
             self._own_app(_run_and_publish())
 
-            def requeue_if_unsent(task: asyncio.Future) -> None:
+            def finish_notification_turn(task: asyncio.Future) -> None:
                 if not sent and (task.cancelled() or stopped):
                     for notification in notifs:
                         enqueue_task_notification(notification)
+                else:
+                    # Starting the stream does not guarantee the input committed.
+                    release_async_notification_reservations(
+                        notified_async_runs, effective_tid
+                    )
 
-            self._run_task.add_done_callback(requeue_if_unsent)
+            self._run_task.add_done_callback(finish_notification_turn)
 
         async def _read_async_tasks_tui(self, target_thread_id: str) -> AsyncTasksState:
             """Read async_tasks from agent state for dedup, against a frozen tid.

@@ -562,7 +562,10 @@ async def test_consumer_carries_only_terminal_process_marks(
     assert runner.await_args.args == (format_batch_message(sent), sent)
     marked = known and status != "untracked"
     expected = {"proc-1": {**record, "status": status}} if marked else None
-    assert runner.await_args.kwargs == {"bg_processes": expected}
+    assert runner.await_args.kwargs == {
+        "bg_processes": expected,
+        "notified_async_runs": None,
+    }
     assert record["status"] == record_status  # No write before the turn.
 
 

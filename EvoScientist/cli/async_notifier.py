@@ -218,9 +218,7 @@ async def read_async_tasks_from_gateway(
 # the same ``task_id`` (the revision re-dispatches with
 # ``multitask_strategy="interrupt"``), and the revision's completion must
 # surface even when the original run's completion already notified — one
-# enqueue per run, so poll re-enqueue noise stays deduped while a revision
-# still notifies exactly once. Combined with the terminal-in-state skip
-# below, one completion yields exactly one enqueue.
+# reservation per run until the queued notice has had a chance to commit.
 _reader_enqueued_task_ids: set[tuple[str, str]] = set()
 
 # (task_id, run_id) pairs with a status read currently in flight, so
@@ -239,6 +237,18 @@ _reader_in_flight: set[tuple[str, str]] = set()
 IDLE_READER_MIN_INTERVAL_SECONDS: Final = 3.0
 _idle_reader_last_poll: dict[str | None, float] = {}
 _idle_reader_active_seen: dict[str | None, bool] = {}
+
+
+def release_async_notification_reservations(
+    notified_async_runs: dict[str, str] | None, thread_id: str | None
+) -> None:
+    """Let the next reader check the checkpoint for these runs' receipts."""
+    if not notified_async_runs:
+        return
+    for run_id, task_id in notified_async_runs.items():
+        _reader_enqueued_task_ids.discard((task_id, run_id))
+    if thread_id is not None:
+        _idle_reader_active_seen[thread_id] = True
 
 
 async def _run_was_rotated(
@@ -404,7 +414,7 @@ async def enqueue_completions_from_state_throttled(
 # Process ids the bg-process reader has already surfaced an exit for. The mirrored
 # ``bg_processes[*].status`` goes terminal when a tool observes the exit or a
 # notification turn records it. This set keeps one enqueue per CLI process,
-# whether or not that turn completes, mirroring ``_reader_enqueued_task_ids``.
+# whether or not that turn completes.
 _reader_enqueued_process_ids: set[str] = set()
 # Process ids a reader invocation is currently awaiting a status for. The
 # idle tick and a turn-boundary read can interleave at the status await;
@@ -959,18 +969,13 @@ async def consume_notifications(
     notified = {
         n.run_id: n.task_id for n in survivors if n.kind == "agent" and n.run_id
     }
-    if not notified:
-        await run_message(text, survivors, bg_processes=marks or None)
-        return
     try:
         await run_message(
-            text, survivors, bg_processes=marks or None, notified_async_runs=notified
+            text,
+            survivors,
+            bg_processes=marks or None,
+            notified_async_runs=notified or None,
         )
     except (Exception, asyncio.CancelledError):
-        # A later poll checks the checkpoint before retrying, including when
-        # delivery committed but the remainder of the turn failed.
-        for run_id, task_id in notified.items():
-            _reader_enqueued_task_ids.discard((task_id, run_id))
-        if current_thread_id is not None:
-            _idle_reader_active_seen[current_thread_id] = True
+        release_async_notification_reservations(notified, current_thread_id)
         raise
