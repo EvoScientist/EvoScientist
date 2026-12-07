@@ -164,9 +164,12 @@ def config_policy_snapshot(
             # object ``hitl_suppressed_for_run`` reads); the graph is armed on
             # the runs that reach this resolver, so this snapshot is the only
             # gate for them.
-            settings = ApprovalSettings.from_config(_ensure_config())
+            cfg = _ensure_config()
         except Exception:
             return None, {}
+        # Outside the fallback: a malformed setting raises rather than
+        # passing for a config that could not be read.
+        settings = ApprovalSettings.from_config(cfg)
 
     decisions: list[dict] = []
     rejections: dict[int, dict] = {}

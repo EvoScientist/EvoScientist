@@ -196,6 +196,18 @@ class TestApprovalPolicyAutoDecision:
         with pytest.raises(TypeError):
             interaction.ApprovalSettings(shell_allow_list="ls,git status")
 
+    def test_a_malformed_allow_list_is_reported_not_taken_as_a_load_failure(
+        self, monkeypatch
+    ):
+        """A config that loads but holds a bad setting raises, rather than
+        falling back as if the config could not be read."""
+        monkeypatch.setattr(
+            "EvoScientist.EvoScientist._ensure_config",
+            lambda: self._cfg(allow=5),
+        )
+        with pytest.raises(AttributeError):
+            interaction.config_policy_snapshot(self._reqs("ls"))
+
     def test_settings_from_config_split_the_allow_list(self):
         settings = interaction.ApprovalSettings.from_config(
             self._cfg(auto_approve=True, allow=" ls, git status ,,")
