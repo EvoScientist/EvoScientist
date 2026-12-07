@@ -56,60 +56,6 @@ def clean_channel_state():
 class TestBusInboundConsumer:
     """Test the _bus_inbound_consumer queue bridge."""
 
-    async def test_processes_inbound_and_publishes_outbound(self, tmp_path):
-        """InboundMessage -> queue -> response -> OutboundMessage flow."""
-        from EvoScientist.cli.channel import (
-            _bus_inbound_consumer,
-            _message_queue,
-            _set_channel_response,
-        )
-
-        _drain_queue(_message_queue)
-
-        bus = MessageBus()
-        manager = ChannelManager(bus, media_dir=tmp_path)
-        ch = FakeChannel()
-        manager.register(ch)
-
-        consumer = asyncio.create_task(_bus_inbound_consumer(bus, manager))
-
-        await bus.publish_inbound(
-            InboundMessage(
-                channel="fake",
-                sender_id="user1",
-                chat_id="chat1",
-                content="hello agent",
-            )
-        )
-
-        # Wait for consumer to enqueue the message
-        for _ in range(20):
-            if not _message_queue.empty():
-                break
-            await asyncio.sleep(0.05)
-
-        msg = _message_queue.get_nowait()
-        assert msg.content == "hello agent"
-        assert msg.sender == "user1"
-        assert msg.channel_type == "fake"
-
-        # Simulate main-thread response
-        _set_channel_response(msg.msg_id, "Reply to: hello agent")
-
-        outbound = await asyncio.wait_for(
-            bus.consume_outbound(),
-            timeout=2.0,
-        )
-        assert outbound.channel == "fake"
-        assert outbound.chat_id == "chat1"
-        assert "Reply to: hello agent" in outbound.content
-
-        consumer.cancel()
-        try:
-            await consumer
-        except asyncio.CancelledError:
-            pass
-
     async def test_already_sent_sentinel_suppresses_reply(self, tmp_path):
         """A command whose output already reached the channel must not get a
         second "Command executed" style reply from the consumer."""
@@ -582,53 +528,9 @@ class TestBusInboundConsumer:
         assert _pop_channel_response(msg.msg_id) == "final answer"
         _complete_channel_request(msg.msg_id)
 
-    async def test_message_counting(self, tmp_path):
-        """Messages are counted via record_message."""
-        from EvoScientist.cli.channel import (
-            _bus_inbound_consumer,
-            _message_queue,
-            _set_channel_response,
-        )
-
-        _drain_queue(_message_queue)
-
-        bus = MessageBus()
-        manager = ChannelManager(bus, media_dir=tmp_path)
-        ch = FakeChannel()
-        manager.register(ch)
-
-        consumer = asyncio.create_task(_bus_inbound_consumer(bus, manager))
-
-        await bus.publish_inbound(
-            InboundMessage(
-                channel="fake",
-                sender_id="u1",
-                chat_id="c1",
-                content="test",
-            )
-        )
-
-        for _ in range(20):
-            if not _message_queue.empty():
-                break
-            await asyncio.sleep(0.05)
-
-        msg = _message_queue.get_nowait()
-        _set_channel_response(msg.msg_id, "ok")
-
-        await asyncio.wait_for(bus.consume_outbound(), timeout=2.0)
-
-        assert manager._message_counts["fake"]["received"] == 1
-        assert manager._message_counts["fake"]["sent"] == 1
-
-        consumer.cancel()
-        try:
-            await consumer
-        except asyncio.CancelledError:
-            pass
-
     async def test_channel_message_carries_metadata(self, tmp_path):
-        """ChannelMessage carries metadata, chat_id, and message_id."""
+        """InboundMessage -> queue -> response -> OutboundMessage round trip
+        keeps sender, chat, metadata and message id, and counts both ends."""
         from EvoScientist.cli.channel import (
             _bus_inbound_consumer,
             _message_queue,
@@ -662,18 +564,25 @@ class TestBusInboundConsumer:
 
         msg = _message_queue.get_nowait()
         assert msg.content == "with metadata"
+        assert msg.sender == "user1"
+        assert msg.channel_type == "fake"
         assert msg.metadata == {"key": "value"}
         assert msg.chat_id == "chat1"
         assert msg.message_id == "msg-123"
         assert msg.channel_ref is ch
 
-        _set_channel_response(msg.msg_id, "done")
+        _set_channel_response(msg.msg_id, "Reply: done")
 
         outbound = await asyncio.wait_for(
             bus.consume_outbound(),
             timeout=2.0,
         )
         assert outbound.reply_to == "msg-123"
+        assert outbound.channel == "fake"
+        assert outbound.chat_id == "chat1"
+        assert "Reply: done" in outbound.content
+        assert manager._message_counts["fake"]["received"] == 1
+        assert manager._message_counts["fake"]["sent"] == 1
 
         consumer.cancel()
         try:

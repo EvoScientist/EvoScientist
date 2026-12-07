@@ -49,10 +49,6 @@ def test_filter_tools_for_ptc_accepts_default_allowlist():
     )
 
 
-def test_create_code_interpreter_middleware_builds():
-    assert create_code_interpreter_middleware() is not None
-
-
 def test_after_agent_without_a_slot_returns_nothing():
     # A run that ends in its first start hook never ran before_agent.
     mw = create_code_interpreter_middleware()
