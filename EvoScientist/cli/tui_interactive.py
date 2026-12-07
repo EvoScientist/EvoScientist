@@ -2103,8 +2103,8 @@ def run_textual_interactive(
                 busy; the next message that finds the thread idle closes it.
                 A decline waits for the other tasks of the step; a stop during
                 that wait (Ctrl+C) cancels them. A chat's ``/stop`` does not
-                reach the wait, so a channel turn's chat is told without the
-                stop hint.
+                reach the wait, nor does Ctrl+C for a channel turn (its own
+                stop scope), so a channel turn is told without the stop hint.
                 """
                 from ..backends import (
                     REJECT_WAIT_GAVE_UP_NOTICE,
@@ -2127,7 +2127,14 @@ def run_textual_interactive(
                         _ch_mod.publish_to_channel_origin(_tid, chat_notice)
 
                 async def _show_wait_notice() -> None:
-                    _tell_wait(REJECT_WAIT_NOTICE, REJECT_WAIT_NOTICE_NO_STOP)
+                    # A channel turn runs on its chat's stop scope, out of
+                    # Ctrl+C's reach: no stop hint on the console either.
+                    _tell_wait(
+                        REJECT_WAIT_NOTICE_NO_STOP
+                        if _channel_turn
+                        else REJECT_WAIT_NOTICE,
+                        REJECT_WAIT_NOTICE_NO_STOP,
+                    )
 
                 try:
                     await close_parked_checkpoint(
