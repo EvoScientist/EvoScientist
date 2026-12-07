@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import difflib
 import logging
+import posixpath
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
@@ -25,7 +26,11 @@ from langchain.agents.middleware.types import AgentMiddleware
 from langchain_core.messages import ToolMessage
 
 if TYPE_CHECKING:
-    from deepagents.backends.protocol import BackendProtocol, FileDownloadResponse
+    from deepagents.backends.protocol import (
+        BackendProtocol,
+        FileDownloadResponse,
+        LsResult,
+    )
     from langchain.agents.middleware.types import ToolCallRequest
     from langgraph.types import Command
 
@@ -120,7 +125,11 @@ class FileDiffMiddleware(AgentMiddleware):
         name, path = _file_target(request)
         if path is None:
             return handler(request)
-        before = self._read(path) if name in _WRITE_TOOLS else None
+        before = (
+            self._read(path, size_first=name == "write_file")
+            if name in _WRITE_TOOLS
+            else None
+        )
         result = handler(request)
         after = self._read(path) if name in _WRITE_TOOLS else None
         return _reported(request, _with_change(result, name, path, before, after))
@@ -133,7 +142,11 @@ class FileDiffMiddleware(AgentMiddleware):
         name, path = _file_target(request)
         if path is None:
             return await handler(request)
-        before = await self._aread(path) if name in _WRITE_TOOLS else None
+        before = (
+            await self._aread(path, size_first=name == "write_file")
+            if name in _WRITE_TOOLS
+            else None
+        )
         result = await handler(request)
         after = await self._aread(path) if name in _WRITE_TOOLS else None
         # ``difflib`` is CPU-bound; the server's loop serves every other run.
@@ -142,7 +155,12 @@ class FileDiffMiddleware(AgentMiddleware):
         )
         return _reported(request, changed)
 
-    def _read(self, path: str) -> str | object | None:
+    # ``write_file`` may overwrite a file of any size, and a download reads
+    # all of it: its size is checked first (``edit_file`` reads the file
+    # itself anyway).
+    def _read(self, path: str, *, size_first: bool = False) -> str | object | None:
+        if size_first and self._listed_too_large(path):
+            return _TOO_LARGE
         try:
             (response,) = self._backend.download_files([path])
         except Exception:
@@ -150,13 +168,46 @@ class FileDiffMiddleware(AgentMiddleware):
             return _UNREADABLE
         return _text(response)
 
-    async def _aread(self, path: str) -> str | object | None:
+    async def _aread(
+        self, path: str, *, size_first: bool = False
+    ) -> str | object | None:
+        if size_first and await self._alisted_too_large(path):
+            return _TOO_LARGE
         try:
             (response,) = await self._backend.adownload_files([path])
         except Exception:
             logger.debug("Could not read %s for its diff", path, exc_info=True)
             return _UNREADABLE
         return _text(response)
+
+    def _listed_too_large(self, path: str) -> bool:
+        try:
+            return _too_large(self._backend.ls(_parent(path)), path)
+        except Exception:
+            # Not listed: the download reads it.
+            return False
+
+    async def _alisted_too_large(self, path: str) -> bool:
+        try:
+            return _too_large(await self._backend.als(_parent(path)), path)
+        except Exception:
+            return False
+
+
+def _parent(path: str) -> str:
+    return posixpath.dirname(path) or "/"
+
+
+def _too_large(listing: LsResult, path: str) -> bool:
+    """Whether the folder *listing* gives *path* a size over the cap.
+
+    Backends report sizes best effort: an unknown size is not too large.
+    """
+    for entry in getattr(listing, "entries", None) or ():
+        if entry.get("path", "").rstrip("/") == path:
+            size = entry.get("size")
+            return isinstance(size, int) and size > DIFF_INPUT_MAX_CHARS
+    return False
 
 
 def _reported(

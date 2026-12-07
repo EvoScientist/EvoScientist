@@ -63,10 +63,10 @@ def backend(tmp_path):
 
 
 async def test_a_write_stores_the_change(backend, tmp_path):
-    (tmp_path / "a.txt").write_text("old\n")
+    (tmp_path / "a.txt").write_text("old\n", newline="\n")
 
     async def write(_request):
-        (tmp_path / "a.txt").write_text("new\n")
+        (tmp_path / "a.txt").write_text("new\n", newline="\n")
         return _result()
 
     result = await FileDiffMiddleware(backend).awrap_tool_call(
@@ -150,10 +150,10 @@ async def test_a_file_too_large_to_diff_is_reported_truncated(backend, tmp_path)
 
 async def test_a_relative_path_is_read_as_the_tool_resolves_it(backend, tmp_path):
     (tmp_path / "notes").mkdir()
-    (tmp_path / "notes" / "a.md").write_text("old\n")
+    (tmp_path / "notes" / "a.md").write_text("old\n", newline="\n")
 
     async def edit(_request):
-        (tmp_path / "notes" / "a.md").write_text("new\n")
+        (tmp_path / "notes" / "a.md").write_text("new\n", newline="\n")
         return _result()
 
     result = await FileDiffMiddleware(backend).awrap_tool_call(
@@ -232,3 +232,54 @@ async def test_a_reported_file_change_becomes_one_event():
 
     changes = [e for e in events if e["type"] == "file_change"]
     assert changes == [{"type": "file_change", "id": "tc1", "file_change": change}]
+
+
+async def test_changes_of_two_subagents_sharing_a_call_id_are_both_shown():
+    """Some providers number their calls: two sub-agents can both have a ``tc1``."""
+    from EvoScientist.stream.emitter import StreamEventEmitter
+    from EvoScientist.stream.events import _SubagentRegistry, _V3EventProcessor
+
+    registry = _SubagentRegistry()
+    registry.register(("tools:a",), "alpha")
+    registry.register(("tools:b",), "beta")
+    processor = _V3EventProcessor(StreamEventEmitter(), registry, None)
+
+    shown = []
+    for namespace, path in ((["tools:a"], "/a.txt"), (["tools:b"], "/b.txt")) * 2:
+        payload = {
+            "type": "file_change",
+            "tool_call_id": "tc1",
+            "file_change": file_change(path, "old\n", "new\n"),
+        }
+        shown += await processor.process(protocol_event("custom", payload, namespace))
+
+    assert [(e["instance_id"], e["file_change"]["path"]) for e in shown] == [
+        ("tools:a", "/a.txt"),
+        ("tools:b", "/b.txt"),
+    ]
+
+
+async def test_a_write_over_a_large_file_does_not_read_it_first(backend, tmp_path):
+    """``write_file`` may overwrite a file of any size: its listed size is
+    checked before anything reads it."""
+    (tmp_path / "big.log").write_text("x" * (DIFF_INPUT_MAX_CHARS + 1))
+    downloads: list[list[str]] = []
+    download = backend.adownload_files
+
+    async def counted(paths):
+        downloads.append(paths)
+        return await download(paths)
+
+    backend.adownload_files = counted
+
+    async def write(_request):
+        downloads.append(["(write)"])
+        (tmp_path / "big.log").write_text("short\n", newline="\n")
+        return _result()
+
+    result = await FileDiffMiddleware(backend).awrap_tool_call(
+        _request("write_file", file_path="/big.log", content="short\n"), write
+    )
+
+    assert downloads[0] == ["(write)"]
+    assert result.artifact == {"path": "/big.log", "truncated": True}

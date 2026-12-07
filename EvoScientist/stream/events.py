@@ -589,7 +589,7 @@ class _V3EventProcessor:
         # for a message whose text or end has not: a completion from final
         # state repeats neither.
         self._shown_tool_results: set[str] = set()
-        self._shown_file_changes: set[str] = set()
+        self._shown_file_changes: set[tuple[tuple[str, ...], str]] = set()
         self._root_thinking_open = False
         # Root messages by the id their ``message-start`` gives: the one
         # streaming, the one the open thinking belongs to, and those whose
@@ -848,13 +848,13 @@ class _V3EventProcessor:
         """What a file tool changed, as the file-diff middleware reports it."""
         call_id = payload.get("tool_call_id")
         change = payload.get("file_change")
-        if (
-            not isinstance(call_id, str)
-            or call_id in self._shown_file_changes
-            or not is_file_change(change)
-        ):
+        if not isinstance(call_id, str) or not is_file_change(change):
             return []
-        self._shown_file_changes.add(call_id)
+        # Scoped like the tool calls: two sub-agents' calls can share an id.
+        key = (self._tool_scope(self._namespace, subagent), call_id)
+        if key in self._shown_file_changes:
+            return []
+        self._shown_file_changes.add(key)
         return [
             self.emitter.file_change(
                 call_id,
