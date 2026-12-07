@@ -585,6 +585,37 @@ class TestConsumerClosesAtADecline:
         assert closed_at_call == [False, False, True]
         assert _closed(agent) == [REJECTED]
 
+    async def test_a_stop_reply_resumes_no_approval_it_holds(self, tmp_path):
+        """#629: of two pauses the first is approved and the second answered
+        with /stop. Nothing is resumed, the approved one included."""
+        import asyncio
+
+        agent = _parked_agent()
+        first = {**interrupt_event(1), "interrupt_id": "1" * 32}
+        second = {**interrupt_event(2), "interrupt_id": "2" * 32}
+
+        async def _fake_stream(_request):
+            yield first
+            yield second
+
+        consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
+        await self._send(bus)
+        task = asyncio.create_task(consumer.run())
+        replies = iter(["1", "/stop"])
+        prompts = 0
+        while prompts < 2:
+            out = await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)
+            if "Approval Required" in out.content:
+                prompts += 1
+                await self._send(bus, content=next(replies))
+        async with asyncio.timeout(10.0):
+            while not _written(agent):
+                await asyncio.sleep(0.01)
+        await self._stop(consumer, task)
+
+        assert len(gateway.requests) == 1
+        assert _closed(agent) == [REJECTED]
+
     async def test_a_close_that_fails_ends_the_turn_with_one_short_log_line(
         self, tmp_path, caplog
     ):

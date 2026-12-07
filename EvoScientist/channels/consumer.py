@@ -578,8 +578,8 @@ class InboundConsumer:
             _human_rounds = 0
             final_content = ""
             # Why the turn ends once the resumed run stops: set by a decline
-            # (a refusal, a timeout, /stop, an unrecognized reply) or a spent
-            # budget. Answers given before it are still resumed.
+            # (a refusal, a timeout, an unrecognized reply) or a spent budget.
+            # Answers given before it are still resumed; a /stop resumes none.
             ending: ParkedCloseReason | None = None
             refeed_msg: InboundMessage | None = None
             # Total cap is checked after each stream, before the next
@@ -860,6 +860,9 @@ class InboundConsumer:
                     if outcome.decisions is None:
                         # reject / timeout / stop — end the turn
                         ending = "rejected" if outcome.rejected else "unanswered"
+                        if outcome.stopped:
+                            # A stop runs nothing more, held approvals included.
+                            answers.clear()
                         break
                     answers[interrupt_id] = {"decisions": outcome.decisions}
                     carry = carry and answer_keeps_grant(

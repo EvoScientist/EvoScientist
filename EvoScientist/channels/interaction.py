@@ -674,7 +674,9 @@ class ApprovalOutcome:
     session holds a grant once this outcome is returned, which the reply that
     grants does too. ``rejected`` is True when a human replied and did not
     approve, a stop included; a decline without it (timeout, a prompt that
-    could not be sent) was left unanswered.
+    could not be sent) was left unanswered. ``stopped`` is True when that
+    reply was ``/stop``: the caller ends the turn without resuming anything,
+    approvals it already holds included.
     """
 
     decisions: list[dict] | None = None
@@ -686,6 +688,7 @@ class ApprovalOutcome:
     session_granted: bool = False
     grant_in_force: bool = False
     rejected: bool = False
+    stopped: bool = False
 
 
 async def resolve_approval(
@@ -739,7 +742,7 @@ async def resolve_approval(
         return ApprovalOutcome(prompted=True)
 
     if is_stop_command(reply):
-        return ApprovalOutcome(prompted=True, rejected=True)
+        return ApprovalOutcome(prompted=True, rejected=True, stopped=True)
 
     decision = parse_approval_reply(reply)
     if decision == "auto":
