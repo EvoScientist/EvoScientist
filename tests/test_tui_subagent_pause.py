@@ -905,8 +905,8 @@ async def test_a_sub_agent_that_is_not_announced_again_does_not_keep_spinning(
     monkeypatch, workspace
 ):
     """Both sub-agents ask and both are approved. The first command's last
-    events arrive while the second approval is open and are dropped with the
-    rest of that stream call, and the next call says nothing about it."""
+    events arrive while the second approval is open; the stream is read to its
+    end, so its row settles there, and the next call says nothing about it."""
     no_config_rule(monkeypatch)
     script = [
         [*_sub_agent(1), *_sub_agent(2), approval_interrupt(1)],
@@ -919,7 +919,7 @@ async def test_a_sub_agent_that_is_not_announced_again_does_not_keep_spinning(
     ) as run:
         await run.reached_call(3)
         rows = _rows(run.app)
-        assert rows["sub-1"] == INTERRUPTED
+        assert rows["sub-1"][0] == "success"
         assert rows["sub-2"][0] == "running"
         assert run.boxes() == {"sub-1": False, "sub-2": True}
         await run.finish()

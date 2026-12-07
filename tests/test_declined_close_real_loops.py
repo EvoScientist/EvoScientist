@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
+import time
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -452,3 +453,126 @@ async def test_the_tui_closes_a_decline_when_ctrl_c_stops_the_sibling(
     assert close_result(results["t1"]) == NOT_FINISHED
     assert close_result(results["t2"]) == NOT_FINISHED
     assert _files(tmp_path) == ["b1.txt"]
+
+
+# -- #629: two sub-agents at a pause at once ---------------------------------------
+
+# Appends "start" to <name>.log, waits for go.txt, appends "end". Python, so
+# the command runs the same in bash and in cmd.exe.
+_WAITER = """\
+import pathlib, sys, time
+log = pathlib.Path(sys.argv[1] + ".log")
+with log.open("a") as f:
+    f.write("start\\n")
+while not pathlib.Path("go.txt").exists():
+    time.sleep(0.02)
+with log.open("a") as f:
+    f.write("end\\n")
+"""
+
+
+def _waiter(tmp_path, name: str) -> str:
+    (tmp_path / "waiter.py").write_text(_WAITER)
+    return f'"{sys.executable}" waiter.py {name}'
+
+
+def _log(tmp_path, name: str) -> list[str]:
+    path = tmp_path / f"{name}.log"
+    return path.read_text().split() if path.exists() else []
+
+
+def _release_once_started(held: _Held, log, seconds: float = 2.0) -> None:
+    """Let the sibling go on once the approved command has started, or after
+    *seconds* when it does not start first: the approved command must not run
+    before every pause of the run is answered."""
+
+    def _watch() -> None:
+        deadline = time.monotonic() + seconds
+        while not log.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        held.release.set()
+
+    threading.Thread(target=_watch, daemon=True).start()
+
+
+def _parallel_commands(tmp_path) -> tuple[dict[str, list[Any]], _Held]:
+    """Sub-agent A asks to run a command at once; B asks once released."""
+    held = _Held(
+        AIMessage(
+            "", tool_calls=[_call("b1", "execute", command=_waiter(tmp_path, "b"))]
+        )
+    )
+    scripts = {
+        "go": [
+            AIMessage("", tool_calls=[_task("t1", "SUBA"), _task("t2", "SUBB")]),
+            AIMessage("main done"),
+        ],
+        "SUBA": [
+            AIMessage(
+                "", tool_calls=[_call("a1", "execute", command=_waiter(tmp_path, "a"))]
+            ),
+            AIMessage("suba done"),
+        ],
+        "SUBB": [held, AIMessage("subb done")],
+    }
+    return scripts, held
+
+
+@pytest.mark.parametrize("second", ["approve", "decline"])
+async def test_the_tui_runs_an_approved_sub_agent_command_once(
+    monkeypatch, workspace, tmp_path, second
+):
+    """#629: A's approval is answered while B still works, and B asks next.
+    One resume answers both once the run has stopped, so A's command starts
+    once; a declined B never runs and A still finishes."""
+    scripts, held = _parallel_commands(tmp_path)
+    agent = _agent(tmp_path, scripts)
+    asked: list[str] = []
+
+    async def _answer(widget):
+        command = widget._action_requests[0]["args"]["command"]
+        asked.append(command[-1])
+        if command.endswith(" a"):
+            _release_once_started(held, tmp_path / "a.log")
+            decisions = [{"type": "approve"}]
+        else:
+            (tmp_path / "go.txt").write_text("")
+            decisions = [{"type": "approve"}] if second == "approve" else None
+        return SimpleNamespace(decisions=decisions, auto_approve_session=False)
+
+    app, gateway = await _tui(monkeypatch, workspace, agent, _answer)
+    requests: list[Any] = []
+    stream_events = LocalGraphGateway.stream_events
+
+    def _recording(self, request):
+        requests.append(request.message)
+        return stream_events(self, request)
+
+    monkeypatch.setattr(LocalGraphGateway, "stream_events", _recording)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        app._runtime_gateways = RuntimeGateways(
+            thread_store=gateway.thread_store, graph_gateway=gateway
+        )
+        turn = asyncio.ensure_future(app._stream_with_widgets("go"))
+        try:
+            await asyncio.wait_for(turn, timeout=30)
+            position, _ = await _results(agent, app._conversation_tid)
+            rows = _rows(app)
+        finally:
+            held.release.set()
+            (tmp_path / "go.txt").write_text("")
+            await _settle(turn)
+
+    assert asked == ["a", "b"]
+    assert _log(tmp_path, "a") == ["start", "end"]
+    assert position == ()
+    # The prompt, then one resume carrying every answer.
+    assert len(requests) == 2
+    assert len(requests[1].resume) == (2 if second == "approve" else 1)
+    if second == "approve":
+        assert _log(tmp_path, "b") == ["start", "end"]
+        assert (rows["a1"], rows["b1"]) == ("success", "success")
+    else:
+        assert _log(tmp_path, "b") == []
+        assert (rows["a1"], rows["b1"]) == ("success", "rejected")

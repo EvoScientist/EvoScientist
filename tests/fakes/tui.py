@@ -265,7 +265,8 @@ async def ctrl_c_turn(
 
 
 def pausing_stream(script: list[list[dict]]):
-    """One list of events per stream call; a call that pauses stays open until closed."""
+    """One list of events per stream call; a call that pauses ends as the run
+    stops there, with the ``done`` every stream ends with."""
     calls = 0
 
     async def _fake_stream(_request):
@@ -275,7 +276,7 @@ def pausing_stream(script: list[list[dict]]):
         for event in events:
             yield event
         if events and events[-1]["type"] in ("interrupt", "ask_user"):
-            await asyncio.Event().wait()
+            yield {"type": "done", "response": ""}
 
     return _fake_stream
 

@@ -19,7 +19,10 @@ from tests.fakes.tui import capture_app
 
 @pytest.mark.parametrize("pause", ["interrupt", "ask_user"])
 async def test_pause_closes_stream_in_tui_turn_context(monkeypatch, workspace, pause):
-    """A TUI pause must release the run sink before the resumed round."""
+    """A TUI pause must release the run sink before the resumed round.
+
+    The paused run's stream ends with its ``done``; the TUI reads it to the
+    end before it resumes."""
     stream_calls = 0
     started_in: list[asyncio.Task | None] = []
     closed_in: list[asyncio.Task | None] = []
@@ -49,7 +52,7 @@ async def test_pause_closes_stream_in_tui_turn_context(monkeypatch, workspace, p
                         "interrupt_id": "question-1",
                         "questions": [{"question": "Continue?"}],
                     }
-                await asyncio.Event().wait()
+                yield {"type": "done", "response": ""}
             else:
                 yield {"type": "text", "content": "final answer"}
                 yield {"type": "done", "response": "final answer"}

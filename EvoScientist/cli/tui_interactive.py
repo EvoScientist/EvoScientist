@@ -2153,6 +2153,32 @@ def run_textual_interactive(
 
             _turn_granted = approve_all_at_start
             _approve_all_carry = _turn_granted or self._hitl_auto_approve
+            # Answers to this stream's pauses, by interrupt id. The stream is
+            # read to its end and they go out as one resume: a resume re-runs
+            # every task still running, so sending it earlier runs an approved
+            # sibling command twice (#629).
+            _answers: dict[str, Any] = {}
+            # Whether every held answer may carry the session grant.
+            _answers_carry = True
+
+            def _hold(interrupt_id: Any, answer: Any, carry: bool) -> None:
+                nonlocal _answers_carry, _hitl_resuming
+                _answers[interrupt_id] = answer
+                _answers_carry = _answers_carry and carry
+                _hitl_resuming = True
+
+            def _cannot_hold(interrupt_id: Any) -> bool:
+                """A pause already answered, or one that cannot join the held
+                answers in one resume: it stays parked and comes back after it."""
+                from ..backends import is_interrupt_id
+
+                if not _answers:
+                    return False
+                return interrupt_id in _answers or not (
+                    is_interrupt_id(interrupt_id)
+                    and all(map(is_interrupt_id, _answers))
+                )
+
             while True:
                 if is_stream_cancel_requested(cancel_scope):
                     # A stop before the turn's first stream never enters
@@ -2179,6 +2205,8 @@ def run_textual_interactive(
                 state.pending_ask_user = None
                 _hitl_resuming = False
                 _hitl_unresolved = False
+                _answers.clear()
+                _answers_carry = True
                 # A resumed stream says again which sub-agents are at a pause.
                 _paused_boxes.clear()
                 # Reset per-round widgets so resumed streams get fresh ones
@@ -2679,20 +2707,25 @@ def run_textual_interactive(
                                 )
 
                         elif event_type == "ask_user":
-                            if _hitl_declined is not None:
+                            if (
+                                _hitl_declined is not None
+                                or _hitl_budget_exhausted
+                                or _cannot_hold(event.get("interrupt_id"))
+                            ):
                                 continue
                             questions = event.get("questions", [])
                             if questions:
                                 # Budget refusal must precede the prompt:
                                 # the 50th answer was already resumed; this
                                 # pending is the one we refuse (issue #469).
+                                # The stream is still read to its end.
                                 if hitl_budget_stop(
                                     human_rounds=_human_rounds,
                                     total_rounds=_hitl_round,
                                     needs_human=True,
                                 ):
                                     _hitl_budget_exhausted = True
-                                    break
+                                    continue
                                 _human_rounds += 1  # ask_user always prompts a human
                                 # Channel messages: use channel-based text prompt
                                 if channel_ask_user_fn is not None:
@@ -2733,16 +2766,11 @@ def run_textual_interactive(
                                     except Exception:
                                         pass
                                     _prompt.disabled = False
-                                from ..backends import build_ask_user_resume
-
-                                _stream_input = build_ask_user_resume(
-                                    event.get("interrupt_id"), result
+                                _hold(
+                                    event.get("interrupt_id"),
+                                    result,
+                                    _turn_granted or self._hitl_auto_approve,
                                 )
-                                _approve_all_carry = (
-                                    _turn_granted or self._hitl_auto_approve
-                                )
-                                _hitl_resuming = True
-                                break  # re-enter outer HITL loop
 
                         elif event_type == "interrupt":
                             action_reqs = event.get("action_requests", [])
@@ -2755,16 +2783,19 @@ def run_textual_interactive(
                             )
                             # Before the budget checks and the automatic
                             # answers: after a decline nothing restarts the turn.
-                            if _hitl_declined is not None:
-                                continue
                             interrupt_id = event.get("interrupt_id")
-                            # Only an answer produced by the grant sets it below.
-                            _approve_all_carry = False
+                            if (
+                                _hitl_declined is not None
+                                or _hitl_budget_exhausted
+                                or _cannot_hold(interrupt_id)
+                            ):
+                                continue
 
                             # HITL: session "approve all" blanket-approves.
                             # The human budget does not apply; the total cap
-                            # does, and it is checked before a resume is built
+                            # does, and it is checked before an answer is held
                             # so the loop cannot exit holding an unsent one.
+                            # Only an answer produced by the grant carries it.
                             if self._hitl_auto_approve:
                                 if hitl_budget_stop(
                                     human_rounds=_human_rounds,
@@ -2772,16 +2803,10 @@ def run_textual_interactive(
                                     needs_human=False,
                                 ):
                                     _hitl_budget_exhausted = True
-                                    break
-                                from ..backends import build_hitl_resume
-
+                                    continue
                                 decisions = _session_auto_approve_decisions(action_reqs)
-                                _stream_input = build_hitl_resume(
-                                    interrupt_id, decisions
-                                )
-                                _approve_all_carry = True
-                                _hitl_resuming = True
-                                break  # re-enter outer HITL loop
+                                _hold(interrupt_id, {"decisions": decisions}, True)
+                                continue
 
                             # Channel messages: use channel-based text approval.
                             # The bridge owns the channel session grant, so it
@@ -2803,7 +2828,7 @@ def run_textual_interactive(
                                 )
                                 if outcome.budget_exhausted:
                                     _hitl_budget_exhausted = True
-                                    break
+                                    continue
                                 if outcome.prompted:
                                     _human_rounds += 1
                                 decisions = outcome.decisions
@@ -2815,22 +2840,18 @@ def run_textual_interactive(
                                     response = await _mark_cancelled_response()
                                     break
                                 if decisions is not None:
-                                    from ..backends import (
-                                        answer_keeps_grant,
-                                        build_hitl_resume,
-                                    )
+                                    from ..backends import answer_keeps_grant
 
-                                    _stream_input = build_hitl_resume(
-                                        interrupt_id, decisions
-                                    )
                                     _turn_granted = (
                                         _turn_granted or outcome.grant_in_force
                                     )
-                                    _approve_all_carry = answer_keeps_grant(
-                                        outcome.session_granted, decisions
+                                    _hold(
+                                        interrupt_id,
+                                        {"decisions": decisions},
+                                        answer_keeps_grant(
+                                            outcome.session_granted, decisions
+                                        ),
                                     )
-                                    _hitl_resuming = True
-                                    break  # re-enter outer HITL loop
                                 else:
                                     # Tools still running may be siblings that
                                     # finish; they are marked when the stream ends.
@@ -2868,7 +2889,7 @@ def run_textual_interactive(
                                     needs_human=False,
                                 ):
                                     _hitl_budget_exhausted = True
-                                    break
+                                    continue
                                 # A config-level rejection (e.g. auto_approve
                                 # refusing a dangerous command) must be visible
                                 # before the silent resume - otherwise the
@@ -2881,13 +2902,10 @@ def run_textual_interactive(
                                             style="yellow",
                                         )
                                         break
-                                from ..backends import build_hitl_resume
-
-                                _stream_input = build_hitl_resume(
-                                    interrupt_id, _cfg_decisions
+                                _hold(
+                                    interrupt_id, {"decisions": _cfg_decisions}, False
                                 )
-                                _hitl_resuming = True
-                                break  # re-enter outer HITL loop with resume
+                                continue
 
                             # Refuse BEFORE mounting the approval widget, so
                             # the user's choice cannot be collected and then
@@ -2898,7 +2916,7 @@ def run_textual_interactive(
                                 needs_human=True,
                             ):
                                 _hitl_budget_exhausted = True
-                                break
+                                continue
                             # Interactive TUI: mount approval widget
                             # Disable main prompt so it can't steal focus
                             _human_rounds += 1  # a human answers the widget
@@ -2940,7 +2958,6 @@ def run_textual_interactive(
                                     and not is_stream_cancel_requested(cancel_scope)
                                 ):
                                     self._hitl_auto_approve = True
-                                from ..backends import build_hitl_resume
                                 from ..channels.interaction import (
                                     decisions_after_human_approval,
                                 )
@@ -2951,9 +2968,7 @@ def run_textual_interactive(
                                     _human = decisions_after_human_approval(
                                         action_reqs, _cfg_rejections
                                     )
-                                _stream_input = build_hitl_resume(interrupt_id, _human)
-                                _hitl_resuming = True
-                                break  # re-enter outer HITL loop with resume
+                                _hold(interrupt_id, {"decisions": _human}, False)
                             else:
                                 # Tools still running may be siblings that
                                 # finish; they are marked when the stream ends.
@@ -2970,6 +2985,10 @@ def run_textual_interactive(
                                     break
 
                         elif event_type == "done":
+                            # The run stopped at answered pauses; the turn's
+                            # answer and usage come with the resumed run's end.
+                            if _hitl_resuming:
+                                continue
                             # Clean up transient indicators
                             await _preserve_active_narration()
                             await _remove_w(processing_w)
@@ -3053,13 +3072,16 @@ def run_textual_interactive(
                         )
                     else:
                         self._append_system(f"Error: {exc}", style="red")
+                    # A failed stream resumes nothing: its pause is closed.
+                    _answers.clear()
+                    _hitl_resuming = False
                 finally:
                     # Three steps, so that a Ctrl+C or an error in one of the
                     # waits still leaves every row settled and a decline closed.
                     _cleaned_up = False
                     try:
                         try:
-                            # A HITL or ask_user event leaves the loop early.
+                            # A stop leaves the loop early.
                             # Close the iterator here, in the turn task and its
                             # ContextVar context, instead of leaving cleanup to
                             # the event loop's async-generator finalizer
@@ -3112,7 +3134,10 @@ def run_textual_interactive(
                                 )
                             ):
                                 _hitl_unresolved = True
-                            _ends_at_pause = (
+                            # Held answers are resumed even after a later
+                            # decline or a spent budget; a stop resumes nothing.
+                            _will_resume = _hitl_resuming and not _stopped
+                            _ends_at_pause = not _will_resume and (
                                 _hitl_budget_exhausted
                                 or _hitl_unresolved
                                 or _hitl_declined is not None
@@ -3126,7 +3151,7 @@ def run_textual_interactive(
                             # (skip if HITL approved — tools will continue next
                             # round; at a pause they wait for the rejected mark
                             # of the close)
-                            if _cut_beside or not (_hitl_resuming or _ends_at_pause):
+                            if _cut_beside or not (_will_resume or _ends_at_pause):
                                 _expand_completed_tools()
                                 for tw in tool_widgets.values():
                                     if tw._status == "running":
@@ -3209,6 +3234,17 @@ def run_textual_interactive(
                 if is_stream_cancel_requested(cancel_scope):
                     response = await _mark_cancelled_response()
                     break
+                if _answers:
+                    # The run has stopped: one resume answers every held
+                    # pause. A pause left out (declined, refused by the
+                    # budget) stays parked and is closed once this run ends.
+                    from ..backends import build_combined_resume, resume_declines
+
+                    _stream_input = build_combined_resume(_answers)
+                    _approve_all_carry = _answers_carry and not resume_declines(
+                        _stream_input
+                    )
+                    continue
                 if _hitl_budget_exhausted or _hitl_declined is not None:
                     # A pending was refused before a prompt or resume was
                     # built, or the user declined. The close below ends the
@@ -3225,8 +3261,6 @@ def run_textual_interactive(
                     # same user message; close the checkpoint instead.
                     _hitl_unresolved = True
                     break
-                # Otherwise _stream_input was set to Command(resume=...)
-                # by the interrupt handler above; loop continues.
 
             _close_target = GraphTarget(local_graph=agent, **self._dirs.metadata())
             _close_tid = thread_id_override or self._conversation_tid
