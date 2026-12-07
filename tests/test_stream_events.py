@@ -771,7 +771,12 @@ class TestV3ProtocolStreaming:
         results = [e for e in events if e.get("type") == "tool_result"]
         assert [r["success"] for r in results] == [False, True]
 
-    async def test_a_long_result_is_sent_whole(self):
+    @pytest.mark.parametrize(
+        ("namespace", "result_type"),
+        [((), "tool_result"), (("task", "abc"), "subagent_tool_result")],
+        ids=["main agent", "sub-agent"],
+    )
+    async def test_a_long_result_is_sent_whole(self, namespace, result_type):
         """Events carry the whole output; renderers shorten it."""
         content = (
             "\n".join(f"collected line {i}" for i in range(400))
@@ -784,10 +789,14 @@ class TestV3ProtocolStreaming:
             artifact={"exit_code": 1, "truncated": False},
         )
         agent = FakeV3Agent(
-            [tool_started("execute", {"command": "pytest"}), tool_finished(output)]
+            [
+                tool_started("execute", {"command": "pytest"}, namespace=namespace),
+                tool_finished(output, namespace=namespace),
+            ],
+            subagents=[FakeSubagent(namespace, "research-agent")] if namespace else [],
         )
         events = await collect_events(agent)
-        result = next(e for e in events if e.get("type") == "tool_result")
+        result = next(e for e in events if e.get("type") == result_type)
         assert result["content"] == content
 
     async def test_a_long_tool_error_is_sent_whole(self):
