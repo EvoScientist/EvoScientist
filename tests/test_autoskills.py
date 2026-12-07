@@ -2199,6 +2199,8 @@ def test_revert_refuses_a_twin_folder_in_the_same_tier(tmp_path):
     [
         {"workspace_dir": None},
         {"approved_skill_path": ["not", "a", "path"]},
+        {"approved_skill_path": None},
+        {"approved_skill_path": ""},
     ],
 )
 def test_revert_refuses_a_manifest_it_cannot_check(tmp_path, changes):
@@ -2231,25 +2233,6 @@ def test_revert_refuses_an_installed_path_that_is_a_file(tmp_path):
 
     assert result["error"] == "skill_changed"
     assert installed.is_file()
-
-
-@pytest.mark.parametrize("approved_skill_path", [None, ""])
-def test_revert_refuses_an_approval_with_no_recorded_path(
-    tmp_path, approved_skill_path
-):
-    memory_dir, _skills_dir, installed = _approved_create_with_script(tmp_path)
-    _edit_manifest(
-        memory_dir,
-        "focused-validation",
-        approved_skill_path=approved_skill_path,
-    )
-
-    result = revert_skill_proposal(memory_dir, "focused-validation")
-
-    assert result["reverted"] is False
-    assert result["error"] == "skill_changed"
-    assert (installed / "SKILL.md").is_file()
-    assert _manifest(memory_dir, "focused-validation")["status"] == "approved"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges")

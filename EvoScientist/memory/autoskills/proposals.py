@@ -2291,6 +2291,9 @@ def _revert_skill_proposal_locked(
     no digests of what it installed, as long as the skill is still there: Undo
     cannot tell which files are its own. Each step can be retried: the
     manifest keeps its decision until the skill is gone and the mark is settled.
+    A missing install path is also refused because Undo cannot safely locate the
+    directory to remove; repair the manifest by hand, and if the skill folder is
+    already gone, the approval may remain stuck until that record is repaired.
 
     Returns the result, and whether the skill index has to be told: the caller
     does that once the draft's lock has been released.
