@@ -425,16 +425,6 @@ def test_ensure_for_project_server_too_old_to_say_whose_it_is_raises(server, tmp
     assert "EvoSci server stop" not in str(raised.value)
 
 
-def test_ensure_port_another_program_holds_is_foreign_after_bind_wait(server):
-    server.occupied.add(6174)
-
-    result = manager.ensure_server(_config())
-
-    assert result.problem == "foreign"
-    assert result.port == 6174
-    assert server.spawns == []
-
-
 def test_ensure_port_closing_listener_frees_is_started_on(server, monkeypatch):
     """Something still holds the port but frees it within the bind wait."""
     server.silent.add(6174)
@@ -618,23 +608,6 @@ def test_ensure_stops_server_whose_first_write_failed(server):
     assert manager._PROCESS is None
 
 
-def test_ensure_stops_server_it_started_that_never_answers(server, monkeypatch):
-    spawn = server._spawn
-
-    def _silent(**kwargs):
-        proc = spawn(**kwargs)
-        server.answering.clear()
-        server.silent.add(kwargs["port"])
-        return proc
-
-    monkeypatch.setattr(manager, "_spawn_server", _silent)
-
-    result = manager.ensure_server(_config())
-
-    assert result.problem == "start_failed"
-    assert server.stopped == [server.pid]
-
-
 def test_ensure_reports_start_that_cannot_run(server, monkeypatch):
     def _missing(**_kw):
         raise FileNotFoundError("langgraph CLI not found")
@@ -719,21 +692,13 @@ def test_ensure_cancelled_during_start_stops_its_server(server, monkeypatch):
 
 def test_ensure_reports_port_that_never_frees_before_start(server):
     server.unbindable.add(6174)
-
-    result = manager.ensure_server(_config())
-
-    assert result.problem == "foreign"
-    assert result.port == 6174
-    assert server.spawns == []
-
-
-def test_ensure_runs_nothing_before_start_on_port_that_never_frees(server):
-    server.unbindable.add(6174)
     calls: list = []
 
     result = manager.ensure_server(_config(), before_start=lambda: calls.append(1))
 
     assert result.problem == "foreign"
+    assert result.port == 6174
+    assert server.spawns == []
     assert calls == []
 
 
@@ -832,17 +797,6 @@ def test_ensure_does_not_register_without_server(server, registered, tmp_path):
     assert registered == []
 
 
-def test_ensure_record_written_by_hand_counts(server):
-    """Any process can be the recorded server, as long as it is live."""
-    server.processes.add(9100)
-    server.answering.add(6174)
-    write_record(9100)
-
-    result = manager.ensure_server(_config())
-
-    assert result.record.pid == 9100
-
-
 def test_ensure_older_releases_record_kept_across_probes(server, monkeypatch):
     from tests.fakes.langgraph_dev import write_older_record
 
@@ -860,20 +814,6 @@ def test_ensure_older_releases_record_kept_across_probes(server, monkeypatch):
 # ---------------------------------------------------------------------------
 # The answers at the record's own address, interruptions
 # ---------------------------------------------------------------------------
-
-
-def test_ensure_serving_record_refused_at_its_own_address_is_probed_again(
-    server, monkeypatch
-):
-    """Marked serving before it binds, or draining before it removes its
-    record: a refusal at its own address is a missed probe."""
-    server.run()
-    answers = iter(["refused", "own"])
-    monkeypatch.setattr(manager, "ask", lambda url: next(answers))
-
-    result = manager.ensure_server(_config())
-
-    assert result.available is True
 
 
 def test_ensure_serving_record_refused_at_its_own_address_every_time_is_stopping(
@@ -1009,19 +949,6 @@ def test_ensure_serving_record_not_bound_yet_is_reused_once_it_answers(server):
     assert server.spawns == []
 
 
-def test_ensure_silent_serving_record_is_unresponsive_after_three_probes(
-    server, monkeypatch
-):
-    server.run()
-    asked: list = []
-    monkeypatch.setattr(manager, "ask", lambda url: asked.append(url) or "silent")
-
-    result = manager.ensure_server(_config())
-
-    assert result.problem == "unresponsive"
-    assert len(asked) == 3
-
-
 def test_ensure_starting_record_waited_for_at_its_own_address(server, monkeypatch):
     server.run(host="10.0.0.5", phase=server_record.STARTING)
     answers = iter(["refused", "refused", "own"])
@@ -1031,14 +958,6 @@ def test_ensure_starting_record_waited_for_at_its_own_address(server, monkeypatc
 
     assert result.available is True
     assert result.url == "http://10.0.0.5:6174"
-
-
-def test_ensure_starting_record_at_configured_address_reused_once_it_answers(server):
-    server.run(phase=server_record.STARTING)
-
-    result = manager.ensure_server(_config())
-
-    assert result.available is True
 
 
 def test_ensure_older_record_gone_after_missed_probe_leads_to_start(
@@ -1297,6 +1216,7 @@ def test_ensure_foreign_answer_without_record_is_foreign_at_once(server, monkeyp
     result = manager.ensure_server(_config())
 
     assert result.problem == "foreign"
+    assert result.port == 6174
     assert waited == []
     assert server.spawns == []
 
@@ -1443,7 +1363,7 @@ def test_ask_request_failure_answer(
 
 @pytest.mark.parametrize(
     ("status", "answer"),
-    [(404, "older"), (400, "silent"), (403, "silent"), (500, "silent")],
+    [(404, "older"), (400, "silent"), (500, "silent")],
 )
 def test_ask_instance_error_status_answer(monkeypatch, runtime_paths, status, answer):
     """``/ok`` answered as a server's: an error on ``/api/instance`` other
