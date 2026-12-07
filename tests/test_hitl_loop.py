@@ -29,7 +29,7 @@ from EvoScientist.channels.consumer import InboundConsumer
 from EvoScientist.middleware import events as mw_events
 from EvoScientist.paths import Workspace
 from EvoScientist.stream import display as display_mod
-from tests.fakes.common import FakeCheckpointAgent, FakeGraphGateway
+from tests.fakes.common import FakeCheckpointAgent, FakeGraphGateway, no_config_rule
 from tests.fakes.common import StubChannel as _StubChannel
 from tests.fakes.common import attended_config as _attended_config
 from tests.fakes.common import interrupt_event as _interrupt_event
@@ -875,13 +875,8 @@ class TestConsumerSessionGrantReachesTheGraph:
         assert self._keyed(gateway) == [True, True, True]
 
     async def test_the_reply_that_grants_is_sent_unkeyed(self, tmp_path, monkeypatch):
-        import EvoScientist.channels.interaction as interaction_mod
 
-        monkeypatch.setattr(
-            interaction_mod,
-            "config_policy_snapshot",
-            lambda reqs, _settings=None: (None, {}),
-        )
+        no_config_rule(monkeypatch)
         consumer, bus, gateway = self._consumer(_interrupts_then_done(2), tmp_path)
         await self._send(bus)
         task = asyncio.create_task(consumer.run())
@@ -924,13 +919,8 @@ class TestConsumerSessionGrantReachesTheGraph:
         assert self._keyed(gateway) == [False, False]
 
     async def test_a_declined_reply_sends_no_further_call(self, tmp_path, monkeypatch):
-        import EvoScientist.channels.interaction as interaction_mod
 
-        monkeypatch.setattr(
-            interaction_mod,
-            "config_policy_snapshot",
-            lambda reqs, _settings=None: (None, {}),
-        )
+        no_config_rule(monkeypatch)
         consumer, bus, gateway = self._consumer(_interrupts_then_done(2), tmp_path)
         await self._send(bus)
         task = asyncio.create_task(consumer.run())
@@ -1047,13 +1037,8 @@ class TestConsumerSessionGrantReachesTheGraph:
     async def test_an_approval_that_times_out_sends_no_further_call(
         self, tmp_path, monkeypatch
     ):
-        import EvoScientist.channels.interaction as interaction_mod
 
-        monkeypatch.setattr(
-            interaction_mod,
-            "config_policy_snapshot",
-            lambda reqs, _settings=None: (None, {}),
-        )
+        no_config_rule(monkeypatch)
         monkeypatch.setattr(consumer_mod, "HITL_APPROVAL_TIMEOUT", 0.05)
         consumer, bus, gateway = self._consumer(_interrupts_then_done(2), tmp_path)
         await self._send(bus)
@@ -1068,13 +1053,8 @@ class TestConsumerSessionGrantReachesTheGraph:
 
     async def test_a_refed_reply_starts_an_unkeyed_turn(self, tmp_path, monkeypatch):
         """An unrecognized reply declines the approval and becomes a new turn."""
-        import EvoScientist.channels.interaction as interaction_mod
 
-        monkeypatch.setattr(
-            interaction_mod,
-            "config_policy_snapshot",
-            lambda reqs, _settings=None: (None, {}),
-        )
+        no_config_rule(monkeypatch)
         consumer, bus, gateway = self._consumer(_interrupts_then_done(1), tmp_path)
         await self._send(bus)
         task = asyncio.create_task(consumer.run())

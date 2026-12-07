@@ -25,7 +25,7 @@ from EvoScientist.EvoScientist import create_cli_agent
 from EvoScientist.gateway import RuntimeGateways
 from EvoScientist.gateway.local import LocalGraphGateway
 from EvoScientist.paths import Workspace
-from tests.fakes.common import close_result
+from tests.fakes.common import close_result, no_config_rule
 from tests.fakes.tui import capture_app
 
 pytestmark = pytest.mark.usefixtures("no_mcp")
@@ -343,18 +343,13 @@ async def test_the_tui_shows_an_approved_sub_agent_command_as_running(
 
 
 async def test_the_consumer_closes_a_declined_sub_agent_command(tmp_path, monkeypatch):
-    import EvoScientist.channels.interaction as interaction_mod
     from EvoScientist.channels.bus.events import InboundMessage
     from EvoScientist.channels.bus.message_bus import MessageBus
     from EvoScientist.channels.channel_manager import ChannelManager
     from EvoScientist.channels.consumer import InboundConsumer
     from tests.fakes.common import StubChannel
 
-    monkeypatch.setattr(
-        interaction_mod,
-        "config_policy_snapshot",
-        lambda reqs, _settings=None: (None, {}),
-    )
+    no_config_rule(monkeypatch)
     scripts = {
         "go": [AIMessage("", tool_calls=[_task("t1", "SUBA")])],
         "SUBA": [

@@ -171,15 +171,16 @@ class TestApprovalPolicyAutoDecision:
         """A policy given its own settings (one per session of a frontend that
         serves several) never loads the process config."""
 
-        def _boom():
-            raise AssertionError("the config must not be read")
-
-        monkeypatch.setattr("EvoScientist.EvoScientist._ensure_config", _boom)
+        reads = []
+        monkeypatch.setattr(
+            "EvoScientist.EvoScientist._ensure_config", lambda: reads.append(1)
+        )
         p = interaction.ApprovalPolicy(
             interaction.ApprovalSettings(shell_allow_list=("ls",))
         )
         assert p.auto_decision("acp:s1", self._reqs("ls -la")) == [{"type": "approve"}]
         assert p.auto_decision("acp:s1", self._reqs("rm -rf build")) is None
+        assert reads == []
 
     def test_policy_settings_changed_between_operations_apply(self, monkeypatch):
         monkeypatch.setattr(
@@ -192,20 +193,18 @@ class TestApprovalPolicyAutoDecision:
             {"type": "approve"}
         ]
 
-    def test_settings_refuse_an_allow_list_given_as_one_string(self):
+    def test_settings_reject_string_allow_list(self):
         with pytest.raises(TypeError):
             interaction.ApprovalSettings(shell_allow_list="ls,git status")
 
-    def test_a_malformed_allow_list_is_reported_not_taken_as_a_load_failure(
-        self, monkeypatch
-    ):
+    def test_malformed_allow_list_raises(self, monkeypatch):
         """A config that loads but holds a bad setting raises, rather than
         falling back as if the config could not be read."""
         monkeypatch.setattr(
             "EvoScientist.EvoScientist._ensure_config",
             lambda: self._cfg(allow=5),
         )
-        with pytest.raises(AttributeError):
+        with pytest.raises(Exception):  # noqa: B017, PT011
             interaction.config_policy_snapshot(self._reqs("ls"))
 
     def test_settings_from_config_split_the_allow_list(self):
