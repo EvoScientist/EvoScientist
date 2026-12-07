@@ -3680,41 +3680,18 @@ _TASK_STARTED = _tool(
 
 
 @pytest.mark.parametrize(
-    ("ending", "interrupts", "paused"),
+    ("task_call", "description"),
     [
-        pytest.param(
-            [_input_requested(["tools:task-1"]), _lifecycle("run-1", "interrupted")],
-            [],
-            True,
-            id="pause",
-        ),
-        pytest.param([_lifecycle("run-1", "completed")], None, False, id="complete"),
+        pytest.param([_TASK_STARTED], "Survey the literature", id="task-call"),
+        # A resumed stream can lack the ``task`` call.
+        pytest.param([], "", id="no-task-call"),
     ],
 )
-async def test_open_subagent_ends_paused_only_when_the_turn_pauses(
-    ending, interrupts, paused
-):
+async def test_subagent_start_carries_the_task_call_description(task_call, description):
     events = await _live_events(
         [
             _lifecycle("run-1", "running"),
-            _TASK_STARTED,
-            _subagent_lifecycle_started("task-1", "research"),
-            *ending,
-        ],
-        interrupts=interrupts,
-    )
-
-    end = {"type": "subagent_end", "name": "research", "instance_id": "tools:task-1"}
-    if paused:
-        end["paused"] = True
-    assert _subagent_events(events)[-1] == end
-
-
-async def test_subagent_start_carries_the_task_call_description():
-    events = await _live_events(
-        [
-            _lifecycle("run-1", "running"),
-            _TASK_STARTED,
+            *task_call,
             _subagent_lifecycle_started("task-1", "research"),
             _lifecycle("run-1", "completed", ["tools:task-1"]),
             _lifecycle("run-1", "completed"),
@@ -3725,25 +3702,12 @@ async def test_subagent_start_carries_the_task_call_description():
         {
             "type": "subagent_start",
             "name": "research",
-            "description": "Survey the literature",
+            "description": description,
             "instance_id": "tools:task-1",
             "tool_call_id": "call-1",
         },
         {"type": "subagent_end", "name": "research", "instance_id": "tools:task-1"},
     ]
-
-
-async def test_subagent_start_without_its_task_call_has_no_description():
-    """A resumed stream that lacks the ``task`` call announces no description."""
-    events = await _live_events(
-        [
-            _lifecycle("run-1", "running"),
-            _subagent_lifecycle_started("task-1", "research"),
-            _lifecycle("run-1", "completed"),
-        ]
-    )
-
-    assert _subagent_events(events)[0]["description"] == ""
 
 
 def _sibling_lifecycle_started() -> dict[str, Any]:
@@ -3754,10 +3718,13 @@ def _sibling_lifecycle_started() -> dict[str, Any]:
     return event
 
 
-_ASKER_AND_SIBLING_PAUSE = [
+_TWO_SUBAGENTS = [
     _lifecycle("run-1", "running"),
     _subagent_lifecycle_started("task-1", "research"),
     _sibling_lifecycle_started(),
+]
+_ASKER_AND_SIBLING_PAUSE = [
+    *_TWO_SUBAGENTS,
     _input_requested(["tools:task-1"]),
     _lifecycle("run-1", "interrupted"),
 ]
@@ -3771,24 +3738,26 @@ def _ends(events: list[dict]) -> dict[str, bool]:
     }
 
 
-async def test_only_the_subagent_that_asks_ends_paused():
-    events = await _live_events(_ASKER_AND_SIBLING_PAUSE, interrupts=[])
+@pytest.mark.parametrize(
+    ("ending", "interrupts", "asker_paused"),
+    [
+        pytest.param(
+            [_input_requested(["tools:task-1"]), _lifecycle("run-1", "interrupted")],
+            [],
+            True,
+            id="pause",
+        ),
+        pytest.param([_lifecycle("run-1", "completed")], None, False, id="completed"),
+        # A cancel also ends the run with a root ``interrupted``, but no prompt.
+        pytest.param([_lifecycle("run-1", "interrupted")], [], False, id="cancelled"),
+    ],
+)
+async def test_open_subagents_end_paused_only_when_they_ask_at_the_turns_pause(
+    ending, interrupts, asker_paused
+):
+    events = await _live_events([*_TWO_SUBAGENTS, *ending], interrupts=interrupts)
 
-    assert _ends(events) == {"tools:task-1": True, "tools:task-2": False}
-
-
-async def test_cancelled_run_ends_its_subagents_plainly():
-    """A cancel also ends the run with a root ``interrupted``, but no prompt."""
-    events = await _live_events(
-        [
-            _lifecycle("run-1", "running"),
-            _subagent_lifecycle_started("task-1", "research"),
-            _lifecycle("run-1", "interrupted"),
-        ],
-        interrupts=[],
-    )
-
-    assert _ends(events) == {"tools:task-1": False}
+    assert _ends(events) == {"tools:task-1": asker_paused, "tools:task-2": False}
 
 
 async def test_pause_seen_only_in_the_read_back_ends_the_asker_paused(quiet_poll):
@@ -3808,7 +3777,7 @@ async def test_pause_seen_only_in_the_read_back_ends_the_asker_paused(quiet_poll
 
 @pytest.mark.parametrize(
     ("status", "paused"),
-    [("interrupted", True), ("success", True), ("error", False)],
+    [("interrupted", True), ("timeout", False), ("error", False)],
 )
 async def test_lost_run_end_after_a_shown_prompt_ends_the_asker_paused_unless_failed(
     status, paused, quiet_poll

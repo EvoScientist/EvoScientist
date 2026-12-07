@@ -1663,7 +1663,6 @@ class LangGraphServerGateway:
         self,
         thread_id: str,
         processor: _V3EventProcessor,
-        tracker: _ServerSubagentTracker,
         *,
         paused: bool,
         prompted: bool,
@@ -1707,9 +1706,11 @@ class LangGraphServerGateway:
         if prompted and written_by is not None and written_by != run_id:
             return events
         for interrupt in _state_interrupts(state):
-            envelope = _input_requested_event_from_interrupt(interrupt)
-            events.extend(tracker.process(envelope))
-            events.extend(await processor.process(envelope))
+            events.extend(
+                await processor.process(
+                    _input_requested_event_from_interrupt(interrupt)
+                )
+            )
         return events
 
     def _deliver_custom_middleware_events(
@@ -2257,9 +2258,11 @@ class LangGraphServerGateway:
                 )
                 state_events = list(answer_events or [])
                 for interrupt in _state_interrupts(state):
-                    envelope = _input_requested_event_from_interrupt(interrupt)
-                    state_events.extend(tracker.process(envelope))
-                    state_events.extend(await processor.process(envelope))
+                    state_events.extend(
+                        await processor.process(
+                            _input_requested_event_from_interrupt(interrupt)
+                        )
+                    )
                 # A prompt the read-back already holds is a result too: the
                 # state's copy of it is not emitted twice.
                 if (
@@ -2292,7 +2295,6 @@ class LangGraphServerGateway:
             for event in await self._paused_interrupt_events(
                 request.thread_id,
                 processor,
-                tracker,
                 paused=paused,
                 prompted=emitted_interrupt,
                 run_id=run_id,
