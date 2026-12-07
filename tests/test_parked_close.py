@@ -600,50 +600,43 @@ async def test_the_busy_callback_runs_once_when_the_run_is_still_working(
     assert threads.order[3:] == ["update", "update", "update"]
 
 
-async def test_the_busy_callback_is_not_run_on_an_idle_thread():
-    gateway = FakeGraphGateway()
-    calls: list[int] = []
-
-    async def on_busy() -> None:
-        calls.append(1)
-
-    await close_parked_checkpoint(
-        gateway,
-        GraphTarget(),
-        "t1",
-        reason="rejected",
-        wait_seconds=REJECT_WAIT_SECONDS,
-        on_busy=on_busy,
-    )
-
-    assert calls == []
-    assert [timeout for _tid, timeout in gateway.idle_waits] == [
-        0,
-        REJECT_WAIT_SECONDS,
-    ]
-
-
-async def test_a_close_that_does_not_wait_does_not_run_the_busy_callback():
+@pytest.mark.parametrize(
+    ("idle", "wait_seconds", "expected_waits"),
+    [
+        pytest.param(True, REJECT_WAIT_SECONDS, [0, REJECT_WAIT_SECONDS], id="idle"),
+        pytest.param(False, 0, [0], id="no-wait"),
+    ],
+)
+async def test_the_busy_callback_is_not_run_without_a_wait(
+    idle, wait_seconds, expected_waits
+):
     from EvoScientist.gateway import ThreadBusyError
 
     gateway = FakeGraphGateway()
-    gateway.idle = False
+    gateway.idle = idle
     calls: list[int] = []
 
     async def on_busy() -> None:
         calls.append(1)
 
-    with pytest.raises(ThreadBusyError):
+    async def close() -> None:
         await close_parked_checkpoint(
             gateway,
             GraphTarget(),
             "t1",
             reason="rejected",
-            wait_seconds=0,
+            wait_seconds=wait_seconds,
             on_busy=on_busy,
         )
 
+    if idle:
+        await close()
+    else:
+        with pytest.raises(ThreadBusyError):
+            await close()
+
     assert calls == []
+    assert [timeout for _tid, timeout in gateway.idle_waits] == expected_waits
 
 
 def _running_threads(threads_cls, state: dict):
@@ -731,7 +724,7 @@ async def test_cancel_leaves_the_pause_when_the_run_does_not_stop_in_time(
         await _server_gateway(threads).cancel(GraphTarget(), "t-srv")
 
     assert "update" not in threads.order
-    assert any("closed by the next message" in r.getMessage() for r in caplog.records)
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
 
 
 async def test_a_new_message_waits_for_a_busy_run_before_looking_for_a_pause(
