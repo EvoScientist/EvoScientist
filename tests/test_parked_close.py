@@ -530,7 +530,7 @@ def _busy_for(polls: int, base=_ParkedServerThreads):
 
         async def get_state(self, thread_id):
             state = await super().get_state(thread_id)
-            if self.order and self.order[-1] == "busy":
+            if self.status_reads <= polls:
                 return {**state, "next": [], "tasks": [], "interrupts": []}
             return state
 
@@ -605,7 +605,7 @@ async def test_a_new_message_is_refused_while_the_paused_run_stays_busy(
         await collect()
 
     assert [event["type"] for event in events] == ["error"]
-    assert "stop the task" in events[0]["message"]
+    assert "send it again" in events[0]["message"]
     assert threads.streams["t-msg"].run.starts == []
 
 

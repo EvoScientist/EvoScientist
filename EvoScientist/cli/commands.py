@@ -29,6 +29,7 @@ from ..gateway import (
     GraphGateway,
     GraphTarget,
     RunRequest,
+    ThreadBusyError,
 )
 from ..llm.context_window import DEFAULT_CONTEXT_WINDOW_FALLBACK, resolve_context_window
 from ..paths import (
@@ -2088,6 +2089,10 @@ def _serve_process_message(
                 gateway=runtime_gateways.graph_gateway,
                 runtime=runtime_state.async_runtime,
             )
+        except ThreadBusyError as e:
+            # An expected refusal, not a failure: the chat gets its wording
+            # (the console already shows the server's error event).
+            response = str(e)
         except Exception as e:
             response = f"Error: {e}"
             console.print(f"[red]Serve error: {e}[/red]")
@@ -2128,8 +2133,6 @@ def _serve_drain_notifications(
             enqueue_task_notification,
             format_notification_lines,
         )
-
-        from ..gateway import ThreadBusyError
 
         # Use the current folders from runtime_state (updated by /resume's
         # session-rebind callback).

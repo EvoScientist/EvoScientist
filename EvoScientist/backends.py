@@ -682,8 +682,8 @@ def abandoned_tool_messages(
 
 # How long a close at the end of a turn waits for the paused run to stop
 # working on the other tasks of its step: the server refuses state writes
-# while it runs. It is short because the close is best effort: a pause left
-# open is closed by the next new message, which waits longer.
+# while it runs. The close is best effort: a pause left open is closed when
+# the next new message finds the thread idle.
 PAUSE_CLOSE_WAIT_SECONDS = 10.0
 
 
@@ -693,6 +693,7 @@ async def close_parked_checkpoint(
     thread_id: str,
     *,
     reason: ParkedCloseReason,
+    wait_seconds: float | None = None,
 ) -> None:
     """End a parked HITL/ask_user turn without another model step.
 
@@ -706,18 +707,21 @@ async def close_parked_checkpoint(
     history; unanswered calls get results worded for ``reason``. A rejecting
     resume is not used: that resumes the agent. Raises when the thread is not
     left closed with every call answered, and raises ``ThreadBusyError``
-    when the paused run is still working after ``PAUSE_CLOSE_WAIT_SECONDS``.
+    when the paused run is still working after *wait_seconds* (by default
+    ``PAUSE_CLOSE_WAIT_SECONDS``).
     """
     from .gateway.types import ThreadBusyError
     from .stream.events import _GatewayCheckpointOps, _recover_interrupted_graph_state
 
-    wait_seconds = PAUSE_CLOSE_WAIT_SECONDS
+    if wait_seconds is None:
+        wait_seconds = PAUSE_CLOSE_WAIT_SECONDS
     if not await gateway.wait_until_idle(target, thread_id, timeout=wait_seconds):
         message = (
             f"Thread {thread_id} still has a run in flight after "
             f"{wait_seconds:g} s; its pause was not closed"
         )
-        logging.getLogger(__name__).warning(message)
+        if wait_seconds:
+            logging.getLogger(__name__).warning(message)
         raise ThreadBusyError(message)
     ok = await _recover_interrupted_graph_state(
         _GatewayCheckpointOps(gateway, target, thread_id),

@@ -2121,6 +2121,89 @@ class TestInboundConsumer:
         assert replies == [BUSY_THREAD_WAIT_NOTICE, BUSY_THREAD_GAVE_UP_NOTICE]
         assert len(gateway.requests) == 1
 
+    async def test_no_typing_shows_while_a_message_waits_for_a_busy_thread(
+        self, tmp_path
+    ):
+        typing_during_wait: list[str] = []
+
+        async def wait_until_idle(target, thread_id, *, timeout):
+            typing_during_wait.extend(channel._typing_manager.active_chats)
+            return True
+
+        gateway = self._busy_once_gateway()
+        gateway.wait_until_idle = wait_until_idle
+        consumer = self._make_consumer(tmp_path, graph_gateway=gateway)
+        channel = consumer._get_channel("stub")
+
+        await self._replies(consumer, 2)
+
+        assert typing_during_wait == []
+
+    async def test_a_message_refused_again_after_the_wait_is_given_up(self, tmp_path):
+        from EvoScientist.channels.consumer import (
+            BUSY_THREAD_GAVE_UP_NOTICE,
+            BUSY_THREAD_WAIT_NOTICE,
+        )
+        from EvoScientist.gateway import ThreadBusyError
+
+        def stream(request):
+            async def events():
+                raise ThreadBusyError("busy")
+                yield
+
+            return events()
+
+        gateway = FakeGraphGateway(stream=stream)
+        consumer = self._make_consumer(tmp_path, graph_gateway=gateway)
+
+        replies = await self._replies(consumer, 2)
+
+        assert replies == [BUSY_THREAD_WAIT_NOTICE, BUSY_THREAD_GAVE_UP_NOTICE]
+        assert [r.message for r in gateway.requests] == ["hi", "hi"]
+
+    async def test_a_message_refused_as_busy_keeps_its_place_in_the_chat(
+        self, tmp_path
+    ):
+        from EvoScientist.channels.consumer import BUSY_THREAD_WAIT_NOTICE
+
+        class _Lock(asyncio.Lock):
+            def __init__(self):
+                super().__init__()
+                self.contended = asyncio.Event()
+
+            async def acquire(self):
+                if self.locked():
+                    self.contended.set()
+                return await super().acquire()
+
+        idle = asyncio.Event()
+
+        async def wait_until_idle(target, thread_id, *, timeout):
+            await idle.wait()
+            return True
+
+        gateway = self._busy_once_gateway()
+        gateway.wait_until_idle = wait_until_idle
+        consumer = self._make_consumer(tmp_path, graph_gateway=gateway)
+        lock = consumer._chat_locks["stub:c1"] = _Lock()
+        task = asyncio.create_task(consumer.run())
+        await consumer.bus.publish_inbound(
+            BusInbound(channel="stub", sender_id="u1", chat_id="c1", content="first")
+        )
+        notice = await asyncio.wait_for(consumer.bus.consume_outbound(), timeout=5.0)
+        assert notice.content == BUSY_THREAD_WAIT_NOTICE
+        await consumer.bus.publish_inbound(
+            BusInbound(channel="stub", sender_id="u1", chat_id="c1", content="second")
+        )
+        await asyncio.wait_for(lock.contended.wait(), timeout=5.0)
+        idle.set()
+        for _ in range(2):
+            await asyncio.wait_for(consumer.bus.consume_outbound(), timeout=5.0)
+        await consumer.stop()
+        await task
+
+        assert [r.message for r in gateway.requests] == ["first", "first", "second"]
+
     async def test_run_request_targets_channel_workspace(self, tmp_path):
         gateway = FakeGraphGateway(events=[{"type": "done", "content": "ok"}])
         consumer = self._make_consumer(

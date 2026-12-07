@@ -550,6 +550,8 @@ class InboundConsumer:
         channel: Channel | None,
         thread_id: str,
         session_key: str,
+        *,
+        retry_if_busy: bool = True,
     ) -> InboundMessage | None:
         """Stream agent events with HITL interrupt handling.
 
@@ -871,11 +873,16 @@ class InboundConsumer:
         except ThreadBusyError:
             # The thread is still busy with an earlier run; the message is
             # sent again once it is idle, still under this chat's lock.
-            await self._reply(msg, BUSY_THREAD_WAIT_NOTICE)
-            if await self.graph_gateway.wait_until_idle(
-                self._target, thread_id, timeout=BUSY_THREAD_RETRY_SECONDS
-            ):
-                return msg
+            if retry_if_busy:
+                await self._reply(msg, BUSY_THREAD_WAIT_NOTICE)
+                if channel:
+                    await channel.stop_typing(msg.chat_id)
+                if await self.graph_gateway.wait_until_idle(
+                    self._target, thread_id, timeout=BUSY_THREAD_RETRY_SECONDS
+                ):
+                    return await self._stream_with_hitl(
+                        msg, channel, thread_id, session_key, retry_if_busy=False
+                    )
             await self._reply(msg, BUSY_THREAD_GAVE_UP_NOTICE)
 
         except Exception as e:

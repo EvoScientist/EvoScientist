@@ -3025,7 +3025,13 @@ def run_textual_interactive(
                     ):
                         on_request_refused()
                     error_msg = str(exc)
-                    if (
+                    response = f"Error: {exc}"
+                    if isinstance(exc, ThreadBusyError):
+                        # An expected refusal, not a failure: returned (to a
+                        # channel too) in its own wording; the server's error
+                        # event already showed it.
+                        response = error_msg
+                    elif (
                         "authentication" in error_msg.lower()
                         or "api_key" in error_msg.lower()
                     ):
@@ -3039,7 +3045,6 @@ def run_textual_interactive(
                         )
                     else:
                         self._append_system(f"Error: {exc}", style="red")
-                    response = f"Error: {exc}"
                 finally:
                     # Three steps, so that a Ctrl+C or an error in one of the
                     # waits still leaves every row settled and a decline closed.

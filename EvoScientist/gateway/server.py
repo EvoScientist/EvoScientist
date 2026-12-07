@@ -199,8 +199,8 @@ def _as_tuple(value: object) -> tuple[Any, ...]:
 
 def _busy_thread_message(thread_id: str) -> str:
     return (
-        f"A task is still running on thread {thread_id}. The message was not "
-        "sent: stop the task, or send the message again once it finishes."
+        f"An earlier task is still running on thread {thread_id}. The message "
+        "was not sent: send it again once that task finishes."
     )
 
 

@@ -1010,3 +1010,30 @@ async def test_input_typed_during_the_notifier_idle_check_keeps_its_turn(
             assert runs.peak == 1
         finally:
             runs.finish_all()
+
+
+async def test_a_turn_refused_on_a_busy_thread_returns_the_refusal_as_is(
+    monkeypatch, workspace
+):
+    """A channel turn hosted by the TUI replies with the refusal's own wording."""
+    from EvoScientist.gateway import RuntimeGateways, ThreadBusyError
+
+    refusal = "An earlier task is still running on thread tid."
+
+    async def refuse(_request):
+        raise ThreadBusyError(refusal)
+        yield
+
+    app = await capture_app(monkeypatch, workspace)
+    gateway = FakeGraphGateway(stream=refuse)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        app._runtime_gateways = RuntimeGateways(
+            thread_store=gateway.thread_store, graph_gateway=gateway
+        )
+        monkeypatch.setattr(
+            app, "_await_agent_ready", AsyncMock(return_value=MagicMock())
+        )
+        response = await app._stream_with_widgets("hello")
+
+    assert response == refusal

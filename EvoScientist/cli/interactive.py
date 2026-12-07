@@ -41,6 +41,7 @@ from ..gateway import (
     GraphGateway,
     GraphTarget,
     RuntimeGateways,
+    ThreadBusyError,
     create_runtime_gateways_for_config,
 )
 from ..paths import SessionDirs
@@ -1257,6 +1258,10 @@ def cmd_interactive(
                             state["thread_id"],
                         )
                         await _acknowledge_rubric(ready_agent, state["thread_id"])
+                    except ThreadBusyError as e:
+                        # An expected refusal: the chat gets its wording
+                        # (the live view already shows the error event).
+                        response = str(e)
                     except Exception as e:
                         response = f"Error: {e}"
                         console.print(f"[red]Channel error: {e}[/red]")
@@ -1293,8 +1298,6 @@ def cmd_interactive(
                 unchanged — only the screen visual is simplified.
                 """
                 from EvoScientist.cli.async_notifier import format_notification_lines
-
-                from ..gateway import ThreadBusyError
 
                 _notif_tid = target_thread_id or state["thread_id"]
 
