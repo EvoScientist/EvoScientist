@@ -138,8 +138,8 @@ def _ended(message: ToolMessage, content: str) -> str:
         data = kwargs.get("lc_data")
         if isinstance(data, dict) and data.get("decision") == "reject":
             return "rejected"
-    if content == _INTERRUPTED_RESULT or (
-        message.status == "error" and _PATCHED_RESULT in content
+    if message.status == "error" and (
+        content == _INTERRUPTED_RESULT or _PATCHED_RESULT in content
     ):
         return "interrupted"
     return ""

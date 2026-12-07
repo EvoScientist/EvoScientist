@@ -651,7 +651,7 @@ def abandoned_tool_messages(
     rest were simply not executed; anywhere else a valid call had started.
     A malformed call never runs.
     """
-    from langchain_core.messages import ToolMessage
+    from langchain_core.messages import ToolMessage, add_notification_metadata
 
     from .EvoScientist import HITL_INTERRUPT_ON
 
@@ -659,6 +659,7 @@ def abandoned_tool_messages(
     for call, invalid in _unanswered_calls(messages) or ():
         call_id = call["id"]
         name = call.get("name") or "tool"
+        asked = False
         if invalid or (parked_before_tools and name not in HITL_INTERRUPT_ON):
             content = (
                 f"The tool call for `{name}` with id {call_id} was not executed: "
@@ -666,16 +667,21 @@ def abandoned_tool_messages(
             )
         elif parked_before_tools:
             content = _ASKED_RESULT[reason].format(name=name, call_id=call_id)
+            asked = True
         else:
             content = (
                 f"The tool call for `{name}` with id {call_id} did not finish "
                 f"({_TURN_ENDED[reason]}). {_MAY_HAVE_RUN}"
             )
-        results.append(
-            ToolMessage(
-                content=content, name=name, tool_call_id=call_id, status="error"
-            )
+        result = ToolMessage(
+            content=content, name=name, tool_call_id=call_id, status="error"
         )
+        if asked and reason == "rejected":
+            # Tagged as HumanInTheLoopMiddleware tags a reject it resumes with.
+            result = add_notification_metadata(
+                result, source="hitl_interrupt_decision", data={"decision": "reject"}
+            )
+        results.append(result)
     return results
 
 

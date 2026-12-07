@@ -1,5 +1,6 @@
 """History replay: a thread's stored messages as the events a live turn emits."""
 
+import pytest
 from langchain_core.messages import (
     AIMessage,
     HumanMessage,
@@ -200,6 +201,44 @@ def test_history_events_marks_a_rejected_call():
     assert result["ended"] == "rejected"
 
 
+@pytest.mark.parametrize(
+    ("reason", "ended"),
+    [("rejected", "rejected"), ("unanswered", None), ("round_limit", None)],
+)
+def test_history_events_marks_a_call_closed_at_its_approval(reason, ended):
+    """A turn that ends at a parked approval is closed without resuming the agent."""
+    from EvoScientist.backends import abandoned_tool_messages
+
+    call = AIMessage("", tool_calls=[{"name": "execute", "args": {}, "id": "c1"}])
+    closed = abandoned_tool_messages([call], reason=reason, parked_before_tools=True)
+
+    assert history_events([call, *closed])[-1].get("ended") == ended
+
+
+def test_history_events_marks_only_the_asked_call_of_a_rejected_close():
+    """An ungated sibling in the same batch was never asked about."""
+    from EvoScientist.backends import abandoned_tool_messages
+
+    call = AIMessage(
+        "",
+        tool_calls=[
+            {"name": "execute", "args": {}, "id": "c1"},
+            {"name": "read_file", "args": {"file_path": "/a"}, "id": "c2"},
+        ],
+    )
+    closed = abandoned_tool_messages(
+        [call], reason="rejected", parked_before_tools=True
+    )
+
+    ended = {
+        e["id"]: e.get("ended")
+        for e in history_events([call, *closed])
+        if e.get("type") == "tool_result"
+    }
+    assert ended["c1"] == "rejected"
+    assert ended["c2"] != "rejected"
+
+
 def test_history_events_marks_a_call_closed_by_the_run_repair():
     from EvoScientist.middleware.tool_history_repair import _INTERRUPTED_RESULT
 
@@ -228,6 +267,18 @@ def test_history_events_leaves_a_successful_result_quoting_the_patch_text():
             tool_call_id="c1",
             name="grep",
         ),
+    ]
+
+    assert "ended" not in history_events(messages)[-1]
+
+
+def test_history_events_leaves_a_successful_result_quoting_the_repair_text():
+    """A read of the repair middleware's own source can be exactly its text."""
+    from EvoScientist.middleware.tool_history_repair import _INTERRUPTED_RESULT
+
+    messages = [
+        AIMessage("", tool_calls=[{"name": "read_file", "args": {}, "id": "c1"}]),
+        ToolMessage(_INTERRUPTED_RESULT, tool_call_id="c1", name="read_file"),
     ]
 
     assert "ended" not in history_events(messages)[-1]
