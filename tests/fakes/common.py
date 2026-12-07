@@ -1116,7 +1116,9 @@ def no_config_rule(monkeypatch) -> None:
     import EvoScientist.channels.interaction as interaction_mod
 
     monkeypatch.setattr(
-        interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
+        interaction_mod,
+        "config_policy_snapshot",
+        lambda reqs, _settings=None: (None, {}),
     )
 
 

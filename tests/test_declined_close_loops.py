@@ -304,7 +304,9 @@ class TestRichResolverSaysWhoDeclined:
         monkeypatch.setattr(display_mod, "_session_auto_approve", False)
         monkeypatch.setattr(display_mod.console, "print", lambda *_a, **_k: None)
         monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
+            interaction_mod,
+            "config_policy_snapshot",
+            lambda reqs, _settings=None: (None, {}),
         )
         # The runner answers; building the real prompt needs a console.
         monkeypatch.setattr("questionary.select", lambda *_a, **_k: object())
@@ -411,7 +413,9 @@ class TestConsumerClosesAtADecline:
         import EvoScientist.channels.interaction as interaction_mod
 
         monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
+            interaction_mod,
+            "config_policy_snapshot",
+            lambda reqs, _settings=None: (None, {}),
         )
 
     async def _decline(self, tmp_path, agent, reply, *, stream=None):

@@ -1329,7 +1329,9 @@ async def test_a_command_cut_by_ctrl_c_leaves_an_open_approval_alone(
 
     # No config rule answers the approval: the widget is shown.
     monkeypatch.setattr(
-        interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
+        interaction_mod,
+        "config_policy_snapshot",
+        lambda reqs, _settings=None: (None, {}),
     )
 
     class _Pausing(FakeGraphGateway):

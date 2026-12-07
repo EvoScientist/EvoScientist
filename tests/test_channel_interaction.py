@@ -8,6 +8,8 @@ dangerous-command detection), not raw ``str.startswith``.
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from EvoScientist.channels import interaction
 
 
@@ -164,6 +166,43 @@ class TestApprovalPolicyAutoDecision:
 
         monkeypatch.setattr("EvoScientist.EvoScientist._ensure_config", _boom)
         assert self._policy().auto_decision("tg:c1", self._reqs("ls")) is None
+
+    def test_policy_settings_decide_without_reading_the_config(self, monkeypatch):
+        """A policy given its own settings (one per session of a frontend that
+        serves several) never loads the process config."""
+
+        def _boom():
+            raise AssertionError("the config must not be read")
+
+        monkeypatch.setattr("EvoScientist.EvoScientist._ensure_config", _boom)
+        p = interaction.ApprovalPolicy(
+            interaction.ApprovalSettings(shell_allow_list=("ls",))
+        )
+        assert p.auto_decision("acp:s1", self._reqs("ls -la")) == [{"type": "approve"}]
+        assert p.auto_decision("acp:s1", self._reqs("rm -rf build")) is None
+
+    def test_policy_settings_changed_between_operations_apply(self, monkeypatch):
+        monkeypatch.setattr(
+            "EvoScientist.EvoScientist._ensure_config", lambda: self._cfg()
+        )
+        p = interaction.ApprovalPolicy(interaction.ApprovalSettings())
+        assert p.auto_decision("acp:s1", self._reqs("make test")) is None
+        p.settings = interaction.ApprovalSettings(dangerous_mode=True)
+        assert p.auto_decision("acp:s1", self._reqs("make test")) == [
+            {"type": "approve"}
+        ]
+
+    def test_settings_refuse_an_allow_list_given_as_one_string(self):
+        with pytest.raises(TypeError):
+            interaction.ApprovalSettings(shell_allow_list="ls,git status")
+
+    def test_settings_from_config_split_the_allow_list(self):
+        settings = interaction.ApprovalSettings.from_config(
+            self._cfg(auto_approve=True, allow=" ls, git status ,,")
+        )
+        assert settings == interaction.ApprovalSettings(
+            auto_approve=True, shell_allow_list=("ls", "git status")
+        )
 
 
 class TestResolveConfigDecisions:

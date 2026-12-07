@@ -194,7 +194,9 @@ REQS = [{"name": "execute", "args": {"command": "rm -rf /tmp/x"}}]
 
 class TestResolveApproval:
     async def test_session_granted_short_circuits(self, monkeypatch):
-        monkeypatch.setattr(I, "config_policy_snapshot", lambda reqs: (None, {}))
+        monkeypatch.setattr(
+            I, "config_policy_snapshot", lambda reqs, _settings=None: (None, {})
+        )
         p = I.ApprovalPolicy()
         p.grant_session("tg:c1")
         io = FakeIO()
@@ -207,7 +209,9 @@ class TestResolveApproval:
 
     async def test_config_decisions_short_circuit(self, monkeypatch):
         monkeypatch.setattr(
-            I, "config_policy_snapshot", lambda reqs: ([{"type": "approve"}], {})
+            I,
+            "config_policy_snapshot",
+            lambda reqs, _settings=None: ([{"type": "approve"}], {}),
         )
         io = FakeIO()
         result = await I.resolve_approval(REQS, io, I.ApprovalPolicy(), "tg:c1")
@@ -220,7 +224,9 @@ class TestResolveApproval:
     async def test_the_reply_that_grants_is_not_reported_as_granted(self, monkeypatch):
         """Only an answer produced by a grant already in force reports it: the
         reply that grants is a human answer and its decisions must be applied."""
-        monkeypatch.setattr(I, "config_policy_snapshot", lambda reqs: (None, {}))
+        monkeypatch.setattr(
+            I, "config_policy_snapshot", lambda reqs, _settings=None: (None, {})
+        )
         p = I.ApprovalPolicy()
         granting = await I.resolve_approval(REQS, FakeIO(["3"]), p, "tg:c1")
         assert granting.prompted is True
@@ -238,7 +244,9 @@ class TestResolveApproval:
         assert other_chat.grant_in_force is False
 
     async def test_empty_requests_under_a_grant_do_not_report_it(self, monkeypatch):
-        monkeypatch.setattr(I, "config_policy_snapshot", lambda reqs: (None, {}))
+        monkeypatch.setattr(
+            I, "config_policy_snapshot", lambda reqs, _settings=None: (None, {})
+        )
         p = I.ApprovalPolicy()
         p.grant_session("tg:c1")
         result = await I.resolve_approval([], FakeIO(), p, "tg:c1")
@@ -247,7 +255,9 @@ class TestResolveApproval:
         assert result.grant_in_force is True
 
     async def test_approve(self, monkeypatch):
-        monkeypatch.setattr(I, "config_policy_snapshot", lambda reqs: (None, {}))
+        monkeypatch.setattr(
+            I, "config_policy_snapshot", lambda reqs, _settings=None: (None, {})
+        )
         io = FakeIO(["1"])
         result = await I.resolve_approval(REQS, io, I.ApprovalPolicy(), "tg:c1")
         assert result == I.ApprovalOutcome(
@@ -257,14 +267,18 @@ class TestResolveApproval:
         assert io.contents[-1] == I.APPROVED_FEEDBACK
 
     async def test_reject(self, monkeypatch):
-        monkeypatch.setattr(I, "config_policy_snapshot", lambda reqs: (None, {}))
+        monkeypatch.setattr(
+            I, "config_policy_snapshot", lambda reqs, _settings=None: (None, {})
+        )
         io = FakeIO(["2"])
         result = await I.resolve_approval(REQS, io, I.ApprovalPolicy(), "tg:c1")
         assert result == I.ApprovalOutcome(prompted=True, rejected=True)
         assert io.contents[-1] == I.REJECTED_FEEDBACK
 
     async def test_approve_all_grants_session(self, monkeypatch):
-        monkeypatch.setattr(I, "config_policy_snapshot", lambda reqs: (None, {}))
+        monkeypatch.setattr(
+            I, "config_policy_snapshot", lambda reqs, _settings=None: (None, {})
+        )
         io = FakeIO(["3"])
         p = I.ApprovalPolicy()
         result = await I.resolve_approval(REQS, io, p, "tg:c1")
@@ -275,7 +289,9 @@ class TestResolveApproval:
         assert p.is_session_granted("tg:c1")  # future prompts auto-approve
 
     async def test_multi_request_approve_length(self, monkeypatch):
-        monkeypatch.setattr(I, "config_policy_snapshot", lambda reqs: (None, {}))
+        monkeypatch.setattr(
+            I, "config_policy_snapshot", lambda reqs, _settings=None: (None, {})
+        )
         reqs = [
             {"name": "execute", "args": {"command": "a"}},
             {"name": "execute", "args": {"command": "b"}},
@@ -288,7 +304,9 @@ class TestResolveApproval:
         # The engine declines but hands the raw text back — the *driver*
         # decides the feedback / refeed policy (consumer refeeds as a new
         # turn; CLI bridge sends the unrecognized notice).
-        monkeypatch.setattr(I, "config_policy_snapshot", lambda reqs: (None, {}))
+        monkeypatch.setattr(
+            I, "config_policy_snapshot", lambda reqs, _settings=None: (None, {})
+        )
         io = FakeIO(["huh?"])
         result = await I.resolve_approval(REQS, io, I.ApprovalPolicy(), "tg:c1")
         assert result.decisions is None
@@ -300,7 +318,9 @@ class TestResolveApproval:
         assert I.REJECTED_FEEDBACK not in io.contents
 
     async def test_timeout(self, monkeypatch):
-        monkeypatch.setattr(I, "config_policy_snapshot", lambda reqs: (None, {}))
+        monkeypatch.setattr(
+            I, "config_policy_snapshot", lambda reqs, _settings=None: (None, {})
+        )
         io = FakeIO([])  # times out
         result = await I.resolve_approval(REQS, io, I.ApprovalPolicy(), "tg:c1")
         assert result == I.ApprovalOutcome(prompted=True)
@@ -308,7 +328,9 @@ class TestResolveApproval:
         assert io.contents[-1] == I.APPROVAL_TIMEOUT_FEEDBACK
 
     async def test_stop_command_is_a_silent_refusal(self, monkeypatch):
-        monkeypatch.setattr(I, "config_policy_snapshot", lambda reqs: (None, {}))
+        monkeypatch.setattr(
+            I, "config_policy_snapshot", lambda reqs, _settings=None: (None, {})
+        )
         io = FakeIO(["/stop"])
         result = await I.resolve_approval(REQS, io, I.ApprovalPolicy(), "tg:c1")
         assert result == I.ApprovalOutcome(prompted=True, rejected=True)
@@ -317,7 +339,9 @@ class TestResolveApproval:
         assert I.UNRECOGNIZED_FEEDBACK not in io.contents
 
     async def test_send_failure_declines(self, monkeypatch):
-        monkeypatch.setattr(I, "config_policy_snapshot", lambda reqs: (None, {}))
+        monkeypatch.setattr(
+            I, "config_policy_snapshot", lambda reqs, _settings=None: (None, {})
+        )
         io = FakeIO(["1"])
         io.send_ok = False
         result = await I.resolve_approval(REQS, io, I.ApprovalPolicy(), "tg:c1")
@@ -326,7 +350,9 @@ class TestResolveApproval:
     # ── R3: button-capability formatting + payload normalization ──
 
     async def test_buttons_attached_when_capable(self, monkeypatch):
-        monkeypatch.setattr(I, "config_policy_snapshot", lambda reqs: (None, {}))
+        monkeypatch.setattr(
+            I, "config_policy_snapshot", lambda reqs, _settings=None: (None, {})
+        )
         io = FakeIO(["1"], capabilities=QQ_CAPS, base_metadata={"chat": "x"})
         await I.resolve_approval(REQS, io, I.ApprovalPolicy(), "tg:c1")
         prompt, metadata = io.sent[0]
@@ -340,7 +366,9 @@ class TestResolveApproval:
         assert metadata["chat"] == "x"  # base metadata preserved
 
     async def test_no_buttons_when_incapable(self, monkeypatch):
-        monkeypatch.setattr(I, "config_policy_snapshot", lambda reqs: (None, {}))
+        monkeypatch.setattr(
+            I, "config_policy_snapshot", lambda reqs, _settings=None: (None, {})
+        )
         io = FakeIO(["1"])  # default caps: no inline_buttons
         await I.resolve_approval(REQS, io, I.ApprovalPolicy(), "tg:c1")
         prompt, metadata = io.sent[0]
@@ -350,7 +378,9 @@ class TestResolveApproval:
     async def test_button_press_payload_normalizes(self, monkeypatch):
         # A button click delivers its `value` ("3") through the same reply
         # path; the engine must treat it exactly like a typed "3".
-        monkeypatch.setattr(I, "config_policy_snapshot", lambda reqs: (None, {}))
+        monkeypatch.setattr(
+            I, "config_policy_snapshot", lambda reqs, _settings=None: (None, {})
+        )
         io = FakeIO(["3"], capabilities=QQ_CAPS)
         p = I.ApprovalPolicy()
         result = await I.resolve_approval(REQS, io, p, "tg:c1")
@@ -445,7 +475,9 @@ class TestConsumerUnrecognizedRefeed:
         from tests.fakes.common import FakeGraphGateway, StubChannel
 
         # Force the manual-prompt path (no config auto-approve).
-        monkeypatch.setattr(I, "config_policy_snapshot", lambda reqs: (None, {}))
+        monkeypatch.setattr(
+            I, "config_policy_snapshot", lambda reqs, _settings=None: (None, {})
+        )
 
         bus = MessageBus()
         mgr = ChannelManager(bus, media_dir=tmp_path)
@@ -544,7 +576,9 @@ class TestConsumerUnrecognizedRefeed:
 class TestApprovalEmptyReply:
     async def test_empty_reply_is_unrecognized_not_timeout(self, monkeypatch):
         """A media-only/empty reply must reach the refeed path, not timeout."""
-        monkeypatch.setattr(I, "config_policy_snapshot", lambda reqs: (None, {}))
+        monkeypatch.setattr(
+            I, "config_policy_snapshot", lambda reqs, _settings=None: (None, {})
+        )
         io = FakeIO(replies=[""])
         policy = I.ApprovalPolicy()
         outcome = await I.resolve_approval(

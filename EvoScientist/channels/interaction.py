@@ -86,8 +86,43 @@ def approve_decisions(action_requests: list) -> list[dict]:
     return [{"type": "approve"} for _ in range(n)]
 
 
+@dataclass(frozen=True)
+class ApprovalSettings:
+    """The settings the config policy decides by.
+
+    Taken from the session's config by default; a frontend serving several
+    sessions in one process (each with its own mode) passes its own. They
+    decide only what this policy does with an approval request: whether a
+    run raises one at all is the run's ``hitl_suppressed``, which such a
+    frontend sets per run, and the backend guard keeps reading the config.
+    """
+
+    auto_approve: bool = False
+    dangerous_mode: bool = False
+    shell_allow_list: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if isinstance(self.shell_allow_list, str):
+            raise TypeError(
+                "shell_allow_list takes a tuple of prefixes; use "
+                "ApprovalSettings.from_config for the comma-separated form"
+            )
+
+    @classmethod
+    def from_config(cls, cfg: Any) -> ApprovalSettings:
+        allow_list = cfg.shell_allow_list or ""
+        return cls(
+            auto_approve=bool(cfg.auto_approve),
+            dangerous_mode=bool(cfg.dangerous_mode),
+            shell_allow_list=tuple(
+                s.strip() for s in allow_list.split(",") if s.strip()
+            ),
+        )
+
+
 def config_policy_snapshot(
     action_requests: list[dict],
+    settings: ApprovalSettings | None = None,
 ) -> tuple[list[dict] | None, dict[int, dict]]:
     """One config load → ``(decisions, rejections)`` for an approval operation.
 
@@ -116,29 +151,28 @@ def config_policy_snapshot(
     Config-load errors return ``(None, {})``: the auto path fails closed
     (the human is prompted), and the reply path fails open (when the policy
     cannot speak, the human's interactive approval stands).
+
+    *settings* replace the config load: a caller that passes them owns the
+    snapshot (it takes them once per operation).
     """
-    try:
-        from ..EvoScientist import _ensure_config
+    if settings is None:
+        try:
+            from ..EvoScientist import _ensure_config
 
-        # Session-effective config, not the file: --auto-approve / --dangerous
-        # and EVOSCIENTIST_* overrides live here (the same object
-        # ``hitl_suppressed_for_run`` reads); the graph is armed on the runs that
-        # reach this resolver, so this snapshot is the only gate for them.
-        cfg = _ensure_config()
-    except Exception:
-        return None, {}
-
-    shell_allow_list = (
-        [s.strip() for s in cfg.shell_allow_list.split(",") if s.strip()]
-        if cfg.shell_allow_list
-        else []
-    )
+            # Session-effective config, not the file: --auto-approve /
+            # --dangerous and EVOSCIENTIST_* overrides live here (the same
+            # object ``hitl_suppressed_for_run`` reads); the graph is armed on
+            # the runs that reach this resolver, so this snapshot is the only
+            # gate for them.
+            settings = ApprovalSettings.from_config(_ensure_config())
+        except Exception:
+            return None, {}
 
     decisions: list[dict] = []
     rejections: dict[int, dict] = {}
     needs_human = False
     for i, req in enumerate(action_requests):
-        decision = _resolve_one_action_request(req, cfg, shell_allow_list)
+        decision = _resolve_one_action_request(req, settings)
         if decision is None:
             # Keep scanning: REJECTs later in a mixed batch must survive the
             # collapse to None (the reply branches consume them).
@@ -307,9 +341,7 @@ def parse_choice_answer(raw: str, choices: list) -> tuple[str, str | None]:
 # ── approval policy ────────────────────────────────────────────────────
 
 
-def _resolve_one_action_request(
-    req: dict, cfg: Any, shell_allow_list: list[str]
-) -> dict | None:
+def _resolve_one_action_request(req: dict, settings: ApprovalSettings) -> dict | None:
     """One action request → its config decision, or ``None`` if a human must decide.
 
     Shared per-request core of the config policy. Malformed requests fail
@@ -330,7 +362,7 @@ def _resolve_one_action_request(
     # dangerous_mode keeps its "trust everything" meaning: it must approve
     # ahead of the always-prompt set, or a --dangerous session is interrupted
     # on every delete / schedule_task while execute stays silent.
-    if cfg.dangerous_mode:
+    if settings.dangerous_mode:
         return {"type": "approve"}
     if name in HITL_ALWAYS_PROMPT_TOOLS:
         return None
@@ -347,9 +379,9 @@ def _resolve_one_action_request(
 
     verdict = resolve_action_decision(
         command,
-        auto_approve=cfg.auto_approve,
-        dangerous_mode=cfg.dangerous_mode,
-        allow_list=shell_allow_list,
+        auto_approve=settings.auto_approve,
+        dangerous_mode=settings.dangerous_mode,
+        allow_list=list(settings.shell_allow_list),
     )
     if verdict.decision is ActionDecision.APPROVE:
         return {"type": "approve"}
@@ -381,12 +413,15 @@ def resolve_config_decisions(action_requests: list[dict]) -> list[dict] | None:
 class ApprovalPolicy:
     """Auto-approve policy backed by config rules and session grants.
 
-    One instance is owned per process. The consumer keeps one on its event
-    loop; the CLI bridge keeps one on the bus loop.
+    The consumer keeps one on its event loop and the CLI bridge one on the
+    bus loop, each deciding by the session config. A frontend serving
+    several sessions keeps one per session, with that session's *settings*,
+    which it may replace between operations (a mode switch).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, settings: ApprovalSettings | None = None) -> None:
         self._granted_sessions: set[str] = set()
+        self.settings = settings
 
     def is_session_granted(self, session_key: str) -> bool:
         """Whether the user previously chose "Approve all" for this session."""
@@ -426,7 +461,7 @@ class ApprovalPolicy:
             return [], {}
         if self.is_session_granted(session_key):
             return approve_decisions(action_requests), {}
-        return config_policy_snapshot(action_requests)
+        return config_policy_snapshot(action_requests, self.settings)
 
     def auto_decision(
         self, session_key: str, action_requests: list[dict]

@@ -511,7 +511,7 @@ class TestRichCliSessionGrantReachesTheGraph:
         monkeypatch.setattr(
             interaction_mod,
             "config_policy_snapshot",
-            lambda reqs: ([{"type": "approve"} for _ in reqs], {}),
+            lambda reqs, _settings=None: ([{"type": "approve"} for _ in reqs], {}),
         )
         gateway = FakeGraphGateway(stream=_interrupts_then_done(2))
         assert self._run(gateway) == "finished"
@@ -737,7 +737,7 @@ class TestRichCliSessionGrantReachesTheGraph:
         monkeypatch.setattr(
             interaction_mod,
             "config_policy_snapshot",
-            lambda reqs: ([{"type": "approve"} for _ in reqs], {}),
+            lambda reqs, _settings=None: ([{"type": "approve"} for _ in reqs], {}),
         )
         gateway = FakeGraphGateway(stream=self._approval_then_question())
         self._run(gateway, ask_user_prompt_fn=lambda _p: ANSWER)
@@ -756,7 +756,7 @@ class TestRichCliSessionGrantReachesTheGraph:
         monkeypatch.setattr(
             interaction_mod,
             "config_policy_snapshot",
-            lambda reqs: ([{"type": "approve"} for _ in reqs], {}),
+            lambda reqs, _settings=None: ([{"type": "approve"} for _ in reqs], {}),
         )
         gateway = FakeGraphGateway(stream=_interrupts_then_done(1))
         self._run(
@@ -878,7 +878,9 @@ class TestConsumerSessionGrantReachesTheGraph:
         import EvoScientist.channels.interaction as interaction_mod
 
         monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
+            interaction_mod,
+            "config_policy_snapshot",
+            lambda reqs, _settings=None: (None, {}),
         )
         consumer, bus, gateway = self._consumer(_interrupts_then_done(2), tmp_path)
         await self._send(bus)
@@ -907,7 +909,7 @@ class TestConsumerSessionGrantReachesTheGraph:
         monkeypatch.setattr(
             interaction_mod,
             "config_policy_snapshot",
-            lambda reqs: ([{"type": "approve"} for _ in reqs], {}),
+            lambda reqs, _settings=None: ([{"type": "approve"} for _ in reqs], {}),
         )
         consumer, bus, gateway = self._consumer(_interrupts_then_done(1), tmp_path)
         consumer._approval_policy.grant_session("stub:other")
@@ -925,7 +927,9 @@ class TestConsumerSessionGrantReachesTheGraph:
         import EvoScientist.channels.interaction as interaction_mod
 
         monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
+            interaction_mod,
+            "config_policy_snapshot",
+            lambda reqs, _settings=None: (None, {}),
         )
         consumer, bus, gateway = self._consumer(_interrupts_then_done(2), tmp_path)
         await self._send(bus)
@@ -1046,7 +1050,9 @@ class TestConsumerSessionGrantReachesTheGraph:
         import EvoScientist.channels.interaction as interaction_mod
 
         monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
+            interaction_mod,
+            "config_policy_snapshot",
+            lambda reqs, _settings=None: (None, {}),
         )
         monkeypatch.setattr(consumer_mod, "HITL_APPROVAL_TIMEOUT", 0.05)
         consumer, bus, gateway = self._consumer(_interrupts_then_done(2), tmp_path)
@@ -1065,7 +1071,9 @@ class TestConsumerSessionGrantReachesTheGraph:
         import EvoScientist.channels.interaction as interaction_mod
 
         monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
+            interaction_mod,
+            "config_policy_snapshot",
+            lambda reqs, _settings=None: (None, {}),
         )
         consumer, bus, gateway = self._consumer(_interrupts_then_done(1), tmp_path)
         await self._send(bus)
@@ -1210,7 +1218,7 @@ def test_resolver_reports_the_grant_only_on_its_fast_path(monkeypatch):
     monkeypatch.setattr(
         interaction_mod,
         "config_policy_snapshot",
-        lambda reqs: ([{"type": "approve"}], {}),
+        lambda reqs, _settings=None: ([{"type": "approve"}], {}),
     )
     assert display_mod._resolve_hitl_approval(pending).session_granted is False
 
