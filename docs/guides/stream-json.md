@@ -47,9 +47,25 @@ EvoSci -p "Summarize the attention mechanism into notes.md" \
 ### Field Notes
 
 - **`tool_result.success`:** `false` when the tool errored, `execute` exited non-zero (even `grep` with no matches), `code_interpreter` raised, or output (other than `write_todos`) begins with `[FAILED]` / `[TOOL ERROR]` or shows an error in its first 3 lines.
-- **`file_change`:** Sent after a successful `write_file` or `edit_file` that changed the file: `{path, diff, added, removed, created}`, where `diff` is a unified diff and `created` is `true` for a new file. A diff over 64,000 characters gives `truncated: true` with the line counts but no `diff`; when the file's text before and after adds up to over 256,000 characters (or either file is over 256,000 bytes), only `{path, truncated: true}` is sent, without line counts or `created`: the file was too large to compare, so it may not have changed. The diff compares the file before and after the call, so another agent writing the same file at that moment shows up in it. On `delete`: `{path, deleted: true}`, without reading the file. Absent when the file before or after is not UTF-8 text, or cannot be read, unless the other one is over the size limit (then `{path, truncated: true}`).
+- **`file_change`:** What a `write_file`, `edit_file` or `delete` call changed; its payload is in [`file_change` payloads](#file_change-payloads).
 - **`discarded` on retry/fallback events:** Object `{text_chars, thinking_chars, tool_call_ids}` telling UIs what streamed output from the failed attempt to roll back. On `model_retry`, `subagent` and `instance_id` are empty for the main agent; otherwise `subagent` is the sub-agent's name, or `rubric_grader` for the grader.
 - **`done.last_pass_response`:** Present once a `--rubric` run has been graded (absent when it stopped before any grading pass)—contains only the text written after the final revision feedback, empty when that pass wrote none (while `response` concatenates all passes separated by blank lines).
+
+### `file_change` payloads
+
+The first row that matches decides:
+
+| When | `file_change` |
+|---|---|
+| The tool returned an error | no event |
+| `delete` | `{path, deleted: true}`, without reading the file |
+| The file before or after is over 256,000 bytes | `{path, truncated: true}`: too large to compare, so it may not have changed |
+| The file before or after cannot be read or is not UTF-8 text, or the file did not change | no event |
+| The text before and after adds up to over 256,000 characters | `{path, truncated: true}`, as above |
+| The diff is over 64,000 characters | `{path, added, removed, created, truncated: true}` |
+| Otherwise | `{path, diff, added, removed, created}` |
+
+`diff` is a unified diff and `created` is `true` for a new file. Match the event to its `tool_result` on `id` and `instance_id`. It follows the tool's own status, so it can come with a `tool_result` whose `success` is `false` because its text looked like an error. The diff compares the file before and after the call, so another agent writing the same file at that moment shows up in it.
 
 ## Example Transcript
 
