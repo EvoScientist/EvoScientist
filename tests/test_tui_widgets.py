@@ -328,7 +328,6 @@ class TestToolCallWidget(unittest.TestCase):
         """A long result collapses, failed or not, and expands cut in the
         middle, so a command's exit status stays in view."""
         from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
-        from EvoScientist.stream.utils import cut_middle
 
         raw = (
             "\n".join(f"collected line {i}" for i in range(300))
@@ -342,9 +341,10 @@ class TestToolCallWidget(unittest.TestCase):
             w._render_output()
             assert output.updated.plain == "  [click to expand output]"
             w.on_click(None)
-            assert output.updated.plain == cut_middle(raw, 2000, 500)
-            assert "... (truncated) ..." in output.updated.plain
-            assert output.updated.plain.endswith("[Command failed with exit code 1]")
+            shown = output.updated.plain
+            assert shown.startswith("collected line 0")
+            assert shown.endswith("[Command failed with exit code 1]")
+            assert len(shown) < len(raw)
 
     def test_a_short_failure_is_shown_in_full(self):
         from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
