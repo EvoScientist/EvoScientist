@@ -809,9 +809,15 @@ async def test_a_cancelled_crash_recovery_logs_nothing(caplog):
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
-async def test_a_new_message_never_queues_behind_a_busy_run():
+@pytest.mark.parametrize(
+    "detail",
+    ["409: Thread is already running a task.", "409: Conflict"],
+    ids=["known wording", "other wording"],
+)
+async def test_a_new_message_never_queues_behind_a_busy_run(detail):
     """The run starts with the ``reject`` strategy: the server refuses a busy
-    thread instead of queueing the message behind a run that may pause."""
+    thread instead of queueing the message behind a run that may pause. Any
+    409 is that refusal, whatever its wording."""
     from EvoScientist.gateway import ThreadBusyError
 
     threads = FakeLangGraphThreadsClient(
@@ -824,7 +830,7 @@ async def test_a_new_message_never_queues_behind_a_busy_run():
         "type": "error",
         "id": 1,
         "error": "conflict",
-        "message": "409: Thread is already running a task.",
+        "message": detail,
     }
     events: list[dict] = []
 

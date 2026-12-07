@@ -1182,7 +1182,9 @@ class LangGraphServerGateway:
             on_run_attempt()
             raise
         if isinstance(reply, Mapping) and reply.get("type") == "error":
-            if "already running" in str(reply.get("message")):
+            message = str(reply.get("message"))
+            # The start carries ``reject``: a 409 is the busy refusal.
+            if "already running" in message or message.startswith("409"):
                 raise ThreadBusyError(_busy_thread_message(request.thread_id))
             raise RuntimeError(
                 f"Thread {request.thread_id} refused the new run: "

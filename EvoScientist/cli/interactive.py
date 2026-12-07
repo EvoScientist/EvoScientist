@@ -40,6 +40,7 @@ from ..commands.manager import manager as cmd_manager
 from ..gateway import (
     GraphGateway,
     GraphTarget,
+    PauseNotClosedError,
     RuntimeGateways,
     ThreadBusyError,
     create_runtime_gateways_for_config,
@@ -1258,7 +1259,7 @@ def cmd_interactive(
                             state["thread_id"],
                         )
                         await _acknowledge_rubric(ready_agent, state["thread_id"])
-                    except ThreadBusyError as e:
+                    except (ThreadBusyError, PauseNotClosedError) as e:
                         # An expected refusal: the chat gets its wording
                         # (the live view already shows the error event).
                         response = str(e)

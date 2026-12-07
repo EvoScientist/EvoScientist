@@ -2094,8 +2094,14 @@ def run_textual_interactive(
             _stream_input: Any = user_text  # str or Command for HITL resume
             graph_gateway = self._graph_gateway()
 
-            async def _close_ended_pause(reason: ParkedCloseReason) -> None:
-                """Close the pause the turn ends at; mark what still runs rejected."""
+            async def _close_ended_pause(
+                reason: ParkedCloseReason, *, stopped: bool = False
+            ) -> None:
+                """Close the pause the turn ends at; mark what still runs rejected.
+
+                A stopped turn does not wait for a paused run that is still
+                busy; the next message that finds the thread idle closes it.
+                """
                 from ..backends import close_parked_checkpoint
 
                 _tid = thread_id_override or self._conversation_tid
@@ -2105,6 +2111,7 @@ def run_textual_interactive(
                         GraphTarget(local_graph=agent, **self._dirs.metadata()),
                         _tid,
                         reason=reason,
+                        wait_seconds=0 if stopped else None,
                     )
                 except Exception:
                     # The close has logged why; the turn ends either way.
@@ -3192,7 +3199,11 @@ def run_textual_interactive(
                             ):
                                 _hitl_declined = "rejected"
                             if _hitl_declined is not None:
-                                await _close_ended_pause(_hitl_declined)
+                                await _close_ended_pause(
+                                    _hitl_declined,
+                                    stopped=_turn_cancelled
+                                    or is_stream_cancel_requested(cancel_scope),
+                                )
 
                 # HITL / ask_user: if interrupt was handled, loop back to resume stream
                 if is_stream_cancel_requested(cancel_scope):
@@ -3236,7 +3247,8 @@ def run_textual_interactive(
                 await _close_ended_pause(
                     "round_limit"
                     if _hitl_budget_exhausted
-                    else (_hitl_declined or "unanswered")
+                    else (_hitl_declined or "unanswered"),
+                    stopped=is_stream_cancel_requested(cancel_scope),
                 )
                 if _hitl_declined is not None:
                     _expand_completed_tools()

@@ -754,9 +754,10 @@ def test_serve_process_message_reports_slash_dispatch_error_without_fallback():
     mock_run_streaming.assert_not_called()
 
 
-def test_serve_process_message_replies_with_a_busy_refusal_as_is():
-    """A refusal on a busy thread is an expected outcome, not an error."""
-    from EvoScientist.gateway import ThreadBusyError
+@pytest.mark.parametrize("refusal_type", ["ThreadBusyError", "PauseNotClosedError"])
+def test_serve_process_message_replies_with_a_refusal_as_is(refusal_type):
+    """A refused message is an expected outcome, not an error."""
+    from EvoScientist import gateway as gateway_mod
 
     msg = ChannelMessage(
         msg_id="msg-busy",
@@ -783,7 +784,7 @@ def test_serve_process_message_replies_with_a_busy_refusal_as_is():
         patch("EvoScientist.cli.commands._set_channel_response") as mock_set_resp,
         patch(
             "EvoScientist.cli.tui_runtime.run_streaming",
-            side_effect=ThreadBusyError(refusal),
+            side_effect=getattr(gateway_mod, refusal_type)(refusal),
         ),
     ):
         state.async_runtime = async_runtime

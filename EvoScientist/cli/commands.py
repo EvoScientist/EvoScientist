@@ -28,6 +28,7 @@ from ..commands.base import (
 from ..gateway import (
     GraphGateway,
     GraphTarget,
+    PauseNotClosedError,
     RunRequest,
     ThreadBusyError,
 )
@@ -2089,7 +2090,7 @@ def _serve_process_message(
                 gateway=runtime_gateways.graph_gateway,
                 runtime=runtime_state.async_runtime,
             )
-        except ThreadBusyError as e:
+        except (ThreadBusyError, PauseNotClosedError) as e:
             # An expected refusal, not a failure: the chat gets its wording
             # (the console already shows the server's error event).
             response = str(e)
