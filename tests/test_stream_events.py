@@ -18,10 +18,7 @@ from EvoScientist.stream.summarization import (
     _extract_summary_message_text,
     _find_summarization_event_payload,
 )
-from EvoScientist.stream.tool_results import (
-    _command_tool_message,
-    _extract_tool_content,
-)
+from EvoScientist.stream.tool_results import _extract_tool_content
 from tests.fakes.stream_v3 import (
     ErroringV3Agent,
     FakeSubagent,
@@ -152,29 +149,6 @@ class TestExtractToolContent:
         assert is_image is False
         assert "Line 1" in content
         assert "Line 2" in content
-
-    def test_command_tool_content_scans_multiple_messages(self):
-        """Command updates may contain multiple messages; match by tool_call_id."""
-        output = Command(
-            update={
-                "messages": [
-                    ToolMessage(
-                        content="Ignore me",
-                        name="read_file",
-                        tool_call_id="other",
-                    ),
-                    ToolMessage(
-                        content=[{"type": "image", "base64": "iVBORw0KGgo..."}],
-                        name="read_file",
-                        tool_call_id="target",
-                    ),
-                ]
-            }
-        )
-
-        message = _command_tool_message(output, "target")
-        assert message is not None
-        assert _extract_tool_content(message) == ("[OK] Image displayed", True)
 
 
 # =============================================================================
@@ -694,17 +668,14 @@ class TestV3ProtocolStreaming:
         assert tool_result["id"] == "tc1"
 
     @pytest.mark.parametrize(
-        ("name", "message"),
+        ("message", "success"),
         [
-            ("ask_user", {"content": "Q: Which colour?\nA: red", "artifact": None}),
-            (
-                "task",
-                {"content": "PONG", "artifact": {"checkpoint_ns": "tools:954e1ef1"}},
-            ),
+            ({"content": "Q: Which colour?\nA: red", "artifact": None}, True),
+            ({"content": "PONG", "status": "error"}, False),
         ],
     )
     async def test_a_command_result_from_the_server_shows_its_message(
-        self, name, message
+        self, message, success
     ):
         """The server hands a tool's ``Command`` over in its serialized form."""
         output = {
@@ -728,20 +699,21 @@ class TestV3ProtocolStreaming:
             # A field a later langgraph may add.
             "later_field": None,
         }
-        agent = FakeV3Agent([tool_started(name, {}), tool_finished(output)])
+        agent = FakeV3Agent([tool_started("ask_user", {}), tool_finished(output)])
 
         events = await collect_events(agent)
 
         tool_result = next(e for e in events if e.get("type") == "tool_result")
-        assert tool_result["name"] == name
+        assert tool_result["name"] == "ask_user"
         assert tool_result["content"] == message["content"]
-        assert tool_result["success"] is True
+        assert tool_result["success"] is success
 
     async def test_a_command_result_keeps_the_name_of_the_tool_that_ran(self):
         output = Command(
             update={
                 "messages": [
-                    ToolMessage(content="done", name="read_file", tool_call_id="tc1")
+                    ToolMessage(content="other", name="grep", tool_call_id="other"),
+                    ToolMessage(content="done", name="read_file", tool_call_id="tc1"),
                 ]
             }
         )
