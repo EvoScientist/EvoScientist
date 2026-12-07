@@ -4674,7 +4674,7 @@ class TestBuildCombinedResume:
         from langgraph.graph import START, StateGraph
         from langgraph.types import interrupt
 
-        from EvoScientist.backends import build_combined_resume
+        from EvoScientist.backends import build_combined_resume, is_interrupt_id
 
         class State(TypedDict):
             got: Annotated[list, operator.add]
@@ -4691,6 +4691,8 @@ class TestBuildCombinedResume:
 
         paused = graph.invoke({"got": []}, config)["__interrupt__"]
         ids = {i.value: i.id for i in paused}
+        # Real interrupt ids pass the check the builder and the gateway use.
+        assert all(map(is_interrupt_id, ids.values()))
         final = graph.invoke(
             build_combined_resume({ids["a"]: "for a", ids["b"]: "for b"}), config
         )

@@ -518,13 +518,31 @@ def _parallel_commands(tmp_path) -> tuple[dict[str, list[Any]], _Held]:
     return scripts, held
 
 
-@pytest.mark.parametrize("second", ["approve", "decline"])
+# How A and B are answered: a human approves A, then approves or declines B;
+# or a config rule (an allow list) approves A and a human approves B.
+PARALLEL_CASES = pytest.mark.parametrize("case", ["approve", "decline", "a-by-rule"])
+
+
+def _config_rule(monkeypatch, case: str) -> None:
+    import EvoScientist.channels.interaction as interaction_mod
+
+    def _snapshot(reqs):
+        commands = [str(req.get("args", {}).get("command", "")) for req in reqs]
+        if case == "a-by-rule" and all(c.endswith(" a") for c in commands):
+            return [{"type": "approve"} for _ in reqs], {}
+        return None, {}
+
+    monkeypatch.setattr(interaction_mod, "config_policy_snapshot", _snapshot)
+
+
+@PARALLEL_CASES
 async def test_the_tui_runs_an_approved_sub_agent_command_once(
-    monkeypatch, workspace, tmp_path, second
+    monkeypatch, workspace, tmp_path, case
 ):
     """#629: A's approval is answered while B still works, and B asks next.
     One resume answers both once the run has stopped, so A's command starts
     once; a declined B never runs and A still finishes."""
+    _config_rule(monkeypatch, case)
     scripts, held = _parallel_commands(tmp_path)
     agent = _agent(tmp_path, scripts)
     asked: list[str] = []
@@ -532,13 +550,13 @@ async def test_the_tui_runs_an_approved_sub_agent_command_once(
     async def _answer(widget):
         command = widget._action_requests[0]["args"]["command"]
         asked.append(command[-1])
-        if command.endswith(" a"):
-            _release_once_started(held, tmp_path / "a.log")
-            decisions = [{"type": "approve"}]
-        else:
+        if command.endswith(" b"):
             (tmp_path / "go.txt").write_text("")
-            decisions = [{"type": "approve"}] if second == "approve" else None
-        return SimpleNamespace(decisions=decisions, auto_approve_session=False)
+        approved = command.endswith(" a") or case != "decline"
+        return SimpleNamespace(
+            decisions=[{"type": "approve"}] if approved else None,
+            auto_approve_session=False,
+        )
 
     app, gateway = await _tui(monkeypatch, workspace, agent, _answer)
     requests: list[Any] = []
@@ -554,6 +572,7 @@ async def test_the_tui_runs_an_approved_sub_agent_command_once(
         app._runtime_gateways = RuntimeGateways(
             thread_store=gateway.thread_store, graph_gateway=gateway
         )
+        _release_once_started(held, tmp_path / "a.log")
         turn = asyncio.ensure_future(app._stream_with_widgets("go"))
         try:
             await asyncio.wait_for(turn, timeout=30)
@@ -564,37 +583,34 @@ async def test_the_tui_runs_an_approved_sub_agent_command_once(
             (tmp_path / "go.txt").write_text("")
             await _settle(turn)
 
-    assert asked == ["a", "b"]
+    assert asked == (["b"] if case == "a-by-rule" else ["a", "b"])
     assert _log(tmp_path, "a") == ["start", "end"]
     assert position == ()
     # The prompt, then one resume carrying every answer.
     assert len(requests) == 2
-    assert len(requests[1].resume) == (2 if second == "approve" else 1)
-    if second == "approve":
-        assert _log(tmp_path, "b") == ["start", "end"]
-        assert (rows["a1"], rows["b1"]) == ("success", "success")
-    else:
+    assert len(requests[1].resume) == (1 if case == "decline" else 2)
+    if case == "decline":
         assert _log(tmp_path, "b") == []
         assert (rows["a1"], rows["b1"]) == ("success", "rejected")
+    else:
+        assert _log(tmp_path, "b") == ["start", "end"]
+        assert (rows["a1"], rows["b1"]) == ("success", "success")
 
 
-@pytest.mark.parametrize("second", ["approve", "decline"])
+@PARALLEL_CASES
 async def test_the_consumer_runs_an_approved_sub_agent_command_once(
-    monkeypatch, tmp_path, second
+    monkeypatch, tmp_path, case
 ):
     """#629 on a chat: both approvals are asked once the run has stopped and
     answered by one resume, so A's command starts once; a declined B never
     runs, A still finishes, and then the pause left is closed."""
-    import EvoScientist.channels.interaction as interaction_mod
     from EvoScientist.channels.bus.events import InboundMessage
     from EvoScientist.channels.bus.message_bus import MessageBus
     from EvoScientist.channels.channel_manager import ChannelManager
     from EvoScientist.channels.consumer import InboundConsumer
     from tests.fakes.common import StubChannel
 
-    monkeypatch.setattr(
-        interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-    )
+    _config_rule(monkeypatch, case)
     work = tmp_path / "work"
     work.mkdir()
     scripts, held = _parallel_commands(work)
@@ -643,7 +659,7 @@ async def test_the_consumer_runs_an_approved_sub_agent_command_once(
                 asked.append(name)
                 if name == "b":
                     (work / "go.txt").write_text("")
-                await _send("2" if name == "b" and second == "decline" else "1")
+                await _send("2" if name == "b" and case == "decline" else "1")
             elif "main done" in out.content or out.content == "❌ Rejected":
                 break
         position, results = await _closed()
@@ -653,13 +669,13 @@ async def test_the_consumer_runs_an_approved_sub_agent_command_once(
         await consumer.stop()
         await runner
 
-    assert asked == ["a", "b"]
+    assert asked == (["b"] if case == "a-by-rule" else ["a", "b"])
     assert _log(work, "a") == ["start", "end"]
     assert position == ()
     assert results["t1"] == "suba done"
-    if second == "approve":
-        assert _log(work, "b") == ["start", "end"]
-        assert results["t2"] == "subb done"
-    else:
+    if case == "decline":
         assert _log(work, "b") == []
         assert close_result(results["t2"]) == NOT_FINISHED
+    else:
+        assert _log(work, "b") == ["start", "end"]
+        assert results["t2"] == "subb done"

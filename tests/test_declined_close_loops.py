@@ -6,7 +6,7 @@ import asyncio
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from langchain_core.messages import AIMessage
@@ -584,6 +584,94 @@ class TestConsumerClosesAtADecline:
         assert gateway.requests[2].message == "do something else instead"
         assert closed_at_call == [False, False, True]
         assert _closed(agent) == [REJECTED]
+
+    async def test_a_spent_budget_still_resumes_the_approvals_it_holds(
+        self, tmp_path, monkeypatch
+    ):
+        """#629: the budget refuses the second approval of the run; the first,
+        already approved, is resumed alone, then the turn ends at the limit."""
+        import asyncio
+
+        import EvoScientist.channels.consumer as consumer_mod
+
+        outcomes = iter(
+            [
+                ApprovalOutcome(decisions=[{"type": "approve"}], prompted=True),
+                ApprovalOutcome(budget_exhausted=True),
+            ]
+        )
+
+        async def _resolve(*_args, **_kwargs):
+            return next(outcomes)
+
+        monkeypatch.setattr(consumer_mod, "resolve_approval", _resolve)
+        agent = _parked_agent()
+        first = {**interrupt_event(1), "interrupt_id": "1" * 32}
+        second = {**interrupt_event(2), "interrupt_id": "2" * 32}
+        calls = 0
+
+        async def _fake_stream(_request):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                yield first
+            yield second
+
+        consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
+        await self._send(bus)
+        task = asyncio.create_task(consumer.run())
+        sent = (await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)).content
+        await self._stop(consumer, task)
+
+        assert sent == "Approval round limit reached; stopping this turn."
+        assert len(gateway.requests) == 2
+        assert gateway.requests[1].message.resume == {
+            first["interrupt_id"]: {"decisions": [{"type": "approve"}]}
+        }
+        assert _closed(agent) == [ROUND_LIMIT]
+
+    async def test_a_question_and_an_approval_share_one_resume(
+        self, tmp_path, monkeypatch
+    ):
+        import asyncio
+
+        import EvoScientist.channels.consumer as consumer_mod
+
+        async def _approve(*_args, **_kwargs):
+            return ApprovalOutcome(decisions=[{"type": "approve"}], prompted=True)
+
+        monkeypatch.setattr(consumer_mod, "resolve_approval", _approve)
+        answer = {"answers": ["yes"], "status": "answered"}
+        question = {
+            "type": "ask_user",
+            "interrupt_id": "3" * 32,
+            "questions": [{"question": "Continue?"}],
+        }
+        approval = {**interrupt_event(1), "interrupt_id": "1" * 32}
+        calls = 0
+
+        async def _fake_stream(_request):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                yield question
+                yield approval
+                return
+            yield {"type": "text", "content": "finished"}
+            yield {"type": "done", "content": "finished"}
+
+        agent = _parked_agent()
+        consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
+        consumer._resolve_ask_user = AsyncMock(return_value=answer)
+        await self._send(bus)
+        task = asyncio.create_task(consumer.run())
+        sent = (await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)).content
+        await self._stop(consumer, task)
+
+        assert sent == "finished"
+        assert [request.message.resume for request in gateway.requests[1:]] == [
+            {"3" * 32: answer, "1" * 32: {"decisions": [{"type": "approve"}]}}
+        ]
 
     async def test_a_stop_reply_resumes_no_approval_it_holds(self, tmp_path):
         """#629: of two pauses the first is approved and the second answered

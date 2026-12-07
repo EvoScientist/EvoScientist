@@ -743,7 +743,9 @@ def build_hitl_resume(interrupt_id: str, decisions: list[dict]) -> "Command":
     call ``execute`` do exactly that, and a flat resume raises
     ``RuntimeError: When there are multiple pending interrupts …``. Resuming a
     single id resolves that interrupt and re-parks the rest (they re-emit on the
-    next stream), so callers drain them one at a time. Safe for N=1 too.
+    next stream), so the Rich CLI drains them one at a time; the TUI and the
+    channels consumer answer them all with ``build_combined_resume``. Safe for
+    N=1 too.
     """
     from langgraph.types import Command
 
@@ -762,7 +764,8 @@ def build_ask_user_resume(interrupt_id: str | None, payload: dict) -> "Command":
     both interrupts are pending at once and a flat resume raises
     ``RuntimeError: When there are multiple pending interrupts …``. The
     keyed resume answers the interrupt the client displayed and re-parks the
-    rest, which re-emit on the next stream and are drained one at a time.
+    rest, which re-emit on the next stream and are drained one at a time (the
+    Rich CLI; the TUI and the consumer use ``build_combined_resume``).
     """
     from langgraph.types import Command
 

@@ -2716,7 +2716,7 @@ def run_textual_interactive(
                             questions = event.get("questions", [])
                             if questions:
                                 # Budget refusal must precede the prompt:
-                                # the 50th answer was already resumed; this
+                                # the 50th answer was already given; this
                                 # pending is the one we refuse (issue #469).
                                 # The stream is still read to its end.
                                 if hitl_budget_stop(
