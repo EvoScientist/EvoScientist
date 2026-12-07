@@ -324,8 +324,9 @@ class TestToolCallWidget(unittest.TestCase):
         w.query_one = lambda selector, cls=None: output  # type: ignore[assignment]
         return output
 
-    def test_a_long_result_collapses_and_expands_as_the_stream_cut_it(self):
-        """A long result collapses, failed or not, and expands uncut."""
+    def test_a_long_result_collapses_and_expands_keeping_its_end(self):
+        """A long result collapses, failed or not, and expands cut in the
+        middle, so a command's exit status stays in view."""
         from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
         from EvoScientist.stream.utils import cut_middle
 
@@ -333,16 +334,17 @@ class TestToolCallWidget(unittest.TestCase):
             "\n".join(f"collected line {i}" for i in range(300))
             + "\n[Command failed with exit code 1]"
         )
-        content = cut_middle(raw, 2000, 500)
         for status in ("error", "success"):
             w = ToolCallWidget("execute", {})
-            w._result_content = content
+            w._result_content = raw
             w._status = status
             output = self._fake_output(w)
             w._render_output()
             assert output.updated.plain == "  [click to expand output]"
             w.on_click(None)
-            assert output.updated.plain == content
+            assert output.updated.plain == cut_middle(raw, 2000, 500)
+            assert "... (truncated) ..." in output.updated.plain
+            assert output.updated.plain.endswith("[Command failed with exit code 1]")
 
     def test_a_short_failure_is_shown_in_full(self):
         from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget

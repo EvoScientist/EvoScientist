@@ -23,10 +23,10 @@ EvoSci -p "Summarize the attention mechanism into notes.md" \
 | `thinking` | `content`, `id` | Model reasoning text |
 | `text` | `content` | Assistant output chunk |
 | `tool_call` | `name`, `args`, `id` | Tool invocation |
-| `tool_result` | `name`, `content`, `success`, `id` | Tool output (`id` matches `tool_call`; `content` truncated to ~2,000 chars) |
+| `tool_result` | `name`, `content`, `success`, `id` | Tool output (`id` matches `tool_call`; `content` is the whole result the model sees) |
 | `subagent_start` | `name`, `description` | Sub-agent delegation began |
 | `subagent_tool_call` | `subagent`, `name`, `args`, `id` | Tool call inside a sub-agent |
-| `subagent_tool_result` | `subagent`, `name`, `content`, `success`, `id` | Tool result inside a sub-agent |
+| `subagent_tool_result` | `subagent`, `name`, `content`, `success`, `id` | Tool result inside a sub-agent (whole, as `tool_result`) |
 | `subagent_text` | `subagent`, `content`, `instance_id` | Text emitted by a sub-agent |
 | `subagent_end` | `name`, `paused` *(when true)* | Sub-agent finished (or paused for approval/question) |
 | `tool_selection` | `tools` | Adaptive tool selector chose visible tools |
@@ -45,6 +45,7 @@ EvoSci -p "Summarize the attention mechanism into notes.md" \
 
 ### Field Notes
 
+- **`tool_result.content`:** The whole result as text, not shortened. An image a tool returns (`read_file` on a picture) is a placeholder line, `[OK] Image displayed: <path> (<media type>)`, not the image data.
 - **`tool_result.success`:** `false` when the tool errored, `execute` exited non-zero (even `grep` with no matches), `code_interpreter` raised, or output (other than `write_todos`) begins with `[FAILED]` / `[TOOL ERROR]` or shows an error in its first 3 lines.
 - **`discarded` on retry/fallback events:** Object `{text_chars, thinking_chars, tool_call_ids}` telling UIs what streamed output from the failed attempt to roll back. On `model_retry`, `subagent` and `instance_id` are empty for the main agent; otherwise `subagent` is the sub-agent's name, or `rubric_grader` for the grader.
 - **`done.last_pass_response`:** Present once a `--rubric` run has been graded (absent when it stopped before any grading pass)—contains only the text written after the final revision feedback, empty when that pass wrote none (while `response` concatenates all passes separated by blank lines).

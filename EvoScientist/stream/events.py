@@ -40,7 +40,7 @@ from .summarization import (
 )
 from .tool_results import _extract_command_tool_content, _extract_tool_content
 from .tool_selection import _ToolSelectionSuppressor
-from .utils import DisplayLimits, cut_middle, tool_result_succeeded
+from .utils import tool_result_succeeded
 
 if TYPE_CHECKING:
     from ..backends import ParkedCloseReason
@@ -1427,12 +1427,9 @@ class _V3EventProcessor:
             # structured __interrupt__ update; the real result arrives on resume.
             if event_type == "tool-error" and _is_interrupt_error_message(message):
                 return events
+            # Events carry the whole result; renderers shorten it.
             if event_type == "tool-error":
-                content = cut_middle(
-                    str(message or ""),
-                    DisplayLimits.TOOL_RESULT_MAX,
-                    DisplayLimits.TOOL_RESULT_TAIL,
-                )
+                content = str(message or "")
                 success = False
             else:
                 output = data_map.get("output")
@@ -1459,11 +1456,7 @@ class _V3EventProcessor:
                     )
                 else:
                     raw_content = "" if output is None else str(output)
-                content = cut_middle(
-                    raw_content,
-                    DisplayLimits.TOOL_RESULT_MAX,
-                    DisplayLimits.TOOL_RESULT_TAIL,
-                )
+                content = raw_content
                 success = tool_result_succeeded(
                     name, raw_content, status=status, artifact=artifact
                 )

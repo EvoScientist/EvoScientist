@@ -771,8 +771,8 @@ class TestV3ProtocolStreaming:
         results = [e for e in events if e.get("type") == "tool_result"]
         assert [r["success"] for r in results] == [False, True]
 
-    async def test_a_long_result_keeps_its_end(self):
-        """A long command output is cut in the middle, so its exit status stays."""
+    async def test_a_long_result_is_sent_whole(self):
+        """Events carry the whole output; renderers shorten it."""
         content = (
             "\n".join(f"collected line {i}" for i in range(400))
             + "\n[Command failed with exit code 1]"
@@ -788,11 +788,9 @@ class TestV3ProtocolStreaming:
         )
         events = await collect_events(agent)
         result = next(e for e in events if e.get("type") == "tool_result")
-        assert result["content"].startswith("collected line 0\n")
-        assert "... (truncated) ..." in result["content"]
-        assert result["content"].endswith("[Command failed with exit code 1]")
+        assert result["content"] == content
 
-    async def test_a_long_tool_error_keeps_its_end(self):
+    async def test_a_long_tool_error_is_sent_whole(self):
         message = "boom " * 1000 + "the last words"
         agent = FakeV3Agent(
             [
@@ -810,8 +808,7 @@ class TestV3ProtocolStreaming:
         events = await collect_events(agent)
         result = next(e for e in events if e.get("type") == "tool_result")
         assert result["success"] is False
-        assert len(result["content"]) < 2100
-        assert result["content"].endswith("the last words")
+        assert result["content"] == message
 
     async def test_a_write_todos_result_is_judged_by_its_status(self):
         """Its result echoes the todos, which may name an error."""
