@@ -333,3 +333,49 @@ def test_run_streaming_ignores_other_scope_cancel():
 # ---------------------------------------------------------------------------
 # 3. pending HITL/ask_user branches short-circuit when stop is requested
 # ---------------------------------------------------------------------------
+
+
+def test_run_streaming_pending_interrupt_short_circuits_on_cancel(monkeypatch):
+    """A stop that lands while the stream parks on approval skips the prompt."""
+    import EvoScientist.backends as backends_mod
+
+    closed: list[str] = []
+
+    async def _close(_gateway, _target, _thread_id, *, reason):
+        closed.append(reason)
+
+    monkeypatch.setattr(backends_mod, "close_parked_checkpoint", _close)
+
+    async def _stream_stopped_at_approval(_request):
+        display_mod.request_stream_cancel("scope:hitl")
+        if False:
+            yield {}
+
+    state = display_mod.StreamState()
+    state.response_text = "Partial answer"
+    state.pending_interrupt = {
+        "action_requests": [{"name": "execute", "args": {"command": "echo hi"}}]
+    }
+
+    prompt_called = False
+
+    def _prompt(_requests):
+        nonlocal prompt_called
+        prompt_called = True
+        return None
+
+    result = display_mod._run_streaming(
+        agent=MagicMock(),
+        message="hello",
+        thread_id="t1",
+        show_thinking=False,
+        interactive=True,
+        hitl_prompt_fn=_prompt,
+        cancel_scope="scope:hitl",
+        _state=state,
+        gateway=FakeGraphGateway(stream=_stream_stopped_at_approval),
+    )
+
+    assert result == "Partial answer\n[Stopped.]"
+    assert prompt_called is False
+    assert closed == ["rejected"]

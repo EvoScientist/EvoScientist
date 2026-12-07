@@ -723,15 +723,20 @@ def test_node_install_stops_waiting_on_cancel(monkeypatch):
     from EvoScientist.mcp import client as mcp_client
 
     release = threading.Event()
+    installed = threading.Event()
+
+    def _install(_config):
+        release.wait(5)
+        installed.set()
+
     monkeypatch.setattr(mcp_client, "load_mcp_config", lambda: {})
-    monkeypatch.setattr(
-        mcp_client, "_ensure_node_for_stdio", lambda _c: release.wait(5)
-    )
+    monkeypatch.setattr(mcp_client, "_ensure_node_for_stdio", _install)
     monkeypatch.setattr(manager, "_POLL_INTERVAL", 0.01)
     try:
         manager._install_node_for_mcp(
             manager._Waits(lambda: True, None, manager._START_BUDGET)
         )
+        assert not installed.is_set()
     finally:
         release.set()
 

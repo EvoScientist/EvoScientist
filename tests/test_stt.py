@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from EvoScientist.stt import is_audio_file, transcribe_file
+from EvoScientist.stt import STT_MODELS, is_audio_file, transcribe_file
 
 # ── is_audio_file ─────────────────────────────────────────────────────
 
@@ -54,44 +54,56 @@ def _make_whisper_mock(text: str):
 
 
 def _patch_whisper(whisper_model):
-    return patch.dict(
-        "sys.modules",
-        {
-            "faster_whisper": MagicMock(
-                WhisperModel=MagicMock(return_value=whisper_model)
-            )
-        },
+    """Patch in faster-whisper; returns the patcher and the WhisperModel class."""
+    whisper_cls = MagicMock(return_value=whisper_model)
+    patcher = patch.dict(
+        "sys.modules", {"faster_whisper": MagicMock(WhisperModel=whisper_cls)}
     )
+    return patcher, whisper_cls
+
+
+async def _transcribe_with_whisper(text: str, path: str, language: str):
+    """Transcribe through a fake Whisper; returns the result, the model id
+    Whisper was loaded with, and the language it was asked for."""
+    import EvoScientist.stt as stt_mod
+
+    model = _make_whisper_mock(text)
+    patcher, whisper_cls = _patch_whisper(model)
+    stt_mod._engine = None
+    try:
+        with patcher:
+            result = await transcribe_file(path, language=language)
+    finally:
+        stt_mod._engine = None
+    (model_id,) = whisper_cls.call_args.args
+    return result, model_id, model.transcribe.call_args.kwargs["language"]
 
 
 async def test_transcribe_en_uses_whisper():
-    import EvoScientist.stt as stt_mod
-
-    stt_mod._engine = None
-    with _patch_whisper(_make_whisper_mock("Hello world")):
-        result = await transcribe_file("voice.mp3", language="en")
-    stt_mod._engine = None
+    result, model_id, language = await _transcribe_with_whisper(
+        "Hello world", "voice.mp3", "en"
+    )
     assert result == "Hello world"
+    assert model_id == STT_MODELS["en"]
+    assert language == "en"
 
 
 async def test_transcribe_auto_uses_whisper():
-    import EvoScientist.stt as stt_mod
-
-    stt_mod._engine = None
-    with _patch_whisper(_make_whisper_mock("Bonjour monde")):
-        result = await transcribe_file("voice.ogg", language="auto")
-    stt_mod._engine = None
+    result, model_id, language = await _transcribe_with_whisper(
+        "Bonjour monde", "voice.ogg", "auto"
+    )
     assert result == "Bonjour monde"
+    assert model_id == STT_MODELS["auto"]
+    assert language is None
 
 
 async def test_transcribe_zh_uses_whisper():
-    import EvoScientist.stt as stt_mod
-
-    stt_mod._engine = None
-    with _patch_whisper(_make_whisper_mock("你好世界")):
-        result = await transcribe_file("voice.ogg", language="zh")
-    stt_mod._engine = None
+    result, model_id, language = await _transcribe_with_whisper(
+        "你好世界", "voice.ogg", "zh"
+    )
     assert result == "你好世界"
+    assert model_id == STT_MODELS["zh"]
+    assert language == "zh"
 
 
 async def test_transcribe_custom_model_override():

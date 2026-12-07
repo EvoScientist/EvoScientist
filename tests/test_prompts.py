@@ -153,6 +153,7 @@ class TestDangerousShellGuidelines:
     def test_dangerous_without_cwd_falls_back(self):
         result = get_system_prompt(dangerous=True)
         assert "DANGEROUS MODE" in result
+        assert "Your current working directory is `.`." in result
 
 
 class TestBashOnWindowsShellGuidelines:

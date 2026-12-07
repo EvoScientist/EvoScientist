@@ -174,18 +174,22 @@ def test_the_registry_name_never_changes_after_the_start_was_announced():
     assert registry.resolve(("tools:task-1",)).name == "code-agent"
 
 
-def test_a_lifecycle_name_matching_the_namespace_is_still_used():
-    """A real agent may legitimately share the tool node's name."""
+def test_a_name_equal_to_the_tool_node_is_still_used():
+    """A real agent may legitimately be named ``tools``, like the tool node.
+
+    The namespace shape is synthetic: its last segment (``model``) differs
+    from the name, so the announced name shows ``graph_name`` was used rather
+    than the namespace fallback.
+    """
     tracker, registry = _tracker()
+    path = ["tools:task-1", "model:call-2"]
 
     events = tracker.process(
-        _lifecycle_started(
-            ["tools:task-1"], graph_name="tools", cause=_subagent_cause()
-        )
+        _lifecycle_started(path, graph_name="tools", cause=_subagent_cause())
     )
 
     assert _starts(events) == ["tools"], events
-    assert registry.resolve(("tools:task-1",)).name == "tools"
+    assert registry.resolve(tuple(path)).name == "tools"
 
 
 def test_a_non_subagent_nested_run_keeps_the_tool_name():
@@ -199,7 +203,9 @@ def test_a_non_subagent_nested_run_keeps_the_tool_name():
     """
     tracker, registry = _tracker()
 
-    events = tracker.process(_lifecycle_started(["tools:task-1"], graph_name="tools"))
+    events = tracker.process(
+        _lifecycle_started(["tools:task-1"], graph_name="code-agent")
+    )
 
     assert _starts(events) == ["tools"], events
     assert registry.resolve(("tools:task-1",)).name == "tools"

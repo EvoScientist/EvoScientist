@@ -60,6 +60,8 @@ class TestThreadsCommand:
         ui.mount_renderable.assert_called_once()
         table = ui.mount_renderable.call_args.args[0]
         assert isinstance(table, Table)
+        model = next(col for col in table.columns if col.header == "Model")
+        assert list(model.cells) == ["claude", ""]
         # Footer hint (ported from the pre-migration inline /threads handler)
         footer = ui.append_system.call_args.args[0]
         assert "/resume" in footer

@@ -16,6 +16,11 @@ def _make_ui(**kwargs):
     return ui, console
 
 
+def _model_names(table: Table) -> list[str]:
+    """The Name column of the model table, as rendered."""
+    return [str(cell) for cell in table.columns[0].cells]
+
+
 class TestBasicIO:
     """Core CommandUI methods used by /model path."""
 
@@ -46,6 +51,7 @@ class TestWaitForModelPick:
         entries = [
             ("claude-sonnet-4-6", "anthropic/claude-sonnet", "anthropic"),
             ("gpt-4o", "openai/gpt-4o", "openai"),
+            ("claude-sonnet-4-6", "openrouter/claude-sonnet", "openrouter"),
         ]
         result = await ui.wait_for_model_pick(
             entries,
@@ -57,17 +63,29 @@ class TestWaitForModelPick:
         assert console.print.call_count == 2
         first_arg = console.print.call_args_list[0].args[0]
         assert isinstance(first_arg, Table)
+        # Only the row whose name and provider both match is marked.
+        assert _model_names(first_arg) == [
+            "claude-sonnet-4-6 *",
+            "gpt-4o",
+            "claude-sonnet-4-6",
+        ]
 
         usage_arg = console.print.call_args_list[1].args[0]
         assert "Usage: /model" in usage_arg
         assert "--save" in usage_arg
 
     @pytest.mark.parametrize(
-        "entries",
-        [[("claude-sonnet-4-6", "anthropic/claude-sonnet", "anthropic")], []],
+        ("entries", "names"),
+        [
+            (
+                [("claude-sonnet-4-6", "anthropic/claude-sonnet", "anthropic")],
+                ["claude-sonnet-4-6"],
+            ),
+            ([], []),
+        ],
         ids=["one-entry", "no-entries"],
     )
-    async def test_no_current_model_no_marker(self, entries):
+    async def test_no_current_model_no_marker(self, entries, names):
         ui, console = _make_ui()
         await ui.wait_for_model_pick(
             entries,
@@ -76,6 +94,7 @@ class TestWaitForModelPick:
         )
         # Header table + usage hint are printed even with no entries.
         assert console.print.call_count == 2
+        assert _model_names(console.print.call_args_list[0].args[0]) == names
 
 
 class TestPhaseAMigrated:

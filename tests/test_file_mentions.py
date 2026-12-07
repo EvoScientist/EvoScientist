@@ -5,6 +5,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 from EvoScientist.cli.file_mentions import (
     complete_file_mention,
     invalidate_file_cache,
@@ -124,19 +126,22 @@ class TestParseFileMentions:
 
     def test_greedy_extension_stops_at_next_mention(self, tmp_path: Path) -> None:
         """Greedy expansion must not gobble across another ``@mention``."""
-        a = tmp_path / "a.txt"
+        a = tmp_path / "a some"
         b = tmp_path / "b.txt"
         a.write_text("a")
         b.write_text("b")
-        # ``@a.txt some prose @b.txt`` — both files should be picked up
-        # independently; the first must not swallow ``@b.txt``.
-        files, _ = parse_file_mentions("@a.txt some prose @b.txt", cwd=tmp_path)
-        assert set(files) == {a.resolve(), b.resolve()}
+        # Crossing the next mention would resolve to this file instead.
+        (tmp_path / "a some @b.txt").write_text("swallowed")
+        files, _ = parse_file_mentions("@a some @b.txt", cwd=tmp_path)
+        assert files == [a.resolve(), b.resolve()]
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Windows file names cannot hold a newline"
+    )
     def test_greedy_extension_stops_at_newline(self, tmp_path: Path) -> None:
         """Greedy expansion must not cross a newline."""
-        f = tmp_path / "alpha.txt"
-        f.write_text("x")
+        # Crossing the newline would resolve to this file.
+        (tmp_path / "missing path\nsome").write_text("x")
         files, warnings = parse_file_mentions(
             "@missing path\nsome other line", cwd=tmp_path
         )
@@ -148,6 +153,8 @@ class TestParseFileMentions:
         """If bare ``@token`` resolves, do not greedily extend it."""
         f = tmp_path / "a.txt"
         f.write_text("x")
+        # Extending would resolve to this file.
+        (tmp_path / "a.txt and more").write_text("x")
         # ``@a.txt and more text`` — should pick up just ``a.txt``.
         files, _ = parse_file_mentions("@a.txt and more text", cwd=tmp_path)
         assert files == [f.resolve()]

@@ -1,5 +1,7 @@
 """Tests for the summarization event pipeline and display widgets."""
 
+from unittest.mock import MagicMock
+
 import pytest
 from langchain_core.messages import HumanMessage
 
@@ -170,8 +172,10 @@ class TestSummarizationWidget:
         from EvoScientist.cli.widgets.summarization_widget import SummarizationWidget
 
         w = SummarizationWidget()
-        w._content = "test content"
+        w.append_text("partial")
+        w.set_content("test content")
         assert w._content == "test content"
+        assert w._is_active is False
 
     def test_char_count_label_small(self):
         from EvoScientist.cli.widgets.summarization_widget import SummarizationWidget
@@ -220,10 +224,13 @@ class TestSummarizationWidget:
         from EvoScientist.cli.widgets.summarization_widget import SummarizationWidget
 
         w = SummarizationWidget()
-        assert w._collapsed is True
-        w._collapsed = not w._collapsed
+        w.append_text("streaming")
+        w.on_click(MagicMock())
+        assert w._collapsed is True  # no toggling while it streams
+        w.finalize()
+        w.on_click(MagicMock())
         assert w._collapsed is False
-        w._collapsed = not w._collapsed
+        w.on_click(MagicMock())
         assert w._collapsed is True
 
 
@@ -248,8 +255,10 @@ class TestCompactSummaryWidget:
 
         w = CompactSummaryWidget("hello world")
         assert w._collapsed is True
-        w._collapsed = not w._collapsed
+        w.on_click(MagicMock())
         assert w._collapsed is False
+        w.on_click(MagicMock())
+        assert w._collapsed is True
 
 
 # ---------------------------------------------------------------------------

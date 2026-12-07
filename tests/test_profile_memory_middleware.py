@@ -649,9 +649,12 @@ def test_profile_memory_write_failure_uses_path_pointers(tmp_path, monkeypatch):
         str(memories), workspace_dir=workspace
     )
 
-    middleware.modify_request(_request())
+    system = _system(middleware.modify_request(_request()))
 
     assert not (memories / "profile" / "USER_PROFILE.md").exists()
+    assert "Profile files are available at:" in system
+    assert "- /memories/profile/USER_PROFILE.md" in system
+    assert "File: /memories/profile/USER_PROFILE.md" not in system
 
 
 def test_profile_memory_read_failure_uses_path_pointers_without_overwriting(

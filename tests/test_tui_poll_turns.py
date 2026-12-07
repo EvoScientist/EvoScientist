@@ -189,6 +189,38 @@ async def _poll_until(app, condition, *, seconds: float = 10.0) -> None:
     raise AssertionError("the expected point was never reached")
 
 
+async def test_notification_consuming_flag_prevents_reentry(monkeypatch, workspace):
+    """A poll that lands before the scheduled consumer runs schedules no second
+    one, and the flag clears even when the consume raises."""
+    runs = _Runs()
+    runs.free = True
+    app = await _app(monkeypatch, workspace)
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        _wire(app, workspace, runs)
+        consumers: list[bool] = []
+
+        async def _counting_consumer() -> None:
+            consumers.append(app._notification_consuming)
+
+        app._consume_notifications_tui = _counting_consumer
+        _notification(app, "task-1")
+        app._poll_channel_queue()
+        app._poll_channel_queue()
+        await _until(lambda: consumers)
+        await pilot.pause()
+        await pilot.pause()
+        assert consumers == [True]
+
+        del app._consume_notifications_tui
+        app._notification_consuming = False
+        failed = AsyncMock(side_effect=RuntimeError("boom"))
+        monkeypatch.setattr(tui_mod, "consume_notifications", failed)
+        app._poll_channel_queue()
+        await _until(lambda: failed.await_count == 1)
+        await _until(lambda: not app._notification_consuming)
+
+
 @pytest.mark.parametrize("first_load", ["failed", "cancelled", "succeeded"])
 async def test_startup_poll_delivers_after_agent_load_recovers(
     monkeypatch, workspace, first_load

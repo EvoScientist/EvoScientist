@@ -81,9 +81,12 @@ class TestBuildRowText:
         assert "claude-sonnet-4-6" in text.plain
 
     def test_empty_model_omitted(self):
-        text = build_row_text(_THREADS[2])
-        plain = text.plain
-        assert "ghi11111" in plain
+        from EvoScientist.sessions import _format_relative_time
+
+        when = _format_relative_time(_THREADS[0]["updated_at"])
+        assert when.endswith("ago")
+        thread = {**_THREADS[2], "updated_at": _THREADS[0]["updated_at"]}
+        assert build_row_text(thread).plain.endswith(f"(0 msgs)  {when}")
 
     def test_long_preview_truncated(self):
         long_thread = {**_THREADS[0], "preview": "A" * 60}
@@ -92,12 +95,16 @@ class TestBuildRowText:
         assert "A" * 60 not in text.plain
 
     def test_relative_time_shown(self):
+        from EvoScientist.sessions import _format_relative_time
+
+        when = _format_relative_time(_THREADS[0]["updated_at"])
+        assert when.endswith("ago")
         text = build_row_text(_THREADS[0])
-        assert "abc12345" in text.plain
+        assert text.plain.endswith(f"claude-sonnet-4-6  {when}")
 
     def test_no_time_for_none_updated_at(self):
-        text = build_row_text(_THREADS[2])
-        assert "ghi11111" in text.plain
+        text = build_row_text({**_THREADS[0], "updated_at": None})
+        assert text.plain.endswith("(12 msgs)  claude-sonnet-4-6")
 
 
 # ---------------------------------------------------------------------------

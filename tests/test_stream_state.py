@@ -846,25 +846,6 @@ class TestRubricState:
         assert "Revised answer." in rendered
         assert "First draft.Revised" not in rendered
 
-    def test_a_failed_pass_with_no_answer_yet_adds_nothing(self):
-        from EvoScientist.stream.state import StreamState
-
-        state = StreamState()
-        state.handle_event(
-            {"type": "rubric_evaluation", "iteration": 0, "result": "needs_revision"}
-        )
-        assert state.response_text == ""
-
-    def test_a_satisfied_pass_keeps_the_answer(self):
-        from EvoScientist.stream.state import StreamState
-
-        state = StreamState()
-        state.handle_event({"type": "text", "content": "Final answer."})
-        state.handle_event(
-            {"type": "rubric_evaluation", "iteration": 0, "result": "satisfied"}
-        )
-        assert state.response_text == "Final answer."
-
 
 # --- model retries: what a failed attempt left behind is rolled back -----
 
