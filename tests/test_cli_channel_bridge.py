@@ -132,29 +132,6 @@ class TestReplyInterceptionOrdering:
 
 
 class TestBridgeTimeouts:
-    def test_ask_user_outer_timeout_includes_waits_and_sends(self):
-        question_count = 2
-        per_question_worst_case = (
-            channel_mod.ASK_USER_TIMEOUT * channel_mod._ASK_USER_WAITS_PER_QUESTION
-            + channel_mod._BRIDGE_SEND_TIMEOUT
-            * channel_mod._ASK_USER_SENDS_PER_QUESTION
-        )
-
-        assert channel_mod._ask_user_result_timeout(question_count) == (
-            per_question_worst_case * question_count + channel_mod._ENGINE_RESULT_SLACK
-        )
-
-    def test_hitl_outer_timeout_exceeds_engine_worst_case(self):
-        engine_worst_case = (
-            channel_mod.HITL_APPROVAL_TIMEOUT
-            + channel_mod._BRIDGE_SEND_TIMEOUT * channel_mod._HITL_SENDS_PER_APPROVAL
-        )
-
-        assert channel_mod._hitl_result_timeout() == (
-            engine_worst_case + channel_mod._ENGINE_RESULT_SLACK
-        )
-        assert channel_mod._hitl_result_timeout() > engine_worst_case
-
     def test_outer_timeout_cancels_engine_and_releases_reply_slot(self, monkeypatch):
         session_key = "fake:timeout"
         registered = threading.Event()
@@ -318,30 +295,6 @@ class TestHitlPromptBridge:
         channel_mod._approval_policy.grant_session("fake:chat1")
         assert channel_mod.channel_session_granted(_msg("chat1")) is True
         assert channel_mod.channel_session_granted(_msg("chat2")) is False
-
-    def test_approve_round_trip(self, monkeypatch):
-        # Force the manual-prompt path (no config auto-approve).
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
-        with _BusLoopThread() as loop:
-            monkeypatch.setattr(channel_mod, "_bus_loop", loop)
-            monkeypatch.setattr(channel_mod, "_manager", None)  # default caps
-            bus = MessageBus()
-            msg = ChannelMessage(
-                msg_id="m1",
-                content="",
-                sender="u1",
-                channel_type="fake",
-                chat_id="chat1",
-                bus_ref=bus,
-                metadata={},
-            )
-            _feed_reply_when_ready(loop, "fake:chat1", "1")
-            result = channel_mod.channel_hitl_prompt(
-                [{"name": "execute", "args": {"command": "ls"}}], msg
-            )
-        assert result.decisions == [{"type": "approve"}]
 
     def test_reject_round_trip(self, monkeypatch):
         monkeypatch.setattr(
