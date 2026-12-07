@@ -24,10 +24,10 @@ EvoSci -p "Summarize the attention mechanism into notes.md" \
 | `text` | `content` | Assistant output chunk |
 | `tool_call` | `name`, `args`, `id` | Tool invocation |
 | `tool_result` | `name`, `content`, `success`, `id` | Tool output (`id` matches `tool_call`; `content` truncated to ~2,000 chars) |
-| `file_change` | `id`, `file_change`, `subagent` and `instance_id` *(inside a sub-agent)* | What a file tool changed, after its `tool_result`; other events can come between them, so match on `id` |
+| `file_change` | `id`, `file_change`, `subagent` and `instance_id` *(inside a sub-agent)* | What a file tool changed, after its `tool_result`; other events can come between them, so match on `id` and `instance_id` (two sub-agents' calls can share an `id`) |
 | `subagent_start` | `name`, `description` | Sub-agent delegation began |
-| `subagent_tool_call` | `subagent`, `name`, `args`, `id` | Tool call inside a sub-agent |
-| `subagent_tool_result` | `subagent`, `name`, `content`, `success`, `id` | Tool result inside a sub-agent |
+| `subagent_tool_call` | `subagent`, `name`, `args`, `id`, `instance_id` | Tool call inside a sub-agent |
+| `subagent_tool_result` | `subagent`, `name`, `content`, `success`, `id`, `instance_id` | Tool result inside a sub-agent |
 | `subagent_text` | `subagent`, `content`, `instance_id` | Text emitted by a sub-agent |
 | `subagent_end` | `name`, `paused` *(when true)* | Sub-agent finished (or paused for approval/question) |
 | `tool_selection` | `tools` | Adaptive tool selector chose visible tools |
