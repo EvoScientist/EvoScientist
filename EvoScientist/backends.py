@@ -771,6 +771,46 @@ def build_ask_user_resume(interrupt_id: str | None, payload: dict) -> "Command":
     return Command(resume={interrupt_id: payload})
 
 
+_INTERRUPT_ID_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def is_interrupt_id(key: object) -> bool:
+    """Whether *key* has the shape LangGraph gives an interrupt id (xxh3-128 hex)."""
+    return isinstance(key, str) and _INTERRUPT_ID_RE.fullmatch(key) is not None
+
+
+def build_combined_resume(answers: dict[str, Any]) -> "Command":
+    """One resume for every pause of a stopped run, keyed by interrupt id.
+
+    *answers* maps each interrupt id to its answer (``{"decisions": [...]}``
+    for an approval, the ask_user payload for a question). Paused tasks that
+    are not in the map stay parked; tasks still running when a pause was
+    answered are re-run by the resume, so the resume goes out only once the
+    run has stopped.
+
+    One answer resumes exactly as ``build_hitl_resume`` /
+    ``build_ask_user_resume`` do. With more than one, LangGraph reads
+    ``resume`` as an id map only when every key is an interrupt id, so a
+    stray key (the stream decoders' ``"default"``) would hand the whole map
+    to one node as its answer: that raises instead.
+    """
+    from langgraph.types import Command
+
+    if not answers:
+        raise ValueError("build_combined_resume needs at least one answer")
+    if len(answers) == 1:
+        ((interrupt_id, answer),) = answers.items()
+        if not interrupt_id or interrupt_id == "default":
+            return Command(resume=answer)
+        return Command(resume={interrupt_id: answer})
+    if bad := [key for key in answers if not is_interrupt_id(key)]:
+        raise ValueError(
+            f"Cannot combine answers keyed by non-interrupt ids {bad!r}; "
+            "only one such answer can be resumed at a time"
+        )
+    return Command(resume=dict(answers))
+
+
 _SSH_OPTIONS_WITH_VALUE = {
     "-B",
     "-b",
