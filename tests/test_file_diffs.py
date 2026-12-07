@@ -69,7 +69,7 @@ async def test_a_write_stores_the_change(backend, tmp_path):
 
 def test_a_new_file_from_the_sync_path_is_created(backend, tmp_path):
     def write(_request):
-        (tmp_path / "b.txt").write_text("hi\n")
+        (tmp_path / "b.txt").write_text("hi\n", newline="\n")
         return _result()
 
     result = FileDiffMiddleware(backend).wrap_tool_call(
