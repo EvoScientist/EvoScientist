@@ -301,15 +301,6 @@ def _check_latex_components() -> dict[str, bool]:
     return result
 
 
-def _check_tinytex() -> bool:
-    """Check if a usable LaTeX distribution is available.
-
-    Returns:
-        True if pdflatex is found and working.
-    """
-    return _check_latex_components().get("pdflatex", False)
-
-
 def _detect_tinytex_install_method() -> tuple[str, str]:
     """Detect the best way to install TinyTeX for this platform.
 
