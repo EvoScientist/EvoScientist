@@ -45,7 +45,7 @@ EvoSci -p "Summarize the attention mechanism into notes.md" \
 
 ### Field Notes
 
-- **`tool_result.content`:** The whole result as text, not shortened, even when it is too large for the model's context, so one line can be megabytes long: read lines without a size limit. An image a tool returns (`read_file` on a picture) is a placeholder line, `[OK] Image displayed: <path> (<media type>)`, not the image data.
+- **`tool_result.content`:** The whole result as text, not shortened, even when it is too large for the model's context, so one line can be megabytes long: read lines without a size limit. An image a tool returns is a placeholder, not the image data: `[OK] Image displayed: <path> (<media type>)` for `read_file` on a picture, and only `[OK] Image displayed` for a result that mixes text and images (some MCP tools), without its text.
 - **`tool_result.success`:** `false` when the tool errored, `execute` exited non-zero (even `grep` with no matches), `code_interpreter` raised, or output (other than `write_todos`) begins with `[FAILED]` / `[TOOL ERROR]` or shows an error in its first 3 lines.
 - **`discarded` on retry/fallback events:** Object `{text_chars, thinking_chars, tool_call_ids}` telling UIs what streamed output from the failed attempt to roll back. On `model_retry`, `subagent` and `instance_id` are empty for the main agent; otherwise `subagent` is the sub-agent's name, or `rubric_grader` for the grader.
 - **`done.last_pass_response`:** Present once a `--rubric` run has been graded (absent when it stopped before any grading pass)—contains only the text written after the final revision feedback, empty when that pass wrote none (while `response` concatenates all passes separated by blank lines).

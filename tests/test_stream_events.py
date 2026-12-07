@@ -937,6 +937,48 @@ class TestV3ProtocolStreaming:
     @pytest.mark.filterwarnings(
         "ignore:The v3 streaming protocol on Pregel is experimental"
     )
+    async def test_a_result_deepagents_evicts_is_sent_whole(self):
+        """deepagents moves a result over its token limit out of the model's
+        context after the tool returns; the event still carries all of it."""
+        whole = "".join(f"row {i:06d}\n" for i in range(12_000))  # ~132 KB
+
+        @tool
+        def dump() -> str:
+            """Return a large deterministic result."""
+            return whole
+
+        model = _ToolCallingFakeModel(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "dump", "args": {}, "id": "call_dump"}],
+                ),
+                AIMessage(content="final answer"),
+            ]
+        )
+        agent = create_deep_agent(
+            model=model,
+            tools=[dump],
+            system_prompt="Use tools when requested.",
+            checkpointer=InMemorySaver(),
+        )
+
+        events = [
+            event
+            async for event in stream_agent_events(agent, "dump", "evicted-result")
+        ]
+
+        result = next(e for e in events if e.get("type") == "tool_result")
+        assert result["content"] == whole
+        state = await agent.aget_state(
+            {"configurable": {"thread_id": "evicted-result"}}
+        )
+        (stored,) = [m for m in state.values["messages"] if m.type == "tool"]
+        assert stored.content != whole  # the model got the eviction notice
+
+    @pytest.mark.filterwarnings(
+        "ignore:The v3 streaming protocol on Pregel is experimental"
+    )
     async def test_live_execute_exit_code_reaches_the_tool_result(self, tmp_path):
         """A real ``execute`` that exits non-zero is a failed tool result."""
         model = _ToolCallingFakeModel(
