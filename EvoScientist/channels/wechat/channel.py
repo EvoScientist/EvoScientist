@@ -45,8 +45,8 @@ logger = logging.getLogger(__name__)
 
 def _strip_markdown(text: str) -> str:
     """Strip Markdown formatting for plain-text WeChat messages."""
-    # Remove code blocks
-    text = re.sub(r"```[\s\S]*?```", lambda m: m.group(0).strip("`").strip(), text)
+    # Remove code blocks, including the fence's language tag (```python)
+    text = re.sub(r"```(?:[^`\n]*\n)?([\s\S]*?)```", lambda m: m.group(1).strip(), text)
     # Remove inline code
     text = re.sub(r"`([^`]+)`", r"\1", text)
     # Remove bold
