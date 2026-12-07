@@ -57,6 +57,7 @@ def test_ensure_serving_record_answering_as_ours_is_reused_and_never_killed(serv
     assert result.record.pid == server.pid
     assert server.spawns == []
     assert server.stopped == []
+    assert manager.is_async_subagents_available() is True
 
 
 def test_ensure_serving_record_counts_while_lock_is_held_and_process_runs(server):
