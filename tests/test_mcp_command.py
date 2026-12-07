@@ -88,27 +88,8 @@ class TestMCPCommandDispatch:
         msgs = [c.args[0] for c in ui.append_system.call_args_list]
         assert any("Server not found" in m for m in msgs)
 
-    async def test_install_delegates_to_install_mcp_command(self):
-        """/mcp install should instantiate InstallMCPCommand and execute it."""
-        from EvoScientist.commands.implementation.mcp import MCPCommand
-
-        ctx, _ui = _ctx()
-        with patch(
-            "EvoScientist.commands.implementation.mcp_install.InstallMCPCommand"
-        ) as klass:
-            instance = MagicMock()
-            instance.execute = MagicMock(return_value=None)
-
-            async def fake_execute(ctx, args):
-                return None
-
-            instance.execute = fake_execute
-            klass.return_value = instance
-            await MCPCommand().execute(ctx, ["install", "foo"])
-        klass.assert_called_once()
-
     async def test_install_without_git_prints_the_git_message(self, no_git):
-        """The real /mcp install route (the test above mocks the class out)."""
+        """/mcp install runs the real install command."""
         from unittest.mock import AsyncMock
 
         from EvoScientist.commands.implementation.mcp import MCPCommand

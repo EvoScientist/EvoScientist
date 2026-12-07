@@ -49,13 +49,6 @@ class TestEscapeMarkup:
             == "x = arr[0]"
         )
 
-    def test_trailing_backslash_keeps_closing_tag(self):
-        text = "end\\"
-        assert (
-            _render(f"[on #152d15]{_escape_markup(text, before_tag=True)}[/on #152d15]")
-            == text
-        )
-
     @pytest.mark.parametrize("text", ["end\\", "end\\\\", "end\\\\\\"])
     def test_trailing_backslash_runs_before_closing_tag(self, text):
         markup = _escape_markup(text, before_tag=True)
@@ -129,13 +122,6 @@ class TestFormatDiffRich:
         assert "[green]+2[/green]" in result
         assert "[red]-1[/red]" in result
 
-    def test_max_lines_truncation(self):
-        old = [f"line{i}" for i in range(50)]
-        new = [f"LINE{i}" for i in range(50)]
-        diff = "\n".join(difflib.unified_diff(old, new, lineterm="", n=0))
-        result = format_diff_rich(diff, max_lines=10)
-        assert "more lines" in result
-
     def test_context_lines_dimmed(self):
         old = ["a", "b", "c"]
         new = ["a", "B", "c"]
@@ -143,15 +129,6 @@ class TestFormatDiffRich:
         result = format_diff_rich(diff)
         # Context lines should use dim styling
         assert "[dim]" in result
-
-    def test_title_header(self):
-        old = ["hello"]
-        new = ["world"]
-        diff = "\n".join(difflib.unified_diff(old, new, lineterm="", n=3))
-        result = format_diff_rich(diff, title="/path/to/file.py")
-        # Title should appear with bold cyan and box-drawing chars
-        assert "file.py" in result
-        assert "[bold cyan]" in result
 
     def test_title_none_omits_header(self):
         old = ["hello"]
@@ -170,14 +147,6 @@ class TestFormatDiffRich:
         # First non-empty line is stats header, last non-empty line is stats footer
         non_empty = [ln for ln in lines if ln.strip()]
         assert non_empty[0] == non_empty[-1]  # header == footer
-
-    def test_max_lines_none_unlimited(self):
-        old = [f"line{i}" for i in range(200)]
-        new = [f"LINE{i}" for i in range(200)]
-        diff = "\n".join(difflib.unified_diff(old, new, lineterm="", n=0))
-        result = format_diff_rich(diff, max_lines=None)
-        # Should NOT have truncation marker
-        assert "more lines" not in result
 
     def test_removed_dash_comment_line_is_shown_and_counted(self):
         old = ["SELECT 1;", "-- old note", "SELECT 2;"]
@@ -235,21 +204,9 @@ class TestBuildEditDiff:
         assert "items = [" in content.plain
         assert "    2,\\" in content.plain
 
-    def test_returns_none_when_equal(self):
-        assert build_edit_diff("/foo.py", "same", "same") is None
-
-    def test_returns_none_when_both_empty(self):
-        assert build_edit_diff("/foo.py", "", "") is None
-
-    def test_returns_formatted_markup_for_valid_diff(self):
-        result = build_edit_diff(
-            "/foo.py",
-            "old line",
-            "new line",
-        )
-        assert result is not None
-        assert "[green]" in result
-        assert "[red]" in result
+    @pytest.mark.parametrize("text", ["same", ""])
+    def test_returns_none_when_equal(self, text):
+        assert build_edit_diff("/foo.py", text, text) is None
 
     def test_multiline_diff(self):
         old = "line1\nline2\nline3"

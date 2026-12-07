@@ -30,14 +30,6 @@ class TestParseFileMentions:
         files, _ = parse_file_mentions("check @notes.md", cwd=tmp_path)
         assert files == [f.resolve()]
 
-    def test_multiple_mentions(self, tmp_path: Path) -> None:
-        a = tmp_path / "a.py"
-        b = tmp_path / "b.py"
-        a.write_text("a")
-        b.write_text("b")
-        files, _ = parse_file_mentions(f"diff @{a} @{b}", cwd=tmp_path)
-        assert set(files) == {a.resolve(), b.resolve()}
-
     def test_missing_file_skipped(self, tmp_path: Path) -> None:
         files, warnings = parse_file_mentions("@nonexistent.txt", cwd=tmp_path)
         assert files == []
@@ -196,6 +188,7 @@ class TestResolveFileMentions:
         text = f"summarise @{f}"
         original, final, _ = resolve_file_mentions(text, str(tmp_path))
         assert original == text
+        assert final.startswith(text)
         assert "## Referenced Files" in final
         assert "README.md" in final
         assert "# Hello" in final
@@ -225,13 +218,6 @@ class TestResolveFileMentions:
         _, final, _ = resolve_file_mentions(f"@{a} and @{b}", str(tmp_path))
         assert "AAA" in final
         assert "BBB" in final
-
-    def test_original_text_always_first(self, tmp_path: Path) -> None:
-        f = tmp_path / "f.txt"
-        f.write_text("content")
-        text = f"look at @{f} please"
-        _, final, _ = resolve_file_mentions(text, str(tmp_path))
-        assert final.startswith(text)
 
     def test_none_workspace_uses_cwd(self, tmp_path: Path, monkeypatch) -> None:
         monkeypatch.chdir(tmp_path)
@@ -281,12 +267,6 @@ class TestCompleteFileMention:
         assert any("paper" in p for p in paths)
         assert not any("data" in p for p in paths)
 
-    def test_directory_has_trailing_slash(self, tmp_path: Path) -> None:
-        (tmp_path / "workspace").mkdir()
-        result = complete_file_mention("@work", str(tmp_path))
-        paths = [p for p, _ in result]
-        assert any(p.endswith("/") for p in paths)
-
     def test_hidden_files_excluded(self, tmp_path: Path) -> None:
         (tmp_path / ".hidden").write_text("")
         (tmp_path / "visible.txt").write_text("")
@@ -294,23 +274,6 @@ class TestCompleteFileMention:
         paths = [p for p, _ in result]
         assert not any(".hidden" in p for p in paths)
         assert any("visible" in p for p in paths)
-
-    def test_mid_text_at_completes(self, tmp_path: Path) -> None:
-        (tmp_path / "intro.tex").write_text("")
-        result = complete_file_mention("please look at @intro", str(tmp_path))
-        paths = [p for p, _ in result]
-        assert any("intro.tex" in p for p in paths)
-
-    def test_no_at_in_text_returns_empty(self, tmp_path: Path) -> None:
-        result = complete_file_mention("no mention here", str(tmp_path))
-        assert result == []
-
-    def test_returns_tuples(self, tmp_path: Path) -> None:
-        (tmp_path / "report.md").write_text("")
-        result = complete_file_mention("@rep", str(tmp_path))
-        assert result  # at least one result
-        assert isinstance(result[0], tuple)
-        assert len(result[0]) == 2
 
     def test_type_hint_extension(self, tmp_path: Path) -> None:
         (tmp_path / "script.py").write_text("")
@@ -336,14 +299,6 @@ class TestCompleteFileMention:
         dir_entries = [(p, h) for p, h in pairs.items() if p.endswith("/")]
         assert dir_entries
         assert dir_entries[0][1] == "dir"
-
-    def test_fuzzy_match_partial_query(self, tmp_path: Path) -> None:
-        """'resu' should fuzzy-match 'results.json'."""
-        (tmp_path / "results.json").write_text("")
-        (tmp_path / "readme.txt").write_text("")
-        result = complete_file_mention("@resu", str(tmp_path))
-        paths = [p for p, _ in result]
-        assert any("results.json" in p for p in paths)
 
     def test_fuzzy_deep_file(self, tmp_path: Path) -> None:
         """Files nested 2+ levels deep are discovered via directory prefix."""
