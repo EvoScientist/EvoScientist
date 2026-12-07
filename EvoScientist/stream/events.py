@@ -38,7 +38,11 @@ from .summarization import (
     _find_summarization_event_payload,
     _summarization_event_signature,
 )
-from .tool_results import _extract_command_tool_content, _extract_tool_content
+from .tool_results import (
+    _extract_command_tool_content,
+    _extract_tool_content,
+    is_file_change,
+)
 from .tool_selection import _ToolSelectionSuppressor
 from .utils import DisplayLimits, cut_middle, tool_result_succeeded
 
@@ -585,6 +589,7 @@ class _V3EventProcessor:
         # for a message whose text or end has not: a completion from final
         # state repeats neither.
         self._shown_tool_results: set[str] = set()
+        self._shown_file_changes: set[str] = set()
         self._root_thinking_open = False
         # Root messages by the id their ``message-start`` gives: the one
         # streaming, the one the open thinking belongs to, and those whose
@@ -837,6 +842,28 @@ class _V3EventProcessor:
             ).data
         ]
 
+    def _process_file_change(
+        self, payload: dict[str, Any], subagent: _SubagentInfo | None
+    ) -> list[dict[str, Any]]:
+        """What a file tool changed, as the file-diff middleware reports it."""
+        call_id = payload.get("tool_call_id")
+        change = payload.get("file_change")
+        if (
+            not isinstance(call_id, str)
+            or call_id in self._shown_file_changes
+            or not is_file_change(change)
+        ):
+            return []
+        self._shown_file_changes.add(call_id)
+        return [
+            self.emitter.file_change(
+                call_id,
+                change,  # type: ignore[arg-type]
+                subagent=subagent.name if subagent else "",
+                instance_id=subagent.instance_id if subagent else "",
+            ).data
+        ]
+
     def _process_custom_event(
         self, data: object, subagent: _SubagentInfo | None = None
     ) -> list[dict[str, Any]]:
@@ -859,6 +886,8 @@ class _V3EventProcessor:
             return self._process_model_call(payload, subagent)
         if kind == "model_retry":
             return self._process_model_retry(payload, subagent)
+        if kind == "file_change":
+            return self._process_file_change(payload, subagent)
         if kind in (
             "rubric_evaluation_start",
             "rubric_evaluation_end",

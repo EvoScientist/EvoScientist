@@ -24,6 +24,7 @@ EvoSci -p "Summarize the attention mechanism into notes.md" \
 | `text` | `content` | Assistant output chunk |
 | `tool_call` | `name`, `args`, `id` | Tool invocation |
 | `tool_result` | `name`, `content`, `success`, `id` | Tool output (`id` matches `tool_call`; `content` truncated to ~2,000 chars) |
+| `file_change` | `id`, `file_change`, `subagent` and `instance_id` *(inside a sub-agent)* | What a file tool changed, right after its `tool_result` (`id` matches) |
 | `subagent_start` | `name`, `description` | Sub-agent delegation began |
 | `subagent_tool_call` | `subagent`, `name`, `args`, `id` | Tool call inside a sub-agent |
 | `subagent_tool_result` | `subagent`, `name`, `content`, `success`, `id` | Tool result inside a sub-agent |
@@ -46,6 +47,7 @@ EvoSci -p "Summarize the attention mechanism into notes.md" \
 ### Field Notes
 
 - **`tool_result.success`:** `false` when the tool errored, `execute` exited non-zero (even `grep` with no matches), `code_interpreter` raised, or output (other than `write_todos`) begins with `[FAILED]` / `[TOOL ERROR]` or shows an error in its first 3 lines.
+- **`file_change`:** Sent after a successful `write_file` or `edit_file` that changed the file: `{path, diff, added, removed, created}`, where `diff` is a unified diff and `created` is `true` for a new file. A diff over 64 KB, or files over 256 KB, give `truncated: true` and no `diff` (with the line counts when they could be computed). The diff compares the file before and after the call, so another agent writing the same file at that moment shows up in it. On `delete`: `{path, deleted: true}`. Absent for binary or unreadable files.
 - **`discarded` on retry/fallback events:** Object `{text_chars, thinking_chars, tool_call_ids}` telling UIs what streamed output from the failed attempt to roll back. On `model_retry`, `subagent` and `instance_id` are empty for the main agent; otherwise `subagent` is the sub-agent's name, or `rubric_grader` for the grader.
 - **`done.last_pass_response`:** Present once a `--rubric` run has been graded (absent when it stopped before any grading pass)—contains only the text written after the final revision feedback, empty when that pass wrote none (while `response` concatenates all passes separated by blank lines).
 

@@ -70,3 +70,13 @@ def _extract_command_tool_content(output: Command, tool_call_id: str) -> str | N
         content, _ = _extract_tool_content(msg)
         return content
     return None
+
+
+def is_file_change(artifact: object) -> bool:
+    """Whether a tool result's *artifact* is a file change, as
+    ``middleware.file_diffs`` stores it."""
+    return (
+        isinstance(artifact, dict)
+        and isinstance(artifact.get("path"), str)
+        and any(key in artifact for key in ("diff", "truncated", "deleted"))
+    )
