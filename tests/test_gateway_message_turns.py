@@ -1922,19 +1922,20 @@ async def test_state_completion_reports_the_usage_live_never_got(
 
 
 class _TailAfterStatusStream(FakeLangGraphThreadStream):
-    """The run's first envelopes arrive, then nothing until the turn has asked
-    for the status, then the rest: the grace period must catch them live."""
+    """The run's first *head* envelopes arrive, then nothing until the turn has
+    asked for the status, then the rest: the grace period must catch them live."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, head: int = 2, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        self.head = head
         self.status_asked = asyncio.Event()
 
     async def _thread_events(self) -> AsyncIterator[dict[str, Any]]:
         await self.run.started.wait()
-        yield self.queued_events[0]
-        yield self.queued_events[1]
+        for event in self.queued_events[: self.head]:
+            yield event
         await self.status_asked.wait()
-        for event in self.queued_events[2:]:
+        for event in self.queued_events[self.head :]:
             yield event
         await asyncio.Event().wait()
 
@@ -3835,3 +3836,37 @@ async def test_lost_run_end_after_a_shown_prompt_ends_the_asker_paused_unless_fa
     assert [e for e in events if e["type"] == "interrupt"] == [_INTERRUPT_EVENT]
     assert gateway.thread_store.client.runs.cancelled == []
     assert _ends(events) == {"tools:task-1": paused, "tools:task-2": False}
+
+
+async def test_run_failed_after_a_pause_ends_the_asker_plainly(quiet_poll):
+    """The root ``interrupted`` comes at the first prompt while a sibling task
+    still works; when that sibling then fails, the status says ``error`` before
+    the turn ends at the root ``interrupted``, and the asker waits at no pause."""
+    stream = _TailAfterStatusStream(
+        THREAD_ID,
+        events=[
+            _lifecycle("run-1", "running"),
+            _subagent_lifecycle_started("task-1", "research"),
+            _input_requested(["tools:task-1"]),
+            _lifecycle("run-1", "interrupted"),
+        ],
+        head=3,
+    )
+    stream.run.status = "error"
+    gateway, _ = _gateway(stream, interrupts=[])
+    runs = gateway.thread_store.client.runs
+    get = runs.get
+
+    async def get_and_release(thread_id: str, run_id: str) -> dict[str, Any]:
+        run = await get(thread_id, run_id)
+        stream.status_asked.set()
+        return run
+
+    runs.get = get_and_release
+
+    events = await _turn(gateway, "hi")
+
+    assert runs.gets == [(THREAD_ID, "run-1")]
+    assert _ends(events) == {"tools:task-1": False}
+    assert [e for e in events if e["type"] == "interrupt"]
+    assert not [e for e in events if e["type"] == "error"]

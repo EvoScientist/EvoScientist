@@ -2298,7 +2298,12 @@ class LangGraphServerGateway:
                 run_id=run_id,
             ):
                 yield event
-            for event in tracker.finish(paused=paused or emitted_interrupt):
+            # A root ``interrupted`` can come at the first prompt while a
+            # sibling task still works: when a status poll (live, or before a
+            # read-back) saw the run fail first, no sub-agent waits at it.
+            for event in tracker.finish(
+                paused=(paused or emitted_interrupt) and not run_failed
+            ):
                 yield event
         except _PauseStateReadError as exc:
             # Pause already accepted; emit the gateway error shape and leave
