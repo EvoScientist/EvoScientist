@@ -18,6 +18,7 @@ from deepagents import create_deep_agent
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.runnables.config import var_child_runnable_config
 from langgraph.types import Command
 
 pytestmark = pytest.mark.filterwarnings(
@@ -97,11 +98,18 @@ def _message(text: str) -> dict:
 
 
 async def _run(agent: Any, input: Any, config: dict) -> None:
-    """One run through the v3 event stream, as langgraph-api starts it."""
-    stream = await agent.astream_events(input, config, version="v3")
-    async with stream:
-        async for _ in stream:
-            pass
+    """One run through the v3 event stream, as langgraph-api starts it: the
+    served graphs are factories, so the run's config is also the ambient one."""
+    from langgraph_api.utils.config import ensure_config
+
+    token = var_child_runnable_config.set(ensure_config(config))
+    try:
+        stream = await agent.astream_events(input, config, version="v3")
+        async with stream:
+            async for _ in stream:
+                pass
+    finally:
+        var_child_runnable_config.reset(token)
 
 
 async def _cut_mid_batch(agent: Any, thread_id: str) -> None:

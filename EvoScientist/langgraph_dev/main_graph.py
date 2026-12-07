@@ -23,6 +23,7 @@ from contextlib import aclosing
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig, ensure_config
+from langchain_core.runnables.config import var_child_runnable_config
 from langgraph._internal._constants import (
     CONFIG_KEY_CHECKPOINT_ID,
     CONFIG_KEY_CHECKPOINT_MAP,
@@ -235,7 +236,11 @@ async def _repair_before_run(graph: Any, input: Any, config: RunnableConfig) -> 
         or (run_id is not None and (snapshot.metadata or {}).get("run_id") == run_id)
     ):
         return False
-    await _recover_interrupted_graph_state(graph, repair_config, snapshot=snapshot)
+    token = var_child_runnable_config.set(None)
+    try:
+        await _recover_interrupted_graph_state(graph, repair_config, snapshot=snapshot)
+    finally:
+        var_child_runnable_config.reset(token)
     return bool(addressed)
 
 
