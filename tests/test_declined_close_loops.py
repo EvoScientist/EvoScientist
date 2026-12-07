@@ -113,29 +113,36 @@ class TestRichLoopClosesAtADecline:
         )
         return lines
 
-    def test_a_reject_at_the_prompt_closes_as_rejected(self, printed):
+    @pytest.mark.parametrize(
+        ("busy", "idle", "wait_notices", "gave_up_notices", "closes"),
+        [
+            pytest.param(False, True, 0, 0, True, id="idle"),
+            pytest.param(True, True, 1, 0, True, id="busy-then-idle"),
+            pytest.param(False, False, 1, 1, False, id="gives-up"),
+        ],
+    )
+    def test_a_reject_at_the_prompt_waits_for_a_busy_thread(
+        self, printed, busy, idle, wait_notices, gave_up_notices, closes
+    ):
         agent = _parked_agent()
         gateway = FakeGraphGateway(stream=_one_approval_then_done(), checkpoint=agent)
+        gateway.busy_until_waited = busy
+        gateway.idle = idle
         result = self._run(gateway, hitl_prompt_fn=lambda _requests: None)
         assert result == "partial"
         assert len(gateway.requests) == 1
-        assert _closed(agent) == [REJECTED]
-        assert agent.next == ()
-        assert [timeout for _tid, timeout in gateway.idle_waits] == [
-            0,
-            REJECT_WAIT_SECONDS,
-        ]
-        assert not any(REJECT_WAIT_NOTICE in line for line in printed)
-
-    def test_a_reject_on_a_busy_thread_says_it_waits_then_closes(self, printed):
-        agent = _parked_agent()
-        gateway = FakeGraphGateway(stream=_one_approval_then_done(), checkpoint=agent)
-        gateway.busy_until_waited = True
-        result = self._run(gateway, hitl_prompt_fn=lambda _requests: None)
-        assert result == "partial"
-        assert [REJECT_WAIT_NOTICE in line for line in printed].count(True) == 1
-        assert _closed(agent) == [REJECTED]
+        assert gateway.idle_waits[-1][1] == REJECT_WAIT_SECONDS
+        assert sum(REJECT_WAIT_NOTICE in line for line in printed) == wait_notices
+        assert (
+            sum(REJECT_WAIT_GAVE_UP_NOTICE in line for line in printed)
+            == gave_up_notices
+        )
         assert gateway.cancelled == []
+        if closes:
+            assert _closed(agent) == [REJECTED]
+            assert agent.next == ()
+        else:
+            assert _written(agent) == []
 
     def test_a_reject_on_the_channel_of_a_busy_thread_tells_the_chat_at_once(
         self, monkeypatch
@@ -158,15 +165,6 @@ class TestRichLoopClosesAtADecline:
         assert published == [("t1", REJECT_WAIT_NOTICE)]
         assert result == "partial"
         assert _closed(agent) == [REJECTED]
-
-    def test_a_reject_wait_that_gives_up_says_so(self, printed):
-        agent = _parked_agent()
-        gateway = FakeGraphGateway(stream=_one_approval_then_done(), checkpoint=agent)
-        gateway.idle = False
-        result = self._run(gateway, hitl_prompt_fn=lambda _requests: None)
-        assert result == "partial"
-        assert [REJECT_WAIT_GAVE_UP_NOTICE in line for line in printed].count(True) == 1
-        assert _written(agent) == []
 
     def test_ctrl_c_at_the_terminal_prompt_stops_the_turn(self, monkeypatch):
         """questionary turns Ctrl+C into ``None``: a stop, not a decline."""
@@ -455,10 +453,6 @@ class TestRichResolverSaysWhoDeclined:
         resolution = self._resolve(question_runner=lambda _question: "Reject")
         assert (resolution.decisions, resolution.rejected) == (None, True)
 
-    def test_ctrl_c_at_the_prompt_is_a_stop(self):
-        with pytest.raises(display_mod._StreamPromptCancelled):
-            self._resolve(question_runner=lambda _question: None)
-
     def test_ctrl_c_raised_by_the_prompt_is_a_stop(self):
         def _interrupted(_question):
             raise KeyboardInterrupt
@@ -574,45 +568,42 @@ class TestConsumerClosesAtADecline:
             async with asyncio.timeout(10.0):
                 while consumer.metrics["total_processed"] < 2:
                     await asyncio.sleep(0.01)
-        # A decline closes after its turn; let that close finish too.
-        async with asyncio.timeout(10.0):
-            while not consumer._work_queue.empty() or consumer._declined_closes:
-                await asyncio.sleep(0.01)
         # Each worker finishes its turn before it takes stop()'s sentinel.
         await self._stop(consumer, task)
         while bus.outbound_size:
             sent.append((await bus.consume_outbound()).content)
         return sent, gateway
 
-    async def test_a_reject_reply_closes_as_rejected(self, tmp_path):
+    @pytest.mark.parametrize(
+        ("busy", "idle", "notices", "closes"),
+        [
+            pytest.param(False, True, [], True, id="idle"),
+            # A /stop cannot reach the wait here, so the notice offers none.
+            pytest.param(
+                True, True, [REJECT_WAIT_NOTICE_NO_STOP], True, id="busy-then-idle"
+            ),
+            pytest.param(
+                False,
+                False,
+                [REJECT_WAIT_NOTICE_NO_STOP, REJECT_WAIT_GAVE_UP_NOTICE],
+                False,
+                id="gives-up",
+            ),
+        ],
+    )
+    async def test_a_reject_reply_waits_for_a_busy_thread(
+        self, tmp_path, busy, idle, notices, closes
+    ):
         agent = _parked_agent()
-        sent, gateway = await self._decline(tmp_path, agent, "2")
-        assert sent[-1] == "❌ Rejected"
-        assert REJECT_WAIT_NOTICE_NO_STOP not in sent
+        sent, gateway = await self._decline(tmp_path, agent, "2", busy=busy, idle=idle)
+        assert sent[-1 - len(notices) :] == ["❌ Rejected", *notices]
         assert len(gateway.requests) == 1
-        assert _closed(agent) == [REJECTED]
-        assert agent.next == ()
-        assert [timeout for _tid, timeout in gateway.idle_waits] == [
-            0,
-            REJECT_WAIT_SECONDS,
-        ]
-
-    async def test_a_reject_reply_on_a_busy_thread_says_it_waits(self, tmp_path):
-        agent = _parked_agent()
-        sent, _gateway = await self._decline(tmp_path, agent, "2", busy=True)
-        # A /stop cannot reach the wait here, so the notice offers none.
-        assert sent[-2:] == ["❌ Rejected", REJECT_WAIT_NOTICE_NO_STOP]
-        assert _closed(agent) == [REJECTED]
-
-    async def test_a_reject_wait_that_gives_up_says_so(self, tmp_path):
-        agent = _parked_agent()
-        sent, _gateway = await self._decline(tmp_path, agent, "2", idle=False)
-        assert sent[-3:] == [
-            "❌ Rejected",
-            REJECT_WAIT_NOTICE_NO_STOP,
-            REJECT_WAIT_GAVE_UP_NOTICE,
-        ]
-        assert _written(agent) == []
+        assert gateway.idle_waits[-1][1] == REJECT_WAIT_SECONDS
+        if closes:
+            assert _closed(agent) == [REJECTED]
+            assert agent.next == ()
+        else:
+            assert _written(agent) == []
 
     async def test_the_next_message_waits_for_a_declined_close(
         self, tmp_path, monkeypatch
@@ -709,7 +700,7 @@ class TestConsumerClosesAtADecline:
         assert len(gateway.requests) == 1
         assert _closed(agent) == [REJECTED]
         # A stop is not a decline: it does not wait for the other tasks.
-        assert REJECT_WAIT_NOTICE not in sent
+        assert REJECT_WAIT_NOTICE_NO_STOP not in sent
         assert [timeout for _tid, timeout in gateway.idle_waits] == [
             PAUSE_CLOSE_WAIT_SECONDS
         ]

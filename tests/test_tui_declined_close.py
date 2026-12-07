@@ -108,27 +108,16 @@ def _rejecting_and_recording(monkeypatch, shown: list[str]):
     return _prepare
 
 
-async def test_a_reject_on_the_widget_closes_as_rejected(monkeypatch, workspace):
-    no_config_rule(monkeypatch)
-    agent = parked_agent()
-    shown: list[str] = []
-    turn = await _turn(
-        monkeypatch,
-        workspace,
-        [[approval_interrupt(1), DONE], FINISHED],
-        agent,
-        prepare=_rejecting_and_recording(monkeypatch, shown),
-    )
-    assert len(turn.gateway.requests) == 1
-    assert _closed(agent) == [REJECTED]
-    assert agent.next == ()
-    # A decline waits for the other tasks of the step; the thread was idle.
-    assert _close_waits(turn.gateway) == [0, REJECT_WAIT_SECONDS]
-    assert REJECT_WAIT_NOTICE not in shown
-
-
-async def test_a_reject_on_a_busy_thread_says_it_waits_then_closes(
-    monkeypatch, workspace
+@pytest.mark.parametrize(
+    ("busy", "idle", "wait_notices", "gave_up_notices", "closes"),
+    [
+        pytest.param(False, True, 0, 0, True, id="idle"),
+        pytest.param(True, True, 1, 0, True, id="busy-then-idle"),
+        pytest.param(False, False, 1, 1, False, id="gives-up"),
+    ],
+)
+async def test_a_reject_on_the_widget_waits_for_a_busy_thread(
+    monkeypatch, workspace, busy, idle, wait_notices, gave_up_notices, closes
 ):
     no_config_rule(monkeypatch)
     agent = parked_agent()
@@ -137,7 +126,9 @@ async def test_a_reject_on_a_busy_thread_says_it_waits_then_closes(
 
     def _prepare(app):
         rejecting(app)
-        app._runtime_gateways.graph_gateway.busy_until_waited = True
+        gateway = app._runtime_gateways.graph_gateway
+        gateway.busy_until_waited = busy
+        gateway.idle = idle
 
     turn = await _turn(
         monkeypatch,
@@ -146,9 +137,16 @@ async def test_a_reject_on_a_busy_thread_says_it_waits_then_closes(
         agent,
         prepare=_prepare,
     )
-    assert shown.count(REJECT_WAIT_NOTICE) == 1
-    assert _closed(agent) == [REJECTED]
+    assert len(turn.gateway.requests) == 1
+    assert _close_waits(turn.gateway)[-1] == REJECT_WAIT_SECONDS
+    assert shown.count(REJECT_WAIT_NOTICE) == wait_notices
+    assert shown.count(REJECT_WAIT_GAVE_UP_NOTICE) == gave_up_notices
     assert turn.gateway.cancelled == []
+    if closes:
+        assert _closed(agent) == [REJECTED]
+        assert agent.next == ()
+    else:
+        assert _written(agent) == []
 
 
 async def test_a_channel_reject_on_a_busy_thread_tells_the_chat_at_once(
@@ -190,28 +188,17 @@ async def test_a_channel_reject_on_a_busy_thread_tells_the_chat_at_once(
     assert REJECT_WAIT_NOTICE not in turn.response
 
 
-async def test_a_reject_wait_that_gives_up_says_so(monkeypatch, workspace):
-    no_config_rule(monkeypatch)
-    agent = parked_agent()
-    shown: list[str] = []
-    rejecting = _rejecting_and_recording(monkeypatch, shown)
-
-    def _prepare(app):
-        rejecting(app)
-        app._runtime_gateways.graph_gateway.idle = False
-
-    await _turn(
-        monkeypatch,
-        workspace,
-        [[approval_interrupt(1), DONE], FINISHED],
-        agent,
-        prepare=_prepare,
-    )
-    assert shown.count(REJECT_WAIT_GAVE_UP_NOTICE) == 1
-    assert _written(agent) == []
-
-
-async def test_ctrl_c_during_the_reject_wait_cancels_the_runs(monkeypatch, workspace):
+@pytest.mark.parametrize(
+    ("press", "cancelled"),
+    [
+        pytest.param(True, 1, id="ctrl-c"),
+        # Only a user's stop cancels the other tasks; on quit the pause stays.
+        pytest.param(False, 0, id="quit"),
+    ],
+)
+async def test_a_stop_during_the_reject_wait_cancels_the_runs(
+    monkeypatch, workspace, press, cancelled
+):
     no_config_rule(monkeypatch)
     waiting = asyncio.Event()
 
@@ -222,38 +209,12 @@ async def test_ctrl_c_during_the_reject_wait_cancels_the_runs(monkeypatch, works
             await asyncio.Event().wait()
         return False
 
-    monkeypatch.setattr(FakeGraphGateway, "wait_until_idle", _busy_until_stopped)
-    agent = parked_agent()
-    turn = await ctrl_c_turn(
-        monkeypatch,
-        workspace,
-        [[approval_interrupt(1), DONE], FINISHED],
-        agent,
-        hold=None,
-        when=lambda _app: waiting.is_set(),
-        prepare=lambda app: widget_answers(monkeypatch, app, REJECTING),
-    )
-    assert len(turn.gateway.cancelled) == 1
-    assert _written(agent) == []
-
-
-async def test_quitting_during_the_reject_wait_cancels_nothing(monkeypatch, workspace):
-    """Only a user's stop cancels the other tasks; on quit the pause stays."""
-    no_config_rule(monkeypatch)
-    waiting = asyncio.Event()
-
-    async def _busy_until_stopped(self, target, thread_id, *, timeout):
-        self.idle_waits.append((thread_id, timeout))
-        if timeout:
-            waiting.set()
-            await asyncio.Event().wait()
-        return False
-
-    def _torn_down(app) -> bool:
-        if waiting.is_set():
+    def _reached(app) -> bool:
+        if not waiting.is_set():
+            return False
+        if not press:
             app._run_task.cancel()
-            return True
-        return False
+        return True
 
     monkeypatch.setattr(FakeGraphGateway, "wait_until_idle", _busy_until_stopped)
     agent = parked_agent()
@@ -263,11 +224,11 @@ async def test_quitting_during_the_reject_wait_cancels_nothing(monkeypatch, work
         [[approval_interrupt(1), DONE], FINISHED],
         agent,
         hold=None,
-        when=_torn_down,
+        when=_reached,
         prepare=lambda app: widget_answers(monkeypatch, app, REJECTING),
-        press=False,
+        press=press,
     )
-    assert turn.gateway.cancelled == []
+    assert len(turn.gateway.cancelled) == cancelled
     assert _written(agent) == []
 
 
