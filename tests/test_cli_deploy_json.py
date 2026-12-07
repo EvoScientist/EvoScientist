@@ -1026,11 +1026,15 @@ def test_stop_while_waiting_for_lock_starts_nothing(h, capsys, monkeypatch):
 
     monkeypatch.setattr(lgm, "_START_BUDGET", 5.0)
     holder = LockHolder()
-    threading.Timer(0.3, h.close_stdin).start()
+    closer = threading.Timer(0.3, h.close_stdin)
+    closer.start()
     try:
         code, lines = h.run(capsys)
     finally:
         holder.done()
+        # The run ends at the EOF, maybe before the timer's close_stdin returns:
+        # the fixture's close_stdin must not close the descriptor again.
+        closer.join()
     assert code == 0
     assert _events(lines) == ["starting", "stopped"]
     assert h.started is None

@@ -8,6 +8,7 @@ stops at its root completed/failed or at a pause.
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from typing import Any
@@ -40,6 +41,16 @@ def _fast_thread_replay_skip_timeouts(monkeypatch):
     monkeypatch.setattr("EvoScientist.gateway.server._REPLAY_QUIET_SECONDS", 0.01)
     monkeypatch.setattr("EvoScientist.gateway.server._REPLAY_FIRST_EVENT_SECONDS", 0.05)
     monkeypatch.setattr("EvoScientist.gateway.server._REPLAY_MAX_SECONDS", 0.5)
+
+
+@pytest.fixture
+def no_replay_cap(monkeypatch):
+    """No replay cap, for a test whose replay skip and read-back end on their own.
+
+    The 0.5 s cap above is wall-clock time: a runner pause past it ends the
+    skip or the read-back while envelopes are still queued.
+    """
+    monkeypatch.setattr(server_mod, "_REPLAY_MAX_SECONDS", math.inf)
 
 
 THREAD_ID = "abc12345"
@@ -421,7 +432,7 @@ async def test_second_turn_ignores_replayed_history():
     assert stream.lost_live_events is False
 
 
-async def test_starts_the_run_after_a_long_history_replay():
+async def test_starts_the_run_after_a_long_history_replay(no_replay_cap):
     replay = [
         event
         for index in range(120)
@@ -3064,7 +3075,7 @@ async def test_failed_status_requests_after_the_stream_ended_are_retried(
 
 
 async def test_failed_status_requests_must_come_in_a_row_to_end_the_turn(
-    quiet_poll,
+    quiet_poll, no_replay_cap
 ):
     """Two failures, a success that says ``running``, two more failures: the
     count starts again, so the turn still recovers."""
