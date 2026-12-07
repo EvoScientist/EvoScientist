@@ -484,9 +484,11 @@ class InboundConsumer:
         # Resolved only for real agent turns — a consumed prompt reply must
         # not create a graph thread or touch the sender-session LRU.
         channel = self._get_channel(msg.channel)
-        thread_id = await self._get_thread_id(msg.sender_id)
 
         async with self._chat_locks[session_key]:
+            # Under the lock: the turn before may have dropped the sender's
+            # thread (a pause it could not close).
+            thread_id = await self._get_thread_id(msg.sender_id)
             refeed = await self._stream_with_hitl(msg, channel, thread_id, session_key)
 
         # An unrecognized reply to a pending approval rejects the action and
@@ -496,13 +498,13 @@ class InboundConsumer:
         # answered with unparseable text.
         while refeed is not None:
             channel = self._get_channel(refeed.channel)
-            thread_id = await self._get_thread_id(refeed.sender_id)
             session_key = refeed.session_key
             if session_key not in self._chat_locks:
                 self._chat_locks[session_key] = asyncio.Lock()
                 if len(self._chat_locks) > _MAX_CHAT_LOCKS:
                     self._evict_chat_locks()
             async with self._chat_locks[session_key]:
+                thread_id = await self._get_thread_id(refeed.sender_id)
                 refeed = await self._stream_with_hitl(
                     refeed, channel, thread_id, session_key
                 )

@@ -2198,6 +2198,55 @@ class TestInboundConsumer:
         assert gateway.idle_waits == []
         assert [r.thread_id for r in gateway.requests] == ["paused", "fresh"]
 
+    async def test_a_message_sent_during_a_refused_turn_gets_the_fresh_thread(
+        self, tmp_path
+    ):
+        """The second message looks its thread up only once the refused turn
+        has let go of the chat, so it does not meet the same pause."""
+        from EvoScientist.gateway import PauseNotClosedError
+
+        class _Lock(asyncio.Lock):
+            def __init__(self):
+                super().__init__()
+                self.contended = asyncio.Event()
+
+            async def acquire(self):
+                if self.locked():
+                    self.contended.set()
+                return await super().acquire()
+
+        release = asyncio.Event()
+
+        def stream(request):
+            async def events():
+                if len(gateway.requests) == 1:
+                    await release.wait()
+                    raise PauseNotClosedError("not closed")
+                yield {"type": "done", "content": "ok", "response": "ok"}
+
+            return events()
+
+        gateway = FakeGraphGateway(
+            stream=stream, generated_thread_ids=["paused", "fresh"]
+        )
+        consumer = self._make_consumer(tmp_path, graph_gateway=gateway)
+        lock = consumer._chat_locks["stub:c1"] = _Lock()
+        task = asyncio.create_task(consumer.run())
+        for content in ("first", "second"):
+            await consumer.bus.publish_inbound(
+                BusInbound(
+                    channel="stub", sender_id="u1", chat_id="c1", content=content
+                )
+            )
+        await asyncio.wait_for(lock.contended.wait(), timeout=5.0)
+        release.set()
+        for _ in range(2):
+            await asyncio.wait_for(consumer.bus.consume_outbound(), timeout=5.0)
+        await consumer.stop()
+        await task
+
+        assert [r.thread_id for r in gateway.requests] == ["paused", "fresh"]
+
     async def test_a_message_refused_as_busy_keeps_its_place_in_the_chat(
         self, tmp_path
     ):
