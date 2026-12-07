@@ -163,8 +163,13 @@ async def test_a_channel_reject_on_a_busy_thread_tells_the_chat_at_once(
         lambda _tid, text: published.append(text) or True,
     )
 
+    shown: list[str] = []
+
     def _busy(app):
         app._runtime_gateways.graph_gateway.busy_until_waited = True
+        monkeypatch.setattr(
+            app, "_append_system", lambda text, **_k: shown.append(text)
+        )
 
     turn = await _turn(
         monkeypatch,
@@ -177,8 +182,11 @@ async def test_a_channel_reject_on_a_busy_thread_tells_the_chat_at_once(
         prepare=_busy,
     )
     assert _closed(agent) == [REJECTED]
-    # A chat's /stop does not reach the TUI's wait: no stop hint for it.
+    # Neither a chat's /stop nor Ctrl+C (the TUI's own scope) reaches a
+    # channel turn's wait: no stop hint in the chat or on the console.
     assert published == [REJECT_WAIT_NOTICE_NO_STOP]
+    assert shown.count(REJECT_WAIT_NOTICE_NO_STOP) == 1
+    assert REJECT_WAIT_NOTICE not in shown
     assert REJECT_WAIT_NOTICE not in turn.response
 
 
