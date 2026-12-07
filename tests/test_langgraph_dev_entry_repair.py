@@ -9,7 +9,7 @@ on the server's SQLite checkpointer with a config shaped like langgraph-api's.
 import asyncio
 import json
 import sqlite3
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from typing import Any
 
@@ -206,9 +206,10 @@ async def test_next_run_keeps_finished_results_and_closes_the_rest(
     assert state.next == ()
     assert [m.content for m in state.values["messages"][-2:]] == ["hello", "ok"]
 
-    rows = sqlite3.connect(tmp_path / "sessions.db").execute(
-        "SELECT metadata FROM checkpoints WHERE thread_id = 't1'"
-    )
+    with closing(sqlite3.connect(tmp_path / "sessions.db")) as db:
+        rows = db.execute(
+            "SELECT metadata FROM checkpoints WHERE thread_id = 't1'"
+        ).fetchall()
     repairs = [
         meta
         for meta in (json.loads(row[0]) for row in rows)
@@ -420,7 +421,12 @@ async def test_graph_without_a_checkpointer_is_skipped_quietly(caplog):
     assert caplog.text == ""
 
 
-async def test_config_without_a_thread_is_not_read(saver):
+@pytest.mark.parametrize(
+    ("thread_id", "configurable"),
+    [("", {}), ("t1", {"checkpoint_ns": "sub"})],
+    ids=["no-thread", "namespace"],
+)
+async def test_config_without_a_root_thread_is_not_read(saver, thread_id, configurable):
     from EvoScientist.langgraph_dev.main_graph import _repair_before_run
 
     agent = _agent(saver)
@@ -430,6 +436,8 @@ async def test_config_without_a_thread_is_not_read(saver):
         reads.append(config)
 
     agent.aget_state = read
-    await _repair_before_run(agent, _message("hello"), _run_config(""))
+    await _repair_before_run(
+        agent, _message("hello"), _run_config(thread_id, **configurable)
+    )
 
     assert reads == []
