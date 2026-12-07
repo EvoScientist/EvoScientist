@@ -534,6 +534,57 @@ class TestConsumerClosesAtADecline:
         assert closed_at_call == [False, True]
         assert _closed(agent) == [REJECTED]
 
+    async def test_an_unrecognized_reply_resumes_the_approved_sibling_first(
+        self, tmp_path
+    ):
+        """#629: of two pauses the first is approved and the second gets an
+        unrecognized reply. The approved one alone is resumed and that run is
+        read to its end; the pause left is closed, then the reply starts the
+        next turn."""
+        import asyncio
+
+        agent = _parked_agent()
+        first = {**interrupt_event(1), "interrupt_id": "1" * 32}
+        second = {**interrupt_event(2), "interrupt_id": "2" * 32}
+        closed_at_call: list[bool] = []
+
+        async def _fake_stream(_request):
+            closed_at_call.append(bool(_written(agent)))
+            if len(closed_at_call) == 1:
+                yield first
+                yield second
+                return
+            if len(closed_at_call) == 2:
+                yield second  # still parked
+                return
+            yield {"type": "text", "content": "finished"}
+            yield {"type": "done", "content": "finished"}
+
+        consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
+        await self._send(bus)
+        task = asyncio.create_task(consumer.run())
+        replies = iter(["1", "do something else instead"])
+        sent: list[str] = []
+        while not sent or sent[-1] != "finished":
+            out = await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)
+            sent.append(out.content)
+            if "Approval Required" in out.content:
+                await self._send(bus, content=next(replies))
+        await self._stop(consumer, task)
+
+        assert [text for text in sent if "Approval Required" in text] == [
+            sent[0],
+            sent[2],
+        ]
+        assert "echo step-1" in sent[0]
+        assert "echo step-2" in sent[2]
+        assert sent[3] == "❌ Rejected"
+        assert len(gateway.requests) == 3
+        assert list(gateway.requests[1].message.resume) == [first["interrupt_id"]]
+        assert gateway.requests[2].message == "do something else instead"
+        assert closed_at_call == [False, False, True]
+        assert _closed(agent) == [REJECTED]
+
     async def test_a_close_that_fails_ends_the_turn_with_one_short_log_line(
         self, tmp_path, caplog
     ):

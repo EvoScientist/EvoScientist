@@ -576,3 +576,90 @@ async def test_the_tui_runs_an_approved_sub_agent_command_once(
     else:
         assert _log(tmp_path, "b") == []
         assert (rows["a1"], rows["b1"]) == ("success", "rejected")
+
+
+@pytest.mark.parametrize("second", ["approve", "decline"])
+async def test_the_consumer_runs_an_approved_sub_agent_command_once(
+    monkeypatch, tmp_path, second
+):
+    """#629 on a chat: both approvals are asked once the run has stopped and
+    answered by one resume, so A's command starts once; a declined B never
+    runs, A still finishes, and then the pause left is closed."""
+    import EvoScientist.channels.interaction as interaction_mod
+    from EvoScientist.channels.bus.events import InboundMessage
+    from EvoScientist.channels.bus.message_bus import MessageBus
+    from EvoScientist.channels.channel_manager import ChannelManager
+    from EvoScientist.channels.consumer import InboundConsumer
+    from tests.fakes.common import StubChannel
+
+    monkeypatch.setattr(
+        interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
+    )
+    work = tmp_path / "work"
+    work.mkdir()
+    scripts, held = _parallel_commands(work)
+    agent = _agent(work, scripts)
+    bus = MessageBus()
+    manager = ChannelManager(bus, media_dir=tmp_path / "media")
+    manager.register(StubChannel())
+    consumer = InboundConsumer(
+        bus=bus,
+        manager=manager,
+        agent=agent,
+        thread_id="",
+        workspace=Workspace(str(tmp_path / "project")),
+        graph_gateway=LocalGraphGateway(),
+        max_concurrent=2,
+        max_pending=10,
+        inference_timeout=30.0,
+        drain_timeout=1.0,
+    )
+
+    async def _send(content: str) -> None:
+        await bus.publish_inbound(
+            InboundMessage(
+                channel="stub", sender_id="u1", chat_id="c1", content=content
+            )
+        )
+
+    async def _closed() -> tuple[tuple, dict[str, str]]:
+        thread_id = await consumer._get_thread_id("u1")
+        for _ in range(1000):
+            position, results = await _results(agent, thread_id)
+            if position == () and "t1" in results:
+                return position, results
+            await asyncio.sleep(0.02)
+        raise AssertionError("the turn never ended")
+
+    runner = asyncio.create_task(consumer.run())
+    _release_once_started(held, work / "a.log")
+    asked: list[str] = []
+    try:
+        await _send("go")
+        while True:
+            out = await asyncio.wait_for(bus.consume_outbound(), timeout=20.0)
+            if "Approval Required" in out.content:
+                name = "a" if "waiter.py a" in out.content else "b"
+                asked.append(name)
+                if name == "b":
+                    (work / "go.txt").write_text("")
+                await _send("2" if name == "b" and second == "decline" else "1")
+            elif "main done" in out.content or out.content == "❌ Rejected":
+                break
+        position, results = await _closed()
+    finally:
+        held.release.set()
+        (work / "go.txt").write_text("")
+        await consumer.stop()
+        await runner
+
+    assert asked == ["a", "b"]
+    assert _log(work, "a") == ["start", "end"]
+    assert position == ()
+    assert results["t1"] == "suba done"
+    if second == "approve":
+        assert _log(work, "b") == ["start", "end"]
+        assert results["t2"] == "subb done"
+    else:
+        assert _log(work, "b") == []
+        assert close_result(results["t2"]) == NOT_FINISHED
