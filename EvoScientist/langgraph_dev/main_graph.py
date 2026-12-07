@@ -301,7 +301,9 @@ class _EvoFilteredGraph(CompiledStateGraph):
         ensured = ensure_config(config)
         if await _repair_before_run(self, input, ensured):
             # Left on the pre-repair checkpoint, the run would undo the repair.
-            config = _without_checkpoint(ensured)
+            config = _without_checkpoint(
+                {**(config or {}), "configurable": ensured["configurable"]}
+            )
         async with aclosing(super().astream(input, config, **kw)) as stream:
             async for chunk in stream:
                 yield chunk

@@ -282,6 +282,37 @@ async def test_run_addressed_to_an_earlier_checkpoint_forks_unrepaired(saver):
     assert after.next == before.next
 
 
+@pytest.mark.parametrize("ambient", [False, True], ids=["given", "ambient"])
+async def test_run_addressed_to_the_head_keeps_the_rest_of_its_config(
+    saver, monkeypatch, ambient
+):
+    """After the repair the run drops the checkpoint it addressed, nothing else."""
+    from langgraph.pregel import Pregel
+
+    seen: list[Any] = []
+
+    async def no_run(self, input, config=None, **kw):
+        seen.append(config)
+        return
+        yield  # pragma: no cover
+
+    agent = _agent(saver)
+    await _cut_mid_batch(agent, "t1")
+    head = await agent.aget_state({"configurable": {"thread_id": "t1"}})
+    head_id = head.config["configurable"]["checkpoint_id"]
+    config = _run_config("t1", checkpoint_ns="", checkpoint_id=head_id)
+    monkeypatch.setattr(Pregel, "astream", no_run)
+    token = var_child_runnable_config.set(config if ambient else None)
+    try:
+        async for _ in agent.astream(_message("hello"), None if ambient else config):
+            pass
+    finally:
+        var_child_runnable_config.reset(token)
+
+    expected = _run_config("t1", checkpoint_ns="")
+    assert seen == [{"configurable": expected["configurable"]} if ambient else expected]
+
+
 async def test_fresh_run_repairs_the_parked_thread(saver):
     """The control for the skips above: a new run's input repairs it."""
     from EvoScientist.langgraph_dev.main_graph import _repair_before_run
