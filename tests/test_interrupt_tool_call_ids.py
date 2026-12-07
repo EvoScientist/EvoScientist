@@ -111,12 +111,14 @@ _PAYLOAD = {
 }
 
 
-def _input_requested(namespace: list[str], interrupt_id: str = "i-1") -> dict:
+def _input_requested(
+    namespace: list[str], interrupt_id: str = "i-1", payload: dict = _PAYLOAD
+) -> dict:
     return {
         "method": "input.requested",
         "params": {
             "namespace": namespace,
-            "data": {"interrupt_id": interrupt_id, "payload": _PAYLOAD},
+            "data": {"interrupt_id": interrupt_id, "payload": payload},
         },
     }
 
@@ -186,3 +188,49 @@ def test_state_interrupts_take_their_namespace_from_a_tools_task_only():
         ("i-sub", ["tools:task-a"]),
         ("i-hook", []),
     ]
+
+
+_QUESTION = {
+    "type": "ask_user",
+    "questions": [{"question": "Which dataset?", "type": "text"}],
+    "tool_call_id": "q1",
+}
+
+
+@pytest.mark.parametrize(
+    ("namespace", "asker"),
+    [
+        (["tools:task-a"], {"subagent": "researcher", "instance_id": "tools:task-a"}),
+        ([], {}),
+    ],
+    ids=["sub-agent", "main agent"],
+)
+async def test_a_question_names_the_subagent_that_asks(namespace, asker):
+    (event,) = await _processor().process(
+        _input_requested(namespace, payload=_QUESTION)
+    )
+
+    assert event == {
+        "type": "ask_user",
+        "interrupt_id": "i-1",
+        "questions": _QUESTION["questions"],
+        "tool_call_id": "q1",
+        **asker,
+    }
+
+
+def test_an_approval_for_a_call_without_an_id_has_an_empty_tool_call_id():
+    """As the stream guide documents: the field is there, empty."""
+    from langchain.agents.middleware import InterruptOnConfig
+
+    from EvoScientist.middleware.hitl import ToolCallApprovalMiddleware
+
+    middleware = ToolCallApprovalMiddleware(interrupt_on={"execute": True})
+    request, _config = middleware._create_action_and_config(
+        {"name": "execute", "args": {"command": "ls"}, "id": None},
+        InterruptOnConfig(allowed_decisions=["approve", "reject"]),
+        {"messages": []},
+        None,
+    )
+
+    assert request["tool_call_id"] == ""
