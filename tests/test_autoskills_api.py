@@ -1656,6 +1656,28 @@ def test_revert_route_refusals(server, served, secret, quiet_skill_index):
     assert skill_md.is_file()
 
 
+def test_revert_route_refuses_an_approval_without_a_recorded_path(
+    server, served, secret, quiet_skill_index
+):
+    _draft(served, "focused-validation")
+    _decide(server, "focused-validation", "approve", secret)
+    manifest_path = (
+        autoskill_proposals_dir(paths.MEMORIES_DIR)
+        / "focused-validation"
+        / "manifest.json"
+    )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    del manifest["approved_skill_path"]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    response = _decide(server, "focused-validation", "revert", secret)
+
+    assert response.status_code == 409
+    assert response.json() == {"error": "skill_changed"}
+    assert _only_draft(server)["status"] == "approved"
+    assert (served.skills_dir / "focused-validation" / "SKILL.md").is_file()
+
+
 def test_revert_route_reports_a_failed_removal(server, served, secret, monkeypatch):
     from EvoScientist.langgraph_dev import autoskills_api
 

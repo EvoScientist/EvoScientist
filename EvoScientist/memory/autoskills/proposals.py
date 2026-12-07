@@ -2327,7 +2327,7 @@ def _revert_skill_proposal_locked(
     if status == "approved" and proposal.operation != "create":
         return refused("revert_unavailable"), False
     installed = manifest.get("approved_skill_path") if status == "approved" else None
-    if installed is not None and not isinstance(installed, str):
+    if status == "approved" and (not isinstance(installed, str) or not installed):
         return refused("skill_changed"), False
     # Submit never overwrites a rejected draft, so a resubmit cannot bring it back.
     rejects = status == "approved" and manifest.get("approved_by") == "auto"
