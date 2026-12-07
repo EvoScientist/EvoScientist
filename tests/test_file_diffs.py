@@ -5,35 +5,22 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from deepagents import create_deep_agent
 from deepagents.backends import FilesystemBackend
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
+from EvoScientist.config import EvoScientistConfig
+from EvoScientist.EvoScientist import create_cli_agent
 from EvoScientist.middleware.file_diffs import (
     DIFF_INPUT_MAX_CHARS,
     DIFF_MAX_CHARS,
     FileDiffMiddleware,
     file_change,
 )
+from EvoScientist.paths import Workspace
 from EvoScientist.stream.events import stream_agent_events
 from tests.fakes.stream_v3 import FakeV3Agent, protocol_event
-
-
-def test_a_new_file_is_a_created_change():
-    change = file_change("/a.txt", None, "one\ntwo\n")
-    assert change["created"] is True
-    assert (change["added"], change["removed"]) == (2, 0)
-    assert "+one\n" in change["diff"]
-
-
-def test_an_edit_is_a_diff_with_its_counts():
-    change = file_change("/a.txt", "one\ntwo\n", "one\nthree\n")
-    assert change["created"] is False
-    assert (change["added"], change["removed"]) == (1, 1)
-    assert "-two\n" in change["diff"]
-    assert "+three\n" in change["diff"]
 
 
 def test_a_long_diff_keeps_only_its_counts():
@@ -74,6 +61,8 @@ async def test_a_write_stores_the_change(backend, tmp_path):
     )
 
     assert result.artifact["path"] == "/a.txt"
+    assert result.artifact["created"] is False
+    assert (result.artifact["added"], result.artifact["removed"]) == (1, 1)
     assert "-old\n" in result.artifact["diff"]
     assert "+new\n" in result.artifact["diff"]
 
@@ -88,6 +77,8 @@ def test_a_new_file_from_the_sync_path_is_created(backend, tmp_path):
     )
 
     assert result.artifact["created"] is True
+    assert (result.artifact["added"], result.artifact["removed"]) == (1, 0)
+    assert "+hi\n" in result.artifact["diff"]
 
 
 @pytest.mark.parametrize(
@@ -175,42 +166,45 @@ async def test_a_delete_records_its_path(backend):
     assert result.artifact == {"path": "/old", "deleted": True}
 
 
-class _ToolCallingModel(FakeMessagesListChatModel):
-    def bind_tools(self, tools, *, tool_choice=None, **kwargs):
+class _Scripted(FakeMessagesListChatModel):
+    """Replies with the scripted messages in order, tool calls included."""
+
+    def bind_tools(self, tools, **kwargs):
         return self
 
 
-async def test_a_file_change_follows_the_tool_result_of_a_real_run(tmp_path):
+def _call(name: str, call_id: str, **args) -> AIMessage:
+    return AIMessage(
+        "",
+        tool_calls=[{"name": name, "args": args, "id": call_id, "type": "tool_call"}],
+    )
+
+
+@pytest.mark.usefixtures("no_mcp")
+@pytest.mark.parametrize("stack", ["main agent", "sub-agent"])
+async def test_a_file_change_follows_the_tool_result_of_a_real_run(stack, tmp_path):
     """The change is attached after the tool returns, so it reaches the
     stream from the stored message, after the tool's own result."""
-    backend = FilesystemBackend(root_dir=str(tmp_path), virtual_mode=True)
-    model = _ToolCallingModel(
-        responses=[
-            AIMessage(
-                content="",
-                tool_calls=[
-                    {
-                        "name": "write_file",
-                        "args": {"file_path": "/a.txt", "content": "hi\n"},
-                        "id": "call_w",
-                    }
-                ],
-            ),
-            AIMessage(content="done"),
-        ]
-    )
-    agent = create_deep_agent(
-        model=model,
-        tools=[],
-        backend=backend,
-        middleware=[FileDiffMiddleware(backend)],
+    write = _call("write_file", "call_w", file_path="/a.txt", content="hi\n")
+    responses = [write, AIMessage("done")]
+    if stack == "sub-agent":
+        delegate = _call(
+            "task", "call_t", description="write a.txt", subagent_type="code-agent"
+        )
+        responses = [delegate, write, AIMessage("written"), AIMessage("done")]
+    cfg = EvoScientistConfig(enable_async_subagents=False, memory_workers_enabled=False)
+    agent = create_cli_agent(
+        workspace=Workspace(tmp_path),
+        config=cfg,
+        chat_model=_Scripted(responses=responses),
         checkpointer=InMemorySaver(),
     )
 
     events = [e async for e in stream_agent_events(agent, "go", "t-1")]
 
-    types = [e["type"] for e in events if e["type"] in ("tool_result", "file_change")]
-    assert types == ["tool_result", "file_change"]
+    types = [e["type"] for e in events if e.get("id") == "call_w"]
+    assert types[-2].endswith("tool_result")
+    assert types[-1] == "file_change"
     (change,) = [e for e in events if e["type"] == "file_change"]
     assert change["id"] == "call_w"
     assert change["file_change"]["created"] is True
