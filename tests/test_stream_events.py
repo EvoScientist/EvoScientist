@@ -682,6 +682,13 @@ class TestV3ProtocolStreaming:
             "graph": None,
             "update": {
                 "messages": [
+                    {"type": "ai", "content": "Asking the user."},
+                    {
+                        "type": "tool",
+                        "content": "?",
+                        "tool_call_id": "tc1",
+                        "status": "?",
+                    },
                     {
                         "type": "tool",
                         "name": None,
@@ -691,7 +698,7 @@ class TestV3ProtocolStreaming:
                         "additional_kwargs": {},
                         "response_metadata": {},
                         **message,
-                    }
+                    },
                 ]
             },
             "resume": None,
