@@ -354,6 +354,7 @@ def _inject_subagent_middleware(
         ConfigurableModelMiddleware,
         ContextOverflowMapperMiddleware,
         ErrorNormalizationMiddleware,
+        FileDiffMiddleware,
         ModelRefusalDetectionMiddleware,
         SubagentMessageTimestampMiddleware,
         ToolErrorHandlerMiddleware,
@@ -418,6 +419,7 @@ def _inject_subagent_middleware(
             create_runtime_context_middleware(),
             ToolErrorHandlerMiddleware(),
             WindowsFilePathMiddleware(),
+            *([FileDiffMiddleware(backend)] if backend is not None else []),
             TodoListMiddleware(),
             ContextOverflowMapperMiddleware(),
             # Inside the retry layer: marks each provider call for the
@@ -995,6 +997,7 @@ def _get_default_middleware(
         ConfigurableModelMiddleware,
         ContextOverflowMapperMiddleware,
         ErrorNormalizationMiddleware,
+        FileDiffMiddleware,
         MessageTimestampMiddleware,
         ModelFallbackMiddleware,
         ModelRefusalDetectionMiddleware,
@@ -1107,6 +1110,8 @@ def _get_default_middleware(
         ContextOverflowMapperMiddleware(),
         ToolErrorHandlerMiddleware(),
         WindowsFilePathMiddleware(),
+        # Inside the path rewrite, so it reads the path the tool uses.
+        *([FileDiffMiddleware(backend)] if backend is not None else []),
         # deepagents 0.7.0 dropped TodoListMiddleware from its defaults;
         # EXPERIMENT_WORKFLOW planning and the todo UI pipeline require it.
         TodoListMiddleware(),
