@@ -58,6 +58,8 @@ _KNOWN_MODEL_FAMILIES: list[tuple[str, int]] = [
     ("glm-5", 203_000),
     # DeepSeek V4 family — pro, flash, future variants
     ("deepseek-v4", 1_050_000),
+    # MiniMax M4 family (1M).
+    ("minimax-m4", 1_000_000),
     # MiniMax M3 family — m3, m3.1-flash (1M).
     ("minimax-m3", 1_000_000),
     # Xiaomi MiMo v2.6 family — pro, flash, future variants

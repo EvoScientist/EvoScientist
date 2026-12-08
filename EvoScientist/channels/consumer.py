@@ -17,7 +17,14 @@ from contextlib import aclosing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from ..gateway import GraphGateway, GraphRunInput, GraphTarget, RunRequest
+from ..gateway import (
+    GraphGateway,
+    GraphRunInput,
+    GraphTarget,
+    PauseNotClosedError,
+    RunRequest,
+    ThreadBusyError,
+)
 from ..paths import SessionDirs, Workspace
 from .base import Channel
 from .bus import MessageBus
@@ -39,6 +46,21 @@ if TYPE_CHECKING:
     from ..stream.display import ReceivedFiles
 
 logger = logging.getLogger(__name__)
+
+# A message that finds the conversation's thread busy with an earlier run is
+# sent again once the run ends, for at most this long.
+BUSY_THREAD_RETRY_SECONDS = 600.0
+BUSY_THREAD_WAIT_NOTICE = (
+    "An earlier task is still running in this conversation. "
+    "Your message will be sent when it finishes."
+)
+BUSY_THREAD_GAVE_UP_NOTICE = (
+    "The earlier task is still running. Please send your message again later."
+)
+PAUSE_NOT_CLOSED_NOTICE = (
+    "The open approval or question in this conversation could not be closed, "
+    "so your message was not sent. Send it again to start a new conversation."
+)
 
 T = TypeVar("T")
 
@@ -462,9 +484,11 @@ class InboundConsumer:
         # Resolved only for real agent turns — a consumed prompt reply must
         # not create a graph thread or touch the sender-session LRU.
         channel = self._get_channel(msg.channel)
-        thread_id = await self._get_thread_id(msg.sender_id)
 
         async with self._chat_locks[session_key]:
+            # Under the lock: the turn before may have dropped the sender's
+            # thread (a pause it could not close).
+            thread_id = await self._get_thread_id(msg.sender_id)
             refeed = await self._stream_with_hitl(msg, channel, thread_id, session_key)
 
         # An unrecognized reply to a pending approval rejects the action and
@@ -474,16 +498,27 @@ class InboundConsumer:
         # answered with unparseable text.
         while refeed is not None:
             channel = self._get_channel(refeed.channel)
-            thread_id = await self._get_thread_id(refeed.sender_id)
             session_key = refeed.session_key
             if session_key not in self._chat_locks:
                 self._chat_locks[session_key] = asyncio.Lock()
                 if len(self._chat_locks) > _MAX_CHAT_LOCKS:
                     self._evict_chat_locks()
             async with self._chat_locks[session_key]:
+                thread_id = await self._get_thread_id(refeed.sender_id)
                 refeed = await self._stream_with_hitl(
                     refeed, channel, thread_id, session_key
                 )
+
+    async def _reply(self, msg: InboundMessage, text: str) -> None:
+        """Send *text* to the chat *msg* came from."""
+        await self.bus.publish_outbound(
+            OutboundMessage(
+                channel=msg.channel,
+                chat_id=msg.chat_id,
+                content=text,
+                metadata=msg.metadata,
+            )
+        )
 
     async def _send_media(self, msg: InboundMessage, path: str) -> None:
         """Queue the media file at *path* for the chat *msg* came from."""
@@ -522,6 +557,8 @@ class InboundConsumer:
         channel: Channel | None,
         thread_id: str,
         session_key: str,
+        *,
+        retry_if_busy: bool = True,
     ) -> InboundMessage | None:
         """Stream agent events with HITL interrupt handling.
 
@@ -839,6 +876,28 @@ class InboundConsumer:
                     metadata=msg.metadata,
                 )
             )
+
+        except ThreadBusyError:
+            # The thread is still busy with an earlier run; the message is
+            # sent again once it is idle, still under this chat's lock.
+            if retry_if_busy:
+                await self._reply(msg, BUSY_THREAD_WAIT_NOTICE)
+                if channel:
+                    await channel.stop_typing(msg.chat_id)
+                if await self.graph_gateway.wait_until_idle(
+                    self._target, thread_id, timeout=BUSY_THREAD_RETRY_SECONDS
+                ):
+                    return await self._stream_with_hitl(
+                        msg, channel, thread_id, session_key, retry_if_busy=False
+                    )
+            await self._reply(msg, BUSY_THREAD_GAVE_UP_NOTICE)
+
+        except PauseNotClosedError:
+            # A chat has no /new: the sender's next message starts a new
+            # conversation instead of meeting the same pause.
+            if self._sessions.get(msg.sender_id) == thread_id:
+                del self._sessions[msg.sender_id]
+            await self._reply(msg, PAUSE_NOT_CLOSED_NOTICE)
 
         except Exception as e:
             self._metrics.total_failures += 1
