@@ -189,7 +189,9 @@ def _state_interrupts(state: ThreadState) -> list[Mapping[str, object]]:
     The state's own ``interrupts`` carry no namespace; each pending task lists
     its own. A sub-agent runs in a ``tools`` task, whose ``tools:<task id>`` is
     the namespace its events carry; other tasks' interrupts are left without
-    one, so a root hook's pause is never taken for a sub-agent's.
+    one, so a root hook's pause is never taken for a sub-agent's. A ``tools``
+    task can also be the main agent's own tool call (``ask_user``), which the
+    state does not tell apart: only a sub-agent this turn has seen is named.
     """
     interrupts = state.get("interrupts")
     if not isinstance(interrupts, list):
