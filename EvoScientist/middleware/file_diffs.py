@@ -183,9 +183,9 @@ class FileDiffMiddleware(AgentMiddleware):
         return _text(response)
 
     def _listed_too_large(self, path: str) -> bool:
-        local = _local_file(self._backend, path)
-        if local is not None:
-            return _stat_too_large(local)
+        too_large = _local_too_large(self._backend, path)
+        if too_large is not None:
+            return too_large
         try:
             return _too_large(self._backend.ls(_parent(path)), path)
         except Exception:
@@ -193,9 +193,9 @@ class FileDiffMiddleware(AgentMiddleware):
             return False
 
     async def _alisted_too_large(self, path: str) -> bool:
-        local = _local_file(self._backend, path)
-        if local is not None:
-            return _stat_too_large(local)
+        too_large = await asyncio.to_thread(_local_too_large, self._backend, path)
+        if too_large is not None:
+            return too_large
         try:
             return _too_large(await self._backend.als(_parent(path)), path)
         except Exception:
@@ -215,7 +215,12 @@ def _local_file(backend: BackendProtocol, path: str) -> Path | None:
         return None
 
 
-def _stat_too_large(local: Path) -> bool:
+def _local_too_large(backend: BackendProtocol, path: str) -> bool | None:
+    """Whether the disk file *path* maps to is over the cap; ``None`` when
+    the backend does not keep it on disk."""
+    local = _local_file(backend, path)
+    if local is None:
+        return None
     try:
         return local.stat().st_size > DIFF_INPUT_MAX_CHARS
     except OSError:
