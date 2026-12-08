@@ -889,6 +889,34 @@ _FIELD_TYPES: dict[str, type | tuple[type, ...]] = {
 _NULLABLE_FIELDS = frozenset({"tools", "env", "headers"})
 
 
+def _entry_problems(server: Any) -> list[str]:
+    """Why ``load_mcp_config`` skips this ``mcp.yaml`` entry; empty if it loads."""
+    if not isinstance(server, dict):
+        return ["it has no settings"]
+    problems = []
+    for key, expected in _FIELD_TYPES.items():
+        value = server.get(key)
+        if value is None:
+            if key in server and key not in _NULLABLE_FIELDS:
+                problems.append(f"{key} has no value")
+        elif not isinstance(value, expected):
+            problems.append(f"{key} has the wrong type ({type(value).__name__})")
+        elif key in ("tools", "expose_to") and not all(
+            isinstance(item, str) for item in value
+        ):
+            problems.append(f"{key} has a non-string item")
+    return problems
+
+
+def skipped_mcp_servers() -> dict[str, str]:
+    """The ``mcp.yaml`` entries ``load_mcp_config`` skips, with the reason."""
+    return {
+        name: ", ".join(problems)
+        for name, server in _load_user_config().items()
+        if (problems := _entry_problems(server))
+    }
+
+
 def load_mcp_config() -> dict[str, Any]:
     """Load MCP configuration from user config.
 
@@ -910,26 +938,7 @@ def load_mcp_config() -> dict[str, Any]:
 
     servers: dict[str, Any] = {}
     for name, server in data.items():
-        if not isinstance(server, dict):
-            logger.warning(
-                "Skipping MCP server %r in %s: it has no settings",
-                name,
-                USER_MCP_CONFIG,
-            )
-            continue
-        problems = []
-        for key, expected in _FIELD_TYPES.items():
-            value = server.get(key)
-            if value is None:
-                if key in server and key not in _NULLABLE_FIELDS:
-                    problems.append(f"{key} has no value")
-            elif not isinstance(value, expected):
-                problems.append(f"{key} has the wrong type ({type(value).__name__})")
-            elif key in ("tools", "expose_to") and not all(
-                isinstance(item, str) for item in value
-            ):
-                problems.append(f"{key} has a non-string item")
-        if problems:
+        if problems := _entry_problems(server):
             logger.warning(
                 "Skipping MCP server %r in %s: %s",
                 name,

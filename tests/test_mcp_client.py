@@ -145,6 +145,8 @@ class TestLoadMcpConfig:
     def test_malformed_entry_skipped_others_load(
         self, mcp_config_file, caplog, bad_entry, field
     ):
+        from EvoScientist.mcp.client import skipped_mcp_servers
+
         mcp_config_file.write_text(
             "good:\n  transport: stdio\n  command: echo\n" + bad_entry
         )
@@ -155,9 +157,12 @@ class TestLoadMcpConfig:
         assert _route_tools(result, {"good": []}) == {"main": []}
         messages = [r.getMessage() for r in caplog.records]
         assert any("newsrv" in m and field in m for m in messages)
+        assert list(skipped_mcp_servers()) == ["newsrv"]
 
     @pytest.mark.parametrize("field", ["tools", "env", "headers", "description"])
     def test_null_optional_field_keeps_server(self, mcp_config_file, field):
+        from EvoScientist.mcp.client import skipped_mcp_servers
+
         mcp_config_file.write_text(
             f"srv:\n  transport: stdio\n  command: echo\n  {field}:\n"
         )
@@ -165,6 +170,7 @@ class TestLoadMcpConfig:
         assert list(result) == ["srv"]
         assert _build_connections(result)["srv"]["transport"] == "stdio"
         assert _route_tools(result, {"srv": ["t"]}) == {"main": ["t"]}
+        assert skipped_mcp_servers() == {}
 
 
 # ---- _build_connections ----
