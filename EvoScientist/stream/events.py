@@ -855,7 +855,10 @@ class _V3EventProcessor:
         ]
 
     def _process_file_change(
-        self, payload: dict[str, Any], subagent: _SubagentInfo | None
+        self,
+        namespace: tuple[str, ...],
+        payload: dict[str, Any],
+        subagent: _SubagentInfo | None,
     ) -> list[dict[str, Any]]:
         """What a file tool changed, as the file-diff middleware reports it."""
         call_id = payload.get("tool_call_id")
@@ -863,7 +866,7 @@ class _V3EventProcessor:
         if not isinstance(call_id, str) or not is_file_change(change):
             return []
         # Scoped like the tool calls: two sub-agents' calls can share an id.
-        key = (self._tool_scope(self._namespace, subagent), call_id)
+        key = (self._tool_scope(namespace, subagent), call_id)
         if key in self._shown_file_changes:
             return []
         self._shown_file_changes.add(key)
@@ -899,7 +902,7 @@ class _V3EventProcessor:
         if kind == "model_retry":
             return self._process_model_retry(payload, subagent)
         if kind == "file_change":
-            return self._process_file_change(payload, subagent)
+            return self._process_file_change(self._namespace, payload, subagent)
         if kind in (
             "rubric_evaluation_start",
             "rubric_evaluation_end",
@@ -1122,10 +1125,9 @@ class _V3EventProcessor:
         events: list[dict[str, Any]] = []
         for index, message in enumerate(turn):
             if isinstance(message, ToolMessage):
-                if (
-                    message.tool_call_id not in self._shown_tool_results
-                    and message.tool_call_id not in dangling_call_ids
-                ):
+                if message.tool_call_id in dangling_call_ids:
+                    continue
+                if message.tool_call_id not in self._shown_tool_results:
                     events.extend(
                         self._process_tool_event(
                             (),
@@ -1138,6 +1140,16 @@ class _V3EventProcessor:
                             None,
                         )
                     )
+                events.extend(
+                    self._process_file_change(
+                        (),
+                        {
+                            "tool_call_id": message.tool_call_id,
+                            "file_change": message.artifact,
+                        },
+                        None,
+                    )
+                )
                 continue
             if not isinstance(message, AIMessage):
                 continue

@@ -270,11 +270,17 @@ def _reported(
 
 
 def _file_target(request: ToolCallRequest) -> tuple[str, str | None]:
-    """The tool's name, and the path it changes when it is a file tool."""
-    name = request.tool_call.get("name") or ""
+    """The tool's name, and the path it changes when it is a file tool.
+
+    A reviewer's edit at an approval is read from the state, as the approval
+    middleware, which runs inside this one, reads it.
+    """
+    edited = (getattr(request, "state", None) or {}).get("hitl_edited_tool_calls")
+    call = (edited or {}).get(request.tool_call.get("id")) or request.tool_call
+    name = call.get("name") or ""
     if name not in _WRITE_TOOLS and name != _DELETE_TOOL:
         return name, None
-    path = (request.tool_call.get("args") or {}).get("file_path")
+    path = (call.get("args") or {}).get("file_path")
     if not isinstance(path, str) or not path:
         return name, None
     # The path the tool itself uses, so a routed backend reads the same file.

@@ -58,7 +58,7 @@ The first row that matches decides:
 | When | `file_change` |
 |---|---|
 | The tool returned an error | no event |
-| `delete` | `{path, deleted: true}`, without reading the file |
+| `delete` | `{path, deleted: true}`, without reading it; `path` can be a folder, deleted with everything in it |
 | The file before or after is over 256,000 bytes | `{path, truncated: true}`: too large to compare, so it may not have changed |
 | The file before or after cannot be read or is not UTF-8 text, or the file did not change | no event |
 | The text before and after adds up to over 256,000 characters | `{path, truncated: true}`, as above |
@@ -73,6 +73,7 @@ The first row that matches decides:
 {"type": "thinking", "content": "I should write the notes file.", "id": 0}
 {"type": "tool_call", "name": "write_file", "args": {"file_path": "notes.md", "content": "..."}, "id": "call_1"}
 {"type": "tool_result", "name": "write_file", "content": "wrote 412 bytes", "success": true, "id": "call_1"}
+{"type": "file_change", "id": "call_1", "file_change": {"path": "/notes.md", "diff": "...", "added": 12, "removed": 0, "created": true}}
 {"type": "text", "content": "Done — notes.md now summarizes attention."}
 {"type": "usage_stats", "input_tokens": 5123, "output_tokens": 388}
 {"type": "done", "content": "Done — notes.md now summarizes attention.", "response": "Done — notes.md now summarizes attention."}

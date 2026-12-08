@@ -82,7 +82,15 @@ def test_a_new_file_from_the_sync_path_is_created(backend, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "case", ["refused edit", "binary file", "unchanged", "other tool"]
+    "case",
+    [
+        "refused edit",
+        "refused delete",
+        "binary file",
+        "binary file made text",
+        "unchanged",
+        "other tool",
+    ],
 )
 async def test_results_without_a_readable_change_are_left_alone(
     case, backend, tmp_path
@@ -98,7 +106,15 @@ async def test_results_without_a_readable_change_are_left_alone(
                 status="error",
             ),
         ),
+        "refused delete": (
+            _request("delete", file_path="/a.txt"),
+            ToolMessage(content="Error: denied", tool_call_id="tc1", status="error"),
+        ),
         "binary file": (_request("write_file", file_path="/img.bin"), _result()),
+        "binary file made text": (
+            _request("write_file", file_path="/img.bin"),
+            _result(),
+        ),
         "unchanged": (_request("write_file", file_path="/a.txt"), _result()),
         "other tool": (_request("read_file", file_path="/a.txt"), _result()),
     }[case]
@@ -106,6 +122,8 @@ async def test_results_without_a_readable_change_are_left_alone(
     async def tool(_request):
         if case == "binary file":
             (tmp_path / "img.bin").write_bytes(b"\xff\xfd\x00")
+        if case == "binary file made text":
+            (tmp_path / "img.bin").write_text("text\n", newline="\n")
         return result
 
     out = await FileDiffMiddleware(backend).awrap_tool_call(request, tool)
@@ -183,8 +201,8 @@ def _call(name: str, call_id: str, **args) -> AIMessage:
 @pytest.mark.usefixtures("no_mcp")
 @pytest.mark.parametrize("stack", ["main agent", "sub-agent"])
 async def test_a_file_change_follows_the_tool_result_of_a_real_run(stack, tmp_path):
-    """The change is attached after the tool returns, so it reaches the
-    stream from the stored message, after the tool's own result."""
+    """The change is reported after the tool returns, so its event follows
+    the tool's own result and carries the result's sub-agent fields."""
     write = _call("write_file", "call_w", file_path="/a.txt", content="hi\n")
     responses = [write, AIMessage("done")]
     if stack == "sub-agent":
@@ -206,7 +224,12 @@ async def test_a_file_change_follows_the_tool_result_of_a_real_run(stack, tmp_pa
     assert types[-2].endswith("tool_result")
     assert types[-1] == "file_change"
     (change,) = [e for e in events if e["type"] == "file_change"]
+    (result,) = [
+        e for e in events if e["type"].endswith("tool_result") and e["id"] == "call_w"
+    ]
     assert change["id"] == "call_w"
+    assert change.get("subagent") == result.get("subagent")
+    assert change.get("instance_id") == result.get("instance_id")
     assert change["file_change"]["created"] is True
     assert "+hi\n" in change["file_change"]["diff"]
 
@@ -226,6 +249,54 @@ async def test_a_reported_file_change_becomes_one_event():
 
     changes = [e for e in events if e["type"] == "file_change"]
     assert changes == [{"type": "file_change", "id": "tc1", "file_change": change}]
+
+
+@pytest.mark.parametrize("live", ["nothing", "the result", "the change"])
+async def test_a_turn_completed_from_its_messages_shows_each_change_once(live):
+    """A server turn whose live events fell short is completed from the
+    stored messages, with the changes the stream did not show."""
+    from langchain_core.messages import HumanMessage
+
+    from EvoScientist.stream.emitter import StreamEventEmitter
+    from EvoScientist.stream.events import _SubagentRegistry, _V3EventProcessor
+
+    change = file_change("/a.txt", None, "hi\n")
+    start = [HumanMessage("go", id="h1")]
+    messages = [
+        *start,
+        _call("write_file", "call_w", file_path="/a.txt", content="hi\n"),
+        ToolMessage(
+            "Updated file /a.txt",
+            tool_call_id="call_w",
+            name="write_file",
+            artifact=change,
+        ),
+        AIMessage("done"),
+    ]
+    finished = {"event": "tool-finished", "tool_call_id": "call_w", "output": "ok"}
+    reported = {"type": "file_change", "tool_call_id": "call_w", "file_change": change}
+    live_events = {
+        "nothing": [],
+        "the result": [protocol_event("tools", finished)],
+        "the change": [
+            protocol_event("tools", finished),
+            protocol_event("custom", reported),
+        ],
+    }[live]
+    # The stream ends in a sub-agent whose call has the same id.
+    live_events.append(protocol_event("custom", reported, ["tools:a"]))
+    registry = _SubagentRegistry()
+    registry.register(("tools:a",), "alpha")
+    processor = _V3EventProcessor(StreamEventEmitter(), registry, None)
+    shown = []
+    for event in live_events:
+        shown += await processor.process(event)
+
+    shown += processor.complete_turn_from_messages(messages, start)
+
+    root = [e["type"] for e in shown if e.get("id") == "call_w" and "subagent" not in e]
+    assert root.count("file_change") == 1
+    assert root.index("tool_result") < root.index("file_change")
 
 
 async def test_changes_of_two_subagents_sharing_a_call_id_are_both_shown():
@@ -279,20 +350,23 @@ async def test_a_write_over_a_large_file_does_not_read_it_first(backend, tmp_pat
     assert result.artifact == {"path": "/big.log", "truncated": True}
 
 
-@pytest.mark.parametrize("spelling", ["workspace name", "host path"])
+@pytest.mark.parametrize("spelling", ["workspace name", "host path", "skills"])
 async def test_a_write_over_a_large_file_by_another_spelling_does_not_read_it(
     tmp_path, spelling
 ):
-    """The sandbox maps ``/<workspace>/x`` and the host path to the same file."""
-    from EvoScientist.backends import CustomSandboxBackend
+    """The sandbox maps ``/<workspace>/x`` and the host path to the same file;
+    a ``/skills/`` file is checked by its listing."""
+    from EvoScientist.EvoScientist import _get_default_backend
 
-    workspace = tmp_path / "project"
-    workspace.mkdir()
-    (workspace / "big.log").write_text("x" * (DIFF_INPUT_MAX_CHARS + 1))
-    sandbox = CustomSandboxBackend(root_dir=str(workspace), inherit_env=False)
+    workspace = Workspace(tmp_path / "project")
+    (workspace.skills_dir / "s").mkdir(parents=True)
+    for big in (workspace.root / "big.log", workspace.skills_dir / "s" / "big.md"):
+        big.write_text("x" * (DIFF_INPUT_MAX_CHARS + 1))
+    sandbox = _get_default_backend(workspace)
     path = {
         "workspace name": "/project/big.log",
-        "host path": file_tool_path(workspace / "big.log"),
+        "host path": file_tool_path(workspace.root / "big.log"),
+        "skills": "/skills/s/big.md",
     }[spelling]
     downloads: list[list[str]] = []
     download = sandbox.adownload_files
@@ -313,3 +387,32 @@ async def test_a_write_over_a_large_file_by_another_spelling_does_not_read_it(
 
     assert downloads[0] == ["(write)"]
     assert result.artifact == {"path": path, "truncated": True}
+
+
+@pytest.mark.usefixtures("no_mcp")
+async def test_a_delete_a_reviewer_edited_records_the_path_it_deleted(tmp_path):
+    from langgraph.types import Command
+
+    (tmp_path / "a.txt").write_text("a\n")
+    (tmp_path / "b.txt").write_text("b\n")
+    delete = _call("delete", "call_d", file_path="/a.txt")
+    cfg = EvoScientistConfig(enable_async_subagents=False, memory_workers_enabled=False)
+    agent = create_cli_agent(
+        workspace=Workspace(tmp_path),
+        config=cfg,
+        chat_model=_Scripted(responses=[delete, AIMessage("done")]),
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": "t-1", "hitl_suppressed": False}}
+    await agent.ainvoke({"messages": [("user", "go")]}, config)
+    edit = {
+        "type": "edit",
+        "edited_action": {"name": "delete", "args": {"file_path": "/b.txt"}},
+    }
+
+    state = await agent.ainvoke(Command(resume={"decisions": [edit]}), config)
+
+    (result,) = [m for m in state["messages"] if isinstance(m, ToolMessage)]
+    assert result.artifact == {"path": "/b.txt", "deleted": True}
+    assert (tmp_path / "a.txt").exists()
+    assert not (tmp_path / "b.txt").exists()
