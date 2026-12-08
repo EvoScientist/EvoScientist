@@ -32,7 +32,7 @@ class BaseChannelConfig:
     debug_trace: bool = False
     accounts: dict | None = None  # multi-account config mapping
     require_mention: str = "group"  # "always" | "group" | "off"
-    dm_policy: str = "allowlist"  # "open" | "allowlist" | "pairing"
+    dm_policy: str = "allowlist"  # "open" | "allowlist"
 
 
 class SingleAccountConfigAdapter:

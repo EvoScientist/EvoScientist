@@ -158,6 +158,7 @@ _MODEL_ENTRIES: list[tuple[str, str, str]] = [
     ("gemini-2.5-flash-lite", "gemini-2.5-flash-lite", "google-genai"),
     ("gemini-2.5-pro", "gemini-2.5-pro", "google-genai"),
     # MiniMax (direct API — Anthropic-compatible; default: api.minimaxi.com, global: api.minimax.io)
+    ("minimax-m4", "MiniMax-M4", "minimax"),
     ("minimax-m3.1-flash", "MiniMax-M3.1-Flash", "minimax"),
     ("minimax-m3", "MiniMax-M3", "minimax"),
     # NVIDIA
@@ -198,6 +199,7 @@ _MODEL_ENTRIES: list[tuple[str, str, str]] = [
     ("glm-5.3-flashx", "z-ai/glm-5.3-flashx", "openrouter"),
     ("glm-5.2", "z-ai/glm-5.2", "openrouter"),
     ("glm-5v-turbo", "z-ai/glm-5v-turbo", "openrouter"),
+    ("minimax-m4", "minimax/minimax-m4", "openrouter"),
     ("minimax-m3.1-flash", "minimax/minimax-m3.1-flash", "openrouter"),
     ("minimax-m3", "minimax/minimax-m3", "openrouter"),
     ("mimo-v2.6-pro", "xiaomi/mimo-v2.6-pro", "openrouter"),

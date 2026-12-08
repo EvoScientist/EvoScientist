@@ -28,7 +28,9 @@ from ..commands.base import (
 from ..gateway import (
     GraphGateway,
     GraphTarget,
+    PauseNotClosedError,
     RunRequest,
+    ThreadBusyError,
 )
 from ..llm.context_window import DEFAULT_CONTEXT_WINDOW_FALLBACK, resolve_context_window
 from ..paths import (
@@ -2088,6 +2090,10 @@ def _serve_process_message(
                 gateway=runtime_gateways.graph_gateway,
                 runtime=runtime_state.async_runtime,
             )
+        except (ThreadBusyError, PauseNotClosedError) as e:
+            # An expected refusal, not a failure: the chat gets its wording
+            # (the console already shows the server's error event).
+            response = str(e)
         except Exception as e:
             response = f"Error: {e}"
             console.print(f"[red]Serve error: {e}[/red]")
@@ -2128,29 +2134,53 @@ def _serve_drain_notifications(
         notified_async_runs: dict[str, str] | None = None,
     ) -> None:
         """Synchronous wrapper: run the agent on the synthetic notification text."""
-        # Render the per-task visual frame (matches CLI/TUI aesthetic).
-        from EvoScientist.cli.async_notifier import format_notification_lines
+        from EvoScientist.cli.async_notifier import (
+            enqueue_task_notification,
+            format_notification_lines,
+        )
 
-        for line_text, line_style in format_notification_lines(notifs):
-            console.print(line_text, style=line_style, markup=False)
         # Use the current folders from runtime_state (updated by /resume's
         # session-rebind callback).
         tid = runtime_state.thread_id
+        gateway = runtime_state.runtime_gateways.graph_gateway
+
+        def requeue() -> None:
+            for notification in notifs:
+                enqueue_task_notification(notification)
+
+        async def _idle() -> bool:
+            return await gateway.wait_until_idle(
+                GraphTarget(**runtime_state.dirs.metadata()), tid, timeout=0
+            )
+
+        # A thread still busy with an earlier run would refuse the turn:
+        # keep the notifications for a later poll.
+        if not runtime_state.async_runtime.run_sync(_idle):
+            requeue()
+            return
+        # Render the per-task visual frame (matches CLI/TUI aesthetic).
+        for line_text, line_style in format_notification_lines(notifs):
+            console.print(line_text, style=line_style, markup=False)
         meta = _serve_turn_metadata(runtime_state.dirs, model, tid, channel_runtime)
-        response = run_streaming(
-            ui_backend="cli",
-            agent=runtime_state.agent,
-            message=text,
-            bg_processes=bg_processes,
-            notified_async_runs=notified_async_runs,
-            thread_id=tid,
-            show_thinking=show_thinking,
-            interactive=True,
-            metadata=meta,
-            configurable_extra=active_teams_configurable_extra(channel_runtime),
-            gateway=runtime_state.runtime_gateways.graph_gateway,
-            runtime=runtime_state.async_runtime,
-        )
+        try:
+            response = run_streaming(
+                ui_backend="cli",
+                agent=runtime_state.agent,
+                message=text,
+                bg_processes=bg_processes,
+                notified_async_runs=notified_async_runs,
+                thread_id=tid,
+                show_thinking=show_thinking,
+                interactive=True,
+                metadata=meta,
+                configurable_extra=active_teams_configurable_extra(channel_runtime),
+                gateway=gateway,
+                runtime=runtime_state.async_runtime,
+            )
+        except ThreadBusyError:
+            # The thread turned busy after the check.
+            requeue()
+            return
         if publish_to_channel_origin(tid, response or ""):
             # Mirror a normal channel turn's closing "Replied to" line so the
             # forwarded notification reads as terminated in the serve log.

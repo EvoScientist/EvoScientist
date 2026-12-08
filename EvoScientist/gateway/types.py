@@ -178,6 +178,22 @@ class ThreadStore(Protocol):
         """Delete a thread and its persisted state."""
 
 
+class PauseNotClosedError(RuntimeError):
+    """A new message was refused because the thread's open pause could not be
+    closed: the server would take the message as the pause's answer. Sending
+    again may fail the same way; a new conversation works.
+    """
+
+
+class ThreadBusyError(RuntimeError):
+    """A run is still in flight on the thread, so the request was refused.
+
+    Raised for a new message the server refuses because the thread is busy,
+    and for a pause that cannot be closed while its run still works. The
+    caller can send again once the thread is idle (``wait_until_idle``).
+    """
+
+
 class GraphGateway(Protocol):
     """One authority for graph runs and thread lifecycle operations."""
 
@@ -267,6 +283,21 @@ class GraphGateway(Protocol):
         ``GraphTarget.local_graph``. Local backends return the compiled
         graph's ``StateSnapshot``; server backends normalize
         ``threads.get_state`` to the same attribute surface.
+        """
+
+    async def wait_until_idle(
+        self,
+        target: GraphTarget,
+        thread_id: str,
+        *,
+        timeout: float,
+    ) -> bool:
+        """Wait until no run is in flight on the thread.
+
+        Returns ``False`` when one still is after *timeout* seconds. A run
+        paused at an approval keeps working on the other tasks of its step,
+        and the server refuses state writes until it stops. A local backend
+        has nothing in flight between turns and returns ``True`` at once.
         """
 
     async def update_state_values(

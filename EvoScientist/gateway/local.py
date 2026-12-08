@@ -197,6 +197,15 @@ class LocalGraphGateway:
         values: GraphStateValues = snapshot.values
         return values
 
+    async def wait_until_idle(
+        self,
+        target: GraphTarget,
+        thread_id: str,
+        *,
+        timeout: float,
+    ) -> bool:
+        return True
+
     async def update_state_values(
         self,
         target: GraphTarget,
