@@ -83,4 +83,6 @@ def test_rich_cli_checkpointer_supports_cross_loop_reads(tmp_path):
 
     runtime_failure = asyncio.run(reproduce())
 
-    assert runtime_failure is None, f"cross-loop checkpointer access raised {runtime_failure!r}"
+    assert runtime_failure is None, (
+        f"cross-loop checkpointer access raised {runtime_failure!r}"
+    )
