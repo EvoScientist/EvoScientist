@@ -989,6 +989,22 @@ class FakeLangGraphThreadsClient:
         as_node: str | None = None,
     ) -> dict[str, Any]:
         self.state_updates.append((thread_id, values, as_node))
+        state = self.states.get(thread_id)
+        if state is not None:
+            # Enough of the server for the repair: messages are appended and
+            # an ``__end__`` update ends the step.
+            messages = (values or {}).get("messages") or []
+            if messages:
+                state["values"] = {
+                    **(state.get("values") or {}),
+                    "messages": [
+                        *((state.get("values") or {}).get("messages") or []),
+                        *messages,
+                    ],
+                }
+            if as_node == "__end__":
+                state["next"] = ()
+                state["tasks"] = []
         return {"checkpoint": {"thread_id": thread_id}}
 
     async def delete(self, thread_id: str) -> None:
