@@ -562,14 +562,16 @@ class InboundConsumer:
         reason: ParkedCloseReason,
         *,
         declined: bool = False,
+        stopped: bool = False,
     ) -> None:
         """Close the pause this turn ends at; the turn ends the same if that fails.
 
         A decline waits for the other tasks of the step in the background,
         so the turn ends at once and gives up its chat lock and worker; the
-        thread's next turn waits for that close (``_wait_for_close``).
+        thread's next turn waits for that close (``_wait_for_close``). A stop
+        does not wait: it cancels the other tasks.
         """
-        from ..backends import close_parked_checkpoint
+        from ..backends import close_parked_checkpoint, close_stopped_pause
 
         if declined:
             task = asyncio.create_task(self._close_declined(msg, thread_id))
@@ -582,9 +584,12 @@ class InboundConsumer:
             task.add_done_callback(_forget)
             return
         try:
-            await close_parked_checkpoint(
-                self.graph_gateway, self._target, thread_id, reason=reason
-            )
+            if stopped:
+                await close_stopped_pause(self.graph_gateway, self._target, thread_id)
+            else:
+                await close_parked_checkpoint(
+                    self.graph_gateway, self._target, thread_id, reason=reason
+                )
         except Exception:
             # The close has logged why.
             logger.debug(
@@ -936,6 +941,7 @@ class InboundConsumer:
                         thread_id,
                         "rejected" if outcome.rejected else "unanswered",
                         declined=outcome.rejected and not stopped,
+                        stopped=stopped,
                     )
                     return None
 

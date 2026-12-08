@@ -19,6 +19,7 @@ from EvoScientist.backends import (
     REJECT_WAIT_SECONDS,
     abandoned_tool_messages,
     close_parked_checkpoint,
+    close_stopped_pause,
 )
 from EvoScientist.gateway import GraphTarget, RunRequest
 from EvoScientist.gateway.server import (
@@ -647,6 +648,44 @@ async def test_the_busy_callback_is_not_run_without_a_wait(
     assert [timeout for _tid, timeout in gateway.idle_waits] == expected_waits
 
 
+@pytest.mark.parametrize(
+    ("idle", "cancel_error", "warnings"),
+    [
+        pytest.param(True, None, 0, id="idle"),
+        pytest.param(False, None, 0, id="busy"),
+        pytest.param(False, RuntimeError("server down"), 1, id="cancel-fails"),
+    ],
+)
+async def test_close_stopped_pause_cancels_only_a_busy_thread(
+    caplog, idle, cancel_error, warnings
+):
+    agent = FakeCheckpointAgent(
+        next=BEFORE_TOOLS,
+        values={"messages": [_ai(_call("c1", "execute", command="ls"))]},
+    )
+    gateway = FakeGraphGateway(checkpoint=agent)
+    gateway.idle = idle
+    if cancel_error is not None:
+
+        async def _failing_cancel(_target, thread_id):
+            gateway.cancelled.append(thread_id)
+            raise cancel_error
+
+        gateway.cancel = _failing_cancel
+
+    with caplog.at_level(logging.WARNING, logger="EvoScientist"):
+        await close_stopped_pause(gateway, GraphTarget(), "t1")
+
+    assert [timeout for _tid, timeout in gateway.idle_waits] == [0]
+    assert len(caplog.records) == warnings
+    if idle:
+        assert close_result(_written(agent)["c1"]) == ("asked", "rejected", True)
+        assert gateway.cancelled == []
+    else:
+        assert agent.updates == []
+        assert gateway.cancelled == ["t1"]
+
+
 def _running_threads(threads_cls, state: dict):
     """Server threads with one run in flight on ``t-srv``."""
     stream = FakeLangGraphThreadStream("t-srv")
@@ -659,8 +698,34 @@ def _running_threads(threads_cls, state: dict):
     )
 
 
-async def test_cancel_stops_the_runs_waits_and_closes_the_pause(instant_idle_polls):
-    threads = _running_threads(_busy_for(2), _parked_server_state())
+# ``cancel``'s deadline when a test shortens it.
+_SHORT_CANCEL_SECONDS = 0.5
+
+
+class _SlowWrites(_ParkedServerThreads):
+    """Each state write takes longer than ``cancel``'s shortened deadline."""
+
+    async def update_state(self, thread_id, values, *, as_node=None):
+        await asyncio.sleep(_SHORT_CANCEL_SECONDS + 0.1)
+        return await super().update_state(thread_id, values, as_node=as_node)
+
+
+@pytest.mark.parametrize(
+    "writes",
+    [
+        pytest.param(_ParkedServerThreads, id="quick-close"),
+        # The close runs after the deadline: a slow one is not cut part way.
+        pytest.param(_SlowWrites, id="close-past-the-deadline"),
+    ],
+)
+async def test_cancel_stops_the_runs_waits_and_closes_the_pause(
+    instant_idle_polls, monkeypatch, writes
+):
+    if writes is _SlowWrites:
+        monkeypatch.setattr(
+            "EvoScientist.gateway.server._CANCEL_SECONDS", _SHORT_CANCEL_SECONDS
+        )
+    threads = _running_threads(_busy_for(2, base=writes), _parked_server_state())
     gateway = _server_gateway(threads)
 
     await gateway.cancel(GraphTarget(), "t-srv")

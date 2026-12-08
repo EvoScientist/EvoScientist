@@ -2100,11 +2100,13 @@ def run_textual_interactive(
                 """Close the pause the turn ends at; mark what still runs rejected.
 
                 A stopped turn does not wait for a paused run that is still
-                busy; the next message that finds the thread idle closes it.
+                busy: this turn's stop cancels its runs, while on quit the
+                next message that finds the thread idle closes it.
                 A decline waits for the other tasks of the step; a stop during
-                that wait (Ctrl+C) cancels them. A chat's ``/stop`` does not
-                reach the wait, nor does Ctrl+C for a channel turn (its own
-                stop scope), so a channel turn is told without the stop hint.
+                that wait (Ctrl+C) cancels them. A channel turn waits only the
+                short time: neither a chat's ``/stop`` nor Ctrl+C ends its
+                wait, so it is told without the stop hint; a ``/stop`` made
+                during it cancels them when the wait gives up.
                 """
                 from ..backends import (
                     REJECT_WAIT_GAVE_UP_NOTICE,
@@ -2112,6 +2114,7 @@ def run_textual_interactive(
                     REJECT_WAIT_NOTICE_NO_STOP,
                     REJECT_WAIT_SECONDS,
                     close_parked_checkpoint,
+                    stop_thread_runs,
                 )
 
                 _tid = thread_id_override or self._conversation_tid
@@ -2142,8 +2145,14 @@ def run_textual_interactive(
                         _target,
                         _tid,
                         reason=reason,
+                        # A channel turn holds the app's message loop, where
+                        # nothing can stop the wait: it keeps the short one.
                         wait_seconds=(
-                            0 if stopped else REJECT_WAIT_SECONDS if declined else None
+                            0
+                            if stopped
+                            else REJECT_WAIT_SECONDS
+                            if declined and not _channel_turn
+                            else None
                         ),
                         on_busy=_show_wait_notice if declined else None,
                     )
@@ -2152,17 +2161,19 @@ def run_textual_interactive(
                     # default scope) cancels the other tasks; on quit the pause
                     # is left for the next message.
                     if declined and is_stream_cancel_requested(cancel_scope):
-                        try:
-                            await graph_gateway.cancel(_target, _tid)
-                        except Exception:
-                            _channel_logger.warning(
-                                "Could not stop the runs on thread %s",
-                                _tid,
-                                exc_info=True,
-                            )
+                        await stop_thread_runs(graph_gateway, _target, _tid)
                     raise
                 except Exception as exc:
-                    if declined and isinstance(exc, ThreadBusyError):
+                    busy = isinstance(exc, ThreadBusyError)
+                    # Read at the failure, not from *stopped*: quit sets no
+                    # stop, and a chat's /stop may land after the close began.
+                    if (
+                        busy
+                        and reason == "rejected"
+                        and is_stream_cancel_requested(cancel_scope)
+                    ):
+                        await stop_thread_runs(graph_gateway, _target, _tid)
+                    elif declined and busy:
                         _tell_wait(
                             REJECT_WAIT_GAVE_UP_NOTICE, REJECT_WAIT_GAVE_UP_NOTICE
                         )

@@ -2121,15 +2121,14 @@ def _run_streaming(
         """End a stopped turn that leaves an approval open.
 
         Such a stop is a refusal, as Ctrl+C on the prompt is: the next message must not land on it.
-        The close does not wait for the paused run: the Rich CLI gives a stopped turn only a few
-        seconds to unwind, and a pause it leaves open is closed when the next message finds the
-        thread idle.
+        The close does not wait for the paused run: when another task of the step is still
+        running, the thread's runs are cancelled and the pause is closed as stopped.
         """
-        _close_parked_turn("rejected", wait_seconds=0)
+        _close_parked_turn("rejected", stopped=True)
         return _stopped_response()
 
     def _close_parked_turn(
-        reason: "ParkedCloseReason", *, wait_seconds: float | None = None
+        reason: "ParkedCloseReason", *, stopped: bool = False
     ) -> str:
         """End the turn at a pause that will not be answered.
 
@@ -2138,9 +2137,10 @@ def _run_streaming(
         partial response gathered so far. At the round limit (issue #469) a
         notice is printed, and channel callers (``hitl_outcome_fn``) also get
         it in the returned text, because the console line never reaches them.
-        A decline (``"rejected"`` with no *wait_seconds*) waits for the other
-        tasks of the step; its notices go to the console and to the chat of
-        a channel turn as they happen. A stop during the wait cancels them.
+        A decline (``"rejected"``, not *stopped*) waits for the other
+        tasks of the step, a channel turn only the short time; its notices go
+        to the console and to the chat of a channel turn as they happen. A
+        stop during the wait cancels them.
         """
         # Stops made before the close begins must not cancel it; only a stop
         # made while it runs does.
@@ -2169,9 +2169,12 @@ def _run_streaming(
         )
         from ..gateway.types import ThreadBusyError
 
-        declined = reason == "rejected" and wait_seconds is None
-        if declined:
-            wait_seconds = REJECT_WAIT_SECONDS
+        declined = reason == "rejected" and not stopped
+        # A channel turn runs on a loop that serves every chat one message at
+        # a time: it keeps the short wait.
+        wait_seconds = (
+            REJECT_WAIT_SECONDS if declined and hitl_outcome_fn is None else None
+        )
         target = _graph_target_for_local_agent(agent, metadata)
 
         def _tell_wait(notice: str) -> None:
@@ -2185,8 +2188,11 @@ def _run_streaming(
             _tell_wait(REJECT_WAIT_NOTICE)
 
         async def _run_close() -> None:
-            from ..backends import close_parked_checkpoint
+            from ..backends import close_parked_checkpoint, close_stopped_pause
 
+            if stopped:
+                await close_stopped_pause(gateway, target, thread_id)
+                return
             await close_parked_checkpoint(
                 gateway,
                 target,
@@ -2212,14 +2218,9 @@ def _run_streaming(
                 raise
             _stopped_response()
             if declined:
-                try:
-                    runtime.run_sync(lambda: gateway.cancel(target, thread_id))
-                except Exception:
-                    _logger.warning(
-                        "Could not stop the runs on thread %s",
-                        thread_id,
-                        exc_info=True,
-                    )
+                from ..backends import stop_thread_runs
+
+                runtime.run_sync(lambda: stop_thread_runs(gateway, target, thread_id))
         except Exception as exc:
             if declined and isinstance(exc, ThreadBusyError):
                 _tell_wait(REJECT_WAIT_GAVE_UP_NOTICE)

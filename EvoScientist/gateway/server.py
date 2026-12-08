@@ -64,9 +64,10 @@ _IDLE_POLL_SECONDS = 0.5
 # enough for a stop that is still landing (``cancel_many`` does not wait).
 _MESSAGE_WAIT_SECONDS = 5.0
 _BUSY_THREAD_NOTICE = "Waiting for the task still running on this thread."
-# The whole of ``cancel``: inside the 5 s the Rich CLI gives a stopped turn
-# to settle (``STREAM_CANCEL_SETTLE_TIMEOUT``).
-_CANCEL_SECONDS = 4.0
+# How long ``cancel`` waits for the runs to stop. Its close runs after this
+# deadline, and both must fit in the 5 s the Rich CLI gives a stopped turn to
+# settle (``STREAM_CANCEL_SETTLE_TIMEOUT``): the rest is the close's margin.
+_CANCEL_SECONDS = 3.0
 _REPLAY_QUIET_SECONDS = 2.0
 _REPLAY_FIRST_EVENT_SECONDS = 5.0
 _REPLAY_MAX_SECONDS = 30.0
@@ -1333,11 +1334,6 @@ class LangGraphServerGateway:
                     target, thread_id, timeout=_CANCEL_SECONDS
                 ):
                     raise TimeoutError
-                # Also closes calls a run cut mid-step left without a result;
-                # a clean thread gets no writes.
-                await close_parked_checkpoint(
-                    self, target, thread_id, reason="stopped", wait_seconds=0
-                )
         except TimeoutError:
             # The next message closes what is left once the thread is idle.
             logger.warning(
@@ -1346,6 +1342,14 @@ class LangGraphServerGateway:
                 thread_id,
                 _CANCEL_SECONDS,
             )
+            return
+        # Outside the deadline: on an idle thread the close is a few state
+        # writes, and a close cut part way leaves calls with no result. It
+        # also closes calls a run cut mid-step left; a clean thread gets no
+        # writes.
+        await close_parked_checkpoint(
+            self, target, thread_id, reason="stopped", wait_seconds=0
+        )
 
     async def _find_run_for_request(
         self, thread_id: str, request_id: str
