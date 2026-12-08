@@ -821,8 +821,13 @@ class TestV3ProtocolStreaming:
         results = [e for e in events if e.get("type") == "tool_result"]
         assert [r["success"] for r in results] == [False, True]
 
-    async def test_a_long_result_keeps_its_end(self):
-        """A long command output is cut in the middle, so its exit status stays."""
+    @pytest.mark.parametrize(
+        ("namespace", "result_type"),
+        [((), "tool_result"), (("task", "abc"), "subagent_tool_result")],
+        ids=["main agent", "sub-agent"],
+    )
+    async def test_a_long_result_is_sent_whole(self, namespace, result_type):
+        """Events carry the whole output; renderers shorten it."""
         content = (
             "\n".join(f"collected line {i}" for i in range(400))
             + "\n[Command failed with exit code 1]"
@@ -834,15 +839,17 @@ class TestV3ProtocolStreaming:
             artifact={"exit_code": 1, "truncated": False},
         )
         agent = FakeV3Agent(
-            [tool_started("execute", {"command": "pytest"}), tool_finished(output)]
+            [
+                tool_started("execute", {"command": "pytest"}, namespace=namespace),
+                tool_finished(output, namespace=namespace),
+            ],
+            subagents=[FakeSubagent(namespace, "research-agent")] if namespace else [],
         )
         events = await collect_events(agent)
-        result = next(e for e in events if e.get("type") == "tool_result")
-        assert result["content"].startswith("collected line 0\n")
-        assert "... (truncated) ..." in result["content"]
-        assert result["content"].endswith("[Command failed with exit code 1]")
+        result = next(e for e in events if e.get("type") == result_type)
+        assert result["content"] == content
 
-    async def test_a_long_tool_error_keeps_its_end(self):
+    async def test_a_long_tool_error_is_sent_whole(self):
         message = "boom " * 1000 + "the last words"
         agent = FakeV3Agent(
             [
@@ -860,8 +867,7 @@ class TestV3ProtocolStreaming:
         events = await collect_events(agent)
         result = next(e for e in events if e.get("type") == "tool_result")
         assert result["success"] is False
-        assert len(result["content"]) < 2100
-        assert result["content"].endswith("the last words")
+        assert result["content"] == message
 
     async def test_a_write_todos_result_is_judged_by_its_status(self):
         """Its result echoes the todos, which may name an error."""
@@ -977,6 +983,83 @@ class TestV3ProtocolStreaming:
             "id": "call_probe_1",
         }
         assert done["content"] == "final answer"
+
+    @pytest.mark.filterwarnings(
+        "ignore:The v3 streaming protocol on Pregel is experimental"
+    )
+    async def test_a_result_deepagents_evicts_is_sent_whole(self):
+        """deepagents moves a result over its token limit out of the model's
+        context after the tool returns; the event still carries all of it."""
+        whole = "".join(f"row {i:06d}\n" for i in range(12_000))  # ~132 KB
+
+        @tool
+        def dump() -> str:
+            """Return a large deterministic result."""
+            return whole
+
+        model = _ToolCallingFakeModel(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "dump", "args": {}, "id": "call_dump"}],
+                ),
+                AIMessage(content="final answer"),
+            ]
+        )
+        agent = create_deep_agent(
+            model=model,
+            tools=[dump],
+            system_prompt="Use tools when requested.",
+            checkpointer=InMemorySaver(),
+        )
+
+        events = [
+            event
+            async for event in stream_agent_events(agent, "dump", "evicted-result")
+        ]
+
+        result = next(e for e in events if e.get("type") == "tool_result")
+        assert result["content"] == whole
+        state = await agent.aget_state(
+            {"configurable": {"thread_id": "evicted-result"}}
+        )
+        (stored,) = [m for m in state.values["messages"] if m.type == "tool"]
+        assert stored.content != whole  # the model got the eviction notice
+
+    @pytest.mark.filterwarnings(
+        "ignore:The v3 streaming protocol on Pregel is experimental"
+    )
+    async def test_a_read_audio_file_is_named_not_sent_as_base64(self, tmp_path):
+        """read_file on a binary file that is not an image sends a short line."""
+        (tmp_path / "note.wav").write_bytes(b"RIFF" + bytes(300_000))
+        model = _ToolCallingFakeModel(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "read_file",
+                            "args": {"file_path": "/note.wav"},
+                            "id": "call_wav",
+                        }
+                    ],
+                ),
+                AIMessage(content="final answer"),
+            ]
+        )
+        agent = create_deep_agent(
+            model=model,
+            backend=CustomSandboxBackend(root_dir=str(tmp_path), virtual_mode=True),
+            system_prompt="Use tools when requested.",
+        )
+
+        events = [
+            event async for event in stream_agent_events(agent, "read", "read-audio")
+        ]
+
+        result = next(e for e in events if e["type"] == "tool_result")
+        assert result["content"].startswith("[OK] File read: /note.wav (audio/")
+        assert len(result["content"]) < 100
 
     @pytest.mark.filterwarnings(
         "ignore:The v3 streaming protocol on Pregel is experimental"

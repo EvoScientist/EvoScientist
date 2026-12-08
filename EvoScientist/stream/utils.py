@@ -140,7 +140,7 @@ def failure_summary(name: str, content: str) -> str:
             kind = errors[-1].group(1)
             message = html.unescape(errors[-1].group(2)).strip()
             return f"{kind}: {message.splitlines()[0]}" if message else kind
-        # The error's opening tag can fall in the part a long result loses.
+        # An error tag without a type still ends the result.
         return "error" if lines[-1].endswith("</error>") else first
     # deepagents appends the real status line after the command's own output.
     status = next(
