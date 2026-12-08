@@ -1029,6 +1029,41 @@ class TestV3ProtocolStreaming:
     @pytest.mark.filterwarnings(
         "ignore:The v3 streaming protocol on Pregel is experimental"
     )
+    async def test_a_read_audio_file_is_named_not_sent_as_base64(self, tmp_path):
+        """read_file on a binary file that is not an image sends a short line."""
+        (tmp_path / "note.wav").write_bytes(b"RIFF" + bytes(300_000))
+        model = _ToolCallingFakeModel(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "read_file",
+                            "args": {"file_path": "/note.wav"},
+                            "id": "call_wav",
+                        }
+                    ],
+                ),
+                AIMessage(content="final answer"),
+            ]
+        )
+        agent = create_deep_agent(
+            model=model,
+            backend=CustomSandboxBackend(root_dir=str(tmp_path), virtual_mode=True),
+            system_prompt="Use tools when requested.",
+        )
+
+        events = [
+            event async for event in stream_agent_events(agent, "read", "read-audio")
+        ]
+
+        result = next(e for e in events if e["type"] == "tool_result")
+        assert result["content"].startswith("[OK] File read: /note.wav (audio/")
+        assert len(result["content"]) < 100
+
+    @pytest.mark.filterwarnings(
+        "ignore:The v3 streaming protocol on Pregel is experimental"
+    )
     async def test_live_execute_exit_code_reaches_the_tool_result(self, tmp_path):
         """A real ``execute`` that exits non-zero is a failed tool result."""
         model = _ToolCallingFakeModel(

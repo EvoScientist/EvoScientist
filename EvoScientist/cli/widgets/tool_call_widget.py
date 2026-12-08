@@ -74,6 +74,7 @@ class ToolCallWidget(Vertical):
         self._created_at: float = time.time()
         self._status = "running"
         self._result_content = ""
+        self._failure_line = ""
         self._diff_markup: str | None = None  # cached full diff for toggle
         self._frame = 0
         self._elapsed = 0.0
@@ -152,7 +153,7 @@ class ToolCallWidget(Vertical):
         if not self._result_content:
             return "done"
         if self._status == "error":
-            line = failure_summary(self._tool_name, self._result_content)
+            line = self._failure_line
         else:
             line = self._result_content.strip().split("\n")[0]
         if len(line) > 60:
@@ -168,7 +169,11 @@ class ToolCallWidget(Vertical):
     def set_success(self, content: str) -> None:
         """Mark tool call as successfully completed."""
         self._status = "success"
-        self._result_content = content
+        self._result_content = cut_middle(
+            content.strip(),
+            DisplayLimits.TOOL_RESULT_MAX,
+            DisplayLimits.TOOL_RESULT_TAIL,
+        )
         self._stop_timer()
         with self.app.batch_update():
             self._render_header()
@@ -203,7 +208,13 @@ class ToolCallWidget(Vertical):
     def set_error(self, content: str) -> None:
         """Mark tool call as failed."""
         self._status = "error"
-        self._result_content = content
+        # Read before the cut: a long error's opening tag can fall in the middle.
+        self._failure_line = failure_summary(self._tool_name, content)
+        self._result_content = cut_middle(
+            content.strip(),
+            DisplayLimits.TOOL_RESULT_MAX,
+            DisplayLimits.TOOL_RESULT_TAIL,
+        )
         self._stop_timer()
         with self.app.batch_update():
             self._render_header()
@@ -243,7 +254,8 @@ class ToolCallWidget(Vertical):
             # Short output is shown in full; a long one collapses, failed or not.
             self._collapsed = False
             style = "red dim" if self._status == "error" else "dim"
-            output_w.update(Text(self._shown_result(), style=style))
+            content = self._result_content.strip()
+            output_w.update(Text(content, style=style))
             output_w.add_class("--visible")
         else:
             # Collapsed — show hint, click to expand
@@ -280,23 +292,15 @@ class ToolCallWidget(Vertical):
         if self._collapsed:
             # Expand
             self._collapsed = False
+            content = self._result_content.strip()
             style = "red dim" if self._status == "error" else "dim"
-            output_w.update(Text(self._shown_result(), style=style))
+            output_w.update(Text(content, style=style))
         else:
             # Collapse back
             self._collapsed = True
             output_w.update(
                 Text("  [click to expand output]", style="dim italic"),
             )
-
-    def _shown_result(self) -> str:
-        """The result as shown: a long one keeps its start and end, where a
-        command reports how it ended."""
-        return cut_middle(
-            self._result_content.strip(),
-            DisplayLimits.TOOL_RESULT_MAX,
-            DisplayLimits.TOOL_RESULT_TAIL,
-        )
 
     def _stop_timer(self) -> None:
         if self._timer_handle is not None:

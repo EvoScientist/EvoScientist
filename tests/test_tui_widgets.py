@@ -326,25 +326,28 @@ class TestToolCallWidget(unittest.TestCase):
 
     def test_a_long_result_collapses_and_expands_keeping_its_end(self):
         """A long result collapses, failed or not, and expands cut in the
-        middle, so a command's exit status stays in view."""
+        middle, so a command's exit status stays in view; the widget keeps
+        only what it shows."""
+        from unittest.mock import PropertyMock, patch
+
         from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
 
         raw = (
             "\n".join(f"collected line {i}" for i in range(300))
             + "\n[Command failed with exit code 1]"
         )
-        for status in ("error", "success"):
+        for finish in ("set_error", "set_success"):
             w = ToolCallWidget("execute", {})
-            w._result_content = raw
-            w._status = status
             output = self._fake_output(w)
-            w._render_output()
+            with patch.object(ToolCallWidget, "app", new_callable=PropertyMock):
+                getattr(w, finish)(raw)
             assert output.updated.plain == "  [click to expand output]"
             w.on_click(None)
             shown = output.updated.plain
             assert shown.startswith("collected line 0")
             assert shown.endswith("[Command failed with exit code 1]")
             assert len(shown) < len(raw)
+            assert w._result_content.strip() == shown
 
     def test_a_short_failure_is_shown_in_full(self):
         from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
@@ -357,17 +360,34 @@ class TestToolCallWidget(unittest.TestCase):
         assert output.updated.plain == "Command blocked: contains '..' path traversal."
 
     def test_a_failure_summary_says_why_without_guessing(self):
+        """The reason is read from the whole result, before the widget cuts it."""
+        from unittest.mock import PropertyMock, patch
+
         from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
 
-        w = ToolCallWidget("execute", {})
-        w._result_content = (
-            "Collecting foo\n[stderr] ERROR: No matching distribution found for foo"
-            "\n\nExit code: 1\n[Command failed with exit code 1]"
-        )
-        w._status = "error"
-        assert w._result_summary() == "[Command failed with exit code 1]"
-        w._status = "success"
-        assert w._result_summary() == "Collecting foo"
+        cases = {
+            "command": (
+                "execute",
+                "Collecting foo\n[stderr] ERROR: No matching distribution found"
+                "\n\nExit code: 1\n[Command failed with exit code 1]",
+                "[Command failed with exit code 1]",
+            ),
+            "long interpreter error": (
+                "code_interpreter",
+                "printed\n" * 300
+                + '<error type="TypeError">Cannot read x\n'
+                + "    at frame\n" * 100
+                + "</error>",
+                "TypeError: Cannot read x",
+            ),
+        }
+        for case, (tool, result, summary) in cases.items():
+            with self.subTest(case):
+                w = ToolCallWidget(tool, {})
+                self._fake_output(w)
+                with patch.object(ToolCallWidget, "app", new_callable=PropertyMock):
+                    w.set_error(result)
+                assert w._result_summary() == summary
 
     def test_result_summary_empty(self):
         from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
