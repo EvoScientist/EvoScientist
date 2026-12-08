@@ -191,7 +191,8 @@ async def _poll_until(app, condition, *, seconds: float = 10.0) -> None:
 
 async def test_notification_consuming_flag_prevents_reentry(monkeypatch, workspace):
     """A poll that lands before the scheduled consumer runs schedules no second
-    one, and the flag clears even when the consume raises."""
+    one. The consumer is replaced because the real one re-checks ``_busy``,
+    which hides a second consumer whenever the first has already taken the app."""
     runs = _Runs()
     runs.free = True
     app = await _app(monkeypatch, workspace)
@@ -212,13 +213,34 @@ async def test_notification_consuming_flag_prevents_reentry(monkeypatch, workspa
         await pilot.pause()
         assert consumers == [True]
 
-        del app._consume_notifications_tui
-        app._notification_consuming = False
-        failed = AsyncMock(side_effect=RuntimeError("boom"))
-        monkeypatch.setattr(tui_mod, "consume_notifications", failed)
-        app._poll_channel_queue()
-        await _until(lambda: failed.await_count == 1)
-        await _until(lambda: not app._notification_consuming)
+
+async def test_a_failed_notifier_does_not_block_later_notices(monkeypatch, workspace):
+    """A notifier whose consume raises leaves the next poll free to deliver."""
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+
+    async def _fail_first(*args, **kwargs):
+        if consume.await_count == 1:
+            raise RuntimeError("boom")
+        await async_notifier.consume_notifications(*args, **kwargs)
+
+    consume = AsyncMock(side_effect=_fail_first)
+    monkeypatch.setattr(tui_mod, "consume_notifications", consume)
+    runs = _Runs()
+    runs.free = True
+    app = await _app(monkeypatch, workspace)
+    async with app.run_test(size=(100, 40)) as pilot:
+        try:
+            await pilot.pause()
+            _wire(app, workspace, runs)
+            _notification(app, "task-1")
+            app._poll_channel_queue()
+            await _until(lambda: consume.await_count == 1)
+            _notification(app, "task-2")
+            await _poll_until(app, lambda: runs.started == [NOTICE])
+            await _poll_until(app, lambda: _idle(app, runs))
+            assert runs.started == [NOTICE]
+        finally:
+            runs.finish_all()
 
 
 @pytest.mark.parametrize("first_load", ["failed", "cancelled", "succeeded"])
