@@ -70,7 +70,7 @@ def test_scan_leaves_history_from_before_the_change_unstamped():
 
 
 def test_scan_skips_a_message_without_an_id():
-    assert stamp_new_messages([HumanMessage("no id")]) is None
+    assert stamp_new_messages([HumanMessage("no id", id=None)]) is None
 
 
 def test_scan_never_mutates_the_state_message():

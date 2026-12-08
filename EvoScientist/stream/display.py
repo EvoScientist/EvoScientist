@@ -2121,11 +2121,16 @@ def _run_streaming(
         """End a stopped turn that leaves an approval open.
 
         Such a stop is a refusal, as Ctrl+C on the prompt is: the next message must not land on it.
+        The close does not wait for the paused run: the Rich CLI gives a stopped turn only a few
+        seconds to unwind, and a pause it leaves open is closed when the next message finds the
+        thread idle.
         """
-        _close_parked_turn("rejected")
+        _close_parked_turn("rejected", wait_seconds=0)
         return _stopped_response()
 
-    def _close_parked_turn(reason: "ParkedCloseReason") -> str:
+    def _close_parked_turn(
+        reason: "ParkedCloseReason", *, wait_seconds: float | None = None
+    ) -> str:
         """End the turn at a pause that will not be answered.
 
         Closes the parked interrupt without resuming the agent (a rejecting
@@ -2163,6 +2168,7 @@ def _run_streaming(
                 _graph_target_for_local_agent(agent, metadata),
                 thread_id,
                 reason=reason,
+                wait_seconds=wait_seconds,
             )
 
         close_handle: RuntimeHandle[None] | None = None

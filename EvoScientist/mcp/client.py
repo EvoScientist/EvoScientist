@@ -895,9 +895,12 @@ def load_mcp_config() -> dict[str, Any]:
     return _interpolate_value(data)
 
 
-def _is_path_key(key: str) -> bool:
-    """True when ``key`` names the PATH variable on this OS."""
-    return key.upper() == "PATH" if os.name == "nt" else key == "PATH"
+_WINDOWS = os.name == "nt"
+
+
+def _is_env_key(key: str, name: str) -> bool:
+    """True when ``key`` names the variable ``name`` on this OS."""
+    return key.upper() == name.upper() if _WINDOWS else key == name
 
 
 def _server_path(server: dict[str, Any]) -> str | None:
@@ -907,7 +910,7 @@ def _server_path(server: dict[str, Any]) -> str | None:
     if not isinstance(env, dict):
         return None
     for key, value in env.items():
-        if isinstance(key, str) and isinstance(value, str) and _is_path_key(key):
+        if isinstance(key, str) and isinstance(value, str) and _is_env_key(key, "PATH"):
             return value
     return None
 
@@ -1031,10 +1034,13 @@ def _node_server_env(command: str, env: dict[Any, Any]) -> dict[str, str]:
     set ``PATH`` in ``mcp.yaml``), the user's npm network settings, the
     npmmirror registry under ``mirror: cn`` (unless the user set a registry)
     and, for our private Node, the system-certificate and proxy switches for
-    Node's own requests. ``env`` is what the server gets so far, its
-    ``mcp.yaml`` env included, which still wins over all of it. Only its string
-    keys and values are read: a key with no value in ``mcp.yaml`` loads as
-    None, and fails that server alone.
+    Node's own requests. On Windows ``cmd.exe`` otherwise searches the current
+    directory before ``PATH``, so Node servers also get
+    ``NoDefaultCurrentDirectoryInExePath`` unless their ``mcp.yaml`` env sets it.
+    ``env`` is what the server gets so far, its ``mcp.yaml`` env included,
+    which still wins over all of it. Only its string keys and values are read:
+    a key with no value in ``mcp.yaml`` loads as None, and fails that server
+    alone.
     """
     from ..setup._install import clean_path
     from ..setup.node import (
@@ -1046,7 +1052,11 @@ def _node_server_env(command: str, env: dict[Any, Any]) -> dict[str, str]:
 
     env = {k: v for k, v in env.items() if isinstance(k, str) and isinstance(v, str)}
     extra = npm_network_env(os.environ)
-    if not any(_is_path_key(k) for k in env):
+    if _WINDOWS and not any(
+        _is_env_key(k, "NoDefaultCurrentDirectoryInExePath") for k in env
+    ):
+        extra["NoDefaultCurrentDirectoryInExePath"] = "1"
+    if not any(_is_env_key(k, "PATH") for k in env):
         extra["PATH"] = clean_path()
     # An unresolved command (no npx found) has no folder to read npm from; a
     # bare name would make the lookup try the current directory. npm reads the

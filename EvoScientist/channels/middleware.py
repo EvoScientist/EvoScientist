@@ -5,7 +5,7 @@ They extract logic that was previously baked into the Channel base class,
 making it reusable across both legacy and plugin-based channels.
 
 Also contains the supporting data structures (DedupCache, GroupHistoryBuffer,
-TypingManager, PairingManager) that were previously in separate files.
+TypingManager) that were previously in separate files.
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
-import random
 import time
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
@@ -243,96 +242,6 @@ class TypingManager:
     def active_chats(self) -> list[str]:
         """Return chat_ids with active typing loops."""
         return list(self._tasks)
-
-
-# ── Pairing manager ─────────────────────────────────────────────────
-
-
-@dataclass
-class PairingRequest:
-    sender_id: str
-    channel: str
-    code: str
-    created_at: float
-    approved: bool = False
-
-
-class PairingManager:
-    """Manages DM pairing codes for channel access control."""
-
-    CODE_EXPIRY = 3600  # 1 hour
-    MAX_PENDING = 50  # max pending requests
-
-    def __init__(self):
-        self._pending: dict[str, PairingRequest] = {}  # code -> request
-        self._approved: set[str] = set()  # "channel:sender_id" keys
-
-    def is_approved(self, channel: str, sender_id: str) -> bool:
-        """Check if sender is already approved."""
-        return f"{channel}:{sender_id}" in self._approved
-
-    def request_pairing(self, channel: str, sender_id: str) -> str:
-        """Generate a pairing code for a new sender. Returns the code."""
-        # Check if already has pending request
-        for code, req in list(self._pending.items()):
-            if req.sender_id == sender_id and req.channel == channel:
-                if time.monotonic() - req.created_at < self.CODE_EXPIRY:
-                    return code  # return existing code
-                else:
-                    del self._pending[code]
-                    break
-
-        # Cleanup expired
-        self._cleanup_expired()
-
-        # Generate new code
-        code = f"{random.randint(100000, 999999)}"
-        while code in self._pending:
-            code = f"{random.randint(100000, 999999)}"
-
-        self._pending[code] = PairingRequest(
-            sender_id=sender_id,
-            channel=channel,
-            code=code,
-            created_at=time.monotonic(),
-        )
-        _logger.info(f"Pairing code {code} generated for {channel}:{sender_id}")
-        return code
-
-    def approve(self, code: str) -> tuple[bool, str]:
-        """Approve a pairing code. Returns (success, message)."""
-        req = self._pending.get(code)
-        if not req:
-            return False, f"Unknown code: {code}"
-        if time.monotonic() - req.created_at > self.CODE_EXPIRY:
-            del self._pending[code]
-            return False, f"Code {code} expired"
-
-        key = f"{req.channel}:{req.sender_id}"
-        self._approved.add(key)
-        del self._pending[code]
-        _logger.info(f"Approved pairing for {key}")
-        return True, f"Approved {req.sender_id} on {req.channel}"
-
-    def reject(self, code: str) -> tuple[bool, str]:
-        """Reject a pairing code."""
-        if code in self._pending:
-            del self._pending[code]
-            return True, f"Rejected code {code}"
-        return False, f"Unknown code: {code}"
-
-    def list_pending(self) -> list[PairingRequest]:
-        """List all pending (non-expired) requests."""
-        self._cleanup_expired()
-        return list(self._pending.values())
-
-    def _cleanup_expired(self):
-        now = time.monotonic()
-        expired = [
-            c for c, r in self._pending.items() if now - r.created_at > self.CODE_EXPIRY
-        ]
-        for c in expired:
-            del self._pending[c]
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -959,56 +868,3 @@ class GroupHistoryMiddleware(InboundMiddleware):
             )
         self._buffer.clear(raw.chat_id)
         return raw
-
-
-# ── Pairing ──────────────────────────────────────────────────────────
-
-
-class PairingMiddleware(InboundMiddleware):
-    """DM pairing flow management.
-
-    When dm_policy is "pairing", unapproved DM senders receive a
-    pairing code.  Approved senders pass through normally.
-    """
-
-    def __init__(
-        self,
-        channel_name: str,
-        send_response_fn: Callable[[str, str], Any] | None = None,
-        dm_policy: str = "allowlist",
-    ) -> None:
-        self._manager = PairingManager()
-        self._channel_name = channel_name
-        self._send_response_fn = send_response_fn
-        self._dm_policy = dm_policy
-        self._background_tasks: set[asyncio.Task] = set()
-
-    async def process_inbound(
-        self,
-        raw: RawIncoming,
-        context: dict[str, Any],
-    ) -> RawIncoming | None:
-        if raw.is_group:
-            return raw  # pairing only applies to DMs
-
-        if self._dm_policy != "pairing":
-            return raw
-
-        if self._manager.is_approved(self._channel_name, raw.sender_id):
-            return raw
-
-        # Request pairing
-        code = self._manager.request_pairing(self._channel_name, raw.sender_id)
-        if self._send_response_fn:
-            text = f"\U0001f510 Pairing required. Your code: {code}\nThis code expires in 1 hour."
-            task = asyncio.create_task(self._send_response_fn(raw.chat_id, text))
-            # Track the task to prevent GC and handle exceptions
-            self._background_tasks.add(task)
-            task.add_done_callback(self._background_tasks.discard)
-        _trace_context_event(
-            context,
-            "middleware_pairing_required",
-            sender_id=raw.sender_id,
-        )
-        _logger.info(f"Pairing required for {raw.sender_id}, code sent")
-        return None

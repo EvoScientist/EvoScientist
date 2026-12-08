@@ -2068,6 +2068,7 @@ async def test_langgraph_server_gateway_emits_state_interrupt_before_done():
             }
         },
         streams={"abc12345": stream},
+        paused_by_run=True,
     )
     gateway = LangGraphServerGateway(
         LangGraphServerThreadStore(
@@ -2275,7 +2276,9 @@ async def test_langgraph_server_gateway_names_a_subagent_in_server_order():
 
 
 def _resume_gateway(
-    *interrupt_ids: str, interrupts: list[dict[str, Any]] | None = None
+    *interrupt_ids: str,
+    interrupts: list[dict[str, Any]] | None = None,
+    paused_by_run: bool = False,
 ) -> tuple[LangGraphServerGateway, FakeLangGraphThreadStream]:
     """A gateway on a thread paused at *interrupt_ids*; *interrupts* is the replay."""
     stream = FakeLangGraphThreadStream("abc12345", events=[], interrupts=interrupts)
@@ -2283,6 +2286,7 @@ def _resume_gateway(
         threads=[{"thread_id": "abc12345", "metadata": {"graph_id": "EvoScientist"}}],
         states={"abc12345": paused_thread_state(*interrupt_ids)},
         streams={"abc12345": stream},
+        paused_by_run=paused_by_run,
     )
     gateway = LangGraphServerGateway(
         LangGraphServerThreadStore(client=FakeLangGraphClient(threads))
@@ -2369,7 +2373,7 @@ async def test_server_gateway_resume_carries_the_config_of_a_new_message_run():
     parked reaches the resumed run."""
     from langgraph.types import Command
 
-    gateway, stream = _resume_gateway("interrupt-1")
+    gateway, stream = _resume_gateway("interrupt-1", paused_by_run=True)
     live_cfg = SimpleNamespace(
         model="live-model",
         provider="live-provider",
@@ -3138,6 +3142,7 @@ async def test_langgraph_server_gateway_preserves_hitl_interrupt_after_run_failu
             }
         },
         streams={"abc12345": failing_stream},
+        paused_by_run=True,
     )
     client = FakeLangGraphClient(threads)
 
@@ -3335,6 +3340,7 @@ async def test_server_gateway_does_not_cancel_a_run_paused_at_an_interrupt(
         threads=[{"thread_id": "abc12345", "metadata": {"graph_id": "EvoScientist"}}],
         states={"abc12345": state},
         streams={"abc12345": stream},
+        paused_by_run=not resume,
     )
     client = FakeLangGraphClient(threads)
     gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
