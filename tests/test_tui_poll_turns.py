@@ -189,29 +189,34 @@ async def _poll_until(app, condition, *, seconds: float = 10.0) -> None:
     raise AssertionError("the expected point was never reached")
 
 
-async def test_notification_consuming_flag_prevents_reentry(monkeypatch, workspace):
-    """A poll that lands before the scheduled consumer runs schedules no second
-    one. The consumer is replaced because the real one re-checks ``_busy``,
-    which hides a second consumer whenever the first has already taken the app."""
+async def test_polls_while_a_notifier_runs_start_no_second_one(monkeypatch, workspace):
+    """A poll that lands while a notifier is still consuming starts no second
+    consumer. The consume call blocks, so the app stays free and the notice
+    stays queued for the second poll. The blocked consumer holds the message
+    pump, so anything that poll scheduled runs only after the release."""
+    release = asyncio.Event()
+    calls: list[str] = []
+
+    async def _blocking_consume(**kwargs):
+        calls.append(kwargs["current_thread_id"])
+        await release.wait()
+
+    monkeypatch.setattr(tui_mod, "consume_notifications", _blocking_consume)
     runs = _Runs()
     runs.free = True
     app = await _app(monkeypatch, workspace)
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
         _wire(app, workspace, runs)
-        consumers: list[bool] = []
-
-        async def _counting_consumer() -> None:
-            consumers.append(app._notification_consuming)
-
-        app._consume_notifications_tui = _counting_consumer
         _notification(app, "task-1")
         app._poll_channel_queue()
-        app._poll_channel_queue()
-        await _until(lambda: consumers)
+        try:
+            await _until(lambda: calls)
+            app._poll_channel_queue()
+        finally:
+            release.set()
         await pilot.pause()
-        await pilot.pause()
-        assert consumers == [True]
+        assert len(calls) == 1
 
 
 async def test_a_failed_notifier_does_not_block_later_notices(monkeypatch, workspace):

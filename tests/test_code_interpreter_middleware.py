@@ -43,8 +43,10 @@ def test_ptc_allowlist_excludes_approval_gated_tools():
     """
     forbidden = set(HITL_INTERRUPT_ON) | {"write_file", "edit_file"}
     allowlist = create_code_interpreter_middleware()._ptc
-    assert allowlist
-    assert not forbidden & set(allowlist)
+    # Entries may be tool objects as well as names.
+    names = {getattr(entry, "name", entry) for entry in allowlist}
+    assert names
+    assert not forbidden & names
 
 
 def test_filter_tools_for_ptc_accepts_default_allowlist():

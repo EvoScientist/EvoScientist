@@ -86,7 +86,7 @@ class TestSummarizationState:
 
 
 def _render_group(group) -> str:
-    """Render a Rich Group to plain text for assertion checks."""
+    """Render a Rich renderable to text for assertion checks."""
     from io import StringIO
 
     from rich.console import Console
@@ -174,8 +174,9 @@ class TestSummarizationWidget:
         w = SummarizationWidget()
         w.append_text("partial")
         w.set_content("test content")
-        assert w._content == "test content"
-        assert w._is_active is False
+        rendered = _render_group(w.content)
+        assert "test content" in rendered
+        assert "partial" not in rendered
 
     def test_char_count_label_small(self):
         from EvoScientist.cli.widgets.summarization_widget import SummarizationWidget
@@ -197,8 +198,7 @@ class TestSummarizationWidget:
         w = SummarizationWidget()
         w.append_text("hello ")
         w.append_text("world")
-        assert w._content == "hello world"
-        assert w._is_active is True
+        assert "hello world" in _render_group(w.content)
 
     def test_finalize(self):
         from EvoScientist.cli.widgets.summarization_widget import SummarizationWidget
@@ -225,24 +225,17 @@ class TestSummarizationWidget:
 
         w = SummarizationWidget()
         w.append_text("streaming")
+        w.on_click(MagicMock())  # no toggling while it streams
+        w.set_content("first line\nsecond line")
+        assert "second line" not in _render_group(w.content)
         w.on_click(MagicMock())
-        assert w._collapsed is True  # no toggling while it streams
-        w.finalize()
+        assert "second line" in _render_group(w.content)
         w.on_click(MagicMock())
-        assert w._collapsed is False
-        w.on_click(MagicMock())
-        assert w._collapsed is True
+        assert "second line" not in _render_group(w.content)
 
 
 class TestCompactSummaryWidget:
     """CompactSummaryWidget (manual /compact result panel)."""
-
-    def test_init_collapsed(self):
-        from EvoScientist.cli.widgets.compact_summary_widget import CompactSummaryWidget
-
-        w = CompactSummaryWidget("summary content")
-        assert w._collapsed is True
-        assert w._content == "summary content"
 
     def test_char_count_label(self):
         from EvoScientist.cli.widgets.compact_summary_widget import CompactSummaryWidget
@@ -253,12 +246,12 @@ class TestCompactSummaryWidget:
     def test_toggle_collapsed(self):
         from EvoScientist.cli.widgets.compact_summary_widget import CompactSummaryWidget
 
-        w = CompactSummaryWidget("hello world")
-        assert w._collapsed is True
+        w = CompactSummaryWidget("first line\nsecond line")
+        assert "second line" not in _render_group(w.content)
         w.on_click(MagicMock())
-        assert w._collapsed is False
+        assert "second line" in _render_group(w.content)
         w.on_click(MagicMock())
-        assert w._collapsed is True
+        assert "second line" not in _render_group(w.content)
 
 
 # ---------------------------------------------------------------------------
