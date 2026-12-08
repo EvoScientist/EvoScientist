@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import operator
+import sys
 from typing import Annotated, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -46,42 +47,54 @@ def _build_graph(saver: PruningCheckpointer):
 def test_rich_cli_checkpointer_supports_cross_loop_reads(tmp_path):
     """Concurrent Rich CLI reads and a runtime-loop turn share one saver."""
 
-    async def reproduce() -> RuntimeError | None:
-        runtime = AsyncRuntime(thread_name="test-checkpointer-runtime")
-        runtime_failure: RuntimeError | None = None
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    runtime = AsyncRuntime(thread_name="test-checkpointer-runtime")
+    saver_context = PruningCheckpointer.from_conn_string_with_keep(
+        str(tmp_path / "sessions.db")
+    )
+    saver = None
+    runtime_failure: RuntimeError | None = None
+    try:
+        saver = loop.run_until_complete(saver_context.__aenter__())
+        loop.run_until_complete(saver.setup())
+        graph = _build_graph(saver)
+        gateway = LocalGraphGateway()
+        target = GraphTarget(local_graph=graph)
+        config = {"configurable": {"thread_id": "cross-loop"}}
+
+        # Contend the saver from the CLI loop before a turn uses it from
+        # AsyncRuntime, matching the idle readers in Rich CLI.
+        loop.run_until_complete(
+            asyncio.gather(
+                async_notifier.enqueue_completions_from_state(
+                    gateway, target, "cross-loop"
+                ),
+                async_notifier.enqueue_bg_process_completions_from_state(
+                    gateway, target, "cross-loop"
+                ),
+            )
+        )
+
         try:
-            async with PruningCheckpointer.from_conn_string_with_keep(
-                str(tmp_path / "sessions.db")
-            ) as saver:
-                await saver.setup()
-                graph = _build_graph(saver)
-                gateway = LocalGraphGateway()
-                target = GraphTarget(local_graph=graph)
-                config = {"configurable": {"thread_id": "cross-loop"}}
-
-                # Contend the saver from the CLI loop before a turn uses it
-                # from AsyncRuntime, matching the idle readers in Rich CLI.
-                await asyncio.gather(
-                    async_notifier.enqueue_completions_from_state(
-                        gateway, target, "cross-loop"
-                    ),
-                    async_notifier.enqueue_bg_process_completions_from_state(
-                        gateway, target, "cross-loop"
-                    ),
+            loop.run_until_complete(
+                asyncio.to_thread(
+                    runtime.run_sync,
+                    lambda: graph.ainvoke({"items": []}, config),
                 )
-
-                try:
-                    await asyncio.to_thread(
-                        runtime.run_sync,
-                        lambda: graph.ainvoke({"items": []}, config),
-                    )
-                except RuntimeError as exc:
-                    runtime_failure = exc
-        finally:
+            )
+        except RuntimeError as exc:
+            runtime_failure = exc
+    finally:
+        try:
             runtime.close()
-        return runtime_failure
-
-    runtime_failure = asyncio.run(reproduce())
+        finally:
+            try:
+                if saver is not None:
+                    loop.run_until_complete(saver_context.__aexit__(*sys.exc_info()))
+            finally:
+                loop.close()
+                asyncio.set_event_loop(None)
 
     assert runtime_failure is None, (
         f"cross-loop checkpointer access raised {runtime_failure!r}"
