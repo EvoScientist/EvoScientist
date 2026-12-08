@@ -24,9 +24,12 @@ WebUI / langgraph-dev checkpointer:
 """
 
 import asyncio
+import concurrent.futures
 import logging
 import sqlite3
+import threading
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator, MutableMapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -165,6 +168,73 @@ def generate_thread_id() -> str:
 _DEFAULT_KEEP_PER_NS = 1000
 
 
+class _CrossLoopAsyncLock:
+    """An async mutex that can be awaited from multiple event loops.
+
+    ``AsyncSqliteSaver`` shares one connection across callers and guards it
+    with ``asyncio.Lock``. Rich CLI reads run on the main loop while graph
+    turns run on ``AsyncRuntime``'s loop, so that lock can be contended from
+    a loop other than the one that first waited on it. The underlying
+    ``aiosqlite`` connection already queues operations on its worker thread;
+    this lock serializes those operations without binding to a loop.
+    """
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._locked = False
+        self._waiters: deque[concurrent.futures.Future[None]] = deque()
+
+    async def acquire(self) -> bool:
+        with self._guard:
+            if not self._locked:
+                self._locked = True
+                return True
+            waiter: concurrent.futures.Future[None] = concurrent.futures.Future()
+            self._waiters.append(waiter)
+
+        try:
+            await asyncio.wrap_future(waiter)
+        except asyncio.CancelledError:
+            with self._guard:
+                try:
+                    self._waiters.remove(waiter)
+                except ValueError:
+                    # A release handed ownership to this waiter just before
+                    # cancellation. Pass it on so the mutex stays available.
+                    if waiter.done() and not waiter.cancelled():
+                        self._wake_next_locked()
+                else:
+                    waiter.cancel()
+            raise
+        return True
+
+    def _wake_next_locked(self) -> None:
+        while self._waiters:
+            waiter = self._waiters.popleft()
+            try:
+                waiter.set_result(None)
+            except concurrent.futures.InvalidStateError:
+                continue
+            return
+        self._locked = False
+
+    def locked(self) -> bool:
+        with self._guard:
+            return self._locked
+
+    async def __aenter__(self) -> None:
+        await self.acquire()
+
+    async def __aexit__(self, exc_type, exc_value, traceback) -> None:
+        self.release()
+
+    def release(self) -> None:
+        with self._guard:
+            if not self._locked:
+                raise RuntimeError("Lock is not acquired")
+            self._wake_next_locked()
+
+
 class PruningCheckpointer(AsyncSqliteSaver):
     """``AsyncSqliteSaver`` that prunes stale checkpoints after every ``aput()``.
 
@@ -176,9 +246,9 @@ class PruningCheckpointer(AsyncSqliteSaver):
 
     Inherits from ``AsyncSqliteSaver`` (rather than wrapping it) so
     LangGraph's ``compile()`` ``isinstance(x, BaseCheckpointSaver)`` check
-    succeeds. All other behavior — ``aget_tuple``, ``alist``,
-    ``aput_writes``, ``adelete_thread``, ``setup``, the async context
-    manager protocol, the connection lock — is inherited unchanged.
+    succeeds. Checkpoint operations and context management are inherited;
+    the connection lock is replaced with a loop-neutral async mutex because
+    Rich CLI reads and graph turns use the same saver on different loops.
 
     HITL safety: pregel records pending writes (e.g. ``interrupt``) against
     the checkpoint id returned by the most recent ``aput()``, which is
@@ -196,6 +266,10 @@ class PruningCheckpointer(AsyncSqliteSaver):
         serde: Any = None,
     ) -> None:
         super().__init__(conn, serde=serde)
+        # The base saver uses this lock around every connection operation.
+        # ``aiosqlite`` supports calls from multiple loops, provided the
+        # connection is serialized by a loop-neutral mutex.
+        self.lock = cast(Any, _CrossLoopAsyncLock())
         self._keep_per_ns = max(0, int(keep_per_ns))
         # Outer lock guarantees ``super().aput()`` and ``_prune_after_put()``
         # are atomic *as a pair*. Without this, a concurrent ``aput()`` on a
@@ -204,7 +278,7 @@ class PruningCheckpointer(AsyncSqliteSaver):
         # of the top-N retention window (only matters when ``keep_per_ns``
         # is small or N parallel writers race; harmless otherwise but the
         # invariant "the just-written row is always kept" must hold).
-        self._aput_lock = asyncio.Lock()
+        self._aput_lock = _CrossLoopAsyncLock()
 
     @classmethod
     @asynccontextmanager
