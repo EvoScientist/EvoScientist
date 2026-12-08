@@ -18,7 +18,7 @@ from EvoScientist.middleware.file_diffs import (
     FileDiffMiddleware,
     file_change,
 )
-from EvoScientist.paths import Workspace
+from EvoScientist.paths import Workspace, file_tool_path
 from EvoScientist.stream.events import stream_agent_events
 from tests.fakes.stream_v3 import FakeV3Agent, protocol_event
 
@@ -277,3 +277,39 @@ async def test_a_write_over_a_large_file_does_not_read_it_first(backend, tmp_pat
 
     assert downloads[0] == ["(write)"]
     assert result.artifact == {"path": "/big.log", "truncated": True}
+
+
+@pytest.mark.parametrize("spelling", ["workspace name", "host path"])
+async def test_a_write_over_a_large_file_by_another_spelling_does_not_read_it(
+    tmp_path, spelling
+):
+    """The sandbox maps ``/<workspace>/x`` and the host path to the same file."""
+    from EvoScientist.backends import CustomSandboxBackend
+
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    (workspace / "big.log").write_text("x" * (DIFF_INPUT_MAX_CHARS + 1))
+    sandbox = CustomSandboxBackend(root_dir=str(workspace), inherit_env=False)
+    path = {
+        "workspace name": "/project/big.log",
+        "host path": file_tool_path(workspace / "big.log"),
+    }[spelling]
+    downloads: list[list[str]] = []
+    download = sandbox.adownload_files
+
+    async def counted(paths):
+        downloads.append(paths)
+        return await download(paths)
+
+    sandbox.adownload_files = counted
+
+    async def write(_request):
+        downloads.append(["(write)"])
+        return _result()
+
+    result = await FileDiffMiddleware(sandbox).awrap_tool_call(
+        _request("write_file", file_path=path, content="short\n"), write
+    )
+
+    assert downloads[0] == ["(write)"]
+    assert result.artifact == {"path": path, "truncated": True}

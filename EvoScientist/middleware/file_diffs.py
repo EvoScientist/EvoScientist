@@ -19,8 +19,10 @@ import difflib
 import logging
 import posixpath
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from deepagents.backends import CompositeBackend, FilesystemBackend
 from deepagents.backends.utils import validate_path
 from langchain.agents.middleware.types import AgentMiddleware
 from langchain_core.messages import ToolMessage
@@ -181,6 +183,9 @@ class FileDiffMiddleware(AgentMiddleware):
         return _text(response)
 
     def _listed_too_large(self, path: str) -> bool:
+        local = _local_file(self._backend, path)
+        if local is not None:
+            return _stat_too_large(local)
         try:
             return _too_large(self._backend.ls(_parent(path)), path)
         except Exception:
@@ -188,10 +193,34 @@ class FileDiffMiddleware(AgentMiddleware):
             return False
 
     async def _alisted_too_large(self, path: str) -> bool:
+        local = _local_file(self._backend, path)
+        if local is not None:
+            return _stat_too_large(local)
         try:
             return _too_large(await self._backend.als(_parent(path)), path)
         except Exception:
             return False
+
+
+def _local_file(backend: BackendProtocol, path: str) -> Path | None:
+    """The disk file a filesystem tier maps *path* to, as the tool resolves it;
+    ``None`` for any other backend."""
+    if isinstance(backend, CompositeBackend):
+        backend, path = backend._get_backend_and_key(path)
+    if not isinstance(backend, FilesystemBackend):
+        return None
+    try:
+        return backend._resolve_path(path)
+    except (ValueError, OSError, RuntimeError):
+        return None
+
+
+def _stat_too_large(local: Path) -> bool:
+    try:
+        return local.stat().st_size > DIFF_INPUT_MAX_CHARS
+    except OSError:
+        # Missing or unreadable: the download says which.
+        return False
 
 
 def _parent(path: str) -> str:
