@@ -916,3 +916,126 @@ async def test_random_input_and_queue_arrivals_never_run_two_turns(
             assert channel_turns == sent
         finally:
             runs.finish_all()
+
+
+async def test_a_notifier_turn_waits_while_the_thread_is_busy(monkeypatch, workspace):
+    """A thread still busy with an earlier run would refuse the turn."""
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    runs = _Runs()
+    runs.free = True
+    runs.gateway.idle = False
+    app = await _app(monkeypatch, workspace)
+    async with app.run_test(size=(100, 40)) as pilot:
+        try:
+            await pilot.pause()
+            _wire(app, workspace, runs)
+            tid = app._conversation_tid
+            _notification(app, "task-1")
+            await _poll_until(app, lambda: len(runs.gateway.idle_waits) >= 2)
+            assert runs.started == []
+            assert has_pending_notifications(tid)
+
+            runs.gateway.idle = True
+            await _poll_until(app, lambda: runs.started == [NOTICE])
+            await _poll_until(app, lambda: _idle(app, runs))
+        finally:
+            runs.finish_all()
+
+
+async def test_a_refused_notifier_turn_requeues_the_batch(monkeypatch, workspace):
+    """The thread turned busy between the check and the run's start."""
+    from EvoScientist.gateway import ThreadBusyError
+
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    runs = _Runs()
+    runs.free = True
+    refused: list[str] = []
+    stream_events = type(runs.gateway).stream_events
+
+    async def refuse_first(self, request):
+        if not refused:
+            refused.append(str(request.message))
+            raise ThreadBusyError("busy")
+        async for event in stream_events(self, request):
+            yield event
+
+    monkeypatch.setattr(type(runs.gateway), "stream_events", refuse_first)
+    app = await _app(monkeypatch, workspace)
+    async with app.run_test(size=(100, 40)) as pilot:
+        try:
+            await pilot.pause()
+            _wire(app, workspace, runs)
+            _notification(app, "task-1")
+            await _poll_until(app, lambda: runs.started == [NOTICE])
+            await _poll_until(app, lambda: _idle(app, runs))
+            assert len(refused) == 1
+        finally:
+            runs.finish_all()
+
+
+async def test_input_typed_during_the_notifier_idle_check_keeps_its_turn(
+    monkeypatch, workspace
+):
+    """A turn started while the notifier checks the thread keeps the app."""
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    runs = _Runs()
+    app = await _app(monkeypatch, workspace)
+    typed_during_check: list[bool] = []
+    wait_until_idle = type(runs.gateway).wait_until_idle
+
+    async def type_while_checking(self, target, thread_id, *, timeout):
+        if not typed_during_check:
+            typed_during_check.append(True)
+            await submit(app, "typed")
+        return await wait_until_idle(self, target, thread_id, timeout=timeout)
+
+    monkeypatch.setattr(type(runs.gateway), "wait_until_idle", type_while_checking)
+    async with app.run_test(size=(100, 40)) as pilot:
+        try:
+            await pilot.pause()
+            _wire(app, workspace, runs)
+            _notification(app, "task-1")
+            await _poll_until(app, lambda: runs.started == ["typed"])
+            typed = app._run_task
+            for _ in range(5):
+                app._poll_channel_queue()
+                await asyncio.sleep(0.05)
+            assert app._run_task is typed
+            assert runs.started == ["typed"]
+            assert has_pending_notifications(app._conversation_tid)
+
+            runs.finish_all()
+            await _poll_until(app, lambda: runs.started == ["typed", NOTICE])
+            await _poll_until(app, lambda: _idle(app, runs))
+            assert runs.peak == 1
+        finally:
+            runs.finish_all()
+
+
+@pytest.mark.parametrize("refusal_type", ["ThreadBusyError", "PauseNotClosedError"])
+async def test_a_refused_turn_returns_the_refusal_as_is(
+    refusal_type, monkeypatch, workspace
+):
+    """A channel turn hosted by the TUI replies with the refusal's own wording."""
+    from EvoScientist import gateway as gateway_mod
+    from EvoScientist.gateway import RuntimeGateways
+
+    refusal = "The message was not sent."
+
+    async def refuse(_request):
+        raise getattr(gateway_mod, refusal_type)(refusal)
+        yield
+
+    app = await capture_app(monkeypatch, workspace)
+    gateway = FakeGraphGateway(stream=refuse)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        app._runtime_gateways = RuntimeGateways(
+            thread_store=gateway.thread_store, graph_gateway=gateway
+        )
+        monkeypatch.setattr(
+            app, "_await_agent_ready", AsyncMock(return_value=MagicMock())
+        )
+        response = await app._stream_with_widgets("hello")
+
+    assert response == refusal

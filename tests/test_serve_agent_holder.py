@@ -689,6 +689,51 @@ def test_serve_process_message_reports_slash_dispatch_error_without_fallback():
     mock_run_streaming.assert_not_called()
 
 
+@pytest.mark.parametrize("refusal_type", ["ThreadBusyError", "PauseNotClosedError"])
+def test_serve_process_message_replies_with_a_refusal_as_is(refusal_type):
+    """A refused message is an expected outcome, not an error."""
+    from EvoScientist import gateway as gateway_mod
+
+    msg = ChannelMessage(
+        msg_id="msg-busy",
+        content="hello",
+        sender="channel-user",
+        channel_type="imessage",
+        metadata={},
+        channel_ref=None,
+        bus_ref=None,
+        chat_id="channel-user",
+        message_id="ts-busy",
+    )
+    thread_store = _thread_store()
+    state = runtime_state(
+        agent=_agent(),
+        thread_id="tid",
+        thread_store=thread_store,
+        runtime_gateways=_runtime_gateways(thread_store),
+    )
+    refusal = "An earlier task is still running on thread tid."
+
+    with (
+        AsyncRuntime(thread_name="test-serve-busy-runtime") as async_runtime,
+        patch("EvoScientist.cli.commands._set_channel_response") as mock_set_resp,
+        patch(
+            "EvoScientist.cli.tui_runtime.run_streaming",
+            side_effect=getattr(gateway_mod, refusal_type)(refusal),
+        ),
+    ):
+        state.async_runtime = async_runtime
+        _register_channel_request(msg)
+        _serve_process_message(
+            msg,
+            runtime_state=state,
+            model="model",
+            show_thinking=False,
+        )
+
+    mock_set_resp.assert_called_once_with("msg-busy", refusal)
+
+
 def test_serve_process_message_uses_runtime_workspace_from_state():
     """After `/resume`, serve should use the adopted workspace, not startup ws."""
     msg = ChannelMessage(
