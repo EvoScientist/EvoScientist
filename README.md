@@ -354,8 +354,8 @@ Built on [**LangChain**](https://github.com/langchain-ai/langchain), [**DeepAgen
         </a>
       </td>
       <td align="center">
-        <a href="https://youganglyu.github.io/">
-          <img src="https://youganglyu.github.io/images/profile.png" width="100" height="100" style="object-fit: cover; border-radius: 20%;" alt="Yougang Lyu"/>
+        <a href="https://www.linkedin.com/in/yougang-lyu-05693732a/">
+          <img src="https://avatars.githubusercontent.com/u/82445958?s=400&u=9ef94d5fbb7dceaffe2e22bbc591ddbbecf85cc6&v=4" width="100" height="100" style="object-fit: cover; border-radius: 20%;" alt="Yougang Lyu"/>
           <br />
           <sub><b>Yougang Lyu</b></sub>
         </a>
@@ -369,7 +369,7 @@ Built on [**LangChain**](https://github.com/langchain-ai/langchain), [**DeepAgen
       </td>
       <td align="center">
         <a href="https://www.linkedin.com/in/qianru-meng-410311100/">
-          <img src="https://media.licdn.com/dms/image/v2/D5603AQG1mEbWDSoUbw/profile-displayphoto-shrink_400_400/B56ZsFaQWsHIAo-/0/1765322328104?e=1791417600&v=beta&t=SaQs5BM3h0WtCorTO1JXcR8xHb4GQCXrbBG1Unj__wg" width="100" height="100" style="object-fit: cover; border-radius: 20%;" alt="Qianru Meng"/>
+          <img src="https://media.licdn.com/dms/image/v2/D5603AQG1mEbWDSoUbw/profile-displayphoto-shrink_800_800/B56ZsFaQWsHIAk-/0/1765322328094?e=1798070400&v=beta&t=DQiPsb7l9z2MjpVGBZnRML37a-cjJ1wdahS7whaw4rw" width="100" height="100" style="object-fit: cover; border-radius: 20%;" alt="Qianru Meng"/>
           <br />
           <sub><b>Qianru Meng</b></sub>
         </a>

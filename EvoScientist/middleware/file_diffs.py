@@ -19,8 +19,10 @@ import difflib
 import logging
 import posixpath
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from deepagents.backends import CompositeBackend, FilesystemBackend
 from deepagents.backends.utils import validate_path
 from langchain.agents.middleware.types import AgentMiddleware
 from langchain_core.messages import ToolMessage
@@ -181,6 +183,9 @@ class FileDiffMiddleware(AgentMiddleware):
         return _text(response)
 
     def _listed_too_large(self, path: str) -> bool:
+        too_large = _local_too_large(self._backend, path)
+        if too_large is not None:
+            return too_large
         try:
             return _too_large(self._backend.ls(_parent(path)), path)
         except Exception:
@@ -188,10 +193,39 @@ class FileDiffMiddleware(AgentMiddleware):
             return False
 
     async def _alisted_too_large(self, path: str) -> bool:
+        too_large = await asyncio.to_thread(_local_too_large, self._backend, path)
+        if too_large is not None:
+            return too_large
         try:
             return _too_large(await self._backend.als(_parent(path)), path)
         except Exception:
             return False
+
+
+def _local_file(backend: BackendProtocol, path: str) -> Path | None:
+    """The disk file a filesystem tier maps *path* to, as the tool resolves it;
+    ``None`` for any other backend."""
+    if isinstance(backend, CompositeBackend):
+        backend, path = backend._get_backend_and_key(path)
+    if not isinstance(backend, FilesystemBackend):
+        return None
+    try:
+        return backend._resolve_path(path)
+    except (ValueError, OSError, RuntimeError):
+        return None
+
+
+def _local_too_large(backend: BackendProtocol, path: str) -> bool | None:
+    """Whether the disk file *path* maps to is over the cap; ``None`` when
+    the backend does not keep it on disk."""
+    local = _local_file(backend, path)
+    if local is None:
+        return None
+    try:
+        return local.stat().st_size > DIFF_INPUT_MAX_CHARS
+    except OSError:
+        # Missing or unreadable: the download says which.
+        return False
 
 
 def _parent(path: str) -> str:
@@ -236,11 +270,17 @@ def _reported(
 
 
 def _file_target(request: ToolCallRequest) -> tuple[str, str | None]:
-    """The tool's name, and the path it changes when it is a file tool."""
-    name = request.tool_call.get("name") or ""
+    """The tool's name, and the path it changes when it is a file tool.
+
+    A reviewer's edit at an approval is read from the state, as the approval
+    middleware, which runs inside this one, reads it.
+    """
+    edited = (getattr(request, "state", None) or {}).get("hitl_edited_tool_calls")
+    call = (edited or {}).get(request.tool_call.get("id")) or request.tool_call
+    name = call.get("name") or ""
     if name not in _WRITE_TOOLS and name != _DELETE_TOOL:
         return name, None
-    path = (request.tool_call.get("args") or {}).get("file_path")
+    path = (call.get("args") or {}).get("file_path")
     if not isinstance(path, str) or not path:
         return name, None
     # The path the tool itself uses, so a routed backend reads the same file.

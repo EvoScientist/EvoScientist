@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 from langchain_core.messages import AIMessage
 
+from EvoScientist.backends import PAUSE_CLOSE_WAIT_SECONDS
 from EvoScientist.channels.interaction import ApprovalOutcome
 from EvoScientist.paths import Workspace
 from EvoScientist.runtime import AsyncRuntime
@@ -105,6 +106,9 @@ class TestRichLoopClosesAtADecline:
         assert len(gateway.requests) == 1
         assert _closed(agent) == [REJECTED]
         assert agent.next == ()
+        assert [timeout for _tid, timeout in gateway.idle_waits] == [
+            PAUSE_CLOSE_WAIT_SECONDS
+        ]
 
     def test_a_reject_on_the_channel_closes_as_rejected_without_a_limit_notice(self):
         from EvoScientist.channels.hitl_budget import HITL_BUDGET_STOP_NOTICE
@@ -159,6 +163,30 @@ class TestRichLoopClosesAtADecline:
 
         gateway = self._stopped_run(agent, hitl_prompt_fn=_stop_then_decline)
         self._assert_closed_as_rejected(agent, gateway)
+
+    def test_a_stop_at_the_prompt_does_not_wait_for_a_busy_run(self, caplog):
+        """The Rich CLI gives a stopped turn a few seconds to unwind; a pause
+        its run still holds is left to the next message that finds it idle."""
+        agent = _parked_agent()
+        gateway = FakeGraphGateway(stream=_one_approval_then_done(), checkpoint=agent)
+        gateway.idle = False
+
+        def _stop_then_decline(_requests):
+            display_mod.request_stream_cancel("scope-stop")
+            return None
+
+        try:
+            with caplog.at_level(logging.WARNING):
+                self._run(
+                    gateway,
+                    cancel_scope="scope-stop",
+                    hitl_prompt_fn=_stop_then_decline,
+                )
+        finally:
+            display_mod.discard_stream_cancel("scope-stop")
+        assert [timeout for _tid, timeout in gateway.idle_waits] == [0]
+        assert _written(agent) == []
+        assert caplog.records == []
 
     @pytest.mark.parametrize(
         "stop_at_prompt", [False, True], ids=["declined", "stopped"]
