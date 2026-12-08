@@ -7,10 +7,12 @@ however answered, run each command once.
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import threading
 import time
 from contextlib import aclosing
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -478,7 +480,18 @@ with log.open("a") as f:
 
 def _waiter(tmp_path, name: str) -> str:
     (tmp_path / "waiter.py").write_text(_WAITER)
-    return f'"{sys.executable}" waiter.py {name}'
+    # By name, found on PATH (``_interpreter_on_path``): an absolute path in
+    # the command is either refused (a quoted one under /home/, as on a CI
+    # runner) or mapped into the workspace (an unquoted one elsewhere).
+    return f"{Path(sys.executable).name} waiter.py {name}"
+
+
+@pytest.fixture(autouse=True)
+def _interpreter_on_path(monkeypatch):
+    """The test's interpreter comes first on the agent shell's PATH."""
+    monkeypatch.setenv(
+        "PATH", os.pathsep.join([str(Path(sys.executable).parent), os.environ["PATH"]])
+    )
 
 
 def _log(tmp_path, name: str) -> list[str]:
