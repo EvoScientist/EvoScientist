@@ -48,7 +48,7 @@ def test_rich_cli_checkpointer_supports_cross_loop_reads(tmp_path):
 
     async def reproduce() -> RuntimeError | None:
         runtime = AsyncRuntime(thread_name="test-checkpointer-runtime")
-        error: RuntimeError | None = None
+        runtime_failure: RuntimeError | None = None
         try:
             async with PruningCheckpointer.from_conn_string_with_keep(
                 str(tmp_path / "sessions.db")
@@ -76,11 +76,11 @@ def test_rich_cli_checkpointer_supports_cross_loop_reads(tmp_path):
                         lambda: graph.ainvoke({"items": []}, config),
                     )
                 except RuntimeError as exc:
-                    error = exc
+                    runtime_failure = exc
         finally:
             runtime.close()
-        return error
+        return runtime_failure
 
-    error = asyncio.run(reproduce())
+    runtime_failure = asyncio.run(reproduce())
 
-    assert error is None, f"cross-loop checkpointer access raised {error!r}"
+    assert runtime_failure is None, f"cross-loop checkpointer access raised {runtime_failure!r}"
