@@ -124,15 +124,15 @@ def config_policy_snapshot(
     action_requests: list[dict],
     settings: ApprovalSettings | None = None,
 ) -> tuple[list[dict] | None, dict[int, dict]]:
-    """One config load → ``(decisions, rejections)`` for an approval operation.
+    """One policy evaluation → ``(decisions, rejections)`` for an operation.
 
     The single evaluation point of the config policy: one ``_ensure_config()``
-    produces both views an approval operation needs, so the policy verdicts
-    the operation acts on are immutable for its whole duration — prompt,
-    human wait, and reply. Re-loading config after the human replies would
-    let a mid-wait ``auto_approve`` toggle flip a prompt-time REJECT into a
-    PROMPT (no rejection), so a blanket approval would run the refused
-    command (CWE-367 time-of-check/time-of-use).
+    (none when *settings* are given) produces both views an approval operation
+    needs, so the policy verdicts the operation acts on are immutable for its
+    whole duration — prompt, human wait, and reply. Re-loading config after
+    the human replies would let a mid-wait ``auto_approve`` toggle flip a
+    prompt-time REJECT into a PROMPT (no rejection), so a blanket approval
+    would run the refused command (CWE-367 time-of-check/time-of-use).
 
     Returns ``(decisions, rejections)``:
 
@@ -202,8 +202,8 @@ def decisions_after_human_approval(
     blanket "1" would run the dangerous command the policy just refused.
 
     *policy_rejections* are the per-index REJECT decisions from the
-    prompt-time :func:`config_policy_snapshot` — the same single config
-    load that decided to prompt. The function is pure (no config IO), so a
+    prompt-time :func:`config_policy_snapshot` — the same evaluation that
+    decided to prompt. The function is pure (no config IO), so a
     config toggle while the human was deciding cannot change what the
     approval operation does with the reply.
 
@@ -419,7 +419,9 @@ class ApprovalPolicy:
     The consumer keeps one on its event loop and the CLI bridge one on the
     bus loop, each deciding by the session config. A frontend serving
     several sessions keeps one per session, with that session's *settings*,
-    which it may replace between operations (a mode switch).
+    which it may replace between operations (a mode switch). Replacing them
+    keeps the session's "Approve all" grants; an owner that wants a switch
+    to revoke them calls :meth:`clear_sessions`.
     """
 
     def __init__(self, settings: ApprovalSettings | None = None) -> None:
@@ -435,7 +437,8 @@ class ApprovalPolicy:
         self._granted_sessions.add(session_key)
 
     def clear_sessions(self) -> None:
-        """Forget all session grants (test hygiene / session reset)."""
+        """Forget all session grants (session reset, or a mode switch that
+        should revoke them)."""
         self._granted_sessions.clear()
 
     def decision_snapshot(
@@ -444,10 +447,11 @@ class ApprovalPolicy:
         """One policy evaluation for a complete approval operation.
 
         Returns ``(decisions, rejections)`` from a single
-        :func:`config_policy_snapshot` load: ``decisions`` auto-resolves the
+        :func:`config_policy_snapshot` evaluation (one config load unless
+        :attr:`settings` are given): ``decisions`` auto-resolves the
         interrupt when the policy can (session grant or config rules) and is
         ``None`` when a human must be prompted; ``rejections`` are the same
-        load's per-request REJECT decisions, consumed by the reply branches
+        evaluation's per-request REJECT decisions, consumed by the reply branches
         after the human answers (:func:`decisions_after_human_approval`).
         One snapshot covers the whole operation — prompt, wait, reply — so a
         config toggle while the human is deciding cannot flip a prompt-time
@@ -491,7 +495,7 @@ class ApprovalPolicy:
         for which it keeps returning a reason-carrying REJECT rather than
         escalating.
 
-        The pair-valued single-load evaluation this delegates to is
+        The pair-valued single evaluation this delegates to is
         :meth:`decision_snapshot` — callers that also need the per-request
         REJECTs for the reply branches (``resolve_approval``) snapshot once
         there instead of evaluating twice.
