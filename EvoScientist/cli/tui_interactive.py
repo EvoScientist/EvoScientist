@@ -4181,7 +4181,6 @@ def run_textual_interactive(
                 return
 
             from ..stream.replay import history_events
-            from ..stream.utils import DisplayLimits, cut_middle
 
             HISTORY_WINDOW = 50
             TOOLS_PER_TURN = 10
@@ -4272,22 +4271,15 @@ def run_textual_interactive(
                     tw = tool_widgets.pop(event["id"], None)
                     if tw is None:
                         continue
-                    # The live stream cuts results before the widget does;
-                    # #942 moves the cut into the widget, and this one goes.
-                    content = cut_middle(
-                        event["content"],
-                        DisplayLimits.TOOL_RESULT_MAX,
-                        DisplayLimits.TOOL_RESULT_TAIL,
-                    )
                     ended = event.get("ended")
                     if ended == "rejected":
                         tw.set_rejected()
                     elif ended == "interrupted":
                         tw.set_interrupted()
                     elif event["success"]:
-                        tw.set_success(content)
+                        tw.set_success(event["content"])
                     else:
-                        tw.set_error(content)
+                        tw.set_error(event["content"])
             # Calls the thread holds no result for: a turn that was stopped.
             for tw in tool_widgets.values():
                 tw.set_interrupted()

@@ -159,6 +159,7 @@ async def test_history_shows_a_summary_and_maps_closed_calls_to_widget_states(
                     {"name": "execute", "args": {"command": "ls"}, "id": "c1"},
                     {"name": "execute", "args": {"command": "pwd"}, "id": "c2"},
                     {"name": "read_file", "args": {"file_path": "/x"}, "id": "c3"},
+                    {"name": "code_interpreter", "args": {"code": "f()"}, "id": "c4"},
                 ],
             ),
             ToolMessage(
@@ -175,6 +176,15 @@ async def test_history_shows_a_summary_and_maps_closed_calls_to_widget_states(
                 },
             ),
             ToolMessage("x" * 5000, tool_call_id="c3", name="read_file"),
+            ToolMessage(
+                "printed\n" * 300
+                + '<error type="TypeError">Cannot read x\n'
+                + "    at frame\n" * 100
+                + "</error>",
+                tool_call_id="c4",
+                name="code_interpreter",
+                status="error",
+            ),
         ]
     )
 
@@ -189,8 +199,10 @@ async def test_history_shows_a_summary_and_maps_closed_calls_to_widget_states(
         assert [w._content for w in _chat(app, SummarizationWidget)] == [
             "Earlier work."
         ]
-        interrupted, rejected, long_read = _chat(app, ToolCallWidget)
+        interrupted, rejected, long_read, long_error = _chat(app, ToolCallWidget)
         assert interrupted._status == "interrupted"
         assert rejected._status == "rejected"
         assert long_read._status == "success"
         assert len(long_read._result_content) < 5000
+        # The failure line is read from the whole result, not the cut one.
+        assert long_error._result_summary() == "TypeError: Cannot read x"
