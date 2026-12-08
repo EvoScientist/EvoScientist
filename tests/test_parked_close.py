@@ -505,8 +505,14 @@ def _refusing_threads(status: str):
 
 
 @pytest.fixture
+def instant_idle_polls(monkeypatch):
+    """Poll a busy thread without delay; the default deadlines only catch a hang."""
+    monkeypatch.setattr("EvoScientist.gateway.server._IDLE_POLL_SECONDS", 0)
+
+
+@pytest.fixture
 def short_idle_wait(monkeypatch):
-    """Keep the wait for a run to leave flight off the wall clock."""
+    """Keep a wait that gives up off the wall clock."""
     monkeypatch.setattr("EvoScientist.backends.PAUSE_CLOSE_WAIT_SECONDS", 0.05)
     monkeypatch.setattr("EvoScientist.gateway.server._MESSAGE_WAIT_SECONDS", 0.05)
     monkeypatch.setattr("EvoScientist.gateway.server._IDLE_POLL_SECONDS", 0.01)
@@ -545,7 +551,7 @@ def _busy_for(polls: int, base=_ParkedServerThreads):
     return _BusyFor
 
 
-async def test_the_close_waits_for_the_paused_run_to_stop(short_idle_wait):
+async def test_the_close_waits_for_the_paused_run_to_stop(instant_idle_polls):
     """Right after ``done`` the paused run can still be in flight, and the
     server refuses state writes until it stops."""
     threads_cls = _busy_for(2)
@@ -579,7 +585,7 @@ async def test_the_close_gives_up_while_the_run_stays_in_flight(short_idle_wait)
 
 
 async def test_the_busy_callback_runs_once_when_the_run_is_still_working(
-    short_idle_wait,
+    instant_idle_polls,
 ):
     threads = _busy_for(2)(
         threads=[{"thread_id": "t-srv"}], states={"t-srv": _parked_server_state()}
@@ -653,7 +659,7 @@ def _running_threads(threads_cls, state: dict):
     )
 
 
-async def test_cancel_stops_the_runs_waits_and_closes_the_pause(short_idle_wait):
+async def test_cancel_stops_the_runs_waits_and_closes_the_pause(instant_idle_polls):
     threads = _running_threads(_busy_for(2), _parked_server_state())
     gateway = _server_gateway(threads)
 
@@ -730,7 +736,7 @@ async def test_cancel_leaves_the_pause_when_the_run_does_not_stop_in_time(
 
 
 async def test_a_new_message_waits_for_a_busy_run_before_looking_for_a_pause(
-    short_idle_wait,
+    instant_idle_polls,
 ):
     """A sub-agent's pause is listed only once its siblings have finished."""
     gateway, threads = _message_on_a_paused_thread(_busy_for(2))
