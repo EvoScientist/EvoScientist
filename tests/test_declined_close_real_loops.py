@@ -705,3 +705,149 @@ async def test_the_consumer_runs_an_approved_sub_agent_command_once(
     else:
         assert _log(work, "b") == ["start", "end"]
         assert results["t2"] == "subb done"
+
+
+# -- #629: two questions and a command in one model message --------------------------
+
+
+def _question(call_id: str, text: str) -> dict:
+    return _call(call_id, "ask_user", questions=[{"question": text, "type": "text"}])
+
+
+def _questions_and_a_command(tmp_path) -> dict[str, list[Any]]:
+    """The main agent asks two questions and runs a command in one message."""
+    return {
+        "go": [
+            AIMessage(
+                "",
+                tool_calls=[
+                    _question("q1", "First?"),
+                    _question("q2", "Second?"),
+                    _call("x1", "execute", command=_waiter(tmp_path, "x")),
+                ],
+            ),
+            AIMessage("main done"),
+        ]
+    }
+
+
+def _answered(tmp_path, asked: list[str], what: str) -> None:
+    """Record an answer; the command, if it has started, ends with the last one."""
+    asked.append(what)
+    if len(asked) == 3:
+        (tmp_path / "go.txt").write_text("")
+
+
+async def test_the_tui_runs_a_command_asked_beside_two_questions_once(
+    monkeypatch, workspace, tmp_path
+):
+    """#629: once the command is approved and both questions are answered,
+    the command has run once."""
+    import EvoScientist.channels.interaction as interaction_mod
+
+    monkeypatch.setattr(
+        interaction_mod, "config_policy_snapshot", lambda _reqs: (None, {})
+    )
+    agent = _agent(tmp_path, _questions_and_a_command(tmp_path))
+    asked: list[str] = []
+
+    async def _approve(_widget):
+        await asyncio.sleep(0.1)
+        _answered(tmp_path, asked, "execute")
+        return SimpleNamespace(
+            decisions=[{"type": "approve"}], auto_approve_session=False
+        )
+
+    app, gateway = await _tui(monkeypatch, workspace, agent, _approve)
+
+    async def _answer(ask_w):
+        await asyncio.sleep(0.1)
+        _answered(tmp_path, asked, ask_w._questions[0]["question"])
+        return {"answers": ["yes"], "status": "answered"}
+
+    monkeypatch.setattr(app, "_wait_for_ask_user", _answer)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        app._runtime_gateways = RuntimeGateways(
+            thread_store=gateway.thread_store, graph_gateway=gateway
+        )
+        turn = asyncio.ensure_future(app._stream_with_widgets("go"))
+        try:
+            await asyncio.wait_for(turn, timeout=30)
+            position, results = await _results(agent, app._conversation_tid)
+        finally:
+            (tmp_path / "go.txt").write_text("")
+            await _settle(turn)
+
+    assert sorted(asked) == ["First?", "Second?", "execute"]
+    assert _log(tmp_path, "x") == ["start", "end"]
+    assert position == ()
+    assert {"q1", "q2", "x1"} <= results.keys()
+
+
+async def test_the_consumer_runs_a_command_asked_beside_two_questions_once(
+    monkeypatch, tmp_path
+):
+    """#629 on a chat: the questions are asked once the run has stopped, so
+    the command must be able to end before they are answered; it runs once."""
+    import EvoScientist.channels.interaction as interaction_mod
+    from EvoScientist.channels.bus.events import InboundMessage
+    from EvoScientist.channels.bus.message_bus import MessageBus
+    from EvoScientist.channels.channel_manager import ChannelManager
+    from EvoScientist.channels.consumer import InboundConsumer
+    from tests.fakes.common import StubChannel
+
+    monkeypatch.setattr(
+        interaction_mod, "config_policy_snapshot", lambda _reqs: (None, {})
+    )
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "go.txt").write_text("")
+    agent = _agent(work, _questions_and_a_command(work))
+    bus = MessageBus()
+    manager = ChannelManager(bus, media_dir=tmp_path / "media")
+    manager.register(StubChannel())
+    consumer = InboundConsumer(
+        bus=bus,
+        manager=manager,
+        agent=agent,
+        thread_id="",
+        workspace=Workspace(str(tmp_path / "project")),
+        graph_gateway=LocalGraphGateway(),
+        max_concurrent=2,
+        max_pending=10,
+        inference_timeout=30.0,
+        drain_timeout=1.0,
+    )
+
+    async def _send(content: str) -> None:
+        await bus.publish_inbound(
+            InboundMessage(
+                channel="stub", sender_id="u1", chat_id="c1", content=content
+            )
+        )
+
+    runner = asyncio.create_task(consumer.run())
+    asked: list[str] = []
+    try:
+        await _send("go")
+        while True:
+            out = await asyncio.wait_for(bus.consume_outbound(), timeout=20.0)
+            if "Approval Required" in out.content:
+                asked.append("execute")
+                await _send("1")
+            elif "First?" in out.content or "Second?" in out.content:
+                asked.append("First?" if "First?" in out.content else "Second?")
+                await _send("yes")
+            elif "main done" in out.content:
+                break
+        thread_id = await consumer._get_thread_id("u1")
+        position, results = await _results(agent, thread_id)
+    finally:
+        await consumer.stop()
+        await runner
+
+    assert sorted(asked) == ["First?", "Second?", "execute"]
+    assert _log(work, "x") == ["start", "end"]
+    assert position == ()
+    assert {"q1", "q2", "x1"} <= results.keys()
