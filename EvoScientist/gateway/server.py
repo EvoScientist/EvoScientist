@@ -18,7 +18,6 @@ if TYPE_CHECKING:
 
 from langchain_core.messages import BaseMessage, convert_to_messages, messages_from_dict
 from langgraph.types import Command
-from langgraph_sdk._async.stream import AsyncThreadStream
 from langgraph_sdk.client import LangGraphClient
 from langgraph_sdk.errors import NotFoundError
 from langgraph_sdk.schema import Thread, ThreadState
@@ -30,6 +29,7 @@ from ..middleware.events import MIDDLEWARE_EVENT_TAG, MiddlewareEvent
 from ..sessions import _apply_summarization_event
 from ..stream.emitter import StreamEventEmitter
 from ..stream.events import (
+    _snapshot_has_pending_interrupt,
     _SubagentRegistry,
     _V3EventProcessor,
     build_agent_stream_input,
@@ -42,7 +42,9 @@ from .types import (
     GraphEvent,
     GraphStateValues,
     GraphTarget,
+    PauseNotClosedError,
     RunRequest,
+    ThreadBusyError,
     ThreadResolution,
     ThreadStore,
     resolve_per_run_config,
@@ -54,6 +56,12 @@ _THREAD_SEARCH_LIMIT = 1000
 _RUN_REQUEST_ID_METADATA_KEY = "_evoscientist_gateway_request_id"
 _RUN_LOOKUP_PAGE_SIZE = 100
 _ACTIVE_RUN_STATUSES = ("pending", "running")
+# How often ``wait_until_idle`` reads the thread's status.
+_IDLE_POLL_SECONDS = 0.5
+# How long a new message waits for a busy thread before it is refused: long
+# enough for a stop that is still landing (``cancel_many`` does not wait).
+_MESSAGE_WAIT_SECONDS = 5.0
+_BUSY_THREAD_NOTICE = "Waiting for the task still running on this thread."
 _REPLAY_QUIET_SECONDS = 2.0
 _REPLAY_FIRST_EVENT_SECONDS = 5.0
 _REPLAY_MAX_SECONDS = 30.0
@@ -188,6 +196,28 @@ def _as_tuple(value: object) -> tuple[Any, ...]:
     if isinstance(value, list):
         return tuple(value)
     return (value,)
+
+
+def _busy_thread_message(thread_id: str) -> str:
+    return (
+        f"An earlier task is still running on thread {thread_id}. The message "
+        "was not sent: send it again once that task finishes."
+    )
+
+
+def _pause_not_closed_message(thread_id: str) -> str:
+    return (
+        f"The open approval or question on thread {thread_id} could not be "
+        "closed, so the message was not sent: start a new conversation with /new."
+    )
+
+
+def _state_values(state: Mapping[str, Any]) -> GraphStateValues:
+    """The ``values`` of an SDK ``threads.get_state`` result."""
+    values = state.get("values")
+    if not isinstance(values, dict):
+        return {}
+    return {str(key): value for key, value in values.items()}
 
 
 def _thread_state_as_snapshot(state: Mapping[str, Any]) -> SimpleNamespace:
@@ -1063,7 +1093,6 @@ class LangGraphServerGateway:
 
     async def _start_or_resume(
         self,
-        stream: AsyncThreadStream,
         request: RunRequest,
         *,
         thread_ready: bool = False,
@@ -1128,12 +1157,41 @@ class LangGraphServerGateway:
             goal_request=request.goal_request,
             bg_processes=request.bg_processes,
         )
+        # Posted directly: ``run.start`` in the SDK sends no multitask
+        # strategy, and the server's default queues a new message behind a
+        # busy run, which takes it as an answer if it pauses.
+        try:
+            reply = await self.thread_store.client.http.post(
+                f"/threads/{request.thread_id}/commands",
+                json={
+                    "id": 1,
+                    "method": "run.start",
+                    "params": {
+                        "assistant_id": self._target_assistant_id(request.target),
+                        "input": run_input,
+                        "config": config,
+                        "metadata": (
+                            dict(run_metadata) if run_metadata is not None else None
+                        ),
+                        "multitaskStrategy": "reject",
+                    },
+                },
+            )
+        except BaseException:
+            # A lost reply can still have started the run.
+            on_run_attempt()
+            raise
+        if isinstance(reply, Mapping) and reply.get("type") == "error":
+            message = str(reply.get("message"))
+            # The start carries ``reject``: a 409 is the busy refusal.
+            if "already running" in message or message.startswith("409"):
+                raise ThreadBusyError(_busy_thread_message(request.thread_id))
+            raise RuntimeError(
+                f"Thread {request.thread_id} refused the new run: "
+                f"{reply.get('error')}: {reply.get('message')}"
+            )
         on_run_attempt()
-        result = await stream.run.start(
-            input=run_input,
-            config=config,
-            metadata=dict(run_metadata) if run_metadata is not None else None,
-        )
+        result = reply.get("result") if isinstance(reply, Mapping) else None
         run_id = result.get("run_id") if isinstance(result, Mapping) else None
         return str(run_id) if run_id else None
 
@@ -1212,6 +1270,21 @@ class LangGraphServerGateway:
             )
             return False
         return thread.get("status") == "busy"
+
+    async def wait_until_idle(
+        self,
+        target: GraphTarget,
+        thread_id: str,
+        *,
+        timeout: float,
+    ) -> bool:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while await self._thread_is_busy(thread_id):
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(_IDLE_POLL_SECONDS)
+        return True
 
     async def _find_run_for_request(
         self, thread_id: str, request_id: str
@@ -1407,10 +1480,7 @@ class LangGraphServerGateway:
 
     async def _get_state_values(self, thread_id: str) -> GraphStateValues:
         state = await self.thread_store.client.threads.get_state(thread_id)
-        values = state.get("values")
-        if not isinstance(values, dict):
-            return {}
-        return {str(key): value for key, value in values.items()}
+        return _state_values(state)
 
     async def get_run_status(
         self,
@@ -1663,10 +1733,63 @@ class LangGraphServerGateway:
             # replaying prior turns on the next values snapshot (#490).
             await self._ensure_thread(request)
             thread_ready = True
-            state_values = await self._get_state_values(request.thread_id)
+            new_message = not isinstance(request.message, Command)
+            if new_message and await self._thread_is_busy(request.thread_id):
+                # A new message never queues behind a run: one that can still
+                # pause would take it as its answer. Give a stop that is
+                # still landing a moment; the run's start refuses a thread
+                # that is busy past that.
+                logger.info(
+                    "Thread %s is busy; waiting before the new message",
+                    request.thread_id,
+                )
+                self._notify(_BUSY_THREAD_NOTICE)
+                if not await self.wait_until_idle(
+                    request.target,
+                    request.thread_id,
+                    timeout=_MESSAGE_WAIT_SECONDS,
+                ):
+                    # Its run can still pause before this message's run
+                    # would start, which then takes the message as its answer.
+                    raise ThreadBusyError(_busy_thread_message(request.thread_id))
+            state = await self.thread_store.client.threads.get_state(request.thread_id)
+            if new_message and _snapshot_has_pending_interrupt(
+                _thread_state_as_snapshot(state)
+            ):
+                # The server would hand a new message to the paused tool as
+                # its answer: an approval fails the run, a question records
+                # an error answer, and the message is lost. Close the pause
+                # as unanswered first.
+                from ..backends import close_parked_checkpoint
+
+                try:
+                    await close_parked_checkpoint(
+                        self, request.target, request.thread_id, reason="unanswered"
+                    )
+                except ThreadBusyError:
+                    raise ThreadBusyError(
+                        _busy_thread_message(request.thread_id)
+                    ) from None
+                except Exception as exc:
+                    # Sent anyway, the message would answer the pause.
+                    logger.warning(
+                        "Could not close the pause on thread %s before a new message",
+                        request.thread_id,
+                        exc_info=True,
+                    )
+                    raise PauseNotClosedError(
+                        _pause_not_closed_message(request.thread_id)
+                    ) from exc
+                state = await self.thread_store.client.threads.get_state(
+                    request.thread_id
+                )
+            state_values = _state_values(state)
             existing_summarization_event = _find_summarization_event_payload(
                 state_values
             )
+        except (ThreadBusyError, PauseNotClosedError) as exc:
+            yield emitter.error(str(exc)).data
+            raise
         except Exception:
             # A 404 after registration is unexpected (a missing registry
             # entry is handled by ``_ensure_thread``; a registered thread
@@ -1811,7 +1934,6 @@ class LangGraphServerGateway:
                             )
                             past_replay_cap = exc
                 run_id = await self._start_or_resume(
-                    stream,
                     request,
                     thread_ready=thread_ready,
                     on_run_attempt=mark_run_attempted,

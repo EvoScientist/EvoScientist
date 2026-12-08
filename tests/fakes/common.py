@@ -355,6 +355,9 @@ class FakeGraphGateway(GraphGateway):
         self.process_status_error = process_status_error
         self.process_status_calls: list[str] = []
         self.checkpoint = checkpoint
+        # What ``wait_until_idle`` answers, and its calls.
+        self.idle = True
+        self.idle_waits: list[tuple[str, float]] = []
         self.requests: list[RunRequest] = []
         self.clone_calls: list[
             tuple[str, dict[str, Any] | None, GraphTarget | None]
@@ -496,6 +499,16 @@ class FakeGraphGateway(GraphGateway):
                 as_node=as_node,
             )
 
+    async def wait_until_idle(
+        self,
+        target: GraphTarget,
+        thread_id: str,
+        *,
+        timeout: float,
+    ) -> bool:
+        self.idle_waits.append((thread_id, timeout))
+        return self.idle
+
     async def get_run_status(
         self,
         target: GraphTarget,
@@ -601,6 +614,10 @@ class FakeLangGraphRunModule:
         self.runs: list[dict[str, Any]] = []
         # Set to an error envelope to refuse the next ``input.respond``.
         self.respond_reply: dict[str, Any] | None = None
+        # Set to an error envelope to refuse the next ``run.start``.
+        self.start_reply: dict[str, Any] | None = None
+        # The multitask strategy each ``run.start`` command asked for.
+        self.start_strategies: list[str | None] = []
         # The status ``runs.get`` and ``runs.list`` report for a new run.
         self.status = "success"
         self.started = asyncio.Event()
@@ -636,6 +653,18 @@ class FakeLangGraphRunModule:
         )
         self._add_run(metadata)
         return {"run_id": self.run_id}
+
+    async def start_command(self, params: dict[str, Any]) -> dict[str, Any]:
+        """``run.start`` posted to ``/threads/{id}/commands``; recorded by ``start``."""
+        self.start_strategies.append(params.get("multitaskStrategy"))
+        if self.start_reply is not None:
+            return self.start_reply
+        result = await self.start(
+            input=params.get("input"),
+            config=params.get("config"),
+            metadata=params.get("metadata"),
+        )
+        return {"type": "success", "id": 1, "result": result}
 
     async def respond_command(self, params: dict[str, Any]) -> dict[str, Any]:
         """``input.respond`` posted to ``/threads/{id}/commands``."""
@@ -787,9 +816,13 @@ class FakeLangGraphThreadsClient:
         states: dict[str, dict[str, Any]] | None = None,
         streams: dict[str, FakeLangGraphThreadStream] | None = None,
         copy_response: object = _DEFAULT_COPY_RESPONSE,
+        paused_by_run: bool = False,
     ) -> None:
         self.threads = threads or []
         self.states = states or {}
+        # The pause a state lists is the one the turn's run will end at: it
+        # is hidden until the thread's stream has started a run.
+        self.paused_by_run = paused_by_run
         self.streams = streams or {}
         self.copy_response = copy_response
         self.created: list[dict[str, Any]] = []
@@ -902,7 +935,15 @@ class FakeLangGraphThreadsClient:
 
         self.state_gets.append(thread_id)
         if thread_id in self.states:
-            return self.states[thread_id]
+            state = self.states[thread_id]
+            stream = self.streams.get(thread_id)
+            if self.paused_by_run and not (stream is not None and stream.run.runs):
+                return {
+                    key: value
+                    for key, value in state.items()
+                    if key not in ("interrupts", "tasks", "next")
+                }
+            return state
         raise NotFoundError("not found", response=_not_found_response(), body=None)
 
     async def get_history(
@@ -969,19 +1010,20 @@ class FakeLangGraphClient(LangGraphClient):
 
 
 class _FakeLangGraphHttp:
-    """``client.http``: routes ``input.respond`` commands to the thread's stream."""
+    """``client.http``: routes ``run.start`` and ``input.respond`` commands to
+    the thread's stream."""
 
     def __init__(self, threads: FakeLangGraphThreadsClient) -> None:
         self.threads = threads
 
     async def post(self, path: str, *, json: dict[str, Any]) -> dict[str, Any]:
         _, resource, thread_id, action = path.split("/")
-        assert (resource, action, json["method"]) == (
-            "threads",
-            "commands",
-            "input.respond",
-        )
-        return await self.threads.streams[thread_id].run.respond_command(json["params"])
+        assert (resource, action) == ("threads", "commands")
+        run = self.threads.streams[thread_id].run
+        if json["method"] == "run.start":
+            return await run.start_command(json["params"])
+        assert json["method"] == "input.respond"
+        return await run.respond_command(json["params"])
 
 
 class _FakeLangGraphRunsClient:
