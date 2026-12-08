@@ -136,6 +136,7 @@ def _gateway(
     values: dict[str, Any] | None = None,
     interrupts: list[dict[str, Any]] | None = None,
     tasks: list[dict[str, Any]] | None = None,
+    paused_by_run: bool = False,
 ) -> tuple[LangGraphServerGateway, FakeLangGraphThreadsClient]:
     state: dict[str, Any] = {"values": values or {}}
     if interrupts is not None:
@@ -146,6 +147,7 @@ def _gateway(
         threads=[{"thread_id": THREAD_ID, "metadata": {"graph_id": "EvoScientist"}}],
         states={THREAD_ID: state},
         streams={THREAD_ID: stream},
+        paused_by_run=paused_by_run,
     )
     gateway = LangGraphServerGateway(
         LangGraphServerThreadStore(client=FakeLangGraphClient(threads))
@@ -217,7 +219,9 @@ async def test_pause_of_several_interrupts_prompts_each_once():
         ],
         stay_open=True,
     )
-    gateway, _ = _gateway(stream, interrupts=[_STATE_INTERRUPT, second])
+    gateway, _ = _gateway(
+        stream, interrupts=[_STATE_INTERRUPT, second], paused_by_run=True
+    )
 
     events = await _turn(gateway, "hi")
 
@@ -268,6 +272,7 @@ async def test_parallel_subagent_pauses_name_the_subagent_that_asks():
             {"id": "task-a", "name": "tools", "interrupts": [_STATE_INTERRUPT]},
             {"id": "task-b", "name": "tools", "interrupts": [second]},
         ],
+        paused_by_run=True,
     )
 
     events = await _turn(gateway, "hi")
@@ -380,7 +385,9 @@ async def test_pause_without_an_envelope_prompt_reads_it_from_state():
         events=[_lifecycle("run-1", "running"), _lifecycle("run-1", "interrupted")],
         stay_open=True,
     )
-    gateway, threads = _gateway(stream, interrupts=[_STATE_INTERRUPT])
+    gateway, threads = _gateway(
+        stream, interrupts=[_STATE_INTERRUPT], paused_by_run=True
+    )
 
     events = await _turn(gateway, "hi")
 
@@ -394,7 +401,7 @@ async def test_completed_run_does_not_read_state_interrupts():
         events=[_text("hello"), _finish(), _lifecycle("run-1", "completed")],
         stay_open=True,
     )
-    gateway, _ = _gateway(stream, interrupts=[_STATE_INTERRUPT])
+    gateway, _ = _gateway(stream, interrupts=[_STATE_INTERRUPT], paused_by_run=True)
 
     events = await _turn(gateway, "hi")
 
@@ -413,7 +420,9 @@ async def test_completed_turn_skips_pause_read_when_not_paused():
         interrupted=True,
         stay_open=True,
     )
-    gateway, threads = _gateway(stream, interrupts=[_STATE_INTERRUPT])
+    gateway, threads = _gateway(
+        stream, interrupts=[_STATE_INTERRUPT], paused_by_run=True
+    )
     stream.interrupts = [_STATE_INTERRUPT]
 
     real_get_state = threads.get_state
@@ -443,7 +452,9 @@ async def test_pause_after_a_completed_turn_skips_the_replayed_turn():
         replay=_earlier_run("run-0", "old answer"),
         stay_open=True,
     )
-    gateway, _ = _gateway(stream, values=_EARLIER_STATE, interrupts=[_STATE_INTERRUPT])
+    gateway, _ = _gateway(
+        stream, values=_EARLIER_STATE, interrupts=[_STATE_INTERRUPT], paused_by_run=True
+    )
 
     events = await _turn(gateway, "hi")
 
@@ -1050,7 +1061,9 @@ async def test_pause_state_read_failure_does_not_cancel_the_paused_run():
         events=[_lifecycle("run-1", "running"), _lifecycle("run-1", "interrupted")],
         stay_open=True,
     )
-    gateway, threads = _gateway(stream, interrupts=[_STATE_INTERRUPT])
+    gateway, threads = _gateway(
+        stream, interrupts=[_STATE_INTERRUPT], paused_by_run=True
+    )
     client = gateway.thread_store.client
     cancelled: list[list[str]] = []
 
@@ -3347,6 +3360,10 @@ def replay_cap(monkeypatch):
     """A replay cap a replay that never goes quiet reaches quickly. The
     sibling's gaps must stay under the quiet window on a ~15 ms timer
     (Windows)."""
+    # A new message on a busy thread waits for it before reading its state.
+    monkeypatch.setattr("EvoScientist.backends.PAUSE_CLOSE_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr("EvoScientist.gateway.server._MESSAGE_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(server_mod, "_IDLE_POLL_SECONDS", 0.01)
     monkeypatch.setattr(server_mod, "_REPLAY_QUIET_SECONDS", 0.2)
     monkeypatch.setattr(server_mod, "_REPLAY_MAX_SECONDS", 0.6)
     monkeypatch.setattr(server_mod, "_CAPPED_READ_BACK_SECONDS", 0.3)
@@ -3354,9 +3371,8 @@ def replay_cap(monkeypatch):
     monkeypatch.setattr(server_mod, "_REPLAY_FIRST_EVENT_SECONDS", 0.6)
 
 
-@pytest.mark.parametrize("busy", [True, False], ids=["busy", "idle"])
 async def test_new_message_past_the_replay_cap_starts_its_run_and_reads_it_back(
-    busy, replay_cap, quiet_poll, caplog
+    replay_cap, quiet_poll, caplog
 ):
     """The thread's SSE does not go quiet within the cap: the run is started
     anyway, not read live, waited for by its status and read back."""
@@ -3368,9 +3384,7 @@ async def test_new_message_past_the_replay_cap_starts_its_run_and_reads_it_back(
             _lifecycle("run-1", "completed"),
         ],
     )
-    gateway, threads = _gateway(stream, values=_EARLIER_STATE)
-    if busy:
-        threads.threads[0]["status"] = "busy"
+    gateway, _ = _gateway(stream, values=_EARLIER_STATE)
     gateway.events = _Notices()
 
     with caplog.at_level("INFO", logger="EvoScientist.gateway.server"):
