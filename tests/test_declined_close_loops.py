@@ -585,6 +585,84 @@ class TestConsumerClosesAtADecline:
         assert closed_at_call == [False, False, True]
         assert _closed(agent) == [REJECTED]
 
+    async def test_a_decline_still_sends_what_the_approved_sibling_said(self, tmp_path):
+        """#629: A approved, B rejected. A's resumed work ends at B's pause;
+        what A said is sent after the rejection, before the turn ends."""
+        import asyncio
+
+        agent = _parked_agent()
+        first = {**interrupt_event(1), "interrupt_id": "1" * 32}
+        second = {**interrupt_event(2), "interrupt_id": "2" * 32}
+        calls = 0
+
+        async def _fake_stream(_request):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                yield {
+                    "type": "subagent_text",
+                    "subagent": "general-purpose",
+                    "instance_id": "a",
+                    "content": "A finished",
+                }
+            else:
+                yield first
+            yield second
+
+        consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
+        await self._send(bus)
+        task = asyncio.create_task(consumer.run())
+        replies = iter(["1", "2"])
+        sent: list[str] = []
+        while not sent or sent[-1] != "A finished":
+            out = await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)
+            sent.append(out.content)
+            if "Approval Required" in out.content:
+                await self._send(bus, content=next(replies))
+        await self._stop(consumer, task)
+
+        assert sent[-2:] == ["❌ Rejected", "A finished"]
+        assert "No response" not in sent
+        assert len(gateway.requests) == 2
+        assert _closed(agent) == [REJECTED]
+
+    async def test_a_reply_kept_for_a_new_turn_is_reported_when_the_resume_fails(
+        self, tmp_path
+    ):
+        """#629: A approved, B answered with a new instruction. The resume of
+        A fails, so the instruction is not started; the user is told."""
+        import asyncio
+
+        from EvoScientist.channels.consumer import REFEED_NOT_SENT_NOTICE
+
+        agent = _parked_agent()
+        first = {**interrupt_event(1), "interrupt_id": "1" * 32}
+        second = {**interrupt_event(2), "interrupt_id": "2" * 32}
+        calls = 0
+
+        async def _fake_stream(_request):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("resume refused")
+            yield first
+            yield second
+
+        consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
+        await self._send(bus)
+        task = asyncio.create_task(consumer.run())
+        replies = iter(["1", "do something else instead"])
+        sent: list[str] = []
+        while not sent or sent[-1] != REFEED_NOT_SENT_NOTICE:
+            out = await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)
+            sent.append(out.content)
+            if "Approval Required" in out.content:
+                await self._send(bus, content=next(replies))
+        await self._stop(consumer, task)
+
+        assert "Sorry, something went wrong" in sent[-2]
+        assert len(gateway.requests) == 2
+
     async def test_a_spent_budget_still_resumes_the_approvals_it_holds(
         self, tmp_path, monkeypatch
     ):

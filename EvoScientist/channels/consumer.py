@@ -58,6 +58,7 @@ BUSY_THREAD_WAIT_NOTICE = (
 BUSY_THREAD_GAVE_UP_NOTICE = (
     "The earlier task is still running. Please send your message again later."
 )
+REFEED_NOT_SENT_NOTICE = "Your last message was not sent; please send it again."
 PAUSE_NOT_CLOSED_NOTICE = (
     "The open approval or question in this conversation could not be closed, "
     "so your message was not sent. Send it again to start a new conversation."
@@ -570,6 +571,8 @@ class InboundConsumer:
         caller can refeed it as a new agent turn after this one unwinds.
         """
         stream_input: GraphRunInput = msg.content
+        # A reply to start a new turn once this one ends; lost if it fails.
+        refeed_msg: InboundMessage | None = None
 
         try:
             if channel:
@@ -584,7 +587,6 @@ class InboundConsumer:
             # (a refusal, a timeout, an unrecognized reply) or a spent budget.
             # Answers given before it are still resumed; a /stop resumes none.
             ending: ParkedCloseReason | None = None
-            refeed_msg: InboundMessage | None = None
             # Total cap is checked after each stream, before the next
             # decision. The human budget is checked only when a prompt
             # would be shown (issue #469).
@@ -748,6 +750,10 @@ class InboundConsumer:
                     if ending == "round_limit":
                         break
                     await self._close_parked(thread_id, ending)
+                    # What the resumed work said (an approved sibling's result).
+                    said = final_content or _join_subagent_text(subagent_text_buffers)
+                    if said.strip():
+                        await self._reply(msg, said)
                     return refeed_msg
 
                 # No pause — normal completion
@@ -915,6 +921,8 @@ class InboundConsumer:
                     metadata=msg.metadata,
                 )
             )
+            if refeed_msg is not None:
+                await self._reply(msg, REFEED_NOT_SENT_NOTICE)
 
         except ThreadBusyError:
             # The thread is still busy with an earlier run; the message is
@@ -949,6 +957,10 @@ class InboundConsumer:
                     metadata=msg.metadata,
                 )
             )
+            if refeed_msg is not None:
+                # The thread's state after the failure is unknown, so the
+                # reply is not started as a new turn.
+                await self._reply(msg, REFEED_NOT_SENT_NOTICE)
         finally:
             if channel:
                 await channel.stop_typing(msg.chat_id)
