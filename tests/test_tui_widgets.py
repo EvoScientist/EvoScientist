@@ -372,18 +372,13 @@ class TestClipboardPaste(unittest.TestCase):
         """get_clipboard_text should use pyperclip when available."""
         from unittest.mock import MagicMock, patch
 
+        from EvoScientist.cli import clipboard
+
         mock_pyperclip = MagicMock()
         mock_pyperclip.paste.return_value = "mocked text"
 
+        # get_clipboard_text imports pyperclip on each call.
         with patch.dict("sys.modules", {"pyperclip": mock_pyperclip}):
-            # Import afresh to pick up the mock; patch.dict restores the
-            # original module afterwards.
-            import importlib
-            import sys
-
-            sys.modules.pop("EvoScientist.cli.clipboard", None)
-            clipboard = importlib.import_module("EvoScientist.cli.clipboard")
-
             result = clipboard.get_clipboard_text()
             # pyperclip.paste was called
             mock_pyperclip.paste.assert_called_once()
@@ -393,13 +388,9 @@ class TestClipboardPaste(unittest.TestCase):
         """get_clipboard_text should fall back to native when pyperclip unavailable."""
         from unittest.mock import patch
 
+        from EvoScientist.cli import clipboard
+
         with patch.dict("sys.modules", {"pyperclip": None}):
-            import importlib
-
-            from EvoScientist.cli import clipboard
-
-            importlib.reload(clipboard)
-
             # Should not raise, returns None or string
             result = clipboard.get_clipboard_text()
             assert result is None or isinstance(result, str)

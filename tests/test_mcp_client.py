@@ -464,11 +464,13 @@ class TestBuildConnections:
         assert sorted(conns) == ["fs", "py"]
         assert user_env.items() <= conns["fs"]["env"].items()
 
-    def test_other_servers_get_no_node_rules(self, monkeypatch, node_rules):
+    def test_other_servers_get_no_node_rules(self, monkeypatch, node_rules, tmp_path):
         node_rules.update(mirror="cn", private=True)
         monkeypatch.setenv("npm_config_cafile", "/ca.pem")
         config = {"py": {"transport": "stdio", "command": "uvx", "args": ["x"]}}
-        env = _build_connections(config)["py"].get("env", {})
+        conn = _build_connections(config)["py"]
+        assert conn["command"] == str(tmp_path / "bin" / "uvx")
+        env = conn.get("env", {})
         assert "npm_config_registry" not in env
         assert "npm_config_cafile" not in env
         assert "PATH" not in env
@@ -1551,10 +1553,17 @@ class TestParseMcpAddArgs:
 
 
 class TestEditMcpServer:
-    def test_edit_clear_tools(self, user_mcp_dir):
+    def test_edit_tools(self, user_mcp_dir):
         add_mcp_server("fs", "stdio", command="npx", tools=["read_file"])
-        entry = edit_mcp_server("fs", tools=None)
-        assert "tools" not in entry
+        edit_mcp_server("fs", tools=["write_file", "list_dir"])
+        saved = yaml.safe_load(user_mcp_dir.read_text())["fs"]
+        assert saved["tools"] == ["write_file", "list_dir"]
+        assert saved["command"] == "npx"
+
+        edit_mcp_server("fs", tools=None)
+        saved = yaml.safe_load(user_mcp_dir.read_text())["fs"]
+        assert "tools" not in saved
+        assert saved["command"] == "npx"
 
     def test_edit_url(self, user_mcp_dir):
         add_mcp_server("api", "http", url="http://old:8080/mcp")
@@ -1671,22 +1680,32 @@ class TestLoadToolsProgressCallback:
         ]
 
     async def test_failure_emits_start_then_error_with_detail(self, monkeypatch):
+        """A failing server is reported on its own; a healthy one still loads."""
         from EvoScientist.mcp.client import _load_tools
 
         events: list[tuple[str, str, str]] = []
-        self._patch_client(monkeypatch, {"srv": RuntimeError("boom")})
+        self._patch_client(
+            monkeypatch, {"srv": ConnectionError("refused"), "ok_srv": ["a"]}
+        )
 
-        config = {"srv": {"transport": "stdio", "command": "demo"}}
+        config = {
+            "srv": {"transport": "stdio", "command": "demo"},
+            "ok_srv": {"transport": "stdio", "command": "demo"},
+        }
 
         def record(event, name, detail):
             events.append((event, name, detail))
 
-        await _load_tools(config, on_progress=record)
+        result = await _load_tools(config, on_progress=record)
 
-        assert events == [
-            ("start", "srv", ""),
-            ("error", "srv", "boom"),
-        ]
+        assert result == {"srv": [], "ok_srv": ["a"]}
+        by_server: dict[str, list[tuple[str, str]]] = {}
+        for event, name, detail in events:
+            by_server.setdefault(name, []).append((event, detail))
+        assert by_server == {
+            "srv": [("start", ""), ("error", "refused")],
+            "ok_srv": [("start", ""), ("success", "1")],
+        }
 
     async def test_unresolved_node_server_is_reported_and_not_started(
         self, monkeypatch, tmp_path

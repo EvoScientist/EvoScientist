@@ -105,6 +105,33 @@ class TestMCPCommandDispatch:
             for m in msgs
         )
 
+    async def test_install_with_name_configures_that_server(
+        self, tmp_path, monkeypatch
+    ):
+        from unittest.mock import AsyncMock
+
+        import yaml
+
+        from EvoScientist.commands.implementation.mcp import MCPCommand
+        from EvoScientist.mcp.registry import MCPServerEntry
+
+        cfg_file = tmp_path / "mcp.yaml"
+        monkeypatch.setattr("EvoScientist.mcp.client.USER_CONFIG_DIR", tmp_path)
+        monkeypatch.setattr("EvoScientist.mcp.client.USER_MCP_CONFIG", cfg_file)
+        index = [
+            MCPServerEntry(name=name, transport="http", url=f"https://{name}.test")
+            for name in ("foo", "bar")
+        ]
+        monkeypatch.setattr(
+            "EvoScientist.mcp.registry.fetch_marketplace_index", lambda: index
+        )
+        ctx, ui = _ctx()
+        ui.flush = AsyncMock()
+        ui.wait_for_mcp_browse = AsyncMock(return_value=None)
+        await MCPCommand().execute(ctx, ["install", "foo"])
+        saved = yaml.safe_load(cfg_file.read_text())
+        assert saved == {"foo": {"transport": "http", "url": "https://foo.test"}}
+
     async def test_unknown_subcommand_prints_help(self):
         from EvoScientist.commands.implementation.mcp import MCPCommand
 
