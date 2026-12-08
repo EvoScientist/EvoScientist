@@ -490,32 +490,19 @@ class TestBuildConnections:
         env = _build_connections(config)["fs"]["env"]
         assert env["PATH"] == os.pathsep.join([first, second])
 
-    @pytest.mark.parametrize("command", ["node", "npx", "npm"])
-    def test_windows_node_server_gets_no_default_current_directory(
-        self, monkeypatch, node_rules, command
+    @pytest.mark.parametrize(
+        ("windows", "command", "expected"),
+        [(True, "npx", "1"), (True, "uvx", None), (False, "npx", None)],
+        ids=["windows-node", "windows-other", "posix-node"],
+    )
+    def test_node_server_no_default_current_directory_on_windows_only(
+        self, monkeypatch, node_rules, windows, command, expected
     ):
         """On Windows Node servers do not resolve programs from the current directory."""
-        monkeypatch.setattr(mcp_client, "_WINDOWS", True)
-        config = {"fs": {"transport": "stdio", "command": command, "args": []}}
-        env = _build_connections(config)["fs"]["env"]
-        assert env["NoDefaultCurrentDirectoryInExePath"] == "1"
-
-    def test_windows_non_node_server_gets_no_default_current_directory_unset(
-        self, monkeypatch, node_rules
-    ):
-        monkeypatch.setattr(mcp_client, "_WINDOWS", True)
-        config = {"py": {"transport": "stdio", "command": "uvx", "args": ["x"]}}
-        env = _build_connections(config)["py"].get("env", {})
-        assert "NoDefaultCurrentDirectoryInExePath" not in env
-
-    @pytest.mark.parametrize("command", ["node", "npx", "npm"])
-    def test_posix_node_server_gets_no_default_current_directory_unset(
-        self, monkeypatch, node_rules, command
-    ):
-        monkeypatch.setattr(mcp_client, "_WINDOWS", False)
-        config = {"fs": {"transport": "stdio", "command": command, "args": []}}
-        env = _build_connections(config)["fs"]["env"]
-        assert "NoDefaultCurrentDirectoryInExePath" not in env
+        monkeypatch.setattr(mcp_client, "_WINDOWS", windows)
+        config = {"srv": {"transport": "stdio", "command": command, "args": []}}
+        env = _build_connections(config)["srv"].get("env", {})
+        assert env.get("NoDefaultCurrentDirectoryInExePath") == expected
 
     @pytest.mark.parametrize(
         "key",

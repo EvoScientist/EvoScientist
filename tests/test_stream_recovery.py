@@ -32,7 +32,6 @@ from langgraph.types import Command, interrupt
 from EvoScientist.middleware.tool_history_repair import ToolHistoryRepairMiddleware
 from EvoScientist.stream.events import (
     _INTERRUPTED_TOOL_RESULT,
-    _interrupted_dangling_patch,
     _recover_interrupted_graph_state,
     stream_agent_events,
 )
@@ -590,35 +589,6 @@ class _KillAfterToolWrites(InMemorySaver):
 def _tool_messages(messages: Any) -> list[ToolMessage]:
     """Extract the ToolMessages from a message sequence."""
     return [m for m in messages if isinstance(m, ToolMessage)]
-
-
-def test_dangling_patch_reads_messages_as_dicts():
-    """Server state arrives as dicts: valid and invalid calls without a
-    result are closed, the answered one is not."""
-    messages = [
-        {"type": "human", "content": "apply", "id": "h1"},
-        {
-            "type": "ai",
-            "content": "",
-            "id": "a1",
-            "tool_calls": [
-                {"name": "edit", "args": {}, "id": "call_1", "type": "tool_call"},
-                {"name": "edit", "args": {}, "id": "call_2", "type": "tool_call"},
-            ],
-            "invalid_tool_calls": [
-                {"name": "edit", "args": "{", "id": "call_3", "error": "bad json"}
-            ],
-        },
-        {"type": "tool", "content": "done", "tool_call_id": "call_1", "id": "t1"},
-    ]
-
-    patch = _interrupted_dangling_patch(messages)
-
-    assert [(m.tool_call_id, m.status) for m in patch] == [
-        ("call_2", "error"),
-        ("call_3", "error"),
-    ]
-    assert {m.content for m in patch} == {_INTERRUPTED_TOOL_RESULT}
 
 
 async def test_hard_killed_thread_recovered_at_start_of_next_run():

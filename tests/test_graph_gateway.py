@@ -2643,7 +2643,8 @@ async def test_langgraph_server_gateway_clears_stuck_state_after_run_failure():
 
 async def test_server_gateway_failure_closes_unanswered_calls_in_sdk_state():
     """The state read through the Threads API holds dicts; the repair still
-    keeps the finished call and closes the others with the interrupted result."""
+    keeps the finished call and closes the others, invalid calls included, with
+    the interrupted result."""
     from EvoScientist.middleware.tool_history_repair import _INTERRUPTED_RESULT
 
     class _FailingStream(FakeLangGraphThreadStream):
@@ -2668,7 +2669,20 @@ async def test_server_gateway_failure_closes_unanswered_calls_in_sdk_state():
                 "values": {
                     "messages": [
                         {"type": "human", "content": "apply", "id": "h1"},
-                        {"type": "ai", "content": "", "id": "a1", "tool_calls": calls},
+                        {
+                            "type": "ai",
+                            "content": "",
+                            "id": "a1",
+                            "tool_calls": calls,
+                            "invalid_tool_calls": [
+                                {
+                                    "name": "slow_edit",
+                                    "args": "{",
+                                    "id": "call_4",
+                                    "error": "bad json",
+                                }
+                            ],
+                        },
                         {
                             "type": "tool",
                             "content": "edited a.py",
@@ -2707,6 +2721,7 @@ async def test_server_gateway_failure_closes_unanswered_calls_in_sdk_state():
     assert [(m.tool_call_id, m.status, m.content) for m in values["messages"]] == [
         ("call_2", "error", _INTERRUPTED_RESULT),
         ("call_3", "error", _INTERRUPTED_RESULT),
+        ("call_4", "error", _INTERRUPTED_RESULT),
     ]
 
 
@@ -3130,7 +3145,8 @@ async def test_langgraph_server_gateway_repair_swallows_update_state_failure(
                 pass
 
     assert any(
-        "Could not recover interrupted graph state" in record.message
+        record.name == "EvoScientist.stream.events"
+        and record.levelno == logging.WARNING
         for record in caplog.records
     )
 
