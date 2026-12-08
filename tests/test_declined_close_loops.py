@@ -667,7 +667,8 @@ class TestConsumerClosesAtADecline:
         self, tmp_path, monkeypatch
     ):
         """#629: the budget refuses the second approval of the run; the first,
-        already approved, is resumed alone, then the turn ends at the limit."""
+        already approved, is resumed alone, and what it said is sent before
+        the turn ends at the limit."""
         import asyncio
 
         import EvoScientist.channels.consumer as consumer_mod
@@ -693,15 +694,28 @@ class TestConsumerClosesAtADecline:
             calls += 1
             if calls == 1:
                 yield first
+            else:
+                yield {
+                    "type": "subagent_text",
+                    "subagent": "general-purpose",
+                    "instance_id": "a",
+                    "content": "A finished",
+                }
             yield second
 
         consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
         await self._send(bus)
         task = asyncio.create_task(consumer.run())
-        sent = (await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)).content
+        sent = [
+            (await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)).content
+            for _ in range(2)
+        ]
         await self._stop(consumer, task)
 
-        assert sent == "Approval round limit reached; stopping this turn."
+        assert sent == [
+            "A finished",
+            "Approval round limit reached; stopping this turn.",
+        ]
         assert len(gateway.requests) == 2
         assert gateway.requests[1].message.resume == {
             first["interrupt_id"]: {"decisions": [{"type": "approve"}]}

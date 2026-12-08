@@ -748,6 +748,9 @@ class InboundConsumer:
                     # The answers given before the turn's end have run; the
                     # pauses left are closed without another model step.
                     if ending == "round_limit":
+                        final_content = final_content or _join_subagent_text(
+                            subagent_text_buffers
+                        )
                         break
                     await self._close_parked(thread_id, ending)
                     # What the resumed work said (an approved sibling's result).
