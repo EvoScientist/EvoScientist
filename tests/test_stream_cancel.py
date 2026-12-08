@@ -341,7 +341,7 @@ def test_run_streaming_pending_interrupt_short_circuits_on_cancel(monkeypatch):
 
     closed: list[str] = []
 
-    async def _close(_gateway, _target, _thread_id, *, reason):
+    async def _close(_gateway, _target, _thread_id, *, reason, wait_seconds=None):
         closed.append(reason)
 
     monkeypatch.setattr(backends_mod, "close_parked_checkpoint", _close)

@@ -459,6 +459,51 @@ def test_serve_drops_or_marks_a_queued_exit(monkeypatch, status):
     assert gateway.updated_states == []
 
 
+def _serve_drain(gateway) -> None:
+    from EvoScientist.cli.commands import _serve_drain_notifications
+    from EvoScientist.gateway import RuntimeGateways
+    from EvoScientist.runtime import AsyncRuntime
+    from tests.fakes.serve import runtime_state
+
+    with AsyncRuntime(thread_name="test-notifier-busy") as runtime:
+        state = runtime_state(
+            runtime_gateways=RuntimeGateways(
+                thread_store=gateway.thread_store, graph_gateway=gateway
+            ),
+            async_runtime=runtime,
+        )
+        state.agent = None
+        _serve_drain_notifications(runtime_state=state, model=None, show_thinking=False)
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["busy", "refused"])
+def test_serve_keeps_notifications_while_the_thread_is_busy(monkeypatch, refused):
+    """A busy thread would refuse the turn: skipped up front, or refused
+    between the check and the run's start."""
+    from EvoScientist.gateway import ThreadBusyError
+
+    def refuse(request):
+        async def events():
+            raise ThreadBusyError("busy")
+            yield  # pragma: no cover
+
+        return events()
+
+    gateway = FakeGraphGateway(
+        stream=refuse if refused else None,
+        state_values={"bg_processes": {"p1": {"status": "running"}}},
+    )
+    gateway.idle = refused
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    _queue_exit("tid")
+
+    _serve_drain(gateway)
+
+    assert len(gateway.requests) == (1 if refused else 0)
+    assert async_notifier.has_pending_notifications("tid")
+    drain_notifications()
+
+
 @pytest.mark.parametrize("record_status", ["running", "untracked", None, "offline"])
 @pytest.mark.parametrize("status", ["success", "error", "interrupted", "untracked"])
 async def test_consumer_carries_only_terminal_process_marks(
@@ -2008,3 +2053,84 @@ async def test_bg_reader_reserves_process_id_across_concurrent_polls():
 
     assert len(drain_notifications("cli-tid")) == 1
     assert async_notifier._bg_reader_in_flight == set()
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["busy", "refused"])
+def test_rich_keeps_notifications_while_the_thread_is_busy(
+    monkeypatch, workspace, refused
+):
+    import asyncio
+    from contextlib import asynccontextmanager, nullcontext
+
+    from EvoScientist.cli import interactive
+    from EvoScientist.config import EvoScientistConfig
+    from EvoScientist.gateway import RuntimeGateways, ThreadBusyError
+    from EvoScientist.paths import SessionDirs
+
+    refusals: list[object] = []
+
+    def stream(request):
+        async def events():
+            if refused and not refusals:
+                refusals.append(request)
+                raise ThreadBusyError("busy")
+            yield {"type": "done", "content": "ok", "response": "ok"}
+
+        return events()
+
+    gateway = FakeGraphGateway(
+        stream=stream,
+        state_values={"bg_processes": {"p1": {"status": "running"}}},
+        generated_thread_ids=["tid"],
+    )
+    gateway.idle = refused
+    sent_while_busy: list[int] = []
+
+    @asynccontextmanager
+    async def checkpointer():
+        yield None
+
+    async def prompt(*args, **kwargs):
+        # The real queue poll reaches the notice while the prompt waits.
+        for _ in range(250):
+            if refusals if refused else len(gateway.idle_waits) >= 2:
+                break
+            await asyncio.sleep(0.02)
+        sent_while_busy.append(len(gateway.requests))
+        gateway.idle = True
+        for _ in range(250):
+            if len(gateway.requests) >= (2 if refused else 1):
+                break
+            await asyncio.sleep(0.02)
+        raise EOFError
+
+    monkeypatch.setattr(
+        interactive, "PromptSession", lambda **kw: SimpleNamespace(prompt_async=prompt)
+    )
+    monkeypatch.setattr(interactive, "patch_stdout", lambda **_kw: nullcontext())
+    monkeypatch.setattr(interactive, "get_checkpointer", checkpointer)
+    monkeypatch.setattr(interactive, "_load_agent", lambda **kw: object())
+    monkeypatch.setattr(
+        interactive,
+        "create_runtime_gateways_for_config",
+        lambda *a, **kw: RuntimeGateways(
+            graph_gateway=gateway, thread_store=gateway.thread_store
+        ),
+    )
+    monkeypatch.setattr(
+        "EvoScientist.update_check.is_update_available", lambda: (False, None)
+    )
+    monkeypatch.setattr(
+        "EvoScientist.cli.status_bar._get_default_chat_model",
+        lambda: SimpleNamespace(model_name="test"),
+    )
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    _queue_exit("tid")
+    interactive.cmd_interactive(
+        dirs=SessionDirs(workspace), config=EvoScientistConfig()
+    )
+    if not refused:
+        assert sent_while_busy == [0]
+    # Kept, then delivered once the thread is idle (a refused turn: sent again).
+    assert len(gateway.requests) == (2 if refused else 1)
+    drain_notifications()
