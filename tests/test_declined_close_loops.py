@@ -704,6 +704,107 @@ class TestConsumerClosesAtADecline:
         assert len(gateway.requests) == 1
         assert _closed(agent) == [REJECTED]
 
+    @pytest.mark.parametrize(
+        ("reply", "resumed"),
+        [("/stop", False), ("cancel", True)],
+    )
+    async def test_a_stop_reply_to_a_question_resumes_no_approval_it_holds(
+        self, tmp_path, reply, resumed
+    ):
+        """#629: an approval, then a question answered with /stop: nothing is
+        resumed. ``cancel`` is an answer to the question and resumes both."""
+        import asyncio
+
+        agent = _parked_agent()
+        approval = {**interrupt_event(1), "interrupt_id": "1" * 32}
+        question = {
+            "type": "ask_user",
+            "interrupt_id": "3" * 32,
+            "questions": [{"question": "Continue?"}],
+        }
+        calls = 0
+
+        async def _fake_stream(_request):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                yield approval
+                yield question
+                return
+            yield {"type": "text", "content": "finished"}
+            yield {"type": "done", "content": "finished"}
+
+        consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
+        await self._send(bus)
+        task = asyncio.create_task(consumer.run())
+        replies = iter(["1", reply])
+        asked = 0
+        while asked < 2:
+            out = await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)
+            if "Approval Required" in out.content or "Continue?" in out.content:
+                asked += 1
+                await self._send(bus, content=next(replies))
+        async with asyncio.timeout(10.0):
+            while not (len(gateway.requests) == 2 if resumed else _written(agent)):
+                await asyncio.sleep(0.01)
+        await self._stop(consumer, task)
+
+        if resumed:
+            assert gateway.requests[1].message.resume == {
+                "1" * 32: {"decisions": [{"type": "approve"}]},
+                "3" * 32: {"status": "cancelled"},
+            }
+            assert _closed(agent) == []
+        else:
+            assert len(gateway.requests) == 1
+            assert _closed(agent) == [REJECTED]
+
+    @pytest.mark.parametrize(
+        ("granted", "carries"),
+        [((True, True), True), ((False, True), False)],
+        ids=["every answer from the grant", "one answer from a human"],
+    )
+    async def test_the_grant_goes_with_the_resume_only_if_every_answer_carries_it(
+        self, tmp_path, monkeypatch, granted, carries
+    ):
+        import asyncio
+
+        import EvoScientist.channels.consumer as consumer_mod
+        from EvoScientist.backends import HITL_APPROVE_ALL_KEY
+
+        outcomes = iter(
+            ApprovalOutcome(decisions=[{"type": "approve"}], session_granted=g)
+            for g in granted
+        )
+
+        async def _resolve(*_args, **_kwargs):
+            return next(outcomes)
+
+        monkeypatch.setattr(consumer_mod, "resolve_approval", _resolve)
+        calls = 0
+
+        async def _fake_stream(_request):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                yield {**interrupt_event(1), "interrupt_id": "1" * 32}
+                yield {**interrupt_event(2), "interrupt_id": "2" * 32}
+                return
+            yield {"type": "text", "content": "finished"}
+            yield {"type": "done", "content": "finished"}
+
+        agent = _parked_agent()
+        consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
+        await self._send(bus)
+        task = asyncio.create_task(consumer.run())
+        sent = (await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)).content
+        await self._stop(consumer, task)
+
+        assert sent == "finished"
+        assert len(gateway.requests) == 2
+        extra = gateway.requests[1].configurable_extra or {}
+        assert bool(extra.get(HITL_APPROVE_ALL_KEY)) is carries
+
     async def test_a_close_that_fails_ends_the_turn_with_one_short_log_line(
         self, tmp_path, caplog
     ):

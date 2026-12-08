@@ -2149,7 +2149,7 @@ def run_textual_interactive(
             _hitl_declined: ParkedCloseReason | None = None
             # Which calls carry the session grant: see ``_hitl_when``. Decided
             # where each answer is built, never from the flag at a round's top.
-            from ..backends import approve_all_configurable_extra
+            from ..backends import approve_all_configurable_extra, is_interrupt_id
 
             _turn_granted = approve_all_at_start
             _approve_all_carry = _turn_granted or self._hitl_auto_approve
@@ -2170,8 +2170,6 @@ def run_textual_interactive(
             def _cannot_hold(interrupt_id: Any) -> bool:
                 """A pause already answered, or one that cannot join the held
                 answers in one resume: it stays parked and comes back after it."""
-                from ..backends import is_interrupt_id
-
                 if not _answers:
                     return False
                 return interrupt_id in _answers or not (

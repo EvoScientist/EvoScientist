@@ -675,8 +675,9 @@ class ApprovalOutcome:
     grants does too. ``rejected`` is True when a human replied and did not
     approve, a stop included; a decline without it (timeout, a prompt that
     could not be sent) was left unanswered. ``stopped`` is True when that
-    reply was ``/stop``: the caller ends the turn without resuming anything,
-    approvals it already holds included.
+    reply was ``/stop``: the consumer then ends the turn without resuming
+    anything, approvals it already holds included (the TUI's channel bridge
+    cancels the turn's stream on ``/stop`` instead).
     """
 
     decisions: list[dict] | None = None

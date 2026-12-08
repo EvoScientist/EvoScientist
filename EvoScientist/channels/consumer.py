@@ -37,6 +37,7 @@ from .interaction import (
     ApprovalPolicy,
     InteractionIO,
     PendingReplyRegistry,
+    is_stop_command,
     resolve_approval,
     resolve_ask_user,
 )
@@ -204,6 +205,7 @@ class _ConsumerIO(InteractionIO):
         self._msg = msg
         self._session_key = session_key
         self._last_reply_message: InboundMessage | None = None
+        self.last_reply: str | None = None
         self._received_files = received_files
         channel = consumer._get_channel(msg.channel)
         self.capabilities = (
@@ -226,6 +228,7 @@ class _ConsumerIO(InteractionIO):
         reply = await self._consumer._reply_registry.wait_event(
             self._session_key, timeout
         )
+        self.last_reply = None if reply is None else reply.content
         if reply is None:
             self._last_reply_message = None
             return None
@@ -793,7 +796,8 @@ class InboundConsumer:
                         and all(map(is_interrupt_id, answers))
                     ):
                         # Cannot join the other answers in one resume: it
-                        # stays parked and is asked after them.
+                        # stays parked; the next stream shows it again,
+                        # unless the turn ends and closes it.
                         continue
 
                     # ask_user: send questions to channel user, collect answers
@@ -806,12 +810,18 @@ class InboundConsumer:
                             ending = "round_limit"
                             break
                         _human_rounds += 1  # ask_user always prompts a human
-                        answers[interrupt_id] = await self._resolve_ask_user(
+                        answer = await self._resolve_ask_user(
                             msg,
                             pause,
                             session_key,
                             received_files=received_files,
                         )
+                        if answer is None:
+                            # A stop runs nothing more, held approvals included.
+                            answers.clear()
+                            ending = "rejected"
+                            break
+                        answers[interrupt_id] = answer
                         carry = carry and self._approval_policy.is_session_granted(
                             session_key
                         )
@@ -979,7 +989,7 @@ class InboundConsumer:
         session_key: str,
         *,
         received_files: ReceivedFiles | None = None,
-    ) -> dict:
+    ) -> dict | None:
         """Handle an ask_user interrupt via the shared engine.
 
         Delegates the whole question/answer flow (prompt formatting, choice
@@ -990,11 +1000,15 @@ class InboundConsumer:
 
         Returns a dict suitable for ``Command(resume=...)``:
         ``{"answers": [...], "status": "answered"}`` or
-        ``{"status": "cancelled"}``.
+        ``{"status": "cancelled"}``; ``None`` when the reply was ``/stop``,
+        which the engine folds into ``cancelled`` like a ``cancel`` reply.
         """
         questions = event_data.get("questions", [])
         io = _ConsumerIO(self, msg, session_key, received_files=received_files)
-        return await resolve_ask_user(questions, io, timeout=ASK_USER_TIMEOUT)
+        payload = await resolve_ask_user(questions, io, timeout=ASK_USER_TIMEOUT)
+        if payload.get("status") == "cancelled" and is_stop_command(io.last_reply):
+            return None
+        return payload
 
     # ── internal ──
 

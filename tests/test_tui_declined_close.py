@@ -1340,3 +1340,56 @@ async def test_a_question_and_an_approval_share_one_resume(monkeypatch, workspac
         {"3" * 32: answer, "1" * 32: {"decisions": APPROVE}}
     ]
     assert _closed(agent) == []
+
+
+@pytest.mark.parametrize(
+    ("granted", "carries"),
+    [((True, True), True), ((False, True), False)],
+    ids=["every answer from the grant", "one answer from a human"],
+)
+async def test_the_grant_goes_with_the_resume_only_if_every_answer_carries_it(
+    monkeypatch, workspace, granted, carries
+):
+    from EvoScientist.backends import HITL_APPROVE_ALL_KEY
+
+    no_config_rule(monkeypatch)
+    agent = parked_agent()
+    outcomes = iter(
+        ApprovalOutcome(decisions=list(APPROVE), session_granted=g) for g in granted
+    )
+    turn = await _turn(
+        monkeypatch,
+        workspace,
+        [[_pause(1), _pause(2), DONE], TAIL],
+        agent,
+        channel_hitl_fn=lambda _reqs, human_budget_exhausted=False: next(outcomes),
+    )
+    assert len(turn.gateway.requests) == 2
+    extra = turn.gateway.requests[1].configurable_extra or {}
+    assert bool(extra.get(HITL_APPROVE_ALL_KEY)) is carries
+
+
+async def test_after_a_spent_budget_a_config_rule_approval_is_not_held(
+    monkeypatch, workspace
+):
+    """The budget refuses a human prompt; a later approval that config rules
+    would answer is not held either, so nothing is resumed."""
+    import EvoScientist.channels.interaction as interaction_mod
+
+    snapshots = iter([(None, {}), (list(APPROVE), {})])
+    monkeypatch.setattr(
+        interaction_mod, "config_policy_snapshot", lambda _reqs: next(snapshots)
+    )
+    # Only a human prompt is over the budget.
+    monkeypatch.setattr(
+        tui_mod, "hitl_budget_stop", lambda *, needs_human, **_k: needs_human
+    )
+    agent = parked_agent()
+    turn = await _turn(
+        monkeypatch,
+        workspace,
+        [[_pause(1), _pause(2), DONE], FINISHED],
+        agent,
+    )
+    assert len(turn.gateway.requests) == 1
+    assert _closed(agent) == [ROUND_LIMIT]

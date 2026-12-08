@@ -1,4 +1,8 @@
-"""A decline through the real loops on the real main graph (scripted model, local gateway)."""
+"""The TUI and consumer loops on the real main graph (scripted model, local gateway).
+
+A decline closes the pauses it leaves, and parallel sub-agents' approvals,
+however answered, run each command once.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +10,7 @@ import asyncio
 import sys
 import threading
 import time
+from contextlib import aclosing
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -481,18 +486,23 @@ def _log(tmp_path, name: str) -> list[str]:
     return path.read_text().split() if path.exists() else []
 
 
-def _release_once_started(held: _Held, log, seconds: float = 2.0) -> None:
-    """Let the sibling go on once the approved command has started, or after
-    *seconds* when it does not start first: the approved command must not run
-    before every pause of the run is answered."""
+def _release_once_started(held: _Held, log, grace: float = 0.5) -> threading.Event:
+    """Let the sibling go on once the approved command has started, or *grace*
+    seconds after A's pause when it does not start: the approved command must
+    not run before every pause of the run is answered. Set the returned event
+    when A is answered, or, where A is asked only once the run stops, when its
+    pause is streamed."""
+    answered = threading.Event()
 
     def _watch() -> None:
-        deadline = time.monotonic() + seconds
+        answered.wait(timeout=20.0)
+        deadline = time.monotonic() + grace
         while not log.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         held.release.set()
 
     threading.Thread(target=_watch, daemon=True).start()
+    return answered
 
 
 def _parallel_commands(tmp_path) -> tuple[dict[str, list[Any]], _Held]:
@@ -523,12 +533,13 @@ def _parallel_commands(tmp_path) -> tuple[dict[str, list[Any]], _Held]:
 PARALLEL_CASES = pytest.mark.parametrize("case", ["approve", "decline", "a-by-rule"])
 
 
-def _config_rule(monkeypatch, case: str) -> None:
+def _config_rule(monkeypatch, case: str, a_answered: threading.Event) -> None:
     import EvoScientist.channels.interaction as interaction_mod
 
     def _snapshot(reqs):
         commands = [str(req.get("args", {}).get("command", "")) for req in reqs]
         if case == "a-by-rule" and all(c.endswith(" a") for c in commands):
+            a_answered.set()
             return [{"type": "approve"} for _ in reqs], {}
         return None, {}
 
@@ -542,14 +553,17 @@ async def test_the_tui_runs_an_approved_sub_agent_command_once(
     """#629: A's approval is answered while B still works, and B asks next.
     One resume answers both once the run has stopped, so A's command starts
     once; a declined B never runs and A still finishes."""
-    _config_rule(monkeypatch, case)
     scripts, held = _parallel_commands(tmp_path)
+    a_answered = _release_once_started(held, tmp_path / "a.log")
+    _config_rule(monkeypatch, case, a_answered)
     agent = _agent(tmp_path, scripts)
     asked: list[str] = []
 
     async def _answer(widget):
         command = widget._action_requests[0]["args"]["command"]
         asked.append(command[-1])
+        if command.endswith(" a"):
+            a_answered.set()
         if command.endswith(" b"):
             (tmp_path / "go.txt").write_text("")
         approved = command.endswith(" a") or case != "decline"
@@ -572,7 +586,6 @@ async def test_the_tui_runs_an_approved_sub_agent_command_once(
         app._runtime_gateways = RuntimeGateways(
             thread_store=gateway.thread_store, graph_gateway=gateway
         )
-        _release_once_started(held, tmp_path / "a.log")
         turn = asyncio.ensure_future(app._stream_with_widgets("go"))
         try:
             await asyncio.wait_for(turn, timeout=30)
@@ -610,10 +623,24 @@ async def test_the_consumer_runs_an_approved_sub_agent_command_once(
     from EvoScientist.channels.consumer import InboundConsumer
     from tests.fakes.common import StubChannel
 
-    _config_rule(monkeypatch, case)
     work = tmp_path / "work"
     work.mkdir()
     scripts, held = _parallel_commands(work)
+    a_paused = _release_once_started(held, work / "a.log")
+    _config_rule(monkeypatch, case, a_paused)
+    stream_events = LocalGraphGateway.stream_events
+
+    async def _watching(self, request):
+        async with aclosing(stream_events(self, request)) as events:
+            async for event in events:
+                if event.get("type") == "interrupt" and any(
+                    str(req.get("args", {}).get("command", "")).endswith(" a")
+                    for req in event.get("action_requests", [])
+                ):
+                    a_paused.set()
+                yield event
+
+    monkeypatch.setattr(LocalGraphGateway, "stream_events", _watching)
     agent = _agent(work, scripts)
     bus = MessageBus()
     manager = ChannelManager(bus, media_dir=tmp_path / "media")
@@ -648,7 +675,6 @@ async def test_the_consumer_runs_an_approved_sub_agent_command_once(
         raise AssertionError("the turn never ended")
 
     runner = asyncio.create_task(consumer.run())
-    _release_once_started(held, work / "a.log")
     asked: list[str] = []
     try:
         await _send("go")
