@@ -300,6 +300,8 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
     capabilities: ChannelCapabilities = ChannelCapabilities()
     _typing_interval: float = 5.0
     _ready_attrs: tuple[str, ...] = ()
+    # The config.yaml key this channel's ``dm_policy`` comes from.
+    _dm_policy_setting: str = "dm_policy"
 
     def __init__(self, config, *, queue_maxsize: int = 1000):
         ChannelPlugin.__init__(self)
@@ -372,7 +374,7 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         # Mention gating: "always" | "group" | "off"
         self.require_mention: str = getattr(config, "require_mention", "group")
 
-        # DM policy: "open" | "allowlist" | "pairing"
+        # DM policy: "open" | "allowlist"
         self.dm_policy: str = getattr(config, "dm_policy", "allowlist")
 
         # Per-sender is_group / was_mentioned for debounce merge
@@ -392,22 +394,42 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         # Build inbound middleware pipeline
         self._inbound_middlewares = self._build_inbound_middlewares()
 
+    def _warn_if_open_dm_policy_ignores_allow_list(self, allowed_senders) -> None:
+        """Warn when ``dm_policy: open`` makes the sender allow-list moot for DMs."""
+        if self.dm_policy == "open" and allowed_senders:
+            _logger.warning(
+                "%s: dm_policy is 'open', so allowed_senders is ignored for direct messages",
+                self.name,
+            )
+
+    def _refuse_removed_dm_policy(self) -> None:
+        """Refuse ``pairing``: read as ``allowlist`` with no allowed senders
+        it would admit everyone."""
+        if str(self.dm_policy).strip().lower() == "pairing":
+            setting = self._dm_policy_setting
+            raise ChannelError(
+                f"{setting}: 'pairing' is no longer supported. List who may "
+                "message the bot with "
+                f"`EvoSci config set {self.name}_allowed_senders <id1,id2>`, "
+                f"then run `EvoSci config set {setting} allowlist`. Under "
+                "'allowlist' a channel with no allowed senders admits everyone; "
+                "'open' lets anyone send direct messages."
+            )
+
     def _build_inbound_middlewares(self) -> list:
         """Build the inbound middleware chain from config and capabilities.
 
         Middleware order:
         1. DedupMiddleware — drop duplicates early
         2. AllowListMiddleware — enforce sender/channel restrictions
-        3. PairingMiddleware — handle DM pairing (if applicable)
-        4. GroupHistoryMiddleware — buffer/inject group history
-        5. MentionGatingMiddleware — filter by mention policy
+        3. GroupHistoryMiddleware — buffer/inject group history
+        4. MentionGatingMiddleware — filter by mention policy
         """
         from .middleware import (
             AllowListMiddleware,
             DedupMiddleware,
             GroupHistoryMiddleware,
             MentionGatingMiddleware,
-            PairingMiddleware,
         )
 
         middlewares = []
@@ -419,6 +441,7 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
             allowed_senders = set(allowed_senders)
         if allowed_channels and not isinstance(allowed_channels, set):
             allowed_channels = set(allowed_channels)
+        self._warn_if_open_dm_policy_ignores_allow_list(allowed_senders)
         middlewares.append(
             AllowListMiddleware(
                 allowed_senders=allowed_senders,
@@ -426,21 +449,8 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
                 dm_policy=self.dm_policy,
             )
         )
-        # Pairing
-        if self.dm_policy == "pairing":
-
-            async def _send_pair(chat_id, text):
-                await self._send_chunk(chat_id, text, text, None, {})
-
-            middlewares.append(
-                PairingMiddleware(
-                    channel_name=self.name,
-                    send_response_fn=_send_pair,
-                    dm_policy=self.dm_policy,
-                )
-            )
         # GroupHistory
-        if self.capabilities.groups:
+        if self.capabilities.groups and self.require_mention != "off":
             middlewares.append(GroupHistoryMiddleware())
         # MentionGating
         if self.capabilities.mentions:
@@ -1328,6 +1338,7 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         while self._running:
             self._stop_unfinished = False
             try:
+                self._refuse_removed_dm_policy()
                 await self.start()
                 self._startup_error = None
                 self._startup_event.set()

@@ -10,7 +10,12 @@ from textual.events import Click
 from textual.widgets import Static
 
 from ...stream.diff_format import build_edit_diff, diff_text
-from ...stream.utils import failure_summary, format_tool_compact_with_result
+from ...stream.utils import (
+    DisplayLimits,
+    cut_middle,
+    failure_summary,
+    format_tool_compact_with_result,
+)
 from .timestamp_mixin import show_timestamp_toast
 
 _SPINNER_FRAMES = "\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f"
@@ -69,6 +74,7 @@ class ToolCallWidget(Vertical):
         self._created_at: float = time.time()
         self._status = "running"
         self._result_content = ""
+        self._failure_line = ""
         self._diff_markup: str | None = None  # cached full diff for toggle
         self._frame = 0
         self._elapsed = 0.0
@@ -147,7 +153,7 @@ class ToolCallWidget(Vertical):
         if not self._result_content:
             return "done"
         if self._status == "error":
-            line = failure_summary(self._tool_name, self._result_content)
+            line = self._failure_line
         else:
             line = self._result_content.strip().split("\n")[0]
         if len(line) > 60:
@@ -163,7 +169,11 @@ class ToolCallWidget(Vertical):
     def set_success(self, content: str) -> None:
         """Mark tool call as successfully completed."""
         self._status = "success"
-        self._result_content = content
+        self._result_content = cut_middle(
+            content.strip(),
+            DisplayLimits.TOOL_RESULT_MAX,
+            DisplayLimits.TOOL_RESULT_TAIL,
+        )
         self._stop_timer()
         with self.app.batch_update():
             self._render_header()
@@ -198,7 +208,13 @@ class ToolCallWidget(Vertical):
     def set_error(self, content: str) -> None:
         """Mark tool call as failed."""
         self._status = "error"
-        self._result_content = content
+        # Read before the cut: a long error's opening tag can fall in the middle.
+        self._failure_line = failure_summary(self._tool_name, content)
+        self._result_content = cut_middle(
+            content.strip(),
+            DisplayLimits.TOOL_RESULT_MAX,
+            DisplayLimits.TOOL_RESULT_TAIL,
+        )
         self._stop_timer()
         with self.app.batch_update():
             self._render_header()
@@ -238,7 +254,6 @@ class ToolCallWidget(Vertical):
             # Short output is shown in full; a long one collapses, failed or not.
             self._collapsed = False
             style = "red dim" if self._status == "error" else "dim"
-            # The stream already keeps a long result's start and end.
             content = self._result_content.strip()
             output_w.update(Text(content, style=style))
             output_w.add_class("--visible")
