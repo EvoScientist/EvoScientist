@@ -65,7 +65,7 @@ def test_rich_cli_checkpointer_supports_cross_loop_reads(tmp_path):
 
         # Contend the saver from the CLI loop before a turn uses it from
         # AsyncRuntime, matching the idle readers in Rich CLI.
-        loop.run_until_complete(
+        completion_results = loop.run_until_complete(
             asyncio.gather(
                 async_notifier.enqueue_completions_from_state(
                     gateway, target, "cross-loop"
@@ -75,6 +75,7 @@ def test_rich_cli_checkpointer_supports_cross_loop_reads(tmp_path):
                 ),
             )
         )
+        assert completion_results == [0, 0]
 
         try:
             loop.run_until_complete(
