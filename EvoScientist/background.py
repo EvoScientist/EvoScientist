@@ -399,11 +399,60 @@ def _kill_process_tree(popen: subprocess.Popen, *, forceful: bool) -> None:
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
     else:
+        # The group id is the shell's pid (start_new_session=True). POSIX does not
+        # reuse it while the group has a member, so this reaches a command that
+        # outlived its shell, which a getpgid lookup on the reaped shell cannot.
+        # EPERM: no member may be signalled; stop() reports what is still running.
         sig = signal.SIGKILL if forceful else signal.SIGTERM
         try:
-            os.killpg(os.getpgid(popen.pid), sig)
-        except ProcessLookupError:
+            os.killpg(popen.pid, sig)
+        except (ProcessLookupError, PermissionError):
             pass
+
+
+def _still_running(popen: subprocess.Popen) -> bool:
+    """Whether any process of the job is alive: the shell, or on POSIX any member
+    of its process group (a zombie counts until it is reaped)."""
+    if popen.poll() is None:
+        return True
+    if os.name == "nt":
+        return False
+    try:
+        os.killpg(popen.pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # members exist that we may not signal
+    return True
+
+
+def _group_members(popen: subprocess.Popen) -> list[int]:
+    """Pids of the job's process group still running, zombies left out (POSIX)."""
+    if os.name == "nt":
+        return []
+    members = []
+    for p in psutil.process_iter(["status"]):
+        if p.info["status"] == psutil.STATUS_ZOMBIE:
+            continue
+        try:
+            if os.getpgid(p.pid) == popen.pid:
+                members.append(p.pid)
+        except OSError:
+            pass
+    return members
+
+
+def _wait_until_stopped(proc: BgProcess) -> bool:
+    """Poll for up to ``_KILL_GRACE_SECONDS`` until no process of the job runs."""
+    deadline = time.time() + _KILL_GRACE_SECONDS
+    while True:
+        with _LOCK:
+            if not _still_running(proc.popen):
+                _record_exit(proc)
+                return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.1)
 
 
 def stop(process_id: str) -> str:
@@ -412,30 +461,43 @@ def stop(process_id: str) -> str:
         proc = _PROCESSES.get(process_id)
         if proc is None:
             return f"No such background process: {process_id!r}."
-        if proc.popen.poll() is not None:
+        finished = proc.popen.poll() is not None
+        if finished:
             _record_exit(proc)
-            return f"Process {process_id} already finished (code {proc.returncode})."
-        # The watcher's popen.wait() reaps without the lock, so a tiny PID-reuse race
-        # remains (getpgid on a recycled pid).  On POSIX ProcessLookupError covers the
-        # common case; on Windows ``Popen.terminate()`` is a no-op on a dead handle
-        # so we poll after the call instead.
-        _kill_process_tree(proc.popen, forceful=False)
-        if proc.popen.poll() is not None:
-            _record_exit(proc)
-            return f"Process {process_id} is no longer running."
-
-    deadline = time.time() + _KILL_GRACE_SECONDS
-    while time.time() < deadline:
-        with _LOCK:
-            if proc.popen.poll() is not None:
+        else:
+            # The watcher's popen.wait() reaps without the lock, so a tiny PID-reuse
+            # race remains (killpg on a recycled pid once the group is empty). On
+            # Windows ``Popen.terminate()`` is a no-op on a dead handle so we poll
+            # after the call instead.
+            _kill_process_tree(proc.popen, forceful=False)
+            if not _still_running(proc.popen):
                 _record_exit(proc)
-                break
-        time.sleep(0.1)
-    else:
+                return f"Process {process_id} is no longer running."
+
+    if finished:
+        # A command left behind on purpose (nohup ... &) is named, not killed.
+        text = f"Process {process_id} already finished (code {proc.returncode})"
+        survivors = _group_members(proc.popen)
+        if not survivors:
+            return f"{text}."
+        return (
+            f"{text}, but processes it started are still running: pids "
+            f"{', '.join(map(str, survivors))}. stop_process does not stop them; "
+            "use kill <PID> if they should stop."
+        )
+
+    if not _wait_until_stopped(proc):
         with _LOCK:
-            if proc.popen.poll() is None:
+            if _still_running(proc.popen):
                 _kill_process_tree(proc.popen, forceful=True)
-            _record_exit(proc)
+        if not _wait_until_stopped(proc):
+            survivors = _group_members(proc.popen)
+            if survivors:
+                return (
+                    f"Sent SIGKILL to background process {process_id} "
+                    f"(name={proc.name!r}), but processes of this job are still "
+                    f"running: pids {', '.join(map(str, survivors))}."
+                )
 
     with _LOCK:
         _record_exit(proc)

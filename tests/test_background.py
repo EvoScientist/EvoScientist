@@ -1,11 +1,18 @@
 """Tests for EvoScientist.background — the background-process manager."""
 
+import errno
+import os
+import shlex
+import signal
 import sys
 import time
 
+import psutil
 import pytest
 
 from EvoScientist import background as bg
+
+_posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
 
 
 def _sleep_cmd(seconds: int) -> str:
@@ -31,6 +38,45 @@ def _wait_until(predicate, timeout=4.0, interval=0.05):
             return True
         time.sleep(interval)
     return False
+
+
+def _term_handling_cmd(pid_file, *, exec_: bool = False) -> str:
+    """A command that ignores SIGTERM in the program and writes its pid once it does.
+
+    Without ``exec`` the trailing ``; true`` keeps the shell as its parent on every
+    POSIX shell (bash would otherwise replace itself with a simple command).
+    """
+    code = (
+        "import os, signal, sys, time; signal.signal(signal.SIGTERM, lambda *a: None); "
+        "open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(600)"
+    )
+    program = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)} {shlex.quote(str(pid_file))}"
+    return f"exec {program}" if exec_ else f"{program}; true"
+
+
+def _alive(pid: int) -> bool:
+    try:
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
+
+
+@pytest.fixture
+def command_pid(tmp_path):
+    """Path the command writes its pid to, and a reader; kills the command at teardown."""
+    pid_file = tmp_path / "command.pid"
+
+    def read() -> int:
+        assert _wait_until(lambda: pid_file.exists() and pid_file.read_text().strip())
+        return int(pid_file.read_text())
+
+    read.path = pid_file
+    yield read
+    if pid_file.exists() and pid_file.read_text().strip():
+        try:
+            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 @pytest.fixture(autouse=True)
@@ -172,18 +218,73 @@ def test_large_log_returns_truncated_tail(tmp_path):
     assert "A" * 5000 not in out  # the head was not loaded
 
 
-def test_stop_kills_running_process(tmp_path):
-    pid = bg.launch(_sleep_cmd(600), str(tmp_path))
+@pytest.mark.parametrize(
+    "command",
+    [
+        "dies on SIGTERM",
+        pytest.param("handles SIGTERM", marks=_posix_only),
+        pytest.param("handles SIGTERM, exec", marks=_posix_only),
+    ],
+)
+def test_stop_kills_running_process(tmp_path, monkeypatch, command_pid, command):
+    if command == "dies on SIGTERM":
+        pid = bg.launch(_sleep_cmd(600), str(tmp_path))
+    else:
+        monkeypatch.setattr(bg, "_KILL_GRACE_SECONDS", 0.5)
+        exec_ = command.endswith("exec")
+        pid = bg.launch(
+            _term_handling_cmd(command_pid.path, exec_=exec_), str(tmp_path)
+        )
+        survivor = command_pid()
     assert "RUNNING" in bg.status(pid)
+    started = time.monotonic()
     out = bg.stop(pid)
     assert "Stopped" in out
-    assert bg._PROCESSES[pid].popen.poll() is not None  # actually terminated
+    assert bg._PROCESSES[pid].returncode is not None  # recorded when stop returns
+    if command == "dies on SIGTERM":
+        assert time.monotonic() - started < bg._KILL_GRACE_SECONDS
+    else:
+        assert not _alive(survivor)
 
 
-def test_stop_already_finished_is_graceful(tmp_path):
-    pid = bg.launch(_true_cmd(), str(tmp_path))
+@pytest.mark.parametrize(
+    "shell_killed_first", [False, pytest.param(True, marks=_posix_only)]
+)
+def test_stop_already_finished_is_graceful(tmp_path, command_pid, shell_killed_first):
+    if shell_killed_first:
+        pid = bg.launch(_term_handling_cmd(command_pid.path), str(tmp_path))
+        survivor = command_pid()
+        os.kill(bg._PROCESSES[pid].pid, signal.SIGTERM)  # `kill <reported pid>`
+    else:
+        pid = bg.launch(_true_cmd(), str(tmp_path))
     assert _wait_until(lambda: bg._PROCESSES[pid].popen.poll() is not None)
-    assert "already finished" in bg.stop(pid)
+    out = bg.stop(pid)
+    assert "already finished" in out
+    if shell_killed_first:
+        assert f"still running: pids {survivor}." in out
+        assert _alive(survivor)  # named, not killed
+    else:
+        assert "still running" not in out
+
+
+@_posix_only
+def test_stop_names_processes_it_may_not_signal(tmp_path, monkeypatch, command_pid):
+    monkeypatch.setattr(bg, "_KILL_GRACE_SECONDS", 0.2)
+    pid = bg.launch(_term_handling_cmd(command_pid.path), str(tmp_path))
+    survivor = command_pid()
+    group = bg._PROCESSES[pid].popen.pid
+    killpg = os.killpg
+
+    def denied(pgid, sig):
+        if pgid == group:  # what kill(2) does when no member may be signalled
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", denied)
+    out = bg.stop(pid)
+    assert "Stopped" not in out
+    assert "still running" in out
+    assert str(survivor) in out
 
 
 def test_exited_elapsed_is_frozen(tmp_path, monkeypatch):
