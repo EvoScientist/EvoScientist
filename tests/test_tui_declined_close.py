@@ -15,6 +15,7 @@ pytest.importorskip("textual")
 from langchain_core.messages import AIMessage
 
 import EvoScientist.cli.tui_interactive as tui_mod
+from EvoScientist.backends import PAUSE_CLOSE_WAIT_SECONDS
 from EvoScientist.channels.hitl_budget import HITL_BUDGET_STOP_NOTICE
 from EvoScientist.channels.interaction import ApprovalOutcome
 from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
@@ -59,6 +60,11 @@ def _written(agent: FakeCheckpointAgent) -> list[str]:
     ]
 
 
+def _close_waits(gateway) -> list[float]:
+    """How long each close waited for the paused run to go idle."""
+    return [timeout for _thread_id, timeout in gateway.idle_waits]
+
+
 def _closed(agent: FakeCheckpointAgent) -> list[tuple[str, str, bool]]:
     """What the close wrote, per call, as facts (``close_result``)."""
     return [close_result(text) for text in _written(agent)]
@@ -99,6 +105,8 @@ async def test_a_reject_on_the_widget_closes_as_rejected(monkeypatch, workspace)
     assert len(turn.gateway.requests) == 1
     assert _closed(agent) == [REJECTED]
     assert agent.next == ()
+    # Only a stop skips the wait for a paused run that is still busy.
+    assert _close_waits(turn.gateway) == [PAUSE_CLOSE_WAIT_SECONDS]
 
 
 async def test_a_widget_nobody_answered_closes_as_unanswered(monkeypatch, workspace):
@@ -481,6 +489,7 @@ async def test_a_stop_flag_set_after_a_decline_still_closes(monkeypatch, workspa
         display_mod.discard_stream_cancel("tui-stop")
     assert len(turn.gateway.requests) == 1
     assert _closed(agent) == [REJECTED]
+    assert _close_waits(turn.gateway) == [0]
 
 
 @pytest.mark.parametrize(
@@ -518,6 +527,7 @@ async def test_a_stop_while_the_channel_is_asked_closes_as_rejected(
     assert len(turn.gateway.requests) == 1
     assert _closed(agent) == [REJECTED]
     assert agent.next == ()
+    assert _close_waits(turn.gateway) == [0]
 
 
 # -- Ctrl+C, through the real action (it cancels the turn's task) ------------------------------
@@ -536,6 +546,7 @@ async def test_ctrl_c_on_the_open_widget_is_a_rejection(monkeypatch, workspace):
     )
     assert len(turn.gateway.requests) == 1
     assert _closed(agent) == [REJECTED]
+    assert _close_waits(turn.gateway) == [0]
 
 
 async def test_ctrl_c_on_the_open_widget_does_not_cancel_the_turn(
