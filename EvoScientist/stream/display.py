@@ -341,8 +341,6 @@ _stream_cancel_events: dict[str, _StreamCancelEvent] = {
 # their owned-runtime handle so a request can interrupt a blocked ``__anext__``
 # immediately instead of waiting for the model to emit another event.
 _stream_cancel_handles: dict[str, set[RuntimeHandle[Any]]] = {}
-# Backward-compat alias used by older tests and direct imports.
-_stream_cancel_event = _stream_cancel_events[_DEFAULT_STREAM_CANCEL_SCOPE]
 
 
 def _stream_cancel_scope_key(cancel_scope: str | None) -> str:
