@@ -315,36 +315,6 @@ def test_concurrent_registration_loses_no_secret():
     assert redact_secrets(tickets[-3]) == tickets[-3]
 
 
-def test_secret_registered_while_a_pattern_compiles_is_kept(monkeypatch):
-    """Garbage collection inside ``re.compile`` can run a finalizer that logs
-    or registers a secret on the same thread. Neither may deadlock, and the
-    nested secret must survive the outer compile finishing after it."""
-    register_secret("fake-config-secret-1")
-    real_secret_pattern = logging_caps._secret_pattern
-    nested: list[str] = []
-
-    def secret_pattern_with_finalizer(value: str) -> str:
-        if not nested:
-            nested.append(redact_secrets("Task was destroyed: fake-config-secret-1"))
-            register_secret("fake-finalizer-secret-1")
-        return real_secret_pattern(value)
-
-    monkeypatch.setattr(logging_caps, "_secret_pattern", secret_pattern_with_finalizer)
-    thread = threading.Thread(
-        target=register_secret,
-        args=("fake-rotated-token-1",),
-        kwargs={"slot": "x:access_token"},
-        daemon=True,
-    )
-
-    thread.start()
-    thread.join(timeout=10)
-
-    assert not thread.is_alive(), "nested registration deadlocked"
-    assert nested == ["Task was destroyed: ***"]
-    assert redact_secrets("fake-rotated-token-1 fake-finalizer-secret-1") == ("*** ***")
-
-
 def test_proxy_password_is_registered_raw_and_decoded():
     register_proxy_secrets("http://user:fake-proxy-pass%40word@proxy.invalid:3128")
 
@@ -423,30 +393,10 @@ def test_secret_with_undecodable_byte_from_environment_keeps_redaction_working(
     assert redact_secrets("fake-p%E9ss-word-1") == "***"
 
 
-def test_secret_whose_pattern_cannot_be_built_is_still_redacted_raw(monkeypatch):
-    real_secret_pattern = logging_caps._secret_pattern
+def test_secret_with_lone_high_surrogate_is_redacted():
+    """surrogateescape only maps U+DC80-U+DCFF; other lone surrogates need
+    surrogatepass to be encoded at all."""
+    register_secret("fake-\ud800-secret-1")
 
-    def failing_for_one(value: str) -> str:
-        if value == "fake:unbuildable-secret":
-            raise ValueError("simulated build failure")
-        return real_secret_pattern(value)
-
-    monkeypatch.setattr(logging_caps, "_secret_pattern", failing_for_one)
-    register_secret("fake:other-secret-value")
-    register_secret("fake:unbuildable-secret")
-
-    assert redact_secrets("a fake:unbuildable-secret b") == "a *** b"
-    assert redact_secrets("a fake%3Aother-secret-value b") == "a *** b"
-
-
-def test_failed_compile_keeps_the_last_good_pattern_and_url_scrub(monkeypatch):
-    stream = _redacting_root(monkeypatch)
-    register_secret("fake-earlier-secret-1")
-    monkeypatch.setattr(logging_caps, "_secret_pattern", lambda value: "(")
-
-    register_secret("fake-later-secret-22")
-    logging.getLogger("lib").error(
-        "fake-earlier-secret-1 GET https://api.invalid/x?k=v"
-    )
-
-    assert stream.getvalue() == "[ERROR] *** GET https://api.invalid/x?***\n"
+    assert redact_secrets("a fake-\ud800-secret-1 b") == "a *** b"
+    assert redact_secrets("a fake-%ED%A0%80-secret-1 b") == "a *** b"

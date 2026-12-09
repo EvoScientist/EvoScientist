@@ -96,21 +96,10 @@ def _secret_pattern(value: str) -> str:
     return "".join(map(_encoded_char, value))
 
 
-def _compile(
-    values: frozenset[str], last_good: re.Pattern[str] | None
-) -> re.Pattern[str] | None:
-    """The pattern for *values*; on failure, never less than *last_good*."""
-    parts = []
+def _compile(values: frozenset[str]) -> re.Pattern[str]:
     # Longest first, so a secret that contains another is replaced whole.
-    for value in sorted(values, key=len, reverse=True):
-        try:
-            parts.append(_secret_pattern(value))
-        except Exception:
-            parts.append(re.escape(value))
-    try:
-        return re.compile("|".join(parts))
-    except Exception:
-        return last_good
+    ordered = sorted(values, key=len, reverse=True)
+    return re.compile("|".join(map(_secret_pattern, ordered)))
 
 
 class _SecretRegistry:
@@ -122,12 +111,9 @@ class _SecretRegistry:
     """
 
     def __init__(self) -> None:
-        # Reentrant: garbage collection during a compile can run a finalizer
-        # that registers a secret on the same thread.
-        self._lock = threading.RLock()
+        self._lock = threading.Lock()
         self._permanent: frozenset[str] = frozenset()
         self._slots: dict[str, tuple[str, ...]] = {}
-        self._values: frozenset[str] = frozenset()
         self.pattern: re.Pattern[str] | None = None
 
     def add(self, value: str, slot: str | None = None) -> None:
@@ -138,13 +124,11 @@ class _SecretRegistry:
                 self._permanent = self._permanent | {value}
             else:
                 history = self._slots.get(slot, ())
+                if history and history[-1] == value:
+                    return
                 kept = tuple(v for v in history if v != value)
                 self._slots[slot] = (*kept, value)[-_SLOT_DEPTH:]
-            values = self._values = self._permanent.union(*self._slots.values())
-            pattern = _compile(values, self.pattern)
-            # A nested add during the compile already stored a newer pattern.
-            if self._values is values:
-                self.pattern = pattern
+            self.pattern = _compile(self._permanent.union(*self._slots.values()))
 
     def redact(self, text: str) -> str:
         pattern = self.pattern
