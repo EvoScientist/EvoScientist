@@ -1,5 +1,6 @@
 """Tests for EvoScientist.background — the background-process manager."""
 
+import ctypes
 import errno
 import os
 import shlex
@@ -13,6 +14,7 @@ import pytest
 from EvoScientist import background as bg
 
 _posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+_linux_only = pytest.mark.skipif(sys.platform != "linux", reason="Linux prctl")
 
 
 def _sleep_cmd(seconds: int) -> str:
@@ -40,18 +42,33 @@ def _wait_until(predicate, timeout=4.0, interval=0.05):
     return False
 
 
-def _term_handling_cmd(pid_file, *, exec_: bool = False) -> str:
-    """A command that ignores SIGTERM in the program and writes its pid once it does.
+def _pid_writing_cmd(
+    pid_file, *, shape: str = "child", handles_term: bool = True
+) -> str:
+    """A command that writes its pid (after ignoring SIGTERM, when it does).
 
-    Without ``exec`` the trailing ``; true`` keeps the shell as its parent on every
-    POSIX shell (bash would otherwise replace itself with a simple command).
+    ``shape``: ``child`` keeps the shell as its parent on every POSIX shell (the
+    trailing ``; true`` stops bash replacing itself with a simple command); ``exec``
+    makes it the shell itself; ``orphan`` detaches it from the shell at once.
     """
+    ignore = "signal.signal(signal.SIGTERM, lambda *a: None); " if handles_term else ""
     code = (
-        "import os, signal, sys, time; signal.signal(signal.SIGTERM, lambda *a: None); "
+        f"import os, signal, sys, time; {ignore}"
         "open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(600)"
     )
     program = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)} {shlex.quote(str(pid_file))}"
-    return f"exec {program}" if exec_ else f"{program}; true"
+    return {
+        "child": f"{program}; true",
+        "exec": f"exec {program}",
+        "orphan": f"( {program} & ); exec sleep 600",
+    }[shape]
+
+
+def _set_child_subreaper(on: bool) -> None:
+    """Make this process adopt orphaned descendants (Linux ``PR_SET_CHILD_SUBREAPER``)."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, int(on), 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl(PR_SET_CHILD_SUBREAPER)")
 
 
 def _alive(pid: int) -> bool:
@@ -224,26 +241,46 @@ def test_large_log_returns_truncated_tail(tmp_path):
         "dies on SIGTERM",
         pytest.param("handles SIGTERM", marks=_posix_only),
         pytest.param("handles SIGTERM, exec", marks=_posix_only),
+        pytest.param("dies on SIGTERM, nothing reaps it", marks=_linux_only),
     ],
 )
-def test_stop_kills_running_process(tmp_path, monkeypatch, command_pid, command):
+def test_stop_kills_running_process(
+    tmp_path, monkeypatch, request, command_pid, command
+):
+    fast = command.startswith("dies on SIGTERM")
+    # Large for the fast cases, so a stop that waits for the grace period fails.
+    monkeypatch.setattr(bg, "_KILL_GRACE_SECONDS", 10.0 if fast else 0.5)
+    unreaped = command.endswith("nothing reaps it")
     if command == "dies on SIGTERM":
         pid = bg.launch(_sleep_cmd(600), str(tmp_path))
     else:
-        monkeypatch.setattr(bg, "_KILL_GRACE_SECONDS", 0.5)
-        exec_ = command.endswith("exec")
+        if unreaped:
+            # The orphaned command is adopted by this process, which does not reap
+            # it, as a PID 1 without an init would not: a zombie stays in the group.
+            _set_child_subreaper(True)
+            request.addfinalizer(lambda: _set_child_subreaper(False))
+        shape = (
+            "orphan" if unreaped else "exec" if command.endswith("exec") else "child"
+        )
         pid = bg.launch(
-            _term_handling_cmd(command_pid.path, exec_=exec_), str(tmp_path)
+            _pid_writing_cmd(command_pid.path, shape=shape, handles_term=not fast),
+            str(tmp_path),
         )
         survivor = command_pid()
     assert "RUNNING" in bg.status(pid)
     started = time.monotonic()
-    out = bg.stop(pid)
+    try:
+        out = bg.stop(pid)
+        elapsed = time.monotonic() - started
+    finally:
+        if unreaped:
+            os.kill(survivor, signal.SIGKILL)
+            os.waitpid(survivor, 0)
     assert "Stopped" in out
-    assert bg._PROCESSES[pid].returncode is not None  # recorded when stop returns
-    if command == "dies on SIGTERM":
-        assert time.monotonic() - started < bg._KILL_GRACE_SECONDS
-    else:
+    assert bg.terminal_status(bg._PROCESSES[pid]) == "interrupted"  # when stop returns
+    if fast:
+        assert elapsed < 3.0
+    if command != "dies on SIGTERM":
         assert not _alive(survivor)
 
 
@@ -252,7 +289,7 @@ def test_stop_kills_running_process(tmp_path, monkeypatch, command_pid, command)
 )
 def test_stop_already_finished_is_graceful(tmp_path, command_pid, shell_killed_first):
     if shell_killed_first:
-        pid = bg.launch(_term_handling_cmd(command_pid.path), str(tmp_path))
+        pid = bg.launch(_pid_writing_cmd(command_pid.path), str(tmp_path))
         survivor = command_pid()
         os.kill(bg._PROCESSES[pid].pid, signal.SIGTERM)  # `kill <reported pid>`
     else:
@@ -270,7 +307,7 @@ def test_stop_already_finished_is_graceful(tmp_path, command_pid, shell_killed_f
 @_posix_only
 def test_stop_names_processes_it_may_not_signal(tmp_path, monkeypatch, command_pid):
     monkeypatch.setattr(bg, "_KILL_GRACE_SECONDS", 0.2)
-    pid = bg.launch(_term_handling_cmd(command_pid.path), str(tmp_path))
+    pid = bg.launch(_pid_writing_cmd(command_pid.path), str(tmp_path))
     survivor = command_pid()
     group = bg._PROCESSES[pid].popen.pid
     killpg = os.killpg

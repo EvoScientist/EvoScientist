@@ -7,7 +7,8 @@ A *process* here is a single detached OS process launched via ``run_in_backgroun
 The registry is **module-global (process-level)**: processes survive ``/new`` and
 ``/resume`` within the same CLI process, but are not persisted across a CLI restart.
 The live ``Popen`` handle is held so ``poll()`` / ``returncode`` stay authoritative
-(no PID-reuse risk).
+for the shell. On POSIX the job's process group is addressed by the shell's pid
+(``start_new_session=True``), which POSIX does not reuse while the group has a member.
 
 Command validation and cwd resolution happen at the tool layer
 (``middleware/background.py``); this module is the pure execution + tracking mechanism
@@ -411,24 +412,29 @@ def _kill_process_tree(popen: subprocess.Popen, *, forceful: bool) -> None:
 
 
 def _still_running(popen: subprocess.Popen) -> bool:
-    """Whether any process of the job is alive: the shell, or on POSIX any member
-    of its process group (a zombie counts until it is reaped)."""
+    """Whether any process of the job is alive: the shell, or on POSIX a member of
+    its process group that is not a zombie (nothing may reap one, e.g. EvoSci as
+    PID 1 without an init)."""
     if popen.poll() is None:
         return True
     if os.name == "nt":
         return False
     try:
-        os.killpg(popen.pid, 0)
+        os.killpg(popen.pid, 0)  # cheap test for an empty group
     except ProcessLookupError:
         return False
     except PermissionError:
         pass  # members exist that we may not signal
-    return True
+    return bool(_group_members(popen))
 
 
 def _group_members(popen: subprocess.Popen) -> list[int]:
     """Pids of the job's process group still running, zombies left out (POSIX)."""
     if os.name == "nt":
+        return []
+    # POSIX does not reuse a pid while a group with that id exists, so once our
+    # shell is reaped, a live process holding its pid means our group has ended.
+    if popen.returncode is not None and psutil.pid_exists(popen.pid):
         return []
     members = []
     for p in psutil.process_iter(["status"]):
@@ -444,19 +450,26 @@ def _group_members(popen: subprocess.Popen) -> list[int]:
 
 def _wait_until_stopped(proc: BgProcess) -> bool:
     """Poll for up to ``_KILL_GRACE_SECONDS`` until no process of the job runs."""
-    deadline = time.time() + _KILL_GRACE_SECONDS
+    deadline = time.monotonic() + _KILL_GRACE_SECONDS
     while True:
-        with _LOCK:
-            if not _still_running(proc.popen):
+        # The group scan runs outside the lock; only the record needs it.
+        if not _still_running(proc.popen):
+            with _LOCK:
                 _record_exit(proc)
-                return True
-        if time.time() >= deadline:
+            return True
+        if time.monotonic() >= deadline:
             return False
         time.sleep(0.1)
 
 
 def stop(process_id: str) -> str:
-    """Terminate ``process_id`` and its process group (SIGTERM, then SIGKILL)."""
+    """Terminate ``process_id`` and its process group.
+
+    SIGTERM, then SIGKILL after ``_KILL_GRACE_SECONDS``, then up to the same time
+    again for the exit, so a stop takes at most about twice the grace period. A job
+    that already finished is not signalled: processes of its group that are still
+    running (a command left behind with ``nohup ... &``) are named instead.
+    """
     with _LOCK:
         proc = _PROCESSES.get(process_id)
         if proc is None:
@@ -470,9 +483,11 @@ def stop(process_id: str) -> str:
             # Windows ``Popen.terminate()`` is a no-op on a dead handle so we poll
             # after the call instead.
             _kill_process_tree(proc.popen, forceful=False)
-            if not _still_running(proc.popen):
-                _record_exit(proc)
-                return f"Process {process_id} is no longer running."
+
+    if not finished and not _still_running(proc.popen):
+        with _LOCK:
+            _record_exit(proc)
+        return f"Process {process_id} is no longer running."
 
     if finished:
         # A command left behind on purpose (nohup ... &) is named, not killed.
@@ -487,9 +502,8 @@ def stop(process_id: str) -> str:
         )
 
     if not _wait_until_stopped(proc):
-        with _LOCK:
-            if _still_running(proc.popen):
-                _kill_process_tree(proc.popen, forceful=True)
+        if _still_running(proc.popen):
+            _kill_process_tree(proc.popen, forceful=True)
         if not _wait_until_stopped(proc):
             survivors = _group_members(proc.popen)
             if survivors:
