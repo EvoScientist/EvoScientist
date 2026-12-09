@@ -1344,8 +1344,12 @@ async def test_a_question_and_an_approval_share_one_resume(monkeypatch, workspac
 
 @pytest.mark.parametrize(
     ("granted", "carries"),
-    [((True, True), True), ((False, True), False)],
-    ids=["every answer from the grant", "one answer from a human"],
+    [((True, True), True), ((False, True), False), ((True, False), False)],
+    ids=[
+        "every answer from the grant",
+        "the first answer from a human",
+        "the second answer from a human",
+    ],
 )
 async def test_the_grant_goes_with_the_resume_only_if_every_answer_carries_it(
     monkeypatch, workspace, granted, carries

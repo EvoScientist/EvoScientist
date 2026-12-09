@@ -626,8 +626,16 @@ class TestConsumerClosesAtADecline:
         assert len(gateway.requests) == 2
         assert _closed(agent) == [REJECTED]
 
+    @pytest.mark.parametrize(
+        ("failure", "notice"),
+        [
+            ("error", "Sorry, something went wrong"),
+            ("timeout", "Sorry, the response timed out"),
+        ],
+        ids=["error", "timeout"],
+    )
     async def test_a_reply_kept_for_a_new_turn_is_reported_when_the_resume_fails(
-        self, tmp_path
+        self, tmp_path, failure, notice
     ):
         """#629: A approved, B answered with a new instruction. The resume of
         A fails, so the instruction is not started; the user is told."""
@@ -644,11 +652,15 @@ class TestConsumerClosesAtADecline:
             nonlocal calls
             calls += 1
             if calls == 2:
-                raise RuntimeError("resume refused")
+                if failure == "error":
+                    raise RuntimeError("resume refused")
+                await asyncio.Event().wait()
             yield first
             yield second
 
         consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
+        if failure == "timeout":
+            consumer._inference_timeout = 0.2
         await self._send(bus)
         task = asyncio.create_task(consumer.run())
         replies = iter(["1", "do something else instead"])
@@ -660,8 +672,56 @@ class TestConsumerClosesAtADecline:
                 await self._send(bus, content=next(replies))
         await self._stop(consumer, task)
 
-        assert "Sorry, something went wrong" in sent[-2]
+        assert notice in sent[-2]
         assert len(gateway.requests) == 2
+
+    async def test_a_decline_at_the_first_pause_asks_nothing_more(self, tmp_path):
+        """#629: of two pauses the first is rejected; the second is not asked
+        and nothing is resumed."""
+        agent = _parked_agent()
+
+        async def _fake_stream(_request):
+            yield {**interrupt_event(1), "interrupt_id": "1" * 32}
+            yield {**interrupt_event(2), "interrupt_id": "2" * 32}
+
+        sent, gateway = await self._decline(tmp_path, agent, "2", stream=_fake_stream)
+        assert len([text for text in sent if "Approval Required" in text]) == 1
+        assert len(gateway.requests) == 1
+        assert _closed(agent) == [REJECTED]
+
+    async def test_a_spent_budget_at_the_first_pause_asks_nothing_more(
+        self, tmp_path, monkeypatch
+    ):
+        """#629: the budget refuses the first of two pauses; the second is not
+        asked and nothing is resumed."""
+        import asyncio
+
+        import EvoScientist.channels.consumer as consumer_mod
+
+        resolved = 0
+
+        async def _resolve(*_args, **_kwargs):
+            nonlocal resolved
+            resolved += 1
+            return ApprovalOutcome(budget_exhausted=True)
+
+        monkeypatch.setattr(consumer_mod, "resolve_approval", _resolve)
+        agent = _parked_agent()
+
+        async def _fake_stream(_request):
+            yield {**interrupt_event(1), "interrupt_id": "1" * 32}
+            yield {**interrupt_event(2), "interrupt_id": "2" * 32}
+
+        consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
+        await self._send(bus)
+        task = asyncio.create_task(consumer.run())
+        sent = (await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)).content
+        await self._stop(consumer, task)
+
+        assert sent == "Approval round limit reached; stopping this turn."
+        assert resolved == 1
+        assert len(gateway.requests) == 1
+        assert _closed(agent) == [ROUND_LIMIT]
 
     async def test_a_spent_budget_still_resumes_the_approvals_it_holds(
         self, tmp_path, monkeypatch
@@ -853,8 +913,12 @@ class TestConsumerClosesAtADecline:
 
     @pytest.mark.parametrize(
         ("granted", "carries"),
-        [((True, True), True), ((False, True), False)],
-        ids=["every answer from the grant", "one answer from a human"],
+        [((True, True), True), ((False, True), False), ((True, False), False)],
+        ids=[
+            "every answer from the grant",
+            "the first answer from a human",
+            "the second answer from a human",
+        ],
     )
     async def test_the_grant_goes_with_the_resume_only_if_every_answer_carries_it(
         self, tmp_path, monkeypatch, granted, carries
