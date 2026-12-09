@@ -59,6 +59,25 @@ class StreamEventEmitter:
         )
 
     @staticmethod
+    def file_change(
+        tool_call_id: str,
+        change: dict[str, Any],
+        *,
+        subagent: str = "",
+        instance_id: str = "",
+    ) -> StreamEvent:
+        """What a file tool changed, once its result is stored."""
+        data: dict[str, Any] = {
+            "type": "file_change",
+            "id": tool_call_id,
+            "file_change": change,
+        }
+        if subagent:
+            data["subagent"] = subagent
+            data["instance_id"] = instance_id
+        return StreamEvent("file_change", data)
+
+    @staticmethod
     def subagent_start(
         name: str, description: str, instance_id: str, tool_call_id: str
     ) -> StreamEvent:
