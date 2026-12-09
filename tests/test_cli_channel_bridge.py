@@ -156,8 +156,10 @@ class TestBridgeTimeouts:
 
         channel_mod.channel_ask_user_prompt({"questions": questions}, msg)
 
-        # Each question at least sends its prompt and waits for the reply.
-        per_question = channel_mod.ASK_USER_TIMEOUT + channel_mod._BRIDGE_SEND_TIMEOUT
+        # An "Other" answer waits for two replies and sends up to three messages.
+        per_question = (
+            2 * channel_mod.ASK_USER_TIMEOUT + 3 * channel_mod._BRIDGE_SEND_TIMEOUT
+        )
         assert seen["timeout"] > len(questions) * per_question
 
     def test_outer_timeout_cancels_engine_and_releases_reply_slot(self, monkeypatch):

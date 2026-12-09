@@ -1883,6 +1883,20 @@ class TestPatchOpenAICompatContent:
         called_msgs = model.calls[0]
         assert called_msgs[0].content == [{"type": "text", "text": "see"}, img]
 
+    async def test_agenerate_flattened(self):
+        from langchain_core.messages import HumanMessage
+
+        from EvoScientist.llm.patches import _patch_openai_compat_content
+
+        model = self._make_model()
+        _patch_openai_compat_content(model)
+
+        await model._agenerate(
+            [HumanMessage(content=[{"type": "text", "text": "hello"}])]
+        )
+
+        assert model.calls[0][0].content == "hello"
+
     async def test_agenerate_preserves_media(self):
         from langchain_core.messages import HumanMessage
 
@@ -2802,9 +2816,13 @@ class TestAnthropicStripForeignReasoning:
             pytest.param(
                 [
                     {"type": "reasoning_content", "reasoning_content": {"text": "hm"}},
+                    {"type": "thinking", "thinking": "hm", "signature": "sig"},
                     {"type": "text", "text": "hi"},
                 ],
-                [{"type": "text", "text": "hi"}],
+                [
+                    {"type": "thinking", "thinking": "hm", "signature": "sig"},
+                    {"type": "text", "text": "hi"},
+                ],
                 id="foreign-reasoning-dropped",
             ),
             pytest.param(
