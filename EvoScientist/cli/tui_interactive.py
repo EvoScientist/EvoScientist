@@ -2780,7 +2780,7 @@ def run_textual_interactive(
                                 if sa_w.asks(action_reqs)
                             )
                             # Before the budget checks and the automatic
-                            # answers: after a decline nothing restarts the turn.
+                            # answers: after a decline no later pause is answered.
                             interrupt_id = event.get("interrupt_id")
                             if (
                                 _hitl_declined is not None
