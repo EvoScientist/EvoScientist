@@ -218,10 +218,6 @@ class _CrossLoopAsyncLock:
             return
         self._locked = False
 
-    def locked(self) -> bool:
-        with self._guard:
-            return self._locked
-
     async def __aenter__(self) -> None:
         await self.acquire()
 
