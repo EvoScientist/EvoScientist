@@ -718,14 +718,6 @@ def _stream_with_waits(
     return _fake_stream
 
 
-async def _until(pilot, condition) -> None:
-    for _ in range(200):
-        await pilot.pause()
-        if condition():
-            return
-    raise AssertionError("the turn never reached the expected point")
-
-
 class _Running:
     """A turn that is driven step by step: the test opens the gates."""
 
@@ -755,9 +747,17 @@ class _Running:
         return self
 
     async def reached_call(self, number: int) -> None:
-        """The stream call ``number`` waits at its gate, so the TUI has handled
-        every event before it: it pulls them one at a time."""
-        await asyncio.wait_for(self.reached.wait(), timeout=10)
+        """The next gate is reached, in stream call ``number``: the TUI has
+        handled every event before it, as it pulls them one at a time."""
+        gate = asyncio.ensure_future(self.reached.wait())
+        done, _ = await asyncio.wait(
+            {gate, self.turn}, timeout=10, return_when=asyncio.FIRST_COMPLETED
+        )
+        gate.cancel()
+        if gate not in done and self.turn in done:
+            self.turn.result()
+        assert self.reached.is_set(), f"no stream call reached its gate: {self.turn}"
+        self.reached.clear()
         assert len(self.gateway.requests) == number
         await self.pilot.pause()
 

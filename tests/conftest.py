@@ -444,7 +444,6 @@ def _fresh_stream_cancel(monkeypatch):
         "_stream_cancel_events",
         {display._DEFAULT_STREAM_CANCEL_SCOPE: default},
     )
-    monkeypatch.setattr(display, "_stream_cancel_event", default)
     monkeypatch.setattr(display, "_stream_cancel_handles", {})
 
 

@@ -1025,16 +1025,19 @@ def test_stop_while_waiting_for_lock_starts_nothing(h, capsys, monkeypatch):
     from EvoScientist.langgraph_dev import manager as lgm
 
     monkeypatch.setattr(lgm, "_START_BUDGET", 5.0)
+    report = lgm._Waits.report
+
+    def stop_once_waiting(self, waiting: bool) -> None:
+        report(self, waiting)
+        if waiting:
+            h.close_stdin()
+
+    monkeypatch.setattr(lgm._Waits, "report", stop_once_waiting)
     holder = LockHolder()
-    closer = threading.Timer(0.3, h.close_stdin)
-    closer.start()
     try:
         code, lines = h.run(capsys)
     finally:
         holder.done()
-        # The run ends at the EOF, maybe before the timer's close_stdin returns:
-        # the fixture's close_stdin must not close the descriptor again.
-        closer.join()
     assert code == 0
     assert _events(lines) == ["starting", "stopped"]
     assert h.started is None
