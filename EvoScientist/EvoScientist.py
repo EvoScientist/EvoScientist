@@ -1329,6 +1329,22 @@ def _build_hitl_interrupt_on(
     }
 
 
+def _enable_foreground_paper_search(kwargs: dict) -> None:
+    from .proactive.paper_only import paper_tldr_enabled
+
+    if not paper_tldr_enabled():
+        return
+    from .proactive.paper_search import PAPER_SEARCH, ROUTING, paper_search_spec
+
+    # Both MCP branches have finished applying ordinary subagent middleware.
+    # Reserve this sync name in the demo so a skill can't supply these records.
+    kwargs["subagents"] = [
+        spec for spec in kwargs["subagents"] if spec["name"] != PAPER_SEARCH
+    ]
+    kwargs["subagents"].append(paper_search_spec())
+    kwargs["system_prompt"] += ROUTING
+
+
 def _get_default_agent():
     """Build the default agent (no checkpointer) on first access.
 
@@ -1356,6 +1372,7 @@ def build_main_graph(workspace: Workspace, *, work_dir: str | Path):
     be = _get_default_backend(workspace, work_dir=work_dir)
     mw = _get_default_middleware(workspace=workspace, work_dir=work_dir, backend=be)
     kwargs = load_mcp_and_build_kwargs(be, mw, workspace=workspace, work_dir=work_dir)
+    _enable_foreground_paper_search(kwargs)
     return create_deep_agent(
         **kwargs,
         interrupt_on=_build_hitl_interrupt_on(honor_approve_all=False),
@@ -1386,6 +1403,7 @@ def create_cli_agent(
     on_mcp_progress=None,
     events: "MiddlewareEventSink | None" = None,
     runtime: "AsyncRuntime | None" = None,
+    for_shadow: bool = False,
 ) -> "CompiledStateGraph":
     """Create agent with checkpointer for CLI multi-turn support.
 
@@ -1416,6 +1434,7 @@ def create_cli_agent(
             favor of the ``_ensure_chat_model()`` fallback.
         runtime: Optional application-scoped runtime for synchronous MCP tool
             discovery. Direct callers get a scoped runtime when omitted.
+        for_shadow: Omit the foreground-only demo paper-search delegate.
     """
     from deepagents import create_deep_agent
     from deepagents.backends import CompositeBackend
@@ -1485,6 +1504,8 @@ def create_cli_agent(
         runtime=runtime,
     )
 
+    if not for_shadow:
+        _enable_foreground_paper_search(kwargs)
     return create_deep_agent(
         **kwargs,
         checkpointer=checkpointer,

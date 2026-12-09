@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 from datetime import UTC, datetime, timedelta
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
@@ -466,3 +468,112 @@ def test_a_tick_whose_dependencies_fail_to_load_fails_alone(
 
     assert len(shadow_calls) == 1
     assert state["last_tick"][0]["stage"] == "decided"
+
+
+# ---- demo mode routing ------------------------------------------------------
+
+
+@pytest.mark.parametrize("outcome", ["decided", "stale", "error"])
+def test_paper_only_wins_over_ranker(tick, workspace, monkeypatch, caplog, outcome):
+    from EvoScientist.proactive import paper_only, ranker, shadow
+
+    run, threads, _, _ = tick
+    monkeypatch.setenv(paper_only.PAPER_ONLY_ENV, "1")
+    monkeypatch.setenv(ranker.RANKER_ENV, "1")
+    judge = MagicMock(side_effect=AssertionError("paper-only must not build a judge"))
+    monkeypatch.setattr(ranker, "build_judge", judge)
+    caplog.set_level(logging.INFO, logger=paper_only.__name__)
+
+    threads["t1"] = entry = _thread(workspace)
+    messages = entry["state"]["values"]["messages"]
+    messages[0]["content"] = "How should we evaluate judge calibration?"
+    messages.insert(
+        1,
+        {
+            "type": "tool",
+            "tool_call_id": "c1",
+            "content": "- **Calibrated judges** (arXiv:2402.22222): calibration with small models",
+        },
+    )
+
+    async def select(graph, context, trigger):
+        if outcome == "error":
+            raise RuntimeError("mock provider failure")
+        if outcome == "stale":
+            entry["state"]["checkpoint"]["checkpoint_id"] = "h2"
+        return json.dumps(
+            {
+                "arxiv_id": "2402.22222",
+                "focus": "judge calibration",
+                "support": ["U1"],
+                "why_excerpt": "calibration with small models",
+            }
+        )
+
+    turn = AsyncMock(side_effect=select)
+    monkeypatch.setattr(shadow, "run_shadow_turn", turn)
+    state = run(_candidates("t1"))
+
+    turn.assert_awaited_once()
+    judge.assert_not_called()
+    assert state["last_tick"][0]["stage"] == outcome
+    if outcome == "decided":
+        [decision] = state["decisions"]
+        assert decision["text"].startswith(
+            "Calibrated judges — https://arxiv.org/abs/2402.22222"
+        )
+        assert decision["head"] == "h1"
+        assert state["evaluated"] == {"t1": "m2"}
+    else:
+        assert state["decisions"] == []
+        assert state["evaluated"] == {}
+    if outcome == "error":
+        assert state["failures"]["t1"]["count"] == 1
+        assert any(
+            r.args[1]["status"] == "error" and r.args[1]["pool_size"] == 1
+            for r in caplog.records
+            if r.name == paper_only.__name__
+        )
+
+
+def test_paper_only_checked_after_gate_and_skips_build_on_empty_pool(
+    tick, workspace, monkeypatch
+):
+    from EvoScientist.proactive import paper_only, ranker
+
+    run, threads, shadow_calls, _ = tick
+    monkeypatch.setenv(paper_only.PAPER_ONLY_ENV, "1")
+    monkeypatch.setenv(ranker.RANKER_ENV, "1")
+    enabled = MagicMock(wraps=paper_only.paper_only_enabled)
+    monkeypatch.setattr(paper_only, "paper_only_enabled", enabled)
+    build = MagicMock(side_effect=AssertionError("no shadow build expected"))
+    monkeypatch.setattr(proactive_graph, "_build_shadow", build)
+    threads["gated"] = _thread(workspace, armed=False)
+    threads["empty"] = _thread(workspace)
+
+    state = run(_candidates("gated", "empty"))
+
+    enabled.assert_called_once()
+    build.assert_not_called()
+    assert shadow_calls == []
+    assert state["decisions"] == []
+    assert state["last_tick"] == [
+        {"thread_id": "gated", "stage": "gate_rejected", "reason": "not_armed"},
+        {"thread_id": "empty", "stage": "no_push", "reason": "no_push"},
+    ]
+
+
+def test_ranker_only_still_routes_to_ranker(tick, workspace, monkeypatch):
+    from EvoScientist.proactive import ranker
+
+    run, threads, _, _ = tick
+    monkeypatch.setenv(ranker.RANKER_ENV, "1")
+    monkeypatch.setattr(ranker, "build_judge", MagicMock())
+    rank = AsyncMock(return_value="Ranked suggestion.")
+    monkeypatch.setattr(ranker, "run_ranker", rank)
+    threads["t1"] = _thread(workspace)
+
+    state = run(_candidates("t1"))
+
+    rank.assert_awaited_once()
+    assert state["decisions"][0]["text"] == "Ranked suggestion."
