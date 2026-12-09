@@ -186,8 +186,6 @@ async def test_dingtalk_ticket_in_failed_gateway_response_is_redacted():
 
 async def test_dingtalk_reconnects_do_not_grow_the_registry():
     """Every reconnect fetches a new ticket; only the last two are kept."""
-    from EvoScientist.channels import logging_caps
-
     channel = _build("dingtalk_client_secret", "fake-dingtalk-client-secret")
     responses = []
     for i in range(50):
@@ -199,17 +197,14 @@ async def test_dingtalk_reconnects_do_not_grow_the_registry():
         responses.append(response)
     channel._http_client = MagicMock(post=AsyncMock(side_effect=responses))
 
-    await channel._get_ws_url()
-    await channel._get_ws_url()
-    size = len(logging_caps._registry._values)
-    for _ in range(48):
+    for _ in range(50):
         await channel._get_ws_url()
 
-    assert len(logging_caps._registry._values) == size
     assert redact_secrets("fake-reconnect-ticket-049 fake-reconnect-ticket-048") == (
         "*** ***"
     )
     assert redact_secrets("fake-reconnect-ticket-047") == "fake-reconnect-ticket-047"
+    assert redact_secrets("fake-reconnect-ticket-000") == "fake-reconnect-ticket-000"
 
 
 async def _refresh_with(channel, token: str) -> None:

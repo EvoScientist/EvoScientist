@@ -76,69 +76,36 @@ _SLOT_DEPTH = 2
 
 # RFC 3986 unreserved characters: no URL encoder escapes them.
 _UNRESERVED = frozenset(string.ascii_letters + string.digits + "-._~")
-# Inside a JSON string or a Python repr, a backslash is always doubled; a
-# quote or "/" may or may not carry a backslash, depending on the encoder.
-_STRING_ESCAPES = {"\\": r"\\\\", '"': r'\\?"', "'": r"\\?'", "/": r"\\?/"}
 
 
 def _encoded_char(char: str) -> str:
-    """Match *char* raw, percent-encoded, or escaped inside a string literal.
-
-    Encoders disagree on which reserved characters they escape and on the
-    case of the hex digits (``%2f``/``%2F``), so every reserved character
-    matches either itself or its percent-encoded UTF-8 bytes. One value can
-    then mix encodings, as yarl's query encoding does. A quote or "/" may
-    also carry a JSON or repr backslash. The alternatives for one character
-    all start with different characters, so matching never backtracks badly.
-    """
+    """Match *char* raw or percent-encoded, in either hex case."""
     if char in _UNRESERVED:
         return re.escape(char)
     try:
-        # An undecodable byte read from the environment arrives as a
-        # surrogate escape; in a URL it appears as that original byte.
+        # A non-UTF-8 byte read from the environment arrives as a surrogate.
         data = char.encode("utf-8", "surrogateescape")
     except UnicodeEncodeError:
         data = char.encode("utf-8", "surrogatepass")
     encoded = "".join(f"%(?i:{byte:02X})" for byte in data)
-    alternatives = [re.escape(char), encoded]
-    if char == " ":
-        alternatives.append(r"\+")
-    if char in "\"'/":
-        alternatives.append(r"\\" + re.escape(char))
-    return f"(?:{'|'.join(alternatives)})"
+    plus = r"|\+" if char == " " else ""
+    return f"(?:{re.escape(char)}|{encoded}{plus})"
 
 
 def _secret_pattern(value: str) -> str:
-    """Match *value* URL-encoded, or escaped inside a JSON string or repr.
-
-    A string literal doubles a backslash. That form is a second, separate
-    alternative rather than one more choice per character: a raw backslash
-    and a doubled one overlap, and offering both at every backslash
-    backtracks exponentially.
-    """
-    pattern = "".join(map(_encoded_char, value))
-    if "\\" in value:
-        escaped = "".join(_STRING_ESCAPES.get(c) or re.escape(c) for c in value)
-        pattern = f"{pattern}|{escaped}"
-    return pattern
+    return "".join(map(_encoded_char, value))
 
 
 def _compile(
     values: frozenset[str], last_good: re.Pattern[str] | None
 ) -> re.Pattern[str] | None:
-    """The pattern for *values*; never raises, never redacts less than before.
-
-    It runs inside the log formatter, where an exception would make logging
-    print the unredacted record to stderr.
-    """
-    if not values:
-        return None
+    """The pattern for *values*; on failure, never less than *last_good*."""
     parts = []
     # Longest first, so a secret that contains another is replaced whole.
     for value in sorted(values, key=len, reverse=True):
         try:
             parts.append(_secret_pattern(value))
-        except Exception:  # keep at least the raw value
+        except Exception:
             parts.append(re.escape(value))
     try:
         return re.compile("|".join(parts))
@@ -147,30 +114,21 @@ def _compile(
 
 
 class _SecretRegistry:
-    """Secret values to replace with ``***``, usable from any thread.
+    """Secret values to replace with ``***``.
 
-    Values without a slot (configured credentials) are kept for the life of
-    the process. Values registered under a slot (tokens and tickets that
-    rotate) replace older values in that slot, so the number of values stays
-    bounded however often they rotate.
-
-    Writers replace the value set under the lock and never log. Readers never
-    take the lock: a finalizer that logs while a pattern compiles re-enters
-    the formatter on the same thread, and must not wait on itself. A reader
-    compiles a new pattern when the values changed and stores it with the
-    values it was built from. A pair stored late, after a newer one, only
-    costs one more compile, since it no longer matches the current values.
+    Values without a slot are kept for the life of the process. A slot keeps
+    the last ``_SLOT_DEPTH`` values of a secret that rotates. Writers rebuild
+    the pattern under the lock; readers only read ``pattern``.
     """
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        # Reentrant: garbage collection during a compile can run a finalizer
+        # that registers a secret on the same thread.
+        self._lock = threading.RLock()
         self._permanent: frozenset[str] = frozenset()
         self._slots: dict[str, tuple[str, ...]] = {}
         self._values: frozenset[str] = frozenset()
-        self._compiled: tuple[frozenset[str], re.Pattern[str] | None] = (
-            self._values,
-            None,
-        )
+        self.pattern: re.Pattern[str] | None = None
 
     def add(self, value: str, slot: str | None = None) -> None:
         with self._lock:
@@ -180,22 +138,16 @@ class _SecretRegistry:
                 self._permanent = self._permanent | {value}
             else:
                 history = self._slots.get(slot, ())
-                if history[-1:] == (value,):
-                    return
                 kept = tuple(v for v in history if v != value)
                 self._slots[slot] = (*kept, value)[-_SLOT_DEPTH:]
-            self._values = self._permanent.union(*self._slots.values())
-
-    def _pattern(self) -> re.Pattern[str] | None:
-        values = self._values
-        compiled_for, pattern = self._compiled
-        if compiled_for is not values:
-            pattern = _compile(values, pattern)
-            self._compiled = (values, pattern)
-        return pattern
+            values = self._values = self._permanent.union(*self._slots.values())
+            pattern = _compile(values, self.pattern)
+            # A nested add during the compile already stored a newer pattern.
+            if self._values is values:
+                self.pattern = pattern
 
     def redact(self, text: str) -> str:
-        pattern = self._pattern()
+        pattern = self.pattern
         return text if pattern is None else pattern.sub("***", text)
 
 
@@ -203,17 +155,11 @@ _registry = _SecretRegistry()
 
 
 def register_secret(value: object, *, slot: str | None = None) -> None:
-    """Replace *value* with ``***`` in everything the root handlers write.
+    """Replace *value*, raw or URL-encoded, with ``***`` in every log line.
 
-    The value is matched raw, percent-encoded in any mix of escapes and hex
-    case, with ``+`` for a space, and escaped inside a JSON string or a
-    Python repr. Values that are not strings or are shorter than
-    ``SECRET_MIN_LEN`` are ignored. The formatter reads the registry when it
-    formats a record, so a secret registered after logging is set up is
-    still redacted.
-
-    Pass *slot* for a secret that rotates, such as an access token or a
-    connection ticket: a new value in a slot retires all but the previous one.
+    Values that are not strings or are shorter than ``SECRET_MIN_LEN`` are
+    ignored. Pass *slot* for a secret that rotates, such as an access token:
+    a new value in a slot retires all but the previous one.
     """
     if isinstance(value, str) and len(value) >= SECRET_MIN_LEN:
         _registry.add(value, slot)
