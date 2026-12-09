@@ -8,6 +8,7 @@ stops at its root completed/failed or at a pause.
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from typing import Any
@@ -39,7 +40,18 @@ def _fast_thread_replay_skip_timeouts(monkeypatch):
     """
     monkeypatch.setattr("EvoScientist.gateway.server._REPLAY_QUIET_SECONDS", 0.01)
     monkeypatch.setattr("EvoScientist.gateway.server._REPLAY_FIRST_EVENT_SECONDS", 0.05)
-    monkeypatch.setattr("EvoScientist.gateway.server._REPLAY_MAX_SECONDS", 0.5)
+    monkeypatch.setattr("EvoScientist.gateway.server._REPLAY_MAX_SECONDS", math.inf)
+    monkeypatch.setattr(
+        "EvoScientist.gateway.server._READ_BACK_FIRST_EVENT_SECONDS", 0.5
+    )
+
+
+@pytest.fixture
+def long_first_waits(monkeypatch):
+    """For a test whose replay and read-back always come: a runner pause just
+    after a first wait starts must not end it as if nothing came."""
+    monkeypatch.setattr(server_mod, "_REPLAY_FIRST_EVENT_SECONDS", 5.0)
+    monkeypatch.setattr(server_mod, "_READ_BACK_FIRST_EVENT_SECONDS", 5.0)
 
 
 THREAD_ID = "abc12345"
@@ -431,7 +443,7 @@ async def test_second_turn_ignores_replayed_history():
     assert stream.lost_live_events is False
 
 
-async def test_starts_the_run_after_a_long_history_replay():
+async def test_starts_the_run_after_a_long_history_replay(long_first_waits):
     replay = [
         event
         for index in range(120)
@@ -476,7 +488,7 @@ async def test_starts_the_run_after_a_long_history_replay():
     ],
 )
 async def test_replay_is_skipped_only_when_the_thread_has_state(
-    values, replay, skips, fail_state
+    values, replay, skips, fail_state, long_first_waits
 ):
     stream = FakeLangGraphThreadStream(
         THREAD_ID,
@@ -3077,7 +3089,7 @@ async def test_failed_status_requests_after_the_stream_ended_are_retried(
 
 
 async def test_failed_status_requests_must_come_in_a_row_to_end_the_turn(
-    quiet_poll,
+    quiet_poll, long_first_waits
 ):
     """Two failures, a success that says ``running``, two more failures: the
     count starts again, so the turn still recovers."""
