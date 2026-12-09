@@ -81,6 +81,7 @@ Keep tests deterministic and fast—no arbitrary `time.sleep` waits, and respect
 - **Don't copy tables or constants into tests** (provider lists, capability maps, defaults). Test what the code does with them.
 - **Keep the test change in proportion to the code change.** When the tests run well past the code they cover (as a rough guide, more than about 1.5× its lines), look for overlap with existing tests before pushing.
 - **When a change breaks many tests without changing behaviour, those tests are coupled.** Move them to the public seam instead of updating each expectation.
+- **A test must fail when the behaviour it covers breaks.** Check it: run a new test against the code before the change, or break the code it covers (drop the line, invert the condition). A test that passes either way covers nothing.
 
 If the operator installed the pre-commit hooks, `git commit` runs Ruff and may reformat files and abort the commit. Stage the reformatted files and commit again.
 
