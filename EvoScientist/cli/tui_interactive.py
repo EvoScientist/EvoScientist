@@ -4217,7 +4217,10 @@ def run_textual_interactive(
             # first of them.
             turns: list[list[int]] = [[]]
             for i, event in enumerate(events):
-                if event["type"] in ("user_message", "summarization"):
+                # A harness label (a pinned skill, rubric feedback) is no turn.
+                if event["type"] == "summarization" or (
+                    event["type"] == "user_message" and not event.get("label")
+                ):
                     turns.append([])
                 elif event["type"] == "tool_call":
                     turns[-1].append(i)
@@ -4225,7 +4228,7 @@ def run_textual_interactive(
             hidden_lines: dict[int, str] = {}
             for n, calls in enumerate(turns):
                 kept = TOOLS_PER_TURN if n >= len(turns) - FULL_TURNS else 0
-                extra = calls[: len(calls) - kept]
+                extra = calls[: max(0, len(calls) - kept)]
                 if extra:
                     hidden.update(extra)
                     which = "earlier tool calls" if kept else "tool calls"

@@ -116,15 +116,22 @@ async def test_history_window_keeps_a_long_turn_with_its_prompt_and_answer(
 async def test_history_draws_tool_calls_for_its_last_five_turns_only(
     monkeypatch, workspace
 ):
-    """An older turn keeps its prompt and answer; a line stands in for its calls."""
+    """An older turn keeps its prompt and answer; a line stands in for its calls.
+    A pinned skill's label starts no turn, and a turn under the per-turn limit
+    keeps every call."""
     from EvoScientist.cli.widgets.assistant_message import AssistantMessage
     from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
 
     messages: list = []
+    pinned = HumanMessage(
+        "<skill>BODY</skill>",
+        additional_kwargs={"lc_source": "pinned_skill", "skill": {"name": "alpha"}},
+    )
     for turn in range(7):
-        ids = [f"t{turn}c{i}" for i in range(2)]
+        ids = [f"t{turn}c{i}" for i in range(9)]
         calls = [{"name": "execute", "args": {}, "id": i} for i in ids]
-        messages += [HumanMessage(f"q{turn}"), AIMessage("", tool_calls=calls)]
+        messages += [HumanMessage(f"q{turn}"), pinned]
+        messages.append(AIMessage("", tool_calls=calls))
         messages += [ToolMessage("ok", tool_call_id=i, name="execute") for i in ids]
         messages.append(AIMessage(f"a{turn}"))
 
@@ -137,9 +144,9 @@ async def test_history_draws_tool_calls_for_its_last_five_turns_only(
         await pilot.pause()
 
         assert [t.tool_id for t in _chat(app, ToolCallWidget)] == [
-            f"t{turn}c{i}" for turn in range(2, 7) for i in range(2)
+            f"t{turn}c{i}" for turn in range(2, 7) for i in range(9)
         ]
-        assert sum("2 tool calls" in line for line in system_lines(app)) == 2
+        assert sum("9 tool calls" in line for line in system_lines(app)) == 2
         assert len(_user_lines(app)) == 7
         assert len(_chat(app, AssistantMessage)) == 7
 
