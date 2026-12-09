@@ -11,7 +11,12 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
-from ..message_meta import harness_label, message_source, message_text
+from ..message_meta import (
+    TURN_CLOSED_SOURCE,
+    harness_label,
+    message_source,
+    message_text,
+)
 from ..middleware.tool_history_repair import _INTERRUPTED_RESULT
 from .emitter import StreamEventEmitter
 from .events import _as_message, _V3EventProcessor
@@ -138,6 +143,10 @@ def _ended(message: ToolMessage, content: str) -> str:
         data = kwargs.get("lc_data")
         if isinstance(data, dict) and data.get("decision") == "reject":
             return "rejected"
+    if kwargs.get("lc_source") == TURN_CLOSED_SOURCE:
+        data = kwargs.get("lc_data")
+        asked = isinstance(data, dict) and data.get("asked")
+        return "rejected" if asked else "interrupted"
     if message.status == "error" and (
         content == _INTERRUPTED_RESULT or _PATCHED_RESULT in content
     ):

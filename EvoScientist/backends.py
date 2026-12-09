@@ -655,6 +655,7 @@ def abandoned_tool_messages(
     from langchain_core.messages import ToolMessage, add_notification_metadata
 
     from .EvoScientist import HITL_INTERRUPT_ON
+    from .message_meta import TURN_CLOSED_SOURCE
 
     results = []
     for call, invalid in _unanswered_calls(messages) or ():
@@ -681,6 +682,11 @@ def abandoned_tool_messages(
             # Tagged as HumanInTheLoopMiddleware tags a reject it resumes with.
             result = add_notification_metadata(
                 result, source="hitl_interrupt_decision", data={"decision": "reject"}
+            )
+        else:
+            # Lets a replay tell this result from a tool that failed.
+            result = add_notification_metadata(
+                result, source=TURN_CLOSED_SOURCE, data={"asked": asked}
             )
         results.append(result)
     return results

@@ -4280,7 +4280,7 @@ def run_textual_interactive(
                         tw.set_success(event["content"])
                     else:
                         tw.set_error(event["content"])
-            # Calls the thread holds no result for: a turn that was stopped.
+            # Calls with no result recorded.
             for tw in tool_widgets.values():
                 tw.set_interrupted()
 

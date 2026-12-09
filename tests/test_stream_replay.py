@@ -189,22 +189,20 @@ def _result(content: str, **kwargs) -> dict:
     return history_events(messages)[-1]
 
 
+@pytest.mark.parametrize("reason", ["rejected", "unanswered", "round_limit"])
 @pytest.mark.parametrize(
-    ("reason", "ended"),
-    [("rejected", "rejected"), ("unanswered", None), ("round_limit", None)],
+    ("parked_before_tools", "ended"),
+    [
+        # The gated call was the one asked about; the ungated sibling never ran.
+        (True, {"c1": "rejected", "c2": "interrupted"}),
+        # Both calls had started when the turn ended.
+        (False, {"c1": "interrupted", "c2": "interrupted"}),
+    ],
 )
-def test_history_events_marks_a_call_closed_at_its_approval(reason, ended):
+def test_history_events_marks_every_call_a_turn_close_ended(
+    reason, parked_before_tools, ended
+):
     """A turn that ends at a parked approval is closed without resuming the agent."""
-    from EvoScientist.backends import abandoned_tool_messages
-
-    call = AIMessage("", tool_calls=[{"name": "execute", "args": {}, "id": "c1"}])
-    closed = abandoned_tool_messages([call], reason=reason, parked_before_tools=True)
-
-    assert history_events([call, *closed])[-1].get("ended") == ended
-
-
-def test_history_events_marks_only_the_asked_call_of_a_rejected_close():
-    """An ungated sibling in the same batch was never asked about."""
     from EvoScientist.backends import abandoned_tool_messages
 
     call = AIMessage(
@@ -215,16 +213,14 @@ def test_history_events_marks_only_the_asked_call_of_a_rejected_close():
         ],
     )
     closed = abandoned_tool_messages(
-        [call], reason="rejected", parked_before_tools=True
+        [call], reason=reason, parked_before_tools=parked_before_tools
     )
 
-    ended = {
+    assert {
         e["id"]: e.get("ended")
         for e in history_events([call, *closed])
         if e.get("type") == "tool_result"
-    }
-    assert ended["c1"] == "rejected"
-    assert ended["c2"] != "rejected"
+    } == ended
 
 
 def test_history_events_marks_a_call_closed_by_the_run_repair():
@@ -234,12 +230,14 @@ def test_history_events_marks_a_call_closed_by_the_run_repair():
 
 
 def test_history_events_marks_a_call_deepagents_patched():
-    content = (
-        "Tool call execute with id c1 did not complete - no result was recorded. "
-        "It may have been cancelled or interrupted."
+    from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
+
+    call = AIMessage("", tool_calls=[{"name": "execute", "args": {}, "id": "c1"}])
+    patched = PatchToolCallsMiddleware().before_agent(
+        {"messages": [HumanMessage("go"), call]}, None
     )
 
-    assert _result(content)["ended"] == "interrupted"
+    assert history_events(patched["messages"])[-1]["ended"] == "interrupted"
 
 
 def test_history_events_leaves_a_failed_call_unmarked():
