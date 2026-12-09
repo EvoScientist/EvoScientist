@@ -79,3 +79,13 @@ def _command_tool_message(output: object, tool_call_id: str) -> ToolMessage | No
         if msg.tool_call_id == tool_call_id:
             return msg
     return None
+
+
+def is_file_change(artifact: object) -> bool:
+    """Whether a tool result's *artifact* is a file change, as
+    ``middleware.file_diffs`` stores it."""
+    return (
+        isinstance(artifact, dict)
+        and isinstance(artifact.get("path"), str)
+        and any(key in artifact for key in ("diff", "truncated", "deleted"))
+    )
