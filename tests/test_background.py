@@ -272,16 +272,20 @@ def test_stop_kills_running_process(
     try:
         out = bg.stop(pid)
         elapsed = time.monotonic() - started
+        # Read before the cleanup below reaps the unreaped case's command.
+        survivor_alive = command != "dies on SIGTERM" and _alive(survivor)
     finally:
         if unreaped:
             os.kill(survivor, signal.SIGKILL)
             os.waitpid(survivor, 0)
     assert "Stopped" in out
-    assert bg.terminal_status(bg._PROCESSES[pid]) == "interrupted"  # when stop returns
+    record = bg._PROCESSES[pid]
+    assert record.returncode is not None  # recorded when stop returns
+    if sys.platform != "win32":  # Windows records TerminateProcess's exit code 1
+        assert bg.terminal_status(record) == "interrupted"
     if fast:
         assert elapsed < 3.0
-    if command != "dies on SIGTERM":
-        assert not _alive(survivor)
+    assert not survivor_alive
 
 
 @pytest.mark.parametrize(
