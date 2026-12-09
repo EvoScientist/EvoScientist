@@ -38,9 +38,13 @@ from .summarization import (
     _find_summarization_event_payload,
     _summarization_event_signature,
 )
-from .tool_results import _extract_command_tool_content, _extract_tool_content
+from .tool_results import (
+    _command_tool_message,
+    _extract_tool_content,
+    is_file_change,
+)
 from .tool_selection import _ToolSelectionSuppressor
-from .utils import DisplayLimits, cut_middle, tool_result_succeeded
+from .utils import tool_result_succeeded
 
 if TYPE_CHECKING:
     from ..backends import ParkedCloseReason
@@ -597,6 +601,7 @@ class _V3EventProcessor:
         # for a message whose text or end has not: a completion from final
         # state repeats neither.
         self._shown_tool_results: set[str] = set()
+        self._shown_file_changes: set[tuple[tuple[str, ...], str]] = set()
         self._root_thinking_open = False
         # Root messages by the id their ``message-start`` gives: the one
         # streaming, the one the open thinking belongs to, and those whose
@@ -849,6 +854,31 @@ class _V3EventProcessor:
             ).data
         ]
 
+    def _process_file_change(
+        self,
+        namespace: tuple[str, ...],
+        payload: dict[str, Any],
+        subagent: _SubagentInfo | None,
+    ) -> list[dict[str, Any]]:
+        """What a file tool changed, as the file-diff middleware reports it."""
+        call_id = payload.get("tool_call_id")
+        change = payload.get("file_change")
+        if not isinstance(call_id, str) or not is_file_change(change):
+            return []
+        # Scoped like the tool calls: two sub-agents' calls can share an id.
+        key = (self._tool_scope(namespace, subagent), call_id)
+        if key in self._shown_file_changes:
+            return []
+        self._shown_file_changes.add(key)
+        return [
+            self.emitter.file_change(
+                call_id,
+                change,  # type: ignore[arg-type]
+                subagent=subagent.name if subagent else "",
+                instance_id=subagent.instance_id if subagent else "",
+            ).data
+        ]
+
     def _process_custom_event(
         self, data: object, subagent: _SubagentInfo | None = None
     ) -> list[dict[str, Any]]:
@@ -871,6 +901,8 @@ class _V3EventProcessor:
             return self._process_model_call(payload, subagent)
         if kind == "model_retry":
             return self._process_model_retry(payload, subagent)
+        if kind == "file_change":
+            return self._process_file_change(self._namespace, payload, subagent)
         if kind in (
             "rubric_evaluation_start",
             "rubric_evaluation_end",
@@ -1093,10 +1125,9 @@ class _V3EventProcessor:
         events: list[dict[str, Any]] = []
         for index, message in enumerate(turn):
             if isinstance(message, ToolMessage):
-                if (
-                    message.tool_call_id not in self._shown_tool_results
-                    and message.tool_call_id not in dangling_call_ids
-                ):
+                if message.tool_call_id in dangling_call_ids:
+                    continue
+                if message.tool_call_id not in self._shown_tool_results:
                     events.extend(
                         self._process_tool_event(
                             (),
@@ -1109,6 +1140,16 @@ class _V3EventProcessor:
                             None,
                         )
                     )
+                events.extend(
+                    self._process_file_change(
+                        (),
+                        {
+                            "tool_call_id": message.tool_call_id,
+                            "file_change": message.artifact,
+                        },
+                        None,
+                    )
+                )
                 continue
             if not isinstance(message, AIMessage):
                 continue
@@ -1439,12 +1480,9 @@ class _V3EventProcessor:
             # structured __interrupt__ update; the real result arrives on resume.
             if event_type == "tool-error" and _is_interrupt_error_message(message):
                 return events
+            # Events carry the whole result; renderers shorten it.
             if event_type == "tool-error":
-                content = cut_middle(
-                    str(message or ""),
-                    DisplayLimits.TOOL_RESULT_MAX,
-                    DisplayLimits.TOOL_RESULT_TAIL,
-                )
+                content = str(message or "")
                 success = False
             else:
                 output = data_map.get("output")
@@ -1455,6 +1493,11 @@ class _V3EventProcessor:
                         output = ToolMessage.model_validate(output_map)
                     except ValidationError:
                         pass
+                # A tool that returns a ``Command`` carries its message in it,
+                # under the name of the tool that ran.
+                command_message = _command_tool_message(output, tool_call_id)
+                if command_message is not None:
+                    output = command_message.model_copy(update={"name": None})
                 status: str | None = None
                 artifact: object = None
                 if isinstance(output, ToolMessage):
@@ -1462,20 +1505,9 @@ class _V3EventProcessor:
                     raw_content, _ = _extract_tool_content(output)
                     status = output.status
                     artifact = output.artifact
-                elif isinstance(output, Command):
-                    command_content = _extract_command_tool_content(
-                        output, tool_call_id
-                    )
-                    raw_content = (
-                        command_content if command_content is not None else str(output)
-                    )
                 else:
                     raw_content = "" if output is None else str(output)
-                content = cut_middle(
-                    raw_content,
-                    DisplayLimits.TOOL_RESULT_MAX,
-                    DisplayLimits.TOOL_RESULT_TAIL,
-                )
+                content = raw_content
                 success = tool_result_succeeded(
                     name, raw_content, status=status, artifact=artifact
                 )

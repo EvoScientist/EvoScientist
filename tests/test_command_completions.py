@@ -93,7 +93,9 @@ class TestDynamicCompletions:
     def test_mcp_config_server_names(self):
         self._invalidate_mcp_cache()
         fake_config = {"myserver": {}, "other": {}}
-        with patch("EvoScientist.mcp.load_mcp_config", return_value=fake_config):
+        with patch(
+            "EvoScientist.mcp.client._load_user_config", return_value=fake_config
+        ):
             r = compute_completions("/mcp config ", 12)
         names = [c.text for c in r.candidates]
         assert "myserver" in names
@@ -102,7 +104,9 @@ class TestDynamicCompletions:
     def test_mcp_config_prefix_filters(self):
         self._invalidate_mcp_cache()
         fake_config = {"myserver": {}, "other": {}}
-        with patch("EvoScientist.mcp.load_mcp_config", return_value=fake_config):
+        with patch(
+            "EvoScientist.mcp.client._load_user_config", return_value=fake_config
+        ):
             r = compute_completions("/mcp config my", 14)
         names = [c.text for c in r.candidates]
         assert names == ["myserver"]
@@ -110,7 +114,9 @@ class TestDynamicCompletions:
     def test_mcp_remove_shows_servers(self):
         self._invalidate_mcp_cache()
         fake_config = {"srv1": {}}
-        with patch("EvoScientist.mcp.load_mcp_config", return_value=fake_config):
+        with patch(
+            "EvoScientist.mcp.client._load_user_config", return_value=fake_config
+        ):
             r = compute_completions("/mcp remove ", 12)
         assert [c.text for c in r.candidates] == ["srv1"]
 
