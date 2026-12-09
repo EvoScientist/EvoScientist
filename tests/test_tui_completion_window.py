@@ -92,9 +92,11 @@ class TestWindowCompletionRows:
         items = _candidates(
             [("/a", "A"), ("/b", "A"), ("/c", "B"), ("/d", "B"), ("/e", "C")]
         )
-        rows = _build_completion_rows(items)  # 8 rows
-        visible, above, below = _window_completion_rows(rows, 4, 5)
-        assert above + below == 5 - sum(1 for k, _p, _i in visible if k == "item")
+        rows = _build_completion_rows(items)
+        for selected in range(len(items)):
+            visible, above, below = _window_completion_rows(rows, selected, 5)
+            shown = sum(1 for k, _p, _i in visible if k == "item")
+            assert above + below == len(items) - shown, f"selected {selected}"
 
 
 class TestCompletionRowBudget:

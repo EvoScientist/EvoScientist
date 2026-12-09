@@ -46,11 +46,12 @@ class TestCompactingWidget(unittest.TestCase):
 class TestThinkingWidget(unittest.TestCase):
     """ThinkingWidget construction, append, finalize."""
 
-    def test_construction_hidden(self):
+    def test_construction_follows_show_thinking(self):
         from EvoScientist.cli.widgets.thinking_widget import ThinkingWidget
 
-        w = ThinkingWidget(show_thinking=False)
-        assert w.display is False
+        for show in (True, False):
+            with self.subTest(show_thinking=show):
+                assert ThinkingWidget(show_thinking=show).display is show
 
 
 class TestSummarizationStateMachine(unittest.TestCase):

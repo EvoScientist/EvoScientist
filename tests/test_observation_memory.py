@@ -1995,10 +1995,13 @@ async def test_lifecycle_schedules_turn_worker_without_awaiting(tmp_path, monkey
 
 
 def test_lifecycle_skips_memory_worker_without_runtime_thread_id(tmp_path, monkeypatch):
-    def fail_launch(*_args, **_kwargs):
-        raise AssertionError("worker should not launch without a source thread id")
-
-    monkeypatch.setattr(memory_lifecycle, "launch_memory_worker", fail_launch)
+    launched = []
+    # Recorded, not raised: the hook logs and swallows a failed launch.
+    monkeypatch.setattr(
+        memory_lifecycle,
+        "launch_memory_worker",
+        lambda *args, **kwargs: launched.append(args),
+    )
     middleware = memory_lifecycle.EvoMemoryLifecycleMiddleware(
         memory_dir=tmp_path / "memories",
         workspace_dir=tmp_path / "workspace",
@@ -2011,6 +2014,8 @@ def test_lifecycle_skips_memory_worker_without_runtime_thread_id(tmp_path, monke
         {"messages": [HumanMessage("hi"), AIMessage("done", name="EvoScientist")]},
         fake_runtime(),
     )
+
+    assert launched == []
 
 
 def test_execution_summary_tool_uses_worker_metadata(tmp_path, monkeypatch):

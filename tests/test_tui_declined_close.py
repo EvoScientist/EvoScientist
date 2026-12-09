@@ -494,9 +494,10 @@ async def test_a_stop_flag_set_after_a_decline_still_closes(monkeypatch, workspa
     "outcome",
     [
         ApprovalOutcome(prompted=True, rejected=True),
+        ApprovalOutcome(prompted=True),
         ApprovalOutcome(decisions=APPROVE, prompted=True),
     ],
-    ids=["a stop reply", "an approval that came too late"],
+    ids=["a stop reply", "an unanswered prompt", "an approval that came too late"],
 )
 async def test_a_stop_while_the_channel_is_asked_closes_as_rejected(
     monkeypatch, workspace, outcome

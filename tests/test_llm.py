@@ -162,12 +162,13 @@ class TestGetChatModel:
         assert call_kwargs["temperature"] == 0.7
         assert call_kwargs["max_tokens"] == 1000
 
+    @pytest.mark.parametrize("model_id", ["gpt-4-turbo-preview", "o1-preview"])
     @patch("EvoScientist.llm.models.init_chat_model")
-    def test_infers_openai_from_gpt_prefix(self, mock_init):
-        """Test that OpenAI is inferred from gpt- prefix."""
+    def test_infers_openai_from_prefix(self, mock_init, model_id):
+        """OpenAI is inferred from the gpt- and o1 prefixes."""
         mock_init.return_value = "mock_model"
 
-        get_chat_model("gpt-4-turbo-preview")
+        get_chat_model(model_id)
 
         call_kwargs = mock_init.call_args[1]
         assert call_kwargs["model_provider"] == "openai"
@@ -2795,6 +2796,46 @@ def _anthropic_httpx():
 
 
 class TestAnthropicStripForeignReasoning:
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            pytest.param(
+                [
+                    {"type": "reasoning_content", "reasoning_content": {"text": "hm"}},
+                    {"type": "text", "text": "hi"},
+                ],
+                [{"type": "text", "text": "hi"}],
+                id="foreign-reasoning-dropped",
+            ),
+            pytest.param(
+                [
+                    {"type": "thinking", "thinking": "hm"},
+                    {"type": "text", "text": "hi"},
+                ],
+                [
+                    {"type": "thinking", "thinking": "hm", "signature": ""},
+                    {"type": "text", "text": "hi"},
+                ],
+                id="unsigned-thinking-defaulted",
+            ),
+            pytest.param([{"type": "text", "text": "hi"}], None, id="clean-unchanged"),
+        ],
+    )
+    def test_replay_normalization_changes_only_rejected_blocks(self, content, expected):
+        """A clean history passes through as the same object, without copying."""
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        from EvoScientist.llm.patches import _normalize_anthropic_replay_messages
+
+        messages = [HumanMessage("hello"), AIMessage(content=content)]
+
+        result = _normalize_anthropic_replay_messages(messages)
+
+        if expected is None:
+            assert result is messages
+        else:
+            assert result[1].content == expected
+
     def test_reasoning_content_stripped_on_the_wire(self, monkeypatch):
         """End-to-end: foreign reasoning blocks never reach the Anthropic wire."""
         import json

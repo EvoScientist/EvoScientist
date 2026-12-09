@@ -132,6 +132,34 @@ class TestReplyInterceptionOrdering:
 
 
 class TestBridgeTimeouts:
+    def test_ask_user_outer_timeout_covers_the_waits_and_sends_of_every_question(
+        self, monkeypatch
+    ):
+        seen = {}
+
+        def _run(engine, *, result_timeout, on_error):
+            engine.close()
+            seen["timeout"] = result_timeout
+            return on_error()
+
+        monkeypatch.setattr(channel_mod, "_run_engine_on_bus", _run)
+        monkeypatch.setattr(channel_mod, "_bus_loop", object())
+        msg = ChannelMessage(
+            msg_id="m1",
+            content="",
+            sender="u1",
+            channel_type="fake",
+            chat_id="chat1",
+            bus_ref=object(),
+        )
+        questions = [{"question": f"Q{i}?", "type": "text"} for i in range(3)]
+
+        channel_mod.channel_ask_user_prompt({"questions": questions}, msg)
+
+        # Each question at least sends its prompt and waits for the reply.
+        per_question = channel_mod.ASK_USER_TIMEOUT + channel_mod._BRIDGE_SEND_TIMEOUT
+        assert seen["timeout"] > len(questions) * per_question
+
     def test_outer_timeout_cancels_engine_and_releases_reply_slot(self, monkeypatch):
         session_key = "fake:timeout"
         registered = threading.Event()

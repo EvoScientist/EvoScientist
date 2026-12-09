@@ -3,6 +3,8 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from EvoScientist.paths import SessionDirs
 from tests.fakes.common import TEST_WORKSPACE
 
@@ -26,10 +28,11 @@ def _ctx(workspace=TEST_WORKSPACE):
 class TestNeedsAgent:
     """status + stop must not require the agent (recovery from broken load)."""
 
-    def test_status_does_not_need_agent(self):
+    @pytest.mark.parametrize("subcmd", ["status", "stop"])
+    def test_status_and_stop_do_not_need_agent(self, subcmd):
         from EvoScientist.commands.implementation.channel import ChannelCommand
 
-        assert ChannelCommand().needs_agent(["status"]) is False
+        assert ChannelCommand().needs_agent([subcmd]) is False
 
     def test_start_subcommand_needs_agent(self):
         from EvoScientist.commands.implementation.channel import ChannelCommand
