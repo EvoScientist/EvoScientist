@@ -4184,6 +4184,8 @@ def run_textual_interactive(
 
             HISTORY_WINDOW = 50
             TOOLS_PER_TURN = 10
+            # Older turns show a line for their calls: each widget costs layout.
+            FULL_TURNS = 5
             container = self.query_one("#chat", VerticalScroll)
 
             events = await asyncio.to_thread(history_events, messages)
@@ -4210,8 +4212,9 @@ def run_textual_interactive(
                     SystemMessage("── Conversation history ──", msg_style="dim")
                 )
 
-            # A turn shows its last TOOLS_PER_TURN calls; a line stands in for
-            # the earlier ones, at the first of them.
+            # One of the last FULL_TURNS turns shows its last TOOLS_PER_TURN
+            # calls, an older one none; a line stands in for the rest, at the
+            # first of them.
             turns: list[list[int]] = [[]]
             for i, event in enumerate(events):
                 if event["type"] in ("user_message", "summarization"):
@@ -4219,67 +4222,69 @@ def run_textual_interactive(
                 elif event["type"] == "tool_call":
                     turns[-1].append(i)
             hidden: set[int] = set()
-            hidden_lines: dict[int, int] = {}
-            for calls in turns:
-                extra = calls[:-TOOLS_PER_TURN]
+            hidden_lines: dict[int, str] = {}
+            for n, calls in enumerate(turns):
+                kept = TOOLS_PER_TURN if n >= len(turns) - FULL_TURNS else 0
+                extra = calls[: len(calls) - kept]
                 if extra:
                     hidden.update(extra)
-                    hidden_lines[extra[0]] = len(extra)
+                    which = "earlier tool calls" if kept else "tool calls"
+                    hidden_lines[extra[0]] = f"  ... {len(extra)} {which}"
 
             tool_widgets: dict[str, ToolCallWidget] = {}
-            for i, event in enumerate(events):
-                event_type = event["type"]
-                if event_type == "user_message":
-                    if event.get("label"):
-                        await container.mount(
-                            SystemMessage(event["label"], msg_style="dim")
-                        )
-                    else:
-                        await container.mount(UserMessage(event["content"]))
-                elif event_type == "thinking":
-                    if show_thinking:
-                        w = ThinkingWidget(show_thinking=True)
-                        await container.mount(w)
-                        w.append_text(event["content"])
-                        w.finalize()
-                elif event_type == "summarization":
-                    sw = SummarizationWidget()
-                    await container.mount(sw)
-                    sw.append_text(event["content"])
-                    sw.finalize()
-                elif event_type == "text":
-                    await container.mount(AssistantMessage(event["content"].strip()))
-                elif event_type == "tool_call":
-                    if i in hidden_lines:
-                        await container.mount(
-                            SystemMessage(
-                                f"  ... {hidden_lines[i]} earlier tool calls",
-                                msg_style="dim",
+            with self.app.batch_update():
+                for i, event in enumerate(events):
+                    event_type = event["type"]
+                    if event_type == "user_message":
+                        if event.get("label"):
+                            await container.mount(
+                                SystemMessage(event["label"], msg_style="dim")
                             )
+                        else:
+                            await container.mount(UserMessage(event["content"]))
+                    elif event_type == "thinking":
+                        if show_thinking:
+                            w = ThinkingWidget(show_thinking=True)
+                            await container.mount(w)
+                            w.append_text(event["content"])
+                            w.finalize()
+                    elif event_type == "summarization":
+                        sw = SummarizationWidget()
+                        await container.mount(sw)
+                        sw.append_text(event["content"])
+                        sw.finalize()
+                    elif event_type == "text":
+                        await container.mount(
+                            AssistantMessage(event["content"].strip())
                         )
-                    # Some providers number call ids per message, so an id
-                    # can come back; the earlier call got no result.
-                    earlier = tool_widgets.pop(event["id"], None)
-                    if earlier is not None:
-                        earlier.set_interrupted()
-                    if i in hidden:
-                        continue
-                    tw = ToolCallWidget(event["name"], event["args"], event["id"])
-                    await container.mount(tw)
-                    tool_widgets[event["id"]] = tw
-                elif event_type == "tool_result":
-                    tw = tool_widgets.pop(event["id"], None)
-                    if tw is None:
-                        continue
-                    ended = event.get("ended")
-                    if ended == "rejected":
-                        tw.set_rejected()
-                    elif ended == "interrupted":
-                        tw.set_interrupted()
-                    elif event["success"]:
-                        tw.set_success(event["content"])
-                    else:
-                        tw.set_error(event["content"])
+                    elif event_type == "tool_call":
+                        if i in hidden_lines:
+                            await container.mount(
+                                SystemMessage(hidden_lines[i], msg_style="dim")
+                            )
+                        # Some providers number call ids per message, so an id
+                        # can come back; the earlier call got no result.
+                        earlier = tool_widgets.pop(event["id"], None)
+                        if earlier is not None:
+                            earlier.set_interrupted()
+                        if i in hidden:
+                            continue
+                        tw = ToolCallWidget(event["name"], event["args"], event["id"])
+                        await container.mount(tw)
+                        tool_widgets[event["id"]] = tw
+                    elif event_type == "tool_result":
+                        tw = tool_widgets.pop(event["id"], None)
+                        if tw is None:
+                            continue
+                        ended = event.get("ended")
+                        if ended == "rejected":
+                            tw.set_rejected()
+                        elif ended == "interrupted":
+                            tw.set_interrupted()
+                        elif event["success"]:
+                            tw.set_success(event["content"])
+                        else:
+                            tw.set_error(event["content"])
             # Calls with no result recorded.
             for tw in tool_widgets.values():
                 tw.set_interrupted()

@@ -113,6 +113,37 @@ async def test_history_window_keeps_a_long_turn_with_its_prompt_and_answer(
         assert all(t._status == "success" for t in tools)
 
 
+async def test_history_draws_tool_calls_for_its_last_five_turns_only(
+    monkeypatch, workspace
+):
+    """An older turn keeps its prompt and answer; a line stands in for its calls."""
+    from EvoScientist.cli.widgets.assistant_message import AssistantMessage
+    from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
+
+    messages: list = []
+    for turn in range(7):
+        ids = [f"t{turn}c{i}" for i in range(2)]
+        calls = [{"name": "execute", "args": {}, "id": i} for i in ids]
+        messages += [HumanMessage(f"q{turn}"), AIMessage("", tool_calls=calls)]
+        messages += [ToolMessage("ok", tool_call_id=i, name="execute") for i in ids]
+        messages.append(AIMessage(f"a{turn}"))
+
+    app = await capture_app(monkeypatch, workspace)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        prepare_app(app, workspace, _gateway(messages))
+
+        await app._render_history("tid")
+        await pilot.pause()
+
+        assert [t.tool_id for t in _chat(app, ToolCallWidget)] == [
+            f"t{turn}c{i}" for turn in range(2, 7) for i in range(2)
+        ]
+        assert sum("2 tool calls" in line for line in system_lines(app)) == 2
+        assert len(_user_lines(app)) == 7
+        assert len(_chat(app, AssistantMessage)) == 7
+
+
 async def test_history_interrupts_a_call_whose_id_comes_back(monkeypatch, workspace):
     from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
 
