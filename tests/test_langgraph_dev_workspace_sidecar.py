@@ -1085,11 +1085,14 @@ def test_hard_stop_kills_a_child_that_outlives_its_server(monkeypatch):
 def test_hard_stop_kills_a_child_started_after_the_first_listing(monkeypatch):
     """A server that ignores SIGTERM and starts a child meanwhile: the kill
     lists the children again, so that child goes too."""
+    # The handler writes with os.write: a buffered stdout write can raise
+    # "reentrant call" when SIGTERM lands while ``print('ready')`` still holds
+    # the stdout buffer lock.
     code = (
-        "import signal, subprocess, sys, time\n"
+        "import os, signal, subprocess, sys, time\n"
         "def late(*_):\n"
         "    c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
-        "    print(c.pid, flush=True)\n"
+        "    os.write(1, f'{c.pid}\\n'.encode())\n"
         "signal.signal(signal.SIGTERM, late)\n"
         "print('ready', flush=True)\n"
         "while True:\n"
