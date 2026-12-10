@@ -292,6 +292,18 @@ def test_stop_kills_running_process(
     assert not survivor_alive
 
 
+def test_stop_answers_stopped_when_the_job_dies_at_once(tmp_path, monkeypatch):
+    kill = bg._kill_process_tree
+
+    def kill_and_reap(popen, *, forceful):  # the job is gone before stop looks
+        kill(popen, forceful=forceful)
+        popen.wait()
+
+    monkeypatch.setattr(bg, "_kill_process_tree", kill_and_reap)
+    pid = bg.launch(_sleep_cmd(600), str(tmp_path))
+    assert "Stopped" in bg.stop(pid)
+
+
 @_posix_only
 @pytest.mark.parametrize("signal_denied", [False, True])
 def test_stop_kills_a_command_no_scan_sees(

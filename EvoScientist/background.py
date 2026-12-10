@@ -499,20 +499,9 @@ def stop(process_id: str) -> str:
         else:
             # The watcher's popen.wait() reaps without the lock, so a tiny PID-reuse
             # race remains (killpg on a recycled pid once the group is empty). On
-            # Windows ``Popen.terminate()`` is a no-op on a dead handle so we poll
-            # after the call instead.
+            # Windows ``Popen.terminate()`` is a no-op on a dead handle; the wait
+            # below polls, so a job that died first is answered at once.
             _kill_process_tree(proc.popen, forceful=False)
-
-    refused = (
-        f"Could not stop background process {process_id} (name={proc.name!r}): "
-        "its process group still has members it may not signal."
-    )
-    if not finished and not _still_running(proc.popen):
-        with _LOCK:
-            _record_exit(proc)
-        if not _kill_unseen_members(proc.popen):
-            return refused
-        return f"Process {process_id} is no longer running."
 
     if finished:
         # A command left behind on purpose (nohup ... &) is named, not killed.
@@ -540,7 +529,10 @@ def stop(process_id: str) -> str:
                 )
 
     if not _kill_unseen_members(proc.popen):
-        return refused
+        return (
+            f"Could not stop background process {process_id} (name={proc.name!r}): "
+            "its process group still has members it may not signal."
+        )
     with _LOCK:
         _record_exit(proc)
         name = proc.name
