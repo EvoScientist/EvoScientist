@@ -415,35 +415,32 @@ def _still_running(popen: subprocess.Popen) -> bool:
     """Whether any process of the job is alive: the shell, or on POSIX a member of
     its process group that is not a zombie (nothing may reap one, e.g. EvoSci as
     PID 1 without an init)."""
-    if popen.poll() is None:
-        return True
-    if os.name == "nt":
-        return False
-    try:
-        os.killpg(popen.pid, 0)  # cheap test for an empty group
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass  # members exist that we may not signal
-    return bool(_group_members(popen))
+    return popen.poll() is None or bool(_group_members(popen))
 
 
 def _group_members(popen: subprocess.Popen) -> list[int]:
     """Pids of the job's process group still running, zombies left out (POSIX)."""
     if os.name == "nt":
         return []
+    try:
+        os.killpg(popen.pid, 0)  # cheap test for an empty group
+    except ProcessLookupError:
+        return []
+    except PermissionError:
+        pass  # members exist that we may not signal
     # POSIX does not reuse a pid while a group with that id exists, so once our
     # shell is reaped, a live process holding its pid means our group has ended.
     if popen.returncode is not None and psutil.pid_exists(popen.pid):
         return []
     members = []
-    for p in psutil.process_iter(["status"]):
-        if p.info["status"] == psutil.STATUS_ZOMBIE:
-            continue
+    # getpgid first: reading every process's status costs far more on a busy host.
+    for pid in psutil.pids():
         try:
-            if os.getpgid(p.pid) == popen.pid:
-                members.append(p.pid)
-        except OSError:
+            if os.getpgid(pid) != popen.pid:
+                continue
+            if psutil.Process(pid).status() != psutil.STATUS_ZOMBIE:
+                members.append(pid)
+        except (OSError, psutil.Error):
             pass
     return members
 
@@ -466,9 +463,10 @@ def stop(process_id: str) -> str:
     """Terminate ``process_id`` and its process group.
 
     SIGTERM, then SIGKILL after ``_KILL_GRACE_SECONDS``, then up to the same time
-    again for the exit, so a stop takes at most about twice the grace period. A job
-    that already finished is not signalled: processes of its group that are still
-    running (a command left behind with ``nohup ... &``) are named instead.
+    again for the exit, so a stop takes at most about twice the grace period. A
+    running job is stopped as a whole group, ``nohup ... &`` children included. A
+    job that already finished is not signalled: processes of its group that are
+    still running (a command left behind with ``nohup ... &``) are named instead.
     """
     with _LOCK:
         proc = _PROCESSES.get(process_id)
@@ -508,9 +506,10 @@ def stop(process_id: str) -> str:
             survivors = _group_members(proc.popen)
             if survivors:
                 return (
-                    f"Sent SIGKILL to background process {process_id} "
-                    f"(name={proc.name!r}), but processes of this job are still "
-                    f"running: pids {', '.join(map(str, survivors))}."
+                    f"Could not stop background process {process_id} "
+                    f"(name={proc.name!r}): processes of this job are still "
+                    "running after SIGKILL was attempted: pids "
+                    f"{', '.join(map(str, survivors))}."
                 )
 
     with _LOCK:
