@@ -7,7 +7,8 @@ import random
 import signal
 import sys
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -110,6 +111,7 @@ if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
 
     from ..runtime import AsyncRuntime
+    from ..sessions import PruningCheckpointer
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +121,30 @@ class _StartupSession:
     thread_id: str
     dirs: SessionDirs
     resumed: bool
+
+
+@asynccontextmanager
+async def _checkpointer_on_runtime(
+    async_runtime: "AsyncRuntime | None",
+) -> AsyncIterator["PruningCheckpointer"]:
+    """Keep the Rich CLI checkpointer's full lifetime on its graph loop."""
+    manager = get_checkpointer()
+    if async_runtime is None:
+        async with manager as checkpointer:
+            yield checkpointer
+        return
+
+    checkpointer = await async_runtime.run_async(manager.__aenter__)
+    try:
+        yield checkpointer
+    except BaseException as exc:
+        suppressed = await async_runtime.run_async(
+            partial(manager.__aexit__, type(exc), exc, exc.__traceback__)
+        )
+        if not suppressed:
+            raise
+    else:
+        await async_runtime.run_async(lambda: manager.__aexit__(None, None, None))
 
 
 async def _run_serialized_turn(
@@ -574,7 +600,10 @@ def cmd_interactive(
     )
 
     runtime_gateways = create_runtime_gateways_for_config(
-        config, backend=gateway_backend, events=event_sink
+        config,
+        backend=gateway_backend,
+        events=event_sink,
+        async_runtime=async_runtime,
     )
     graph_gateway = runtime_gateways.graph_gateway
     requested_thread_id = thread_id
@@ -861,7 +890,7 @@ def cmd_interactive(
     async def _async_main_loop():
         """Async main loop with prompt_async and channel queue checking."""
         nonlocal model
-        async with get_checkpointer() as checkpointer:
+        async with _checkpointer_on_runtime(async_runtime) as checkpointer:
             startup = await _resolve_startup_session(
                 requested_thread_id,
                 dirs=state["dirs"],
