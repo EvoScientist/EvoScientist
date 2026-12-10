@@ -907,16 +907,22 @@ async def test_re_opening_a_box_leaves_a_call_that_got_its_result_meanwhile():
         }
 
 
+@pytest.mark.parametrize(
+    ("first_ends", "first_row"),
+    [(True, "success"), (False, "interrupted")],
+    ids=["its end arrives", "its end never arrives"],
+)
 async def test_a_sub_agent_that_is_not_announced_again_does_not_keep_spinning(
-    monkeypatch, workspace
+    monkeypatch, workspace, first_ends, first_row
 ):
-    """Both sub-agents ask and both are approved. The first command's last
-    events arrive while the second approval is open and are dropped with the
-    rest of that stream call, and the next call says nothing about it."""
+    """Both sub-agents ask and both are approved, and the next call says
+    nothing about the first. Its row settles with its own end, read while the
+    second approval is open, or else when that stream ends."""
     no_config_rule(monkeypatch)
+    first_end = [_result(1), _end(1)] if first_ends else []
     script = [
         [*_sub_agent(1), *_sub_agent(2), approval_interrupt(1)],
-        [*_sub_agent(1), *_sub_agent(2), approval_interrupt(2), _result(1), _end(1)],
+        [*_sub_agent(1), *_sub_agent(2), approval_interrupt(2), *first_end],
         [*_sub_agent(2), RUNNING, _result(2), _end(2), *TAIL],
     ]
     gate = asyncio.Event()
@@ -925,7 +931,7 @@ async def test_a_sub_agent_that_is_not_announced_again_does_not_keep_spinning(
     ) as run:
         await run.reached_call(3)
         rows = _rows(run.app)
-        assert rows["sub-1"] == INTERRUPTED
+        assert rows["sub-1"][0] == first_row
         assert rows["sub-2"][0] == "running"
         assert run.boxes() == {"sub-1": False, "sub-2": True}
         await run.finish()
