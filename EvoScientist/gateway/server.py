@@ -880,6 +880,14 @@ class _ServerSubagentTracker:
             self.registry.register(head, self._parse_namespace_segment(head[0])[0])
         return events
 
+    def process_recovered(self, envelope: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """A prompt read back from thread state, recorded only for a sub-agent
+        this turn has seen: its ``tools`` task can also be the main agent's own
+        tool call (see ``_state_interrupts``)."""
+        if self.registry.resolve(tuple(_event_namespace(envelope))) is None:
+            return []
+        return self.process(envelope)
+
     def finish(self, *, paused: bool = False) -> list[dict[str, Any]]:
         """End the sub-agents still open; at a pause those that asked end as paused."""
         events: list[dict[str, Any]] = []
@@ -1691,6 +1699,7 @@ class LangGraphServerGateway:
         self,
         thread_id: str,
         processor: _V3EventProcessor,
+        tracker: _ServerSubagentTracker,
         *,
         paused: bool,
         prompted: bool,
@@ -1734,11 +1743,9 @@ class LangGraphServerGateway:
         if prompted and written_by is not None and written_by != run_id:
             return events
         for interrupt in _state_interrupts(state):
-            events.extend(
-                await processor.process(
-                    _input_requested_event_from_interrupt(interrupt)
-                )
-            )
+            envelope = _input_requested_event_from_interrupt(interrupt)
+            events.extend(tracker.process_recovered(envelope))
+            events.extend(await processor.process(envelope))
         return events
 
     def _deliver_custom_middleware_events(
@@ -2286,11 +2293,9 @@ class LangGraphServerGateway:
                 )
                 state_events = list(answer_events or [])
                 for interrupt in _state_interrupts(state):
-                    state_events.extend(
-                        await processor.process(
-                            _input_requested_event_from_interrupt(interrupt)
-                        )
-                    )
+                    envelope = _input_requested_event_from_interrupt(interrupt)
+                    state_events.extend(tracker.process_recovered(envelope))
+                    state_events.extend(await processor.process(envelope))
                 # A prompt the read-back already holds is a result too: the
                 # state's copy of it is not emitted twice.
                 if (
@@ -2323,6 +2328,7 @@ class LangGraphServerGateway:
             for event in await self._paused_interrupt_events(
                 request.thread_id,
                 processor,
+                tracker,
                 paused=paused,
                 prompted=emitted_interrupt,
                 run_id=run_id,

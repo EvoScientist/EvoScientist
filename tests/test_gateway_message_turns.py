@@ -264,7 +264,7 @@ async def test_parallel_subagent_pauses_name_the_subagent_that_asks():
     """Two sub-agents pause in one step. The first prompt comes live under its
     ``tools:<task id>`` namespace; the second only from thread state, where
     the task that lists it gives the same namespace (as a recorded server run
-    showed)."""
+    showed). Both end paused."""
     second = {"id": "interrupt-2", "value": _STATE_INTERRUPT["value"]}
     stream = FakeLangGraphThreadStream(
         THREAD_ID,
@@ -297,6 +297,8 @@ async def test_parallel_subagent_pauses_name_the_subagent_that_asks():
         ("interrupt-1", "alpha", "tools:task-a"),
         ("interrupt-2", "beta", "tools:task-b"),
     ]
+    # Both askers end paused, the one read from state too.
+    assert _ends(events) == {"tools:task-a": True, "tools:task-b": True}
 
 
 _ANSWERED_INTERRUPT = {
@@ -3838,19 +3840,68 @@ async def test_open_subagents_end_paused_only_when_they_ask_at_the_turns_pause(
     assert _ends(events) == {"tools:task-1": asker_paused, "tools:task-2": False}
 
 
-async def test_pause_seen_only_in_the_read_back_ends_the_asker_paused(quiet_poll):
+@pytest.mark.parametrize(
+    ("live_limit", "read_back_limit"),
+    [(0, 4), (3, 0)],
+    ids=["read-back", "run's checkpoint"],
+)
+async def test_pause_seen_only_in_the_read_back_ends_the_asker_paused(
+    live_limit, read_back_limit, quiet_poll
+):
+    """The prompt the live stream lost comes from the read-back, or from the
+    run's last checkpoint, which lists it under the asker's task."""
     stream = FakeLangGraphThreadStream(
-        THREAD_ID, events=_ASKER_AND_SIBLING_PAUSE, live_limit=0, read_back_limit=4
+        THREAD_ID,
+        events=_ASKER_AND_SIBLING_PAUSE,
+        live_limit=live_limit,
+        read_back_limit=read_back_limit,
     )
     gateway, threads = _gateway(stream, interrupts=[])
     _state_after_start(
-        stream, threads, {"values": {}, "interrupts": [_STATE_INTERRUPT]}
+        stream,
+        threads,
+        {
+            "values": {},
+            "interrupts": [_STATE_INTERRUPT],
+            "tasks": [
+                {"id": "task-1", "name": "tools", "interrupts": [_STATE_INTERRUPT]}
+            ],
+        },
     )
 
     events = await _turn(gateway, "hi")
 
     assert [e for e in events if e["type"] == "interrupt"] == [_ASKER_INTERRUPT]
     assert _ends(events) == {"tools:task-1": True, "tools:task-2": False}
+
+
+async def test_main_agent_question_read_from_state_names_no_subagent(quiet_poll):
+    """The main agent's ``ask_user`` pauses in a ``tools`` task too: read
+    from state, with no sub-agent of this turn behind it, it stays unnamed."""
+    question = {
+        "id": "interrupt-q",
+        "value": {"type": "ask_user", "questions": [{"question": "Continue?"}]},
+    }
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[_lifecycle("run-1", "running"), _lifecycle("run-1", "interrupted")],
+    )
+    gateway, threads = _gateway(stream, interrupts=[])
+    _state_after_start(
+        stream,
+        threads,
+        {
+            "values": {},
+            "interrupts": [question],
+            "tasks": [{"id": "task-q", "name": "tools", "interrupts": [question]}],
+        },
+    )
+
+    events = await _turn(gateway, "hi")
+
+    (asked,) = [e for e in events if e["type"] == "ask_user"]
+    assert "subagent" not in asked
+    assert "instance_id" not in asked
 
 
 @pytest.mark.parametrize(
