@@ -51,7 +51,10 @@ class TestThinkingWidget(unittest.TestCase):
 
         for show in (True, False):
             with self.subTest(show_thinking=show):
-                assert ThinkingWidget(show_thinking=show).display is show
+                w = ThinkingWidget(show_thinking=show)
+                assert w.display is show
+                # A new widget is streaming: its spinner runs.
+                assert w._is_active is True
 
 
 class TestSummarizationStateMachine(unittest.TestCase):

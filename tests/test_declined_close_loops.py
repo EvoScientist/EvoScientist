@@ -6,13 +6,14 @@ import asyncio
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 from langchain_core.messages import AIMessage
 
 from EvoScientist.backends import PAUSE_CLOSE_WAIT_SECONDS
-from EvoScientist.channels.interaction import ApprovalOutcome
+from EvoScientist.channels.hitl_budget import HITL_BUDGET_STOP_NOTICE
+from EvoScientist.channels.interaction import REJECTED_FEEDBACK, ApprovalOutcome
 from EvoScientist.paths import Workspace
 from EvoScientist.runtime import AsyncRuntime
 from EvoScientist.stream import display as display_mod
@@ -578,7 +579,7 @@ class TestConsumerClosesAtADecline:
         ]
         assert "echo step-1" in sent[0]
         assert "echo step-2" in sent[2]
-        assert sent[3] == "❌ Rejected"
+        assert sent[3] == REJECTED_FEEDBACK
         assert len(gateway.requests) == 3
         assert list(gateway.requests[1].message.resume) == [first["interrupt_id"]]
         assert gateway.requests[2].message == "do something else instead"
@@ -621,7 +622,7 @@ class TestConsumerClosesAtADecline:
                 await self._send(bus, content=next(replies))
         await self._stop(consumer, task)
 
-        assert sent[-2:] == ["❌ Rejected", "A finished"]
+        assert sent[-2:] == [REJECTED_FEEDBACK, "A finished"]
         assert "No response" not in sent
         assert len(gateway.requests) == 2
         assert _closed(agent) == [REJECTED]
@@ -718,7 +719,7 @@ class TestConsumerClosesAtADecline:
         sent = (await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)).content
         await self._stop(consumer, task)
 
-        assert sent == "Approval round limit reached; stopping this turn."
+        assert sent == HITL_BUDGET_STOP_NOTICE
         assert resolved == 1
         assert len(gateway.requests) == 1
         assert _closed(agent) == [ROUND_LIMIT]
@@ -774,7 +775,7 @@ class TestConsumerClosesAtADecline:
 
         assert sent == [
             "A finished",
-            "Approval round limit reached; stopping this turn.",
+            HITL_BUDGET_STOP_NOTICE,
         ]
         assert len(gateway.requests) == 2
         assert gateway.requests[1].message.resume == {
@@ -782,98 +783,33 @@ class TestConsumerClosesAtADecline:
         }
         assert _closed(agent) == [ROUND_LIMIT]
 
-    async def test_a_question_and_an_approval_share_one_resume(
-        self, tmp_path, monkeypatch
-    ):
-        import asyncio
-
-        import EvoScientist.channels.consumer as consumer_mod
-
-        async def _approve(*_args, **_kwargs):
-            return ApprovalOutcome(decisions=[{"type": "approve"}], prompted=True)
-
-        monkeypatch.setattr(consumer_mod, "resolve_approval", _approve)
-        answer = {"answers": ["yes"], "status": "answered"}
-        question = {
-            "type": "ask_user",
-            "interrupt_id": "3" * 32,
-            "questions": [{"question": "Continue?"}],
-        }
-        approval = {**interrupt_event(1), "interrupt_id": "1" * 32}
-        calls = 0
-
-        async def _fake_stream(_request):
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                yield question
-                yield approval
-                return
-            yield {"type": "text", "content": "finished"}
-            yield {"type": "done", "content": "finished"}
-
-        agent = _parked_agent()
-        consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
-        consumer._resolve_ask_user = AsyncMock(return_value=answer)
-        await self._send(bus)
-        task = asyncio.create_task(consumer.run())
-        sent = (await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)).content
-        await self._stop(consumer, task)
-
-        assert sent == "finished"
-        assert [request.message.resume for request in gateway.requests[1:]] == [
-            {"3" * 32: answer, "1" * 32: {"decisions": [{"type": "approve"}]}}
-        ]
-
-    async def test_a_stop_reply_resumes_no_approval_it_holds(self, tmp_path):
-        """#629: of two pauses the first is approved and the second answered
-        with /stop. Nothing is resumed, the approved one included."""
-        import asyncio
-
-        agent = _parked_agent()
-        first = {**interrupt_event(1), "interrupt_id": "1" * 32}
-        second = {**interrupt_event(2), "interrupt_id": "2" * 32}
-
-        async def _fake_stream(_request):
-            yield first
-            yield second
-
-        consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
-        await self._send(bus)
-        task = asyncio.create_task(consumer.run())
-        replies = iter(["1", "/stop"])
-        prompts = 0
-        while prompts < 2:
-            out = await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)
-            if "Approval Required" in out.content:
-                prompts += 1
-                await self._send(bus, content=next(replies))
-        async with asyncio.timeout(10.0):
-            while not _written(agent):
-                await asyncio.sleep(0.01)
-        await self._stop(consumer, task)
-
-        assert len(gateway.requests) == 1
-        assert _closed(agent) == [REJECTED]
-
     @pytest.mark.parametrize(
-        ("reply", "resumed"),
-        [("/stop", False), ("cancel", True)],
+        ("second", "reply", "resumed"),
+        [
+            ("approval", "/stop", False),
+            ("question", "/stop", False),
+            ("question", "cancel", True),
+        ],
+        ids=["stop-at-approval", "stop-at-question", "cancel-at-question"],
     )
-    async def test_a_stop_reply_to_a_question_resumes_no_approval_it_holds(
-        self, tmp_path, reply, resumed
+    async def test_a_stop_reply_resumes_no_answer_it_holds(
+        self, tmp_path, second, reply, resumed
     ):
-        """#629: an approval, then a question answered with /stop: nothing is
-        resumed. ``cancel`` is an answer to the question and resumes both."""
+        """#629: of two pauses the first is approved and the second answered.
+        A /stop resumes nothing, the approved one included; ``cancel`` is an
+        answer to a question and goes out with the approval in one resume."""
         import asyncio
 
         agent = _parked_agent()
         approval = {**interrupt_event(1), "interrupt_id": "1" * 32}
-        question = {
-            "type": "ask_user",
-            "interrupt_id": "3" * 32,
-            "questions": [{"question": "Continue?"}],
-        }
+        if second == "approval":
+            pause = {**interrupt_event(2), "interrupt_id": "2" * 32}
+        else:
+            pause = {
+                "type": "ask_user",
+                "interrupt_id": "3" * 32,
+                "questions": [{"question": "Continue?"}],
+            }
         calls = 0
 
         async def _fake_stream(_request):
@@ -881,7 +817,7 @@ class TestConsumerClosesAtADecline:
             calls += 1
             if calls == 1:
                 yield approval
-                yield question
+                yield pause
                 return
             yield {"type": "text", "content": "finished"}
             yield {"type": "done", "content": "finished"}
