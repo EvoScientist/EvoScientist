@@ -184,10 +184,34 @@ def _input_requested_event_from_interrupt(
 
 
 def _state_interrupts(state: ThreadState) -> list[Mapping[str, object]]:
+    """The state's interrupts, each with the namespace of the task that raised it.
+
+    The state's own ``interrupts`` carry no namespace; each pending task lists
+    its own. A sub-agent runs in a ``tools`` task, whose ``tools:<task id>`` is
+    the namespace its events carry; other tasks' interrupts are left without
+    one, so a root hook's pause is never taken for a sub-agent's. A ``tools``
+    task can also be the main agent's own tool call (``ask_user``), which the
+    state does not tell apart: only a sub-agent this turn has seen is named.
+    """
     interrupts = state.get("interrupts")
     if not isinstance(interrupts, list):
         return []
-    return [interrupt for interrupt in interrupts if isinstance(interrupt, Mapping)]
+    namespaces: dict[object, list[str]] = {}
+    for task in state.get("tasks") or ():
+        if (
+            not isinstance(task, Mapping)
+            or task.get("name") != "tools"
+            or not task.get("id")
+        ):
+            continue
+        for interrupt in task.get("interrupts") or ():
+            if isinstance(interrupt, Mapping) and interrupt.get("id"):
+                namespaces[interrupt["id"]] = [f"tools:{task['id']}"]
+    return [
+        {**interrupt, "namespace": namespaces.get(interrupt.get("id"), [])}
+        for interrupt in interrupts
+        if isinstance(interrupt, Mapping)
+    ]
 
 
 def _as_tuple(value: object) -> tuple[Any, ...]:
@@ -269,8 +293,13 @@ _QUIET = object()
 
 def _resume_target(
     thread_id: str, response: object, pending: list[str]
-) -> tuple[str, object]:
-    """The pending interrupt *response* answers, and the answer itself.
+) -> list[tuple[str, object]]:
+    """The interrupts *response* answers, each with its answer.
+
+    A payload of two or more keys that are all interrupt ids answers each of
+    them (``build_combined_resume`` builds it once the run has stopped); a
+    map that mixes ids with other keys is refused rather than sent whole as
+    one interrupt's answer.
 
     A single-key payload keyed by a pending id answers that interrupt
     (``build_hitl_resume`` keys approvals that way). A single-key payload whose
@@ -283,10 +312,21 @@ def _resume_target(
     string value) and ``{"answers": [...], "status": "answered"}`` (two keys)
     are not keyed.
     """
+    from ..backends import is_interrupt_id
+
+    if isinstance(response, Mapping) and len(response) > 1:
+        ids = [key for key in response if is_interrupt_id(key)]
+        if len(ids) == len(response):
+            return [(key, response[key]) for key in ids]
+        if ids:
+            raise RuntimeError(
+                f"Thread {thread_id}: a resume keyed by interrupt ids has "
+                f"other keys too ({sorted(set(response) - set(ids))!r})"
+            )
     if isinstance(response, Mapping) and len(response) == 1:
         (key,) = response
         if str(key) in pending or isinstance(response[key], Mapping):
-            return str(key), response[key]
+            return [(str(key), response[key])]
     if not pending:
         raise RuntimeError(
             f"Thread {thread_id} has no pending interrupt; nothing to resume"
@@ -296,7 +336,7 @@ def _resume_target(
             f"Thread {thread_id} has {len(pending)} pending interrupts; "
             "resume requires an id-keyed payload matching one of them"
         )
-    return pending[0], response
+    return [(pending[0], response)]
 
 
 def _is_interrupt_event(event: Mapping[str, object]) -> bool:
@@ -1230,9 +1270,24 @@ class LangGraphServerGateway:
             for interrupt in _state_interrupts(state)
             if (interrupt_id := interrupt.get("id"))
         ]
-        interrupt_id, answer = _resume_target(thread_id, response, pending)
-        # The server checks the id; for a subgraph's interrupt it accepts an
-        # empty namespace, the only one thread state could give here.
+        targets = _resume_target(thread_id, response, pending)
+        # The server checks each id; for a subgraph's interrupt it accepts an
+        # empty namespace, the only one thread state could give here. Several
+        # answers go out as one batch, which the server merges into one resume.
+        if len(targets) == 1:
+            ((interrupt_id, answer),) = targets
+            answers: dict[str, object] = {
+                "interrupt_id": interrupt_id,
+                "namespace": [],
+                "response": answer,
+            }
+        else:
+            answers = {
+                "responses": [
+                    {"interrupt_id": interrupt_id, "namespace": [], "response": answer}
+                    for interrupt_id, answer in targets
+                ]
+            }
         try:
             reply = await client.http.post(
                 f"/threads/{thread_id}/commands",
@@ -1240,9 +1295,7 @@ class LangGraphServerGateway:
                     "id": 1,
                     "method": "input.respond",
                     "params": {
-                        "interrupt_id": interrupt_id,
-                        "namespace": [],
-                        "response": answer,
+                        **answers,
                         "config": config,
                         "metadata": (dict(metadata) if metadata is not None else None),
                     },
@@ -1257,7 +1310,8 @@ class LangGraphServerGateway:
         if isinstance(reply, Mapping) and reply.get("type") == "error":
             raise RuntimeError(
                 f"Thread {thread_id} refused the answer to interrupt "
-                f"{interrupt_id}: {reply.get('error')}: {reply.get('message')}"
+                f"{', '.join(interrupt_id for interrupt_id, _ in targets)}: "
+                f"{reply.get('error')}: {reply.get('message')}"
             )
         on_run_attempt()
         return await self._find_run_for_request(thread_id, request_id)

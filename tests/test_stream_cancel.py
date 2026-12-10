@@ -9,34 +9,11 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pytest
-
 from EvoScientist.backends import CustomSandboxBackend
 from EvoScientist.cancellation import current_cancel_event
 from EvoScientist.runtime import AsyncRuntime
 from EvoScientist.stream import display as display_mod
 from tests.fakes.common import FakeGraphGateway
-
-
-@pytest.fixture(autouse=True)
-def _clean_cancel_event():
-    """Ensure all stream-cancel scopes start clear for every test."""
-    with display_mod._stream_cancel_lock:
-        display_mod._stream_cancel_event.clear()
-        display_mod._stream_cancel_events.clear()
-        display_mod._stream_cancel_events[display_mod._DEFAULT_STREAM_CANCEL_SCOPE] = (
-            display_mod._stream_cancel_event
-        )
-        display_mod._stream_cancel_handles.clear()
-    yield
-    with display_mod._stream_cancel_lock:
-        display_mod._stream_cancel_event.clear()
-        display_mod._stream_cancel_events.clear()
-        display_mod._stream_cancel_events[display_mod._DEFAULT_STREAM_CANCEL_SCOPE] = (
-            display_mod._stream_cancel_event
-        )
-        display_mod._stream_cancel_handles.clear()
-
 
 # ---------------------------------------------------------------------------
 # 1. _consume breaks on cancel event

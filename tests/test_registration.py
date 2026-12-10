@@ -493,18 +493,24 @@ def test_cli_refuses_known_project_with_missing_folder(tmp_path):
 
 def test_cli_refusal_prints_path_with_brackets(monkeypatch, tmp_path):
     """A segment like ``[lab]`` is part of the path, not markup."""
+    import io
+
     import typer
+    from rich.console import Console
 
     from EvoScientist.cli import commands
     from EvoScientist.langgraph_dev.registry import Registry
 
     gone = Workspace(tmp_path / "[lab]" / "gone")
     Registry().set_registered(gone.key, True)
+    # Wide enough that Rich never folds the temp path inside ``[lab]``.
+    out = io.StringIO()
+    monkeypatch.setattr(commands, "console", Console(file=out, width=500))
 
-    with commands.console.capture() as captured, pytest.raises(typer.Exit):
+    with pytest.raises(typer.Exit):
         commands._prepare_workdir_or_exit(gone.root)
 
-    assert "[lab]" in captured.get()
+    assert "[lab]" in out.getvalue()
 
 
 async def test_session_move_refuses_known_project_with_missing_folder(tmp_path):

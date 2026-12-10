@@ -8,6 +8,7 @@ stops at its root completed/failed or at a pause.
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from typing import Any
@@ -39,7 +40,18 @@ def _fast_thread_replay_skip_timeouts(monkeypatch):
     """
     monkeypatch.setattr("EvoScientist.gateway.server._REPLAY_QUIET_SECONDS", 0.01)
     monkeypatch.setattr("EvoScientist.gateway.server._REPLAY_FIRST_EVENT_SECONDS", 0.05)
-    monkeypatch.setattr("EvoScientist.gateway.server._REPLAY_MAX_SECONDS", 0.5)
+    monkeypatch.setattr("EvoScientist.gateway.server._REPLAY_MAX_SECONDS", math.inf)
+    monkeypatch.setattr(
+        "EvoScientist.gateway.server._READ_BACK_FIRST_EVENT_SECONDS", 0.5
+    )
+
+
+@pytest.fixture
+def long_first_waits(monkeypatch):
+    """For a test whose replay and read-back always come: a runner pause just
+    after a first wait starts must not end it as if nothing came."""
+    monkeypatch.setattr(server_mod, "_REPLAY_FIRST_EVENT_SECONDS", 5.0)
+    monkeypatch.setattr(server_mod, "_READ_BACK_FIRST_EVENT_SECONDS", 5.0)
 
 
 THREAD_ID = "abc12345"
@@ -135,11 +147,14 @@ def _gateway(
     *,
     values: dict[str, Any] | None = None,
     interrupts: list[dict[str, Any]] | None = None,
+    tasks: list[dict[str, Any]] | None = None,
     paused_by_run: bool = False,
 ) -> tuple[LangGraphServerGateway, FakeLangGraphThreadsClient]:
     state: dict[str, Any] = {"values": values or {}}
     if interrupts is not None:
         state["interrupts"] = interrupts
+    if tasks is not None:
+        state["tasks"] = tasks
     threads = FakeLangGraphThreadsClient(
         threads=[{"thread_id": THREAD_ID, "metadata": {"graph_id": "EvoScientist"}}],
         states={THREAD_ID: state},
@@ -191,9 +206,11 @@ async def test_pause_prompt_comes_from_the_envelope_before_state_lists_it(namesp
 
     events = await _turn(gateway, "hi")
 
-    # A subgraph namespace also opens and closes a subagent in the tracker.
+    # A subgraph namespace also opens and closes a subagent in the tracker,
+    # and the prompt names it.
+    asker = {"subagent": "child", "instance_id": "child:1"} if namespace else {}
     assert [event for event in events if event["type"] == "interrupt"] == [
-        _INTERRUPT_EVENT
+        {**_INTERRUPT_EVENT, **asker}
     ]
     assert events[-1] == {"type": "done", "content": "", "response": ""}
     # The pre-run read and the pause read, which found nothing yet.
@@ -225,6 +242,61 @@ async def test_pause_of_several_interrupts_prompts_each_once():
         "interrupt-2",
     ]
     assert events[-1]["type"] == "done"
+
+
+def _subagent_started(task_id: str, name: str) -> dict[str, Any]:
+    """A sub-agent's nested run starting under its ``tools:<task id>``."""
+    return {
+        "method": "lifecycle",
+        "params": {
+            "namespace": [f"tools:{task_id}"],
+            "data": {
+                "event": "started",
+                "graph_name": name,
+                "cause": {"type": "toolCall", "tool_call_id": f"call-{name}"},
+            },
+        },
+        "event_id": f"synth:run-1:lc:tools:{task_id}:started",
+    }
+
+
+async def test_parallel_subagent_pauses_name_the_subagent_that_asks():
+    """Two sub-agents pause in one step. The first prompt comes live under its
+    ``tools:<task id>`` namespace; the second only from thread state, where
+    the task that lists it gives the same namespace (as a recorded server run
+    showed)."""
+    second = {"id": "interrupt-2", "value": _STATE_INTERRUPT["value"]}
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[
+            _lifecycle("run-1", "running"),
+            _subagent_started("task-a", "alpha"),
+            _subagent_started("task-b", "beta"),
+            _input_requested(["tools:task-a"]),
+            _lifecycle("run-1", "interrupted"),
+        ],
+        stay_open=True,
+    )
+    gateway, _ = _gateway(
+        stream,
+        interrupts=[_STATE_INTERRUPT, second],
+        tasks=[
+            {"id": "task-a", "name": "tools", "interrupts": [_STATE_INTERRUPT]},
+            {"id": "task-b", "name": "tools", "interrupts": [second]},
+        ],
+        paused_by_run=True,
+    )
+
+    events = await _turn(gateway, "hi")
+
+    assert [
+        (e["interrupt_id"], e["subagent"], e["instance_id"])
+        for e in events
+        if e["type"] == "interrupt"
+    ] == [
+        ("interrupt-1", "alpha", "tools:task-a"),
+        ("interrupt-2", "beta", "tools:task-b"),
+    ]
 
 
 _ANSWERED_INTERRUPT = {
@@ -418,7 +490,7 @@ async def test_second_turn_ignores_replayed_history():
     assert stream.lost_live_events is False
 
 
-async def test_starts_the_run_after_a_long_history_replay():
+async def test_starts_the_run_after_a_long_history_replay(long_first_waits):
     replay = [
         event
         for index in range(120)
@@ -463,7 +535,7 @@ async def test_starts_the_run_after_a_long_history_replay():
     ],
 )
 async def test_replay_is_skipped_only_when_the_thread_has_state(
-    values, replay, skips, fail_state
+    values, replay, skips, fail_state, long_first_waits
 ):
     stream = FakeLangGraphThreadStream(
         THREAD_ID,
@@ -2972,7 +3044,7 @@ async def test_run_failing_after_its_stream_ended_raises_its_own_error(quiet_pol
 
 
 async def test_failed_status_requests_must_come_in_a_row_to_end_the_turn(
-    quiet_poll,
+    quiet_poll, long_first_waits
 ):
     """Two failures, a success that says ``running``, two more failures: the
     count starts again, so the turn still recovers."""

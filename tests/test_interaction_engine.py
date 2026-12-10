@@ -311,7 +311,7 @@ class TestResolveApproval:
         monkeypatch.setattr(I, "config_policy_snapshot", lambda reqs: (None, {}))
         io = FakeIO(["/stop"])
         result = await I.resolve_approval(REQS, io, I.ApprovalPolicy(), "tg:c1")
-        assert result == I.ApprovalOutcome(prompted=True, rejected=True)
+        assert result == I.ApprovalOutcome(prompted=True, rejected=True, stopped=True)
         # /stop already got its own ack; no reject/unrecognized feedback here.
         assert I.REJECTED_FEEDBACK not in io.contents
         assert I.UNRECOGNIZED_FEEDBACK not in io.contents

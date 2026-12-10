@@ -29,7 +29,6 @@ def clean_channel_state():
     """Reset shared channel bridge state before and after each test."""
     from EvoScientist.cli import channel as channel_mod
     from EvoScientist.cli.channel import _message_queue
-    from EvoScientist.stream import display as display_mod
 
     def _reset() -> None:
         _drain_queue(_message_queue)
@@ -41,12 +40,6 @@ def clean_channel_state():
             channel_mod._cancelled_channel_messages.clear()
         channel_mod._reply_registry.clear()
         channel_mod._approval_policy.clear_sessions()
-        with display_mod._stream_cancel_lock:
-            display_mod._stream_cancel_event.clear()
-            display_mod._stream_cancel_events.clear()
-            display_mod._stream_cancel_events[
-                display_mod._DEFAULT_STREAM_CANCEL_SCOPE
-            ] = display_mod._stream_cancel_event
 
     _reset()
     yield
