@@ -4544,3 +4544,43 @@ async def test_server_gateway_refresh_writes_the_threads_binding(
 
     assert threads.threads[0]["metadata"]["workspace_dir"] == written
     assert threads.threads[0]["metadata"]["model"] == "m"
+
+
+@pytest.mark.parametrize(
+    ("stamp", "written"),
+    [
+        ({"workspace_dir": "/ws/a", "run_dir": "/ws/a/runs/z"}, "/ws/a/runs/z"),
+        ({"workspace_dir": "/ws/a"}, None),
+        ({}, "/ws/a/runs/x"),
+    ],
+    ids=["bound to a run", "bound to the workspace", "unbound"],
+)
+async def test_server_gateway_refresh_writes_the_bindings_run_folder(stamp, written):
+    stream = FakeLangGraphThreadStream("abc12345", events=[])
+    threads = FakeLangGraphThreadsClient(
+        threads=[
+            {
+                "thread_id": "abc12345",
+                "metadata": {"workspace_dir": "/ws/a", "run_dir": "/ws/a/runs/x"},
+            }
+        ],
+        states={"abc12345": {"values": {}, "metadata": stamp}},
+        streams={"abc12345": stream},
+    )
+    gateway = LangGraphServerGateway(
+        LangGraphServerThreadStore(client=FakeLangGraphClient(threads))
+    )
+
+    _ = [
+        event
+        async for event in gateway.stream_events(
+            RunRequest(
+                message="hi",
+                thread_id="abc12345",
+                metadata={"workspace_dir": "/ws/a", "run_dir": "/ws/a/runs/y"},
+                target=GraphTarget(workspace_dir="/ws/a", run_dir="/ws/a/runs/y"),
+            )
+        )
+    ]
+
+    assert threads.threads[0]["metadata"]["run_dir"] == written

@@ -1779,7 +1779,6 @@ class LangGraphServerGateway:
                     # would start, which then takes the message as its answer.
                     raise ThreadBusyError(_busy_thread_message(request.thread_id))
             state = await self.thread_store.client.threads.get_state(request.thread_id)
-            # Read before a pause is closed: the closing checkpoint may not be stamped.
             binding = _binding_stamp(state)
             if new_message and _snapshot_has_pending_interrupt(
                 _thread_state_as_snapshot(state)

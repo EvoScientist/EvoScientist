@@ -211,9 +211,9 @@ def test_a_graded_run_does_not_make_the_running_server_look_out_of_date(
 
 
 def test_a_single_shot_thread_is_created_with_its_folders(monkeypatch, tmp_path):
-    """The thread carries its folders from the start: the server writes a
-    thread's folders only from its binding, so ``--thread-id`` and ``/resume``
-    find them."""
+    """The thread is created with its folders: the refresh before each run
+    writes only a bound thread's folders, and the WebUI and the proactive gate
+    read a thread's folders from its metadata."""
     from EvoScientist.paths import Workspace
 
     class _Loaded(Exception):
