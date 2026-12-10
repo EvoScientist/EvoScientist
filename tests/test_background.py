@@ -236,34 +236,38 @@ def test_large_log_returns_truncated_tail(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "command",
+    ("shape", "handles_term", "unreaped"),
     [
-        "dies on SIGTERM",
-        pytest.param("handles SIGTERM", marks=_posix_only),
-        pytest.param("handles SIGTERM, exec", marks=_posix_only),
-        pytest.param("dies on SIGTERM, nothing reaps it", marks=_linux_only),
+        pytest.param(None, False, False, id="dies on SIGTERM"),
+        pytest.param("child", True, False, id="handles SIGTERM", marks=_posix_only),
+        pytest.param(
+            "exec", True, False, id="handles SIGTERM, exec", marks=_posix_only
+        ),
+        pytest.param(
+            "orphan",
+            False,
+            True,
+            id="dies on SIGTERM, nothing reaps it",
+            marks=_linux_only,
+        ),
     ],
 )
 def test_stop_kills_running_process(
-    tmp_path, monkeypatch, request, command_pid, command
+    tmp_path, monkeypatch, request, command_pid, shape, handles_term, unreaped
 ):
-    fast = command.startswith("dies on SIGTERM")
+    fast = not handles_term
     # Large for the fast cases, so a stop that waits for the grace period fails.
     monkeypatch.setattr(bg, "_KILL_GRACE_SECONDS", 10.0 if fast else 0.5)
-    unreaped = command.endswith("nothing reaps it")
-    if command == "dies on SIGTERM":
+    if unreaped:
+        # The orphaned command is adopted by this process, which does not reap
+        # it, as a PID 1 without an init would not: a zombie stays in the group.
+        _set_child_subreaper(True)
+        request.addfinalizer(lambda: _set_child_subreaper(False))
+    if shape is None:
         pid = bg.launch(_sleep_cmd(600), str(tmp_path))
     else:
-        if unreaped:
-            # The orphaned command is adopted by this process, which does not reap
-            # it, as a PID 1 without an init would not: a zombie stays in the group.
-            _set_child_subreaper(True)
-            request.addfinalizer(lambda: _set_child_subreaper(False))
-        shape = (
-            "orphan" if unreaped else "exec" if command.endswith("exec") else "child"
-        )
         pid = bg.launch(
-            _pid_writing_cmd(command_pid.path, shape=shape, handles_term=not fast),
+            _pid_writing_cmd(command_pid.path, shape=shape, handles_term=handles_term),
             str(tmp_path),
         )
         survivor = command_pid()
@@ -273,7 +277,7 @@ def test_stop_kills_running_process(
         out = bg.stop(pid)
         elapsed = time.monotonic() - started
         # Read before the cleanup below reaps the unreaped case's command.
-        survivor_alive = command != "dies on SIGTERM" and _alive(survivor)
+        survivor_alive = shape is not None and _alive(survivor)
     finally:
         if unreaped:
             os.kill(survivor, signal.SIGKILL)
