@@ -293,8 +293,10 @@ def test_stop_kills_running_process(
 
 
 @_posix_only
-def test_stop_kills_a_command_no_scan_sees(tmp_path):
+@pytest.mark.parametrize("signal_denied", [False, True])
+def test_stop_kills_a_command_no_scan_sees(tmp_path, monkeypatch, signal_denied):
     # Forks a successor and exits, forever: no member lives long enough for a scan.
+    # The shell (sleep) exits on its own, so a stop whose signals are refused ends.
     ready = tmp_path / "ready"
     chain = (
         "import os, signal, sys\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
@@ -302,23 +304,36 @@ def test_stop_kills_a_command_no_scan_sees(tmp_path):
         "while True:\n    if os.fork():\n        os._exit(0)\n"
     )
     program = f"{shlex.quote(sys.executable)} -c {shlex.quote(chain)} {shlex.quote(str(ready))}"
-    pid = bg.launch(f"{program} & exec sleep 600", str(tmp_path))
+    pid = bg.launch(f"{program} & exec sleep 1", str(tmp_path))
     assert _wait_until(ready.exists)
     group = bg._PROCESSES[pid].popen.pid
+    killpg = os.killpg
+
+    def denied(pgid, sig):
+        if pgid == group:  # what kill(2) does when no member may be signalled
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        killpg(pgid, sig)
 
     def group_gone() -> bool:
         try:
-            os.killpg(group, 0)
+            killpg(group, 0)
         except ProcessLookupError:
             return True
         return False
 
+    if signal_denied:
+        monkeypatch.setattr(os, "killpg", denied)
     try:
-        assert "Stopped" in bg.stop(pid)
-        assert _wait_until(group_gone)
+        out = bg.stop(pid)
+        if signal_denied:
+            assert "Stopped" not in out
+            assert "members it may not signal" in out
+        else:
+            assert "Stopped" in out
+            assert _wait_until(group_gone)
     finally:
         try:
-            os.killpg(group, signal.SIGKILL)
+            killpg(group, signal.SIGKILL)
         except ProcessLookupError:
             pass
 

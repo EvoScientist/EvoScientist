@@ -445,20 +445,24 @@ def _group_members(popen: subprocess.Popen) -> list[int]:
     return members
 
 
-def _kill_unseen_members(popen: subprocess.Popen) -> None:
-    """SIGKILL the group of a job no scan sees running (POSIX).
+def _kill_unseen_members(popen: subprocess.Popen) -> bool:
+    """SIGKILL the group of a job no scan sees running (POSIX); False if refused.
 
     A process that forks a successor and exits is never in a pid snapshot, but a
     group signal reaches it; zombies ignore the signal, an empty group raises ESRCH.
+    EPERM: the group still has members, none of which we may signal.
     """
     if os.name == "nt":
-        return
+        return True
     if popen.returncode is not None and psutil.pid_exists(popen.pid):
-        return  # the shell's pid was reused, so our group has ended
+        return True  # the shell's pid was reused, so our group has ended
     try:
         os.killpg(popen.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError:
         pass
+    except PermissionError:
+        return False
+    return True
 
 
 def _wait_until_stopped(proc: BgProcess) -> bool:
@@ -467,7 +471,6 @@ def _wait_until_stopped(proc: BgProcess) -> bool:
     while True:
         # The group scan runs outside the lock; only the record needs it.
         if not _still_running(proc.popen):
-            _kill_unseen_members(proc.popen)
             with _LOCK:
                 _record_exit(proc)
             return True
@@ -499,8 +502,13 @@ def stop(process_id: str) -> str:
             # after the call instead.
             _kill_process_tree(proc.popen, forceful=False)
 
+    refused = (
+        f"Could not stop background process {process_id} (name={proc.name!r}): "
+        "its process group still has members it may not signal."
+    )
     if not finished and not _still_running(proc.popen):
-        _kill_unseen_members(proc.popen)
+        if not _kill_unseen_members(proc.popen):
+            return refused
         with _LOCK:
             _record_exit(proc)
         return f"Process {process_id} is no longer running."
@@ -530,6 +538,8 @@ def stop(process_id: str) -> str:
                     f"{', '.join(map(str, survivors))}."
                 )
 
+    if not _kill_unseen_members(proc.popen):
+        return refused
     with _LOCK:
         _record_exit(proc)
         name = proc.name
