@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 def _fence_code(m: re.Match[str]) -> str:
     """The code of a fenced block, without its fences and info string."""
-    code = m.group(1)
+    code = m.group(1) if m.group(1) is not None else m.group(2)
     if "\n" not in m.group(0):
         return code.strip()  # one-line fence: ``` x = 1 ```
     # Trim only the line breaks next to the fences (and a closing fence's
@@ -58,7 +58,15 @@ def _strip_markdown(text: str) -> str:
     # Remove code blocks, including the fence's info string (```python). A
     # fence's own indent (a block nested under a list item) goes with it, so
     # the first code line is not indented twice.
-    text = re.sub(r"(?m)(?:^[ \t]*)?```(?:[^`\n]*\n)?([\s\S]*?)```", _fence_code, text)
+    # A block that opens on its own line closes only at a line holding just a
+    # fence, so backticks inside the code (a = "```x") don't end it. Other
+    # fences (one-line, or opened mid-line) end at the next ```.
+    text = re.sub(
+        r"(?m)^[ \t]*```[^`\n]*\n([\s\S]*?)^[ \t]*```[ \t]*\r?$"
+        r"|(?:^[ \t]*)?```(?:[^`\n]*\n)?([\s\S]*?)```",
+        _fence_code,
+        text,
+    )
     # Remove inline code
     text = re.sub(r"`([^`]+)`", r"\1", text)
     # Remove bold
