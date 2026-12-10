@@ -2786,15 +2786,16 @@ def test_memory_worker_skips_when_langgraph_dev_unavailable(tmp_path, monkeypatc
     monkeypatch.setattr(
         background_runs, "default_background_run_url", lambda: "http://x"
     )
+    probes: list = []
+    clients: list = []
     monkeypatch.setattr(
         "EvoScientist.langgraph_dev.manager.is_langgraph_dev_running",
-        lambda **_kwargs: False,
+        lambda **kwargs: probes.append(kwargs) or False,
     )
-
-    def fail_get_sync_client(*_args, **_kwargs):
-        raise AssertionError("client should not be created")
-
-    monkeypatch.setattr("langgraph_sdk.get_sync_client", fail_get_sync_client)
+    monkeypatch.setattr(
+        "langgraph_sdk.get_sync_client",
+        lambda *args, **kwargs: clients.append(kwargs),
+    )
 
     middleware = memory_lifecycle.EvoMemoryLifecycleMiddleware(
         memory_dir=tmp_path / "memories",
@@ -2807,6 +2808,9 @@ def test_memory_worker_skips_when_langgraph_dev_unavailable(tmp_path, monkeypatc
         {"messages": [HumanMessage("hi"), AIMessage("done", name="EvoScientist")]},
         fake_runtime("thread-1"),
     )
+
+    assert probes == [{"base_url": "http://x"}]
+    assert clients == []
 
 
 def test_memory_worker_marks_active_status(tmp_path, monkeypatch):

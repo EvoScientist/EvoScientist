@@ -100,14 +100,15 @@ class TestSharedConstantsAlignment:
         def _capture(*args, **kwargs):
             captured["choices"] = kwargs["choices"]
             fake = MagicMock()
-            fake.ask.return_value = kwargs["choices"][0].value
+            fake.ask.return_value = kwargs["choices"][-1].value
             return fake
 
         with patch(
             "EvoScientist.config.onboard.steps.questionary.select",
             side_effect=_capture,
         ):
-            step(EvoScientistConfig())
+            picked = step(EvoScientistConfig())
+        assert picked == captured["choices"][-1].value
         return {c.value for c in captured["choices"]}
 
     def test_ui_constants_match_step_choices(self):
@@ -1990,7 +1991,7 @@ class TestStepThinking:
         """Test thinking step returns selected value."""
         from EvoScientist.config.onboard.steps import _step_thinking
 
-        config = EvoScientistConfig()
+        config = EvoScientistConfig(show_thinking=False)
 
         with patch("EvoScientist.config.onboard.steps.questionary") as mock_q:
             mock_q.select.return_value.ask.return_value = True
@@ -2002,7 +2003,7 @@ class TestStepThinking:
         """Test thinking step returns False when user selects Off."""
         from EvoScientist.config.onboard.steps import _step_thinking
 
-        config = EvoScientistConfig(show_thinking=False)
+        config = EvoScientistConfig()
 
         with patch("EvoScientist.config.onboard.steps.questionary") as mock_q:
             mock_q.select.return_value.ask.return_value = False

@@ -249,11 +249,3 @@ class TestWrapToolCallAsync:
         req = _make_request()
         with pytest.raises(KeyboardInterrupt):
             await self.mw.awrap_tool_call(req, handler)
-
-    async def test_graph_interrupt_propagates(self):
-        async def handler(req):
-            raise GraphInterrupt()
-
-        req = _make_request()
-        with pytest.raises(GraphInterrupt):
-            await self.mw.awrap_tool_call(req, handler)

@@ -19,15 +19,6 @@ from EvoScientist.gateway import GraphTarget, LocalGraphGateway
 from tests.fakes.common import FakeGraphGateway
 
 
-def _drain_queue(q):
-    items = []
-    while True:
-        try:
-            items.append(q.get_nowait())
-        except queue.Empty:
-            return items
-
-
 async def test_read_async_tasks_from_gateway_reads_state_values():
     gateway = FakeGraphGateway(
         state_values={
@@ -854,15 +845,6 @@ async def test_consume_notifications_propagates_inject_exception():
 
     with pytest.raises(RuntimeError, match="kaboom"):
         await an.consume_notifications(boom_runner, state_reader)
-
-
-def _drain_one_queue_helper(q):
-    items = []
-    while True:
-        try:
-            items.append(q.get_nowait())
-        except queue.Empty:
-            return items
 
 
 # ============================================================================

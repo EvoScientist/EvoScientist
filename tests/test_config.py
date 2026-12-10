@@ -591,19 +591,19 @@ class TestPriorityChain:
         config = get_effective_config()
         assert config.ui_backend == "cli"
 
-    def test_env_gateway_backend_invalid_value_falls_back_to_local(
+    def test_env_gateway_backend_invalid_value_keeps_saved_value(
         self, temp_config_dir, monkeypatch
     ):
-        """An out-of-set env value is skipped, leaving the default in place.
+        """An out-of-set env value is skipped, leaving the saved value in place.
 
         ``_coerce_value`` rejects values outside the Literal's allowed set,
         so the env-override loop skips the malformed entry instead of
-        storing it verbatim — consistent with how malformed env values for
-        other field types already degrade to defaults.
+        storing it verbatim, which would reset a valid saved setting.
         """
+        save_config(EvoScientistConfig(gateway_backend="langgraph_server"))
         monkeypatch.setenv("EVOSCIENTIST_GATEWAY_BACKEND", "langgraph-server")
         config = get_effective_config()
-        assert config.gateway_backend == "local"
+        assert config.gateway_backend == "langgraph_server"
 
     def test_env_gateway_backend_per_surface_override(
         self, temp_config_dir, monkeypatch

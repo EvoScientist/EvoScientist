@@ -302,8 +302,8 @@ def test_delete_thread_skips_cancel_when_all_runs_terminal():
             events.append(("list", thread_id, status, offset))
             return []
 
-        def cancel_many(self, **_kwargs):  # pragma: no cover
-            raise AssertionError("cancel_many must not be called")
+        def cancel_many(self, **kwargs):
+            events.append(("cancel_many", kwargs))
 
     class _Threads:
         def delete(self, thread_id: str):

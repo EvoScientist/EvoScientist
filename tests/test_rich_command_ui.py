@@ -187,10 +187,8 @@ class TestWaitForThreadPick:
         ]
 
     async def test_returns_selected_thread_id(self, monkeypatch):
-        import EvoScientist.cli.rich_command_ui as mod
-
         ui, _ = _make_ui()
-        prompt = self._fake_prompt("abc123")
+        prompt = self._fake_prompt("def456")
         called = {}
 
         def fake_select(title, choices, style):
@@ -200,13 +198,11 @@ class TestWaitForThreadPick:
 
         monkeypatch.setattr("questionary.select", fake_select)
         result = await ui.wait_for_thread_pick(self._threads(), "abc123", "pick:")
-        assert result == "abc123"
+        assert result == "def456"
         assert called["title"] == "pick:"
         # _build_items prepends a workspace header — choices has headers +
         # thread Choice entries.
         assert len(called["choices"]) >= 2
-        # Table import removed; this test no longer depends on console output.
-        assert mod.RichCLICommandUI is not None  # sanity
 
     async def test_current_thread_marker_in_label(self, monkeypatch):
         ui, _ = _make_ui()

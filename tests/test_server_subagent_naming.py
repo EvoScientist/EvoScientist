@@ -71,10 +71,6 @@ def _starts(events: list[dict]) -> list[str]:
     return [e["name"] for e in events if e.get("type") == "subagent_start"]
 
 
-def _ends(events: list[dict]) -> list[str]:
-    return [e["name"] for e in events if e.get("type") == "subagent_end"]
-
-
 def _tool_call_ids(events: list[dict]) -> list[str]:
     return [
         e.get("tool_call_id", "") for e in events if e.get("type") == "subagent_start"
