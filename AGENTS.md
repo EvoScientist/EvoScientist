@@ -73,6 +73,8 @@ uv run pytest -n auto --dist worksteal   # full suite when changes cross modules
 
 Keep tests deterministic and fast—no arbitrary `time.sleep` waits, and respect the per-test timeout in `pyproject.toml`.
 
+If the operator installed the pre-commit hooks, `git commit` runs Ruff and may reformat files and abort the commit. Stage the reformatted files and commit again.
+
 ### Writing tests
 
 - **Test through the seam a caller uses**: the public function, CLI command, HTTP route, gateway method, emitted events or files written. Don't call a private helper when a public seam reaches the same code, and don't assert mock call order, private attributes or log text unless that text is the contract. A test should survive a refactor that keeps behaviour.
@@ -81,9 +83,7 @@ Keep tests deterministic and fast—no arbitrary `time.sleep` waits, and respect
 - **Don't copy tables or constants into tests** (provider lists, capability maps, defaults). Test what the code does with them. A value that is itself the contract, such as the servers binding to loopback by default, is the behaviour: assert it.
 - **Keep the test change in proportion to the code change.** When the tests run well past the code they cover (as a rough guide, more than about 1.5× its lines), look for overlap with existing tests before pushing.
 - **When a change breaks many tests without changing behaviour, those tests are coupled.** Move them to the public seam instead of updating each expectation.
-- **A test must fail when the behaviour it covers breaks.** Check it: run a new test against the code before the change, or, when the behaviour already existed, break the code it covers (drop the line, invert the condition). A test that still passes covers nothing.
-
-If the operator installed the pre-commit hooks, `git commit` runs Ruff and may reformat files and abort the commit. Stage the reformatted files and commit again.
+- **A test must fail when the behaviour it covers breaks.** Check it: break the code it covers (drop the line, invert the condition), run the test, then undo the break; for a bug fix, also run it against the code before the fix. Failing on the code before the change only because a name or argument the change adds doesn't exist yet proves nothing, and a test that still passes covers nothing. Before removing or merging a test, check that each break it caught still makes a remaining test fail.
 
 ### Running EvoScientist by hand
 
