@@ -493,3 +493,33 @@ class TestRichCLIPrompt:
             result = _resolve_ask_user_prompt(data)
         assert result["status"] == "answered"
         assert result["answers"] == ["custom dataset"]
+
+
+# ---------------------------------------------------------------------------
+# TUI widget
+# ---------------------------------------------------------------------------
+
+
+async def test_ask_user_widget_answered_message_carries_the_answers():
+    from textual.app import App
+
+    from EvoScientist.cli.widgets.ask_user_widget import AskUserWidget
+
+    class Host(App):
+        def __init__(self):
+            super().__init__()
+            self.answered: list[list[str]] = []
+
+        def compose(self):
+            yield AskUserWidget([{"question": "Which dataset?", "type": "text"}])
+
+        def on_ask_user_widget_answered(self, message):
+            self.answered.append(message.answers)
+
+    app = Host()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press(*"mnist", "enter")
+        await pilot.pause()
+
+    assert app.answered == [["mnist"]]

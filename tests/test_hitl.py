@@ -565,6 +565,19 @@ class TestResolveHitlApprovalWithPromptFn:
 # =============================================================================
 
 
+def _armed_with(kwargs: dict) -> object:
+    """The approval config the agent is armed with, from ``create_deep_agent``'s
+    kwargs: one approval middleware on the main agent, no ``interrupt_on``."""
+    from EvoScientist.middleware.hitl import ToolCallApprovalMiddleware
+
+    approvals = [
+        m for m in kwargs["middleware"] if isinstance(m, ToolCallApprovalMiddleware)
+    ]
+    if "interrupt_on" in kwargs or len(approvals) != 1:
+        return "NOT ARMED"
+    return approvals[0].interrupt_on
+
+
 class TestInterruptOnWiring:
     """interrupt_on is always armed; per-run suppression rides a predicate."""
 
@@ -611,7 +624,7 @@ class TestInterruptOnWiring:
         captured = {}
 
         def fake_create_deep_agent(**kwargs):
-            captured["interrupt_on"] = kwargs["interrupt_on"]
+            captured["interrupt_on"] = _armed_with(kwargs)
             agent = MagicMock()
             agent.with_config.return_value = agent
             return agent
@@ -622,7 +635,9 @@ class TestInterruptOnWiring:
         monkeypatch.setattr(es_mod, "_get_default_backend", lambda *a, **k: MagicMock())
         monkeypatch.setattr(es_mod, "_get_default_middleware", lambda **k: [])
         monkeypatch.setattr(
-            es_mod, "load_mcp_and_build_kwargs", lambda *a, **k: {"name": "x"}
+            es_mod,
+            "load_mcp_and_build_kwargs",
+            lambda *a, **k: {"name": "x", "middleware": []},
         )
         with patch("deepagents.create_deep_agent", side_effect=fake_create_deep_agent):
             es_mod._get_default_agent()
@@ -704,17 +719,16 @@ class TestInterruptOnWiring:
         assert _hitl_when(None) is False
 
     def test_hitl_interrupt_on_reaches_create_deep_agent(self, workspace):
-        """The kwarg must actually reach ``create_deep_agent`` — not just the
-        pure helper — so a future edit that drops it or re-adds a bare
-        ``HumanInTheLoopMiddleware`` append gets caught. Now armed regardless
-        of ``auto_approve``."""
+        """The approval middleware must actually reach ``create_deep_agent`` —
+        not just the pure helper — so a future edit that drops it gets caught.
+        Armed regardless of ``auto_approve``."""
         import EvoScientist.EvoScientist as es_mod
         from EvoScientist.EvoScientist import _build_hitl_interrupt_on
 
         captured = []
 
         def fake_create_deep_agent(**kwargs):
-            captured.append(kwargs.get("interrupt_on", "MISSING"))
+            captured.append(_armed_with(kwargs))
             agent = MagicMock()
             agent.with_config.return_value = agent
             return agent
@@ -736,7 +750,7 @@ class TestInterruptOnWiring:
                         with patch.object(
                             es_mod,
                             "load_mcp_and_build_kwargs",
-                            return_value={"name": "x"},
+                            return_value={"name": "x", "middleware": []},
                         ):
                             es_mod.create_cli_agent(
                                 workspace=workspace,

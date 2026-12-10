@@ -542,6 +542,18 @@ def test_tls_after_a_slow_tunnel_gets_only_what_is_left(tmp_path, monkeypatch):
     """A proxy that answers CONNECT late and then stalls the TLS handshake
     fails within the budget, not the budget again on top."""
     monkeypatch.setattr(dl, "CONNECT_BUDGET", 2.0)
+    # The budget's clock moves only when the proxy answers late; the TLS
+    # stall still waits on the real clock (its 0.1 s socket timeout).
+    clock = {"now": 0.0}
+    monkeypatch.setattr(dl.time, "monotonic", lambda: clock["now"])
+    handshake_timeouts: list[float | None] = []
+    tunnel = dl._BudgetedConnection._tunnel
+
+    def recording_tunnel(self) -> None:
+        tunnel(self)
+        handshake_timeouts.append(self.sock.gettimeout())
+
+    monkeypatch.setattr(dl._BudgetedConnection, "_tunnel", recording_tunnel)
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen()
@@ -554,13 +566,12 @@ def test_tls_after_a_slow_tunnel_gets_only_what_is_left(tmp_path, monkeypatch):
             return
         held.append(conn)
         conn.recv(4096)
-        time.sleep(1.5)
+        clock["now"] += 1.9
         conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
 
     threading.Thread(target=proxy, daemon=True).start()
     monkeypatch.delenv("no_proxy")
     monkeypatch.setenv("https_proxy", f"http://127.0.0.1:{listener.getsockname()[1]}")
-    started = time.monotonic()
     try:
         with pytest.raises(StageError) as ei:
             dl.download("https://nodejs.example/node.tar.xz", tmp_path / "a")
@@ -568,8 +579,7 @@ def test_tls_after_a_slow_tunnel_gets_only_what_is_left(tmp_path, monkeypatch):
         listener.close()
         for conn in held:
             conn.close()
-    # Twice the budget would be 4 s; the rest is slack for a slow CI runner.
-    assert time.monotonic() - started < 3.5
+    assert handshake_timeouts == [pytest.approx(0.1)]
     assert "no answer within 2 s" in ei.value.message
 
 

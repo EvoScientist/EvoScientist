@@ -240,6 +240,7 @@ class TestTelegramChannel:
         ("file_name", "mime_type", "suffix"),
         [
             ("paper.pdf", "application/pdf", ".pdf"),
+            ("PAPER.PDF", "application/octet-stream", ".PDF"),
             ("paper.bad suffix", "application/pdf", ".pdf"),
             (None, None, ""),
             ("a." + "x" * 20, "application/pdf", ".pdf"),

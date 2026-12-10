@@ -691,9 +691,12 @@ async def test_a_stopped_turn_leaves_sub_agent_calls_interrupted(
 RUNNING = object()
 
 
-def _stream_with_waits(script: list[list], gates: list[asyncio.Event]):
-    """One list of events per stream call; at ``RUNNING`` the call waits for
-    the next gate, as a stream does while an approved command runs."""
+def _stream_with_waits(
+    script: list[list], gates: list[asyncio.Event], reached: asyncio.Event
+):
+    """One list of events per stream call; at ``RUNNING`` the call sets
+    ``reached`` and waits for the next gate, as a stream does while an
+    approved command runs."""
     calls = 0
     waits = iter(gates)
 
@@ -703,19 +706,12 @@ def _stream_with_waits(script: list[list], gates: list[asyncio.Event]):
         calls += 1
         for event in events:
             if event is RUNNING:
+                reached.set()
                 await next(waits).wait()
             else:
                 yield event
 
     return _fake_stream
-
-
-async def _until(pilot, condition) -> None:
-    for _ in range(200):
-        await pilot.pause()
-        if condition():
-            return
-    raise AssertionError("the turn never reached the expected point")
 
 
 class _Running:
@@ -724,12 +720,13 @@ class _Running:
     def __init__(self, monkeypatch, workspace, script, answers, gates):
         self.monkeypatch, self.workspace = monkeypatch, workspace
         self.script, self.answers, self.gates = script, answers, gates
+        self.reached = asyncio.Event()
 
     async def __aenter__(self):
         self.app, self.gateway = await _started(
             self.monkeypatch,
             self.workspace,
-            _stream_with_waits(self.script, self.gates),
+            _stream_with_waits(self.script, self.gates, self.reached),
             parked_agent(name="task"),
         )
         self._test = self.app.run_test(size=(80, 24))
@@ -746,10 +743,19 @@ class _Running:
         return self
 
     async def reached_call(self, number: int) -> None:
-        """The stream call ``number`` is open and its first events are drawn."""
-        await _until(self.pilot, lambda: len(self.gateway.requests) == number)
-        for _ in range(3):
-            await self.pilot.pause()
+        """The next gate is reached, in stream call ``number``: the TUI has
+        handled every event before it, as it pulls them one at a time."""
+        gate = asyncio.ensure_future(self.reached.wait())
+        done, _ = await asyncio.wait(
+            {gate, self.turn}, timeout=10, return_when=asyncio.FIRST_COMPLETED
+        )
+        gate.cancel()
+        if gate not in done and self.turn in done:
+            self.turn.result()
+        assert self.reached.is_set(), f"no stream call reached its gate: {self.turn}"
+        self.reached.clear()
+        assert len(self.gateway.requests) == number
+        await self.pilot.pause()
 
     def boxes(self) -> dict[str, bool]:
         """Which boxes are open. An open box has its spinner's timer running,
@@ -894,16 +900,22 @@ async def test_re_opening_a_box_leaves_a_call_that_got_its_result_meanwhile():
         }
 
 
+@pytest.mark.parametrize(
+    ("first_ends", "first_row"),
+    [(True, "success"), (False, "interrupted")],
+    ids=["its end arrives", "its end never arrives"],
+)
 async def test_a_sub_agent_that_is_not_announced_again_does_not_keep_spinning(
-    monkeypatch, workspace
+    monkeypatch, workspace, first_ends, first_row
 ):
-    """Both sub-agents ask and both are approved. The first command's last
-    events arrive while the second approval is open and are dropped with the
-    rest of that stream call, and the next call says nothing about it."""
+    """Both sub-agents ask and both are approved, and the next call says
+    nothing about the first. Its row settles with its own end, read while the
+    second approval is open, or else when that stream ends."""
     no_config_rule(monkeypatch)
+    first_end = [_result(1), _end(1)] if first_ends else []
     script = [
         [*_sub_agent(1), *_sub_agent(2), approval_interrupt(1)],
-        [*_sub_agent(1), *_sub_agent(2), approval_interrupt(2), _result(1), _end(1)],
+        [*_sub_agent(1), *_sub_agent(2), approval_interrupt(2), *first_end],
         [*_sub_agent(2), RUNNING, _result(2), _end(2), *TAIL],
     ]
     gate = asyncio.Event()
@@ -912,7 +924,7 @@ async def test_a_sub_agent_that_is_not_announced_again_does_not_keep_spinning(
     ) as run:
         await run.reached_call(3)
         rows = _rows(run.app)
-        assert rows["sub-1"] == INTERRUPTED
+        assert rows["sub-1"][0] == first_row
         assert rows["sub-2"][0] == "running"
         assert run.boxes() == {"sub-1": False, "sub-2": True}
         await run.finish()
