@@ -184,10 +184,34 @@ def _input_requested_event_from_interrupt(
 
 
 def _state_interrupts(state: ThreadState) -> list[Mapping[str, object]]:
+    """The state's interrupts, each with the namespace of the task that raised it.
+
+    The state's own ``interrupts`` carry no namespace; each pending task lists
+    its own. A sub-agent runs in a ``tools`` task, whose ``tools:<task id>`` is
+    the namespace its events carry; other tasks' interrupts are left without
+    one, so a root hook's pause is never taken for a sub-agent's. A ``tools``
+    task can also be the main agent's own tool call (``ask_user``), which the
+    state does not tell apart: only a sub-agent this turn has seen is named.
+    """
     interrupts = state.get("interrupts")
     if not isinstance(interrupts, list):
         return []
-    return [interrupt for interrupt in interrupts if isinstance(interrupt, Mapping)]
+    namespaces: dict[object, list[str]] = {}
+    for task in state.get("tasks") or ():
+        if (
+            not isinstance(task, Mapping)
+            or task.get("name") != "tools"
+            or not task.get("id")
+        ):
+            continue
+        for interrupt in task.get("interrupts") or ():
+            if isinstance(interrupt, Mapping) and interrupt.get("id"):
+                namespaces[interrupt["id"]] = [f"tools:{task['id']}"]
+    return [
+        {**interrupt, "namespace": namespaces.get(interrupt.get("id"), [])}
+        for interrupt in interrupts
+        if isinstance(interrupt, Mapping)
+    ]
 
 
 def _as_tuple(value: object) -> tuple[Any, ...]:
