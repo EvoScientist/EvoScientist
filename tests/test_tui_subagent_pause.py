@@ -695,9 +695,12 @@ async def test_a_stopped_turn_leaves_sub_agent_calls_interrupted(
 RUNNING = object()
 
 
-def _stream_with_waits(script: list[list], gates: list[asyncio.Event]):
-    """One list of events per stream call; at ``RUNNING`` the call waits for
-    the next gate, as a stream does while an approved command runs."""
+def _stream_with_waits(
+    script: list[list], gates: list[asyncio.Event], reached: asyncio.Event
+):
+    """One list of events per stream call; at ``RUNNING`` the call sets
+    ``reached`` and waits for the next gate, as a stream does while an
+    approved command runs."""
     calls = 0
     waits = iter(gates)
 
@@ -707,19 +710,12 @@ def _stream_with_waits(script: list[list], gates: list[asyncio.Event]):
         calls += 1
         for event in events:
             if event is RUNNING:
+                reached.set()
                 await next(waits).wait()
             else:
                 yield event
 
     return _fake_stream
-
-
-async def _until(pilot, condition) -> None:
-    for _ in range(200):
-        await pilot.pause()
-        if condition():
-            return
-    raise AssertionError("the turn never reached the expected point")
 
 
 class _Running:
@@ -728,12 +724,13 @@ class _Running:
     def __init__(self, monkeypatch, workspace, script, answers, gates):
         self.monkeypatch, self.workspace = monkeypatch, workspace
         self.script, self.answers, self.gates = script, answers, gates
+        self.reached = asyncio.Event()
 
     async def __aenter__(self):
         self.app, self.gateway = await _started(
             self.monkeypatch,
             self.workspace,
-            _stream_with_waits(self.script, self.gates),
+            _stream_with_waits(self.script, self.gates, self.reached),
             parked_agent(name="task"),
         )
         self._test = self.app.run_test(size=(80, 24))
@@ -750,10 +747,19 @@ class _Running:
         return self
 
     async def reached_call(self, number: int) -> None:
-        """The stream call ``number`` is open and its first events are drawn."""
-        await _until(self.pilot, lambda: len(self.gateway.requests) == number)
-        for _ in range(3):
-            await self.pilot.pause()
+        """The next gate is reached, in stream call ``number``: the TUI has
+        handled every event before it, as it pulls them one at a time."""
+        gate = asyncio.ensure_future(self.reached.wait())
+        done, _ = await asyncio.wait(
+            {gate, self.turn}, timeout=10, return_when=asyncio.FIRST_COMPLETED
+        )
+        gate.cancel()
+        if gate not in done and self.turn in done:
+            self.turn.result()
+        assert self.reached.is_set(), f"no stream call reached its gate: {self.turn}"
+        self.reached.clear()
+        assert len(self.gateway.requests) == number
+        await self.pilot.pause()
 
     def boxes(self) -> dict[str, bool]:
         """Which boxes are open. An open box has its spinner's timer running,
