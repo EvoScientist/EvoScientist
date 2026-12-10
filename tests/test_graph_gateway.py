@@ -2572,6 +2572,61 @@ async def test_langgraph_server_gateway_resume_matches_one_of_multiple_interrupt
     ]
 
 
+_ID_A = "a" * 32
+_ID_B = "b" * 32
+
+
+@pytest.mark.parametrize(
+    "pending",
+    [
+        pytest.param([], id="none-listed"),
+        # Thread state lists a sub-graph's interrupt only once its other
+        # tasks finish: the map was once passed whole as this id's answer.
+        pytest.param([_ID_A], id="one-listed"),
+        pytest.param([_ID_A, _ID_B], id="both-listed"),
+    ],
+)
+async def test_server_gateway_resume_sends_several_answers_as_one_batch(pending):
+    """#629: answers to several pauses of a stopped run go out as one
+    ``input.respond`` batch, which the server merges into one resume."""
+    from langgraph.types import Command
+
+    approve = {"decisions": [{"type": "approve"}]}
+    question = {"answers": ["yes"], "status": "answered"}
+    gateway, stream = _resume_gateway(*pending)
+
+    await _resume(
+        gateway,
+        RunRequest(
+            message=Command(resume={_ID_A: approve, _ID_B: question}),
+            thread_id="abc12345",
+        ),
+    )
+
+    (respond,) = stream.run.responds
+    assert respond["input"] == {_ID_A: approve, _ID_B: question}
+    assert respond["namespace"] == [[], []]
+    assert respond["metadata"]["_evoscientist_gateway_request_id"]
+    assert respond["config"]["configurable"]
+
+
+async def test_server_gateway_resume_refuses_a_map_mixing_ids_and_other_keys():
+    """A mixed map is neither one id's answer nor a batch: nothing is sent."""
+    from langgraph.types import Command
+
+    gateway, stream = _resume_gateway(_ID_A)
+
+    with pytest.raises(RuntimeError, match="other keys too"):
+        await _resume(
+            gateway,
+            RunRequest(
+                message=Command(resume={_ID_A: {"decisions": []}, "default": {}}),
+                thread_id="abc12345",
+            ),
+        )
+    assert stream.run.responds == []
+
+
 async def test_langgraph_server_gateway_resume_raises_on_unkeyed_multiple_interrupts():
     from langgraph.types import Command
 

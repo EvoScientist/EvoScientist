@@ -676,11 +676,20 @@ class FakeLangGraphRunModule:
         return {"type": "success", "id": 1, "result": result}
 
     async def respond_command(self, params: dict[str, Any]) -> dict[str, Any]:
-        """``input.respond`` posted to ``/threads/{id}/commands``."""
+        """``input.respond`` posted to ``/threads/{id}/commands``.
+
+        A ``responses`` batch is recorded as one respond, merged into one
+        resume as the server does; its ``namespace`` lists each entry's.
+        """
+        entries = params.get("responses") or [params]
         self.responds.append(
             {
-                "input": {params["interrupt_id"]: params["response"]},
-                "namespace": params["namespace"],
+                "input": {e["interrupt_id"]: e["response"] for e in entries},
+                "namespace": (
+                    [e["namespace"] for e in entries]
+                    if "responses" in params
+                    else params["namespace"]
+                ),
                 "config": params["config"],
                 "metadata": params["metadata"],
             }
