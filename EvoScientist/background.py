@@ -484,8 +484,9 @@ def stop(process_id: str) -> str:
 
     SIGTERM, then SIGKILL after ``_KILL_GRACE_SECONDS``, then up to the same time
     again for the exit, so a stop takes at most about twice the grace period. A
-    running job is stopped as a whole group, ``nohup ... &`` children included. A
-    job that already finished is not signalled: processes of its group that are
+    running job is stopped as a whole group, ``nohup ... &`` children included; when
+    members remain that it may not signal, the answer says so instead of "Stopped".
+    A job that already finished is not signalled: processes of its group that are
     still running (a command left behind with ``nohup ... &``) are named instead.
     """
     with _LOCK:
@@ -507,10 +508,10 @@ def stop(process_id: str) -> str:
         "its process group still has members it may not signal."
     )
     if not finished and not _still_running(proc.popen):
-        if not _kill_unseen_members(proc.popen):
-            return refused
         with _LOCK:
             _record_exit(proc)
+        if not _kill_unseen_members(proc.popen):
+            return refused
         return f"Process {process_id} is no longer running."
 
     if finished:

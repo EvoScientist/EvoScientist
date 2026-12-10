@@ -296,7 +296,8 @@ def test_stop_kills_running_process(
 @pytest.mark.parametrize("signal_denied", [False, True])
 def test_stop_kills_a_command_no_scan_sees(tmp_path, monkeypatch, signal_denied):
     # Forks a successor and exits, forever: no member lives long enough for a scan.
-    # The shell (sleep) exits on its own, so a stop whose signals are refused ends.
+    # The shell exits on its own 1 s after the command is ready, so a stop whose
+    # signals are refused ends, and finds the job still running when it starts.
     ready = tmp_path / "ready"
     chain = (
         "import os, signal, sys\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
@@ -304,7 +305,8 @@ def test_stop_kills_a_command_no_scan_sees(tmp_path, monkeypatch, signal_denied)
         "while True:\n    if os.fork():\n        os._exit(0)\n"
     )
     program = f"{shlex.quote(sys.executable)} -c {shlex.quote(chain)} {shlex.quote(str(ready))}"
-    pid = bg.launch(f"{program} & exec sleep 1", str(tmp_path))
+    wait_ready = f"until [ -e {shlex.quote(str(ready))} ]; do sleep 0.05; done"
+    pid = bg.launch(f"{program} & {wait_ready}; exec sleep 1", str(tmp_path))
     assert _wait_until(ready.exists)
     group = bg._PROCESSES[pid].popen.pid
     killpg = os.killpg
