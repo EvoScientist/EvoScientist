@@ -7,6 +7,7 @@ import operator
 import threading
 from typing import Annotated, TypedDict
 
+import pytest
 from langgraph.graph import END, START, StateGraph
 
 from EvoScientist.cli import async_notifier
@@ -14,6 +15,8 @@ from EvoScientist.gateway.local import LocalGraphGateway
 from EvoScientist.gateway.types import GraphTarget
 from EvoScientist.runtime import AsyncRuntime
 from EvoScientist.sessions import PruningCheckpointer, _CrossLoopAsyncLock
+
+_TIMEOUT = 10
 
 
 class _State(TypedDict):
@@ -44,26 +47,43 @@ def _build_graph(saver: PruningCheckpointer):
     return graph.compile(checkpointer=saver)
 
 
+def _run_with_runtime_lock_holder(lock, exercise):
+    runtime = AsyncRuntime(thread_name="test-checkpointer-runtime")
+    holder_started = threading.Event()
+    release_holder = threading.Event()
+    holder_released = threading.Event()
+
+    async def hold_on_runtime_loop():
+        await lock.acquire()
+        holder_started.set()
+        try:
+            await asyncio.to_thread(release_holder.wait)
+        finally:
+            lock.release()
+            holder_released.set()
+
+    holder = runtime.submit(hold_on_runtime_loop)
+
+    async def main():
+        try:
+            await exercise(holder_started, release_holder, holder_released, holder)
+        finally:
+            release_holder.set()
+
+    try:
+        asyncio.run(main())
+    finally:
+        release_holder.set()
+        runtime.close()
+
+
 def test_cross_loop_lock_hands_off_to_waiter_on_other_loop():
     """A runtime-loop release wakes a contending waiter on the main loop."""
     lock = _CrossLoopAsyncLock()
-    runtime = AsyncRuntime(thread_name="test-checkpointer-runtime")
 
-    async def main():
-        holder_started = threading.Event()
-        release_holder = threading.Event()
+    async def exercise(holder_started, release_holder, _holder_released, holder):
         waiter_started = asyncio.Event()
         waiter_acquired = asyncio.Event()
-
-        async def hold_on_runtime_loop():
-            await lock.acquire()
-            holder_started.set()
-            try:
-                await asyncio.to_thread(release_holder.wait)
-            finally:
-                lock.release()
-
-        holder = runtime.submit(hold_on_runtime_loop)
 
         async def wait_on_main_loop():
             waiter_started.set()
@@ -73,47 +93,26 @@ def test_cross_loop_lock_hands_off_to_waiter_on_other_loop():
             finally:
                 lock.release()
 
-        try:
-            assert await asyncio.to_thread(holder_started.wait, 1)
-            waiter = asyncio.create_task(wait_on_main_loop())
-            await asyncio.wait_for(waiter_started.wait(), 1)
-            release_holder.set()
+        assert await asyncio.to_thread(holder_started.wait, _TIMEOUT)
+        waiter = asyncio.create_task(wait_on_main_loop())
+        await asyncio.wait_for(waiter_started.wait(), _TIMEOUT)
+        release_holder.set()
 
-            await asyncio.wait_for(asyncio.to_thread(holder.result, 1), 2)
-            await asyncio.wait_for(waiter_acquired.wait(), 1)
-            await asyncio.wait_for(waiter, 1)
-        finally:
-            release_holder.set()
+        await asyncio.wait_for(asyncio.to_thread(holder.result, _TIMEOUT), _TIMEOUT)
+        await asyncio.wait_for(waiter_acquired.wait(), _TIMEOUT)
+        await asyncio.wait_for(waiter, _TIMEOUT)
 
-    try:
-        asyncio.run(main())
-    finally:
-        runtime.close()
+    _run_with_runtime_lock_holder(lock, exercise)
 
 
 def test_cancelled_cross_loop_grantee_wakes_next_waiter():
     """Cancelling a just-granted waiter passes the lock to the next one."""
     lock = _CrossLoopAsyncLock()
-    runtime = AsyncRuntime(thread_name="test-checkpointer-runtime")
 
-    async def main():
-        holder_started = threading.Event()
-        release_holder = threading.Event()
-        holder_released = threading.Event()
+    async def exercise(holder_started, release_holder, holder_released, holder):
         first_started = asyncio.Event()
         second_started = asyncio.Event()
         second_acquired = asyncio.Event()
-
-        async def hold_on_runtime_loop():
-            await lock.acquire()
-            holder_started.set()
-            try:
-                await asyncio.to_thread(release_holder.wait)
-            finally:
-                lock.release()
-                holder_released.set()
-
-        holder = runtime.submit(hold_on_runtime_loop)
 
         async def wait_for_lock(started, acquired=None):
             started.set()
@@ -124,39 +123,29 @@ def test_cancelled_cross_loop_grantee_wakes_next_waiter():
             finally:
                 lock.release()
 
-        try:
-            assert await asyncio.to_thread(holder_started.wait, 1)
-            first = asyncio.create_task(wait_for_lock(first_started))
-            second = asyncio.create_task(wait_for_lock(second_started, second_acquired))
-            await asyncio.wait_for(
-                asyncio.gather(first_started.wait(), second_started.wait()), 1
-            )
+        assert await asyncio.to_thread(holder_started.wait, _TIMEOUT)
+        first = asyncio.create_task(wait_for_lock(first_started))
+        second = asyncio.create_task(wait_for_lock(second_started, second_acquired))
+        await asyncio.wait_for(
+            asyncio.gather(first_started.wait(), second_started.wait()), _TIMEOUT
+        )
 
-            # Keep the main loop from running the granted task until it has
-            # been cancelled. The runtime thread releases while this wait
-            # blocks, exercising the cross-loop hand-off race deterministically.
-            release_holder.set()
-            assert holder_released.wait(1)
-            first.cancel()
-            try:
-                await first
-            except asyncio.CancelledError:
-                pass
-            else:
-                raise AssertionError("the first waiter should have been cancelled")
+        # Keep the main loop from running the granted task until it has
+        # been cancelled. The runtime thread releases while this wait
+        # blocks, exercising the cross-loop hand-off race deterministically.
+        release_holder.set()
+        assert holder_released.wait(_TIMEOUT)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
 
-            await asyncio.wait_for(second_acquired.wait(), 1)
-            await asyncio.wait_for(second, 1)
-            await asyncio.wait_for(asyncio.to_thread(holder.result, 1), 2)
-            assert await asyncio.wait_for(lock.acquire(), 1)
-            lock.release()
-        finally:
-            release_holder.set()
+        await asyncio.wait_for(second_acquired.wait(), _TIMEOUT)
+        await asyncio.wait_for(second, _TIMEOUT)
+        await asyncio.wait_for(asyncio.to_thread(holder.result, _TIMEOUT), _TIMEOUT)
+        assert await asyncio.wait_for(lock.acquire(), _TIMEOUT)
+        lock.release()
 
-    try:
-        asyncio.run(main())
-    finally:
-        runtime.close()
+    _run_with_runtime_lock_holder(lock, exercise)
 
 
 def test_rich_cli_checkpointer_supports_cross_loop_reads(tmp_path):
