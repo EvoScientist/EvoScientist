@@ -25,11 +25,11 @@ class _Scripted(GenericFakeChatModel):
         return self
 
 
-def _call(call_id: str, name: str, **args) -> dict:
+def _call(call_id: str | None, name: str, **args) -> dict:
     return {"name": name, "args": args, "id": call_id, "type": "tool_call"}
 
 
-def _execute(call_id: str, command: str) -> AIMessage:
+def _execute(call_id: str | None, command: str) -> AIMessage:
     return AIMessage("", tool_calls=[_call(call_id, "execute", command=command)])
 
 
@@ -116,7 +116,11 @@ async def test_the_granting_answer_holds_and_the_next_call_silences_the_turn(tmp
     )
     first = await agent.ainvoke({"messages": [("user", "go")]}, config=_config())
     (parked,) = first["__interrupt__"]
-    assert len(parked.value["action_requests"]) == 3
+    assert [r["tool_call_id"] for r in parked.value["action_requests"]] == [
+        "a",
+        "b",
+        "x",
+    ]
 
     second = await agent.ainvoke(
         _resume(parked, APPROVE, REJECT, _edit("echo edited > e.txt")), config=_config()
@@ -131,6 +135,16 @@ async def test_the_granting_answer_holds_and_the_next_call_silences_the_turn(tmp
     assert _written(tmp_path) == ["a.txt", "c.txt", "d.txt", "e.txt"]
     assert "rejected" in _tool_text(third, "b")
     assert third["messages"][-1].text == "All done."
+
+
+async def test_an_approval_for_a_call_without_an_id_has_an_empty_tool_call_id(
+    tmp_path,
+):
+    """As the stream guide documents: the field is there, empty."""
+    agent = _agent(tmp_path, [_execute(None, "echo 1 > one.txt")])
+    parked = await agent.ainvoke({"messages": [("user", "go")]}, config=_config())
+    (interrupt,) = parked["__interrupt__"]
+    assert [r["tool_call_id"] for r in interrupt.value["action_requests"]] == [""]
 
 
 async def test_a_sync_subagent_sees_the_parents_grant(tmp_path):
@@ -156,7 +170,8 @@ async def test_a_sync_subagent_sees_the_parents_grant(tmp_path):
     armed = await _agent(tmp_path / "armed", _script()).ainvoke(
         {"messages": [("user", "go")]}, config=_config()
     )
-    assert len(armed["__interrupt__"]) == 1
+    (interrupt,) = armed["__interrupt__"]
+    assert [r["tool_call_id"] for r in interrupt.value["action_requests"]] == ["s1"]
     assert _written(tmp_path / "armed") == []
 
     (tmp_path / "granted").mkdir()

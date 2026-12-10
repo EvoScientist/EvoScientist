@@ -147,11 +147,14 @@ def _gateway(
     *,
     values: dict[str, Any] | None = None,
     interrupts: list[dict[str, Any]] | None = None,
+    tasks: list[dict[str, Any]] | None = None,
     paused_by_run: bool = False,
 ) -> tuple[LangGraphServerGateway, FakeLangGraphThreadsClient]:
     state: dict[str, Any] = {"values": values or {}}
     if interrupts is not None:
         state["interrupts"] = interrupts
+    if tasks is not None:
+        state["tasks"] = tasks
     threads = FakeLangGraphThreadsClient(
         threads=[{"thread_id": THREAD_ID, "metadata": {"graph_id": "EvoScientist"}}],
         states={THREAD_ID: state},
@@ -203,9 +206,11 @@ async def test_pause_prompt_comes_from_the_envelope_before_state_lists_it(namesp
 
     events = await _turn(gateway, "hi")
 
-    # A subgraph namespace also opens and closes a subagent in the tracker.
+    # A subgraph namespace also opens and closes a subagent in the tracker,
+    # and the prompt names it.
+    asker = {"subagent": "child", "instance_id": "child:1"} if namespace else {}
     assert [event for event in events if event["type"] == "interrupt"] == [
-        _INTERRUPT_EVENT
+        {**_INTERRUPT_EVENT, **asker}
     ]
     assert events[-1] == {"type": "done", "content": "", "response": ""}
     # The pre-run read and the pause read, which found nothing yet.
@@ -237,6 +242,61 @@ async def test_pause_of_several_interrupts_prompts_each_once():
         "interrupt-2",
     ]
     assert events[-1]["type"] == "done"
+
+
+def _subagent_started(task_id: str, name: str) -> dict[str, Any]:
+    """A sub-agent's nested run starting under its ``tools:<task id>``."""
+    return {
+        "method": "lifecycle",
+        "params": {
+            "namespace": [f"tools:{task_id}"],
+            "data": {
+                "event": "started",
+                "graph_name": name,
+                "cause": {"type": "toolCall", "tool_call_id": f"call-{name}"},
+            },
+        },
+        "event_id": f"synth:run-1:lc:tools:{task_id}:started",
+    }
+
+
+async def test_parallel_subagent_pauses_name_the_subagent_that_asks():
+    """Two sub-agents pause in one step. The first prompt comes live under its
+    ``tools:<task id>`` namespace; the second only from thread state, where
+    the task that lists it gives the same namespace (as a recorded server run
+    showed)."""
+    second = {"id": "interrupt-2", "value": _STATE_INTERRUPT["value"]}
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[
+            _lifecycle("run-1", "running"),
+            _subagent_started("task-a", "alpha"),
+            _subagent_started("task-b", "beta"),
+            _input_requested(["tools:task-a"]),
+            _lifecycle("run-1", "interrupted"),
+        ],
+        stay_open=True,
+    )
+    gateway, _ = _gateway(
+        stream,
+        interrupts=[_STATE_INTERRUPT, second],
+        tasks=[
+            {"id": "task-a", "name": "tools", "interrupts": [_STATE_INTERRUPT]},
+            {"id": "task-b", "name": "tools", "interrupts": [second]},
+        ],
+        paused_by_run=True,
+    )
+
+    events = await _turn(gateway, "hi")
+
+    assert [
+        (e["interrupt_id"], e["subagent"], e["instance_id"])
+        for e in events
+        if e["type"] == "interrupt"
+    ] == [
+        ("interrupt-1", "alpha", "tools:task-a"),
+        ("interrupt-2", "beta", "tools:task-b"),
+    ]
 
 
 _ANSWERED_INTERRUPT = {
@@ -3740,6 +3800,12 @@ _ASKER_AND_SIBLING_PAUSE = [
     _input_requested(["tools:task-1"]),
     _lifecycle("run-1", "interrupted"),
 ]
+# The prompt names the sub-agent that asks.
+_ASKER_INTERRUPT = {
+    **_INTERRUPT_EVENT,
+    "subagent": "research",
+    "instance_id": "tools:task-1",
+}
 
 
 def _ends(events: list[dict]) -> dict[str, bool]:
@@ -3783,7 +3849,7 @@ async def test_pause_seen_only_in_the_read_back_ends_the_asker_paused(quiet_poll
 
     events = await _turn(gateway, "hi")
 
-    assert [e for e in events if e["type"] == "interrupt"] == [_INTERRUPT_EVENT]
+    assert [e for e in events if e["type"] == "interrupt"] == [_ASKER_INTERRUPT]
     assert _ends(events) == {"tools:task-1": True, "tools:task-2": False}
 
 
@@ -3814,7 +3880,7 @@ async def test_lost_run_end_after_a_shown_prompt_ends_the_asker_paused_unless_fa
     with pytest.raises(RuntimeError, match="Lost the run's live events"):
         await collect()
 
-    assert [e for e in events if e["type"] == "interrupt"] == [_INTERRUPT_EVENT]
+    assert [e for e in events if e["type"] == "interrupt"] == [_ASKER_INTERRUPT]
     assert gateway.thread_store.client.runs.cancelled == []
     assert _ends(events) == {"tools:task-1": paused, "tools:task-2": False}
 
