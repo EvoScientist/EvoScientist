@@ -971,8 +971,8 @@ def _get_default_middleware(
             the parent only holds a ``task_id`` and has no UI path to surface
             (or resume) an interrupt — the sub-agent would hang forever the
             first time it called ``ask_user``. This mirrors the same reason
-            ``subagents/_factory.py`` deliberately skips ``interrupt_on=`` on
-            the deepagents level. Defaults to False (full middleware list)
+            ``subagents/_factory.py`` deliberately gives async sub-agents no
+            approval middleware. Defaults to False (full middleware list)
             for the CLI's in-process agent.
         cfg: Explicit config to use instead of the cached ``_config``.
         chat_model: Explicit model to bind instead of ``_ensure_chat_model()``
@@ -1306,7 +1306,7 @@ def _hitl_when_served(request) -> bool:
 def _build_hitl_interrupt_on(
     *, honor_approve_all: bool
 ) -> dict[str, "InterruptOnConfig"]:
-    """Return the always-armed HITL config for ``create_deep_agent``.
+    """Return the always-armed HITL config for the approval middleware.
 
     The main graph is *always* armed; per-run suppression is left to the
     ``when`` predicate rather than keyed on ``auto_approve`` at construction:

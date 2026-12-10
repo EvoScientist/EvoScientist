@@ -209,8 +209,6 @@ def _state_interrupts(state: ThreadState) -> list[Mapping[str, object]]:
                 namespaces[interrupt["id"]] = [f"tools:{task['id']}"]
     return [
         {**interrupt, "namespace": namespaces.get(interrupt.get("id"), [])}
-        if not interrupt.get("namespace")
-        else interrupt
         for interrupt in interrupts
         if isinstance(interrupt, Mapping)
     ]
