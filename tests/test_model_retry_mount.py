@@ -14,6 +14,15 @@ from EvoScientist.middleware.model_retry import (
 )
 
 
+def test_retry_budgets_read_their_env_vars(monkeypatch):
+    from EvoScientist.config import get_effective_config
+
+    monkeypatch.setenv("EVOSCIENTIST_MODEL_RETRY_WAIT_SECONDS", "12")
+    monkeypatch.setenv("EVOSCIENTIST_AUTO_MODE_RETRY_WAIT_SECONDS", "345")
+    cfg = get_effective_config()
+    assert (cfg.model_retry_wait_seconds, cfg.auto_mode_retry_wait_seconds) == (12, 345)
+
+
 def test_model_retry_for_run_follows_auto_mode():
     cfg = EvoScientistConfig(
         model_retry_wait_seconds=12, auto_mode_retry_wait_seconds=345

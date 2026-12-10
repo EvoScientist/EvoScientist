@@ -160,6 +160,7 @@ class TestEvoScientistConfig:
         assert config.openai_auth_mode == "api_key"
         assert config.dangerous_mode is False
         assert config.auto_approve is False
+        assert config.sandbox_execute_timeout == 300
         assert not hasattr(config, "proactive_enabled")
 
         # With no config file and a clean environment, the effective config

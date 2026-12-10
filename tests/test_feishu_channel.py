@@ -95,6 +95,10 @@ class TestFeishuChannel:
 class TestFeishuErrorPatterns:
     """Test non-retryable and rate-limit pattern detection."""
 
+    def test_permission_denied_code_is_not_retried(self):
+        channel = FeishuChannel(FeishuConfig())
+        assert channel._extract_retry_after(Exception("error code 99991401")) is None
+
     def test_non_retryable_returns_none(self):
         config = FeishuConfig()
         channel = FeishuChannel(config)
@@ -102,13 +106,14 @@ class TestFeishuErrorPatterns:
         result = channel._extract_retry_after(exc)
         assert result is None
 
-    def test_rate_limit_returns_delay(self):
-        config = FeishuConfig()
-        channel = FeishuChannel(config)
-        exc = Exception("99991400 频率限制")
-        result = channel._extract_retry_after(exc)
-        assert result is not None
-        assert result == channel._rate_limit_delay
+    @pytest.mark.parametrize(
+        "message",
+        ["error code 99991400", "rate limit exceeded", "\u9891\u7387\u9650\u5236"],
+    )
+    def test_each_rate_limit_pattern_gets_the_rate_limit_delay(self, message):
+        channel = FeishuChannel(FeishuConfig())
+        delay = channel._extract_retry_after(Exception(message))
+        assert delay == channel._rate_limit_delay
 
 
 class TestFeishuWebhookEvent:

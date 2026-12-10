@@ -128,11 +128,11 @@ def _capture_onboarding_probe_credentials(
     return seen
 
 
-def _saved_endpoint_config(url="http://saved-endpoint/v1", key="saved-key"):
+def _saved_endpoint_config():
     return SimpleNamespace(
         model="",
-        custom_openai_base_url=url,
-        custom_openai_api_key=key,
+        custom_openai_base_url="http://saved-endpoint/v1",
+        custom_openai_api_key="saved-key",
     )
 
 

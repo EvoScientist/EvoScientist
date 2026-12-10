@@ -152,6 +152,23 @@ class TestNormalize:
         req = _request(EvoChatDeepSeek(model="deepseek-v4-flash"))
         assert _normalize(req, _make_exc()).provider == "deepseek"
 
+    @pytest.mark.parametrize(
+        ("make_model", "base_url", "provider"),
+        [
+            (_openai_model, "https://api.novita.ai/openai/v1", "novita"),
+            (_openai_model, "https://api.atlascloud.ai/v1", "atlascloud"),
+            (_anthropic_model, "https://api.xiaomimimo.com/anthropic", "xiaomi"),
+            (
+                _anthropic_model,
+                "https://token-plan-ams.xiaomimimo.com/anthropic",
+                "xiaomi",
+            ),
+        ],
+    )
+    def test_routed_host_tagged_by_base_url(self, make_model, base_url, provider):
+        req = _request(make_model(base_url=base_url))
+        assert _normalize(req, _make_exc()).provider == provider
+
     def test_missing_model_on_request_returns_none(self):
         """If the request has no ``.model`` at all (defensive)."""
         assert _normalize(SimpleNamespace(), _make_exc()) is None

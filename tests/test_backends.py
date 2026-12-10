@@ -4628,7 +4628,8 @@ class TestBuildCombinedResume:
 
         answer = {"answers": ["red"], "status": "answered"}
         assert build_combined_resume({self._A: answer}).resume == {self._A: answer}
-        assert build_combined_resume({"default": answer}).resume == answer
+        for interrupt_id in ("default", ""):
+            assert build_combined_resume({interrupt_id: answer}).resume == answer
 
     @pytest.mark.parametrize("stray", ["default", "A" * 32])
     def test_several_answers_with_a_non_id_key_raise(self, stray):

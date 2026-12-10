@@ -65,8 +65,11 @@ async def test_pairing_dm_policy_stops_the_channel(name, extra, setting):
     assert ch._running is False
     assert ch._startup_event.is_set()
     # The error names the setting to change and this channel's sender list.
-    assert ch._startup_error.startswith(f"{setting}:")
-    assert f"{name}_allowed_senders" in ch._startup_error
+    error = ch._startup_error
+    assert error.startswith(f"{setting}:")
+    senders = error.index(f"EvoSci config set {name}_allowed_senders <id1,id2>")
+    assert senders < error.index(f"EvoSci config set {setting} allowlist")
+    assert "no allowed senders admits everyone" in error
 
 
 async def test_pairing_channel_publishes_no_shared_webhook_routes(

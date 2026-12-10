@@ -88,7 +88,7 @@ class TestBusInboundConsumer:
         # Nothing must be published for this message.
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(bus.consume_outbound(), timeout=0.5)
-        assert manager._message_counts["fake"]["sent"] == 1
+        assert manager.get_stats()["message_counts"]["fake"]["sent"] == 1
 
         consumer.cancel()
         try:
@@ -574,8 +574,10 @@ class TestBusInboundConsumer:
         assert outbound.channel == "fake"
         assert outbound.chat_id == "chat1"
         assert "Reply: done" in outbound.content
-        assert manager._message_counts["fake"]["received"] == 1
-        assert manager._message_counts["fake"]["sent"] == 1
+        assert manager.get_stats()["message_counts"]["fake"] == {
+            "received": 1,
+            "sent": 1,
+        }
 
         consumer.cancel()
         try:

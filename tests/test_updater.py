@@ -82,9 +82,8 @@ class Runs:
     """Records subprocess.run calls; uv and setup succeed unless told.
     *uv_rcs* gives each uv run's exit code in turn."""
 
-    def __init__(self, uv_rc=0, setup_rc=0, uv_rcs=None):
+    def __init__(self, setup_rc=0, uv_rcs=None):
         self.calls: list[dict] = []
-        self.uv_rc = uv_rc
         self.uv_rcs = list(uv_rcs) if uv_rcs is not None else None
         self.setup_rc = setup_rc
 
@@ -95,7 +94,7 @@ class Runs:
         if _is_check({"cmd": cmd, **kwargs}):  # uv creates the tool dir
             tool_dir = Path(kwargs["env"]["UV_TOOL_DIR"])
             (tool_dir / "evoscientist").mkdir(parents=True, exist_ok=True)
-        rc = self.uv_rcs.pop(0) if self.uv_rcs is not None else self.uv_rc
+        rc = self.uv_rcs.pop(0) if self.uv_rcs is not None else 0
         return subprocess.CompletedProcess(cmd, rc)
 
 
