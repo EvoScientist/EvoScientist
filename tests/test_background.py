@@ -292,6 +292,37 @@ def test_stop_kills_running_process(
     assert not survivor_alive
 
 
+@_posix_only
+def test_stop_kills_a_command_no_scan_sees(tmp_path):
+    # Forks a successor and exits, forever: no member lives long enough for a scan.
+    ready = tmp_path / "ready"
+    chain = (
+        "import os, signal, sys\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "open(sys.argv[1], 'w').close()\n"
+        "while True:\n    if os.fork():\n        os._exit(0)\n"
+    )
+    program = f"{shlex.quote(sys.executable)} -c {shlex.quote(chain)} {shlex.quote(str(ready))}"
+    pid = bg.launch(f"{program} & exec sleep 600", str(tmp_path))
+    assert _wait_until(ready.exists)
+    group = bg._PROCESSES[pid].popen.pid
+
+    def group_gone() -> bool:
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    try:
+        assert "Stopped" in bg.stop(pid)
+        assert _wait_until(group_gone)
+    finally:
+        try:
+            os.killpg(group, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 @pytest.mark.parametrize(
     "shell_killed_first", [False, pytest.param(True, marks=_posix_only)]
 )
