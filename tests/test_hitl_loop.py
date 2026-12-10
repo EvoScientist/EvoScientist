@@ -1656,7 +1656,8 @@ async def test_close_parked_checkpoint_keeps_finished_sibling_results():
 
 
 async def test_close_parked_checkpoint_ignores_local_graph():
-    """After #470, close must use the gateway even if local_graph is present."""
+    """Close goes through the gateway even when local_graph is set; with no
+    unanswered calls it still writes the trailing END and leaves nothing pending."""
     from EvoScientist.backends import close_parked_checkpoint
     from EvoScientist.gateway import GraphTarget
 

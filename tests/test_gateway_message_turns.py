@@ -2409,6 +2409,42 @@ async def test_state_completion_reports_each_replys_usage_once(
     assert events[-1]["response"] == "First\n\nSecond"
 
 
+async def test_state_completion_reports_the_usage_of_a_reply_cut_mid_text(
+    quiet_poll,
+):
+    run = [
+        _lifecycle("run-1", "running"),
+        _text("Hello", "1-0"),
+        _text(" world", "1-1"),
+        _finish_with_usage("1-2", 10, 5),
+        _lifecycle("run-1", "completed"),
+    ]
+    state = {
+        "messages": [
+            *_EARLIER_STATE["messages"],
+            {"type": "human", "content": "hi", "id": "human-1"},
+            {
+                "type": "ai",
+                "content": "Hello world",
+                "id": "ai-1",
+                "usage_metadata": _usage(10, 5),
+            },
+        ]
+    }
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID, events=run, live_limit=2, read_back_limit=0
+    )
+    gateway, threads = _gateway(stream, values=_EARLIER_STATE)
+    _state_after_start(stream, threads, {"values": state})
+
+    events = await _turn(gateway, "hi")
+
+    assert [e for e in events if e["type"] == "usage_stats"] == [
+        {"type": "usage_stats", "input_tokens": 10, "output_tokens": 5}
+    ]
+    assert events[-1]["response"] == "Hello world"
+
+
 # Another run answered on the thread after the pre-run read and before this
 # turn's run started (it queued behind that run).
 _OTHER_RUN_MESSAGES = [

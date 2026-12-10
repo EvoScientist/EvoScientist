@@ -1120,13 +1120,20 @@ class TestThirdPartyRouting:
                 None,
                 "https://coding.dashscope.aliyuncs.com/v1",
             ),
+            (
+                "novita",
+                "NOVITA_API_KEY",
+                "kimi-k3",
+                "moonshotai/kimi-k3",
+                "https://api.novita.ai/openai/v1",
+            ),
         ],
     )
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_vendor_endpoints_route_through_openai(
         self, mock_init, monkeypatch, provider, key_env, model, api_model, base_url
     ):
-        """Volcengine and the coding plans use their endpoint, IDs and vendor key."""
+        """Volcengine, Novita and the coding plans use their endpoint, IDs and key."""
         mock_init.return_value = "mock_model"
         monkeypatch.setenv(key_env, "vendor-key-123")
 
@@ -1154,6 +1161,12 @@ class TestThirdPartyRouting:
         "effort",
         [
             "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
         ],
     )
     @patch("EvoScientist.llm.models.init_chat_model")

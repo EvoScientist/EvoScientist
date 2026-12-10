@@ -305,8 +305,3 @@ def test_run_streaming_ignores_other_scope_cancel():
     )
 
     assert "[Stopped.]" not in result
-
-
-# ---------------------------------------------------------------------------
-# 3. pending HITL/ask_user branches short-circuit when stop is requested
-# ---------------------------------------------------------------------------

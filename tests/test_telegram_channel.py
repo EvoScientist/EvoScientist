@@ -290,6 +290,8 @@ class TestTelegramChannel:
     [
         ("voice", "audio/ogg", ".ogg"),
         ("image", None, ".jpg"),
+        ("video", "video/mp4", ".mp4"),
+        ("sticker", None, ".webp"),
     ],
 )
 def test_existing_media_extensions(media_type, mime_type, expected):

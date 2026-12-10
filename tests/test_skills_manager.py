@@ -1469,7 +1469,7 @@ class TestSkillManagerInstall:
         assert "Successfully installed skill: beta" in result
         assert "Path: /skills/alpha" in result
         assert "Path: /skills/beta" in result
-        # Same leak guard as ``test_install_single_omits_host_path``: batch
+        # Same leak guard as ``test_install_single_reports_virtual_mount_path``: batch
         # returns must not surface any host path either. Cover every dir the
         # install might resolve to.
         assert str(tmp_path) not in result

@@ -558,7 +558,7 @@ def test_blank_id_repair_does_not_spam_warnings(caplog):
     Deterministic ids (``_repair_{msg_idx}_v{call_idx}``) make the same blank
     call get the same id on every repair pass, so the main loop's existing
     ``warned``-set dedup suppresses the warning from the second call on --
-    matching the behavior of ``test_warning_deduplicates_across_calls`` for
+    matching the behavior of ``test_middleware_warns_once_per_thread`` for
     non-blank interrupted calls.
     """
     messages = [

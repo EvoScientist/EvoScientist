@@ -43,6 +43,10 @@ class TestDingTalkChannel:
 class TestDingTalkErrorPatterns:
     """Test non-retryable and rate-limit pattern detection."""
 
+    def test_invalid_token_code_is_not_retried(self):
+        channel = DingTalkChannel(DingTalkConfig())
+        assert channel._extract_retry_after(Exception("errcode 40014")) is None
+
     def test_non_retryable_returns_none(self):
         config = DingTalkConfig()
         channel = DingTalkChannel(config)

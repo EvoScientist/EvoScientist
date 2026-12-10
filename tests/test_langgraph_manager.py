@@ -45,7 +45,7 @@ class TestProbeHost:
 
     @pytest.mark.parametrize(
         ("wildcard", "loopback"),
-        [("0.0.0.0", "127.0.0.1"), ("[::]", "::1")],
+        [("0.0.0.0", "127.0.0.1"), ("", "127.0.0.1"), ("[::]", "::1")],
     )
     def test_wildcards_map_to_loopback(self, wildcard, loopback):
         assert manager._probe_host(wildcard) == loopback
@@ -149,6 +149,11 @@ class TestIsLanggraphDevRunning:
     @patch("EvoScientist.langgraph_dev.manager.httpx.get")
     def test_returns_false_on_connect_error(self, mock_get):
         mock_get.side_effect = httpx.ConnectError("refused")
+        assert manager.is_langgraph_dev_running(port=6174) is False
+
+    @patch("EvoScientist.langgraph_dev.manager.httpx.get")
+    def test_returns_false_on_timeout(self, mock_get):
+        mock_get.side_effect = httpx.TimeoutException("slow")
         assert manager.is_langgraph_dev_running(port=6174) is False
 
     @patch("EvoScientist.langgraph_dev.manager.httpx.get")
