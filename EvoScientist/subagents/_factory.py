@@ -98,13 +98,13 @@ def build_async_subagent_graph(
     mcp_tools_by_agent = _load_mcp_tools_cached()
     agent_mcp_tools = mcp_tools_by_agent.get(name, [])
 
-    # NOTE on HITL: async sub-agents intentionally do NOT set ``interrupt_on``,
+    # NOTE on HITL: async sub-agents intentionally get no approval middleware,
     # even though the deployed main agent does. They run as standalone graphs
     # on the langgraph dev subprocess; the parent (CLI main agent) only sees a
     # ``task_id`` from ``start_async_task`` and has no UI path to surface a
-    # paused-on-interrupt child to the user. Setting ``interrupt_on`` here
-    # would hang the sub-agent on its first ``execute`` call with no one to
-    # approve. The user-visible HITL boundary is the parent's
+    # paused-on-interrupt child to the user. Arming the graph would hang it
+    # on its first ``execute`` call with no one to approve. The user-visible
+    # HITL boundary is the parent's
     # ``start_async_task`` decision; restrict the child's reach by limiting
     # ``tools`` in ``subagents/<name>.yaml`` instead.
     #

@@ -772,7 +772,7 @@ class _V3EventProcessor:
                     self._mark_value_messages_seen(_event_data(event))
             return events
         if method == "input.requested":
-            return self._process_input_requested(event.get("params"))
+            return self._process_input_requested(event.get("params"), namespace)
         if method == "custom":
             payload = _as_raw_map(_event_data(event))
             # A goal event is about the thread, whichever run wrote it (the
@@ -1569,7 +1569,9 @@ class _V3EventProcessor:
             events.extend(self._process_interrupt_value(interrupt_id, interrupt_value))
         return events
 
-    def _process_input_requested(self, params: object) -> list[dict[str, Any]]:
+    def _process_input_requested(
+        self, params: object, namespace: tuple[str, ...] = ()
+    ) -> list[dict[str, Any]]:
         params_map = _as_raw_map(params)
         if params_map is None:
             return []
@@ -1577,19 +1579,28 @@ class _V3EventProcessor:
         if data is None:
             return []
         interrupt_id = str(data.get("interrupt_id") or "default")
+        # The namespace that raised it: a sub-agent's ``tools:<task id>``.
+        subagent = self.subagents.resolve(namespace) if namespace else None
         # ``langchain_protocol.InputRequestedData`` carries the interrupt
         # value as ``payload``.
-        return self._process_interrupt_value(interrupt_id, data.get("payload"))
+        return self._process_interrupt_value(
+            interrupt_id, data.get("payload"), subagent
+        )
 
     def _process_interrupt_value(
         self,
         interrupt_id: str,
         interrupt_value: object,
+        subagent: _SubagentInfo | None = None,
     ) -> list[dict[str, Any]]:
         interrupt_map = _as_raw_map(interrupt_value)
         if interrupt_map is None:
             return []
 
+        asker = {
+            "subagent": subagent.name if subagent else "",
+            "instance_id": subagent.instance_id if subagent else "",
+        }
         iv_type = interrupt_map.get("type")
         if iv_type == "ask_user":
             raw_questions = interrupt_map.get("questions")
@@ -1600,6 +1611,7 @@ class _V3EventProcessor:
                     interrupt_id,
                     questions,
                     tc_id,
+                    **asker,
                 ).data
             )
 
@@ -1613,12 +1625,20 @@ class _V3EventProcessor:
                     interrupt_id,
                     action_reqs,
                     review_cfgs,
+                    **asker,
                 ).data
             )
         return []
 
     def _dedupe_interrupt_event(self, event: dict[str, Any]) -> list[dict[str, Any]]:
-        signature = repr(event)
+        # Keyed on the id: the same interrupt can come with its namespace (the
+        # live event) and without it (read back from state).
+        interrupt_id = event.get("interrupt_id")
+        signature = (
+            f"{event.get('type')}:{interrupt_id}"
+            if interrupt_id and interrupt_id != "default"
+            else repr(event)
+        )
         if signature in self._emitted_interrupts:
             return []
         self._emitted_interrupts.add(signature)
