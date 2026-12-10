@@ -27,8 +27,8 @@ logger = logging.getLogger(__name__)
 
 # Tools that run shell commands and need manual HITL approval (subject to
 # shell_allow_list). Single source of truth for every interrupt consumer
-# (stream/display.py, channels/interaction.py) — keep aligned with the agent's
-# `interrupt_on` set in EvoScientist.py.
+# (stream/display.py, channels/interaction.py) — keep aligned with
+# `HITL_INTERRUPT_ON` in EvoScientist.py.
 HITL_SHELL_TOOLS = ("execute", "run_in_background")
 
 # Armed non-shell destructive tools must always prompt — no allow-list carve-outs
