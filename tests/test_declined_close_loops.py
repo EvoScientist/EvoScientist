@@ -743,36 +743,55 @@ class TestConsumerClosesAtADecline:
         assert closed_at_call == [False, True]
         assert _closed(agent) == [REJECTED]
 
-    async def test_a_refeed_on_an_idle_thread_gets_no_busy_notice(
-        self, tmp_path, monkeypatch
-    ):
-        """The close is still on its first read when the refeed turn starts."""
-        import asyncio
-
-        async def _reading(self, target, thread_id, *, timeout):
-            self.idle_waits.append((thread_id, timeout))
-            await asyncio.sleep(0.01)
-            return True
-
-        monkeypatch.setattr(FakeGraphGateway, "wait_until_idle", _reading)
+    async def test_a_refeed_on_an_idle_thread_gets_no_busy_notice(self, tmp_path):
+        """The refeed turn finds the declined close still on its first read: it
+        waits for the close, sends no busy notice, then runs."""
         agent = _parked_agent()
-        calls = 0
+        read_started = asyncio.Event()
+        release = asyncio.Event()
+        refeed_waiting = asyncio.Event()
+        closed_at_call: list[bool] = []
 
         async def _fake_stream(_request):
-            nonlocal calls
-            calls += 1
-            if calls == 1:
+            closed_at_call.append(bool(_written(agent)))
+            if len(closed_at_call) == 1:
                 yield interrupt_event(1)
                 return
             yield {"type": "text", "content": "finished"}
             yield {"type": "done", "content": "finished"}
 
-        sent, gateway = await self._decline(
-            tmp_path, agent, "do something else instead", stream=_fake_stream
-        )
+        consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
+
+        async def _reading(target, thread_id, *, timeout):
+            if not read_started.is_set():
+                read_started.set()
+                await release.wait()
+            return True
+
+        gateway.wait_until_idle = _reading
+        wait_for_close = consumer._wait_for_close
+
+        async def _watched(msg, thread_id):
+            if read_started.is_set():
+                # Runs once the refeed turn has gone as far as it can.
+                asyncio.get_running_loop().call_soon(refeed_waiting.set)
+            return await wait_for_close(msg, thread_id)
+
+        consumer._wait_for_close = _watched
+        await self._send(bus)
+        task = asyncio.create_task(consumer.run())
+        sent = [(await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)).content]
+        await self._send(bus, content="do something else instead")
+        async with asyncio.timeout(10.0):
+            await refeed_waiting.wait()
+        assert closed_at_call == [False]
+        release.set()
+        async with asyncio.timeout(10.0):
+            while "finished" not in sent:
+                sent.append((await bus.consume_outbound()).content)
+        await self._stop(consumer, task)
         assert BUSY_THREAD_WAIT_NOTICE not in sent
-        assert sent[-1] == "finished"
-        assert len(gateway.requests) == 2
+        assert closed_at_call == [False, True]
         assert _closed(agent) == [REJECTED]
 
     async def test_an_unrecognized_reply_resumes_the_approved_sibling_first(
