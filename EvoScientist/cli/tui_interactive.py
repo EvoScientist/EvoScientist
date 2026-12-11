@@ -3607,17 +3607,6 @@ def run_textual_interactive(
                 _ch_mod.stop_channel_interaction(msg, prompt_stop)
                 _set_channel_response(msg.msg_id, "Interrupted by user")
                 self._append_system("\nInterrupted by user", style="dim italic #ffe082")
-                try:
-                    from ..middleware.code_interpreter import (
-                        aclose_code_interpreters,
-                    )
-
-                    await aclose_code_interpreters()
-                except Exception:
-                    _channel_logger.debug(
-                        "code interpreter cleanup after cancellation failed",
-                        exc_info=True,
-                    )
             finally:
                 self._status_phase = ResearchPhase.IDLE
                 try:
