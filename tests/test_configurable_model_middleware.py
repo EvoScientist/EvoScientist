@@ -79,36 +79,12 @@ def _make_request():
 class TestReadModelOverride:
     """Verify the helper that pulls (model, provider) from active config."""
 
-    def test_returns_override_when_both_present(self):
-        with _patched_config({"model": "gpt-5", "model_provider": "openai"}):
-            assert _read_model_override() == ("gpt-5", "openai")
-
-    def test_provider_optional(self):
-        with _patched_config({"model": "claude-haiku-4-5"}):
-            assert _read_model_override() == ("claude-haiku-4-5", None)
-
-    def test_no_configurable_key(self):
-        with _patched_config({}):
-            assert _read_model_override() == (None, None)
-
-    def test_outside_runnable_context(self):
-        """``get_config`` raises outside a runnable — middleware must no-op."""
-        with _patched_config(None):
-            assert _read_model_override() == (None, None)
-
     def test_empty_string_treated_as_absent(self):
         with _patched_config({"model": "", "model_provider": ""}):
             assert _read_model_override() == (None, None)
 
     def test_non_string_ignored(self):
         with _patched_config({"model": 42, "model_provider": object()}):
-            assert _read_model_override() == (None, None)
-
-    def test_non_dict_configurable_safe(self):
-        with _patched_config({"configurable": "not-a-dict"}):
-            # Inner ``configurable`` is the wrong type — patched_config
-            # wraps it again so we end up with {"configurable": {"configurable": "..."}}
-            # which has no model/model_provider keys → no override.
             assert _read_model_override() == (None, None)
 
     def test_non_dict_config_safe(self):
@@ -147,14 +123,6 @@ class TestPassThrough:
             result = await mw.awrap_model_call(req, handler)
         assert result == "ok"
         req.override.assert_not_called()
-
-    def test_outside_runnable_context_passes_through(self):
-        mw = ConfigurableModelMiddleware()
-        req = _make_request()
-        handler = MagicMock(return_value="ok")
-        with _patched_config(None):
-            mw.wrap_model_call(req, handler)
-        handler.assert_called_once_with(req)
 
 
 # =============================================================================

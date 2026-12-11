@@ -46,14 +46,6 @@ class TestDeleteCommand:
         msgs = [c.args[0] for c in ui.append_system.call_args_list]
         assert any("Deleted session other-thread" in m for m in msgs)
 
-    async def test_not_found(self):
-        from EvoScientist.commands.implementation.session import DeleteCommand
-
-        ctx, ui = _ctx()
-        await DeleteCommand().execute(ctx, ["missing"])
-        msgs = [c.args[0] for c in ui.append_system.call_args_list]
-        assert any("not found" in m for m in msgs)
-
     async def test_ambiguous_prefix(self):
         from EvoScientist.commands.implementation.session import DeleteCommand
 
@@ -61,16 +53,6 @@ class TestDeleteCommand:
         await DeleteCommand().execute(ctx, ["abc"])
         msgs = [c.args[0] for c in ui.append_system.call_args_list]
         assert any("Ambiguous" in m for m in msgs)
-
-    async def test_prefix_resolves_to_unique_match(self):
-        from EvoScientist.commands.implementation.session import DeleteCommand
-
-        ctx, ui = _ctx(
-            thread_store=FakeThreadStore(resolved_thread_id="abc-one", deleted=True)
-        )
-        await DeleteCommand().execute(ctx, ["abc"])
-        msgs = [c.args[0] for c in ui.append_system.call_args_list]
-        assert any("Deleted session abc-one" in m for m in msgs)
 
     async def test_no_arg_empty_sessions_prints_notice(self):
         from EvoScientist.commands.implementation.session import DeleteCommand

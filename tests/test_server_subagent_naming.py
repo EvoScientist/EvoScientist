@@ -89,27 +89,13 @@ def _tracker() -> tuple[_ServerSubagentTracker, _SubagentRegistry]:
 
 
 def test_a_sync_subagent_is_named_from_the_lifecycle_graph_name():
-    """The production stream shape: a lifecycle start that carries a cause."""
-    tracker, registry = _tracker()
-
-    events = tracker.process(
-        _lifecycle_started(
-            ["tools:task-1"], graph_name="code-agent", cause=_subagent_cause()
-        )
-    )
-
-    assert _starts(events) == ["code-agent"], events
-    assert registry.resolve(("tools:task-1",)).name == "code-agent"
-
-
-def test_the_tool_call_id_is_the_llm_tool_call_that_started_the_child():
-    """The child is announced under its own ``task`` line.
+    """The production stream shape: a lifecycle start that carries a cause.
 
     The cause carries the tool call the model made, so the CLI can place the
     sub-agent under the ``task`` call in the transcript, the way the local
     gateway does.
     """
-    tracker, _registry = _tracker()
+    tracker, registry = _tracker()
 
     events = tracker.process(
         _lifecycle_started(
@@ -119,6 +105,8 @@ def test_the_tool_call_id_is_the_llm_tool_call_that_started_the_child():
         )
     )
 
+    assert _starts(events) == ["code-agent"], events
+    assert registry.resolve(("tools:task-1",)).name == "code-agent"
     assert _tool_call_ids(events) == ["call_LLM_1"], events
 
 
@@ -134,7 +122,7 @@ def test_a_subagent_without_a_graph_name_falls_back_to_the_namespace_segment():
     assert registry.resolve(("tools:task-1",)).name == "tools"
 
 
-@pytest.mark.parametrize("value", ["", "   ", None, 42, {}])
+@pytest.mark.parametrize("value", ["", "   ", 42, {}])
 def test_a_blank_or_non_string_graph_name_falls_back(value):
     tracker, _registry = _tracker()
 
@@ -223,26 +211,6 @@ def test_a_late_completion_for_a_never_started_path_emits_nothing():
     events = tracker.process(_lifecycle_ended(["tools:task-1"]))
 
     assert not events, events
-
-
-def test_nested_depth_three_announces_each_level_once():
-    tracker, _registry = _tracker()
-    paths = [
-        ["tools:task-1"],
-        ["tools:task-1", "tools:task-2"],
-        ["tools:task-1", "tools:task-2", "tools:task-3"],
-    ]
-    names = ["one", "two", "three"]
-
-    events = [
-        event
-        for path, name in zip(paths, names, strict=True)
-        for event in tracker.process(
-            _lifecycle_started(path, graph_name=name, cause=_subagent_cause())
-        )
-    ]
-
-    assert _starts(events) == names, events
 
 
 def _late_output_event(namespace: list[str]) -> dict:

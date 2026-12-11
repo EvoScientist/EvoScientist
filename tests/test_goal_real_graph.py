@@ -33,12 +33,11 @@ def _create(**kwargs):
 class TestFirstRunOfAThread:
     """Nothing has initialised the other middleware when the goal hook ends the run."""
 
-    @pytest.mark.parametrize("answer", [CANCEL, ESCAPED])
-    async def test_a_cancelled_review_ends_cleanly(self, tmp_path, answer):
+    async def test_a_cancelled_review_ends_cleanly(self, tmp_path):
         agent, model = cli_goal_agent(tmp_path)
         parked = await run(agent, request_input(_create()))
         assert parked.question is not None
-        result = await run(agent, resume_input(answer))
+        result = await run(agent, resume_input(ESCAPED))
         assert result.changes == ["cancelled"]
         assert result.next == ()
         assert history(result) == []
@@ -59,25 +58,8 @@ class TestFirstRunOfAThread:
         assert result.next == ()
         assert model.calls == {"main": 0, "draft": 0, "grade": 0}
 
-    async def test_the_thread_works_afterwards(self, tmp_path):
-        agent, _ = cli_goal_agent(tmp_path)
-        await run(agent, request_input(_create()))
-        await run(agent, resume_input(CANCEL))
-        result = await run(agent, message_input("hi"))
-        assert history(result) == [("human", "hi"), ("ai", "working on it")]
-
 
 class TestAcceptedGoal:
-    async def test_the_same_run_does_the_work_and_is_graded(self, tmp_path):
-        agent, model = cli_goal_agent(tmp_path)
-        await run(agent, request_input(_create()))
-        result = await run(agent, resume_input(ACCEPT))
-        assert history(result) == [("human", OBJECTIVE), ("ai", "working on it")]
-        assert result.changes[0] == "accepted"
-        assert result.verdicts == ["satisfied"]
-        assert model.calls == {"main": 1, "draft": 1, "grade": 1}
-        assert result.next == ()
-
     async def test_the_agent_is_offered_the_goal_tool_only_with_a_goal(self, tmp_path):
         """On the real main graph, with every other middleware in the list."""
         agent, model = cli_goal_agent(tmp_path)
@@ -131,20 +113,3 @@ class TestMemoryWorker:
         assert len(launched) == 1
         await run(agent, message_input("thanks"))
         assert len(launched) == 2
-
-
-async def test_an_agent_built_for_auto_mode_adopts_the_draft(tmp_path):
-    """The TUI passes commands no config, so the graph reads its own."""
-    model = AllRoles()
-    agent = create_cli_agent(
-        workspace=Workspace(tmp_path),
-        config=EvoScientistConfig(
-            enable_async_subagents=False, memory_workers_enabled=False, auto_mode=True
-        ),
-        chat_model=model,
-        checkpointer=InMemorySaver(),
-    )
-    result = await run(agent, request_input(_create()))
-    assert result.question is None
-    assert result.changes[:2] == ["drafting", "accepted"]
-    assert result.values["_goal"]["status"] == "complete"

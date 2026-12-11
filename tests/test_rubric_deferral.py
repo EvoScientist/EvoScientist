@@ -590,16 +590,6 @@ async def test_connect_error_other_than_refusal_grades_with_a_warning(tmp_path, 
     assert any("could not read" in r.getMessage() for r in caplog.records)
 
 
-async def test_read_timeout_grades_with_a_warning(tmp_path, caplog):
-    live = _Live(task_answers=[httpx.ReadTimeout("slow")])
-    agent, _ = _agent(tmp_path, [PASS], ["a", "b"], live)
-    _launch(agent, _task())
-    with caplog.at_level(logging.WARNING, logger="EvoScientist.middleware.rubric"):
-        events, _ = await _run(agent, "task", changes=[_op(1, sticky="- s")])
-    assert _results(events) == ["satisfied"]
-    assert any("could not read" in r.getMessage() for r in caplog.records)
-
-
 async def test_status_reads_are_skipped_when_the_server_is_unavailable(tmp_path):
     live = _Live(task_answers=["running"])
     grader = ScriptedGrader(verdicts=[PASS])

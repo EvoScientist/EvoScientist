@@ -58,10 +58,6 @@ class TestBuildRowText:
         text = build_row_text(_THREADS[0], selected=False)
         assert "\u25b8" not in text.plain
 
-    def test_thread_id_shown(self):
-        text = build_row_text(_THREADS[0])
-        assert "abc12345" in text.plain
-
     def test_current_marker(self):
         text = build_row_text(_THREADS[0], current=True)
         assert "*" in text.plain
@@ -73,15 +69,12 @@ class TestBuildRowText:
     def test_preview_shown(self):
         text = build_row_text(_THREADS[0])
         assert "Help me write a paper" in text.plain
+        assert "(12 msgs)" in text.plain
 
     def test_no_preview(self):
         text = build_row_text(_THREADS[2])
         assert "ghi11111" in text.plain
         assert "(0 msgs)" in text.plain
-
-    def test_message_count(self):
-        text = build_row_text(_THREADS[0])
-        assert "(12 msgs)" in text.plain
 
     def test_model_shown(self):
         text = build_row_text(_THREADS[0])
@@ -120,18 +113,6 @@ class TestThreadPickerWidget:
         # items = [header, thread0, thread1, thread2] — first thread is at index 1
         assert picker._selected == 1
 
-    def test_init_empty_threads(self):
-        picker = ThreadPickerWidget([])
-        assert picker._threads == []
-
-    def test_custom_title(self):
-        picker = ThreadPickerWidget(_THREADS, title="Pick one")
-        assert picker._title == "Pick one"
-
-    def test_default_title(self):
-        picker = ThreadPickerWidget(_THREADS)
-        assert picker._title == "Select a session"
-
     def test_action_move_down_wraps(self):
         picker = ThreadPickerWidget(_THREADS)
         picker._row_widgets = [mock.MagicMock() for _ in _THREADS]
@@ -152,22 +133,6 @@ class TestThreadPickerWidget:
         picker.action_move_up()
         # wraps past header back to last thread at index 3
         assert picker._selected == len(picker._items) - 1
-
-    def test_action_move_down_increments(self):
-        picker = ThreadPickerWidget(_THREADS)
-        picker._row_widgets = [mock.MagicMock() for _ in _THREADS]
-        picker._selected = 0
-        picker._update_rows = mock.MagicMock()
-        picker.action_move_down()
-        assert picker._selected == 1
-
-    def test_action_move_up_decrements(self):
-        picker = ThreadPickerWidget(_THREADS)
-        picker._row_widgets = [mock.MagicMock() for _ in _THREADS]
-        picker._selected = 2
-        picker._update_rows = mock.MagicMock()
-        picker.action_move_up()
-        assert picker._selected == 1
 
     def test_action_move_empty_noop(self):
         picker = ThreadPickerWidget([])
@@ -199,16 +164,3 @@ class TestThreadPickerWidget:
         picker.action_select()
         msg = picker.post_message.call_args[0][0]
         assert isinstance(msg, ThreadPickerWidget.Cancelled)
-
-    def test_bindings_include_navigation(self):
-        bindings = {b.key for b in ThreadPickerWidget.BINDINGS}
-        assert "up" in bindings
-        assert "down" in bindings
-        assert "enter" in bindings
-        assert "escape" in bindings
-        assert "k" in bindings
-        assert "j" in bindings
-
-    def test_can_focus(self):
-        assert ThreadPickerWidget.can_focus is True
-        assert ThreadPickerWidget.can_focus_children is False

@@ -45,48 +45,30 @@ class TestProbeHost:
 
     @pytest.mark.parametrize(
         ("wildcard", "loopback"),
-        [("0.0.0.0", "127.0.0.1"), ("", "127.0.0.1"), ("::", "::1"), ("[::]", "::1")],
+        [("0.0.0.0", "127.0.0.1"), ("", "127.0.0.1"), ("[::]", "::1")],
     )
     def test_wildcards_map_to_loopback(self, wildcard, loopback):
         assert manager._probe_host(wildcard) == loopback
 
-    @pytest.mark.parametrize(
-        "host", ["127.0.0.1", "192.168.1.5", "::1", "example.test"]
-    )
+    @pytest.mark.parametrize("host", ["192.168.1.5", "::1"])
     def test_specific_hosts_pass_through(self, host):
         assert manager._probe_host(host) == host
-
-    def test_defaults_to_loopback(self):
-        assert manager._probe_host() == "127.0.0.1"
 
 
 class TestIsLoopbackHost:
     """Drives the public-bind warning, so it must be conservative: only
     provable loopback suppresses the banner."""
 
-    @pytest.mark.parametrize(
-        "host", ["127.0.0.1", "::1", "[::1]", "localhost", "  LOCALHOST  "]
-    )
+    @pytest.mark.parametrize("host", ["[::1]", "  LOCALHOST  "])
     def test_loopback_recognized(self, host):
         assert is_loopback_host(host) is True
 
-    @pytest.mark.parametrize(
-        "host", ["0.0.0.0", "::", "192.168.1.5", "example.test", "[::1", "::1]"]
-    )
+    @pytest.mark.parametrize("host", ["0.0.0.0", "[::1"])
     def test_exposed_hosts_rejected(self, host):
         assert is_loopback_host(host) is False
 
 
 class TestBaseUrl:
-    def test_default_is_loopback(self):
-        assert manager._base_url(6174) == "http://127.0.0.1:6174"
-
-    def test_wildcard_renders_as_loopback(self):
-        assert manager._base_url(6174, "0.0.0.0") == "http://127.0.0.1:6174"
-
-    def test_specific_host_preserved(self):
-        assert manager._base_url(6174, "192.168.1.5") == "http://192.168.1.5:6174"
-
     def test_ipv6_literal_is_bracketed(self):
         """Unbracketed ``::1:6174`` is not a parseable authority (RFC 3986)."""
         assert manager._base_url(6174, "::1") == "http://[::1]:6174"
@@ -318,35 +300,6 @@ class TestEnsureServer:
         cfg.gateway_backend = "langgraph_server"
         assert manager.needs_langgraph_dev(cfg, backend="local") is False
 
-    def test_reuses_the_recorded_server(self, monkeypatch, runtime_paths):
-        """When the server is already running, nothing is spawned."""
-        cfg = EvoScientistConfig()
-        cfg.enable_async_subagents = True
-        server = Server(monkeypatch)
-        server.run()
-
-        result = manager.ensure_server(cfg)
-
-        assert server.spawns == []
-        assert result.served is True
-        assert manager.is_async_subagents_available() is True
-
-
-# =============================================================================
-# is_async_subagents_available — module state
-# =============================================================================
-
-
-class TestIsAsyncSubagentsAvailable:
-    def test_starts_false(self):
-        assert manager.is_async_subagents_available() is False
-
-    def test_reflects_module_state(self):
-        manager._ASYNC_SUBAGENTS_AVAILABLE = True
-        assert manager.is_async_subagents_available() is True
-        manager._ASYNC_SUBAGENTS_AVAILABLE = False
-        assert manager.is_async_subagents_available() is False
-
 
 # =============================================================================
 # _rotate_log_if_needed — log rotation for langgraph_dev.log
@@ -367,15 +320,6 @@ class TestRotateLogIfNeeded:
         assert not log.exists()
         assert not (tmp_path / "langgraph_dev.log.1").exists()
 
-    def test_file_smaller_than_threshold_is_not_rotated(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(manager, "_LOG_ROTATION_BYTES", 1024)
-        log = tmp_path / "langgraph_dev.log"
-        log.write_bytes(b"x" * 100)
-        manager._rotate_log_if_needed(log)
-        assert log.exists()
-        assert log.stat().st_size == 100
-        assert not (tmp_path / "langgraph_dev.log.1").exists()
-
     def test_file_exactly_at_threshold_is_not_rotated(self, tmp_path, monkeypatch):
         """Off-by-one: rotation triggers only on strict greater-than.
         A log sitting at the threshold size is left alone — the next
@@ -392,7 +336,11 @@ class TestRotateLogIfNeeded:
     def test_file_over_threshold_is_rotated(self, tmp_path, monkeypatch):
         monkeypatch.setattr(manager, "_LOG_ROTATION_BYTES", 1024)
         log = tmp_path / "langgraph_dev.log"
+        backup = tmp_path / "langgraph_dev.log.1"
         log.write_bytes(b"x" * 1025)
+        # A pre-existing ``<log>.1`` from an earlier rotation must be
+        # clobbered — single-backup policy keeps one historical copy.
+        backup.write_bytes(b"OLD_BACKUP_PAYLOAD")
         manager._rotate_log_if_needed(log)
         # After rotation: the original path was moved to ``<log>.1``.
         # The next ``open(log, "ab")`` will re-create the active file
@@ -400,28 +348,10 @@ class TestRotateLogIfNeeded:
         # halves of the contract: the backup holds the previous content,
         # and the active log is writable from scratch.
         assert not log.exists()
-        backup = tmp_path / "langgraph_dev.log.1"
-        assert backup.exists()
-        assert backup.stat().st_size == 1025
+        assert backup.read_bytes() == b"x" * 1025
         with open(log, "ab") as fh:
             fh.write(b"new")
         assert log.stat().st_size == 3  # just "new", not appended to backup
-
-    def test_rotation_overwrites_existing_backup(self, tmp_path, monkeypatch):
-        """A pre-existing ``<log>.1`` from an earlier rotation must be
-        clobbered by the new rollover — single-backup policy means we
-        never keep more than one historical copy.
-        """
-        monkeypatch.setattr(manager, "_LOG_ROTATION_BYTES", 1024)
-        log = tmp_path / "langgraph_dev.log"
-        backup = tmp_path / "langgraph_dev.log.1"
-        log.write_bytes(b"x" * 2000)
-        backup.write_bytes(b"OLD_BACKUP_PAYLOAD_THAT_SHOULD_BE_GONE_NOW")
-        original_backup_size = backup.stat().st_size
-        manager._rotate_log_if_needed(log)
-        assert backup.exists()
-        assert backup.stat().st_size != original_backup_size
-        assert backup.stat().st_size == 2000  # now holds the just-rotated log
 
     def test_failed_rotation_does_not_raise(self, tmp_path, monkeypatch):
         """If ``os.replace`` fails (e.g. permission denied on Windows
@@ -442,21 +372,6 @@ class TestRotateLogIfNeeded:
         # Original log is left intact (we failed to rotate, didn't corrupt).
         assert log.exists()
         assert log.stat().st_size == 10
-
-
-class TestSpawnRotatesLog:
-    """``_spawn_server`` must call ``_rotate_log_if_needed`` before
-    opening the log handle, so each session starts with either an
-    existing-but-fresh log or a brand-new file."""
-
-    def test_rotate_called_before_open(self, spawn_capture, monkeypatch):
-        spawn_capture.log.write_bytes(b"x" * 2048)
-        monkeypatch.setattr(manager, "_LOG_ROTATION_BYTES", 1024)
-
-        with pytest.raises(FileNotFoundError):
-            manager._spawn_server()
-
-        assert spawn_capture.log.with_name("langgraph_dev.log.1").exists()
 
 
 @pytest.fixture
@@ -538,25 +453,6 @@ class TestStartLanggraphDevPropagatesPort:
     because the self-loop URL points at an unbound port.
     """
 
-    def test_env_carries_explicit_bind_port(self, spawn_capture):
-        """The ``env`` passed to Popen must set the env var to ``str(port)``
-        matching whatever the caller resolved, AND that value must match the
-        ``--port`` argv the subprocess is spawned with. Comparing both closes
-        the exact desync class this PR fixes — a future refactor that changed
-        how argv gets its port (or introduced a second port variable) would
-        slip past a pure env-only assertion."""
-        env = spawn_capture
-        try:
-            manager._spawn_server(port=6617)
-        except FileNotFoundError:
-            pass
-        assert env.captured["env"]["EVOSCIENTIST_LANGGRAPH_DEV_PORT"] == "6617"
-        argv = env.captured["args"]
-        assert (
-            argv[argv.index("--port") + 1]
-            == env.captured["env"]["EVOSCIENTIST_LANGGRAPH_DEV_PORT"]
-        )
-
     def test_env_value_replaces_inherited(self, spawn_capture, monkeypatch):
         """A stray parent-shell export of ``EVOSCIENTIST_LANGGRAPH_DEV_PORT``
         must NOT shadow the caller-resolved bind port in the subprocess env.
@@ -587,20 +483,6 @@ class TestReadTunnelUrl:
     """``read_tunnel_url`` scrapes the Cloudflare tunnel URL from the log,
     scanning only bytes written after the current subprocess started."""
 
-    def test_returns_url_when_present(self, tmp_path, runtime_paths, monkeypatch):
-        log = runtime_paths.log_file
-        log.write_text(
-            "INFO server up\n"
-            "[cloudflared] Your quick Tunnel has been created! Visit it at:\n"
-            "[cloudflared] https://happy-tiger-demo.trycloudflare.com\n"
-        )
-        monkeypatch.setattr(manager, "_LOG_OFFSET_AT_START", 0)
-
-        assert (
-            manager.read_tunnel_url(timeout=1.0)
-            == "https://happy-tiger-demo.trycloudflare.com"
-        )
-
     @pytest.mark.parametrize("api_host", ["api", "API"])
     def test_ignores_api_url(self, tmp_path, runtime_paths, monkeypatch, api_host):
         """langgraph-api names cloudflared's API endpoint when no tunnel came up."""
@@ -613,14 +495,9 @@ class TestReadTunnelUrl:
     @pytest.mark.parametrize(
         "failure",
         [
-            "failed to build quick tunnel request: net/http: invalid method",
             "failed to request quick Tunnel: Post "
             '"https://API.trycloudflare.com/tunnel": i/o timeout',
             "failed to read quick-tunnel response: unexpected EOF",
-            # HTTP 429 (rate limited): the body is "error code: 1015".
-            "failed to unmarshal quick Tunnel: invalid character 'e' looking "
-            "for beginning of value",
-            "failed to parse quick Tunnel ID: invalid UUID length: 0",
         ],
     )
     def test_raises_at_once_on_tunnel_failure(

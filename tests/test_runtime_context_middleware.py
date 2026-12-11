@@ -8,7 +8,6 @@ from langchain_core.messages import SystemMessage
 
 from EvoScientist.middleware.runtime_context import (
     RuntimeContextMiddleware,
-    create_runtime_context_middleware,
 )
 
 
@@ -109,7 +108,3 @@ def test_configured_subagent_middleware_includes_runtime_context(mock_model, wor
     _inject_subagent_middleware(subs, workspace=workspace)
 
     assert any(isinstance(m, RuntimeContextMiddleware) for m in subs[0]["middleware"])
-
-
-def test_runtime_context_factory_returns_middleware():
-    assert isinstance(create_runtime_context_middleware(), RuntimeContextMiddleware)

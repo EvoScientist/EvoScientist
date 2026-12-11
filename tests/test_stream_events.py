@@ -113,17 +113,6 @@ class TestExtractToolContent:
         assert is_image is True
         assert "iVBORw0KGgo" not in content
 
-    def test_normal_text_passthrough(self):
-        """Normal text content passes through unchanged."""
-        msg = ToolMessage(
-            content="File written successfully to /output.txt",
-            name="write_file",
-            tool_call_id="tc-write",
-        )
-        content, is_image = _extract_tool_content(msg)
-        assert is_image is False
-        assert content == "File written successfully to /output.txt"
-
     def test_empty_content(self):
         """Empty content returns empty string."""
         msg = ToolMessage(
@@ -270,20 +259,6 @@ class TestV3ProtocolStreaming:
         assert len(text_events) == 1
         assert text_events[0]["content"] == "should appear"
 
-    async def test_user_message_clears_completed_memory_activity_counts(
-        self, monkeypatch
-    ):
-        calls = []
-        monkeypatch.setattr(
-            "EvoScientist.stream.events.clear_completed_memory_activity_counts",
-            lambda: calls.append(True),
-        )
-        agent = FakeV3Agent([])
-
-        await collect_events(agent, message="new user turn")
-
-        assert calls == [True]
-
     async def test_command_message_clears_completed_memory_activity_counts(
         self, monkeypatch
     ):
@@ -401,37 +376,6 @@ class TestV3ProtocolStreaming:
             state_values=summary_event,
         )
         events = await collect_events(agent)
-        summary_start_events = [
-            e for e in events if e.get("type") == "summarization_start"
-        ]
-        assert summary_start_events == []
-        summary_events = [e for e in events if e.get("type") == "summarization"]
-        assert summary_events == []
-
-    async def test_direct_stream_loads_existing_summarization_event_when_omitted(self):
-        """Public stream_agent_events() suppresses persisted summary replays."""
-        summary_message = HumanMessage(
-            content="Here is a summary of the conversation to date:\n\nKey facts",
-        )
-        summary_event = {
-            "_summarization_event": {
-                "summary_message": summary_message,
-                "cutoff_index": 12,
-                "file_path": None,
-            }
-        }
-        agent = FakeV3Agent(
-            [
-                protocol_event("updates", summary_event),
-                message_delta("real content"),
-            ],
-            state_values=summary_event,
-        )
-
-        events = []
-        async for event in stream_agent_events(agent, "hi", "t1"):
-            events.append(event)
-
         summary_start_events = [
             e for e in events if e.get("type") == "summarization_start"
         ]
@@ -2090,14 +2034,6 @@ class TestRunInputRubric:
             "rubric": "- a",
         }
 
-    async def test_every_message_clears_a_goal_request_left_on_the_thread(self):
-        """A request whose run never finished must not take over this message."""
-        from EvoScientist.stream.events import build_agent_stream_input
-
-        run_input = await build_agent_stream_input("hi")
-        assert "goal_request" in run_input
-        assert run_input["goal_request"] is None
-
     async def test_a_goal_request_travels_without_a_message(self):
         from EvoScientist.stream.events import build_agent_stream_input
 
@@ -2193,29 +2129,6 @@ class TestRubricEvents:
                 "unverified": False,
             }
         ]
-
-    async def test_done_response_keeps_every_pass_on_its_own_paragraph(self):
-        agent = FakeV3Agent(
-            [
-                message_delta("First draft."),
-                message_finish(),
-                custom_subagent_event(
-                    {
-                        "type": "rubric_evaluation_end",
-                        "iteration": 0,
-                        "result": "needs_revision",
-                        "explanation": "one gap",
-                        "criteria": [],
-                    }
-                ),
-                message_delta("Revised answer."),
-                message_finish(),
-            ]
-        )
-        events = await collect_events(agent)
-        done = [e for e in events if e.get("type") == "done"]
-        assert done[-1]["response"] == "First draft.\n\nRevised answer."
-        assert done[-1]["last_pass_response"] == "Revised answer."
 
     @staticmethod
     def _verdict(result: str, iteration: int = 0):

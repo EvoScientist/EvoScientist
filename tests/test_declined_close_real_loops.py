@@ -26,6 +26,7 @@ from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.checkpoint.memory import InMemorySaver
 
+from EvoScientist.channels.interaction import REJECTED_FEEDBACK
 from EvoScientist.cli.widgets.subagent_widget import SubAgentWidget
 from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
 from EvoScientist.config import EvoScientistConfig
@@ -350,13 +351,42 @@ async def test_the_tui_shows_an_approved_sub_agent_command_as_running(
     assert not box._is_active
 
 
-async def test_the_consumer_closes_a_declined_sub_agent_command(tmp_path, monkeypatch):
-    import EvoScientist.channels.interaction as interaction_mod
+def _channel_consumer(agent, tmp_path):
+    """A consumer on the local gateway with one stub channel, and a sender."""
     from EvoScientist.channels.bus.events import InboundMessage
     from EvoScientist.channels.bus.message_bus import MessageBus
     from EvoScientist.channels.channel_manager import ChannelManager
     from EvoScientist.channels.consumer import InboundConsumer
     from tests.fakes.common import StubChannel
+
+    bus = MessageBus()
+    manager = ChannelManager(bus, media_dir=tmp_path / "media")
+    manager.register(StubChannel())
+    consumer = InboundConsumer(
+        bus=bus,
+        manager=manager,
+        agent=agent,
+        thread_id="",
+        workspace=Workspace(str(tmp_path / "project")),
+        graph_gateway=LocalGraphGateway(),
+        max_concurrent=2,
+        max_pending=10,
+        inference_timeout=30.0,
+        drain_timeout=1.0,
+    )
+
+    async def _send(content: str) -> None:
+        await bus.publish_inbound(
+            InboundMessage(
+                channel="stub", sender_id="u1", chat_id="c1", content=content
+            )
+        )
+
+    return consumer, bus, _send
+
+
+async def test_the_consumer_closes_a_declined_sub_agent_command(tmp_path, monkeypatch):
+    import EvoScientist.channels.interaction as interaction_mod
 
     monkeypatch.setattr(
         interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
@@ -373,28 +403,7 @@ async def test_the_consumer_closes_a_declined_sub_agent_command(tmp_path, monkey
     work = tmp_path / "work"
     work.mkdir()
     agent = _agent(work, scripts)
-    bus = MessageBus()
-    manager = ChannelManager(bus, media_dir=tmp_path / "media")
-    manager.register(StubChannel())
-    consumer = InboundConsumer(
-        bus=bus,
-        manager=manager,
-        agent=agent,
-        thread_id="",
-        workspace=Workspace("/tmp/channel-project"),
-        graph_gateway=LocalGraphGateway(),
-        max_concurrent=2,
-        max_pending=10,
-        inference_timeout=30.0,
-        drain_timeout=1.0,
-    )
-
-    async def _send(content: str) -> None:
-        await bus.publish_inbound(
-            InboundMessage(
-                channel="stub", sender_id="u1", chat_id="c1", content=content
-            )
-        )
+    consumer, bus, _send = _channel_consumer(agent, tmp_path)
 
     runner = asyncio.create_task(consumer.run())
     await _send("go")
@@ -630,11 +639,6 @@ async def test_the_consumer_runs_an_approved_sub_agent_command_once(
     """#629 on a chat: both approvals are asked once the run has stopped and
     answered by one resume, so A's command starts once; a declined B never
     runs, A still finishes, and then the pause left is closed."""
-    from EvoScientist.channels.bus.events import InboundMessage
-    from EvoScientist.channels.bus.message_bus import MessageBus
-    from EvoScientist.channels.channel_manager import ChannelManager
-    from EvoScientist.channels.consumer import InboundConsumer
-    from tests.fakes.common import StubChannel
 
     work = tmp_path / "work"
     work.mkdir()
@@ -655,28 +659,7 @@ async def test_the_consumer_runs_an_approved_sub_agent_command_once(
 
     monkeypatch.setattr(LocalGraphGateway, "stream_events", _watching)
     agent = _agent(work, scripts)
-    bus = MessageBus()
-    manager = ChannelManager(bus, media_dir=tmp_path / "media")
-    manager.register(StubChannel())
-    consumer = InboundConsumer(
-        bus=bus,
-        manager=manager,
-        agent=agent,
-        thread_id="",
-        workspace=Workspace(str(tmp_path / "project")),
-        graph_gateway=LocalGraphGateway(),
-        max_concurrent=2,
-        max_pending=10,
-        inference_timeout=30.0,
-        drain_timeout=1.0,
-    )
-
-    async def _send(content: str) -> None:
-        await bus.publish_inbound(
-            InboundMessage(
-                channel="stub", sender_id="u1", chat_id="c1", content=content
-            )
-        )
+    consumer, bus, _send = _channel_consumer(agent, tmp_path)
 
     async def _closed() -> tuple[tuple, dict[str, str]]:
         thread_id = await consumer._get_thread_id("u1")
@@ -699,7 +682,7 @@ async def test_the_consumer_runs_an_approved_sub_agent_command_once(
                 if name == "b":
                     (work / "go.txt").write_text("")
                 await _send("2" if name == "b" and case == "decline" else "1")
-            elif "main done" in out.content or out.content == "❌ Rejected":
+            elif "main done" in out.content or out.content == REJECTED_FEEDBACK:
                 break
         position, results = await _closed()
     finally:
@@ -765,7 +748,6 @@ async def test_the_tui_runs_a_command_asked_beside_two_questions_once(
     asked: list[str] = []
 
     async def _approve(_widget):
-        await asyncio.sleep(0.1)
         _answered(tmp_path, asked, "execute")
         return SimpleNamespace(
             decisions=[{"type": "approve"}], auto_approve_session=False
@@ -774,7 +756,6 @@ async def test_the_tui_runs_a_command_asked_beside_two_questions_once(
     app, gateway = await _tui(monkeypatch, workspace, agent, _approve)
 
     async def _answer(ask_w):
-        await asyncio.sleep(0.1)
         _answered(tmp_path, asked, ask_w._questions[0]["question"])
         return {"answers": ["yes"], "status": "answered"}
 
@@ -804,11 +785,6 @@ async def test_the_consumer_runs_a_command_asked_beside_two_questions_once(
     """#629 on a chat: the questions are asked once the run has stopped, so
     the command must be able to end before they are answered; it runs once."""
     import EvoScientist.channels.interaction as interaction_mod
-    from EvoScientist.channels.bus.events import InboundMessage
-    from EvoScientist.channels.bus.message_bus import MessageBus
-    from EvoScientist.channels.channel_manager import ChannelManager
-    from EvoScientist.channels.consumer import InboundConsumer
-    from tests.fakes.common import StubChannel
 
     monkeypatch.setattr(
         interaction_mod, "config_policy_snapshot", lambda _reqs: (None, {})
@@ -817,28 +793,7 @@ async def test_the_consumer_runs_a_command_asked_beside_two_questions_once(
     work.mkdir()
     (work / "go.txt").write_text("")
     agent = _agent(work, _questions_and_a_command(work))
-    bus = MessageBus()
-    manager = ChannelManager(bus, media_dir=tmp_path / "media")
-    manager.register(StubChannel())
-    consumer = InboundConsumer(
-        bus=bus,
-        manager=manager,
-        agent=agent,
-        thread_id="",
-        workspace=Workspace(str(tmp_path / "project")),
-        graph_gateway=LocalGraphGateway(),
-        max_concurrent=2,
-        max_pending=10,
-        inference_timeout=30.0,
-        drain_timeout=1.0,
-    )
-
-    async def _send(content: str) -> None:
-        await bus.publish_inbound(
-            InboundMessage(
-                channel="stub", sender_id="u1", chat_id="c1", content=content
-            )
-        )
+    consumer, bus, _send = _channel_consumer(agent, tmp_path)
 
     runner = asyncio.create_task(consumer.run())
     asked: list[str] = []

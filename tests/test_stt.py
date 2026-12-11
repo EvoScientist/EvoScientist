@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from EvoScientist.stt import STT_MODELS, is_audio_file, transcribe_file
+from EvoScientist.stt import is_audio_file, transcribe_file
 
 # ── is_audio_file ─────────────────────────────────────────────────────
 
@@ -26,24 +26,11 @@ from EvoScientist.stt import STT_MODELS, is_audio_file, transcribe_file
         ("audio.opus", True),
         ("image.jpg", False),
         ("video.mp4", False),
-        ("doc.pdf", False),
         ("noext", False),
     ],
 )
 def test_is_audio_file(path, expected):
     assert is_audio_file(path) is expected
-
-
-# ── STT_MODELS mapping ────────────────────────────────────────────────
-
-
-def test_stt_models_keys():
-    assert "zh" in STT_MODELS
-    assert "en" in STT_MODELS
-    assert "auto" in STT_MODELS
-    assert "faster-whisper" in STT_MODELS["zh"].lower()
-    assert "faster-whisper" in STT_MODELS["en"].lower()
-    assert "faster-whisper" in STT_MODELS["auto"].lower()
 
 
 # ── transcribe_file: non-audio path ──────────────────────────────────

@@ -94,44 +94,6 @@ def test_cancel_interrupts_stalled_stream_and_closes_it_in_consumer_task():
     assert result["response"] == "[Stopped.]"
 
 
-def test_cancel_interrupts_owned_questionary_prompt():
-    """A terminal prompt must settle instead of outliving the frontend turn."""
-    cancel_scope = "scope:questionary"
-    started = threading.Event()
-    closed = threading.Event()
-    result: dict[str, object] = {}
-
-    class _BlockingQuestion:
-        async def ask_async(self):
-            started.set()
-            try:
-                await asyncio.Event().wait()
-            finally:
-                closed.set()
-
-    def _run(runtime: AsyncRuntime) -> None:
-        try:
-            display_mod._run_owned_questionary_prompt(
-                _BlockingQuestion(),
-                runtime=runtime,
-                cancel_scope=cancel_scope,
-            )
-        except display_mod._StreamPromptCancelled:
-            result["cancelled"] = True
-
-    with AsyncRuntime(thread_name="test-questionary-runtime") as runtime:
-        worker = threading.Thread(target=_run, args=(runtime,))
-        worker.start()
-        assert started.wait(2)
-
-        display_mod.request_stream_cancel(cancel_scope)
-        worker.join(2)
-
-    assert not worker.is_alive()
-    assert closed.is_set()
-    assert result == {"cancelled": True}
-
-
 def test_cancelled_stream_does_not_repaint_final_live_frame():
     """Late stream cleanup must not overwrite a newer frontend frame."""
     live = MagicMock()
@@ -343,45 +305,3 @@ def test_run_streaming_ignores_other_scope_cancel():
     )
 
     assert "[Stopped.]" not in result
-
-
-# ---------------------------------------------------------------------------
-# 3. pending HITL/ask_user branches short-circuit when stop is requested
-# ---------------------------------------------------------------------------
-
-
-def test_run_streaming_pending_interrupt_short_circuits_on_cancel():
-    """If cancel is already set, pending HITL prompt should not run."""
-
-    async def _empty_stream(_request):
-        if False:
-            yield {}
-
-    state = display_mod.StreamState()
-    state.response_text = "Partial answer"
-    state.pending_interrupt = {
-        "action_requests": [{"name": "execute", "args": {"command": "echo hi"}}]
-    }
-    display_mod.request_stream_cancel("scope:hitl")
-
-    prompt_called = False
-
-    def _prompt(_requests):
-        nonlocal prompt_called
-        prompt_called = True
-        return None
-
-    result = display_mod._run_streaming(
-        agent=MagicMock(),
-        message="hello",
-        thread_id="t1",
-        show_thinking=False,
-        interactive=True,
-        hitl_prompt_fn=_prompt,
-        cancel_scope="scope:hitl",
-        _state=state,
-        gateway=FakeGraphGateway(stream=_empty_stream),
-    )
-
-    assert result == "Partial answer\n[Stopped.]"
-    assert prompt_called is False

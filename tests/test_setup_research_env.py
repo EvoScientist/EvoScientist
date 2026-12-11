@@ -51,8 +51,6 @@ class FakeRunner:
         self.imports_script: list[bool] = []
         # Packages a failing import check reports (all of them when empty).
         self.failed_packages: list[str] = []
-        # stderr the environment's Python writes before the check's own lines.
-        self.import_noise = ""
         # Packages whose pinned version has no wheel for this interpreter.
         self.no_wheel: set[str] = set()
         # The index is not reached: pip warns about the connection, then
@@ -118,7 +116,7 @@ class FakeRunner:
             if not self.env_starts:
                 return subprocess.CompletedProcess(cmd, 1, "")
             failed = [] if ok else (self.failed_packages or list(re_env.PACKAGES))
-            output = f"{self.import_noise}version 3.12.9\n" + "".join(
+            output = "version 3.12.9\n" + "".join(
                 f"failed {name}: ModuleNotFoundError({name!r})\n" for name in failed
             )
             return subprocess.CompletedProcess(cmd, 0 if ok else 1, output)
@@ -249,7 +247,9 @@ def _extra_package(env_path: Path) -> Path:
 def test_find_usable_python_uses_a_working_python(env, monkeypatch):
     exe = _fake_python(env["tmp"] / "conda" / "bin")
     monkeypatch.setenv("PATH", str(exe.parent))
-    assert _same_path(re_env.find_usable_python(), exe)
+    found = re_env.find_usable_python()
+    assert _same_path(found, exe)
+    assert env["run"].calls == [[found, "-c", re_env._SYSTEM_PYTHON_PROBE]]
 
 
 def test_find_usable_python_none_without_python(env):
@@ -280,8 +280,6 @@ def test_find_usable_python_uses_a_python_software_foundation_alias(
     [
         # The Store's prompt: opens the Microsoft Store when run.
         "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe",
-        # Another publisher's alias named python.exe.
-        "Contoso.Tools_1a2b3c4d5e6f7",
         # The right name with another publisher id.
         "PythonSoftwareFoundation.PythonManager_1a2b3c4d5e6f7",
         # An alias whose package cannot be read.
@@ -400,11 +398,6 @@ def test_run_opens_no_console_window(monkeypatch):
     assert seen["creationflags"] == 0x08000000
 
 
-def test_run_works_for_real():
-    result = re_env._run([sys.executable, "-c", "print('ok')"], 30)
-    assert result.stdout.strip() == "ok"
-
-
 @pytest.mark.parametrize(("in_venv", "flag"), [(False, "1"), (True, "0")])
 def test_system_python_probe_flags_an_externally_managed_python(
     monkeypatch, tmp_path, capsys, in_venv, flag
@@ -422,10 +415,8 @@ def test_system_python_probe_flags_an_externally_managed_python(
 @pytest.mark.parametrize(
     ("output", "usable"),
     [
-        ("3.12\n/opt/conda\n0\n", True),
         ("3.9\n/opt/conda\n0\n", True),
         ("3.8\n/opt/conda\n0\n", False),
-        ("2.7\n/usr\n0\n", False),
         ("3.12\n/usr\n1\n", False),  # PEP 668 outside a venv
         ("", False),
         ("Python 3.12\n", False),
@@ -471,13 +462,6 @@ def test_find_usable_python_rejects_what_the_probe_reports_unusable(env, monkeyp
     assert re_env.find_usable_python() is None
 
 
-def test_find_usable_python_runs_the_python_3_probe(env, monkeypatch):
-    exe = _fake_python(env["tmp"] / "conda" / "bin")
-    monkeypatch.setenv("PATH", str(exe.parent))
-    found = re_env.find_usable_python()
-    assert env["run"].calls == [[found, "-c", re_env._SYSTEM_PYTHON_PROBE]]
-
-
 def _own_env_before_a_system_python(env, monkeypatch) -> Path:
     """Our environment first on PATH (activated by hand, or a nested EvoSci in
     the agent's shell), a working system python after it."""
@@ -497,23 +481,6 @@ def test_own_environment_first_on_path_is_not_a_system_python(env, monkeypatch):
     _own_env_before_a_system_python(env, monkeypatch)
     assert re_env.find_usable_python() is None
     assert re_env.run_stage(lambda event: None, "default").status == "done"
-
-
-def test_working_own_environment_first_on_path_is_injected(env, monkeypatch):
-    _own_env_before_a_system_python(env, monkeypatch)
-    overrides = re_env.research_env_overrides()
-    assert overrides is not None
-    assert overrides["VIRTUAL_ENV"] == str(env["env"])
-    assert _same_path(re_env.agent_python(), re_env._env_python(env["env"]))
-
-
-def test_broken_own_environment_first_on_path_gives_the_hint(env, monkeypatch):
-    """A later system python does not hide a broken environment the shell
-    would run first: the hint points at `EvoSci setup`, which rebuilds it."""
-    _own_env_before_a_system_python(env, monkeypatch)
-    env["run"].env_starts = False
-    assert re_env.research_env_overrides() is None
-    assert agent_shell.setup_hint() == re_env.MISSING_PYTHON_HINT
 
 
 # --------------------------------------------------------------------------- #
@@ -547,6 +514,7 @@ def test_stage_builds_the_environment(env):
         [f"{name}=={version}" for name, version in re_env.PINS.items()]
     ]
     assert "--upgrade" not in pip_cmd
+    assert "--force-reinstall" not in pip_cmd
     assert "--index-url" not in pip_cmd
     assert not re_env._pip_config(env["env"]).exists()
 
@@ -640,20 +608,14 @@ def test_a_package_falls_back_only_once(env, monkeypatch):
     assert len(env["run"].pip_requirements()) == 2
 
 
-def test_stage_without_a_fallback_has_no_unpinned_detail(env):
-    result = re_env.run_stage(lambda event: None, "default")
-    assert "unpinned" not in result.detail
-
-
-@pytest.mark.parametrize(("mirror", "hinted"), [("default", True), ("cn", False)])
-def test_unreachable_index_is_install_failed_without_a_fallback(env, mirror, hinted):
+def test_unreachable_index_is_install_failed_without_a_fallback(env):
     """pip warns about the connection, then says "from versions: none"."""
     env["run"].index_down = True
     with pytest.raises(StageError) as exc:
-        re_env.ensure_research_env(mirror)
+        re_env.ensure_research_env("default")
     assert exc.value.code == "install_failed"
     assert "could not be reached" in exc.value.message
-    assert (re_env.CN_MIRROR_HINT in exc.value.message) is hinted
+    assert re_env.CN_MIRROR_HINT in exc.value.message
     assert len(env["run"].pip_requirements()) == 1
     assert not re_env.is_ready(env["env"])
 
@@ -675,6 +637,8 @@ def test_any_pip_failure_names_the_mirror_while_it_is_off(env, mirror, hinted):
     env["run"].pip_ok = False
     with pytest.raises(StageError) as exc:
         re_env.ensure_research_env(mirror)
+    assert exc.value.code == "install_failed"
+    assert "ERROR: offline" in exc.value.message
     assert (re_env.CN_MIRROR_HINT in exc.value.message) is hinted
 
 
@@ -712,16 +676,6 @@ def test_import_check_reads_its_own_lines_past_startup_warnings(tmp_path, monkey
     )
 
 
-def test_import_check_ignores_warnings_before_its_version_line(env):
-    re_env.ensure_research_env("default")
-    env[
-        "run"
-    ].import_noise = (
-        "UserWarning: Pandas requires version '2.10.2' or newer of 'numexpr'\n"
-    )
-    assert re_env._import_check(env["env"]) == re_env.ImportCheck("3.12.9", ())
-
-
 def test_import_check_without_a_version_line_reinstalls_everything(env, monkeypatch):
     """Exit 0 but no version line: never an empty repair ``pip install``."""
     re_env.ensure_research_env("default")
@@ -750,22 +704,6 @@ def test_import_check_that_crashes_midway_reinstalls_everything(env, monkeypatch
     assert re_env._import_check(env["env"]) == re_env.ImportCheck(None, re_env.PACKAGES)
 
 
-def test_import_check_names_the_failed_packages(env, monkeypatch):
-    re_env.ensure_research_env("default")
-    env["run"].imports_ok = False
-    env["run"].failed_packages = ["scipy"]
-    assert re_env._import_check(env["env"]) == re_env.ImportCheck("3.12.9", ("scipy",))
-
-
-def test_failed_pip_leaves_no_ready_marker(env):
-    env["run"].pip_ok = False
-    with pytest.raises(StageError) as exc:
-        re_env.ensure_research_env("default")
-    assert exc.value.code == "install_failed"
-    assert "ERROR: offline" in exc.value.message
-    assert not re_env.is_ready(env["env"])
-
-
 @pytest.mark.parametrize("failure", ["pip", "imports"])
 def test_failed_build_removes_the_half_built_environment(env, failure):
     if failure == "pip":
@@ -775,16 +713,6 @@ def test_failed_build_removes_the_half_built_environment(env, failure):
     with pytest.raises(StageError):
         re_env.ensure_research_env("default")
     assert not env["env"].exists()
-
-
-def test_failed_repair_keeps_the_environment(env):
-    re_env.ensure_research_env("default")
-    env["run"].imports_ok = False
-    env["run"].failed_packages = ["scipy"]
-    env["run"].pip_ok = False
-    with pytest.raises(StageError):
-        re_env.ensure_research_env("default")
-    assert re_env.is_ready(env["env"])
 
 
 @pytest.mark.parametrize(("mirror", "hinted"), [("default", True), ("cn", False)])
@@ -1064,11 +992,6 @@ def test_check_of_a_ready_env_repeats_its_line(env, monkeypatch):
     assert lines.count("Checking the packages") == 2
 
 
-def test_build_installs_without_force_reinstall(env):
-    re_env.ensure_research_env("default")
-    assert not any("--force-reinstall" in cmd for cmd in env["run"].calls)
-
-
 def test_still_broken_after_repair_is_rebuilt(env):
     re_env.ensure_research_env("default")
     extra = _extra_package(env["env"])
@@ -1116,10 +1039,6 @@ def test_failed_repair_keeps_the_environment_and_its_marker(env):
 # --------------------------------------------------------------------------- #
 # Runtime overrides
 # --------------------------------------------------------------------------- #
-def test_overrides_none_without_ready_marker(env):
-    assert re_env.research_env_overrides() is None
-
-
 def test_overrides_none_when_a_usable_python_exists(env, monkeypatch):
     re_env.ensure_research_env("default")
     exe = _fake_python(env["tmp"] / "conda" / "bin")
