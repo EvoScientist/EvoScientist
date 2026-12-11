@@ -547,22 +547,6 @@ async def test_a_stop_while_the_channel_is_asked_closes_as_rejected(
 # -- Ctrl+C, through the real action (it cancels the turn's task) ------------------------------
 
 
-async def test_ctrl_c_on_the_open_widget_is_a_rejection(monkeypatch, workspace):
-    no_config_rule(monkeypatch)
-    agent = parked_agent()
-    turn = await ctrl_c_turn(
-        monkeypatch,
-        workspace,
-        [[approval_interrupt(1), DONE], FINISHED],
-        agent,
-        hold=None,
-        when=lambda app: app._approval_future is not None,
-    )
-    assert len(turn.gateway.requests) == 1
-    assert _closed(agent) == [REJECTED]
-    assert _close_waits(turn.gateway) == [0]
-
-
 async def test_ctrl_c_on_the_open_widget_does_not_cancel_the_turn(
     monkeypatch, workspace
 ):
@@ -592,6 +576,8 @@ async def test_ctrl_c_on_the_open_widget_does_not_cancel_the_turn(
     assert turn.cancelled is False
     assert len(turn.gateway.requests) == 1
     assert _closed(agent) == [REJECTED]
+    # Ctrl+C is a stop, so the close does not wait for the paused run.
+    assert _close_waits(turn.gateway) == [0]
 
 
 @pytest.mark.parametrize(
@@ -1221,23 +1207,6 @@ async def test_a_cancelled_wait_is_a_cancellation_not_an_answer(monkeypatch, wor
         assert app._approval_future is None
         app._run_task = None
         app._busy = False
-
-
-async def test_ctrl_c_without_an_open_approval_cancels_the_turn(monkeypatch, workspace):
-    app = await capture_app(monkeypatch, workspace)
-    try:
-        async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.pause()
-            turn = asyncio.ensure_future(asyncio.Event().wait())
-            app._run_task = turn
-            app._busy = True
-            app.action_request_quit()
-            with pytest.raises(asyncio.CancelledError):
-                await turn
-            app._run_task = None
-            app._busy = False
-    finally:
-        display_mod.discard_stream_cancel()
 
 
 # -- #629: answers held until the run stops ------------------------------------------

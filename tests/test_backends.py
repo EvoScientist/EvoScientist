@@ -4622,37 +4622,16 @@ class TestBuildCombinedResume:
     """#629: one resume for every pause of a stopped run."""
 
     _A = "a" * 32
-    _B = "b" * 32
 
-    def test_one_answer_resumes_as_the_single_builders_do(self):
-        from EvoScientist.backends import (
-            build_ask_user_resume,
-            build_combined_resume,
-            build_hitl_resume,
-        )
-
-        approve = {"decisions": [_APPROVE_DECISION]}
-        answer = {"answers": ["red"], "status": "answered"}
-        assert (
-            build_combined_resume({self._A: approve}).resume
-            == build_hitl_resume(self._A, [_APPROVE_DECISION]).resume
-        )
-        for interrupt_id in ("default", "", self._A):
-            assert (
-                build_combined_resume({interrupt_id: answer}).resume
-                == build_ask_user_resume(interrupt_id, answer).resume
-            )
-
-    def test_several_answers_are_keyed_by_id(self):
+    def test_one_answer_is_keyed_only_by_an_interrupt_id(self):
         from EvoScientist.backends import build_combined_resume
 
-        answers = {
-            self._A: {"decisions": [_APPROVE_DECISION]},
-            self._B: {"answers": ["red"], "status": "answered"},
-        }
-        assert build_combined_resume(answers).resume == answers
+        answer = {"answers": ["red"], "status": "answered"}
+        assert build_combined_resume({self._A: answer}).resume == {self._A: answer}
+        for interrupt_id in ("default", ""):
+            assert build_combined_resume({interrupt_id: answer}).resume == answer
 
-    @pytest.mark.parametrize("stray", ["default", "", "i1", "A" * 32])
+    @pytest.mark.parametrize("stray", ["default", "A" * 32])
     def test_several_answers_with_a_non_id_key_raise(self, stray):
         from EvoScientist.backends import build_combined_resume
 

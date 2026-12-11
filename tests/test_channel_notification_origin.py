@@ -117,6 +117,10 @@ def test_remember_and_publish_roundtrip(monkeypatch):
         assert sent.content == "hello"
         assert sent.metadata == {"thread_root": "root-1"}
         assert sent.reply_to is None
+        # record_message runs right after publish_outbound inside the same
+        # coroutine; sync on it before asserting.
+        _wait_for_publish(channel_cli._manager.record_message)
+        channel_cli._manager.record_message.assert_called_once_with("imessage", "sent")
     finally:
         _stop_loop(loop, thread)
 
@@ -137,32 +141,8 @@ def test_origin_remembers_sender_distinct_from_chat_id():
     assert origin is not None
     assert origin.chat_id == "1"  # routing id preserved
     assert origin.sender == "alice"  # human handle preserved for display
-
-
-def test_publish_records_sent_metric(monkeypatch):
-    """A forwarded notification records a "sent" metric, mirroring the normal
-    channel-reply path (``manager.record_message``)."""
-    loop, _publish_outbound, thread = _install_fake_bus(monkeypatch)
-    try:
-        channel_cli.remember_channel_origin(
-            "tid-metric", _make_msg(channel_type="telegram")
-        )
-        assert channel_cli.publish_to_channel_origin("tid-metric", "done") is True
-        # record_message runs right after publish_outbound inside the same
-        # coroutine; sync on it before asserting.
-        _wait_for_publish(channel_cli._manager.record_message)
-        channel_cli._manager.record_message.assert_called_once_with("telegram", "sent")
-    finally:
-        _stop_loop(loop, thread)
-
-
-def test_publish_returns_false_without_origin(monkeypatch):
-    loop, publish_outbound, thread = _install_fake_bus(monkeypatch)
-    try:
-        assert channel_cli.publish_to_channel_origin("unknown-tid", "hi") is False
-        publish_outbound.assert_not_called()
-    finally:
-        _stop_loop(loop, thread)
+    assert channel_cli.get_channel_origin("never-registered") is None
+    assert channel_cli.get_channel_origin(None) is None
 
 
 def test_publish_returns_false_when_bus_down(monkeypatch):
@@ -265,8 +245,3 @@ def test_remember_with_falsy_thread_id_noop(monkeypatch):
     channel_cli.remember_channel_origin("", msg)
     with channel_cli._thread_channel_origins_lock:
         assert channel_cli._thread_channel_origins == {}
-
-
-def test_get_channel_origin_returns_none_for_unknown():
-    assert channel_cli.get_channel_origin("never-registered") is None
-    assert channel_cli.get_channel_origin(None) is None

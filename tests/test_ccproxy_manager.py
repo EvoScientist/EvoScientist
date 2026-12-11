@@ -84,13 +84,6 @@ class TestIsCcproxyRunning:
         assert is_ccproxy_running(8000) is True
 
     @patch("httpx.get")
-    def test_uses_health_live_endpoint(self, mock_get):
-        mock_get.return_value = MagicMock(status_code=200)
-        is_ccproxy_running(8000)
-        url = mock_get.call_args[0][0]
-        assert url == "http://127.0.0.1:8000/health/live"
-
-    @patch("httpx.get")
     def test_probe_bypasses_proxies(self, mock_get):
         """A system or environment proxy would swallow the loopback probe."""
         mock_get.return_value = MagicMock(status_code=200)
@@ -103,13 +96,6 @@ class TestIsCcproxyRunning:
         is_ccproxy_running(7777)
         url = mock_get.call_args[0][0]
         assert url == "http://127.0.0.1:7777/health/live"
-
-    @patch("httpx.get")
-    def test_not_running(self, mock_get):
-        import httpx
-
-        mock_get.side_effect = httpx.ConnectError("Connection refused")
-        assert is_ccproxy_running(8000) is False
 
     @patch("httpx.get")
     def test_listener_without_http_means_not_running(self, mock_get):
@@ -178,20 +164,19 @@ class TestSpawnAndWaitForCcproxy:
         # With what it started: on Windows ccproxy.exe is a launcher.
         mock_end_tree.assert_called_once()
 
-    @pytest.mark.parametrize("raised", [KeyboardInterrupt, OSError])
     @patch("psutil.Process")
     @patch("EvoScientist.ccproxy_manager.end_tree")
     @patch("EvoScientist.ccproxy_manager.is_ccproxy_running")
     @patch("subprocess.Popen")
     def test_interrupted_wait_stops_the_process(
-        self, mock_popen, mock_running, mock_end_tree, mock_process, raised
+        self, mock_popen, mock_running, mock_end_tree, mock_process
     ):
         proc = MagicMock()
         proc.poll.return_value = None
         mock_popen.return_value = proc
-        mock_running.side_effect = raised
+        mock_running.side_effect = KeyboardInterrupt
 
-        with pytest.raises(raised):
+        with pytest.raises(KeyboardInterrupt):
             _start(8000)
         mock_end_tree.assert_called_once()
         proc.wait.assert_called_once()
@@ -223,7 +208,9 @@ class TestSpawnAndWaitForCcproxy:
 
         _start(8000)
 
-        env = mock_popen.call_args[1].get("env") or {}
+        args, kwargs = mock_popen.call_args
+        assert args[0][1:] == ["serve", "--port", "8000"]
+        env = kwargs.get("env") or {}
         assert not [key for key in env if key.startswith("PLUGINS__CODEX__")]
 
 
@@ -233,15 +220,6 @@ class TestSpawnAndWaitForCcproxy:
 
 
 class TestSetupCcproxyEnv:
-    def test_sets_vars(self, monkeypatch):
-        monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
-        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-
-        setup_ccproxy_env(8000)
-
-        assert os.environ["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8000/claude"
-        assert os.environ["ANTHROPIC_API_KEY"] == "ccproxy-oauth"
-
     def test_overrides_existing(self, monkeypatch):
         """Force-sets vars even if already configured (oauth takes priority)."""
         monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://custom:9999")

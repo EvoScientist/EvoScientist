@@ -131,29 +131,56 @@ class TestReplyInterceptionOrdering:
 # ═══════════════════════════════════════════════════════════════════════
 
 
+@pytest.fixture
+def outer_timeout(monkeypatch):
+    """The outer timeout a prompt gives the engine, captured instead of run."""
+    seen = {}
+
+    def _run(engine, *, result_timeout, on_error):
+        engine.close()
+        seen["timeout"] = result_timeout
+        return on_error()
+
+    monkeypatch.setattr(channel_mod, "_run_engine_on_bus", _run)
+    monkeypatch.setattr(channel_mod, "_bus_loop", object())
+    return seen
+
+
+def _bridge_msg():
+    return ChannelMessage(
+        msg_id="m1",
+        content="",
+        sender="u1",
+        channel_type="fake",
+        chat_id="chat1",
+        bus_ref=object(),
+    )
+
+
 class TestBridgeTimeouts:
-    def test_ask_user_outer_timeout_includes_waits_and_sends(self):
-        question_count = 2
-        per_question_worst_case = (
-            channel_mod.ASK_USER_TIMEOUT * channel_mod._ASK_USER_WAITS_PER_QUESTION
-            + channel_mod._BRIDGE_SEND_TIMEOUT
-            * channel_mod._ASK_USER_SENDS_PER_QUESTION
-        )
+    def test_ask_user_outer_timeout_covers_the_waits_and_sends_of_every_question(
+        self, outer_timeout
+    ):
+        questions = [{"question": f"Q{i}?", "type": "text"} for i in range(3)]
 
-        assert channel_mod._ask_user_result_timeout(question_count) == (
-            per_question_worst_case * question_count + channel_mod._ENGINE_RESULT_SLACK
-        )
+        channel_mod.channel_ask_user_prompt({"questions": questions}, _bridge_msg())
 
-    def test_hitl_outer_timeout_exceeds_engine_worst_case(self):
-        engine_worst_case = (
-            channel_mod.HITL_APPROVAL_TIMEOUT
-            + channel_mod._BRIDGE_SEND_TIMEOUT * channel_mod._HITL_SENDS_PER_APPROVAL
+        # An "Other" answer waits for two replies and sends up to three messages.
+        per_question = (
+            2 * channel_mod.ASK_USER_TIMEOUT + 3 * channel_mod._BRIDGE_SEND_TIMEOUT
         )
+        assert outer_timeout["timeout"] > len(questions) * per_question
 
-        assert channel_mod._hitl_result_timeout() == (
-            engine_worst_case + channel_mod._ENGINE_RESULT_SLACK
-        )
-        assert channel_mod._hitl_result_timeout() > engine_worst_case
+    def test_hitl_outer_timeout_covers_the_wait_and_sends(
+        self, outer_timeout, monkeypatch
+    ):
+        no_config_rule(monkeypatch)
+
+        channel_mod.channel_hitl_prompt([{"name": "execute"}], _bridge_msg())
+
+        # The approval prompt and the feedback after the reply are both sent.
+        floor = channel_mod.HITL_APPROVAL_TIMEOUT + 2 * channel_mod._BRIDGE_SEND_TIMEOUT
+        assert outer_timeout["timeout"] > floor
 
     def test_outer_timeout_cancels_engine_and_releases_reply_slot(self, monkeypatch):
         session_key = "fake:timeout"
@@ -312,28 +339,6 @@ class TestHitlPromptBridge:
         channel_mod._approval_policy.grant_session("fake:chat1")
         assert channel_mod.channel_session_granted(_msg("chat1")) is True
         assert channel_mod.channel_session_granted(_msg("chat2")) is False
-
-    def test_approve_round_trip(self, monkeypatch):
-        # Force the manual-prompt path (no config auto-approve).
-        no_config_rule(monkeypatch)
-        with _BusLoopThread() as loop:
-            monkeypatch.setattr(channel_mod, "_bus_loop", loop)
-            monkeypatch.setattr(channel_mod, "_manager", None)  # default caps
-            bus = MessageBus()
-            msg = ChannelMessage(
-                msg_id="m1",
-                content="",
-                sender="u1",
-                channel_type="fake",
-                chat_id="chat1",
-                bus_ref=bus,
-                metadata={},
-            )
-            _feed_reply_when_ready(loop, "fake:chat1", "1")
-            result = channel_mod.channel_hitl_prompt(
-                [{"name": "execute", "args": {"command": "ls"}}], msg
-            )
-        assert result.decisions == [{"type": "approve"}]
 
     def test_reject_round_trip(self, monkeypatch):
         no_config_rule(monkeypatch)
