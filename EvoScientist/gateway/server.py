@@ -2184,9 +2184,9 @@ class LangGraphServerGateway:
                 if start_messages is not None:
                     processor.mark_messages_seen(start_messages)
                 # The new connection replays earlier runs first. Hold
-                # its events until the turn can end with a result or an
-                # unavailable-reply error; only the recovered-turn notice
-                # waits for a result, so it is never followed by a loss.
+                # its events until the turn can end with a result or an error
+                # (including an unavailable-reply error); only the recovered-turn
+                # notice waits for a result, so it is never followed by a loss.
                 accepting_run = False
                 # Past the cap a long history makes the read-back hit the cap
                 # too: a short budget still reads back a short replay (a busy
