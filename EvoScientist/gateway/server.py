@@ -1782,6 +1782,7 @@ class LangGraphServerGateway:
         process_value_messages = True
         thread_ready = False
         binding: dict[str, Any] | None = None
+        new_message = not isinstance(request.message, Command)
         try:
             # Register the thread before the pre-run state read: a thread
             # whose checkpoints exist (shared checkpointer) but which is
@@ -1790,7 +1791,6 @@ class LangGraphServerGateway:
             # replaying prior turns on the next values snapshot (#490).
             await self._ensure_thread(request)
             thread_ready = True
-            new_message = not isinstance(request.message, Command)
             if new_message and await self._thread_is_busy(request.thread_id):
                 # A new message never queues behind a run: one that can still
                 # pause would take it as its answer. Give a stop that is
@@ -2173,11 +2173,11 @@ class LangGraphServerGateway:
                 # the thread had then is not this turn's, also in the value
                 # snapshots the read-back replays.
                 start_messages = (
-                    None
-                    if isinstance(request.message, Command)
-                    else await self._run_start_messages(request.thread_id, run_id)
+                    await self._run_start_messages(request.thread_id, run_id)
+                    if new_message
+                    else None
                 )
-                if start_messages is None and not isinstance(request.message, Command):
+                if new_message and start_messages is None:
                     # The pre-run read can predate another run's answer: skip snapshots.
                     processor.stop_value_messages()
                     value_messages_disabled = True
