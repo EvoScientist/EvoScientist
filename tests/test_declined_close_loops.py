@@ -586,7 +586,7 @@ class TestConsumerClosesAtADecline:
     ):
         agent = _parked_agent()
         sent, gateway = await self._decline(tmp_path, agent, "2", busy=busy, idle=idle)
-        assert sent[-1 - len(notices) :] == ["❌ Rejected", *notices]
+        assert sent[-1 - len(notices) :] == [REJECTED_FEEDBACK, *notices]
         assert len(gateway.requests) == 1
         assert gateway.idle_waits[-1][1] == REJECT_WAIT_SECONDS
         if closes:
