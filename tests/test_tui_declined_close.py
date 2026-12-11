@@ -250,9 +250,29 @@ async def test_ctrl_c_during_a_channel_turns_reject_wait_cancels_the_runs(
     monkeypatch, workspace
 ):
     """A channel turn runs as the app's own task: Ctrl+C reaches its wait."""
-    from EvoScientist.cli.channel import ChannelMessage, _register_channel_request
+    import queue
+
+    import EvoScientist.cli.channel as channel_mod
+    from EvoScientist.cli.channel import (
+        ChannelMessage,
+        _message_queue,
+        _register_channel_request,
+    )
 
     no_config_rule(monkeypatch)
+    # The channel queue and request maps are module-wide.
+    for name, fresh in (
+        ("_thread_channel_origins", {}),
+        ("_channel_requests", {}),
+        ("_session_requests", {}),
+        ("_cancelled_channel_messages", set()),
+    ):
+        monkeypatch.setattr(channel_mod, name, fresh)
+    while True:
+        try:
+            _message_queue.get_nowait()
+        except queue.Empty:
+            break
     waiting = asyncio.Event()
 
     async def _busy_until_stopped(self, target, thread_id, *, timeout):
@@ -286,11 +306,13 @@ async def test_ctrl_c_during_a_channel_turns_reject_wait_cancels_the_runs(
             app, "_await_agent_ready", AsyncMock(return_value=MagicMock())
         )
         _register_channel_request(msg)
-        app._start_channel_turn(msg)
+        _message_queue.put(msg)
+        app._poll_channel_queue()
         await asyncio.wait_for(waiting.wait(), 10)
-        app.action_request_quit()
-        while app._busy:
-            await pilot.pause()
+        await pilot.press("ctrl+c")
+        async with asyncio.timeout(10):
+            while app._busy:
+                await pilot.pause()
     assert gateway.cancelled == [app._conversation_tid]
 
 
