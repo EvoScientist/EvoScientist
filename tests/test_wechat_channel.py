@@ -99,6 +99,19 @@ class TestStripMarkdown:
     def test_strip_markdown_keeps_code_block_body(self):
         assert "print('hi')" in _strip_markdown("```python\nprint('hi')\n```")
 
+    def test_code_block_content_is_not_rewritten(self):
+        cases = [
+            ("```\n# install\n- not a list\n```", "# install\n- not a list"),
+            ("```\nc = a**2 + b**2\n```", "c = a**2 + b**2"),
+            ("```\nfoo(_a_)\n```", "foo(_a_)"),
+        ]
+        for text, expected in cases:
+            assert _strip_markdown(text) == expected
+
+    def test_text_outside_code_block_still_stripped(self):
+        result = _strip_markdown("**bold**\n```\n**keep**\n```\n- item")
+        assert result == "bold\n**keep**\n• item"
+
 
 # ── XML parsing tests ─────────────────────────────────────────────
 
