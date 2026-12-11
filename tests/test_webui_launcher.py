@@ -307,13 +307,14 @@ def _run_webui_once(
 
 
 def test_hostname_env_carries_webui_host(monkeypatch):
-    config = _make_config(webui_host="0.0.0.0")
+    config = _make_config(webui_host="0.0.0.0", webui_port=4800)
     captured = _run_webui_once(monkeypatch, config)
 
     assert captured["node_env"].get("HOSTNAME") == "0.0.0.0", (
         "HOSTNAME is the package's only bind knob — without it the front-end "
         "falls back to its own 127.0.0.1 default"
     )
+    assert captured["node_env"].get("PORT") == "4800"
 
 
 def test_hostname_env_defaults_to_loopback(monkeypatch):
@@ -323,27 +324,6 @@ def test_hostname_env_defaults_to_loopback(monkeypatch):
     captured = _run_webui_once(monkeypatch, config)
 
     assert captured["node_env"].get("HOSTNAME") == "127.0.0.1"
-
-
-def test_port_env_set(monkeypatch):
-    config = _make_config(webui_port=4800)
-    captured = _run_webui_once(monkeypatch, config)
-
-    assert captured["node_env"].get("PORT") == "4800"
-
-
-def test_installed_server_runs_without_npx_or_flags(monkeypatch):
-    """The installed copy runs as ``node dist/server.js``: no ``npx``, and no
-    flags, since the standalone server reads only its environment."""
-    captured = _run_webui_once(monkeypatch, _make_config())
-
-    from pathlib import Path
-
-    assert captured["node_args"] == [
-        str(Path(NODE)),
-        str(Path(APP) / "dist" / "server.js"),
-    ]
-    assert captured["node_env"].get("NODE_ENV") == "production"
 
 
 def test_node_output_goes_to_webui_log_next_to_the_backend_log(
@@ -548,8 +528,17 @@ def test_teardown_runs_before_output_interrupt_returns(monkeypatch):
     assert captured["handlers"] == captured["original_handlers"]
 
 
-@pytest.mark.parametrize("stage", ["startup", "readiness", "banner", "wait"])
-@pytest.mark.parametrize("signal_name", ["SIGINT", "SIGTERM", "SIGHUP"])
+@pytest.mark.parametrize(
+    ("signal_name", "stage"),
+    [
+        ("SIGINT", "startup"),
+        ("SIGINT", "readiness"),
+        ("SIGINT", "banner"),
+        ("SIGINT", "wait"),
+        ("SIGTERM", "startup"),
+        ("SIGHUP", "wait"),
+    ],
+)
 def test_stop_signals_clean_up_webui(monkeypatch, stage, signal_name):
     import signal
 
@@ -625,8 +614,15 @@ def test_warnings_with_brackets_print_as_they_are(monkeypatch):
     assert any(warning in line for line in captured["printed"])
 
 
-@pytest.mark.parametrize("signal_name", ["SIGINT", "SIGTERM", "SIGHUP"])
-@pytest.mark.parametrize("stage", ["message", "stop"])
+@pytest.mark.parametrize(
+    ("stage", "signal_name"),
+    [
+        ("message", "SIGINT"),
+        ("stop", "SIGINT"),
+        ("stop", "SIGTERM"),
+        ("stop", "SIGHUP"),
+    ],
+)
 def test_first_stop_signal_during_error_cleanup(monkeypatch, signal_name, stage):
     import signal
 

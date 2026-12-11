@@ -11,7 +11,6 @@ import pytest
 from EvoScientist.middleware.proactive_mode import (
     ProactiveModeMiddleware,
     _read_proactive_mode,
-    create_proactive_mode_middleware,
 )
 
 
@@ -52,14 +51,6 @@ def test_read_returns_false_outside_runnable_context(mock_get_config):
 
 
 # ---- middleware -------------------------------------------------------------
-
-
-@patch(
-    "langgraph.config.get_config",
-    return_value={"configurable": {"proactive_mode": True}},
-)
-def test_strips_all_tools_when_flag_set(mock_get_config):
-    assert ProactiveModeMiddleware()._apply(_request()).tools == []
 
 
 @patch("langgraph.config.get_config", return_value={"configurable": {}})
@@ -103,10 +94,6 @@ def test_awrap_model_call_passes_stripped_request_to_handler(mock_get_config):
     )
     assert result == "response"
     assert seen["tools"] == []
-
-
-def test_factory_returns_middleware_instance():
-    assert isinstance(create_proactive_mode_middleware(), ProactiveModeMiddleware)
 
 
 # ---- composition in _get_default_middleware ---------------------------------

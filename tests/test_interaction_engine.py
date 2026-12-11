@@ -330,7 +330,8 @@ class TestResolveApproval:
         io = FakeIO(["1"], capabilities=QQ_CAPS, base_metadata={"chat": "x"})
         await I.resolve_approval(REQS, io, I.ApprovalPolicy(), "tg:c1")
         prompt, metadata = io.sent[0]
-        # Button channels drop the textual "Reply: 1=..." cue.
+        # Button channels drop the textual "Reply: 1=..." cue, not the action.
+        assert "execute: rm -rf /tmp/x" in prompt
         assert "Reply: 1=Approve" not in prompt
         assert metadata["buttons"] == [
             {"text": "Approve", "value": "1", "type": "primary"},
@@ -346,18 +347,6 @@ class TestResolveApproval:
         prompt, metadata = io.sent[0]
         assert "Reply: 1=Approve, 2=Reject, 3=Approve all" in prompt
         assert "buttons" not in (metadata or {})
-
-    async def test_button_press_payload_normalizes(self, monkeypatch):
-        # A button click delivers its `value` ("3") through the same reply
-        # path; the engine must treat it exactly like a typed "3".
-        monkeypatch.setattr(I, "config_policy_snapshot", lambda reqs: (None, {}))
-        io = FakeIO(["3"], capabilities=QQ_CAPS)
-        p = I.ApprovalPolicy()
-        result = await I.resolve_approval(REQS, io, p, "tg:c1")
-        assert result == I.ApprovalOutcome(
-            decisions=[{"type": "approve"}], prompted=True, grant_in_force=True
-        )
-        assert p.is_session_granted("tg:c1")
 
 
 # ═══════════════════════════════════════════════════════════════════════

@@ -77,13 +77,6 @@ def test_the_retry_ban_forbids_a_retry():
     assert "unless the user" in _NO_RETRY
 
 
-@pytest.mark.parametrize("reason", REASONS)
-def test_a_call_the_user_was_asked_about_is_reported_as_not_executed(reason):
-    text = _ASKED_RESULT[reason].format(name="execute", call_id="c1")
-    assert "The tool was not executed." in text
-    assert text.endswith(_NO_RETRY)
-
-
 def test_each_reason_is_named_in_its_own_words():
     for sentences in (_ASKED_RESULT, _TURN_ENDED):
         assert "rejected" in sentences["rejected"]
@@ -91,18 +84,6 @@ def test_each_reason_is_named_in_its_own_words():
         assert "rejected" not in sentences["unanswered"]
         assert HITL_ROUND_LIMIT_REJECT_MESSAGE in sentences["round_limit"]
     assert "limit" in HITL_ROUND_LIMIT_REJECT_MESSAGE
-
-
-@pytest.mark.parametrize("reason", REASONS)
-def test_a_call_that_had_started_is_told_how_the_turn_ended(reason):
-    """A sibling that Ctrl+C cut did not stop because of the rejection; what
-    is true for every started call is how the turn ended."""
-    started = AIMessage(
-        content="", tool_calls=[{"name": "task", "args": {}, "id": "t1"}]
-    )
-    (result,) = abandoned_tool_messages([started], reason=reason)
-    assert f"did not finish ({_TURN_ENDED[reason]})." in result.content
-    assert result.content.endswith(_MAY_HAVE_RUN)
 
 
 def test_a_call_that_had_started_comes_with_a_caution():
@@ -124,6 +105,8 @@ def test_a_gated_call_parked_before_tools_was_asked_and_not_executed(reason):
     (message,) = patch
     assert close_result(message.content) == ("asked", reason, True)
     assert "`execute` with id c1" in message.content
+    assert "The tool was not executed." in message.content
+    assert message.content.endswith(_NO_RETRY)
     assert message.status == "error"
     assert message.name == "execute"
 
@@ -178,8 +161,9 @@ def test_a_call_that_had_started_did_not_finish(reason):
     (message,) = patch
     assert close_result(message.content) == ("did not finish", reason, False)
     assert "`task` with id t1" in message.content
+    assert f"did not finish ({_TURN_ENDED[reason]})." in message.content
     # It may have run in part, and the model is told to look before redoing it.
-    assert _MAY_HAVE_RUN in message.content
+    assert message.content.endswith(_MAY_HAVE_RUN)
 
 
 def test_an_invalid_call_beside_a_running_question_was_not_executed():
@@ -746,7 +730,7 @@ async def test_a_thread_that_stays_stuck_is_reported_in_one_short_line(caplog):
         SimpleNamespace(name="tools", interrupts=(), payload="line\n" + "y" * 5000),
     )
     with caplog.at_level(logging.DEBUG, logger="EvoScientist"):
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError, match="Could not close parked HITL"):
             await _close(agent)
     warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
     assert len(warnings) == 1
