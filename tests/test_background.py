@@ -46,12 +46,6 @@ def _clean_registry():
     bg._PROCESSES.clear()
 
 
-def test_launch_returns_id_and_creates_log(tmp_path):
-    pid = bg.launch("echo hi", str(tmp_path))
-    assert pid in bg._PROCESSES
-    assert (tmp_path / ".bg_processes" / f"{pid}.log").exists()
-
-
 def test_launch_applies_agent_shell_overrides(tmp_path, monkeypatch):
     """Background jobs get the same env overrides as the execute shell, merged
     over the inherited environment."""

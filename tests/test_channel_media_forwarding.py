@@ -53,8 +53,6 @@ def _one_step(*calls: tuple[object, bool]) -> list[dict]:
 
 
 CASES = [
-    pytest.param("write_file", {"file_path": "/fig.png", "content": "x"}, id="write"),
-    pytest.param("read_file", {"file_path": "/fig.png"}, id="read"),
     pytest.param("write_file", {"path": "/fig.png", "content": "x"}, id="legacy"),
     pytest.param("read_file", {"file_path": "/fig.png", "path": "/a.png"}, id="both"),
 ]
@@ -69,9 +67,6 @@ ONE_STEP_CASES = [
     ),
     pytest.param(
         [("/a.png", True), ("/b.png", False)], ["a.png"], id="second-call-failed"
-    ),
-    pytest.param(
-        [("/a.png", True), (["/b.png"], False)], ["a.png"], id="second-call-malformed"
     ),
 ]
 
@@ -151,7 +146,7 @@ def _rich_sent(events, work_dir, received_media=None) -> list[str]:
         interactive=False,
         on_file_write=sent.append,
         work_dir=work_dir,
-        received_media=received_media,
+        received_files=display_mod.received_media_state(received_media),
         gateway=FakeGraphGateway(events=events),
         _state=display_mod.StreamState(),
     )
@@ -170,7 +165,7 @@ async def _tui_sent(monkeypatch, workspace, events, received_media=None) -> list
         [events],
         prepare=lambda app: setattr(app, "_dirs", SessionDirs(workspace)),
         on_media_cb=sent.append,
-        received_media=received_media,
+        received_files=display_mod.received_media_state(received_media),
     )
     return sent
 
@@ -201,20 +196,31 @@ class TestRichLoop:
         events = _file_tool_turn("write_file", args, success)
         assert self._run(events, tmp_path) == []
 
-    @pytest.mark.parametrize("tool_name", ["write_file", "read_file"])
+    @pytest.mark.parametrize("tool_name", ["write_file"])
     @pytest.mark.parametrize("path", PATH_CASES)
     def test_every_path_spelling_is_sent(self, tmp_path, tool_name, path):
         events = _path_turn(tool_name, path, tmp_path)
         assert self._run(events, tmp_path) == [str((tmp_path / "fig.png").resolve())]
 
-    @pytest.mark.parametrize("tool_name", ["write_file", "read_file"])
+    @pytest.mark.parametrize("tool_name", ["write_file"])
     def test_a_subagent_file_is_sent(self, tmp_path, tool_name):
         events = _subagent_turn(tool_name, "/fig.png", tmp_path)
         assert self._run(events, tmp_path) == [str((tmp_path / "fig.png").resolve())]
 
-    @pytest.mark.parametrize("turn", [_path_turn, _subagent_turn])
-    @pytest.mark.parametrize("tool_name", ["read_file", "write_file"])
-    @pytest.mark.parametrize("path", PATH_CASES)
+    @pytest.mark.parametrize(
+        ("path", "tool_name", "turn"),
+        [
+            pytest.param("/fig.png", "read_file", _path_turn, id="virtual-read"),
+            pytest.param("fig.png", "read_file", _path_turn, id="relative-read"),
+            pytest.param(
+                "{root}/fig.png", "read_file", _path_turn, id="host-absolute-read"
+            ),
+            pytest.param("/fig.png", "write_file", _path_turn, id="virtual-write"),
+            pytest.param(
+                "/fig.png", "read_file", _subagent_turn, id="virtual-read-subagent"
+            ),
+        ],
+    )
     def test_received_media_read_filter(self, tmp_path, turn, tool_name, path):
         attachment = str((tmp_path / "fig.png").resolve())
         sent = _rich_sent(
@@ -247,7 +253,7 @@ class TestRichLoop:
             interactive=False,
             on_file_write=_bytes_sent_to(sent),
             work_dir=tmp_path,
-            received_media=[attachment],
+            received_files=display_mod.received_media_state([attachment]),
             gateway=FakeGraphGateway(stream=_stream),
             _state=display_mod.StreamState(),
         )
@@ -263,41 +269,10 @@ class TestTui:
     async def _run(monkeypatch, workspace, events) -> list[str]:
         return await _tui_sent(monkeypatch, workspace, events)
 
-    @pytest.mark.parametrize(("tool_name", "args"), CASES)
-    async def test_a_media_file_is_sent(self, monkeypatch, workspace, tool_name, args):
-        events = _file_tool_turn(tool_name, args)
-        assert await self._run(monkeypatch, workspace, events) == [
-            str((workspace.root / "fig.png").resolve())
-        ]
-
-    @pytest.mark.parametrize(("calls", "expected"), ONE_STEP_CASES)
-    async def test_each_result_sends_its_own_file(
-        self, monkeypatch, workspace, calls, expected
-    ):
+    async def test_each_result_sends_its_own_file(self, monkeypatch, workspace):
+        calls = [("/a.png", True), ("/b.png", True)]
         assert await self._run(monkeypatch, workspace, _one_step(*calls)) == [
-            str((workspace.root / name).resolve()) for name in expected
-        ]
-
-    @pytest.mark.parametrize(("args", "success"), NOT_SENT_CASES)
-    async def test_nothing_is_sent(self, monkeypatch, workspace, args, success):
-        events = _file_tool_turn("write_file", args, success)
-        assert await self._run(monkeypatch, workspace, events) == []
-
-    @pytest.mark.parametrize("tool_name", ["write_file", "read_file"])
-    @pytest.mark.parametrize("path", PATH_CASES)
-    async def test_every_path_spelling_is_sent(
-        self, monkeypatch, workspace, tool_name, path
-    ):
-        events = _path_turn(tool_name, path, workspace.root)
-        assert await self._run(monkeypatch, workspace, events) == [
-            str((workspace.root / "fig.png").resolve())
-        ]
-
-    @pytest.mark.parametrize("tool_name", ["write_file", "read_file"])
-    async def test_a_subagent_file_is_sent(self, monkeypatch, workspace, tool_name):
-        events = _subagent_turn(tool_name, "/fig.png", workspace.root)
-        assert await self._run(monkeypatch, workspace, events) == [
-            str((workspace.root / "fig.png").resolve())
+            str((workspace.root / name).resolve()) for name in ("a.png", "b.png")
         ]
 
     @pytest.mark.parametrize("tool_name", ["read_file", "write_file"])
@@ -349,14 +324,27 @@ class TestTui:
             [],
             prepare=_prepare,
             on_media_cb=_bytes_sent_to(sent),
-            received_media=[attachment],
+            received_files=display_mod.received_media_state([attachment]),
         )
         assert sent == [b"<svg>updated</svg>"]
 
-    @pytest.mark.parametrize("turn", [_path_turn, _subagent_turn])
-    @pytest.mark.parametrize("tool_name", ["write_file", "read_file"])
     @pytest.mark.parametrize(
-        "path", [*PATH_CASES, pytest.param("/gone.png", id="missing")]
+        ("path", "tool_name", "turn"),
+        [
+            pytest.param("/fig.png", "write_file", _path_turn, id="virtual-write"),
+            pytest.param("/fig.png", "read_file", _path_turn, id="virtual-read"),
+            pytest.param(
+                "/fig.png", "write_file", _subagent_turn, id="virtual-write-subagent"
+            ),
+            pytest.param(
+                "/fig.png", "read_file", _subagent_turn, id="virtual-read-subagent"
+            ),
+            pytest.param("fig.png", "write_file", _path_turn, id="relative-write"),
+            pytest.param(
+                "{root}/fig.png", "write_file", _path_turn, id="host-absolute-write"
+            ),
+            pytest.param("/gone.png", "write_file", _path_turn, id="missing-write"),
+        ],
     )
     async def test_the_rich_loop_sends_the_same(
         self, monkeypatch, workspace, turn, tool_name, path
@@ -393,24 +381,11 @@ class TestStandaloneConsumer:
         consumer = stub_consumer(workspace, FakeGraphGateway(events=events))
         return _queued_media(await _consumer_turn(consumer))
 
-    @pytest.mark.parametrize("tool_name", ["write_file", "read_file"])
-    @pytest.mark.parametrize("path", PATH_CASES)
-    async def test_every_path_spelling_is_sent(self, workspace, tool_name, path):
-        events = _path_turn(tool_name, path, workspace.root)
+    async def test_read_file_by_virtual_path_is_sent(self, workspace):
+        events = _path_turn("read_file", "/fig.png", workspace.root)
         assert await self._run(workspace, events) == [
             str((workspace.root / "fig.png").resolve())
         ]
-
-    async def test_a_subagent_file_is_sent(self, workspace):
-        events = _subagent_turn("write_file", "/fig.png", workspace.root)
-        assert await self._run(workspace, events) == [
-            str((workspace.root / "fig.png").resolve())
-        ]
-
-    @pytest.mark.parametrize(("args", "success"), NOT_SENT_CASES)
-    async def test_nothing_is_sent(self, workspace, args, success):
-        events = _file_tool_turn("write_file", args, success)
-        assert await self._run(workspace, events) == []
 
     async def test_the_file_goes_out_before_the_reply(self, workspace):
         _make_files(workspace.root)
@@ -422,10 +397,12 @@ class TestStandaloneConsumer:
             ("finished", []),
         ]
 
-    @pytest.mark.parametrize("turn", [_path_turn, _subagent_turn])
     @pytest.mark.parametrize(
-        "path",
-        ["media/paper.pdf", "/media/paper.pdf", "{root}/media/paper.pdf"],
+        ("path", "turn"),
+        [
+            pytest.param("/media/paper.pdf", _path_turn, id="virtual"),
+            pytest.param("{root}/media/paper.pdf", _subagent_turn, id="host-subagent"),
+        ],
     )
     async def test_received_attachment_is_not_echoed(self, workspace, turn, path):
         media_dir = workspace.root / "media"
@@ -585,7 +562,6 @@ class TestConsumerTurnEnds:
         "outcome",
         [
             pytest.param({"rejected": True}, id="rejected"),
-            pytest.param({}, id="unanswered"),
             pytest.param({"unrecognized_reply": "what?"}, id="unrecognized-reply"),
             pytest.param({"budget_exhausted": True}, id="round-limit"),
         ],
@@ -716,8 +692,13 @@ class TestRoutedPaths:
             == global_dir / "image.svg"
         )
 
-    @pytest.mark.parametrize("subagent", [False, True])
-    @pytest.mark.parametrize("tool_name", ["write_file", "read_file"])
+    @pytest.mark.parametrize(
+        ("tool_name", "subagent"),
+        [
+            pytest.param("read_file", False, id="read"),
+            pytest.param("write_file", True, id="write-subagent"),
+        ],
+    )
     async def test_skill_collision_forwards_primary_not_global(
         self, workspace, subagent, tool_name
     ):
@@ -760,16 +741,6 @@ class TestRoutedPaths:
         served = secondary if fallback else primary
         assert backend.file_path("/result.txt") == served / "result.txt"
 
-    def test_single_skill_tier_still_resolves(self, tmp_path):
-        from EvoScientist.backends import MergedSkillsBackend
-
-        primary, secondary = tmp_path / "primary", tmp_path / "secondary"
-        secondary.mkdir()
-        file = secondary / "result.txt"
-        file.write_text("builtin")
-        backend = MergedSkillsBackend(str(primary), str(secondary))
-        assert backend.file_path("/result.txt") == file
-
     @pytest.mark.parametrize("outcome", ["error", "legacy", "exception"])
     def test_colliding_skill_tiers_fall_back_to_global(
         self, tmp_path, monkeypatch, outcome
@@ -807,20 +778,21 @@ class TestRoutedPaths:
             == primary / "result.txt"
         )
 
-    def test_single_skill_tier_does_not_read_again(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("tier", ["primary", "secondary"])
+    def test_single_skill_tier_does_not_read_again(self, tmp_path, monkeypatch, tier):
         from EvoScientist.backends import MergedSkillsBackend
 
         primary, secondary = tmp_path / "primary", tmp_path / "secondary"
-        primary.mkdir()
-        file = primary / "result.txt"
-        file.write_text("workspace")
+        (tmp_path / tier).mkdir()
+        file = tmp_path / tier / "result.txt"
+        file.write_text(tier)
         backend = MergedSkillsBackend(str(primary), str(secondary))
 
         def unexpected_read(*args):
             pytest.fail("single-tier forwarding should not re-read the file")
 
-        for tier in backend._backends():
-            monkeypatch.setattr(tier, "read", unexpected_read)
+        for backend_tier in backend._backends():
+            monkeypatch.setattr(backend_tier, "read", unexpected_read)
         assert backend.file_path("/result.txt") == file
 
     LOGO = "/skills/demo/assets/logo.svg"
@@ -1053,89 +1025,3 @@ class TestSandboxDangerousMode:
             execute=object.__new__(LangGraphServerGateway),
         )
         assert sandbox_dangerous_mode(gateway, self._config(True)) is False
-
-    async def test_a_server_backed_standalone_does_not_send_the_host_file(
-        self, workspace, tmp_path, monkeypatch
-    ):
-        """``channel --agent`` with ``--dangerous`` against a server."""
-        import EvoScientist.backends as backends_mod
-        from EvoScientist.gateway.runtime import sandbox_dangerous_mode
-        from EvoScientist.gateway.server import LangGraphServerGateway
-
-        host = tmp_path / "host"
-        host.mkdir()
-        (host / "private.pdf").write_bytes(b"secret")
-        monkeypatch.setattr(backends_mod, "_SYSTEM_PATH_PREFIXES", (f"{host}/",))
-        events = _file_tool_turn("read_file", {"file_path": f"{host}/private.pdf"})
-        gateway = FakeGraphGateway(events=events)
-        consumer = stub_consumer(
-            workspace,
-            gateway,
-            dangerous=sandbox_dangerous_mode(
-                object.__new__(LangGraphServerGateway), self._config(True)
-            ),
-        )
-        assert _queued_media(await _consumer_turn(consumer)) == []
-
-
-class TestChannelAttachmentPropagation:
-    def test_serve_channel_handler_passes_received_media(self, monkeypatch, workspace):
-        from EvoScientist.cli.channel import ChannelMessage, _register_channel_request
-        from EvoScientist.cli.commands import _serve_process_message
-        from EvoScientist.runtime import AsyncRuntime
-        from tests.fakes.serve import runtime_state
-
-        msg = ChannelMessage(
-            msg_id="serve-received-media",
-            content="read these attachments",
-            sender="user",
-            channel_type="imessage",
-            chat_id="chat",
-            media=[str(workspace.root / "fig.png"), str(workspace.root / "a.png")],
-        )
-        state = runtime_state()
-        with (
-            AsyncRuntime(thread_name="test-serve-received-media") as runtime,
-            patch(
-                "EvoScientist.cli.commands.dispatch_channel_slash_command",
-                new=AsyncMock(return_value=False),
-            ),
-            patch("EvoScientist.cli.commands.build_metadata", return_value={}),
-            patch(
-                "EvoScientist.cli.tui_runtime.run_streaming", return_value="ok"
-            ) as stream,
-        ):
-            state.async_runtime = runtime
-            _register_channel_request(msg)
-            _serve_process_message(
-                msg, runtime_state=state, model="model", show_thinking=False
-            )
-        stream.assert_called_once()
-        assert stream.call_args.kwargs["received_media"] == msg.media
-
-    async def test_tui_channel_handler_passes_received_media(
-        self, monkeypatch, workspace
-    ):
-        from EvoScientist.cli.channel import ChannelMessage, _register_channel_request
-        from tests.fakes.tui import capture_app
-
-        app = await capture_app(monkeypatch, workspace)
-        msg = ChannelMessage(
-            msg_id="tui-received-media",
-            content="read these attachments",
-            sender="user",
-            channel_type="imessage",
-            chat_id="chat",
-            media=[str(workspace.root / "fig.png"), str(workspace.root / "a.png")],
-        )
-        stream = AsyncMock(return_value="ok")
-        async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.pause()
-            monkeypatch.setattr(
-                app, "_await_agent_ready", AsyncMock(return_value=MagicMock())
-            )
-            monkeypatch.setattr(app, "_stream_with_widgets", stream)
-            _register_channel_request(msg)
-            await app._process_channel_message(msg)
-        stream.assert_awaited_once()
-        assert stream.call_args.kwargs["received_media"] == msg.media

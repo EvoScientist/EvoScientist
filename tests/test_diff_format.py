@@ -5,10 +5,15 @@ from __future__ import annotations
 import difflib
 from unittest import mock
 
+import pytest
+from rich.console import Console
+from textual.content import Content
+
 from EvoScientist.stream.diff_format import (
     _detect_unicode_support,
     _escape_markup,
     build_edit_diff,
+    diff_text,
     format_diff_rich,
 )
 
@@ -17,9 +22,17 @@ from EvoScientist.stream.diff_format import (
 # ---------------------------------------------------------------------------
 
 
+def _render(markup: str) -> str:
+    console = Console(width=200, color_system=None)
+    with console.capture() as capture:
+        console.print(markup, end="")
+    return capture.get()
+
+
 class TestEscapeMarkup:
-    def test_escapes_brackets(self):
-        assert _escape_markup("[bold]text[/bold]") == r"\[bold\]text\[/bold\]"
+    def test_tags_render_as_text(self):
+        text = "[bold]text[/bold]"
+        assert _render(_escape_markup(text)) == text
 
     def test_plain_text_unchanged(self):
         assert _escape_markup("hello world") == "hello world"
@@ -28,7 +41,26 @@ class TestEscapeMarkup:
         assert _escape_markup("") == ""
 
     def test_nested_brackets(self):
-        assert _escape_markup("a[b[c]]d") == r"a\[b\[c\]\]d"
+        assert _render(_escape_markup("a[b[c]]d")) == "a[b[c]]d"
+
+    def test_index_brackets_show_no_backslash(self):
+        assert (
+            _render(f"[on #152d15]{_escape_markup('x = arr[0]')}[/on #152d15]")
+            == "x = arr[0]"
+        )
+
+    @pytest.mark.parametrize("text", ["end\\", "end\\\\", "end\\\\\\"])
+    def test_trailing_backslash_runs_before_closing_tag(self, text):
+        markup = _escape_markup(text, before_tag=True)
+        assert _render(f"[on #152d15]{markup}[/on #152d15]") == text
+
+    @pytest.mark.parametrize("text", ["end\\", "end\\\\", "end\\\\\\"])
+    def test_trailing_backslash_without_closing_tag(self, text):
+        assert _render(f"{_escape_markup(text)} ===") == text + " ==="
+
+    @pytest.mark.parametrize("text", [r"\[b]", r"a\[1]", r"\\[x]y"])
+    def test_backslash_before_brackets(self, text):
+        assert _render(_escape_markup(text)) == text
 
 
 # ---------------------------------------------------------------------------
@@ -90,29 +122,23 @@ class TestFormatDiffRich:
         assert "[green]+2[/green]" in result
         assert "[red]-1[/red]" in result
 
-    def test_max_lines_truncation(self):
-        old = [f"line{i}" for i in range(50)]
-        new = [f"LINE{i}" for i in range(50)]
-        diff = "\n".join(difflib.unified_diff(old, new, lineterm="", n=0))
-        result = format_diff_rich(diff, max_lines=10)
-        assert "more lines" in result
-
     def test_context_lines_dimmed(self):
         old = ["a", "b", "c"]
         new = ["a", "B", "c"]
         diff = "\n".join(difflib.unified_diff(old, new, lineterm="", n=3))
-        result = format_diff_rich(diff)
-        # Context lines should use dim styling
-        assert "[dim]" in result
+        from EvoScientist.stream import diff_format
 
-    def test_title_header(self):
-        old = ["hello"]
-        new = ["world"]
-        diff = "\n".join(difflib.unified_diff(old, new, lineterm="", n=3))
-        result = format_diff_rich(diff, title="/path/to/file.py")
-        # Title should appear with bold cyan and box-drawing chars
-        assert "file.py" in result
-        assert "[bold cyan]" in result
+        result = format_diff_rich(diff)
+        lines = result.splitlines()
+        context = [line for line in lines if line.endswith(("  a", "  c"))]
+        changed = [line for line in lines if f"{diff_format.GUTTER_BAR}[/" in line]
+        assert len(context) == 2
+        assert len(changed) == 2
+        # The whole gutter of a context line is dim; a changed line's marker is not.
+        assert all(
+            line.startswith(f"[dim]{diff_format.BOX_VERTICAL}") for line in context
+        )
+        assert not any(line.startswith("[dim]") for line in changed)
 
     def test_title_none_omits_header(self):
         old = ["hello"]
@@ -132,13 +158,29 @@ class TestFormatDiffRich:
         non_empty = [ln for ln in lines if ln.strip()]
         assert non_empty[0] == non_empty[-1]  # header == footer
 
-    def test_max_lines_none_unlimited(self):
-        old = [f"line{i}" for i in range(200)]
-        new = [f"LINE{i}" for i in range(200)]
-        diff = "\n".join(difflib.unified_diff(old, new, lineterm="", n=0))
-        result = format_diff_rich(diff, max_lines=None)
-        # Should NOT have truncation marker
-        assert "more lines" not in result
+    def test_removed_dash_comment_line_is_shown_and_counted(self):
+        old = ["SELECT 1;", "-- old note", "SELECT 2;"]
+        new = ["SELECT 1;", "SELECT 2;"]
+        diff = "\n".join(difflib.unified_diff(old, new, "q.sql", "q.sql", lineterm=""))
+        result = format_diff_rich(diff)
+        assert "[red]-1[/red]" in result
+        assert "[on #2d1515]-- old note[/on #2d1515]" in result
+
+    def test_added_plus_plus_line_is_shown_and_counted(self):
+        old = ["i = 0"]
+        new = ["i = 0", "++i;"]
+        diff = "\n".join(difflib.unified_diff(old, new, "a.c", "a.c", lineterm=""))
+        result = format_diff_rich(diff)
+        assert "[green]+1[/green]" in result
+        assert "[on #152d15]++i;[/on #152d15]" in result
+
+    def test_file_headers_are_still_hidden(self):
+        old = ["a"]
+        new = ["b"]
+        diff = "\n".join(difflib.unified_diff(old, new, "x.py", "x.py", lineterm=""))
+        result = format_diff_rich(diff)
+        assert "x.py" not in result
+        assert "[green]+1[/green] [red]-1[/red]" in result
 
 
 # ---------------------------------------------------------------------------
@@ -147,21 +189,34 @@ class TestFormatDiffRich:
 
 
 class TestBuildEditDiff:
-    def test_returns_none_when_equal(self):
-        assert build_edit_diff("/foo.py", "same", "same") is None
+    @pytest.mark.parametrize(
+        ("old", "new", "source_line"),
+        [
+            ("x = arr[1]", "x = arr[0]", "x = arr[0]"),
+            ("x = 1", "x = 1 \\", "x = 1 \\"),
+            ("items = [\n    1,\n]", "items = [\n    2,\n]", "items = ["),
+            ("x = 0", "y = a[1:x:2]", "y = a[1:x:2]"),
+            ('label = ""', 'label = ":smile:"', 'label = ":smile:"'),
+        ],
+    )
+    def test_source_lines_round_trip(self, old, new, source_line):
+        markup = build_edit_diff("/test.py", old, new)
+        assert markup is not None
+        assert source_line in diff_text(markup).plain
+        assert source_line in Content.from_rich_text(diff_text(markup)).plain
 
-    def test_returns_none_when_both_empty(self):
-        assert build_edit_diff("/foo.py", "", "") is None
-
-    def test_returns_formatted_markup_for_valid_diff(self):
-        result = build_edit_diff(
-            "/foo.py",
-            "old line",
-            "new line",
+    def test_tui_conversion_preserves_brackets_and_backslash(self):
+        markup = build_edit_diff(
+            "/test.py", "items = [\n    1,\n]", "items = [\n    2,\\\n]"
         )
-        assert result is not None
-        assert "[green]" in result
-        assert "[red]" in result
+        assert markup is not None
+        content = Content.from_rich_text(diff_text(markup))
+        assert "items = [" in content.plain
+        assert "    2,\\" in content.plain
+
+    @pytest.mark.parametrize("text", ["same", ""])
+    def test_returns_none_when_equal(self, text):
+        assert build_edit_diff("/foo.py", text, text) is None
 
     def test_multiline_diff(self):
         old = "line1\nline2\nline3"
@@ -225,14 +280,16 @@ class TestFormatToolResultCompactEditFile:
             "[OK] Successfully replaced 1 instance(s)",
         )
         # Without tool_args, falls through to normal rendering
-        assert len(result) >= 1
+        assert [e.plain for e in result] == [
+            "  \u2514 [OK] Successfully replaced 1 instance(s)"
+        ]
 
     def test_edit_file_error_shows_error_not_diff(self):
         from EvoScientist.stream.display import format_tool_result_compact
 
         result = format_tool_result_compact(
             "edit_file",
-            "[ERROR] File not found",
+            "Error: File '/foo.py' not found",
             tool_args={
                 "path": "/foo.py",
                 "old_string": "hello",
@@ -240,11 +297,12 @@ class TestFormatToolResultCompactEditFile:
             },
         )
         # Error content should show error, not diff
-        assert len(result) >= 1
+        assert [e.plain for e in result] == ["  \u2514 Error: File '/foo.py' not found"]
+        assert result[0].style == "red dim"
 
     def test_backward_compatible_no_tool_args(self):
         from EvoScientist.stream.display import format_tool_result_compact
 
         # Existing calls without tool_args should still work
         result = format_tool_result_compact("read_file", "[OK] 42 lines")
-        assert len(result) >= 1
+        assert [e.plain for e in result] == ["  \u2514 [OK] 42 lines"]

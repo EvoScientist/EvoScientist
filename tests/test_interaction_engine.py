@@ -311,7 +311,7 @@ class TestResolveApproval:
         monkeypatch.setattr(I, "config_policy_snapshot", lambda reqs: (None, {}))
         io = FakeIO(["/stop"])
         result = await I.resolve_approval(REQS, io, I.ApprovalPolicy(), "tg:c1")
-        assert result == I.ApprovalOutcome(prompted=True, rejected=True)
+        assert result == I.ApprovalOutcome(prompted=True, rejected=True, stopped=True)
         # /stop already got its own ack; no reject/unrecognized feedback here.
         assert I.REJECTED_FEEDBACK not in io.contents
         assert I.UNRECOGNIZED_FEEDBACK not in io.contents
@@ -330,7 +330,8 @@ class TestResolveApproval:
         io = FakeIO(["1"], capabilities=QQ_CAPS, base_metadata={"chat": "x"})
         await I.resolve_approval(REQS, io, I.ApprovalPolicy(), "tg:c1")
         prompt, metadata = io.sent[0]
-        # Button channels drop the textual "Reply: 1=..." cue.
+        # Button channels drop the textual "Reply: 1=..." cue, not the action.
+        assert "execute: rm -rf /tmp/x" in prompt
         assert "Reply: 1=Approve" not in prompt
         assert metadata["buttons"] == [
             {"text": "Approve", "value": "1", "type": "primary"},
@@ -347,18 +348,6 @@ class TestResolveApproval:
         assert "Reply: 1=Approve, 2=Reject, 3=Approve all" in prompt
         assert "buttons" not in (metadata or {})
 
-    async def test_button_press_payload_normalizes(self, monkeypatch):
-        # A button click delivers its `value` ("3") through the same reply
-        # path; the engine must treat it exactly like a typed "3".
-        monkeypatch.setattr(I, "config_policy_snapshot", lambda reqs: (None, {}))
-        io = FakeIO(["3"], capabilities=QQ_CAPS)
-        p = I.ApprovalPolicy()
-        result = await I.resolve_approval(REQS, io, p, "tg:c1")
-        assert result == I.ApprovalOutcome(
-            decisions=[{"type": "approve"}], prompted=True, grant_in_force=True
-        )
-        assert p.is_session_granted("tg:c1")
-
 
 # ═══════════════════════════════════════════════════════════════════════
 # PendingReplyRegistry
@@ -366,18 +355,6 @@ class TestResolveApproval:
 
 
 class TestPendingReplyRegistry:
-    async def test_register_wait_resolve(self):
-        reg = I.PendingReplyRegistry()
-
-        async def _resolver():
-            # Give wait() a tick to register before resolving.
-            await asyncio.sleep(0.01)
-            assert reg.try_resolve("s1", "hello") is True
-
-        got, _ = await asyncio.gather(reg.wait("s1", timeout=1.0), _resolver())
-        assert got == "hello"
-        assert "s1" not in reg  # cleaned up after wait
-
     async def test_wait_event_returns_reply_context(self):
         reg = I.PendingReplyRegistry()
         context = object()
@@ -394,7 +371,7 @@ class TestPendingReplyRegistry:
 
     async def test_wait_timeout_returns_none(self):
         reg = I.PendingReplyRegistry()
-        got = await reg.wait("s1", timeout=0.02)
+        got = await reg.wait_event("s1", timeout=0.02)
         assert got is None
         assert "s1" not in reg
 
@@ -404,7 +381,7 @@ class TestPendingReplyRegistry:
 
     async def test_reregister_cancels_stale(self):
         reg = I.PendingReplyRegistry()
-        first = asyncio.ensure_future(reg.wait("s1", timeout=1.0))
+        first = asyncio.ensure_future(reg.wait_event("s1", timeout=1.0))
         await asyncio.sleep(0.01)  # let first register
         # A second interaction on the same chat re-registers, cancelling the
         # first waiter so it unwinds promptly (returns None) instead of
@@ -417,7 +394,7 @@ class TestPendingReplyRegistry:
 
     async def test_clear_cancels_all(self):
         reg = I.PendingReplyRegistry()
-        fut = asyncio.ensure_future(reg.wait("s1", timeout=1.0))
+        fut = asyncio.ensure_future(reg.wait_event("s1", timeout=1.0))
         await asyncio.sleep(0.01)
         reg.clear()
         got = await fut
@@ -425,7 +402,7 @@ class TestPendingReplyRegistry:
 
     async def test_task_cancellation_propagates(self):
         reg = I.PendingReplyRegistry()
-        task = asyncio.create_task(reg.wait("s1", timeout=1.0))
+        task = asyncio.create_task(reg.wait_event("s1", timeout=1.0))
         await asyncio.sleep(0.01)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

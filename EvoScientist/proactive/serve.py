@@ -807,11 +807,15 @@ class ProactiveServe:
         node is not unique, fall back to ``model`` plus a clear of exactly
         that post-append state.
         """
+        from ..middleware.message_timestamp import CREATED_AT_KEY, created_at_now
+
         message = {
             "type": "ai",
             "content": text,
             "id": proactive_message_id(proactive_id),
             "additional_kwargs": build_proactive_tag(proactive_id),
+            # Written outside the agent, so no hook stamps it.
+            "response_metadata": {CREATED_AT_KEY: created_at_now()},
         }
         topology = self._main_topology()
         if topology.terminal_node is not None:
@@ -856,8 +860,8 @@ def clear_post_append_next(
     That is: the head is still the checkpoint the append wrote, ``next`` is
     the node(s) after ``model``, and nothing is waiting on an interrupt.
     Anything else (a user turn, a real interrupt) is not ours to touch.
-    Stricter than ``_repair_stuck_thread_state``, which clears any non-empty
-    ``next`` without an interrupt.
+    Stricter than ``_repair_stuck_thread_state``, which closes out any thread
+    left with pending tasks and no interrupt.
     """
     from ..gateway.server import _state_interrupts
 

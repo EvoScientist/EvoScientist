@@ -171,6 +171,7 @@ class LocalGraphGateway:
             configurable_extra=request.configurable_extra,
             rubric=request.rubric,
             goal_request=request.goal_request,
+            bg_processes=request.bg_processes,
         )
         try:
             async for event in inner:
@@ -194,6 +195,15 @@ class LocalGraphGateway:
         snapshot = await self.get_state_snapshot(target, thread_id)
         values: GraphStateValues = snapshot.values
         return values
+
+    async def wait_until_idle(
+        self,
+        target: GraphTarget,
+        thread_id: str,
+        *,
+        timeout: float,
+    ) -> bool:
+        return True
 
     async def update_state_values(
         self,

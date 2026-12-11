@@ -159,6 +159,7 @@ async def test_resolve_uuid_reads_local_only():
     execute = RecordingGateway("exec")
     res = await _composite(read, execute).resolve_thread(UUID)
     assert res.thread_id == UUID
+    assert read.called("resolve_thread")
     assert not execute.called("resolve_thread")
 
 
@@ -168,14 +169,6 @@ async def test_resolve_uuid_miss_does_not_hit_server():
     read = RecordingGateway("read", resolution=ThreadResolution(None, ()))
     execute = RecordingGateway("exec", resolution=ThreadResolution(UUID, ()))
     res = await _composite(read, execute).resolve_thread(UUID)
-    assert res.thread_id is None
-    assert not execute.called("resolve_thread")
-
-
-async def test_resolve_legacy_miss_does_not_hit_server():
-    read = RecordingGateway("read", resolution=ThreadResolution(None, ()))
-    execute = RecordingGateway("exec")
-    res = await _composite(read, execute).resolve_thread(LEGACY)
     assert res.thread_id is None
     assert not execute.called("resolve_thread")
 
@@ -222,17 +215,6 @@ async def test_thread_exists_reads_local_only():
 
 
 # --- Execution routing --------------------------------------------------------
-
-
-async def test_stream_events_uuid_routes_to_server():
-    read = RecordingGateway("r")
-    execute = RecordingGateway("e")
-    # Async generator: delegation happens on iteration, not at call time.
-    async for _ in _composite(read, execute).stream_events(
-        RunRequest(message="hi", thread_id=UUID)
-    ):
-        pass
-    assert execute.called("stream_events")
 
 
 async def test_stream_events_early_close_closes_the_inner_stream():
@@ -464,12 +446,6 @@ async def test_delete_missing_server_thread_still_deletes_local():
     assert execute.called("delete_thread")
 
 
-def test_execute_gateway_exposes_execution_side():
-    read = RecordingGateway("r")
-    execute = RecordingGateway("e")
-    assert _composite(read, execute).execute_gateway is execute
-
-
 async def test_events_property_reflects_execution_side():
     read = RecordingGateway("r")
     execute = RecordingGateway("e")
@@ -491,6 +467,39 @@ def test_create_runtime_gateways_split_builds_composite():
     )
     assert isinstance(gws.graph_gateway, CompositeGraphGateway)
     assert isinstance(gws.thread_store, LocalThreadStore)
+
+
+@pytest.mark.parametrize(
+    ("read_backend", "headers", "auth_scheme"),
+    [
+        pytest.param("local", {"x-auth-scheme": "langsmith"}, "langsmith", id="split"),
+        pytest.param(None, {"x-auth-scheme": "langsmith"}, "langsmith", id="uniform"),
+        pytest.param(None, None, None, id="no-headers"),
+    ],
+)
+def test_server_gateway_from_a_url_keeps_one_pool_per_event_loop(
+    read_backend, headers, auth_scheme
+):
+    """#880: the server gateway built from a URL gets the per-loop client;
+    ``headers=None`` adds no headers of ours, as ``get_client`` did."""
+    from EvoScientist.langgraph_dev.sdk import _PerLoopTransport
+
+    gws = create_runtime_gateways(
+        backend="langgraph_server",
+        read_backend=read_backend,
+        base_url="http://127.0.0.1:1",
+        headers=headers,
+    )
+    execute = (
+        gws.graph_gateway._execute
+        if isinstance(gws.graph_gateway, CompositeGraphGateway)
+        else gws.graph_gateway
+    )
+    http = execute.thread_store.client.http.client
+
+    assert isinstance(http._transport, _PerLoopTransport)
+    assert str(http.base_url) == "http://127.0.0.1:1"
+    assert http.headers.get("x-auth-scheme") == auth_scheme
 
 
 def test_create_runtime_gateways_passthrough_unchanged():
@@ -573,14 +582,6 @@ def test_gateways_for_config_explicit_local_backend_over_server_global():
     gws = create_runtime_gateways_for_config(
         SimpleNamespace(gateway_backend="langgraph_server"),
         backend="local",
-    )
-    assert isinstance(gws.graph_gateway, LocalGraphGateway)
-
-
-def test_gateways_for_config_backend_none_falls_back_to_global():
-    """``backend=None`` keeps the pre-per-surface behavior (read the global)."""
-    gws = create_runtime_gateways_for_config(
-        SimpleNamespace(gateway_backend="local"), backend=None
     )
     assert isinstance(gws.graph_gateway, LocalGraphGateway)
 

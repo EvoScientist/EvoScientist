@@ -27,8 +27,8 @@ logger = logging.getLogger(__name__)
 
 # Tools that run shell commands and need manual HITL approval (subject to
 # shell_allow_list). Single source of truth for every interrupt consumer
-# (stream/display.py, channels/interaction.py) — keep aligned with the agent's
-# `interrupt_on` set in EvoScientist.py.
+# (stream/display.py, channels/interaction.py) — keep aligned with
+# `HITL_INTERRUPT_ON` in EvoScientist.py.
 HITL_SHELL_TOOLS = ("execute", "run_in_background")
 
 # Armed non-shell destructive tools must always prompt — no allow-list carve-outs
@@ -214,9 +214,9 @@ class EvoScientistConfig:
     # API Keys
     anthropic_api_key: str = ""
     anthropic_base_url: str = ""
-    anthropic_auth_mode: str = "api_key"  # "api_key" | "oauth"
+    anthropic_auth_mode: Literal["api_key", "oauth"] = "api_key"
     openai_api_key: str = ""
-    openai_auth_mode: str = "api_key"  # "api_key" | "oauth"
+    openai_auth_mode: Literal["api_key", "oauth"] = "api_key"
     nvidia_api_key: str = ""
     google_api_key: str = ""
     minimax_api_key: str = ""
@@ -1397,6 +1397,18 @@ CLIENT_ONLY_FIELDS = frozenset(
 def is_client_only(field: str) -> bool:
     """Whether config field *field* never reaches the langgraph dev server."""
     return field in CLIENT_ONLY_FIELDS or field.startswith(CLIENT_ONLY_PREFIXES)
+
+
+# Read anew at every AutoSkills submission and run, and the save itself
+# reconciles each project's cron, so the server needs no restart for them.
+LIVE_FIELDS: frozenset[str] = frozenset(
+    {
+        "memory_skill_synthesis_enabled",
+        "memory_skill_synthesis_mode",
+        "memory_skill_synthesis_cadence",
+        "memory_skill_synthesis_time",
+    }
+)
 
 
 # What a project ``.env`` may set: settings that change only how the EvoSci

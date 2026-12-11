@@ -30,11 +30,11 @@ from .patches import (
     _patch_anthropic_structured_output,
     _patch_anthropic_thinking_binding,
     _patch_openai_compat_content,
-    _patch_openai_responses_whole_tool_args,
     _patch_openrouter_structured_output,
 )
 from .registry import (
     _ANTHROPIC_ROUTED_PROVIDERS,
+    _CUSTOM_ENDPOINT_PROVIDERS,
     _MODEL_ENTRIES,
     _OPENAI_ROUTED_PROVIDERS,
     _THINKING_CAPABLE_PROVIDERS,
@@ -331,22 +331,6 @@ def _apply_openrouter_anthropic_prompt_cache(
     kwargs.setdefault("model_kwargs", {})["cache_control"] = {"type": "ephemeral"}
 
 
-def _enable_openrouter_429_retry(chat_model: Any) -> None:
-    """Add 429 to the OpenRouter SDK's retryable status codes (default ["5XX"]).
-
-    Upstream rate limits ("temporarily rate-limited upstream", whose
-    Retry-After the SDK backoff already honors) otherwise fail the run outright.
-    """
-    sdk_config = getattr(getattr(chat_model, "client", None), "sdk_configuration", None)
-    retry_config: Any = getattr(sdk_config, "retry_config", None)
-    # Skip the UNSET sentinel (max_retries=0) and explicit caller overrides.
-    if not hasattr(retry_config, "status_codes_override"):
-        return
-    if retry_config.status_codes_override:
-        return
-    retry_config.status_codes_override = ["429", "5XX"]
-
-
 # Claude models from before adaptive thinking (4.6). A closed set, so any newer id,
 # including one langchain-anthropic has no profile for yet, counts as current.
 _PRE_ADAPTIVE_CLAUDE = re.compile(
@@ -496,10 +480,15 @@ def get_chat_model(
                 break
     # Routers keep to their own entries: another provider's id may name an
     # older or different model there.
+    #
+    # A custom endpoint serves the ids it is asked for, so a name given with
+    # one is sent as written: the global registry fallback would rewrite it
+    # into another provider's id, which such an endpoint does not serve.
     if (
         model_id is None
         and model in MODELS
         and provider not in ("openrouter", "requesty")
+        and provider not in _CUSTOM_ENDPOINT_PROVIDERS
     ):
         model_id, default_provider = MODELS[model]
         provider = provider or default_provider
@@ -609,6 +598,10 @@ def get_chat_model(
         api_key = os.environ.get("OPENROUTER_API_KEY", "")
         if api_key:
             kwargs["api_key"] = api_key
+        # In ms. Without it the openrouter SDK falls back to httpx's 5 s read
+        # timeout, so a reasoning model that goes quiet for longer fails the call.
+        if "timeout" not in kwargs and "request_timeout" not in kwargs:
+            kwargs["timeout"] = 600_000
         # Reasoning via `effort` + `summary: "auto"` so a readable reasoning
         # summary is returned for display; langchain-openrouter drops the
         # ephemeral `rs_` ids before replaying encrypted reasoning items.
@@ -764,7 +757,6 @@ def get_chat_model(
     elif _chatgpt_signin:
         from .chatgpt_oauth import build_model
 
-        _patch_openai_responses_whole_tool_args()
         chat_model = build_model(model_id, **kwargs)
     else:
         chat_model = init_chat_model(model=model_id, model_provider=provider, **kwargs)
@@ -786,9 +778,6 @@ def get_chat_model(
         # Anthropic-routed providers accept media in tool results natively;
         # only OpenAI-compatible providers need tool-media hoisting.
         _patch_openai_compat_content(chat_model)
-
-    if provider == "openrouter":
-        _enable_openrouter_429_retry(chat_model)
 
     if provider == "anthropic":
         _patch_anthropic_strip_foreign_reasoning()

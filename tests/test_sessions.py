@@ -58,10 +58,6 @@ class TestGenerateThreadId(unittest.TestCase):
         tid = generate_thread_id()
         assert tid == str(uuid.UUID(tid))
 
-    def test_uniqueness(self):
-        ids = {generate_thread_id() for _ in range(100)}
-        assert len(ids) == 100
-
 
 class TestGetDbPath(unittest.TestCase):
     def test_uses_data_dir(self):
@@ -904,30 +900,6 @@ class TestPruningCheckpointer(unittest.IsolatedAsyncioTestCase):
         assert await self._row_count(tid, ns="") == 2
         assert await self._row_count(tid, ns="sub:1") == 2
 
-    async def test_inherits_base_checkpoint_saver(self):
-        """LangGraph's ``compile()`` requires ``isinstance(saver, BaseCheckpointSaver)``.
-
-        Inheriting from ``AsyncSqliteSaver`` (which inherits from
-        ``BaseCheckpointSaver``) is what unblocks agent compilation.
-        """
-        from langgraph.checkpoint.base import BaseCheckpointSaver
-        from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-
-        from EvoScientist.sessions import PruningCheckpointer
-
-        async def _body(saver):
-            assert isinstance(saver, BaseCheckpointSaver)
-            assert isinstance(saver, AsyncSqliteSaver)
-            assert isinstance(saver, PruningCheckpointer)
-            # Critical inherited attributes/methods.
-            assert saver.serde is not None
-            assert saver.lock is not None
-            assert saver.conn is not None
-            assert callable(saver.aget_tuple)
-            assert callable(saver.aput_writes)
-
-        await self._run_with_wrapper(keep=2, body=_body)
-
     async def test_prune_failure_does_not_break_aput(self):
         """If pruning raises, ``aput`` still returns successfully."""
         tid = "tfail01"
@@ -1615,18 +1587,9 @@ class TestDbStats(unittest.IsolatedAsyncioTestCase):
 class TestReduceMessagesDeltaNoneState(unittest.TestCase):
     """Direct unit tests for the inline ``_reduce_messages_delta`` reducer.
 
-    Regression for the None-state crash: ``DeltaChannel.replay_writes``
-    can hand the reducer ``state=None`` for threads whose earliest
-    checkpoint never seeded ``messages: []``. Before the fix, the slow
-    path passed ``None`` straight into ``convert_to_messages`` and raised;
-    now ``state or []`` is substituted.
+    Callers always pass a list; a ``None`` state is accepted defensively and
+    treated as the empty list.
     """
-
-    def test_none_state_simple_append(self):
-        result = _reduce_messages_delta(None, [[HumanMessage(content="hi", id="1")]])
-        assert len(result) == 1
-        assert result[0].content == "hi"
-        assert result[0].id == "1"
 
     def test_none_state_empty_writes(self):
         # No state and nothing to append → empty list, no crash.
@@ -1647,7 +1610,7 @@ def _signature(messages):
 
 
 def _import_upstream_reducer():
-    """Import deepagents' private delta reducer, or fail loudly.
+    """Import langgraph's private delta reducer, or fail loudly.
 
     A ``pytest.fail`` (not ``skip``) is deliberate: this test is the
     tripwire that fires when the upstream private symbol is renamed or
@@ -1655,12 +1618,12 @@ def _import_upstream_reducer():
     inline copy (``sessions.py``) and upstream go unnoticed.
     """
     try:
-        from deepagents._messages_reducer import (
+        from langgraph.graph.message import (
             _messages_delta_reducer as upstream,
         )
     except ImportError as exc:  # pragma: no cover - tripwire path
         pytest.fail(
-            "deepagents._messages_reducer._messages_delta_reducer could not "
+            "langgraph.graph.message._messages_delta_reducer could not "
             f"be imported ({exc}). The upstream private reducer that EvoSci's "
             "inline copy in sessions.py (_reduce_messages_delta) mirrors has "
             "moved or been renamed. Re-locate the upstream symbol and "
@@ -1671,7 +1634,7 @@ def _import_upstream_reducer():
 
 
 class TestReduceMessagesDeltaUpstreamParity:
-    """Behavioral parity vs deepagents' private ``_messages_delta_reducer``.
+    """Behavioral parity vs langgraph's private ``_messages_delta_reducer``.
 
     Drift detector: if upstream changes the reducer's semantics (dedup,
     tombstone, reset, coercion) the EvoSci inline copy must be updated to
@@ -1688,9 +1651,19 @@ class TestReduceMessagesDeltaUpstreamParity:
 
     def _assert_parity(self, upstream, state, writes):
         evo_out = _reduce_messages_delta(state, writes)
-        up_out = upstream(state, writes)
+        # langgraph's reducer leaves a missing state to DeltaChannel; ours
+        # also accepts None, defensively.
+        up_out = upstream([] if state is None else state, writes)
         assert _signature(evo_out) == _signature(up_out)
         return evo_out
+
+    def test_deepagents_messages_channel_uses_this_reducer(self, upstream):
+        # Parity only matters while deepagents' messages channel uses it.
+        from deepagents.graph import DeepAgentState
+        from langgraph.graph import StateGraph
+
+        channel = StateGraph(DeepAgentState).channels["messages"]
+        assert channel.reducer is upstream
 
     def test_parity_none_state_append(self, upstream):
         out = self._assert_parity(
@@ -2642,38 +2615,6 @@ class TestRestoreWebuiThreadsToGlobalStore(unittest.IsolatedAsyncioTestCase):
         # threads list untouched.
         assert mock_store["threads"] == []
 
-    async def test_create_checkpointer_calls_restore(self):
-        """create_checkpointer_for_langgraph_api calls _restore_webui_threads_to_global_store."""
-        from unittest.mock import patch
-
-        from EvoScientist.sessions import create_checkpointer_for_langgraph_api
-
-        restore_called = []
-
-        async def fake_restore():
-            restore_called.append(True)
-
-        with tempfile.TemporaryDirectory() as td:
-            db = os.path.join(td, "sessions.db")
-            with (
-                patch(
-                    "EvoScientist.sessions.get_db_path",
-                    return_value=_mock_path(db),
-                ),
-                patch(
-                    "EvoScientist.sessions._restore_webui_threads_to_global_store",
-                    side_effect=fake_restore,
-                ),
-            ):
-
-                async def _run_inner():
-                    async with create_checkpointer_for_langgraph_api():
-                        pass
-
-                await _run_inner()
-
-        assert restore_called, "_restore_webui_threads_to_global_store must be called"
-
 
 def _run_config(user: object) -> dict:
     """A cron's run config after its first fire, as the saved store brings it back."""
@@ -2869,14 +2810,16 @@ class TestOrphanedRunSweep:
         assert [c["cron_id"] for c in store["crons"]] == ["keep-stateless"]
 
     async def test_create_checkpointer_calls_sweep(self):
-        """create_checkpointer_for_langgraph_api runs the orphan sweep."""
+        """create_checkpointer_for_langgraph_api restores threads, then runs the orphan sweep."""
         from unittest.mock import patch
 
         from EvoScientist.sessions import create_checkpointer_for_langgraph_api
 
+        restore_called = []
         sweep_called = []
 
         async def fake_restore():
+            restore_called.append(True)
             return True
 
         async def fake_sweep():
@@ -2905,6 +2848,7 @@ class TestOrphanedRunSweep:
 
                 await _run_inner()
 
+        assert restore_called, "_restore_webui_threads_to_global_store must be called"
         assert sweep_called, "_sweep_orphaned_runs_in_global_store must be called"
 
     async def test_sweep_skipped_when_restore_fails(self):

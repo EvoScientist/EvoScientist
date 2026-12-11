@@ -505,7 +505,7 @@ class PendingReplyRegistry:
     """Route "the next message from this chat" into a waiting coroutine.
 
     One instance per process (the consumer owns one on its loop; the CLI
-    bridge owns one on the bus loop).  ``register`` / ``wait`` are used by
+    bridge owns one on the bus loop).  ``wait_event`` is used by
     an :class:`InteractionIO` adapter to block for a reply; the inbound
     interception point calls ``try_resolve`` to hand a message to that
     waiter instead of enqueuing it as a fresh turn.
@@ -545,14 +545,6 @@ class PendingReplyRegistry:
     def discard(self, session_key: str) -> None:
         """Drop any pending waiter for *session_key* (idempotent)."""
         self._pending.pop(session_key, None)
-
-    async def wait(self, session_key: str, timeout: float) -> str | None:
-        """Register, await a reply for *timeout* seconds, then clean up.
-
-        Returns the reply text, or ``None`` on timeout / cancellation.
-        """
-        reply = await self.wait_event(session_key, timeout)
-        return reply.content if reply is not None else None
 
     async def wait_event(self, session_key: str, timeout: float) -> PendingReply | None:
         """Register, await a reply event, then clean up.
@@ -682,7 +674,10 @@ class ApprovalOutcome:
     session holds a grant once this outcome is returned, which the reply that
     grants does too. ``rejected`` is True when a human replied and did not
     approve, a stop included; a decline without it (timeout, a prompt that
-    could not be sent) was left unanswered.
+    could not be sent) was left unanswered. ``stopped`` is True when that
+    reply was ``/stop``: the consumer then ends the turn without resuming
+    anything, approvals it already holds included (the TUI's channel bridge
+    cancels the turn's stream on ``/stop`` instead).
     """
 
     decisions: list[dict] | None = None
@@ -694,6 +689,7 @@ class ApprovalOutcome:
     session_granted: bool = False
     grant_in_force: bool = False
     rejected: bool = False
+    stopped: bool = False
 
 
 async def resolve_approval(
@@ -747,7 +743,7 @@ async def resolve_approval(
         return ApprovalOutcome(prompted=True)
 
     if is_stop_command(reply):
-        return ApprovalOutcome(prompted=True, rejected=True)
+        return ApprovalOutcome(prompted=True, rejected=True, stopped=True)
 
     decision = parse_approval_reply(reply)
     if decision == "auto":
