@@ -1412,7 +1412,7 @@ class TestSetupImessage:
         assert result is True
 
     def test_not_macos(self):
-        """macOS never offers an install: off macOS setup reports why and stops.
+        """Off macOS no install is offered: setup reports why and stops.
 
         The final ``else`` behaves identically, so this cannot catch the macOS
         branch being deleted -- only it being routed into the install path.

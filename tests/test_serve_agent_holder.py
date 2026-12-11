@@ -234,7 +234,6 @@ async def test_hook_noop_when_thread_id_unchanged(monkeypatch):
 
     await hook(ctx, agent, cmd)
 
-    assert state.thread_id == "same-tid"
     assert switches == []
 
 

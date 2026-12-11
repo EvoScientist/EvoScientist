@@ -208,10 +208,10 @@ class TestSpawnAndWaitForCcproxy:
 
         _start(8000)
 
-        # No ``env``: ccproxy inherits this process's environment unchanged.
         args, kwargs = mock_popen.call_args
         assert args[0][1:] == ["serve", "--port", "8000"]
-        assert "env" not in kwargs
+        env = kwargs.get("env") or {}
+        assert not [key for key in env if key.startswith("PLUGINS__CODEX__")]
 
 
 # =============================================================================

@@ -9,6 +9,8 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from EvoScientist.backends import CustomSandboxBackend
 from EvoScientist.cancellation import current_cancel_event
 from EvoScientist.runtime import AsyncRuntime
@@ -308,12 +310,32 @@ def test_run_streaming_ignores_other_scope_cancel():
 
 
 # ---------------------------------------------------------------------------
-# 3. pending HITL/ask_user branches short-circuit when stop is requested
+# 3. pending approval/ask_user branches short-circuit when stop is requested
 # ---------------------------------------------------------------------------
 
 
-def test_run_streaming_pending_interrupt_short_circuits_on_cancel(monkeypatch):
-    """A stop that lands while the stream parks on approval skips the prompt."""
+@pytest.mark.parametrize(
+    ("pending", "value", "prompt_kw", "closed_as"),
+    [
+        (
+            "pending_interrupt",
+            {"action_requests": [{"name": "execute", "args": {"command": "echo hi"}}]},
+            "hitl_prompt_fn",
+            ["rejected"],
+        ),
+        (
+            "pending_ask_user",
+            {"type": "ask_user", "questions": [{"question": "Which dataset?"}]},
+            "ask_user_prompt_fn",
+            None,
+        ),
+    ],
+    ids=["approval", "ask_user"],
+)
+def test_run_streaming_pending_interrupt_short_circuits_on_cancel(
+    monkeypatch, pending, value, prompt_kw, closed_as
+):
+    """A stop that lands while the stream parks on a pause skips its prompt."""
     import EvoScientist.backends as backends_mod
 
     closed: list[str] = []
@@ -323,23 +345,16 @@ def test_run_streaming_pending_interrupt_short_circuits_on_cancel(monkeypatch):
 
     monkeypatch.setattr(backends_mod, "close_parked_checkpoint", _close)
 
-    async def _stream_stopped_at_approval(_request):
+    async def _stream_stopped_at_the_pause(_request):
         display_mod.request_stream_cancel("scope:hitl")
         if False:
             yield {}
 
     state = display_mod.StreamState()
     state.response_text = "Partial answer"
-    state.pending_interrupt = {
-        "action_requests": [{"name": "execute", "args": {"command": "echo hi"}}]
-    }
+    setattr(state, pending, value)
 
-    prompt_called = False
-
-    def _prompt(_requests):
-        nonlocal prompt_called
-        prompt_called = True
-        return None
+    prompted = []
 
     result = display_mod._run_streaming(
         agent=MagicMock(),
@@ -347,12 +362,13 @@ def test_run_streaming_pending_interrupt_short_circuits_on_cancel(monkeypatch):
         thread_id="t1",
         show_thinking=False,
         interactive=True,
-        hitl_prompt_fn=_prompt,
         cancel_scope="scope:hitl",
         _state=state,
-        gateway=FakeGraphGateway(stream=_stream_stopped_at_approval),
+        gateway=FakeGraphGateway(stream=_stream_stopped_at_the_pause),
+        **{prompt_kw: lambda *_args: prompted.append(_args)},
     )
 
     assert result == "Partial answer\n[Stopped.]"
-    assert prompt_called is False
-    assert closed == ["rejected"]
+    assert prompted == []
+    if closed_as is not None:  # only a stopped approval is closed here
+        assert closed == closed_as
