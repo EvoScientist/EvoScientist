@@ -450,19 +450,26 @@ def _kill_unseen_members(popen: subprocess.Popen) -> bool:
 
     A process that forks a successor and exits is never in a pid snapshot, but a
     group signal reaches it; zombies ignore the signal, an empty group raises ESRCH.
-    EPERM: the group still has members, none of which we may signal.
+    EPERM: the group still has members, none of which we may signal. macOS also
+    answers EPERM while a member just killed is still exiting, so it counts only
+    once it outlasts ``_KILL_GRACE_SECONDS``.
     """
     if os.name == "nt":
         return True
-    if popen.returncode is not None and psutil.pid_exists(popen.pid):
-        return True  # the shell's pid was reused, so our group has ended
-    try:
-        os.killpg(popen.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    except PermissionError:
-        return False
-    return True
+    deadline = time.monotonic() + _KILL_GRACE_SECONDS
+    while True:
+        if popen.returncode is not None and psutil.pid_exists(popen.pid):
+            return True  # the shell's pid was reused, so our group has ended
+        try:
+            os.killpg(popen.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            if time.monotonic() < deadline:
+                time.sleep(0.1)
+                continue
+            return False
+        return True
 
 
 def _wait_until_stopped(proc: BgProcess) -> bool:
@@ -483,9 +490,10 @@ def stop(process_id: str) -> str:
     """Terminate ``process_id`` and its process group.
 
     SIGTERM, then SIGKILL after ``_KILL_GRACE_SECONDS``, then up to the same time
-    again for the exit, so a stop takes at most about twice the grace period. A
-    running job is stopped as a whole group, ``nohup ... &`` children included; when
-    members remain that it may not signal, the answer says so instead of "Stopped".
+    again for the exit, so a stop takes at most about twice the grace period (three
+    times when its final SIGKILL is refused). A running job is stopped as a whole
+    group, ``nohup ... &`` children included; when members remain that it may not
+    signal, the answer says so instead of "Stopped".
     A job that already finished is not signalled: processes of its group that are
     still running (a command left behind with ``nohup ... &``) are named instead.
     """

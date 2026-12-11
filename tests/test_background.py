@@ -289,6 +289,8 @@ def test_stop_kills_running_process(
         assert bg.terminal_status(record) == "interrupted"
     if fast:
         assert elapsed < 3.0
+    else:
+        assert elapsed >= bg._KILL_GRACE_SECONDS
     assert not survivor_alive
 
 
@@ -332,6 +334,32 @@ def test_stop_kills_a_command_no_scan_sees(
     else:
         assert "Stopped" in out
         assert _wait_until(lambda: not _alive(survivor))
+
+
+@_posix_only
+def test_stop_answers_stopped_while_the_killed_command_is_exiting(
+    tmp_path, monkeypatch, command_pid
+):
+    monkeypatch.setattr(bg, "_KILL_GRACE_SECONDS", 0.2)
+    pid = bg.launch(_pid_writing_cmd(command_pid.path), str(tmp_path))
+    survivor = command_pid()
+    group = bg._PROCESSES[pid].popen.pid
+    killpg = os.killpg
+    refusals = [errno.EPERM]
+
+    def refused_while_the_command_exits(pgid, sig):
+        if (
+            pgid == group
+            and sig == signal.SIGKILL
+            and not _alive(survivor)
+            and refusals
+        ):
+            raise PermissionError(refusals.pop(), "Operation not permitted")
+        killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", refused_while_the_command_exits)
+    assert "Stopped" in bg.stop(pid)
+    assert not _alive(survivor)
 
 
 @pytest.mark.parametrize(
