@@ -554,10 +554,10 @@ def add_mcp_server(
     if expose_to:
         entry["expose_to"] = expose_to
 
+    _ensure_node_for_stdio({name: entry})
     user_cfg = _load_user_config()
     user_cfg[name] = entry
     _save_user_config(user_cfg)
-    _ensure_node_for_stdio(user_cfg)
     return entry
 
 
@@ -597,9 +597,12 @@ def edit_mcp_server(name: str, **fields: Any) -> dict[str, Any]:
     if transport in _URL_TRANSPORTS and not entry.get("url"):
         raise ValueError(f"{transport} transport requires a url")
 
+    _ensure_node_for_stdio({name: entry})
+    user_cfg = _load_user_config()
+    if name not in user_cfg:
+        raise KeyError(f"MCP server {name!r} not found in user config")
     user_cfg[name] = entry
     _save_user_config(user_cfg)
-    _ensure_node_for_stdio(user_cfg)
     return entry
 
 
@@ -1029,8 +1032,7 @@ def _ensure_node_for_stdio(config: dict[str, Any]) -> None:
     missing = [
         name
         for name, server in config.items()
-        if isinstance(server, dict)
-        and server.get("transport") == "stdio"
+        if server.get("transport") == "stdio"
         and (command := str(server.get("command", "")))
         and not os.path.isabs(command)
         # A path with a folder part (node_modules/.bin/npx) is not looked up

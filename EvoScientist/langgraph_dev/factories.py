@@ -173,8 +173,8 @@ class GraphCache:
         built before the break keep their tools, builds made against the broken
         file bind the empty config and are cached under its digest, and fixing
         the file changes the digest so the next access rebuilds. A parseable
-        list or scalar counts as broken because ``load_mcp_config`` reads it as
-        no servers. Called under ``self._lock``.
+        list or scalar counts as broken too: the file as a whole cannot be
+        read. Called under ``self._lock``.
         """
         import hashlib
 

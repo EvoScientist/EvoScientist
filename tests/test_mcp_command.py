@@ -174,6 +174,45 @@ class TestMCPCommandDispatch:
         assert len(threads) == 1
         assert threads[0] is not threading.current_thread()
 
+    @pytest.mark.parametrize(
+        "args", [["install", "fs"], ["install"]], ids=["by-name", "browse"]
+    )
+    async def test_install_writes_off_the_event_loop(self, args):
+        from unittest.mock import AsyncMock
+
+        from EvoScientist.commands.implementation.mcp import MCPCommand
+
+        entry = MagicMock()
+        entry.name = "fs"
+        threads = []
+        ui_threads = set()
+
+        def install_mcp_server(entry, *, print_fn):
+            threads.append(threading.current_thread())
+            print_fn(f"  Requires {entry.name}_KEY", "yellow")
+            return True
+
+        ctx, ui = _ctx()
+        ui.flush = AsyncMock()
+        ui.wait_for_mcp_browse = AsyncMock(return_value=[entry])
+        ui.append_system.side_effect = lambda *_a, **_k: ui_threads.add(
+            threading.current_thread()
+        )
+        with (
+            patch(
+                "EvoScientist.mcp.registry.fetch_marketplace_index",
+                return_value=[entry],
+            ),
+            patch("EvoScientist.mcp.registry.get_installed_names", return_value=set()),
+            patch("EvoScientist.mcp.registry.install_mcp_server", install_mcp_server),
+        ):
+            await MCPCommand().execute(ctx, args)
+        assert len(threads) == 1
+        assert threads[0] is not threading.current_thread()
+        assert ui_threads == {threading.current_thread()}
+        texts = [c.args[0] for c in ui.append_system.call_args_list]
+        assert texts[1] == "  Requires fs_KEY"
+
 
 class TestSkippedEntry:
     """An mcp.yaml entry the loader skips stays visible, with the reason."""
