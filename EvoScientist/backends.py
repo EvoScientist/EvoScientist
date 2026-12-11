@@ -754,10 +754,8 @@ async def close_parked_checkpoint(
 
     if wait_seconds is None:
         wait_seconds = PAUSE_CLOSE_WAIT_SECONDS
-    if (
-        on_busy is not None
-        and wait_seconds
-        and not await gateway.wait_until_idle(target, thread_id, timeout=0)
+    if on_busy is not None and not await gateway.wait_until_idle(
+        target, thread_id, timeout=0
     ):
         await on_busy()
     if not await gateway.wait_until_idle(target, thread_id, timeout=wait_seconds):

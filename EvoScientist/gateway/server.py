@@ -1422,10 +1422,11 @@ class LangGraphServerGateway:
                 ):
                     raise TimeoutError
         except TimeoutError:
-            # The next message closes what is left once the thread is idle.
+            # A run past the runtime's cancel window keeps going.
             logger.warning(
-                "Stopping thread %s took more than %g s; its pause, if any, is "
-                "closed by the next message",
+                "Stopping thread %s took more than %g s; its runs may still be "
+                "going, and its pause, if any, is closed by the next message "
+                "once the thread is idle",
                 thread_id,
                 _CANCEL_SECONDS,
             )

@@ -2108,9 +2108,9 @@ def run_textual_interactive(
                 next message that finds the thread idle closes it.
                 A decline waits for the other tasks of the step; a stop during
                 that wait (Ctrl+C) cancels them. A channel turn waits only the
-                short time: neither a chat's ``/stop`` nor Ctrl+C ends its
-                wait, so it is told without the stop hint; a ``/stop`` made
-                during it cancels them when the wait gives up.
+                short time: a chat's ``/stop`` does not end its wait, so the
+                chat is told without the stop hint; a ``/stop`` made during it
+                cancels them when the wait gives up.
                 """
                 from ..backends import (
                     REJECT_WAIT_GAVE_UP_NOTICE,
@@ -2134,14 +2134,7 @@ def run_textual_interactive(
                         _ch_mod.publish_to_channel_origin(_tid, chat_notice)
 
                 async def _show_wait_notice() -> None:
-                    # A channel turn runs on its chat's stop scope, out of
-                    # Ctrl+C's reach: no stop hint on the console either.
-                    _tell_wait(
-                        REJECT_WAIT_NOTICE_NO_STOP
-                        if _channel_turn
-                        else REJECT_WAIT_NOTICE,
-                        REJECT_WAIT_NOTICE_NO_STOP,
-                    )
+                    _tell_wait(REJECT_WAIT_NOTICE, REJECT_WAIT_NOTICE_NO_STOP)
 
                 try:
                     await close_parked_checkpoint(
@@ -2149,8 +2142,8 @@ def run_textual_interactive(
                         _target,
                         _tid,
                         reason=reason,
-                        # A channel turn holds the app's message loop, where
-                        # nothing can stop the wait: it keeps the short one.
+                        # A channel turn holds the app, and its chat's /stop
+                        # acts only when the wait ends: it keeps the short one.
                         wait_seconds=(
                             0
                             if stopped
@@ -2161,9 +2154,9 @@ def run_textual_interactive(
                         on_busy=_show_wait_notice if declined else None,
                     )
                 except asyncio.CancelledError:
-                    # Only this turn's stop (Ctrl+C sets the foreground turn's
-                    # default scope) cancels the other tasks; on quit the pause
-                    # is left for the next message.
+                    # Only this turn's stop (Ctrl+C sets the scope of the turn
+                    # it cancels) cancels the other tasks; on quit the pause is
+                    # left for the next message.
                     if declined and is_stream_cancel_requested(cancel_scope):
                         await stop_thread_runs(graph_gateway, _target, _tid)
                     raise

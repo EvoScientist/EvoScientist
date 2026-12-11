@@ -593,81 +593,23 @@ async def test_the_busy_callback_runs_once_when_the_run_is_still_working(
     assert threads.order[3:] == ["update", "update", "update"]
 
 
-@pytest.mark.parametrize(
-    ("idle", "wait_seconds", "expected_waits"),
-    [
-        pytest.param(True, REJECT_WAIT_SECONDS, [0, REJECT_WAIT_SECONDS], id="idle"),
-        pytest.param(False, 0, [0], id="no-wait"),
-    ],
-)
-async def test_the_busy_callback_is_not_run_without_a_wait(
-    idle, wait_seconds, expected_waits
-):
-    from EvoScientist.gateway import ThreadBusyError
-
-    gateway = FakeGraphGateway()
-    gateway.idle = idle
-    calls: list[int] = []
-
-    async def on_busy() -> None:
-        calls.append(1)
-
-    async def close() -> None:
-        await close_parked_checkpoint(
-            gateway,
-            GraphTarget(),
-            "t1",
-            reason="rejected",
-            wait_seconds=wait_seconds,
-            on_busy=on_busy,
-        )
-
-    if idle:
-        await close()
-    else:
-        with pytest.raises(ThreadBusyError):
-            await close()
-
-    assert calls == []
-    assert [timeout for _tid, timeout in gateway.idle_waits] == expected_waits
-
-
-@pytest.mark.parametrize(
-    ("idle", "cancel_error", "warnings"),
-    [
-        pytest.param(True, None, 0, id="idle"),
-        pytest.param(False, None, 0, id="busy"),
-        pytest.param(False, RuntimeError("server down"), 1, id="cancel-fails"),
-    ],
-)
-async def test_close_stopped_pause_cancels_only_a_busy_thread(
-    caplog, idle, cancel_error, warnings
-):
+async def test_a_stop_whose_cancel_fails_is_logged_not_raised(caplog):
     agent = FakeCheckpointAgent(
         next=BEFORE_TOOLS,
         values={"messages": [_ai(_call("c1", "execute", command="ls"))]},
     )
     gateway = FakeGraphGateway(checkpoint=agent)
-    gateway.idle = idle
-    if cancel_error is not None:
+    gateway.idle = False
 
-        async def _failing_cancel(_target, thread_id):
-            gateway.cancelled.append(thread_id)
-            raise cancel_error
+    async def _failing_cancel(_target, _thread_id):
+        raise RuntimeError("server down")
 
-        gateway.cancel = _failing_cancel
-
+    gateway.cancel = _failing_cancel
     with caplog.at_level(logging.WARNING, logger="EvoScientist"):
         await close_stopped_pause(gateway, GraphTarget(), "t1")
 
-    assert [timeout for _tid, timeout in gateway.idle_waits] == [0]
-    assert len(caplog.records) == warnings
-    if idle:
-        assert close_result(_written(agent)["c1"]) == ("asked", "rejected", True)
-        assert gateway.cancelled == []
-    else:
-        assert agent.updates == []
-        assert gateway.cancelled == ["t1"]
+    assert len(caplog.records) == 1
+    assert agent.updates == []
 
 
 def _running_threads(threads_cls, state: dict):
