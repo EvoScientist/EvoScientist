@@ -21,7 +21,7 @@ from EvoScientist.channels.bus.message_bus import MessageBus
 from EvoScientist.channels.channel_manager import ChannelManager
 from EvoScientist.cli import channel as channel_mod
 from EvoScientist.cli.channel import ChannelMessage
-from tests.fakes.common import BusLoopThread, QueueFakeChannel
+from tests.fakes.common import BusLoopThread, QueueFakeChannel, no_config_rule
 
 
 def _reset_channel_state():
@@ -174,9 +174,7 @@ class TestBridgeTimeouts:
     def test_hitl_outer_timeout_covers_the_wait_and_sends(
         self, outer_timeout, monkeypatch
     ):
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
+        no_config_rule(monkeypatch)
 
         channel_mod.channel_hitl_prompt([{"name": "execute"}], _bridge_msg())
 
@@ -236,9 +234,7 @@ class TestHitlPromptBridge:
     @pytest.mark.parametrize("prompt", ["approval", "question"])
     @pytest.mark.parametrize("when", ["before", "while sending", "before the answer"])
     def test_a_stopped_prompt_leaves_no_wait(self, monkeypatch, prompt, when):
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
+        no_config_rule(monkeypatch)
         sent = []
 
         class _Bus:
@@ -285,9 +281,7 @@ class TestHitlPromptBridge:
         assert not channel_mod._approval_policy.is_session_granted("fake:chat1")
 
     def test_no_bus_loop_rejects(self, monkeypatch):
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
+        no_config_rule(monkeypatch)
         monkeypatch.setattr(channel_mod, "_bus_loop", None)
         msg = ChannelMessage(
             msg_id="m1",
@@ -303,9 +297,7 @@ class TestHitlPromptBridge:
 
     def test_an_engine_that_fails_is_not_a_rejection(self, monkeypatch):
         """Nobody refused when the prompt itself broke."""
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
+        no_config_rule(monkeypatch)
 
         async def _broken(*_args, **_kwargs):
             raise RuntimeError("send failed")
@@ -326,9 +318,7 @@ class TestHitlPromptBridge:
         assert outcome.rejected is False
 
     def test_session_grant_approves_when_bus_loop_down(self, monkeypatch):
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
+        no_config_rule(monkeypatch)
         monkeypatch.setattr(channel_mod, "_bus_loop", None)
         msg = ChannelMessage(
             msg_id="m1",
@@ -350,7 +340,7 @@ class TestHitlPromptBridge:
         monkeypatch.setattr(
             interaction_mod,
             "config_policy_snapshot",
-            lambda reqs: ([{"type": "approve"}], {}),
+            lambda reqs, _settings=None: ([{"type": "approve"}], {}),
         )
         monkeypatch.setattr(channel_mod, "_bus_loop", None)
         msg = ChannelMessage(
@@ -383,9 +373,7 @@ class TestHitlPromptBridge:
         assert channel_mod.channel_session_granted(_msg("chat2")) is False
 
     def test_reject_round_trip(self, monkeypatch):
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
+        no_config_rule(monkeypatch)
         with BusLoopThread() as loop:
             monkeypatch.setattr(channel_mod, "_bus_loop", loop)
             monkeypatch.setattr(channel_mod, "_manager", None)
@@ -413,9 +401,7 @@ class TestHitlPromptBridge:
         the serve-mode consumer refeeds; see
         TestConsumerUnrecognizedRefeed in tests/test_interaction_engine.py.
         """
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
+        no_config_rule(monkeypatch)
         with BusLoopThread() as loop:
             monkeypatch.setattr(channel_mod, "_bus_loop", loop)
             monkeypatch.setattr(channel_mod, "_manager", None)
@@ -454,9 +440,7 @@ class TestHitlPromptBridge:
         assert channel_mod._message_queue.empty()
 
     def test_approve_all_grants_channel_session(self, monkeypatch):
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
+        no_config_rule(monkeypatch)
         with BusLoopThread() as loop:
             monkeypatch.setattr(channel_mod, "_bus_loop", loop)
             monkeypatch.setattr(channel_mod, "_manager", None)
