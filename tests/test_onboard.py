@@ -8,15 +8,7 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 
 from EvoScientist.config import EvoScientistConfig
-from EvoScientist.config.onboard.validators import (
-    ChoiceValidator,
-    IntegerValidator,
-)
-from EvoScientist.config.onboard.wizard import (
-    STEPS,
-    _skills_workspace,
-    render_progress,
-)
+from EvoScientist.config.onboard.wizard import _skills_workspace
 from EvoScientist.paths import Workspace
 
 
@@ -46,7 +38,7 @@ def _patch_all_questionary(mock_q):
 
 
 # =============================================================================
-# Test STEPS and WIZARD_STYLE constants
+# Test constants
 # =============================================================================
 
 
@@ -196,139 +188,8 @@ class TestOAuthModeReconcile:
 
 
 # =============================================================================
-# Test render_progress
-# =============================================================================
-
-
-class TestRenderProgress:
-    def test_renders_completed_steps(self):
-        """Test that completed steps are marked differently."""
-        panel = render_progress(current_step=2, completed={0, 1})
-        lines = [line for line in panel.renderable.plain.split("\n") if line != "│"]
-        markers = [line[0] for line in lines]
-        done, current, pending = markers[0], markers[2], markers[3]
-        assert markers[:3] == [done, done, current]
-        assert set(markers[3:]) == {pending}
-        assert len({done, current, pending}) == 3
-        assert [line[1:].strip() for line in lines] == list(STEPS)
-
-    def test_panel_has_title(self):
-        """Test that the panel has the expected title."""
-        panel = render_progress(current_step=0, completed=set())
-        assert "EvoScientist Setup" in str(panel.title)
-
-
-# =============================================================================
 # Test Validators
 # =============================================================================
-
-
-class TestIntegerValidator:
-    def test_accepts_valid_integer(self):
-        """Test that valid integers are accepted."""
-        validator = IntegerValidator(min_value=1, max_value=10)
-
-        class Doc:
-            text = "5"
-
-        # Should not raise
-        validator.validate(Doc())
-
-    def test_accepts_empty_for_default(self):
-        """Test that empty string is accepted for using default."""
-        validator = IntegerValidator(min_value=1, max_value=10)
-
-        class Doc:
-            text = ""
-
-        # Should not raise
-        validator.validate(Doc())
-
-    def test_rejects_non_integer(self):
-        """Test that non-integers are rejected."""
-        from prompt_toolkit.validation import ValidationError
-
-        validator = IntegerValidator(min_value=1, max_value=10)
-
-        class Doc:
-            text = "abc"
-
-        with pytest.raises(ValidationError) as exc_info:
-            validator.validate(Doc())
-        assert "valid integer" in str(exc_info.value.message)
-
-    def test_rejects_below_min(self):
-        """Test that values below min are rejected."""
-        from prompt_toolkit.validation import ValidationError
-
-        validator = IntegerValidator(min_value=5, max_value=10)
-
-        class Doc:
-            text = "3"
-
-        with pytest.raises(ValidationError) as exc_info:
-            validator.validate(Doc())
-        assert "between" in str(exc_info.value.message)
-
-    def test_rejects_above_max(self):
-        """Test that values above max are rejected."""
-        from prompt_toolkit.validation import ValidationError
-
-        validator = IntegerValidator(min_value=1, max_value=5)
-
-        class Doc:
-            text = "10"
-
-        with pytest.raises(ValidationError) as exc_info:
-            validator.validate(Doc())
-        assert "between" in str(exc_info.value.message)
-
-
-class TestChoiceValidator:
-    def test_accepts_case_insensitive(self):
-        """Test that choices are case-insensitive."""
-        validator = ChoiceValidator(choices=["Apple", "Banana"])
-
-        class Doc:
-            text = "APPLE"
-
-        # Should not raise
-        validator.validate(Doc())
-
-    def test_accepts_empty_when_allowed(self):
-        """Test that empty is accepted when allow_empty=True."""
-        validator = ChoiceValidator(choices=["a", "b"], allow_empty=True)
-
-        class Doc:
-            text = ""
-
-        # Should not raise
-        validator.validate(Doc())
-
-    def test_rejects_empty_when_not_allowed(self):
-        """Test that empty is rejected when allow_empty=False."""
-        from prompt_toolkit.validation import ValidationError
-
-        validator = ChoiceValidator(choices=["a", "b"], allow_empty=False)
-
-        class Doc:
-            text = ""
-
-        with pytest.raises(ValidationError):
-            validator.validate(Doc())
-
-    def test_rejects_invalid_choice(self):
-        """Test that invalid choices are rejected."""
-        from prompt_toolkit.validation import ValidationError
-
-        validator = ChoiceValidator(choices=["a", "b"])
-
-        class Doc:
-            text = "c"
-
-        with pytest.raises(ValidationError) as exc_info:
-            validator.validate(Doc())
-        assert "one of" in str(exc_info.value.message)
 
 
 class TestValidateAtlasCloudKey:
@@ -2636,6 +2497,25 @@ class TestCheckLatexComponents:
                 "tlmgr": False,
             }
 
+    def test_found_component_needs_a_working_version(self):
+        """A command on PATH counts only if its own ``--version`` exits 0 in time."""
+        from EvoScientist.config.onboard.helpers import _check_latex_components
+
+        def version(args, **kwargs):
+            if args[0] == "/bin/pdflatex":
+                raise subprocess.TimeoutExpired(args, 10)
+            return Mock(returncode=1 if args[0] == "/bin/latexmk" else 0)
+
+        with (
+            patch("EvoScientist.config.onboard.helpers.shutil") as mock_sh,
+            patch("EvoScientist.config.onboard.helpers.subprocess") as mock_sp,
+        ):
+            mock_sh.which.side_effect = lambda cmd: f"/bin/{cmd}"
+            mock_sp.TimeoutExpired = subprocess.TimeoutExpired
+            mock_sp.run.side_effect = version
+            result = _check_latex_components()
+        assert result == {"pdflatex": False, "latexmk": False, "tlmgr": True}
+
 
 class TestAutoInstallLatexmk:
     """Tests for _auto_install_latexmk()."""
@@ -2690,67 +2570,6 @@ class TestAutoInstallLatexmk:
                 "Failed" in str(c) for c in mock_con.print.call_args_list
             )
             assert warn_printed
-
-
-class TestCheckTinytex:
-    """Tests for _check_tinytex()."""
-
-    def test_found_pdflatex(self):
-        """pdflatex found and working → True."""
-        from EvoScientist.config.onboard.helpers import _check_tinytex
-
-        with (
-            patch("EvoScientist.config.onboard.helpers.shutil") as mock_sh,
-            patch("EvoScientist.config.onboard.helpers.subprocess") as mock_sp,
-        ):
-            mock_sh.which.return_value = "/usr/local/bin/pdflatex"
-            mock_sp.TimeoutExpired = subprocess.TimeoutExpired
-            mock_sp.run.return_value = Mock(returncode=0)
-            assert _check_tinytex() is True
-
-    def test_tlmgr_only_not_enough(self):
-        """pdflatex missing but tlmgr found → False (pdflatex is required)."""
-        from EvoScientist.config.onboard.helpers import _check_tinytex
-
-        with (
-            patch("EvoScientist.config.onboard.helpers.shutil") as mock_sh,
-            patch("EvoScientist.config.onboard.helpers.subprocess") as mock_sp,
-        ):
-            mock_sh.which.side_effect = lambda cmd: (
-                "/usr/local/bin/tlmgr" if cmd == "tlmgr" else None
-            )
-            mock_sp.TimeoutExpired = subprocess.TimeoutExpired
-            mock_sp.run.return_value = Mock(returncode=0)
-            assert _check_tinytex() is False
-
-    def test_version_timeout(self):
-        """Command found but --version times out → False."""
-        from EvoScientist.config.onboard.helpers import _check_tinytex
-
-        with (
-            patch("EvoScientist.config.onboard.helpers.shutil") as mock_sh,
-            patch("EvoScientist.config.onboard.helpers.subprocess") as mock_sp,
-        ):
-            mock_sh.which.return_value = "/usr/local/bin/pdflatex"
-            mock_sp.TimeoutExpired = subprocess.TimeoutExpired
-            mock_sp.run.side_effect = subprocess.TimeoutExpired("pdflatex", 10)
-            assert _check_tinytex() is False
-
-    def test_version_nonzero(self):
-        """Command found but --version returns nonzero → False."""
-        from EvoScientist.config.onboard.helpers import _check_tinytex
-
-        with (
-            patch("EvoScientist.config.onboard.helpers.shutil") as mock_sh,
-            patch("EvoScientist.config.onboard.helpers.subprocess") as mock_sp,
-        ):
-            mock_sp.TimeoutExpired = subprocess.TimeoutExpired
-            mock_sp.run.return_value = Mock(returncode=1)
-            # pdflatex fails, tlmgr not found
-            mock_sh.which.side_effect = lambda cmd: (
-                "/usr/local/bin/pdflatex" if cmd == "pdflatex" else None
-            )
-            assert _check_tinytex() is False
 
 
 class TestDetectTinytexInstallMethod:

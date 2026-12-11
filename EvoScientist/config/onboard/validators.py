@@ -1,6 +1,5 @@
 """Input validators for the onboarding wizard.
 
-- IntegerValidator / ChoiceValidator: prompt_toolkit Validators
 - validate_*_key: per-provider API key validators (live HTTP probes) that
   return ``(is_valid, message)``. The checks live in
   :mod:`EvoScientist.config.provider_keys`; these wrap them for the wizard.
@@ -10,47 +9,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from prompt_toolkit.validation import ValidationError, Validator
-
 from .. import provider_keys
 from ..provider_keys import KeyCheck
-
-
-class IntegerValidator(Validator):
-    """Validates that input is a positive integer."""
-
-    def __init__(self, min_value: int = 1, max_value: int = 100):
-        self.min_value = min_value
-        self.max_value = max_value
-
-    def validate(self, document) -> None:
-        text = document.text.strip()
-        if not text:
-            return  # Allow empty for default
-        try:
-            value = int(text)
-            if value < self.min_value or value > self.max_value:
-                raise ValidationError(
-                    message=f"Must be between {self.min_value} and {self.max_value}"
-                )
-        except ValueError as e:
-            raise ValidationError(message="Must be a valid integer") from e
-
-
-class ChoiceValidator(Validator):
-    """Validates that input is one of the allowed choices."""
-
-    def __init__(self, choices: list[str], allow_empty: bool = True):
-        self.choices = choices
-        self.allow_empty = allow_empty
-
-    def validate(self, document) -> None:
-        text = document.text.strip().lower()
-        if not text and self.allow_empty:
-            return
-        if text not in [c.lower() for c in self.choices]:
-            raise ValidationError(message=f"Must be one of: {', '.join(self.choices)}")
-
 
 # =============================================================================
 # API Key Validation

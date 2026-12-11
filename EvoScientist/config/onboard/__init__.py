@@ -3,8 +3,7 @@
 The wizard's only package-level public entry point is :func:`run_onboard`.
 Everything else lives in submodules — import directly from them:
 
-- :mod:`EvoScientist.config.onboard.wizard` — orchestrator, ``run_onboard``,
-  ``STEPS``, ``render_progress``
+- :mod:`EvoScientist.config.onboard.wizard` — orchestrator, ``run_onboard``
 - :mod:`EvoScientist.config.onboard.steps` — per-step functions
 - :mod:`EvoScientist.config.onboard.channels` — channel selection + setup
 - :mod:`EvoScientist.config.onboard.helpers` — API-key prompt, ccproxy,
