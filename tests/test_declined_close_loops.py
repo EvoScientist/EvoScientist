@@ -6,6 +6,7 @@ import asyncio
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -594,6 +595,33 @@ class TestConsumerClosesAtADecline:
             assert agent.next == ()
         else:
             assert _written(agent) == []
+
+    @pytest.mark.parametrize(
+        ("declined", "parked_at", "closes"),
+        [
+            pytest.param("a" * 32, SimpleNamespace(id="a" * 32), True, id="same"),
+            # The sender's other chat closed it and its run parked anew.
+            pytest.param("a" * 32, SimpleNamespace(id="b" * 32), False, id="moved-on"),
+            # The server gateway's snapshot keeps the SDK's dicts.
+            pytest.param("a" * 32, {"id": "b" * 32}, False, id="moved-on-server"),
+            # No LangGraph id to match: no guard.
+            pytest.param("default", SimpleNamespace(id="b" * 32), True, id="pseudo-id"),
+        ],
+    )
+    async def test_a_declined_close_closes_only_the_declined_pause(
+        self, tmp_path, declined, parked_at, closes
+    ):
+        async def _stream(_request):
+            yield {**interrupt_event(1), "interrupt_id": declined}
+
+        agent = _parked_agent()
+        agent.interrupts = (parked_at,)
+        await self._decline(tmp_path, agent, "2", stream=_stream)
+        if closes:
+            assert _closed(agent) == [REJECTED]
+        else:
+            assert _written(agent) == []
+            assert agent.next == BEFORE_TOOLS
 
     async def test_the_next_message_waits_for_a_declined_close(
         self, tmp_path, monkeypatch

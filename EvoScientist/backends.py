@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Collection, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PureWindowsPath
@@ -714,6 +714,7 @@ async def close_parked_checkpoint(
     reason: ParkedCloseReason,
     wait_seconds: float | None = None,
     on_busy: Callable[[], Awaitable[None]] | None = None,
+    interrupt_ids: Collection[str] | None = None,
 ) -> None:
     """End a parked HITL/ask_user turn without another model step.
 
@@ -729,10 +730,15 @@ async def close_parked_checkpoint(
     left closed with every call answered, and raises ``ThreadBusyError``
     when the paused run is still working after *wait_seconds* (by default
     ``PAUSE_CLOSE_WAIT_SECONDS``). *on_busy* is awaited once before the
-    wait when the run is still working.
+    wait when the run is still working. With *interrupt_ids*, a thread
+    parked at none of them has moved on to another pause, which is left open.
     """
     from .gateway.types import ThreadBusyError
-    from .stream.events import _GatewayCheckpointOps, _recover_interrupted_graph_state
+    from .stream.events import (
+        _GatewayCheckpointOps,
+        _recover_interrupted_graph_state,
+        _snapshot_interrupt_ids,
+    )
 
     if wait_seconds is None:
         wait_seconds = PAUSE_CLOSE_WAIT_SECONDS
@@ -750,9 +756,34 @@ async def close_parked_checkpoint(
         if wait_seconds:
             logging.getLogger(__name__).warning(message)
         raise ThreadBusyError(message)
+    ops = _GatewayCheckpointOps(gateway, target, thread_id)
+    config = {"configurable": {"thread_id": thread_id}}
+    snapshot = None
+    if interrupt_ids is not None:
+        try:
+            snapshot = await ops.aget_state(config)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Could not read the state of thread %s; its declined pause "
+                "was left open",
+                thread_id,
+                exc_info=True,
+            )
+            raise
+        pending = _snapshot_interrupt_ids(snapshot)
+        if pending and pending.isdisjoint(interrupt_ids):
+            logging.getLogger(__name__).info(
+                "Thread %s is parked at another pause (%s); the declined pause "
+                "(%s) is no longer pending, so it is left open",
+                thread_id,
+                ", ".join(sorted(pending)),
+                ", ".join(sorted(interrupt_ids)),
+            )
+            return
     ok = await _recover_interrupted_graph_state(
-        _GatewayCheckpointOps(gateway, target, thread_id),
-        {"configurable": {"thread_id": thread_id}},
+        ops,
+        config,
+        snapshot=snapshot,
         close_interrupts=True,
         close_reason=reason,
     )
