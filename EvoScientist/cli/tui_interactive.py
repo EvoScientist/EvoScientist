@@ -4222,12 +4222,9 @@ def run_textual_interactive(
                             self._drain_queue()
 
         async def _render_history(self, thread_id_value: str) -> None:
-            """Render conversation history from a saved thread.
-
-            Restores human messages and AI responses (with Markdown and
-            thinking panels). Tool calls and other intermediate steps are
-            skipped — they are difficult to faithfully reproduce from
-            checkpoint data.
+            """Render conversation history from a saved thread, as a live
+            turn shows it: messages, thinking panels and tool calls with
+            their results. Sub-agent work inside a ``task`` is not stored.
             """
             messages = await self._runtime_gateways.graph_gateway.get_thread_messages(
                 thread_id_value
@@ -4235,22 +4232,32 @@ def run_textual_interactive(
             if not messages:
                 return
 
-            from ..message_meta import harness_label
+            from ..stream.replay import history_events
 
             HISTORY_WINDOW = 50
+            TOOLS_PER_TURN = 10
+            # Older turns show a line for their calls and no thinking: each
+            # widget costs layout.
+            FULL_TURNS = 5
             container = self.query_one("#chat", VerticalScroll)
 
-            # Only human and ai messages; skip tool/system/other
-            display = [
-                m for m in messages if getattr(m, "type", None) in ("human", "ai")
+            events = await asyncio.to_thread(history_events, messages)
+            # The window counts user and assistant messages and summaries; the
+            # thinking and tool calls between them come along.
+            shown = [
+                i
+                for i, event in enumerate(events)
+                if event["type"] in ("user_message", "summarization", "text")
             ]
-
-            if len(display) > HISTORY_WINDOW:
-                skipped = len(display) - HISTORY_WINDOW
-                display = display[-HISTORY_WINDOW:]
+            if len(shown) > HISTORY_WINDOW:
+                start = shown[-HISTORY_WINDOW]
+                while start > 0 and events[start - 1]["type"] == "thinking":
+                    start -= 1
+                events = events[start:]
                 await container.mount(
                     SystemMessage(
-                        f"── ... {skipped} earlier messages ──", msg_style="dim"
+                        f"── ... {len(shown) - HISTORY_WINDOW} earlier messages ──",
+                        msg_style="dim",
                     )
                 )
             else:
@@ -4258,52 +4265,88 @@ def run_textual_interactive(
                     SystemMessage("── Conversation history ──", msg_style="dim")
                 )
 
-            for message in display:
-                msg_type = getattr(message, "type", None)
-                content = getattr(message, "content", "") or ""
+            # One of the last FULL_TURNS turns shows its last TOOLS_PER_TURN
+            # calls, an older one none; a line stands in for the rest, at the
+            # first of them.
+            turns: list[list[int]] = [[]]
+            turn_starts = [0]
+            for i, event in enumerate(events):
+                # A harness label (a pinned skill, rubric feedback) is no turn.
+                if event["type"] == "summarization" or (
+                    event["type"] == "user_message" and not event.get("label")
+                ):
+                    turns.append([])
+                    turn_starts.append(i)
+                elif event["type"] == "tool_call":
+                    turns[-1].append(i)
+            recent_start = turn_starts[max(0, len(turns) - FULL_TURNS)]
+            hidden: set[int] = set()
+            hidden_lines: dict[int, str] = {}
+            for n, calls in enumerate(turns):
+                kept = TOOLS_PER_TURN if n >= len(turns) - FULL_TURNS else 0
+                extra = calls[: max(0, len(calls) - kept)]
+                if extra:
+                    hidden.update(extra)
+                    which = "earlier tool calls" if kept else "tool calls"
+                    hidden_lines[extra[0]] = f"  ... {len(extra)} {which}"
 
-                if msg_type == "human":
-                    label = harness_label(message)
-                    if label is not None:
-                        await container.mount(SystemMessage(label, msg_style="dim"))
-                        continue
-                    if isinstance(content, list):
-                        parts = [
-                            block.get("text", "")
-                            for block in content
-                            if isinstance(block, dict) and block.get("type") == "text"
-                        ]
-                        content = " ".join(parts) if parts else ""
-                    content = content.strip()
-                    if content:
-                        await container.mount(UserMessage(content))
-
-                elif msg_type == "ai":
-                    # Extract thinking and text blocks from content list
-                    thinking_text = ""
-                    text_content = ""
-                    if isinstance(content, list):
-                        for block in content:
-                            if not isinstance(block, dict):
-                                continue
-                            if block.get("type") == "thinking":
-                                thinking_text += block.get("thinking", "")
-                            elif block.get("type") == "text":
-                                text_content += block.get("text", "")
-                    else:
-                        text_content = content or ""
-                    text_content = text_content.strip()
-
-                    # Render thinking as collapsed panel (click to expand)
-                    if thinking_text.strip() and show_thinking:
-                        w = ThinkingWidget(show_thinking=True)
-                        await container.mount(w)
-                        w.append_text(thinking_text)
-                        w.finalize()
-
-                    # Render AI response with full Markdown
-                    if text_content:
-                        await container.mount(AssistantMessage(text_content))
+            tool_widgets: dict[str, ToolCallWidget] = {}
+            with self.app.batch_update():
+                for i, event in enumerate(events):
+                    event_type = event["type"]
+                    if event_type == "user_message":
+                        if event.get("label"):
+                            await container.mount(
+                                SystemMessage(event["label"], msg_style="dim")
+                            )
+                        else:
+                            await container.mount(UserMessage(event["content"]))
+                    elif event_type == "thinking":
+                        if show_thinking and i >= recent_start:
+                            w = ThinkingWidget(show_thinking=True)
+                            await container.mount(w)
+                            w.append_text(event["content"])
+                            w.finalize()
+                    elif event_type == "summarization":
+                        sw = SummarizationWidget()
+                        await container.mount(sw)
+                        sw.append_text(event["content"])
+                        sw.finalize()
+                    elif event_type == "text":
+                        await container.mount(
+                            AssistantMessage(event["content"].strip())
+                        )
+                    elif event_type == "tool_call":
+                        if i in hidden_lines:
+                            await container.mount(
+                                SystemMessage(hidden_lines[i], msg_style="dim")
+                            )
+                        # Some providers number call ids per message, so an id
+                        # can come back; the earlier call got no result.
+                        earlier = tool_widgets.pop(event["id"], None)
+                        if earlier is not None:
+                            earlier.set_interrupted()
+                        if i in hidden:
+                            continue
+                        tw = ToolCallWidget(event["name"], event["args"], event["id"])
+                        await container.mount(tw)
+                        tool_widgets[event["id"]] = tw
+                    elif event_type == "tool_result":
+                        tw = tool_widgets.pop(event["id"], None)
+                        if tw is None:
+                            continue
+                        ended = event.get("ended")
+                        if ended == "rejected":
+                            tw.set_rejected()
+                        elif ended == "interrupted":
+                            tw.set_interrupted()
+                        elif event["success"]:
+                            tw.set_success(event["content"])
+                        else:
+                            tw.set_error(event["content"])
+            # Calls with no result recorded.
+            for tw in tool_widgets.values():
+                tw.set_interrupted()
 
             await container.mount(
                 SystemMessage("── End of history ──", msg_style="dim")

@@ -1,4 +1,4 @@
-"""Helpers for harness-added user-side messages and ``/skill-name`` input.
+"""Helpers for harness-added messages and ``/skill-name`` input.
 
 Kept import-light: sessions, the gateway, memory and middleware use it.
 """
@@ -12,6 +12,8 @@ from typing import Any
 PINNED_SKILL_SOURCE = "pinned_skill"
 RUBRIC_GRADER_SOURCE = "rubric_grader"
 RUBRIC_FEEDBACK_LABEL = "rubric: revision requested"
+# Tags a result ``abandoned_tool_messages`` wrote when a turn closed at a pause.
+TURN_CLOSED_SOURCE = "turn_closed"
 
 # Agent Skills spec: lowercase letters, digits and single hyphens, 1-64 chars.
 _SKILL_SLASH = re.compile(r"/([a-z0-9]+(?:-[a-z0-9]+)*)")
