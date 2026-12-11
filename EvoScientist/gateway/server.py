@@ -2183,9 +2183,10 @@ class LangGraphServerGateway:
                     value_messages_disabled = True
                 if start_messages is not None:
                     processor.mark_messages_seen(start_messages)
-                # The new connection replays earlier runs first. Its
-                # events are held until the turn knows it can end with
-                # a result, so the notice is never followed by a loss.
+                # The new connection replays earlier runs first. Hold
+                # its events until the turn can end with a result or an
+                # unavailable-reply error; only the recovered-turn notice
+                # waits for a result, so it is never followed by a loss.
                 accepting_run = False
                 # Past the cap a long history makes the read-back hit the cap
                 # too: a short budget still reads back a short replay (a busy
@@ -2218,9 +2219,9 @@ class LangGraphServerGateway:
                         # With an unusable baseline, an empty completion cannot
                         # be distinguished from a value-only reply we had to
                         # skip, so this path deliberately reports it as
-                        # unavailable. Release held rollback events first so the
-                        # frontend discards failed live text; the live loop
-                        # already marked this finished run as ended.
+                        # unavailable. Release all held read-back events first so
+                        # the frontend can discard failed live text; the live
+                        # loop already marked this finished run as ended.
                         for turn_event in released(recovered):
                             yield turn_event
                         raise RuntimeError(unshown_error) from stream_error
@@ -2287,8 +2288,9 @@ class LangGraphServerGateway:
                         _is_interrupt_event(e) for _, held in recovered for e in held
                     )
                 ):
-                    # Release held rollback events before the error so the
-                    # frontend discards failed live text on this path too.
+                    # Release all held read-back events before the error so a
+                    # cut-short replay shows what it already recovered, and
+                    # the frontend can discard failed live text.
                     for turn_event in released(recovered):
                         yield turn_event
                     raise RuntimeError(
