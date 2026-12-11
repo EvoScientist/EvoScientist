@@ -373,9 +373,13 @@ class FakeGraphGateway(GraphGateway):
         self.process_status_error = process_status_error
         self.process_status_calls: list[str] = []
         self.checkpoint = checkpoint
-        # What ``wait_until_idle`` answers, and its calls.
+        # What ``wait_until_idle`` answers, and its calls. ``busy_until_waited``:
+        # busy when looked at (``timeout=0``), idle at the end of any wait.
         self.idle = True
+        self.busy_until_waited = False
         self.idle_waits: list[tuple[str, float]] = []
+        # The threads ``cancel`` was called for.
+        self.cancelled: list[str] = []
         self.requests: list[RunRequest] = []
         self.clone_calls: list[
             tuple[str, dict[str, Any] | None, GraphTarget | None]
@@ -525,7 +529,12 @@ class FakeGraphGateway(GraphGateway):
         timeout: float,
     ) -> bool:
         self.idle_waits.append((thread_id, timeout))
+        if self.busy_until_waited:
+            return timeout > 0
         return self.idle
+
+    async def cancel(self, target: GraphTarget, thread_id: str) -> None:
+        self.cancelled.append(thread_id)
 
     async def get_run_status(
         self,

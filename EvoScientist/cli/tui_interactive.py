@@ -2104,20 +2104,76 @@ def run_textual_interactive(
                 """Close the pause the turn ends at; mark what still runs rejected.
 
                 A stopped turn does not wait for a paused run that is still
-                busy; the next message that finds the thread idle closes it.
+                busy: this turn's stop cancels its runs, while on quit the
+                next message that finds the thread idle closes it.
+                A decline waits for the other tasks of the step; a stop during
+                that wait (Ctrl+C) cancels them. A channel turn waits only the
+                short time: a chat's ``/stop`` does not end its wait, so the
+                chat is told without the stop hint; a ``/stop`` made during it
+                cancels them when the wait gives up.
                 """
-                from ..backends import close_parked_checkpoint
+                from ..backends import (
+                    REJECT_WAIT_GAVE_UP_NOTICE,
+                    REJECT_WAIT_NOTICE,
+                    REJECT_WAIT_NOTICE_NO_STOP,
+                    REJECT_WAIT_SECONDS,
+                    close_parked_checkpoint,
+                    stop_thread_runs,
+                )
 
                 _tid = thread_id_override or self._conversation_tid
+                _target = GraphTarget(local_graph=agent, **self._dirs.metadata())
+                declined = reason == "rejected" and not stopped
+                _channel_turn = (
+                    channel_hitl_fn is not None or channel_ask_user_fn is not None
+                )
+
+                def _tell_wait(notice: str, chat_notice: str) -> None:
+                    self._append_system(notice, style="yellow")
+                    if _channel_turn:
+                        _ch_mod.publish_to_channel_origin(_tid, chat_notice)
+
+                async def _show_wait_notice() -> None:
+                    _tell_wait(REJECT_WAIT_NOTICE, REJECT_WAIT_NOTICE_NO_STOP)
+
                 try:
                     await close_parked_checkpoint(
                         graph_gateway,
-                        GraphTarget(local_graph=agent, **self._dirs.metadata()),
+                        _target,
                         _tid,
                         reason=reason,
-                        wait_seconds=0 if stopped else None,
+                        # A channel turn holds the app, and its chat's /stop
+                        # acts only when the wait ends: it keeps the short one.
+                        wait_seconds=(
+                            0
+                            if stopped
+                            else REJECT_WAIT_SECONDS
+                            if declined and not _channel_turn
+                            else None
+                        ),
+                        on_busy=_show_wait_notice if declined else None,
                     )
-                except Exception:
+                except asyncio.CancelledError:
+                    # Only this turn's stop (Ctrl+C sets the scope of the turn
+                    # it cancels) cancels the other tasks; on quit the pause is
+                    # left for the next message.
+                    if declined and is_stream_cancel_requested(cancel_scope):
+                        await stop_thread_runs(graph_gateway, _target, _tid)
+                    raise
+                except Exception as exc:
+                    busy = isinstance(exc, ThreadBusyError)
+                    # Read at the failure, not from *stopped*: quit sets no
+                    # stop, and a chat's /stop may land after the close began.
+                    if (
+                        busy
+                        and reason == "rejected"
+                        and is_stream_cancel_requested(cancel_scope)
+                    ):
+                        await stop_thread_runs(graph_gateway, _target, _tid)
+                    elif declined and busy:
+                        _tell_wait(
+                            REJECT_WAIT_GAVE_UP_NOTICE, REJECT_WAIT_GAVE_UP_NOTICE
+                        )
                     # The close has logged why; the turn ends either way.
                     _channel_logger.debug(
                         "Parked HITL checkpoint close failed on thread %s",

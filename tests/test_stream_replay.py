@@ -189,7 +189,7 @@ def _result(content: str, **kwargs) -> dict:
     return history_events(messages)[-1]
 
 
-@pytest.mark.parametrize("reason", ["rejected", "unanswered", "round_limit"])
+@pytest.mark.parametrize("reason", ["rejected", "unanswered", "round_limit", "stopped"])
 @pytest.mark.parametrize(
     ("parked_before_tools", "ended"),
     [
