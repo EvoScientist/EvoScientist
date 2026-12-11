@@ -69,6 +69,37 @@ class TestWeChatChannelInit:
         result = await channel.send(msg)
         assert result is False
 
+    async def test_send_skips_text_that_strips_to_nothing(self):
+        from EvoScientist.channels.base import OutboundMessage
+
+        channel = WeChatChannel(WeChatMPConfig(), backend="wechatmp")
+        channel._http_client = MagicMock()
+        channel._access_token = "token"
+        channel._token_expires = float("inf")
+        channel._post_api = AsyncMock()  # type: ignore[method-assign]
+
+        for content in ("```python\n```", "```python\nprint(1)\n```"):
+            msg = OutboundMessage(channel="wechat", chat_id="openid", content=content)
+            assert await channel.send(msg) is True
+        channel._post_api.assert_awaited_once()
+        assert channel._post_api.await_args.args[1]["text"]["content"] == "print(1)"
+
+    async def test_send_media_skips_caption_that_strips_to_nothing(self):
+        channel = WeChatChannel(WeChatMPConfig(), backend="wechatmp")
+        channel._http_client = MagicMock()
+        channel._access_token = "token"
+        channel._token_expires = float("inf")
+        channel._upload_media = AsyncMock(return_value="media")  # type: ignore[method-assign]
+        channel._post_api = AsyncMock()  # type: ignore[method-assign]
+
+        assert await channel.send_media("openid", "a.png", "```python\n```") is True
+        channel._post_api.assert_awaited_once()
+
+        channel._post_api.reset_mock()
+        assert await channel.send_media("openid", "a.png", "**look**") is True
+        assert channel._post_api.await_count == 2
+        assert channel._post_api.await_args.args[1]["text"]["content"] == "look"
+
 
 # ── Markdown stripping tests ──────────────────────────────────────
 
@@ -96,8 +127,33 @@ class TestStripMarkdown:
         result = _strip_markdown(text)
         assert (result.strip() if strip else result) == expected
 
-    def test_strip_markdown_keeps_code_block_body(self):
-        assert "print('hi')" in _strip_markdown("```python\nprint('hi')\n```")
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            pytest.param("Run:\n```sh\nls\n```  \nok", "Run:\nls\nok", id="language"),
+            pytest.param("```\n  a()\nb()  \n```", "  a()\nb()  ", id="spaces"),
+            pytest.param(
+                "1. Do:\n   ```py\n     x\n   ```", "1. Do:\n     x", id="list"
+            ),
+            pytest.param('```py\nf("```")\n```', 'f("```")', id="backticks"),
+            pytest.param("```py\nx\n````\n```sh\nls\n```", "x\nls", id="longer"),
+            pytest.param("````md\n```\nx\n````", "```\nx", id="shorter"),
+            pytest.param("```py\nx```\n```sh\nls\n```", "x\nls", id="closer-on-code"),
+            pytest.param(
+                "```py\r\nx\r\n```  \r\nok\r\n```sh\r\nls\r\n```\r\n",
+                "x\r\nok\r\nls\r\n",
+                id="crlf",
+            ),
+            pytest.param("Run ```py\nx\n```\nok", "Run x\nok", id="mid-line"),
+            pytest.param(
+                "Run ``` make ```\n  ```ls``` ok\n```sh\npwd\n```",
+                "Run make\n  ls ok\npwd",
+                id="one-line",
+            ),
+        ],
+    )
+    def test_strip_markdown_removes_code_fences(self, text, expected):
+        assert _strip_markdown(text) == expected
 
 
 # ── XML parsing tests ─────────────────────────────────────────────
