@@ -2287,6 +2287,10 @@ class LangGraphServerGateway:
                         _is_interrupt_event(e) for _, held in recovered for e in held
                     )
                 ):
+                    # Release held rollback events before the error so the
+                    # frontend discards failed live text on this path too.
+                    for turn_event in released(recovered):
+                        yield turn_event
                     raise RuntimeError(
                         _LOST_LIVE_EVENTS_ERROR if emitted_interrupt else unshown_error
                     ) from stream_error

@@ -2639,9 +2639,19 @@ async def test_read_back_stays_off_after_a_model_retry(quiet_poll):
         await _turn(gateway, "hi")
 
 
-async def test_unavailable_checkpoint_releases_discard_before_error(quiet_poll):
+@pytest.mark.parametrize(
+    ("input_checkpoint", "completed"),
+    [
+        (None, True),
+        ({"values": {"messages": None}}, False),
+    ],
+    ids=["pruned-completed", "malformed-lifecycle-miss"],
+)
+async def test_unavailable_checkpoint_releases_discard_before_error(
+    input_checkpoint, completed, quiet_poll
+):
     """A replayed retry rolls back live text before the unavailable-reply
-    error, so the frontend can discard the failed text instead of keeping it."""
+    error, whether replay reaches completed or stops before it."""
     run = [
         _lifecycle("run-1", "running"),
         _model_call("call-1", "start", "1-0"),
@@ -2649,11 +2659,12 @@ async def test_unavailable_checkpoint_releases_discard_before_error(quiet_poll):
         _model_call("call-1", "end", "1-2", status="error"),
         _model_call("call-2", "start", "1-3"),
         _values(_THIS_RUN_DONE["messages"], "1-4"),
-        _lifecycle("run-1", "completed"),
     ]
+    if completed:
+        run.append(_lifecycle("run-1", "completed"))
     stream = FakeLangGraphThreadStream(THREAD_ID, events=run, live_limit=3)
     gateway, threads = _gateway(stream, values=_EARLIER_STATE)
-    _start_after_another_run(stream, threads, input_checkpoint=None)
+    _start_after_another_run(stream, threads, input_checkpoint=input_checkpoint)
     events: list[dict] = []
 
     async def collect() -> None:
@@ -2944,7 +2955,12 @@ _FALLBACK_NOTICE_RUN = [
             False,
             id="read-back",
         ),
-        pytest.param(3, [], True, id="read-back-cut-then-lost"),
+        pytest.param(
+            3,
+            ["Before", "fallback: fb"],
+            True,
+            id="read-back-cut-then-lost",
+        ),
     ],
 )
 async def test_read_back_shows_middleware_notices_with_its_events(
