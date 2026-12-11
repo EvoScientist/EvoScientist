@@ -38,7 +38,7 @@ from EvoScientist.commands.base import CommandContext
 from EvoScientist.config import EvoScientistConfig
 from EvoScientist.paths import SessionDirs
 from EvoScientist.stream import display as display_mod
-from tests.fakes.common import FakeGraphGateway, FakeThreadStore
+from tests.fakes.common import BusLoopThread, FakeGraphGateway, FakeThreadStore
 from tests.fakes.tui import NoHistory, capture_app, submit
 
 NOTICE = "notice"
@@ -515,10 +515,6 @@ async def test_ctrl_c_closes_a_channel_prompt_the_turn_left_open(
         async def publish_outbound(self, _message):
             pass
 
-    loop = asyncio.new_event_loop()
-    bus_thread = threading.Thread(target=loop.run_forever, daemon=True)
-    bus_thread.start()
-    monkeypatch.setattr(channel_mod, "_bus_loop", loop)
     msg = ChannelMessage(
         msg_id="id-ask",
         content="please run ls",
@@ -549,27 +545,26 @@ async def test_ctrl_c_closes_a_channel_prompt_the_turn_left_open(
         return "ok"
 
     app = await _app(monkeypatch, workspace)
-    async with app.run_test(size=(100, 40)) as pilot:
-        try:
-            await pilot.pause()
-            _wire(app, workspace, _Runs())
-            monkeypatch.setattr(app, "_stream_with_widgets", _stream)
-            _register_channel_request(msg)
-            _message_queue.put(msg)
-            app._poll_channel_queue()
-            await _until(lambda: session_key in channel_mod._reply_registry)
+    with BusLoopThread() as loop:
+        monkeypatch.setattr(channel_mod, "_bus_loop", loop)
+        async with app.run_test(size=(100, 40)) as pilot:
+            try:
+                await pilot.pause()
+                _wire(app, workspace, _Runs())
+                monkeypatch.setattr(app, "_stream_with_widgets", _stream)
+                _register_channel_request(msg)
+                _message_queue.put(msg)
+                app._poll_channel_queue()
+                await _until(lambda: session_key in channel_mod._reply_registry)
 
-            await pilot.press("ctrl+c")
-            await _until(lambda: not app._busy)
-            await _until(lambda: session_key not in channel_mod._reply_registry)
-        finally:
-            loop.call_soon_threadsafe(channel_mod._reply_registry.clear)
-            await asyncio.wrap_future(
-                asyncio.run_coroutine_threadsafe(asyncio.sleep(0.1), loop)
-            )
-            loop.call_soon_threadsafe(loop.stop)
-            bus_thread.join(timeout=5)
-            loop.close()
+                await pilot.press("ctrl+c")
+                await _until(lambda: not app._busy)
+                await _until(lambda: session_key not in channel_mod._reply_registry)
+            finally:
+                loop.call_soon_threadsafe(channel_mod._reply_registry.clear)
+                await asyncio.wrap_future(
+                    asyncio.run_coroutine_threadsafe(asyncio.sleep(0.1), loop)
+                )
 
 
 async def test_ctrl_c_stops_the_scope_of_the_turn_it_cancels(monkeypatch, workspace):
