@@ -16,6 +16,7 @@ import pytest
 from EvoScientist.EvoScientist import HITL_INTERRUPT_ON
 from EvoScientist.middleware.code_interpreter import (
     _DEFAULT_PTC_ALLOWLIST,
+    _MEMORY_FIRST_INTERPRETER_PROMPT,
     create_code_interpreter_middleware,
 )
 
@@ -74,6 +75,35 @@ def test_after_agent_without_a_slot_returns_nothing():
 async def test_aafter_agent_without_a_slot_returns_nothing():
     mw = create_code_interpreter_middleware()
     assert await mw.aafter_agent({"messages": []}, runtime=None) is None
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_model_calls_end_the_system_prompt_with_the_memory_hint(use_async):
+    from langchain.agents.middleware.types import ModelRequest
+    from langchain_core.messages import HumanMessage, SystemMessage
+
+    mw = create_code_interpreter_middleware()
+    state = {"messages": []}
+    state.update(mw.before_agent(state, None))
+    request = ModelRequest(
+        model=MagicMock(),
+        messages=[HumanMessage(content="hi")],
+        system_message=SystemMessage(content="Base prompt."),
+        tools=[],
+        state=state,
+    )
+    sent = []
+    if use_async:
+
+        async def handler(req):
+            sent.append(req)
+
+        await mw.awrap_model_call(request, handler)
+    else:
+        mw.wrap_model_call(request, sent.append)
+    text = sent[0].system_message.text
+    assert text.startswith("Base prompt.")
+    assert text.endswith(_MEMORY_FIRST_INTERPRETER_PROMPT)
 
 
 def test_middleware_uses_thread_mode():
