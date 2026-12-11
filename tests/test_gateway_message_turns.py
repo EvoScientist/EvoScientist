@@ -3881,3 +3881,60 @@ async def test_run_failed_after_a_pause_ends_the_asker_plainly(quiet_poll):
     assert _ends(events) == {"tools:task-1": False}
     assert [e for e in events if e["type"] == "interrupt"]
     assert not [e for e in events if e["type"] == "error"]
+
+
+async def test_root_failed_after_a_shown_prompt_ends_the_asker_plainly():
+    """A sibling's failure fails the run after the asker's prompt was shown."""
+    gateway, _ = _gateway(
+        FakeLangGraphThreadStream(
+            THREAD_ID,
+            events=[
+                *_TWO_SUBAGENTS,
+                _input_requested(["tools:task-1"]),
+                _lifecycle("run-1", "failed"),
+            ],
+            stay_open=True,
+        ),
+        interrupts=[],
+    )
+    events: list[dict] = []
+
+    async def collect() -> None:
+        async with asyncio.timeout(GUARD_SECONDS):
+            async for event in gateway.stream_events(
+                RunRequest(message="hi", thread_id=THREAD_ID)
+            ):
+                events.append(event)
+
+    with pytest.raises(RuntimeError):
+        await collect()
+
+    assert [e for e in events if e["type"] == "interrupt"] == [_ASKER_INTERRUPT]
+    assert _ends(events) == {"tools:task-1": False, "tools:task-2": False}
+
+
+async def test_pause_whose_prompt_comes_only_from_state_ends_the_asker_paused():
+    """The live stream ends at the root ``interrupted`` without the prompt;
+    the state read after it lists the prompt under the asker's task."""
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[*_TWO_SUBAGENTS, _lifecycle("run-1", "interrupted")],
+        stay_open=True,
+    )
+    gateway, threads = _gateway(stream, interrupts=[])
+    _state_after_start(
+        stream,
+        threads,
+        {
+            "values": {},
+            "interrupts": [_STATE_INTERRUPT],
+            "tasks": [
+                {"id": "task-1", "name": "tools", "interrupts": [_STATE_INTERRUPT]}
+            ],
+        },
+    )
+
+    events = await _turn(gateway, "hi")
+
+    assert [e for e in events if e["type"] == "interrupt"] == [_ASKER_INTERRUPT]
+    assert _ends(events) == {"tools:task-1": True, "tools:task-2": False}
