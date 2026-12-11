@@ -64,6 +64,10 @@ _IDLE_POLL_SECONDS = 0.5
 # enough for a stop that is still landing (``cancel_many`` does not wait).
 _MESSAGE_WAIT_SECONDS = 5.0
 _BUSY_THREAD_NOTICE = "Waiting for the task still running on this thread."
+# How long ``cancel`` waits for the runs to stop. Its close runs after this
+# deadline, and both must fit in the 5 s the Rich CLI gives a stopped turn to
+# settle (``STREAM_CANCEL_SETTLE_TIMEOUT``): the rest is the close's margin.
+_CANCEL_SECONDS = 3.0
 _REPLAY_QUIET_SECONDS = 2.0
 _REPLAY_FIRST_EVENT_SECONDS = 5.0
 _REPLAY_MAX_SECONDS = 30.0
@@ -1366,6 +1370,40 @@ class LangGraphServerGateway:
                 return False
             await asyncio.sleep(_IDLE_POLL_SECONDS)
         return True
+
+    async def cancel(self, target: GraphTarget, thread_id: str) -> None:
+        from ..backends import close_parked_checkpoint
+
+        try:
+            async with asyncio.timeout(_CANCEL_SECONDS):
+                try:
+                    await _acancel_thread_runs(
+                        self.thread_store.client, thread_id, name="stop", strict=True
+                    )
+                except NotFoundError:
+                    # The listed runs have ended, or the thread is gone.
+                    pass
+                if not await self.wait_until_idle(
+                    target, thread_id, timeout=_CANCEL_SECONDS
+                ):
+                    raise TimeoutError
+        except TimeoutError:
+            # A run past the runtime's cancel window keeps going.
+            logger.warning(
+                "Stopping thread %s took more than %g s; its runs may still be "
+                "going, and its pause, if any, is closed by the next message "
+                "once the thread is idle",
+                thread_id,
+                _CANCEL_SECONDS,
+            )
+            return
+        # Outside the deadline: on an idle thread the close is a few state
+        # writes, and a close cut part way leaves calls with no result. It
+        # also closes calls a run cut mid-step left; a clean thread gets no
+        # writes.
+        await close_parked_checkpoint(
+            self, target, thread_id, reason="stopped", wait_seconds=0
+        )
 
     async def _find_run_for_request(
         self, thread_id: str, request_id: str
