@@ -789,6 +789,8 @@ async def test_ctrl_c_on_the_open_widget_does_not_cancel_the_turn(
     assert _closed(agent) == [REJECTED]
     # Ctrl+C is a stop, so the close does not wait for the paused run.
     assert _close_waits(turn.gateway) == [0]
+    # An idle thread has no run to stop.
+    assert turn.gateway.cancelled == []
 
 
 @pytest.mark.parametrize(
