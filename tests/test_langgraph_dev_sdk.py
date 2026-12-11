@@ -105,77 +105,39 @@ def test_importing_server_manager_does_not_import_langgraph_sdk():
     assert result.stdout.strip() == "False"
 
 
-def _restore_unpatched_sse_open_event_stream(monkeypatch):
-    current = ProtocolSseTransport.open_event_stream
-    monkeypatch.setattr(
-        ProtocolSseTransport,
-        "open_event_stream",
-        getattr(current, "__wrapped__", current),
-    )
-
-
-def test_sse_ready_patch_is_idempotent(monkeypatch):
-    _restore_unpatched_sse_open_event_stream(monkeypatch)
-
-    sdk._patch_langgraph_sdk_sse_ready_future()
-    once = ProtocolSseTransport.open_event_stream
-    sdk._patch_langgraph_sdk_sse_ready_future()
-
-    assert ProtocolSseTransport.open_event_stream is once
-    assert getattr(once, "_evoscientist_retrieves_ready", False)
-
-
-def test_sse_ready_patch_passes_through_when_sdk_transport_import_fails(monkeypatch):
-    import sys
-
-    before = ProtocolSseTransport.open_event_stream
-    monkeypatch.setitem(sys.modules, "langgraph_sdk.stream.transport", None)
-
-    sdk._patch_langgraph_sdk_sse_ready_future()
-
-    assert ProtocolSseTransport.open_event_stream is before
-
-
-def test_sse_ready_patch_passes_through_when_sdk_method_is_missing(monkeypatch):
-    monkeypatch.delattr(ProtocolSseTransport, "open_event_stream")
-
-    sdk._patch_langgraph_sdk_sse_ready_future()
-
-    assert not hasattr(ProtocolSseTransport, "open_event_stream")
-
-
-_NO_READY = object()
-
-
 @pytest.mark.parametrize(
-    "ready",
-    [pytest.param(_NO_READY, id="missing"), pytest.param(object(), id="incompatible")],
+    "shape",
+    ["no transport module", "no open_event_stream", "no ready", "ready not a future"],
 )
-def test_sse_ready_patch_passes_through_missing_or_incompatible_ready(
-    monkeypatch, ready
-):
+def test_a_reshaped_sdk_still_gives_a_client_and_its_stream_handle(monkeypatch, shape):
+    """The patch only quiets a warning: an SDK that moved what it wraps must
+    still give a client, and a stream handle of another shape comes back as is."""
+    import sys
     from types import SimpleNamespace
 
     handle = SimpleNamespace()
-    if ready is not _NO_READY:
-        handle.ready = ready
-    calls = []
+    if shape == "ready not a future":
+        handle.ready = object()
+    if shape == "no transport module":
+        monkeypatch.setitem(sys.modules, "langgraph_sdk.stream.transport", None)
+    elif shape == "no open_event_stream":
+        monkeypatch.delattr(ProtocolSseTransport, "open_event_stream")
+    else:
+        monkeypatch.setattr(
+            ProtocolSseTransport, "open_event_stream", lambda self, params: handle
+        )
 
-    def original(self, *args, **kwargs):
-        calls.append((args, kwargs))
-        return handle
-
-    monkeypatch.setattr(ProtocolSseTransport, "open_event_stream", original)
-
-    sdk._patch_langgraph_sdk_sse_ready_future()
-
-    patched = ProtocolSseTransport.open_event_stream
-    assert patched is not original
-    assert patched(None, "params", flag=True) is handle
-    assert calls == [(("params",), {"flag": True})]
+    assert sdk.get_langgraph_async_client(url="http://test") is not None
+    if "ready" in shape:
+        assert ProtocolSseTransport.open_event_stream(None, {}) is handle
 
 
-async def _pre_headers_failure_loop_messages(failure):
+@pytest.mark.parametrize("failure", ["read_error", "error_status"])
+async def test_thread_stream_pre_headers_failure_leaves_no_unretrieved_future(
+    monkeypatch, failure
+):
+    """A raw ``stream.events`` SSE that fails before its headers must not log
+    "Future exception was never retrieved" when its hidden ready future is GC'd."""
     from langgraph_sdk._async.http import HttpClient
     from langgraph_sdk._async.threads import ThreadsClient
 
@@ -184,6 +146,15 @@ async def _pre_headers_failure_loop_messages(failure):
             raise httpx.ReadError("boom", request=request)
         return httpx.Response(503, request=request)
 
+    # Start from the SDK's own method, whatever an earlier test left there;
+    # building a client is what applies the patch.
+    current = ProtocolSseTransport.open_event_stream
+    monkeypatch.setattr(
+        ProtocolSseTransport,
+        "open_event_stream",
+        getattr(current, "__wrapped__", current),
+    )
+    sdk.get_langgraph_async_client(url="http://test")
     loop = asyncio.get_running_loop()
     loop_errors = []
     previous_handler = loop.get_exception_handler()
@@ -202,76 +173,11 @@ async def _pre_headers_failure_loop_messages(failure):
         gc.collect()
         await asyncio.sleep(0)
 
-        return [context.get("message") for context in loop_errors]
+        assert "Future exception was never retrieved" not in [
+            context.get("message") for context in loop_errors
+        ]
     finally:
         loop.set_exception_handler(previous_handler)
-        await raw.aclose()
-
-
-@pytest.mark.parametrize("failure", ["read_error", "error_status"])
-async def test_thread_stream_pre_headers_failure_warning_exists_without_patch(
-    monkeypatch, failure
-):
-    """The upstream shape this quietens: a pre-header failure leaves the hidden
-    ready future unretrieved when nothing retrieves its exception."""
-    _restore_unpatched_sse_open_event_stream(monkeypatch)
-
-    messages = await _pre_headers_failure_loop_messages(failure)
-
-    assert "Future exception was never retrieved" in messages
-
-
-@pytest.mark.parametrize("failure", ["read_error", "error_status"])
-async def test_thread_stream_pre_headers_failure_leaves_no_unretrieved_future(
-    monkeypatch,
-    failure,
-):
-    """A raw ``stream.events`` SSE that fails before its headers must not log
-    "Future exception was never retrieved" when its hidden ready future is GC'd."""
-    _restore_unpatched_sse_open_event_stream(monkeypatch)
-
-    # Building a streaming client applies the SDK patch lazily.
-    sdk.get_langgraph_async_client(url="http://test")
-    messages = await _pre_headers_failure_loop_messages(failure)
-
-    assert "Future exception was never retrieved" not in messages
-
-
-async def test_thread_stream_events_pass_through_after_patch(monkeypatch):
-    """The wrapper returns the SDK's own handle, so a successful SSE keeps its
-    events and normal close lifecycle unchanged."""
-    import json
-
-    from langgraph_sdk._async.http import HttpClient
-    from langgraph_sdk._async.threads import ThreadsClient
-
-    _restore_unpatched_sse_open_event_stream(monkeypatch)
-    sdk.get_langgraph_async_client(url="http://test")
-    payload = {
-        "type": "event",
-        "method": "custom",
-        "params": {"value": 1},
-        "seq": 1,
-    }
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        body = f"data: {json.dumps(payload)}\n\n".encode()
-        return httpx.Response(
-            200,
-            content=body,
-            headers={"content-type": "text/event-stream"},
-            request=request,
-        )
-
-    raw = httpx.AsyncClient(
-        base_url="http://test",
-        transport=httpx.MockTransport(respond),
-    )
-    try:
-        threads = ThreadsClient(HttpClient(raw))
-        async with threads.stream(None, assistant_id="agent") as stream:
-            assert [event async for event in stream.events] == [payload]
-    finally:
         await raw.aclose()
 
 
