@@ -4427,6 +4427,36 @@ async def test_grep_tool_honours_ignore_case(
     assert not await found()
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_skills_root_skill_md_does_not_hide_the_other_skills(
+    use_async, workspace
+):
+    from deepagents.middleware.skills import SkillsMiddleware
+
+    import EvoScientist.EvoScientist as es_mod
+
+    for folder, name in (
+        (workspace.skills_dir / "alpha", "alpha"),
+        (workspace.skills_dir, "stray"),
+    ):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: The {name} skill.\n---\n"
+        )
+    skills = SkillsMiddleware(
+        backend=es_mod._get_default_backend(workspace), sources=["/skills/"]
+    )
+
+    if use_async:
+        loaded = await skills.abefore_agent({}, None, {})
+    else:
+        loaded = skills.before_agent({}, None, {})
+
+    names = {skill["name"] for skill in loaded["skills_metadata"]}
+    assert "alpha" in names
+    assert "stray" not in names
+
+
 def test_memory_worker_excludes_delete_tool():
     from EvoScientist.memory.agents.memory_worker import _MEMORY_WORKER_EXCLUDED_TOOLS
 

@@ -3129,6 +3129,9 @@ class MergedSkillsBackend(BackendProtocol):
             result = backend.ls(path)
             for item in result.entries or []:
                 merged[item["path"]] = item
+        if not path.strip("/"):
+            # deepagents loads a source whose root holds SKILL.md as that one skill.
+            merged.pop("/SKILL.md", None)
         return LsResult(entries=sorted(merged.values(), key=lambda x: x["path"]))
 
     # -- grep: search all tiers --
