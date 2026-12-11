@@ -199,12 +199,9 @@ class LocalGraphGateway:
         target: GraphTarget,
         thread_id: str,
     ) -> GraphStateValues:
-        async def read() -> GraphStateValues:
-            snapshot = await self.get_state_snapshot(target, thread_id)
-            values: GraphStateValues = snapshot.values
-            return values
-
-        return await self._run_on_runtime(read)
+        snapshot = await self.get_state_snapshot(target, thread_id)
+        values: GraphStateValues = snapshot.values
+        return values
 
     async def wait_until_idle(
         self,
