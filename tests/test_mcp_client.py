@@ -1432,6 +1432,9 @@ def user_mcp_dir(tmp_path, monkeypatch):
     cfg_file = cfg_dir / "mcp.yaml"
     monkeypatch.setattr("EvoScientist.mcp.client.USER_CONFIG_DIR", cfg_dir)
     monkeypatch.setattr("EvoScientist.mcp.client.USER_MCP_CONFIG", cfg_file)
+    monkeypatch.setattr(
+        "EvoScientist.mcp.client._ensure_node_for_stdio", lambda _config: None
+    )
     return cfg_file
 
 
@@ -1500,6 +1503,23 @@ class TestAddMcpServer:
             "fs", "stdio", command="npx", args=[], env={"FOO": "bar"}
         )
         assert entry["env"] == {"FOO": "bar"}
+
+    def test_add_ensures_node_before_reading(self, user_mcp_dir, monkeypatch):
+        from EvoScientist.mcp import client as mcp_client
+
+        user_mcp_dir.write_text("bad: null\n")
+        calls = []
+
+        def ensure_node(config):
+            calls.append((config, "fs" in yaml.safe_load(user_mcp_dir.read_text())))
+            with user_mcp_dir.open("a") as f:
+                f.write("api:\n  transport: http\n  url: http://x/mcp\n")
+
+        monkeypatch.setattr(mcp_client, "_ensure_node_for_stdio", ensure_node)
+        add_mcp_server("fs", "stdio", command="npx", args=[])
+        saved = yaml.safe_load(user_mcp_dir.read_text())
+        assert calls == [({"fs": saved["fs"]}, False)]
+        assert "api" in saved
 
 
 class TestRemoveMcpServer:
@@ -1647,6 +1667,41 @@ class TestEditMcpServer:
         assert entry["tools"] == ["a"]
         assert entry["args"] == ["-y", "srv"]
         assert entry["expose_to"] == ["code-agent"]
+
+    def test_edit_ensures_node_before_saving(self, user_mcp_dir, monkeypatch):
+        from EvoScientist.mcp import client as mcp_client
+
+        user_mcp_dir.write_text("bad: null\n")
+        add_mcp_server("fs", "stdio", command="echo", args=[])
+        calls = []
+
+        def ensure_node(config):
+            calls.append((config, yaml.safe_load(user_mcp_dir.read_text())))
+            with user_mcp_dir.open("a") as f:
+                f.write("api:\n  transport: http\n  url: http://x/mcp\n")
+
+        monkeypatch.setattr(mcp_client, "_ensure_node_for_stdio", ensure_node)
+        edit_mcp_server("fs", command="npx")
+        saved = yaml.safe_load(user_mcp_dir.read_text())
+        [(config, on_disk)] = calls
+        assert config == {"fs": saved["fs"]}
+        assert on_disk["fs"]["command"] == "echo"
+        assert "api" in saved
+
+    def test_edit_keeps_a_removal_made_during_the_node_check(
+        self, user_mcp_dir, monkeypatch
+    ):
+        from EvoScientist.mcp import client as mcp_client
+
+        add_mcp_server("fs", "stdio", command="echo", args=[])
+        monkeypatch.setattr(
+            mcp_client,
+            "_ensure_node_for_stdio",
+            lambda _config: remove_mcp_server("fs"),
+        )
+        with pytest.raises(KeyError):
+            edit_mcp_server("fs", command="npx")
+        assert "fs" not in (yaml.safe_load(user_mcp_dir.read_text()) or {})
 
 
 # ---- parse_mcp_edit_args ----
@@ -2268,7 +2323,10 @@ class TestEnsureNodeForStdio:
 
         monkeypatch.setenv("PATH", str(tmp_path))
         mcp_client._ensure_node_for_stdio(
-            {"fs": {"transport": "stdio", "command": "npx", "args": []}}
+            {
+                "api": {"transport": "http", "url": "http://x"},
+                "fs": {"transport": "stdio", "command": "npx", "args": []},
+            }
         )
         assert calls == {"ensure": 1, "activate": 1}
 
