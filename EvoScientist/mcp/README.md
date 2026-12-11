@@ -121,7 +121,7 @@ On session startup (or `/new`), EvoScientist reads `mcp.yaml`, connects to each 
 
 - **`npx` not found:** EvoScientist installs a private Node.js automatically on first use. If that failed (offline/proxy), run `EvoSci setup` (add `--cn` in mainland China).
 - **`${VAR}` / `--env-ref` resolves empty:** Export the variable before starting EvoScientist (and restart the background server via `EvoSci server stop` if it was started from another shell). Missing vars resolve to `""` with a warning.
-- **Tools don't appear where expected:** Check `expose_to` agent names, make sure `tools` isn't filtering everything out, and run `/new` after editing `mcp.yaml`.
+- **Tools don't appear where expected:** Check `expose_to` agent names, make sure `tools` isn't filtering everything out, and run `/new` after editing `mcp.yaml`. If the MCP configuration is unchanged, an MCP server that failed to load (unreachable, or Node.js missing) stays without tools through `/new`. Once the cause is fixed, quit the session; if the tools are missing in WebUI runs, async sub-agents, scheduled tasks or server-gateway sessions, also run `EvoSci server stop` (on an unattended machine, then `EvoSci server start`), or restart the desktop app or `EvoSci deploy` if one of them runs the server. Then start the session again.
 - **Windows `stdio` `[Errno 9] Bad file descriptor`:** Launch EvoScientist from a real console window (not `pythonw.exe`).
 
 ## Security
