@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Collection
 from contextlib import aclosing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -566,18 +566,30 @@ class InboundConsumer:
         *,
         declined: bool = False,
         stopped: bool = False,
+        pauses: Collection[Any] = (),
     ) -> None:
         """Close the pause this turn ends at; the turn ends the same if that fails.
 
         A decline waits for the other tasks of the step in the background,
         so the turn ends at once and gives up its chat lock and worker; the
-        thread's next turn waits for that close (``_wait_for_close``). A stop
+        thread's next turn waits for that close (``_wait_for_close``). It
+        closes only *pauses* (the turn's interrupt ids): the sender's other
+        chat shares the thread and may have moved it on meanwhile. A stop
         does not wait: it cancels the other tasks.
         """
-        from ..backends import close_parked_checkpoint, close_stopped_pause
+        from ..backends import (
+            close_parked_checkpoint,
+            close_stopped_pause,
+            is_interrupt_id,
+        )
 
         if declined:
-            task = asyncio.create_task(self._close_declined(msg, thread_id))
+            # A pseudo id (no LangGraph id) leaves nothing to match: no guard.
+            ids = list(pauses)
+            interrupt_ids = ids if ids and all(map(is_interrupt_id, ids)) else None
+            task = asyncio.create_task(
+                self._close_declined(msg, thread_id, interrupt_ids)
+            )
             self._declined_closes[thread_id] = task
 
             def _forget(done: asyncio.Task[None]) -> None:
@@ -601,7 +613,12 @@ class InboundConsumer:
                 exc_info=True,
             )
 
-    async def _close_declined(self, msg: InboundMessage, thread_id: str) -> None:
+    async def _close_declined(
+        self,
+        msg: InboundMessage,
+        thread_id: str,
+        interrupt_ids: Collection[str] | None,
+    ) -> None:
         """Wait for the other tasks of the step, then close the pause as rejected.
 
         A ``/stop`` cannot reach this wait, so the chat's notice offers none.
@@ -624,6 +641,7 @@ class InboundConsumer:
                 reason="rejected",
                 wait_seconds=REJECT_WAIT_SECONDS,
                 on_busy=_notify,
+                interrupt_ids=interrupt_ids,
             )
         except ThreadBusyError:
             await self._reply(msg, REJECT_WAIT_GAVE_UP_NOTICE)
@@ -859,6 +877,7 @@ class InboundConsumer:
                         ending,
                         declined=ending == "rejected" and not stopped,
                         stopped=stopped,
+                        pauses=pauses,
                     )
                     # What the resumed work said (an approved sibling's result).
                     said = final_content or _join_subagent_text(subagent_text_buffers)
@@ -1006,6 +1025,7 @@ class InboundConsumer:
                         ending,
                         declined=ending == "rejected" and not stopped,
                         stopped=stopped,
+                        pauses=pauses,
                     )
                     return refeed_msg
                 stream_input = build_combined_resume(answers)
