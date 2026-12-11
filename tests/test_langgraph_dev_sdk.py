@@ -7,6 +7,7 @@ import gc
 
 import httpx
 import pytest
+from langgraph_sdk.stream.transport import ProtocolSseTransport
 
 from EvoScientist.langgraph_dev import sdk
 from EvoScientist.langgraph_dev.sdk import (
@@ -82,12 +83,99 @@ def test_different_headers_get_separate_clients(monkeypatch):
     assert built[1][2] == {"x-auth-scheme": "other"}
 
 
-@pytest.mark.parametrize("failure", ["read_error", "error_status"])
-async def test_thread_stream_pre_headers_failure_leaves_no_unretrieved_future(
-    failure,
+def test_importing_server_manager_does_not_import_langgraph_sdk():
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import EvoScientist.langgraph_dev.manager; "
+            "print('langgraph_sdk' in sys.modules)",
+        ],
+        cwd=Path(__file__).parents[1],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "False"
+
+
+def _restore_unpatched_sse_open_event_stream(monkeypatch):
+    current = ProtocolSseTransport.open_event_stream
+    monkeypatch.setattr(
+        ProtocolSseTransport,
+        "open_event_stream",
+        getattr(current, "__wrapped__", current),
+    )
+
+
+def test_sse_ready_patch_is_idempotent(monkeypatch):
+    _restore_unpatched_sse_open_event_stream(monkeypatch)
+
+    sdk._patch_langgraph_sdk_sse_ready_future()
+    once = ProtocolSseTransport.open_event_stream
+    sdk._patch_langgraph_sdk_sse_ready_future()
+
+    assert ProtocolSseTransport.open_event_stream is once
+    assert getattr(once, "_evoscientist_retrieves_ready", False)
+
+
+def test_sse_ready_patch_passes_through_when_sdk_transport_import_fails(monkeypatch):
+    import sys
+
+    before = ProtocolSseTransport.open_event_stream
+    monkeypatch.setitem(sys.modules, "langgraph_sdk.stream.transport", None)
+
+    sdk._patch_langgraph_sdk_sse_ready_future()
+
+    assert ProtocolSseTransport.open_event_stream is before
+
+
+def test_sse_ready_patch_passes_through_when_sdk_method_is_missing(monkeypatch):
+    monkeypatch.delattr(ProtocolSseTransport, "open_event_stream")
+
+    sdk._patch_langgraph_sdk_sse_ready_future()
+
+    assert not hasattr(ProtocolSseTransport, "open_event_stream")
+
+
+_NO_READY = object()
+
+
+@pytest.mark.parametrize(
+    "ready",
+    [pytest.param(_NO_READY, id="missing"), pytest.param(object(), id="incompatible")],
+)
+def test_sse_ready_patch_passes_through_missing_or_incompatible_ready(
+    monkeypatch, ready
 ):
-    """A raw ``stream.events`` SSE that fails before its headers must not log
-    "Future exception was never retrieved" when its hidden ready future is GC'd."""
+    from types import SimpleNamespace
+
+    handle = SimpleNamespace()
+    if ready is not _NO_READY:
+        handle.ready = ready
+    calls = []
+
+    def original(self, *args, **kwargs):
+        calls.append((args, kwargs))
+        return handle
+
+    monkeypatch.setattr(ProtocolSseTransport, "open_event_stream", original)
+
+    sdk._patch_langgraph_sdk_sse_ready_future()
+
+    patched = ProtocolSseTransport.open_event_stream
+    assert patched is not original
+    assert patched(None, "params", flag=True) is handle
+    assert calls == [(("params",), {"flag": True})]
+
+
+async def _pre_headers_failure_loop_messages(failure):
     from langgraph_sdk._async.http import HttpClient
     from langgraph_sdk._async.threads import ThreadsClient
 
@@ -114,11 +202,76 @@ async def test_thread_stream_pre_headers_failure_leaves_no_unretrieved_future(
         gc.collect()
         await asyncio.sleep(0)
 
-        assert "Future exception was never retrieved" not in [
-            context.get("message") for context in loop_errors
-        ]
+        return [context.get("message") for context in loop_errors]
     finally:
         loop.set_exception_handler(previous_handler)
+        await raw.aclose()
+
+
+@pytest.mark.parametrize("failure", ["read_error", "error_status"])
+async def test_thread_stream_pre_headers_failure_warning_exists_without_patch(
+    monkeypatch, failure
+):
+    """The upstream shape this quietens: a pre-header failure leaves the hidden
+    ready future unretrieved when nothing retrieves its exception."""
+    _restore_unpatched_sse_open_event_stream(monkeypatch)
+
+    messages = await _pre_headers_failure_loop_messages(failure)
+
+    assert "Future exception was never retrieved" in messages
+
+
+@pytest.mark.parametrize("failure", ["read_error", "error_status"])
+async def test_thread_stream_pre_headers_failure_leaves_no_unretrieved_future(
+    monkeypatch,
+    failure,
+):
+    """A raw ``stream.events`` SSE that fails before its headers must not log
+    "Future exception was never retrieved" when its hidden ready future is GC'd."""
+    _restore_unpatched_sse_open_event_stream(monkeypatch)
+
+    # Building a streaming client applies the SDK patch lazily.
+    sdk.get_langgraph_async_client(url="http://test")
+    messages = await _pre_headers_failure_loop_messages(failure)
+
+    assert "Future exception was never retrieved" not in messages
+
+
+async def test_thread_stream_events_pass_through_after_patch(monkeypatch):
+    """The wrapper returns the SDK's own handle, so a successful SSE keeps its
+    events and normal close lifecycle unchanged."""
+    import json
+
+    from langgraph_sdk._async.http import HttpClient
+    from langgraph_sdk._async.threads import ThreadsClient
+
+    _restore_unpatched_sse_open_event_stream(monkeypatch)
+    sdk.get_langgraph_async_client(url="http://test")
+    payload = {
+        "type": "event",
+        "method": "custom",
+        "params": {"value": 1},
+        "seq": 1,
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = f"data: {json.dumps(payload)}\n\n".encode()
+        return httpx.Response(
+            200,
+            content=body,
+            headers={"content-type": "text/event-stream"},
+            request=request,
+        )
+
+    raw = httpx.AsyncClient(
+        base_url="http://test",
+        transport=httpx.MockTransport(respond),
+    )
+    try:
+        threads = ThreadsClient(HttpClient(raw))
+        async with threads.stream(None, assistant_id="agent") as stream:
+            assert [event async for event in stream.events] == [payload]
+    finally:
         await raw.aclose()
 
 

@@ -33,23 +33,26 @@ def _patch_langgraph_sdk_sse_ready_future() -> None:
     end of the stream; retrieving it here only stops asyncio's "Future
     exception was never retrieved" report at process exit.
     """
-    from langgraph_sdk.stream.transport import ProtocolSseTransport
+    try:
+        from langgraph_sdk.stream.transport import ProtocolSseTransport
 
-    original = ProtocolSseTransport.open_event_stream
+        original = ProtocolSseTransport.open_event_stream
+    except (ImportError, AttributeError):
+        # Only quiets a warning: an SDK that moved this must still give a client.
+        return
     if getattr(original, "_evoscientist_retrieves_ready", False):
         return
 
     @functools.wraps(original)
     def open_event_stream(self: Any, *args: Any, **kwargs: Any) -> Any:
         handle = original(self, *args, **kwargs)
-        handle.ready.add_done_callback(_retrieve_future_exception)
+        ready = getattr(handle, "ready", None)
+        if isinstance(ready, asyncio.Future):
+            ready.add_done_callback(_retrieve_future_exception)
         return handle
 
     open_event_stream._evoscientist_retrieves_ready = True  # type: ignore[attr-defined]
     ProtocolSseTransport.open_event_stream = open_event_stream
-
-
-_patch_langgraph_sdk_sse_ready_future()
 
 
 def langgraph_dev_url(
@@ -189,6 +192,8 @@ def get_langgraph_async_client(
     """
     from langgraph_sdk import get_client
     from langgraph_sdk.client import LangGraphClient
+
+    _patch_langgraph_sdk_sse_ready_future()
 
     # ``get_client`` resolves the base URL, the headers (with the API key it
     # reads from the environment) and the timeout, but takes no transport:
