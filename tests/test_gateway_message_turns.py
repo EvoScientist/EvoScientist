@@ -3743,6 +3743,15 @@ def _ends(events: list[dict]) -> dict[str, bool]:
         pytest.param([_lifecycle("run-1", "completed")], None, False, id="completed"),
         # A cancel also ends the run with a root ``interrupted``, but no prompt.
         pytest.param([_lifecycle("run-1", "interrupted")], [], False, id="cancelled"),
+        pytest.param(
+            [
+                _input_requested(["tools:task-1", "tools:inner"]),
+                _lifecycle("run-1", "interrupted"),
+            ],
+            [],
+            True,
+            id="nested-pause",
+        ),
     ],
 )
 async def test_open_subagents_end_paused_only_when_they_ask_at_the_turns_pause(
