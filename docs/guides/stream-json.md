@@ -25,7 +25,7 @@ EvoSci -p "Summarize the attention mechanism into notes.md" \
 | `tool_call` | `name`, `args`, `id` | Tool invocation |
 | `tool_result` | `name`, `content`, `success`, `id` | Tool output (`id` matches `tool_call`; `content` is the tool's whole output as text) |
 | `file_change` | `id`, `file_change`, `subagent` and `instance_id` *(inside a sub-agent)* | What a file tool changed, after its `tool_result`; other events can come between them, so match on `id` and `instance_id` (two sub-agents' calls can share an `id`) |
-| `subagent_start` | `name`, `description`, `instance_id`, `tool_call_id` | Sub-agent delegation began |
+| `subagent_start` | `name`, `description`, `instance_id`, `tool_call_id` | Sub-agent delegation began (`description` is the `task` call's on the `langgraph_server` gateway, empty on the local runtime or when unknown) |
 | `subagent_tool_call` | `subagent`, `name`, `args`, `id`, `instance_id` | Tool call inside a sub-agent |
 | `subagent_tool_result` | `subagent`, `name`, `content`, `success`, `id`, `instance_id` | Tool result inside a sub-agent (whole, as `tool_result`) |
 | `subagent_text` | `subagent`, `content`, `instance_id` | Text emitted by a sub-agent |
@@ -52,6 +52,7 @@ EvoSci -p "Summarize the attention mechanism into notes.md" \
 - **`discarded` on retry/fallback events:** Object `{text_chars, thinking_chars, tool_call_ids}` telling UIs what streamed output from the failed attempt to roll back. On `model_retry`, `subagent` and `instance_id` are empty for the main agent; otherwise `subagent` is the sub-agent's name, or `rubric_grader` for the grader.
 - **`interrupt.action_requests`:** One entry per gated call, `{name, args, description, tool_call_id}`; `tool_call_id` matches that call's `tool_call` (or `subagent_tool_call`) event. A call the provider sent without an ID has `tool_call_id` set to `""`, and no `tool_call` event matches it.
 - **`subagent` and `instance_id` on `interrupt` and `ask_user`:** On the `langgraph_server` gateway they name the sub-agent that asks, matching its `subagent_*` events. They are absent when the main agent asks, on the local runtime, and for a sub-agent's request that a turn reads back from thread state without having seen any of that sub-agent's events.
+- **`subagent_end.paused`:** Only the sub-agent that raised the turn's `interrupt` or `ask_user`, and any sub-agent it runs inside, ends as paused; it continues once that is answered. The resumed run sends a new `subagent_start` with the same `instance_id`; treat it as the same sub-agent going on.
 - **`done.last_pass_response`:** Present once a `--rubric` run has been graded (absent when it stopped before any grading pass)—contains only the text written after the final revision feedback, empty when that pass wrote none (while `response` concatenates all passes separated by blank lines).
 
 ### `file_change` payloads
