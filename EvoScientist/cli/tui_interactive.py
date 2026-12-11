@@ -4216,7 +4216,8 @@ def run_textual_interactive(
 
             HISTORY_WINDOW = 50
             TOOLS_PER_TURN = 10
-            # Older turns show a line for their calls: each widget costs layout.
+            # Older turns show a line for their calls and no thinking: each
+            # widget costs layout.
             FULL_TURNS = 5
             container = self.query_one("#chat", VerticalScroll)
 
@@ -4248,14 +4249,17 @@ def run_textual_interactive(
             # calls, an older one none; a line stands in for the rest, at the
             # first of them.
             turns: list[list[int]] = [[]]
+            turn_starts = [0]
             for i, event in enumerate(events):
                 # A harness label (a pinned skill, rubric feedback) is no turn.
                 if event["type"] == "summarization" or (
                     event["type"] == "user_message" and not event.get("label")
                 ):
                     turns.append([])
+                    turn_starts.append(i)
                 elif event["type"] == "tool_call":
                     turns[-1].append(i)
+            recent_start = turn_starts[max(0, len(turns) - FULL_TURNS)]
             hidden: set[int] = set()
             hidden_lines: dict[int, str] = {}
             for n, calls in enumerate(turns):
@@ -4278,7 +4282,7 @@ def run_textual_interactive(
                         else:
                             await container.mount(UserMessage(event["content"]))
                     elif event_type == "thinking":
-                        if show_thinking:
+                        if show_thinking and i >= recent_start:
                             w = ThinkingWidget(show_thinking=True)
                             await container.mount(w)
                             w.append_text(event["content"])

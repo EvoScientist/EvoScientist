@@ -151,6 +151,34 @@ async def test_history_draws_tool_calls_for_its_last_five_turns_only(
         assert len(_chat(app, AssistantMessage)) == 7
 
 
+@pytest.mark.parametrize(("turns", "drawn"), [(7, 5), (3, 3)])
+async def test_history_draws_thinking_for_its_last_five_turns_only(
+    monkeypatch, workspace, turns, drawn
+):
+    """Thinking is drawn like tool calls: only for the last five turns."""
+    from EvoScientist.cli.widgets.thinking_widget import ThinkingWidget
+
+    messages: list = []
+    for turn in range(turns):
+        messages.append(HumanMessage(f"q{turn}"))
+        messages += [
+            AIMessage(content=[{"type": "thinking", "thinking": f"t{turn}-{step}"}])
+            for step in range(2)
+        ]
+        messages.append(AIMessage(f"a{turn}"))
+
+    app = await capture_app(monkeypatch, workspace, show_thinking=True)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        prepare_app(app, workspace, _gateway(messages))
+
+        await app._render_history("tid")
+        await pilot.pause()
+
+        assert len(_chat(app, ThinkingWidget)) == drawn * 2
+        assert len(_user_lines(app)) == turns
+
+
 async def test_history_interrupts_a_call_whose_id_comes_back(monkeypatch, workspace):
     from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
 
