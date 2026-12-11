@@ -167,7 +167,7 @@ async def test_raw_args_keeps_the_text_after_the_command_name(tmp_path):
 
 
 def test_subcommands_are_declared_for_completion():
-    names = [sc.name for sc in manager.get_subcommands("/rubric")]
+    names = [sc.name for sc in manager.get_command("/rubric").subcommands]
     assert names == ["set", "next", "show", "clear"]
     assert manager.get_command("/rubric").needs_agent(["set", "- a"]) is False
 
