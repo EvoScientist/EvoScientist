@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from langchain_core.messages import ToolMessage
+from langgraph.errors import GraphInterrupt, ParentCommand
 from langgraph.types import Command
 
 from EvoScientist.middleware.tool_error_handler import (
@@ -223,6 +224,31 @@ class TestWrapToolCallSync:
             assert isinstance(result, ToolMessage)
             assert result.status == "error"
             assert exc_cls.__name__ in result.content
+
+
+_CONTROL_FLOW = [
+    pytest.param(lambda: GraphInterrupt(()), id="GraphInterrupt"),
+    pytest.param(
+        lambda: ParentCommand(Command(graph=Command.PARENT, goto="next")),
+        id="ParentCommand",
+    ),
+]
+
+
+@pytest.mark.parametrize("make_exc", _CONTROL_FLOW)
+async def test_graph_control_flow_propagates(make_exc):
+    """A pause or a handoff raised in a tool reaches LangGraph, sync and async,
+    instead of becoming an error ToolMessage."""
+    mw = ToolErrorHandlerMiddleware()
+    exc = make_exc()
+
+    async def _async_handler(_request):
+        raise exc
+
+    with pytest.raises(type(exc)):
+        mw.wrap_tool_call(_make_request(), MagicMock(side_effect=exc))
+    with pytest.raises(type(exc)):
+        await mw.awrap_tool_call(_make_request(), _async_handler)
 
 
 # ---------------------------------------------------------------------------
