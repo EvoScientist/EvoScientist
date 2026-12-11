@@ -239,6 +239,7 @@ class TestAmend:
         request = new_goal_request("amend", feedback="skip the key", target=target)
         await run(agent, request_input(request))
         result = await run(agent, resume_input(ACCEPT))
+        assert result.values["_goal"]["status"] == "active"
         assert result.values["_goal"]["note"] is None
 
     @pytest.mark.parametrize("status", ["paused", "complete"])

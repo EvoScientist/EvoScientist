@@ -195,7 +195,7 @@ class TestFormatToolCompact:
         assert result == "write_todos(...)"
 
     def test_read_todos(self):
-        assert format_tool_compact("read_todos", {}) == "read_todos()"
+        assert format_tool_compact("read_todos", {"limit": 5}) == "read_todos()"
 
     def test_task_with_type_and_desc(self):
         result = format_tool_compact(

@@ -19,15 +19,6 @@ from EvoScientist.gateway import GraphTarget, LocalGraphGateway
 from tests.fakes.common import FakeGraphGateway
 
 
-def _drain_queue(q):
-    items = []
-    while True:
-        try:
-            items.append(q.get_nowait())
-        except queue.Empty:
-            return items
-
-
 async def test_read_async_tasks_from_gateway_reads_state_values():
     gateway = FakeGraphGateway(
         state_values={
@@ -697,88 +688,6 @@ def test_rich_notification_turn_carries_the_mark(monkeypatch, workspace):
 
 
 # ============================================================================
-# Tests for TUI consumer reentry guard (_notification_consuming flag)
-# Exercises Fix 2: the flag prevents two overlapping consume coroutines from
-# both eventually calling _inject_notification_tui (and thus _run_turn).
-# ============================================================================
-
-
-async def test_notification_consuming_flag_prevents_reentry():
-    """The _notification_consuming guard prevents two overlapping consumers.
-
-    Verifies the flag contract used by _consume_notifications_tui:
-    - The flag is checked before scheduling a new consumer.
-    - The flag is cleared in a try/finally so exceptions don't freeze it.
-
-    We model the guard using a dict (avoids nonlocal-in-nested-scope issues)
-    and run three scenarios sequentially:
-    1. Normal: flag cleared after first consume finishes → second can run.
-    2. Blocked: flag pre-set to True → guarded_consume bails out immediately.
-    3. Exception path: runner raises → flag is still cleared by finally.
-    """
-    from EvoScientist.cli import async_notifier as an
-
-    state = {"inject_count": 0, "consuming": False}
-
-    async def counting_runner(text: str, notifs: list, **_) -> None:
-        state["inject_count"] += 1
-
-    async def fake_state_reader() -> dict:
-        return {}
-
-    async def guarded_consume(notif):
-        """Mirror the TUI pattern: check flag, set it, run with try/finally."""
-        if state["consuming"]:
-            return  # blocked
-        state["consuming"] = True
-        try:
-            an._notification_queue.put(notif)
-            await an.consume_notifications(counting_runner, fake_state_reader)
-        finally:
-            state["consuming"] = False
-
-    n1 = an.AsyncTaskNotification("g1", "writing-agent", "success", "", "")
-    n2 = an.AsyncTaskNotification("g2", "data-agent", "success", "", "")
-
-    # Scenario 1: normal flow — flag cleared, second consumer runs fine.
-    await guarded_consume(n1)
-    assert state["inject_count"] == 1
-    assert state["consuming"] is False  # finally ran
-
-    state["inject_count"] = 0
-    await guarded_consume(n2)
-    assert state["inject_count"] == 1
-    assert state["consuming"] is False
-
-    # Scenario 2: flag pre-set (first consumer in-flight) → second bails.
-    state["inject_count"] = 0
-    state["consuming"] = True  # simulate first consumer running
-    an._notification_queue.put(n1)
-    await guarded_consume(n1)  # should be blocked immediately
-    assert state["inject_count"] == 0  # runner never called
-    state["consuming"] = False  # cleanup
-
-    # Scenario 3: exception in runner → flag still cleared by finally.
-    async def raising_runner(text: str, notifs: list, **_) -> None:
-        raise RuntimeError("boom")
-
-    async def guarded_consume_raising(notif):
-        if state["consuming"]:
-            return
-        state["consuming"] = True
-        try:
-            an._notification_queue.put(notif)
-            await an.consume_notifications(raising_runner, fake_state_reader)
-        except RuntimeError:
-            pass
-        finally:
-            state["consuming"] = False
-
-    await guarded_consume_raising(n2)
-    assert state["consuming"] is False  # cleared despite exception
-
-
-# ============================================================================
 # Tests for Fix #3 — per-thread notification routing
 # ============================================================================
 
@@ -936,15 +845,6 @@ async def test_consume_notifications_propagates_inject_exception():
 
     with pytest.raises(RuntimeError, match="kaboom"):
         await an.consume_notifications(boom_runner, state_reader)
-
-
-def _drain_one_queue_helper(q):
-    items = []
-    while True:
-        try:
-            items.append(q.get_nowait())
-        except queue.Empty:
-            return items
 
 
 # ============================================================================

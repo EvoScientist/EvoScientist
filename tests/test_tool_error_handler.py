@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from langchain_core.messages import ToolMessage
+from langgraph.errors import GraphInterrupt
 from langgraph.types import Command
 
 from EvoScientist.middleware.tool_error_handler import (
@@ -185,6 +186,14 @@ class TestWrapToolCallSync:
         req = _make_request()
 
         with pytest.raises(KeyboardInterrupt):
+            self.mw.wrap_tool_call(req, handler)
+
+    def test_graph_interrupt_propagates(self):
+        """A tool-level interrupt() (e.g. ask_user) must reach LangGraph, not become an error message."""
+        handler = MagicMock(side_effect=GraphInterrupt())
+        req = _make_request()
+
+        with pytest.raises(GraphInterrupt):
             self.mw.wrap_tool_call(req, handler)
 
 

@@ -25,7 +25,7 @@ def test_normalize_ui_backend_defaults_to_cli():
 def test_normalize_ui_backend_accepts_known_values():
     assert normalize_ui_backend("cli") == "cli"
     assert normalize_ui_backend("tui") == "tui"
-    assert normalize_ui_backend("TUI") == "tui"
+    assert normalize_ui_backend(" CLI ") == "cli"
 
 
 def test_normalize_ui_backend_unknown_lands_where_the_config_file_does():

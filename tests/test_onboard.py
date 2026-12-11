@@ -92,17 +92,36 @@ class TestSharedConstantsAlignment:
             f"only-in-choices: {actual_provider_ids - set(VALID_PROVIDERS)}"
         )
 
+    @staticmethod
+    def _offered_values(step) -> set:
+        """The ``Choice`` values *step* offers in its ``questionary.select``."""
+        captured = {}
+
+        def _capture(*args, **kwargs):
+            captured["choices"] = kwargs["choices"]
+            fake = MagicMock()
+            fake.ask.return_value = kwargs["choices"][-1].value
+            return fake
+
+        with patch(
+            "EvoScientist.config.onboard.steps.questionary.select",
+            side_effect=_capture,
+        ):
+            picked = step(EvoScientistConfig())
+        assert picked == captured["choices"][-1].value
+        return {c.value for c in captured["choices"]}
+
     def test_ui_constants_match_step_choices(self):
         from EvoScientist.config.onboard.constants import VALID_UI_BACKENDS
+        from EvoScientist.config.onboard.steps import _step_ui_backend
 
-        # _step_ui_backend hard-codes "tui", "cli", and "webui" — small enough
-        # to check by direct lookup against the canonical set.
-        assert VALID_UI_BACKENDS == frozenset({"tui", "cli", "webui"})
+        assert self._offered_values(_step_ui_backend) == set(VALID_UI_BACKENDS)
 
     def test_workspace_mode_constants_match_step_choices(self):
         from EvoScientist.config.onboard.constants import VALID_WORKSPACE_MODES
+        from EvoScientist.config.onboard.steps import _step_workspace
 
-        assert VALID_WORKSPACE_MODES == frozenset({"daemon", "run"})
+        assert self._offered_values(_step_workspace) == set(VALID_WORKSPACE_MODES)
 
     def test_valid_providers_aligns_with_provider_table(self):
         """The provider table in ``provider_keys`` has exactly one row per
@@ -185,10 +204,13 @@ class TestRenderProgress:
     def test_renders_completed_steps(self):
         """Test that completed steps are marked differently."""
         panel = render_progress(current_step=2, completed={0, 1})
-        content_str = str(panel.renderable)
-        # All step names should be present
-        for step in STEPS:
-            assert step in content_str
+        lines = [line for line in panel.renderable.plain.split("\n") if line != "│"]
+        markers = [line[0] for line in lines]
+        done, current, pending = markers[0], markers[2], markers[3]
+        assert markers[:3] == [done, done, current]
+        assert set(markers[3:]) == {pending}
+        assert len({done, current, pending}) == 3
+        assert [line[1:].strip() for line in lines] == list(STEPS)
 
     def test_panel_has_title(self):
         """Test that the panel has the expected title."""
@@ -1390,7 +1412,11 @@ class TestSetupImessage:
         assert result is True
 
     def test_not_macos(self):
-        """Test _setup_imessage returns False on non-macOS."""
+        """Off macOS no install is offered: setup reports why and stops.
+
+        The final ``else`` behaves identically, so this cannot catch the macOS
+        branch being deleted -- only it being routed into the install path.
+        """
         from EvoScientist.config.onboard.helpers import _setup_imessage
 
         with (
@@ -1398,11 +1424,17 @@ class TestSetupImessage:
                 "EvoScientist.config.onboard.helpers.validate_imessage",
                 return_value=(False, "iMessage requires macOS"),
             ),
-            patch("EvoScientist.config.onboard.helpers.console"),
+            patch("EvoScientist.config.onboard.helpers._install_imsg") as mock_install,
+            patch("EvoScientist.config.onboard.helpers.questionary") as mock_q,
+            patch("EvoScientist.config.onboard.helpers.console") as mock_console,
         ):
             result = _setup_imessage()
 
         assert result is False
+        printed = [str(c.args[0]) for c in mock_console.print.call_args_list if c.args]
+        assert any("iMessage requires macOS" in line for line in printed)
+        mock_q.confirm.assert_not_called()
+        mock_install.assert_not_called()
 
     def test_install_then_valid(self):
         """Test _setup_imessage installs and re-validates successfully."""
@@ -1959,7 +1991,7 @@ class TestStepThinking:
         """Test thinking step returns selected value."""
         from EvoScientist.config.onboard.steps import _step_thinking
 
-        config = EvoScientistConfig()
+        config = EvoScientistConfig(show_thinking=False)
 
         with patch("EvoScientist.config.onboard.steps.questionary") as mock_q:
             mock_q.select.return_value.ask.return_value = True
@@ -1971,7 +2003,7 @@ class TestStepThinking:
         """Test thinking step returns False when user selects Off."""
         from EvoScientist.config.onboard.steps import _step_thinking
 
-        config = EvoScientistConfig(show_thinking=False)
+        config = EvoScientistConfig()
 
         with patch("EvoScientist.config.onboard.steps.questionary") as mock_q:
             mock_q.select.return_value.ask.return_value = False

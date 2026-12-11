@@ -126,9 +126,19 @@ class TestFormatDiffRich:
         old = ["a", "b", "c"]
         new = ["a", "B", "c"]
         diff = "\n".join(difflib.unified_diff(old, new, lineterm="", n=3))
+        from EvoScientist.stream import diff_format
+
         result = format_diff_rich(diff)
-        # Context lines should use dim styling
-        assert "[dim]" in result
+        lines = result.splitlines()
+        context = [line for line in lines if line.endswith(("  a", "  c"))]
+        changed = [line for line in lines if f"{diff_format.GUTTER_BAR}[/" in line]
+        assert len(context) == 2
+        assert len(changed) == 2
+        # The whole gutter of a context line is dim; a changed line's marker is not.
+        assert all(
+            line.startswith(f"[dim]{diff_format.BOX_VERTICAL}") for line in context
+        )
+        assert not any(line.startswith("[dim]") for line in changed)
 
     def test_title_none_omits_header(self):
         old = ["hello"]
@@ -270,14 +280,16 @@ class TestFormatToolResultCompactEditFile:
             "[OK] Successfully replaced 1 instance(s)",
         )
         # Without tool_args, falls through to normal rendering
-        assert len(result) >= 1
+        assert [e.plain for e in result] == [
+            "  \u2514 [OK] Successfully replaced 1 instance(s)"
+        ]
 
     def test_edit_file_error_shows_error_not_diff(self):
         from EvoScientist.stream.display import format_tool_result_compact
 
         result = format_tool_result_compact(
             "edit_file",
-            "[ERROR] File not found",
+            "Error: File '/foo.py' not found",
             tool_args={
                 "path": "/foo.py",
                 "old_string": "hello",
@@ -285,11 +297,12 @@ class TestFormatToolResultCompactEditFile:
             },
         )
         # Error content should show error, not diff
-        assert len(result) >= 1
+        assert [e.plain for e in result] == ["  \u2514 Error: File '/foo.py' not found"]
+        assert result[0].style == "red dim"
 
     def test_backward_compatible_no_tool_args(self):
         from EvoScientist.stream.display import format_tool_result_compact
 
         # Existing calls without tool_args should still work
         result = format_tool_result_compact("read_file", "[OK] 42 lines")
-        assert len(result) >= 1
+        assert [e.plain for e in result] == ["  \u2514 [OK] 42 lines"]

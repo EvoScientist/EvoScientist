@@ -189,6 +189,65 @@ async def _poll_until(app, condition, *, seconds: float = 10.0) -> None:
     raise AssertionError("the expected point was never reached")
 
 
+async def test_polls_while_a_notifier_runs_start_no_second_one(monkeypatch, workspace):
+    """A poll that lands while a notifier is still consuming starts no second
+    consumer. The consume call blocks, so the app stays free and the notice
+    stays queued for the second poll. The blocked consumer holds the message
+    pump, so anything that poll scheduled runs only after the release."""
+    release = asyncio.Event()
+    calls: list[str] = []
+
+    async def _blocking_consume(**kwargs):
+        calls.append(kwargs["current_thread_id"])
+        await release.wait()
+
+    monkeypatch.setattr(tui_mod, "consume_notifications", _blocking_consume)
+    runs = _Runs()
+    runs.free = True
+    app = await _app(monkeypatch, workspace)
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        _wire(app, workspace, runs)
+        _notification(app, "task-1")
+        app._poll_channel_queue()
+        try:
+            await _until(lambda: calls)
+            app._poll_channel_queue()
+        finally:
+            release.set()
+        await pilot.pause()
+        assert len(calls) == 1
+
+
+async def test_a_failed_notifier_does_not_block_later_notices(monkeypatch, workspace):
+    """A notifier whose consume raises leaves the next poll free to deliver."""
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+
+    async def _fail_first(*args, **kwargs):
+        if consume.await_count == 1:
+            raise RuntimeError("boom")
+        await async_notifier.consume_notifications(*args, **kwargs)
+
+    consume = AsyncMock(side_effect=_fail_first)
+    monkeypatch.setattr(tui_mod, "consume_notifications", consume)
+    runs = _Runs()
+    runs.free = True
+    app = await _app(monkeypatch, workspace)
+    async with app.run_test(size=(100, 40)) as pilot:
+        try:
+            await pilot.pause()
+            _wire(app, workspace, runs)
+            _notification(app, "task-1")
+            app._poll_channel_queue()
+            await _until(lambda: consume.await_count == 1)
+            _notification(app, "task-2")
+            await _poll_until(app, lambda: runs.started == [NOTICE])
+            await _poll_until(app, lambda: _idle(app, runs))
+            assert runs.started == [NOTICE]
+        finally:
+            runs.finish_all()
+
+
 @pytest.mark.parametrize("first_load", ["failed", "cancelled", "succeeded"])
 async def test_startup_poll_delivers_after_agent_load_recovers(
     monkeypatch, workspace, first_load

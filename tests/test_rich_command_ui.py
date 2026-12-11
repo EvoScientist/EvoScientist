@@ -16,6 +16,11 @@ def _make_ui(**kwargs):
     return ui, console
 
 
+def _model_names(table: Table) -> list[str]:
+    """The Name column of the model table, as rendered."""
+    return [str(cell) for cell in table.columns[0].cells]
+
+
 class TestBasicIO:
     """Core CommandUI methods used by /model path."""
 
@@ -46,6 +51,7 @@ class TestWaitForModelPick:
         entries = [
             ("claude-sonnet-4-6", "anthropic/claude-sonnet", "anthropic"),
             ("gpt-4o", "openai/gpt-4o", "openai"),
+            ("claude-sonnet-4-6", "openrouter/claude-sonnet", "openrouter"),
         ]
         result = await ui.wait_for_model_pick(
             entries,
@@ -57,17 +63,29 @@ class TestWaitForModelPick:
         assert console.print.call_count == 2
         first_arg = console.print.call_args_list[0].args[0]
         assert isinstance(first_arg, Table)
+        # Only the row whose name and provider both match is marked.
+        assert _model_names(first_arg) == [
+            "claude-sonnet-4-6 *",
+            "gpt-4o",
+            "claude-sonnet-4-6",
+        ]
 
         usage_arg = console.print.call_args_list[1].args[0]
         assert "Usage: /model" in usage_arg
         assert "--save" in usage_arg
 
     @pytest.mark.parametrize(
-        "entries",
-        [[("claude-sonnet-4-6", "anthropic/claude-sonnet", "anthropic")], []],
+        ("entries", "names"),
+        [
+            (
+                [("claude-sonnet-4-6", "anthropic/claude-sonnet", "anthropic")],
+                ["claude-sonnet-4-6"],
+            ),
+            ([], []),
+        ],
         ids=["one-entry", "no-entries"],
     )
-    async def test_no_current_model_no_marker(self, entries):
+    async def test_no_current_model_no_marker(self, entries, names):
         ui, console = _make_ui()
         await ui.wait_for_model_pick(
             entries,
@@ -76,6 +94,7 @@ class TestWaitForModelPick:
         )
         # Header table + usage hint are printed even with no entries.
         assert console.print.call_count == 2
+        assert _model_names(console.print.call_args_list[0].args[0]) == names
 
 
 class TestPhaseAMigrated:
@@ -168,10 +187,8 @@ class TestWaitForThreadPick:
         ]
 
     async def test_returns_selected_thread_id(self, monkeypatch):
-        import EvoScientist.cli.rich_command_ui as mod
-
         ui, _ = _make_ui()
-        prompt = self._fake_prompt("abc123")
+        prompt = self._fake_prompt("def456")
         called = {}
 
         def fake_select(title, choices, style):
@@ -181,13 +198,11 @@ class TestWaitForThreadPick:
 
         monkeypatch.setattr("questionary.select", fake_select)
         result = await ui.wait_for_thread_pick(self._threads(), "abc123", "pick:")
-        assert result == "abc123"
+        assert result == "def456"
         assert called["title"] == "pick:"
         # _build_items prepends a workspace header — choices has headers +
         # thread Choice entries.
         assert len(called["choices"]) >= 2
-        # Table import removed; this test no longer depends on console output.
-        assert mod.RichCLICommandUI is not None  # sanity
 
     async def test_current_thread_marker_in_label(self, monkeypatch):
         ui, _ = _make_ui()

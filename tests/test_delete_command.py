@@ -79,8 +79,12 @@ class TestDeleteCommand:
         ]
         store = FakeThreadStore(threads=threads)
         ctx.graph_gateway = FakeGraphGateway(thread_store=store)
+        ctx.graph_gateway.resolve_thread = AsyncMock()
+        ctx.graph_gateway.delete_thread = AsyncMock()
         await DeleteCommand().execute(ctx, [])
         ui.wait_for_thread_pick.assert_awaited_once()
+        ctx.graph_gateway.resolve_thread.assert_not_awaited()
+        ctx.graph_gateway.delete_thread.assert_not_awaited()
 
 
 async def test_unresolved_uuid_does_not_bypass_command_resolution():

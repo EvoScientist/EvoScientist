@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from unittest import mock
 
+import pytest
 from rich.text import Text
 
 from EvoScientist.cli.widgets.thread_selector import (
@@ -48,6 +50,18 @@ _THREADS = [
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def frozen_now(monkeypatch):
+    """Fix the clock two hours after ``_THREADS[0]["updated_at"]``."""
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 3, 9, 12, 0, tzinfo=UTC)
+
+    monkeypatch.setattr("EvoScientist.sessions.datetime", _FrozenDatetime)
+
+
 class TestBuildRowText:
     def test_selected_has_cursor(self):
         text = build_row_text(_THREADS[0], selected=True)
@@ -80,10 +94,9 @@ class TestBuildRowText:
         text = build_row_text(_THREADS[0])
         assert "claude-sonnet-4-6" in text.plain
 
-    def test_empty_model_omitted(self):
-        text = build_row_text(_THREADS[2])
-        plain = text.plain
-        assert "ghi11111" in plain
+    def test_empty_model_omitted(self, frozen_now):
+        thread = {**_THREADS[2], "updated_at": _THREADS[0]["updated_at"]}
+        assert build_row_text(thread).plain.endswith("(0 msgs)  2 hours ago")
 
     def test_long_preview_truncated(self):
         long_thread = {**_THREADS[0], "preview": "A" * 60}
@@ -91,13 +104,13 @@ class TestBuildRowText:
         assert "\u2026" in text.plain
         assert "A" * 60 not in text.plain
 
-    def test_relative_time_shown(self):
+    def test_relative_time_shown(self, frozen_now):
         text = build_row_text(_THREADS[0])
-        assert "abc12345" in text.plain
+        assert text.plain.endswith("claude-sonnet-4-6  2 hours ago")
 
     def test_no_time_for_none_updated_at(self):
-        text = build_row_text(_THREADS[2])
-        assert "ghi11111" in text.plain
+        text = build_row_text({**_THREADS[0], "updated_at": None})
+        assert text.plain.endswith("(12 msgs)  claude-sonnet-4-6")
 
 
 # ---------------------------------------------------------------------------

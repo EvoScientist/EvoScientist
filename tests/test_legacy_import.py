@@ -417,6 +417,10 @@ async def test_import_unhashable_run_kind_is_user_cron(runtime_store, workspace)
     report = await legacy_import.import_once(workspace)
 
     assert report is not None
+    assert report.skipped == []
+    (imported,) = runtime_store["crons"]
+    assert str(imported["cron_id"]) == "11111111-1111-1111-1111-111111111111"
+    assert imported["metadata"]["run_kind"] == ["odd"]
     assert _marked(workspace)
 
 

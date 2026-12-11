@@ -61,10 +61,11 @@ class TestSlashCommandCompleter:
 
     def test_display_meta_is_description(self):
         completer = SlashCommandCompleter()
+        from EvoScientist.commands.implementation.general import HelpCommand
+
         completions = list(completer.get_completions(_doc("/he"), None))
-        for c in completions:
-            if c.text == "/help":
-                assert c.display_meta is not None
+        metas = [c.display_meta_text for c in completions if c.text == "/help"]
+        assert metas == [HelpCommand.description]
 
     def test_subcommand_completions_match_engine_order(self):
         """Subcommand completions preserve the order from compute_completions."""

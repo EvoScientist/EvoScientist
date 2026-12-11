@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from EvoScientist.EvoScientist import HITL_INTERRUPT_ON
 from EvoScientist.middleware.code_interpreter import (
     _DEFAULT_PTC_ALLOWLIST,
     create_code_interpreter_middleware,
@@ -31,6 +32,21 @@ def test_async_tools_that_track_tasks_stay_out_of_allowlist():
         assert name not in _DEFAULT_PTC_ALLOWLIST
     for name in ("check_async_task", "list_async_tasks"):
         assert name in _DEFAULT_PTC_ALLOWLIST
+
+
+def test_ptc_allowlist_excludes_approval_gated_tools():
+    """Code-interpreter calls skip HITL, so no gated tool may be allowlisted.
+
+    The gated set comes from ``HITL_INTERRUPT_ON`` so a newly gated tool is
+    covered automatically. ``write_file`` and ``edit_file`` are not in that set
+    but mutate the workspace, so they stay out of the read-only allowlist too.
+    """
+    forbidden = set(HITL_INTERRUPT_ON) | {"write_file", "edit_file"}
+    allowlist = create_code_interpreter_middleware()._ptc
+    # Entries may be tool objects as well as names.
+    names = {getattr(entry, "name", entry) for entry in allowlist}
+    assert names
+    assert not forbidden & names
 
 
 def test_filter_tools_for_ptc_accepts_default_allowlist():

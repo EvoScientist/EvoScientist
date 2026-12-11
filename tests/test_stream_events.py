@@ -2181,6 +2181,11 @@ class TestRubricEvents:
         assert done["response"].startswith("Draft.")
         assert done["last_pass_response"] == ""
 
+    async def test_a_failed_pass_with_no_answer_yet_adds_nothing(self):
+        collected = await collect_events(FakeV3Agent([self._verdict("needs_revision")]))
+        assert [e for e in collected if e.get("type") == "text"] == []
+        assert [e for e in collected if e.get("type") == "done"][-1]["response"] == ""
+
 
 class TestModelRetryRollback:
     """The decoder discards a failed call's output between its model_call start and end events."""

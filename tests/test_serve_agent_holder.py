@@ -20,6 +20,7 @@ from EvoScientist.cli.channel import (
     _register_channel_request,
 )
 from EvoScientist.cli.commands import (
+    ServeRuntimeState,
     _make_serve_cmd_completed_hook,
     _make_serve_handle_session_resume_cb,
     _make_serve_start_new_session_cb,
@@ -128,24 +129,6 @@ async def test_hook_syncs_channel_runtime():
     assert runtime.thread_id == "t"
 
 
-async def test_hook_noop_when_agent_unchanged():
-    """Commands like ``/evoskills`` don't touch ``ctx.agent`` — the
-    runtime state must stay put."""
-    original_agent = _agent("original-agent")
-    state = runtime_state(agent=original_agent)
-    hook = _make_serve_cmd_completed_hook(state)
-
-    ctx = MagicMock()
-    ctx.agent = original_agent  # no swap
-    ctx.thread_id = state.thread_id
-    cmd = MagicMock()
-    cmd.name = "/evoskills"
-
-    await hook(ctx, original_agent, cmd)
-
-    assert state.agent is original_agent
-
-
 async def test_hook_noop_when_ctx_agent_is_none():
     """Guard against commands that reset ``ctx.agent`` to ``None`` —
     we never want to write ``None`` into runtime state."""
@@ -230,21 +213,28 @@ async def test_hook_syncs_channel_runtime_thread_id():
     assert runtime.thread_id == "new-tid"
 
 
-async def test_hook_noop_when_thread_id_unchanged():
-    """Most commands don't touch thread_id — runtime state stays put."""
+async def test_hook_noop_when_thread_id_unchanged(monkeypatch):
+    """A ``/resume`` that lands on the current thread switches nothing."""
     agent = _agent("a")
     state = runtime_state(agent=agent, thread_id="same-tid")
     hook = _make_serve_cmd_completed_hook(state)
+    switches: list = []
+    monkeypatch.setattr(
+        ServeRuntimeState,
+        "set_thread_id",
+        lambda self, *args, **kwargs: switches.append(args),
+    )
 
     ctx = MagicMock()
     ctx.agent = agent
     ctx.thread_id = "same-tid"
+    ctx.dirs = state.dirs
     cmd = MagicMock()
-    cmd.name = "/evoskills"
+    cmd.name = "/resume"
 
     await hook(ctx, agent, cmd)
 
-    assert state.thread_id == "same-tid"
+    assert switches == []
 
 
 async def test_hook_skips_resume_warning_when_thread_unchanged():
