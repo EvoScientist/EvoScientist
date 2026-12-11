@@ -28,8 +28,3 @@ def test_resume_flag_listed_in_help():
     plain = _plain_help()
     assert "--resume" in plain
     assert "--thread-id" in plain
-
-
-def test_thread_id_flag_still_works():
-    """Backwards compatibility: --thread-id should remain a valid flag."""
-    assert "--thread-id" in _plain_help()

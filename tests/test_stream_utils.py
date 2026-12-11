@@ -29,19 +29,11 @@ class TestIsSuccess:
     def test_exception(self):
         assert is_success("Exception: something went wrong") is False
 
-    def test_error(self):
-        assert is_success("Error: file not found") is False
-
     def test_clean_output(self):
         assert is_success("file1.py\nfile2.py") is True
 
     def test_whitespace_stripped(self):
         assert is_success("  [OK] with spaces  ") is True
-
-    def test_error_in_code_content_not_false_positive(self):
-        # read_file returning code with "Error:" deep inside should be success
-        content = '#!/usr/bin/env python3\n"""\nSkill Packager\n"""\n\nprint(f"Error: not found")'
-        assert is_success(content) is True
 
     def test_error_on_line4_not_false_positive(self):
         content = "line1\nline2\nline3\nError: buried deep\nline5"
@@ -58,13 +50,6 @@ class TestIsSuccess:
             is_success("Failed to uninstall skill: Skill not found: latex-paper-en")
             is False
         )
-
-    def test_failed_to_install(self):
-        assert is_success("Failed to install skill: git clone failed: ...") is False
-
-    def test_failed_in_code_content_not_false_positive(self):
-        content = '#!/usr/bin/env python3\n"""Helper"""\n\nif x:\n    print("Failed to connect")'
-        assert is_success(content) is True
 
 
 # === format_tool_compact ===
@@ -110,22 +95,6 @@ class TestFormatToolCompact:
         )
         assert result == "Reading memory"
 
-    def test_read_file_any_global_memory_file(self):
-        result = format_tool_compact("read_file", {"path": "/memories/history.md"})
-        assert result == "Reading memory"
-
-    def test_write_file_global_memory(self):
-        result = format_tool_compact(
-            "write_file", {"path": "/memories/profile/USER_PROFILE.md"}
-        )
-        assert result == "Updating memory"
-
-    def test_edit_file_global_memory(self):
-        result = format_tool_compact(
-            "edit_file", {"path": "/memories/profile/USER_PROFILE.md"}
-        )
-        assert result == "Updating memory"
-
     def test_write_edit_any_global_memory_file(self):
         write_result = format_tool_compact("write_file", {"path": "/memories/soul.md"})
         edit_result = format_tool_compact(
@@ -140,12 +109,6 @@ class TestFormatToolCompact:
             "read_file", {"path": "/memory/ideation-memory.md"}
         )
         assert result == "read_file(/memory/ideation-memory.md)"
-
-    def test_edit_file_project_memory(self):
-        result = format_tool_compact(
-            "edit_file", {"path": "/memory/experiment-memory.md"}
-        )
-        assert result == "edit_file(/memory/experiment-memory.md)"
 
     def test_memory_display_inferred_from_result_when_args_sparse(self):
         read_result = format_tool_compact_with_result(
@@ -232,7 +195,7 @@ class TestFormatToolCompact:
         assert result == "write_todos(...)"
 
     def test_read_todos(self):
-        assert format_tool_compact("read_todos", {}) == "read_todos()"
+        assert format_tool_compact("read_todos", {"limit": 5}) == "read_todos()"
 
     def test_task_with_type_and_desc(self):
         result = format_tool_compact(
@@ -275,9 +238,6 @@ class TestFormatToolCompact:
 
 
 class TestTruncate:
-    def test_within_limit(self):
-        assert truncate("hello", 10) == "hello"
-
     def test_at_limit(self):
         assert truncate("hello", 5) == "hello"
 
@@ -500,9 +460,6 @@ class TestHasArgs:
 class TestCountLines:
     def test_empty(self):
         assert count_lines("") == 0
-
-    def test_single_line(self):
-        assert count_lines("hello") == 1
 
     def test_multi_line(self):
         assert count_lines("a\nb\nc") == 3

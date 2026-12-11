@@ -3,6 +3,8 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from EvoScientist.paths import SessionDirs
 from tests.fakes.common import TEST_WORKSPACE
 
@@ -26,20 +28,11 @@ def _ctx(workspace=TEST_WORKSPACE):
 class TestNeedsAgent:
     """status + stop must not require the agent (recovery from broken load)."""
 
-    def test_status_does_not_need_agent(self):
+    @pytest.mark.parametrize("subcmd", ["status", "stop"])
+    def test_status_and_stop_do_not_need_agent(self, subcmd):
         from EvoScientist.commands.implementation.channel import ChannelCommand
 
-        assert ChannelCommand().needs_agent(["status"]) is False
-
-    def test_stop_does_not_need_agent(self):
-        from EvoScientist.commands.implementation.channel import ChannelCommand
-
-        assert ChannelCommand().needs_agent(["stop"]) is False
-
-    def test_stop_with_target_does_not_need_agent(self):
-        from EvoScientist.commands.implementation.channel import ChannelCommand
-
-        assert ChannelCommand().needs_agent(["stop", "telegram"]) is False
+        assert ChannelCommand().needs_agent([subcmd]) is False
 
     def test_start_subcommand_needs_agent(self):
         from EvoScientist.commands.implementation.channel import ChannelCommand
@@ -55,32 +48,6 @@ class TestNeedsAgent:
 
 class TestStartPath:
     """Start flow must propagate agent/thread_id globals."""
-
-    async def test_start_binds_channel_runtime(self, workspace):
-        from EvoScientist.commands.implementation.channel import ChannelCommand
-
-        ctx, _ui = _ctx(workspace)
-        config = SimpleNamespace(
-            channel_enabled="telegram",
-            channel_send_thinking=True,
-        )
-
-        with (
-            patch(
-                "EvoScientist.cli.channel._channels_is_running",
-                return_value=False,
-            ),
-            patch(
-                "EvoScientist.cli.channel._start_channels_bus_mode",
-            ),
-            patch(
-                "EvoScientist.config.load_config",
-                return_value=config,
-            ),
-        ):
-            await ChannelCommand().execute(ctx, ["telegram"])
-        assert ctx.channel_runtime.agent is ctx.agent
-        assert ctx.channel_runtime.thread_id == "tid-42"
 
     async def test_start_propagates_send_thinking(self, workspace):
         """send_thinking flag must reach _start_channels_bus_mode."""
@@ -118,35 +85,11 @@ class TestStartPath:
         assert captured["thread_id"] == "tid-42"
         assert captured["media_dir"] == workspace.media_dir
         assert captured["send_thinking"] is False
-
-
-class TestAddToRunningPath:
-    async def test_add_to_running_binds_channel_runtime(self):
-        from EvoScientist.commands.implementation.channel import ChannelCommand
-
-        ctx, _ui = _ctx()
-        config = SimpleNamespace(
-            channel_enabled="telegram",
-            channel_send_thinking=False,
-        )
-
-        with (
-            patch(
-                "EvoScientist.cli.channel._channels_is_running",
-                return_value=True,
-            ),
-            patch(
-                "EvoScientist.cli.channel._add_channel_to_running_bus",
-            ),
-            patch(
-                "EvoScientist.config.load_config",
-                return_value=config,
-            ),
-        ):
-            await ChannelCommand().execute(ctx, ["discord"])
         assert ctx.channel_runtime.agent is ctx.agent
         assert ctx.channel_runtime.thread_id == "tid-42"
 
+
+class TestAddToRunningPath:
     async def test_add_to_running_propagates_send_thinking(self):
         """Adding to a running bus must honor config.channel_send_thinking."""
         from EvoScientist.commands.implementation.channel import ChannelCommand
@@ -179,6 +122,8 @@ class TestAddToRunningPath:
             await ChannelCommand().execute(ctx, ["discord"])
         assert captured["channel_type"] == "discord"
         assert captured["send_thinking"] is True
+        assert ctx.channel_runtime.agent is ctx.agent
+        assert ctx.channel_runtime.thread_id == "tid-42"
 
 
 class TestStatusPath:

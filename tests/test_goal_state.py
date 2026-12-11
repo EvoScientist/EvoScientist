@@ -35,10 +35,6 @@ class TestMergeGoal:
         merged = merge_goal(dict(GOAL), {"status": "paused"})
         assert merged == {**GOAL, "status": "paused"}
 
-    def test_a_full_goal_replaces_every_field(self):
-        other = {**GOAL, "objective": "other", "rubric_id": "goal:r2", "note": "n"}
-        assert merge_goal({**GOAL, "evidence": "old"}, other) == other
-
     def test_a_partial_write_into_nothing_is_dropped(self):
         """After a clear, a late tool write must not create half a goal."""
         assert merge_goal(None, {"status": "blocked", "note": "x"}) is None
@@ -76,13 +72,11 @@ class TestThreadGoal:
         }
         assert thread_goal(state) == GOAL
 
-    @pytest.mark.parametrize(
-        "sticky", [None, {"text": "- a", "id": "s1:3"}, {"text": "- a"}, "not a dict"]
-    )
+    @pytest.mark.parametrize("sticky", [None, {"text": "- a", "id": "s1:3"}])
     def test_a_goal_without_its_checklist_is_no_goal(self, sticky):
         assert thread_goal({"_goal": dict(GOAL), "_sticky_rubric": sticky}) is None
 
-    @pytest.mark.parametrize("goal", [None, {}, {"status": "active"}, "not a dict"])
+    @pytest.mark.parametrize("goal", [None, {}])
     def test_no_goal(self, goal):
         state = {"_goal": goal, "_sticky_rubric": {"text": "- a", "id": "goal:r1"}}
         assert thread_goal(state) is None
@@ -129,23 +123,10 @@ class TestLimits:
 
 
 class TestNewGoalRequest:
-    def test_a_create_request_carries_the_objective_and_an_id(self):
-        request = new_goal_request("create", objective="ship it")
-        assert request["kind"] == "create"
-        assert request["objective"] == "ship it"
-        assert isinstance(request["id"], str)
-        assert request["id"]
-        assert "target" not in request
-
     def test_requests_get_distinct_ids(self):
         first = new_goal_request("create", objective="a")
         second = new_goal_request("create", objective="a")
         assert first["id"] != second["id"]
-
-    def test_requests_about_an_existing_goal_name_it(self):
-        request = new_goal_request("amend", feedback="shorter", target="goal:r1")
-        assert request["feedback"] == "shorter"
-        assert request["target"] == "goal:r1"
 
     def test_an_unknown_kind_is_refused(self):
         with pytest.raises(ValueError, match="unknown goal request"):

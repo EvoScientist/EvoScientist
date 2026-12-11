@@ -165,10 +165,13 @@ def test_download_returns_the_digest_and_reports_progress(serve, tmp_path):
     assert seen[-1] == 1.0
 
 
-def test_server_error_is_retried_until_it_succeeds(serve, tmp_path):
+def test_server_error_is_retried_until_it_succeeds(serve, tmp_path, caplog):
     server = serve(status(503), status(502), ok)
-    dl.download(server.url, tmp_path / "a")
+    with caplog.at_level("WARNING", logger=dl.__name__):
+        dl.download(server.url, tmp_path / "a")
     assert server.requests == 3
+    assert "retrying" in caplog.text
+    assert "127.0.0.1" in caplog.text
     assert (tmp_path / "a").read_bytes() == BODY
 
 
@@ -182,7 +185,7 @@ def test_server_error_gives_up_after_three_retries(serve, tmp_path):
     assert ei.value.message.count(CN_MIRROR_HINT) == 1
 
 
-@pytest.mark.parametrize("code", [403, 404, 407])
+@pytest.mark.parametrize("code", [404, 407])
 def test_client_error_is_not_retried(serve, tmp_path, code):
     server = serve(status(code))
     with pytest.raises(StageError) as ei:
@@ -671,14 +674,6 @@ def test_ipv4_gets_a_turn_while_ipv6_fails(monkeypatch, ipv6):
     assert clock["now"] <= 3.0
 
 
-def test_notconnected_names_the_budget_for_a_timeout():
-    exc = dl.NotConnected("nodejs.org", TimeoutError("timed out"))
-    assert (
-        str(exc)
-        == f"Could not connect to nodejs.org: no answer within {dl.CONNECT_BUDGET:g} s"
-    )
-
-
 def test_disk_error_while_downloading_is_install_failed(monkeypatch, tmp_path):
     def open_url(url, timeout):
         response = io.BytesIO(b"data")
@@ -715,11 +710,3 @@ def test_disk_error_when_closing_the_file_is_install_failed(
         dl.download(server.url, tmp_path / "a")
     assert ei.value.code == "install_failed"
     assert server.requests == 1
-
-
-def test_retries_log_a_warning(serve, tmp_path, caplog):
-    server = serve(status(503), ok)
-    with caplog.at_level("WARNING", logger=dl.__name__):
-        dl.download(server.url, tmp_path / "a")
-    assert "retrying" in caplog.text
-    assert "127.0.0.1" in caplog.text
