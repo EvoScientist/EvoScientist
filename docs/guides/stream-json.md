@@ -72,7 +72,7 @@ The first row that matches decides:
 
 ### History Replay
 
-A frontend that restores a conversation replays the thread's stored messages as these same events, in order: `thinking`, `text`, `tool_call`, `tool_result`, `file_change` and `summarization`. Sub-agent work is not stored, so a `task` call replays as its call and final result. A replayed `tool_result` for a call that did not run to its end carries `ended`: `rejected` (it was asked about at an approval and did not run: refused, left unanswered, or past the approval round limit) or `interrupted` (closed without a result when the turn was stopped, failed, or ended at an approval or question before it finished). Replay adds one event a `stream-json` run never emits:
+A frontend that restores a conversation replays the thread's stored messages as these same events, in order: `thinking`, `text`, `tool_call`, `tool_result`, `file_change` and `summarization`. Sub-agent work is not stored, so a `task` call replays as its call and final result. A replayed `tool_result` for a call that did not run to its end carries `ended`: `rejected` (it was asked about at an approval and did not run: refused, left unanswered, stopped there, or past the approval round limit) or `interrupted` (closed without a result when the turn was stopped, failed, or ended at an approval or question before it finished). Replay adds one event a `stream-json` run never emits:
 
 | `type` | Fields | Meaning |
 |---|---|---|
