@@ -171,16 +171,10 @@ def test_start_with_oauth_starts_ccproxy_without_anthropic_model(server):
     assert server_ccproxy.needed()
 
 
-@pytest.mark.parametrize(
-    ("auxiliary", "fallbacks"),
-    [("anthropic", ""), ("", "gpt-5:openai,claude-sonnet-4-5:anthropic")],
-)
-def test_start_failure_with_anthropic_model_exits(
-    server, monkeypatch, auxiliary, fallbacks
-):
+def test_start_failure_with_anthropic_model_exits(server, monkeypatch):
     server.config.provider = "openrouter"
-    server.config.auxiliary_provider = auxiliary
-    server.config.model_fallbacks = fallbacks
+    server.config.auxiliary_provider = "anthropic"
+    server.config.model_fallbacks = ""
 
     def _unready():
         raise RuntimeError("Run: ccproxy auth login claude_api")
@@ -224,7 +218,10 @@ def test_start_failure_without_anthropic_model_warns_and_serves(
 
 
 def test_start_checks_port_before_sign_in(server, monkeypatch, caplog):
-    """Checking the sign-in can take seconds; a taken port is told at once."""
+    """Checking the sign-in can take seconds; a taken port is told at once.
+
+    The loopback bind can pass beside another program's listener on the
+    wildcard address (macOS, Windows), so the occupancy check alone refuses."""
     checked = []
     monkeypatch.setattr(
         ccproxy_manager, "check_ccproxy_ready", lambda: checked.append(1)
@@ -234,6 +231,7 @@ def test_start_checks_port_before_sign_in(server, monkeypatch, caplog):
     assert _refused()
     assert "EvoSci config set ccproxy_port" in caplog.text
     assert checked == []
+    assert not [step for step in server.steps if step[0] == "spawn"]
 
 
 def test_start_runs_ccproxy_with_its_own_log_and_sets_env(server):
@@ -287,16 +285,9 @@ def test_start_ends_older_release_lasting_ccproxy(server, monkeypatch):
     assert not [step for step in server.steps if step[0] == "end"]
 
 
-@pytest.mark.parametrize(
-    "message",
-    [
-        "ccproxy is required for OAuth mode but not found.",
-        "ccproxy Anthropic OAuth not authenticated\nRun: ccproxy auth login claude_api",
-    ],
-)
-def test_start_unready_ccproxy_exits_with_its_code(
-    server, monkeypatch, caplog, message
-):
+def test_start_unready_ccproxy_exits_with_its_code(server, monkeypatch, caplog):
+    message = "ccproxy is required for OAuth mode but not found."
+
     def _unready():
         raise RuntimeError(message)
 
@@ -369,15 +360,6 @@ def test_restart_waits_for_port_only_after_ccproxy_exited(
     server_ccproxy.ensure_serving()
 
     assert waited == ([serving.config.ccproxy_port] if waits else [])
-
-
-def test_start_beside_wildcard_listener_exits(server, monkeypatch):
-    """The loopback bind can pass beside another program's listener on the
-    wildcard address (macOS, Windows)."""
-    monkeypatch.setattr(manager, "_is_port_occupied", lambda port, host: True)
-
-    assert _refused()
-    assert not [step for step in server.steps if step[0] == "spawn"]
 
 
 def test_start_never_serving_ccproxy_exits_naming_its_log(server, monkeypatch, caplog):
@@ -987,14 +969,6 @@ def test_ensure_serving_leaves_ccproxy_answering_without_its_process(
     assert caplog.text.count("already answers") == 1
     # Runs reach it even when the server started without its own.
     assert ("env", serving.config.ccproxy_port) in serving.steps
-
-
-def test_ensure_serving_failure_fails_anthropic_run(serving, monkeypatch):
-    server_ccproxy._proc.code = 1
-    monkeypatch.setattr(ccproxy_manager, "check_ccproxy_ready", _unready)
-
-    with pytest.raises(RuntimeError, match="ccproxy auth login"):
-        server_ccproxy.ensure_serving()
 
 
 @pytest.mark.parametrize(

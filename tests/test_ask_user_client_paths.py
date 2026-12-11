@@ -9,10 +9,11 @@ the client actually displayed. The Rich CLI loop is covered by
   LangGraph recognises (only xxh3-128 hex digest keys are) and would be
   handed to the node as the answer itself, losing the user's answer;
 - the channels consumer (``InboundConsumer._stream_with_hitl``): the
-  ask_user events of one turn are drained one ``_resolve_ask_user`` round
-  each, every resume keyed by the displayed event's interrupt id;
-- the TUI branch (``tui_interactive`` ask_user handling): the same drain
-  through the interactive widget wait, in display order;
+  ask_user events of one step are asked one ``_resolve_ask_user`` call each
+  and answered by one resume, every answer keyed by the displayed event's
+  interrupt id (ids of another shape are answered one round each);
+- the TUI branch (``tui_interactive`` ask_user handling): the same through
+  the interactive widget wait, in display order;
 - the server gateway: a keyed answer is posted for that interrupt only.
 """
 
@@ -94,23 +95,49 @@ async def _consumer_turn(consumer) -> list:
     return queued
 
 
+# Real interrupt ids are xxh3-128 digests; ids of another shape cannot share
+# one resume, so each is answered in its own round.
+ID_1, ID_2 = "1" * 32, "2" * 32
+
+
+def _two_questions_script(ids: tuple[str, str], last: list[dict]) -> list[list[dict]]:
+    """One step parks BOTH questions. Answered together, the resume finishes;
+    otherwise the resume stream re-emits the still-pending sibling."""
+    first = [_ask(ids[0], "Colour?"), _ask(ids[1], "Size?")]
+    if ids == (ID_1, ID_2):
+        return [first, last]
+    return [first, [_ask(ids[1], "Size?")], last]
+
+
+def _expected_resumes(ids: tuple[str, str]) -> list[dict]:
+    if ids == (ID_1, ID_2):
+        return [{ID_1: ANSWER_RED, ID_2: ANSWER_LARGE}]
+    return [{ids[0]: ANSWER_RED}, {ids[1]: ANSWER_LARGE}]
+
+
+TWO_QUESTION_IDS = pytest.mark.parametrize(
+    "ids",
+    [
+        pytest.param((ID_1, ID_2), id="one-resume"),
+        pytest.param(("id-1", "id-2"), id="not-interrupt-ids"),
+    ],
+)
+
+
 class TestChannelsConsumerAskUserResume:
     """Two ask_user events in one step, drained through the consumer."""
 
-    async def test_each_round_keys_its_resume_by_the_displayed_interrupt_id(
-        self, workspace
+    @TWO_QUESTION_IDS
+    async def test_each_answer_is_keyed_by_the_displayed_interrupt_id(
+        self, workspace, ids
     ):
-        script = [
-            # One step parks BOTH questions; the consumer stops at the
-            # first ask_user event it sees.
-            [_ask("id-1", "Colour?"), _ask("id-2", "Size?")],
-            # The resume stream re-emits the still-pending sibling.
-            [_ask("id-2", "Size?")],
+        script = _two_questions_script(
+            ids,
             [
                 {"type": "text", "content": "Both answers received."},
                 {"type": "done", "content": "Both answers received."},
             ],
-        ]
+        )
         gateway = FakeGraphGateway(stream=scripted_stream(script))
         consumer = _consumer(workspace, gateway)
 
@@ -125,18 +152,16 @@ class TestChannelsConsumerAskUserResume:
 
         queued = await _consumer_turn(consumer)
 
-        # One _resolve_ask_user per round, each seeing the event displayed,
+        # One _resolve_ask_user per question, each seeing the event displayed,
         # in first-emitted order.
         assert consumer._resolve_ask_user.await_count == 2
         assert [event["questions"][0]["question"] for event in resolved] == [
             "Colour?",
             "Size?",
         ]
-        # Each resume is keyed by the id of the event it was displayed for.
-        resumes = [r.message for r in gateway.requests[1:]]
-        assert len(resumes) == 2
-        assert resumes[0].resume == {"id-1": ANSWER_RED}
-        assert resumes[1].resume == {"id-2": ANSWER_LARGE}
+        # Each answer is keyed by the id of the event it was displayed for.
+        resumes = [r.message.resume for r in gateway.requests[1:]]
+        assert resumes == _expected_resumes(ids)
         # The turn produced its response on the channel.
         assert any("Both answers received." in out.content for out in queued)
 
@@ -144,20 +169,14 @@ class TestChannelsConsumerAskUserResume:
 class TestTuiAskUserResume:
     """The TUI branch: the widget wait feeds the resume, one round each."""
 
-    async def test_each_round_keys_its_resume_by_the_displayed_interrupt_id(
-        self, monkeypatch, workspace
+    @TWO_QUESTION_IDS
+    async def test_each_answer_is_keyed_by_the_displayed_interrupt_id(
+        self, monkeypatch, workspace, ids
     ):
         from EvoScientist.gateway import RuntimeGateways
         from tests.fakes.tui import FINISHED_REPLY, capture_app
 
-        script = [
-            # One step parks BOTH questions; the TUI stops at the first
-            # ask_user event it sees.
-            [_ask("id-1", "Colour?"), _ask("id-2", "Size?")],
-            # The resume stream re-emits the still-pending sibling.
-            [_ask("id-2", "Size?")],
-            FINISHED_REPLY,
-        ]
+        script = _two_questions_script(ids, FINISHED_REPLY)
         app = await capture_app(monkeypatch, workspace)
         gateway = FakeGraphGateway(stream=pausing_stream(script))
         async with app.run_test(size=(80, 24)) as pilot:
@@ -181,13 +200,11 @@ class TestTuiAskUserResume:
             response = await app._stream_with_widgets("pick for me")
 
         assert response == "finished"
-        # The questions were asked in first-emitted order, one per round.
+        # The questions were asked in first-emitted order.
         assert asked == ["Colour?", "Size?"]
-        # Each resume is keyed by the id of the event it was displayed for.
-        resumes = [r.message for r in gateway.requests[1:]]
-        assert len(resumes) == 2
-        assert resumes[0].resume == {"id-1": ANSWER_RED}
-        assert resumes[1].resume == {"id-2": ANSWER_LARGE}
+        # Each answer is keyed by the id of the event it was displayed for.
+        resumes = [r.message.resume for r in gateway.requests[1:]]
+        assert resumes == _expected_resumes(ids)
 
 
 @pytest.mark.parametrize(

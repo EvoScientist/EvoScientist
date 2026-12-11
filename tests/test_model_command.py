@@ -66,28 +66,6 @@ class TestExtractModelAndProvider:
         with pytest.raises(ValueError, match="Unknown model"):
             extract_model_and_provider(["my-custom-model", "anthropic"])
 
-    def test_custom_openai_provider_accepts_endpoint_model(self):
-        """An id only the custom endpoint serves is not in MODELS.
-        ``custom-openai`` must pass it through, like ``ollama`` does."""
-        from EvoScientist.commands.implementation.model import (
-            extract_model_and_provider,
-        )
-
-        assert extract_model_and_provider(["fake-agent", "custom-openai"]) == (
-            "fake-agent",
-            "custom-openai",
-        )
-
-    def test_provider_override_on_known_model(self):
-        from EvoScientist.commands.implementation.model import (
-            extract_model_and_provider,
-        )
-
-        # Known model with explicit provider override uses the override
-        name, prov = extract_model_and_provider(["claude-sonnet-5-5", "openrouter"])
-        assert name == "claude-sonnet-5-5"
-        assert prov == "openrouter"
-
     def test_ollama_provider_accepts_arbitrary_name(self):
         """Ollama models are locally-installed — the registry doesn't know
         them. The ``ollama`` provider must pass any name through verbatim."""
@@ -97,15 +75,6 @@ class TestExtractModelAndProvider:
 
         name, prov = extract_model_and_provider(["llama3.3:8b", "ollama"])
         assert name == "llama3.3:8b"
-        assert prov == "ollama"
-
-    def test_ollama_provider_accepts_dotted_tag(self):
-        from EvoScientist.commands.implementation.model import (
-            extract_model_and_provider,
-        )
-
-        name, prov = extract_model_and_provider(["qwen3-coder-next:latest", "ollama"])
-        assert name == "qwen3-coder-next:latest"
         assert prov == "ollama"
 
 
@@ -189,8 +158,12 @@ class TestModelCommandSwitch:
                 "EvoScientist.cli.agent._load_agent",
                 return_value=new_agent,
             ),
+            patch("EvoScientist.config.settings.set_config_values") as mock_save,
         ):
             await cmd.execute(ctx, ["claude-opus-5-5"])
+
+        # Without --save the config file is not written.
+        mock_save.assert_not_called()
 
         # The switch is committed via set_active_config(temp_cfg), not by
         # mutating the original cfg object in place.
@@ -207,6 +180,7 @@ class TestModelCommandSwitch:
         msg = ui.append_system.call_args[0][0]
         assert "claude-opus-5-5" in msg
         assert "anthropic" in msg
+        assert "saved to config" not in msg
 
     async def test_switch_with_save_flag(self):
         from EvoScientist.commands.implementation.model import ModelCommand
@@ -248,42 +222,6 @@ class TestModelCommandSwitch:
         # Success message should mention save
         msg = ui.append_system.call_args[0][0]
         assert "saved to config" in msg
-
-    async def test_switch_without_save_flag_does_not_persist(self):
-        from EvoScientist.commands.implementation.model import ModelCommand
-
-        cmd = ModelCommand()
-        ui = MagicMock()
-        ui.supports_interactive = True
-        cfg = SimpleNamespace(model="claude-sonnet-5-5", provider="anthropic")
-
-        ctx = MagicMock()
-        ctx.ui = ui
-        ctx.work_dir = Path("/tmp/test")
-        ctx.checkpointer = MagicMock()
-
-        with (
-            patch(
-                "EvoScientist.EvoScientist._ensure_config",
-                return_value=cfg,
-            ),
-            patch("EvoScientist.EvoScientist._build_chat_model"),
-            patch("EvoScientist.EvoScientist.set_active_config"),
-            patch("EvoScientist.EvoScientist.set_chat_model_instance"),
-            patch(
-                "EvoScientist.cli.agent._load_agent",
-                return_value=MagicMock(),
-            ),
-            patch("EvoScientist.config.settings.set_config_value") as mock_save,
-        ):
-            await cmd.execute(ctx, ["claude-opus-5-5"])
-
-        # Config file should NOT be updated
-        mock_save.assert_not_called()
-
-        # Message should not mention save
-        msg = ui.append_system.call_args[0][0]
-        assert "saved to config" not in msg
 
     async def _run_switch_no_rebuild(self, graph_gateway):
         """Run /model against a server-executing gateway; return (ui, load_agent)."""
@@ -330,16 +268,6 @@ class TestModelCommandSwitch:
         load_agent.assert_not_called()
         set_cfg.assert_called_once()
         assert set_cfg.call_args[0][0].model == "claude-opus-5-5"
-        assert "next run" in ui.append_system.call_args[0][0]
-
-    async def test_switch_on_plain_server_backend_skips_rebuild(self):
-        """A uniform server gateway is its own executor: still no rebuild."""
-        from EvoScientist.gateway.server import LangGraphServerGateway
-
-        server = LangGraphServerGateway(thread_store=MagicMock())
-        ui, _set_cfg, load_agent = await self._run_switch_no_rebuild(server)
-
-        load_agent.assert_not_called()
         assert "next run" in ui.append_system.call_args[0][0]
 
 
@@ -997,44 +925,16 @@ class TestModelCommandOllamaPicker:
             ("Custom Ollama model...", "__custom_ollama__", "ollama")
         ]
 
-    async def test_picker_skips_ollama_section_when_not_configured(self):
-        """ollama_base_url unset → no discovery call, no ollama entries,
-        no sentinel (issue non-goal: no implicit localhost detection)."""
+    @pytest.mark.parametrize("attr_missing", [False, True])
+    async def test_picker_skips_ollama_section_when_not_configured(self, attr_missing):
+        """ollama_base_url empty or absent → no discovery call, no ollama
+        entries, no sentinel (issue non-goal: no implicit localhost detection)."""
         from EvoScientist.commands.implementation.model import ModelCommand
 
         ctx, cfg, ui = self._make_ctx_and_cfg(ollama_base_url="")
-
-        discovery = AsyncMock(return_value=["should-never-appear"])
-
-        with (
-            patch(
-                "EvoScientist.EvoScientist._ensure_config",
-                return_value=cfg,
-            ),
-            patch(
-                "EvoScientist.llm.ollama_discovery.discover_ollama_models",
-                discovery,
-            ),
-        ):
-            await ModelCommand().execute(ctx, [])
-
-        discovery.assert_not_called()
-        entries = ui.wait_for_model_pick.call_args[0][0]
-        assert not any(p == "ollama" for (_, _, p) in entries)
-
-    async def test_picker_handles_cfg_without_ollama_base_url_attr(self):
-        """getattr(cfg, 'ollama_base_url', None) fallback: old configs
-        (or SimpleNamespace test fixtures) may not carry the attribute
-        at all. Must not raise AttributeError, must not probe."""
-        from EvoScientist.commands.implementation.model import ModelCommand
-
-        # Deliberately omit ollama_base_url from the namespace.
-        cfg = SimpleNamespace(model="claude-sonnet-5-5", provider="anthropic")
-        ui = MagicMock()
-        ui.supports_interactive = True
-        ui.wait_for_model_pick = AsyncMock(return_value=None)
-        ctx = MagicMock()
-        ctx.ui = ui
+        if attr_missing:
+            # Old configs may not carry the attribute at all.
+            del cfg.ollama_base_url
 
         discovery = AsyncMock(return_value=["should-never-appear"])
 

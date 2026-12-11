@@ -8,37 +8,7 @@ from EvoScientist.channels.base import ChannelError
 from EvoScientist.channels.slack.channel import SlackChannel, SlackConfig
 
 
-class TestSlackConfig:
-    def test_default_values(self):
-        config = SlackConfig()
-        assert config.bot_token == ""
-        assert config.app_token == ""
-        assert config.allowed_senders is None
-        assert config.allowed_channels is None
-        assert config.text_chunk_limit == 4096
-
-    def test_custom_values(self):
-        config = SlackConfig(
-            bot_token="xoxb-test",
-            app_token="xapp-test",
-            allowed_senders={"U123"},
-            allowed_channels={"C456"},
-            text_chunk_limit=2000,
-        )
-        assert config.bot_token == "xoxb-test"
-        assert config.app_token == "xapp-test"
-        assert config.allowed_senders == {"U123"}
-        assert config.allowed_channels == {"C456"}
-        assert config.text_chunk_limit == 2000
-
-
 class TestSlackChannel:
-    def test_init(self):
-        config = SlackConfig(bot_token="xoxb-test", app_token="xapp-test")
-        channel = SlackChannel(config)
-        assert channel.config is config
-        assert channel._running is False
-
     async def test_start_raises_without_bot_token(self):
         config = SlackConfig(bot_token="", app_token="xapp-test")
         channel = SlackChannel(config)
@@ -86,7 +56,8 @@ class TestSlackChannelRegistration:
 class TestSlackRetryErrorExtraction:
     """Test Slack-specific status code and SDK error code extraction."""
 
-    def test_extract_slack_auth_error_not_retryable(self):
+    @pytest.mark.parametrize("error_code", ["invalid_auth", "token_expired"])
+    def test_extract_slack_auth_error_not_retryable(self, error_code):
         from slack_sdk.errors import SlackApiError
         from slack_sdk.web.slack_response import SlackResponse
 
@@ -96,30 +67,12 @@ class TestSlackRetryErrorExtraction:
             http_verb="POST",
             api_url="https://slack.com/api/chat.postMessage",
             req_args={},
-            data={"ok": False, "error": "invalid_auth"},
+            data={"ok": False, "error": error_code},
             headers={},
             status_code=200,
         )
         exc = SlackApiError("The request to the Slack API failed.", response=resp)
-        assert ch._extract_sdk_error_code(exc) == "invalid_auth"
-        assert ch._extract_retry_after(exc) is None
-
-    def test_extract_slack_token_expired_not_retryable(self):
-        from slack_sdk.errors import SlackApiError
-        from slack_sdk.web.slack_response import SlackResponse
-
-        ch = SlackChannel(SlackConfig(bot_token="xoxb-test", app_token="xapp-test"))
-        resp = SlackResponse(
-            client=None,
-            http_verb="POST",
-            api_url="https://slack.com/api/chat.postMessage",
-            req_args={},
-            data={"ok": False, "error": "token_expired"},
-            headers={},
-            status_code=200,
-        )
-        exc = SlackApiError("The token has expired.", response=resp)
-        assert ch._extract_sdk_error_code(exc) == "token_expired"
+        assert ch._extract_sdk_error_code(exc) == error_code
         assert ch._extract_retry_after(exc) is None
 
     def test_extract_slack_status_code_401_not_retryable(self):

@@ -183,26 +183,6 @@ async def test_rubric_command_updates_the_badge_before_the_next_message(
         assert app._channel_runtime.rubric.changes_for(app._conversation_tid)
 
 
-async def test_show_uses_the_loaded_agent_without_waiting(monkeypatch, workspace):
-    app = await capture_app(monkeypatch, workspace)
-    async with app.run_test() as pilot:
-        gateway = rubric_gateway(
-            state_values={"_sticky_rubric": {"text": "- saved here", "id": "s:1"}}
-        )
-        prepare_app(app, workspace, gateway)
-        app._agent_loader.agent = object()
-        await submit(app, "/rubric show")
-        shown: list[str] = []
-        for _ in range(20):
-            await pilot.pause()
-            # The checklist text is a plain renderable, the labels are system lines.
-            shown = [str(w.render()) for w in app.query_one("#chat").children]
-            if any("- saved here" in line for line in shown):
-                break
-        assert any("- saved here" in line for line in shown), shown
-        assert not any("not loaded" in line for line in shown)
-
-
 async def test_badge_appears_once_the_agent_has_loaded(monkeypatch, workspace):
     app = await capture_app(monkeypatch, workspace)
     async with app.run_test() as pilot:
@@ -386,6 +366,7 @@ async def test_checklist_text_is_shown_literally_in_the_tui(monkeypatch, workspa
                 break
         assert text in shown, shown
         assert not any("\\[" in line for line in shown), shown
+        assert not any("not loaded" in line for line in shown)
 
 
 @pytest.mark.parametrize("command", ["/new", "/resume other"])

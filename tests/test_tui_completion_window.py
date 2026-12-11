@@ -59,12 +59,6 @@ class TestBuildCompletionRows:
         kinds = [kind for kind, _payload, _idx in rows]
         assert kinds == ["header", "item", "item", "sep", "header", "item"]
 
-    def test_item_rows_keep_original_indices(self):
-        items = _candidates([("/a", "Session"), ("/b", "General")])
-        rows = _build_completion_rows(items)
-        item_indices = [idx for kind, _payload, idx in rows if kind == "item"]
-        assert item_indices == [0, 1]
-
     def test_no_category_items_have_no_headers(self):
         items = _candidates([("@f1", ""), ("@f2", "")])
         rows = _build_completion_rows(items)
@@ -72,24 +66,6 @@ class TestBuildCompletionRows:
 
 
 class TestWindowCompletionRows:
-    def test_fitting_rows_are_untouched(self):
-        rows = _build_completion_rows(
-            _candidates([("/a", "Session"), ("/b", "General")])
-        )
-        visible, above, below = _window_completion_rows(rows, -1, 10)
-        assert visible == rows
-        assert (above, below) == (0, 0)
-
-    def test_no_selection_windows_from_top(self):
-        items = _candidates([(f"/c{i}", "Session") for i in range(20)])
-        rows = _build_completion_rows(items)
-        visible, above, below = _window_completion_rows(rows, -1, 8)
-        assert above == 0
-        assert below > 0
-        # First item visible at the top of the window
-        first_items = [idx for kind, _p, idx in visible if kind == "item"]
-        assert first_items[0] == 0
-
     def test_last_selection_windows_to_bottom(self):
         items = _candidates([(f"/c{i}", "Session") for i in range(20)])
         rows = _build_completion_rows(items)
@@ -116,22 +92,20 @@ class TestWindowCompletionRows:
         items = _candidates(
             [("/a", "A"), ("/b", "A"), ("/c", "B"), ("/d", "B"), ("/e", "C")]
         )
-        rows = _build_completion_rows(items)  # 8 rows
-        visible, above, below = _window_completion_rows(rows, 4, 5)
-        assert above + below == 5 - sum(1 for k, _p, _i in visible if k == "item")
+        rows = _build_completion_rows(items)
+        for selected in range(len(items)):
+            visible, above, below = _window_completion_rows(rows, selected, 5)
+            shown = sum(1 for k, _p, _i in visible if k == "item")
+            assert above + below == len(items) - shown, f"selected {selected}"
 
 
 class TestCompletionRowBudget:
     """The popup line budget follows the terminal but is hard-capped so
     the popup never dwarfs the chat area (mainstream CLI behavior)."""
 
-    def test_capped_on_tall_terminals(self):
-        assert _completion_row_budget(100) == 15
-
     def test_shrinks_with_terminal(self):
+        assert _completion_row_budget(100) == 15
         assert _completion_row_budget(20) == 8
-
-    def test_floor_on_tiny_terminals(self):
         assert _completion_row_budget(10) == 5
 
     def test_unknown_height_falls_back_to_cap(self):

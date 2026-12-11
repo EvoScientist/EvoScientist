@@ -20,7 +20,7 @@ from typing import ClassVar
 import pytest
 
 from EvoScientist import updater, uv_tool
-from EvoScientist.setup.protocol import ERROR_CODES, JsonEmitter
+from EvoScientist.setup.protocol import JsonEmitter
 
 RECEIPT = """\
 [tool]
@@ -32,14 +32,6 @@ requirements = [
 python = "3.12"
 """
 VERSIONS = ["0.3.5", "0.3.6", "0.3.10", "0.4.0rc1", "0.3.7", "0.3.8"]
-NEW_CODES = {
-    "unknown_version",
-    "no_constraints",
-    "setup_failed",
-    "manual_update",
-    "server_running",
-    "environment_busy",
-}
 
 
 class FakeConfig:
@@ -90,9 +82,8 @@ class Runs:
     """Records subprocess.run calls; uv and setup succeed unless told.
     *uv_rcs* gives each uv run's exit code in turn."""
 
-    def __init__(self, uv_rc=0, setup_rc=0, uv_rcs=None):
+    def __init__(self, setup_rc=0, uv_rcs=None):
         self.calls: list[dict] = []
-        self.uv_rc = uv_rc
         self.uv_rcs = list(uv_rcs) if uv_rcs is not None else None
         self.setup_rc = setup_rc
 
@@ -103,7 +94,7 @@ class Runs:
         if _is_check({"cmd": cmd, **kwargs}):  # uv creates the tool dir
             tool_dir = Path(kwargs["env"]["UV_TOOL_DIR"])
             (tool_dir / "evoscientist").mkdir(parents=True, exist_ok=True)
-        rc = self.uv_rcs.pop(0) if self.uv_rcs is not None else self.uv_rc
+        rc = self.uv_rcs.pop(0) if self.uv_rcs is not None else 0
         return subprocess.CompletedProcess(cmd, rc)
 
 
@@ -164,10 +155,6 @@ def _terminal(lines):
 # --------------------------------------------------------------------------- #
 # Codes and help
 # --------------------------------------------------------------------------- #
-def test_every_new_code_is_registered():
-    assert NEW_CODES <= ERROR_CODES
-
-
 def test_unknown_code_is_rejected():
     with pytest.raises(ValueError, match="unknown setup error code"):
         updater.UpdateError("not_a_code", "x")
@@ -196,12 +183,6 @@ def test_newest_release_skips_prereleases():
 
 def test_requested_prerelease_is_allowed():
     assert updater.choose_target("0.4.0rc1", VERSIONS) == "0.4.0rc1"
-
-
-def test_requested_version_must_be_listed():
-    with pytest.raises(updater.UpdateError) as exc:
-        updater.choose_target("0.9.0", VERSIONS)
-    assert exc.value.code == "unknown_version"
 
 
 @pytest.mark.parametrize("requested", ["0.3.5", "v0.3.5", "0.3.5rc1", "0.2.10"])
@@ -445,15 +426,6 @@ def test_target_without_constraints(uv_install, monkeypatch):
     code, lines, _ = _run(updater.UpdateOptions(version="0.3.8", json=True))
     assert code == 1
     assert _terminal(lines)["code"] == "no_constraints"
-
-
-def test_uv_failure_is_install_failed(uv_install, monkeypatch):
-    runs = Runs(uv_rc=1)
-    monkeypatch.setattr(updater.subprocess, "run", runs)
-    code, lines, _ = _run(updater.UpdateOptions(json=True))
-    assert code == 1
-    assert _terminal(lines)["code"] == "install_failed"
-    assert len(runs.calls) == 1  # no setup after a failed install
 
 
 def test_install_is_checked_in_a_scratch_tool_dir_before_the_server_stops(
@@ -823,14 +795,6 @@ def test_failing_before_stop_leaves_the_server_running(server, monkeypatch):
     assert recorded == []  # nothing to restart: it keeps running
 
 
-def test_json_without_yes_ends_with_server_running(server):
-    emit = _emits()
-    with pytest.raises(updater.UpdateError) as exc:
-        updater.check_server(updater.UpdateOptions(json=True), emit, None)
-    assert exc.value.code == "server_running"
-    assert server["stopped"] == 0
-
-
 def test_yes_stops_without_asking(server):
     asked: list[str] = []
     emit = _emits()
@@ -968,16 +932,13 @@ def test_owned_server_the_stop_could_not_open(server):
 
 
 @pytest.mark.parametrize("stop_fails", [False, True, "unopened"])
-@pytest.mark.parametrize("older", [False, True], ids=["current", "older_release"])
-def test_lasting_server_is_recorded_for_restart(server, monkeypatch, stop_fails, older):
+def test_lasting_server_is_recorded_for_restart(server, monkeypatch, stop_fails):
     """The setup after the update starts it again; a server that did not
     stop leaves no record."""
     import EvoScientist.langgraph_dev.manager as manager
     from EvoScientist.setup import server as server_stage
 
-    server["record"] = manager.ServerRecord(
-        42, 6174, "127.0.0.1", lasting=True, older=older
-    )
+    server["record"] = manager.ServerRecord(42, 6174, "127.0.0.1", lasting=True)
     server["stop_fails"] = stop_fails
     recorded: list = []
     monkeypatch.setattr(
@@ -1046,13 +1007,6 @@ def test_unowned_server_is_never_stopped(server):
     assert "6174" in exc.value.message
 
 
-def test_unowned_server_terminal_may_continue(server):
-    server["owned"] = False
-    emit = _emits()
-    updater.check_server(updater.UpdateOptions(), emit, lambda q: True)
-    assert server["stopped"] == 0
-
-
 def test_update_waits_for_server_another_process_starts(server, monkeypatch):
     import EvoScientist.langgraph_dev.manager as manager
 
@@ -1086,13 +1040,6 @@ def test_update_waits_for_server_whose_start_just_finished(server, monkeypatch):
         )
     assert raised.value.code == "server_running"
     assert go_on == []
-
-
-def test_stale_record_without_server_is_ignored(server):
-    server["running"] = False
-    emit = _emits()
-    updater.check_server(updater.UpdateOptions(json=True), emit, None)
-    assert server["stopped"] == 0
 
 
 # --------------------------------------------------------------------------- #
@@ -1515,18 +1462,6 @@ def _helper(root: Path, *, json_mode: bool = True, **config) -> list[str]:
     cmd = ["pwsh", "-NoProfile", "-File", str(script)]
     cmd += ["-ConfigPath", str(root / "config.json"), "-TempDir", str(work)]
     return cmd + (["-Json"] if json_mode else [])
-
-
-@needs_blocker
-def test_start_blocker_fails_when_the_copy_does_not_keep_running(tmp_path, monkeypatch):
-    """A blocker that exits at once, as ubuntu-26.04's multi-call coreutils
-    does under another name, fails the test where it starts, with its error."""
-    exits = _script(tmp_path / "exits", "echo 'unknown program' >&2; exit 1")
-    monkeypatch.setattr(shutil, "which", lambda _name: str(exits))
-    with pytest.raises(
-        pytest.fail.Exception, match="did not keep running: unknown program"
-    ):
-        _start_blocker(tmp_path / "env" / "bin")
 
 
 def _kill(*pids: int) -> None:

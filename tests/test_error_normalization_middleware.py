@@ -152,9 +152,22 @@ class TestNormalize:
         req = _request(EvoChatDeepSeek(model="deepseek-v4-flash"))
         assert _normalize(req, _make_exc()).provider == "deepseek"
 
-    def test_unrecognized_model_class_returns_none(self):
-        req = _request(_fake_model("some.other.pkg", "SomeModel"))
-        assert _normalize(req, _make_exc()) is None
+    @pytest.mark.parametrize(
+        ("make_model", "base_url", "provider"),
+        [
+            (_openai_model, "https://api.novita.ai/openai/v1", "novita"),
+            (_openai_model, "https://api.atlascloud.ai/v1", "atlascloud"),
+            (_anthropic_model, "https://api.xiaomimimo.com/anthropic", "xiaomi"),
+            (
+                _anthropic_model,
+                "https://token-plan-ams.xiaomimimo.com/anthropic",
+                "xiaomi",
+            ),
+        ],
+    )
+    def test_routed_host_tagged_by_base_url(self, make_model, base_url, provider):
+        req = _request(make_model(base_url=base_url))
+        assert _normalize(req, _make_exc()).provider == provider
 
     def test_missing_model_on_request_returns_none(self):
         """If the request has no ``.model`` at all (defensive)."""
@@ -581,14 +594,6 @@ def test_check_truncated_output_raises_on_error_finish_with_content_or_tool_call
     )
     with pytest.raises(ModelErrorFinishError):
         _check_truncated_output(_response(with_tool))
-
-
-def test_check_truncated_output_keeps_the_truncation_rule_and_normal_completion():
-    truncated = AIMessage(content="", response_metadata={"finish_reason": "length"})
-    with pytest.raises(ModelOutputTruncatedError):
-        _check_truncated_output(_response(truncated))
-    fine = AIMessage(content="ok", response_metadata={"finish_reason": "stop"})
-    assert _check_truncated_output(_response(fine)).result[0] is fine
 
 
 # ---------------------------------------------------------------------------

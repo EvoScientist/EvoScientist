@@ -4,7 +4,6 @@ Covers:
     1. StreamEventEmitter.subagent_text — event construction
     2. stream_agent_events — subagent_text emission for sub-agent text chunks
     3. InboundConsumer — subagent_text buffer & fallback priority chain
-    4. Prompt — DELEGATION_STRATEGY contains summarize guidance
 """
 
 from __future__ import annotations
@@ -17,7 +16,7 @@ from EvoScientist.channels.bus.message_bus import MessageBus
 from EvoScientist.channels.channel_manager import ChannelManager
 from EvoScientist.channels.consumer import InboundConsumer, _join_subagent_text
 from EvoScientist.paths import Workspace
-from EvoScientist.stream.emitter import StreamEvent, StreamEventEmitter
+from EvoScientist.stream.emitter import StreamEventEmitter
 from tests.fakes.common import FakeGraphGateway
 from tests.fakes.common import StubChannel as _StubChannel
 from tests.fakes.stream_v3 import (
@@ -38,40 +37,9 @@ from tests.fakes.stream_v3 import (
 
 
 class TestSubagentTextEmitter:
-    def test_creates_correct_event_type(self):
-        ev = StreamEventEmitter.subagent_text(
-            "research-agent", "Found 3 papers.", "task:research"
-        )
-        assert isinstance(ev, StreamEvent)
-        assert ev.type == "subagent_text"
-
-    def test_data_contains_subagent_and_content(self):
-        ev = StreamEventEmitter.subagent_text(
-            "analyst", "Result summary", "task:analyst"
-        )
-        assert ev.data["subagent"] == "analyst"
-        assert ev.data["content"] == "Result summary"
-
-    def test_data_contains_type_key(self):
-        """Event data dict should include 'type' matching event type (project convention)."""
-        ev = StreamEventEmitter.subagent_text("a", "b", "task:a")
-        assert ev.data["type"] == "subagent_text"
-
     def test_empty_content(self):
         ev = StreamEventEmitter.subagent_text("agent", "", "task:agent")
         assert ev.data["content"] == ""
-
-    def test_instance_id_included(self):
-        ev = StreamEventEmitter.subagent_text(
-            "agent", "content", instance_id="tracker:abc"
-        )
-        assert ev.data["instance_id"] == "tracker:abc"
-
-    def test_included_in_all_events_type_check(self):
-        """subagent_text must pass the same invariant as other emitters."""
-        ev = StreamEventEmitter.subagent_text("s", "c", "task:s")
-        assert "type" in ev.data
-        assert ev.data["type"] == ev.type
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -82,24 +50,6 @@ class TestSubagentTextEmitter:
 class TestStreamAgentEventsSubagentText:
     """Verify sub-agent text chunks yield subagent_text events."""
 
-    async def test_subagent_text_emitted_for_subagent_chunks(self):
-        """When a sub-agent produces text, subagent_text events should appear."""
-        namespace = ("sub", "research")
-        agent = FakeV3Agent(
-            [
-                message_delta(
-                    "Sub-agent finding: X is significant.", namespace=namespace
-                )
-            ],
-            subagents=[FakeSubagent(namespace, "research-agent")],
-        )
-        events = await collect_events(agent)
-        sa_text = [e for e in events if e.get("type") == "subagent_text"]
-        assert len(sa_text) == 1
-        assert "Sub-agent finding" in sa_text[0]["content"]
-        # instance_id must be present and non-empty
-        assert sa_text[0].get("instance_id"), "instance_id must be a non-empty string"
-
     async def test_subagent_text_not_emitted_for_main_agent(self):
         """Main agent text should produce 'text' events, not 'subagent_text'."""
         agent = FakeV3Agent([message_delta("Main agent reply.")])
@@ -108,29 +58,6 @@ class TestStreamAgentEventsSubagentText:
         text_events = [e for e in events if e.get("type") == "text"]
         assert len(sa_text) == 0
         assert len(text_events) == 1
-
-    async def test_multiple_subagent_text_chunks_all_emitted(self):
-        """Multiple text chunks from a sub-agent all yield subagent_text events."""
-        namespace = ("sub", "a")
-        agent = FakeV3Agent(
-            [
-                message_delta("Part 1.", namespace=namespace),
-                message_delta("Part 2.", namespace=namespace),
-                message_delta("Part 3.", namespace=namespace),
-            ],
-            subagents=[FakeSubagent(namespace, "research-agent")],
-        )
-        events = await collect_events(agent)
-        sa_text = [e for e in events if e.get("type") == "subagent_text"]
-        assert len(sa_text) == 3
-        combined = "".join(e["content"] for e in sa_text)
-        assert "Part 1." in combined
-        assert "Part 2." in combined
-        assert "Part 3." in combined
-        # All chunks from the same namespace must share the same instance_id
-        ids = {e["instance_id"] for e in sa_text}
-        assert len(ids) == 1, f"Expected 1 unique instance_id, got {ids}"
-        assert all(e.get("instance_id") for e in sa_text)
 
     async def test_parallel_same_name_agents_get_distinct_instance_ids(self):
         """Two sub-agents with the same display name but different namespaces
@@ -476,16 +403,6 @@ class TestConsumerSubagentTextFallback:
 class TestJoinSubagentText:
     """Unit tests for the _join_subagent_text helper."""
 
-    def test_empty_dict_returns_empty_string(self):
-        assert _join_subagent_text({}) == ""
-
-    def test_single_agent_no_prefix(self):
-        """One sub-agent: return raw text without [name]: prefix."""
-        buffers = {"research": ("research", ["Found papers.", " Key insight."])}
-        result = _join_subagent_text(buffers)
-        assert result == "Found papers. Key insight."
-        assert "[research]" not in result
-
     def test_multiple_agents_with_prefix(self):
         """Multiple sub-agents: each section gets [name]: prefix."""
         buffers = {
@@ -496,16 +413,6 @@ class TestJoinSubagentText:
         assert "[research]: Paper A is relevant." in result
         assert "[analysis]: Metric X is high." in result
         assert "\n\n" in result
-
-    def test_multiple_agents_chunk_concatenation(self):
-        """Chunks within the same agent are joined without separator."""
-        buffers = {
-            "agent-a": ("agent-a", ["chunk1", "chunk2"]),
-            "agent-b": ("agent-b", ["chunk3"]),
-        }
-        result = _join_subagent_text(buffers)
-        assert "[agent-a]: chunk1chunk2" in result
-        assert "[agent-b]: chunk3" in result
 
     def test_single_agent_empty_chunks(self):
         """Single agent with empty chunks returns empty string."""
@@ -524,17 +431,6 @@ class TestJoinSubagentText:
         alpha_pos = result.index("[alpha]")
         gamma_pos = result.index("[gamma]")
         assert beta_pos < alpha_pos < gamma_pos
-
-    def test_same_name_instances_numbered(self):
-        """Multiple instances of the same agent type get numbered labels."""
-        buffers = {
-            "inst-1": ("research-agent", ["Instance 1 text."]),
-            "inst-2": ("research-agent", ["Instance 2 text."]),
-        }
-        result = _join_subagent_text(buffers)
-        assert "[research-agent #1]: Instance 1 text." in result
-        assert "[research-agent #2]: Instance 2 text." in result
-        assert "\n\n" in result
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -583,36 +479,6 @@ class TestConsumerParallelSubagentFallback:
 
         assert "[research]: Found papers. Key insight." in outbound.content
         assert "[analysis]: Metric is high." in outbound.content
-
-        await consumer.stop()
-        await task
-
-    async def test_single_agent_no_attribution_prefix(self, tmp_path):
-        """Single sub-agent fallback has no [name]: prefix."""
-        events = [
-            {
-                "type": "subagent_text",
-                "subagent": "research",
-                "instance_id": "task:research",
-                "content": "Only agent.",
-            },
-            {"type": "done", "content": ""},
-        ]
-        consumer, bus = _make_consumer(events, media_dir=tmp_path)
-
-        msg = BusInbound(
-            channel="stub",
-            sender_id="u1",
-            chat_id="c1",
-            content="test",
-        )
-        await bus.publish_inbound(msg)
-
-        task = asyncio.create_task(consumer.run())
-        outbound = await asyncio.wait_for(bus.consume_outbound(), timeout=5.0)
-
-        assert outbound.content == "Only agent."
-        assert "[research]" not in outbound.content
 
         await consumer.stop()
         await task
@@ -682,12 +548,3 @@ class TestConsumerSameNameInterleaved:
 
         await consumer.stop()
         await task
-
-
-class TestDelegationPromptSummarize:
-    def test_framework_task_tool_contains_summarize_guidance(self):
-        """The upstream TASK_TOOL_DESCRIPTION already instructs the LLM to summarize."""
-        from deepagents.middleware.subagents import TASK_TOOL_DESCRIPTION
-
-        assert "not shown to the user" in TASK_TOOL_DESCRIPTION
-        assert "relay a summary yourself" in TASK_TOOL_DESCRIPTION

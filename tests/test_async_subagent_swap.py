@@ -67,22 +67,6 @@ class TestFallbackPath:
             langgraph_dev_port=6174,
         )
 
-    def test_returns_subs_unchanged(self):
-        cfg = self._setup()
-        subs = [
-            _sub("planner-agent", async_flag=False),
-            _sub("writing-agent", async_flag=True),
-        ]
-        with (
-            patch("EvoScientist.EvoScientist._ensure_config", return_value=cfg),
-            patch(
-                "EvoScientist.langgraph_dev.manager.is_async_subagents_available",
-                return_value=False,
-            ),
-        ):
-            out = _maybe_swap_async_subagents(subs)
-        assert out is subs
-
     def test_strips_async_flag_from_all_subs(self):
         """Even fallback path must strip _async before deepagents handoff."""
         cfg = self._setup()
@@ -98,6 +82,7 @@ class TestFallbackPath:
             ),
         ):
             out = _maybe_swap_async_subagents(subs)
+        assert out is subs
         for s in out:
             assert "_async" not in s, f"_async leaked into {s['name']}"
 

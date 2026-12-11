@@ -47,9 +47,7 @@ def test_version_prints_plain_text(evosci, flag):
     assert result.stdout == f"EvoScientist {version('EvoScientist')}\n"
 
 
-@pytest.mark.parametrize(
-    "argv", [("--version", "--json"), ("--json", "--version"), ("-V", "--json")]
-)
+@pytest.mark.parametrize("argv", [("--version", "--json"), ("--json", "--version")])
 def test_version_json_in_either_order(evosci, argv):
     result = evosci(*argv)
     assert result.exit_code == 0

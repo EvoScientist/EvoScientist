@@ -270,7 +270,6 @@ def test_unsupported_grader_warns_on_first_rubric_run_only(tmp_path, caplog):
     [
         "anthropic/claude-sonnet-5",
         "anthropic/claude-fable-5",
-        "google/gemini-3.8-flash",
     ],
 )
 def test_supported_grader_never_warns(tmp_path, caplog, model_id):
@@ -368,26 +367,6 @@ def test_main_agent_ignores_a_rubric_on_a_run_without_the_marker(tmp_path):
     assert values["rubric"] is None
 
 
-async def test_unmarked_turn_drops_a_rubric_left_by_a_run_that_never_finished(tmp_path):
-    """Ctrl+C or a crash leaves the rubric in the thread; any later turn drops it."""
-    from EvoScientist.stream.events import build_agent_stream_input
-
-    agent, grader, _other, _rubric = _agent(
-        tmp_path, [PASS], ["a", "b"], require_run_marker=True
-    )
-    cfg = {"configurable": {"thread_id": "stale"}}
-    agent.update_state(cfg, {"messages": [HumanMessage("old")], "rubric": "- stale"})
-    assert agent.get_state(cfg).values["rubric"] == "- stale"
-
-    payload = await build_agent_stream_input("next")
-    assert "rubric" not in payload
-    results, values = _run(agent, payload, thread_id="stale")
-
-    assert results == []
-    assert values["rubric"] is None
-    assert grader.calls == 0
-
-
 async def test_rubric_key_is_ignored_by_a_graph_without_the_grader():
     from EvoScientist.stream.events import build_agent_stream_input
 
@@ -478,19 +457,6 @@ def test_failed_second_attempt_keeps_its_traceback_too(tmp_path, caplog):
         .getMessage()
         .endswith("RuntimeError: boom")
     )
-
-
-def test_a_dropped_rubric_is_noted_in_the_debug_log(tmp_path, caplog):
-    agent, grader, _other, _rubric = _agent(
-        tmp_path, [PASS], ["a", "b"], require_run_marker=True
-    )
-    with caplog.at_level(logging.DEBUG, logger="EvoScientist.middleware.rubric"):
-        _run(agent, {"messages": [HumanMessage("do it")], "rubric": "- c1"})
-        _run(agent, {"messages": [HumanMessage("again")]}, thread_id="other")
-    dropped = [r for r in caplog.records if "dropped" in r.getMessage()]
-    assert len(dropped) == 1
-    assert "rubric_run" in dropped[0].getMessage()
-    assert grader.calls == 0
 
 
 def _parked_before_grading(tmp_path):

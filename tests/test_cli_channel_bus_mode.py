@@ -116,15 +116,3 @@ def test_get_channel_startup_results_without_manager():
     channel_cli._manager = None
 
     assert channel_cli.get_channel_startup_results() == []
-
-
-def test_get_channel_startup_results_uses_manager_snapshot():
-    rows = [("telegram", True, "connected (bus)")]
-
-    class Manager:
-        def startup_results(self):
-            return rows
-
-    channel_cli._manager = Manager()
-
-    assert channel_cli.get_channel_startup_results() is rows

@@ -10,11 +10,12 @@ from ..stream.console import console
 def _mcp_list_servers() -> None:
     """Print a table of configured MCP servers."""
     from ..mcp import load_mcp_config
-    from ..mcp.client import USER_MCP_CONFIG
+    from ..mcp.client import USER_MCP_CONFIG, skipped_mcp_servers
 
     config = load_mcp_config()
+    skipped = skipped_mcp_servers()
 
-    if not config:
+    if not config and not skipped:
         console.print("[dim]No MCP servers configured.[/dim]")
         console.print(
             "[dim]Add one with:[/dim] /mcp add <name> <command-or-url> [args...]"
@@ -38,7 +39,10 @@ def _mcp_list_servers() -> None:
         expose_str = ", ".join(expose_to)
         table.add_row(name, transport, tools_str, expose_str)
 
-    console.print(table)
+    if config:
+        console.print(table)
+    for name, reason in skipped.items():
+        console.print(f"[yellow]Skipped {name}:[/yellow] {reason}")
     console.print(f"\n[dim]Config file: {USER_MCP_CONFIG}[/dim]")
     console.print()
 
@@ -157,25 +161,29 @@ def _show_mcp_config(name: str = "", *, show_blank_line: bool = True) -> str:
         a specific server name is requested but not found.
     """
     from ..mcp import load_mcp_config
-    from ..mcp.client import USER_MCP_CONFIG
+    from ..mcp.client import USER_MCP_CONFIG, skipped_mcp_servers
 
     config = load_mcp_config()
-    if not config:
+    skipped = skipped_mcp_servers()
+    if not config and not skipped:
         console.print("[dim]No MCP servers configured.[/dim]")
         if show_blank_line:
             console.print()
         return "empty"
 
     name = name.strip()
-    if name and name not in config:
+    if name and name not in config and name not in skipped:
         console.print(f"[red]Server not found:[/red] {name}")
         if show_blank_line:
             console.print()
         return "missing"
 
-    servers = {name: config[name]} if name else config
+    servers = {k: v for k, v in config.items() if not name or k == name}
+    skipped = {k: v for k, v in skipped.items() if not name or k == name}
     for srv_name, srv in servers.items():
         _render_mcp_server_config_table(srv_name, srv)
+    for srv_name, reason in skipped.items():
+        console.print(f"[yellow]Skipped {srv_name}:[/yellow] {reason}")
 
     console.print(f"[dim]Config file: {USER_MCP_CONFIG}[/dim]")
     if show_blank_line:

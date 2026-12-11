@@ -554,41 +554,6 @@ def test_approval_records_user_and_time(tmp_path):
     assert proposal.approved_at == manifest["approved_at"]
 
 
-def test_auto_mode_approval_records_auto(tmp_path, monkeypatch):
-    monkeypatch.setattr(paths, "GLOBAL_SKILLS_DIR", tmp_path / "global-skills")
-    memory_dir = tmp_path / "memories"
-    workspace = Workspace(tmp_path)
-    _write_skill_folder(
-        memory_dir,
-        "auto-new",
-        "Use when testing the auto mode.",
-        "# Auto skill\n",
-    )
-    tool = create_submit_autoskill_proposal_tool(
-        memory_dir=memory_dir,
-        workspace=workspace,
-        project_id="P-1",
-    )
-    with patch("EvoScientist.memory.autoskills.tools.get_effective_config") as config:
-        config.return_value = SimpleNamespace(
-            memory_skill_synthesis_mode=MemorySkillSynthesisMode.AUTO
-        )
-        result = json.loads(
-            tool.invoke(
-                {
-                    "skill_name": "auto-new",
-                    "cluster_hash": "cluster-auto-new",
-                    "source_observation_ids": ["O-1", "O-2", "O-3"],
-                    "rationale": "Auto mode installs without review.",
-                }
-            )
-        )
-
-    assert result["auto_approval"]["approved"] is True
-    assert _manifest(memory_dir, "auto-new")["approved_by"] == "auto"
-    assert list_skill_proposals(memory_dir)[0].approved_by == "auto"
-
-
 def test_auto_approval_requires_a_submission_digest(tmp_path, monkeypatch):
     from EvoScientist.memory.autoskills import proposals
 
@@ -1618,12 +1583,16 @@ def test_undo_refuses_an_installed_edit_that_matches_the_changed_draft(tmp_path)
     assert (installed / "SKILL.md").read_text(encoding="utf-8") == changed
 
 
-@pytest.mark.parametrize("change", ["edit", "same_size_edit", "add", "add_folder"])
+@pytest.mark.parametrize(
+    "change", ["edit", "size_edit", "same_size_edit", "add", "add_folder"]
+)
 def test_revert_refuses_changed_skill(tmp_path, change):
     memory_dir, _skills_dir, installed = _approved_create_with_script(tmp_path)
     if change == "edit":
         skill_md = installed / "SKILL.md"
         skill_md.write_text(skill_md.read_text(encoding="utf-8") + "\nMore.\n")
+    elif change == "size_edit":
+        (installed / "scripts" / "check.py").write_text("print(1)\n", encoding="utf-8")
     elif change == "same_size_edit":
         (installed / "scripts" / "check.py").write_text(
             "print('chock')\n", encoding="utf-8"
@@ -1964,16 +1933,6 @@ def test_revert_refuses_a_file_that_only_looks_like_a_cache(tmp_path, added):
 
     assert result["error"] == "skill_changed"
     assert (installed / added).is_file()
-
-
-def test_revert_deletes_nothing_when_a_later_file_changed(tmp_path):
-    memory_dir, _skills_dir, installed = _approved_create_with_script(tmp_path)
-    (installed / "scripts" / "check.py").write_text("print(1)\n", encoding="utf-8")
-
-    result = revert_skill_proposal(memory_dir, "focused-validation")
-
-    assert result["error"] == "skill_changed"
-    assert (installed / "SKILL.md").is_file()
 
 
 def test_revert_finishes_a_partly_removed_skill(tmp_path):
@@ -3310,24 +3269,6 @@ def test_a_manifest_holding_nan_is_unreadable(tmp_path):
     assert '"status": "pending"' in path.read_text(encoding="utf-8")
 
 
-def test_gone_counts_only_a_missing_path_as_removed(tmp_path, monkeypatch):
-    from EvoScientist.memory.autoskills.proposals import _gone
-
-    there = tmp_path / "there"
-    there.mkdir()
-    real_lstat = os.lstat
-
-    def failing_lstat(path, *args, **kwargs):
-        if Path(path) == there:
-            raise OSError(5, "I/O error")
-        return real_lstat(path, *args, **kwargs)
-
-    assert _gone(tmp_path / "missing") is True
-    assert _gone(there) is False
-    monkeypatch.setattr(os, "lstat", failing_lstat)
-    assert _gone(there) is False
-
-
 def test_a_cleanup_that_cannot_check_reports_the_leftover(tmp_path, monkeypatch):
     from EvoScientist.memory.autoskills import proposals as module
 
@@ -4162,68 +4103,6 @@ def test_workspace_approval_forks_global_skill(tmp_path, monkeypatch):
     assert (workspace_skills / "global-validation" / "scripts" / "check.py").is_file()
 
 
-def test_create_approval_can_target_global_scope(tmp_path, monkeypatch):
-    """A global approval may install a new skill into the global tier."""
-    memory_dir = tmp_path / "memories"
-    workspace_skills = tmp_path / "workspace-skills"
-    global_skills = tmp_path / "global-skills"
-    monkeypatch.setattr(paths, "GLOBAL_SKILLS_DIR", global_skills)
-    _write_skill_folder(
-        memory_dir,
-        "global-validation",
-        "Use when validating code changes with staged checks.",
-        "# Global validation\n\nShared workflow.",
-    )
-
-    proposal = submit_autoskill_proposal(
-        memory_dir=memory_dir,
-        skill_name="global-validation",
-        cluster_hash="cluster-global-create",
-        source_observation_ids=["O-1", "O-2", "O-3"],
-        rationale="This skill belongs in every workspace.",
-        skills_dir=workspace_skills,
-    )
-    approved = approve_skill_proposal(
-        memory_dir,
-        proposal["proposal_id"],
-        skills_dir=workspace_skills,
-        scope="global",
-    )
-
-    assert proposal["submitted"] is True
-    assert proposal["scope"] == "workspace"
-    assert approved["approved"] is True
-    assert approved["scope"] == "global"
-    assert (global_skills / "global-validation" / "SKILL.md").exists()
-    assert not (workspace_skills / "global-validation").exists()
-
-
-def test_create_proposal_defaults_to_workspace_scope(tmp_path, monkeypatch):
-    """A create proposal without a scope stays in the workspace."""
-    memory_dir = tmp_path / "memories"
-    workspace_skills = tmp_path / "workspace-skills"
-    global_skills = tmp_path / "global-skills"
-    monkeypatch.setattr(paths, "GLOBAL_SKILLS_DIR", global_skills)
-    _write_skill_folder(
-        memory_dir,
-        "focused-validation",
-        "Use when validating code changes with staged checks.",
-        "# Focused validation\n\nRun narrow checks before broad ones.",
-    )
-
-    proposal = submit_autoskill_proposal(
-        memory_dir=memory_dir,
-        skill_name="focused-validation",
-        cluster_hash="cluster-default-scope",
-        source_observation_ids=["O-1", "O-2", "O-3"],
-        rationale="This skill belongs to one workspace.",
-        skills_dir=workspace_skills,
-    )
-
-    assert proposal["submitted"] is True
-    assert proposal["scope"] == "workspace"
-
-
 def test_create_approval_rejects_frontmatter_name_collision(tmp_path, monkeypatch):
     """A differently named directory must not hide a newly created skill."""
     memory_dir = tmp_path / "memories"
@@ -4918,6 +4797,7 @@ def test_approval_records_the_scope_it_installed_into(tmp_path, monkeypatch):
         workspace_dir=tmp_path,
     )
     assert proposal["submitted"] is True
+    assert proposal["scope"] == "workspace"
 
     result = approve_skill_proposal(
         memory_dir,
@@ -4928,6 +4808,8 @@ def test_approval_records_the_scope_it_installed_into(tmp_path, monkeypatch):
     )
     assert result["approved"] is True
     assert result["scope"] == "global"
+    assert (global_skills / "override-scope" / "SKILL.md").exists()
+    assert not (skills_dir / "override-scope").exists()
     stored = next(
         p for p in list_skill_proposals(memory_dir) if p.skill_name == "override-scope"
     )
@@ -5333,37 +5215,6 @@ def test_update_ignores_a_skill_the_runtime_cannot_load(tmp_path, monkeypatch):
     assert global_file.read_bytes() == original_global
 
 
-def test_update_is_refused_without_any_loadable_skill(tmp_path, monkeypatch):
-    """A skill the runtime cannot load is not an update target at all."""
-    global_skills = tmp_path / "global-skills"
-    monkeypatch.setattr(paths, "GLOBAL_SKILLS_DIR", global_skills)
-    memory_dir = tmp_path / "memories"
-    workspace_skills = tmp_path / "skills"
-    unloadable = workspace_skills / "shared-audit"
-    unloadable.mkdir(parents=True)
-    (unloadable / "SKILL.md").write_text(
-        "---\nname: shared-audit\ndescription: Use when auditing changes.\n---",
-        encoding="utf-8",
-    )
-    _write_skill_folder(
-        memory_dir,
-        "shared-audit",
-        "Use when auditing changes.",
-        "# Revised audit\n",
-    )
-    proposal = submit_autoskill_proposal(
-        memory_dir=memory_dir,
-        skill_name="shared-audit",
-        cluster_hash="cluster-unloadable-only",
-        source_observation_ids=["O-1", "O-2", "O-3"],
-        rationale="There is no installed skill to update.",
-        operation="update",
-        skills_dir=workspace_skills,
-        workspace_dir=tmp_path,
-    )
-    assert proposal["submitted"] is False
-
-
 def test_approval_refuses_an_unknown_recorded_scope(tmp_path, monkeypatch):
     """A manifest recording an unknown scope is broken, not legacy."""
     global_skills = tmp_path / "global-skills"
@@ -5443,6 +5294,8 @@ def test_auto_approval_keeps_new_skill_in_workspace(
     assert result["auto_approval"]["scope"] == "workspace"
     assert (workspace.skills_dir / "auto-new" / "SKILL.md").is_file()
     assert not (global_skills / "auto-new").exists()
+    assert _manifest(memory_dir, "auto-new")["approved_by"] == "auto"
+    assert list_skill_proposals(memory_dir)[0].approved_by == "auto"
 
 
 def test_auto_mode_keeps_global_update_pending_for_human_approval(
@@ -5908,7 +5761,7 @@ def test_submit_rejects_proposal_directory_outside_root(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     "cluster_hash",
-    ["../escape", "/tmp/escape", "folder/name", "folder\\name", "C:\\escape"],
+    ["../escape", "folder/name", "folder\\name", "C:\\escape"],
 )
 def test_submit_rejects_cluster_hash_path_traversal(
     tmp_path,

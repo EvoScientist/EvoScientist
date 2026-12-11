@@ -176,6 +176,22 @@ class ThreadStore(Protocol):
         """Delete a thread and its persisted state."""
 
 
+class PauseNotClosedError(RuntimeError):
+    """A new message was refused because the thread's open pause could not be
+    closed: the server would take the message as the pause's answer. Sending
+    again may fail the same way; a new conversation works.
+    """
+
+
+class ThreadBusyError(RuntimeError):
+    """A run is still in flight on the thread, so the request was refused.
+
+    Raised for a new message the server refuses because the thread is busy,
+    and for a pause that cannot be closed while its run still works. The
+    caller can send again once the thread is idle (``wait_until_idle``).
+    """
+
+
 class GraphGateway(Protocol):
     """One authority for graph runs and thread lifecycle operations."""
 
@@ -265,6 +281,33 @@ class GraphGateway(Protocol):
         ``GraphTarget.local_graph``. Local backends return the compiled
         graph's ``StateSnapshot``; server backends normalize
         ``threads.get_state`` to the same attribute surface.
+        """
+
+    async def wait_until_idle(
+        self,
+        target: GraphTarget,
+        thread_id: str,
+        *,
+        timeout: float,
+    ) -> bool:
+        """Wait until no run is in flight on the thread.
+
+        Returns ``False`` when one still is after *timeout* seconds. A run
+        paused at an approval keeps working on the other tasks of its step,
+        and the server refuses state writes until it stops. A local backend
+        has nothing in flight between turns and returns ``True`` at once.
+        """
+
+    async def cancel(self, target: GraphTarget, thread_id: str) -> None:
+        """Stop what runs on the thread and close what it left open as stopped.
+
+        Closes a pause, and the calls a run cut mid-step left without a
+        result; a clean thread with nothing running is left as it is. Raises
+        when the thread could not be closed. A stop that does not settle
+        within a few seconds is logged: the runs may still be going, and the
+        next message closes the pause once the thread is idle.
+        A local backend's run is stopped by cancelling its task, so there it
+        only closes the thread.
         """
 
     async def update_state_values(

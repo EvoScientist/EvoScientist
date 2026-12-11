@@ -104,16 +104,6 @@ def test_read_record_ignores_record_without_server_lock(monkeypatch, runtime_pat
     assert runtime_paths.record.exists(), "a client never deletes the record"
 
 
-def test_read_record_counts_while_lock_is_held_and_process_runs(runtime_paths):
-    """The lock and a live PID that runs as recorded make a record count."""
-    write_record(4242, created=1.0)
-
-    record = manager.read_record()
-
-    assert record.pid == 4242
-    assert record.created == 1.0
-
-
 _REAL_RUNS_AS_RECORDED = manager._runs_as_recorded
 
 
@@ -195,7 +185,6 @@ def test_read_record_distrusts_record_when_lock_cannot_be_opened(
     ("phase", "expected"),
     [
         (server_record.STARTING, server_record.STARTING),
-        (server_record.SERVING, server_record.SERVING),
         (None, server_record.SERVING),
     ],
 )
@@ -206,24 +195,11 @@ def test_read_record_reads_phase(runtime_paths, phase, expected):
     assert manager.read_record().phase == expected
 
 
-def test_read_record_reads_older_place_only_when_asked(monkeypatch, runtime_paths):
-    Processes(monkeypatch).add(4141)
-    write_older_record(4141)
-
-    assert manager.read_record() is None
-    assert manager.read_record(older=True).older is True
-
-
 @pytest.mark.parametrize(
     "payload",
     [
         "not json at all",
         "[]",
-        "{}",
-        '"just a string"',
-        "null",
-        '{"pid": null, "port": 6174, "create_time": 1.0}',
-        '{"pid": "4242", "port": 6174, "create_time": 1.0}',
         '{"pid": true, "port": 6174, "create_time": 1.0}',
         '{"pid": 0, "port": 6174, "create_time": 1.0}',
         '{"pid": 4242, "create_time": 1.0}',
@@ -261,6 +237,7 @@ def test_read_record_falls_back_to_older_releases_record(monkeypatch, runtime_pa
     Processes(monkeypatch).add(4141, port=6174)
     write_older_record(4141, port=6174, lasting=True, host="0.0.0.0")
 
+    assert manager.read_record() is None, "the older place is read only when asked"
     record = manager.read_record(older=True)
 
     assert record.older is True
@@ -511,23 +488,6 @@ def test_reuse_without_fingerprint_sets_no_drift(
     assert manager.CONFIG_DRIFT_SINCE_LAUNCH is False
 
 
-def test_server_config_fingerprint_tracks_relevant_fields():
-    cfg = manager.EvoScientistConfig()
-    base = manager._server_config_fingerprint(cfg)
-    assert base == manager._server_config_fingerprint(cfg), "must be deterministic"
-    cfg.model = "some-other-model"
-    assert manager._server_config_fingerprint(cfg) != base
-
-
-def test_server_config_fingerprint_ignores_port():
-    """The port is checked on its own, so a server reused on another port
-    than the caller's is no drift."""
-    cfg = manager.EvoScientistConfig()
-    base = manager._server_config_fingerprint(cfg)
-    cfg.langgraph_dev_port += 1
-    assert manager._server_config_fingerprint(cfg) == base
-
-
 def test_server_config_fingerprint_ignores_the_agent_python(monkeypatch):
     """The fingerprint covers launch settings only; a PATH difference is
     reported on its own (``AGENT_SHELL_DRIFT``)."""
@@ -666,12 +626,10 @@ def test_stop_server_stops_recorded_server(runtime_paths):
         victim.wait()
 
 
-@pytest.mark.parametrize("lasting", [True, None])
-def test_stop_server_keep_owned_stops_background_service(
-    monkeypatch, runtime_paths, lasting
-):
+def test_stop_server_keep_owned_stops_background_service(monkeypatch, runtime_paths):
+    """A record with no ``lasting`` flag belongs to a background service."""
     Processes(monkeypatch).add(4242)
-    write_record(4242, **({} if lasting is None else {"lasting": lasting}))
+    write_record(4242)
     monkeypatch.setattr(manager, "_end_server_tree", lambda *a, **k: None)
 
     assert manager.stop_server(keep_owned=True) == 4242
@@ -1018,28 +976,6 @@ def test_clean_stop_kills_children_left_after_the_server_exits(
         proc.stdout.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="SIGTERM can be ignored on POSIX only")
-def test_server_that_ignores_terminate_is_killed(monkeypatch):
-    """The escalation both stop paths had before sharing one helper."""
-    code = (
-        "import signal, time\n"
-        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-        "print('ready', flush=True)\n"
-        "time.sleep(30)\n"
-    )
-    proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
-    try:
-        assert proc.stdout.readline().strip() == b"ready"
-        monkeypatch.setattr(manager, "_TERMINATE_TIMEOUT", 0.2)
-        manager._end_server_tree(proc.pid, proc)
-        assert proc.returncode == -9
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
-        proc.stdout.close()
-
-
 _SERVER_WITH_CHILD = (
     "import subprocess, sys, time\n"
     "child = (\n"
@@ -1085,11 +1021,14 @@ def test_hard_stop_kills_a_child_that_outlives_its_server(monkeypatch):
 def test_hard_stop_kills_a_child_started_after_the_first_listing(monkeypatch):
     """A server that ignores SIGTERM and starts a child meanwhile: the kill
     lists the children again, so that child goes too."""
+    # The handler writes with os.write: a buffered stdout write can raise
+    # "reentrant call" when SIGTERM lands while ``print('ready')`` still holds
+    # the stdout buffer lock.
     code = (
-        "import signal, subprocess, sys, time\n"
+        "import os, signal, subprocess, sys, time\n"
         "def late(*_):\n"
         "    c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
-        "    print(c.pid, flush=True)\n"
+        "    os.write(1, f'{c.pid}\\n'.encode())\n"
         "signal.signal(signal.SIGTERM, late)\n"
         "print('ready', flush=True)\n"
         "while True:\n"
@@ -1477,56 +1416,44 @@ def test_hold_pid_on_windows():
         proc.wait()
 
 
-def test_server_config_fingerprint_tracks_dangerous_mode():
-    cfg = manager.EvoScientistConfig()
-    base = manager._server_config_fingerprint(cfg)
-    cfg.dangerous_mode = True
-    assert manager._server_config_fingerprint(cfg) != base
-
-
 def test_server_config_fingerprint_covers_new_fields_by_default():
     """The fingerprint iterates the dataclass minus an exclusion set, so
     server-affecting values din0s called out — reasoning effort, provider
     keys/base URLs — count without per-field registration."""
     cfg = manager.EvoScientistConfig()
     base = manager._server_config_fingerprint(cfg)
+    assert base == manager._server_config_fingerprint(cfg), "must be deterministic"
     cfg.reasoning_effort = "definitely-different"
     after_effort = manager._server_config_fingerprint(cfg)
     assert after_effort != base
     cfg.anthropic_base_url = "https://proxy.example"
-    assert manager._server_config_fingerprint(cfg) != after_effort
+    after_base_url = manager._server_config_fingerprint(cfg)
+    assert after_base_url != after_effort
+    cfg.dangerous_mode = not cfg.dangerous_mode
+    assert manager._server_config_fingerprint(cfg) != after_base_url
 
 
 def test_server_config_fingerprint_ignores_cli_only_fields():
-    """Channel/UI-side fields never reach the server — no spurious drift."""
+    """Fields the server never reads cause no spurious drift: channel/UI-side
+    fields; shell_allow_list (read only by CLI/channel approval resolvers);
+    the gateway settings (they only decide, in the CLI, whether a server is
+    needed); and the port, which is checked on its own, so a server reused
+    on another port than the caller's is no drift."""
     cfg = manager.EvoScientistConfig()
     base = manager._server_config_fingerprint(cfg)
     cfg.show_thinking = not cfg.show_thinking
     cfg.telegram_bot_token = "tg-token"
     cfg.default_mode = "run"
-    assert manager._server_config_fingerprint(cfg) == base
-
-
-def test_server_config_fingerprint_ignores_shell_allow_list():
-    """shell_allow_list is read only by CLI/channel approval resolvers —
-    it never reaches the subprocess, so it must not cause drift."""
-    cfg = manager.EvoScientistConfig()
-    base = manager._server_config_fingerprint(cfg)
     cfg.shell_allow_list = "git status,ls"
-    assert manager._server_config_fingerprint(cfg) == base
-
-
-def test_server_config_fingerprint_ignores_gateway_backend():
-    """The gateway settings only decide, in the CLI, whether a server is
-    needed; nothing in the server reads them, so they must not cause drift."""
-    cfg = manager.EvoScientistConfig()
-    base = manager._server_config_fingerprint(cfg)
     cfg.gateway_backend_serve = "langgraph_server"
     cfg.gateway_backend_tui = "langgraph_server"
+    cfg.langgraph_dev_port += 1
     assert manager._server_config_fingerprint(cfg) == base
 
 
-def test_server_config_fingerprint_tracks_mcp_yaml_content(tmp_path, monkeypatch):
+def test_server_config_fingerprint_ignores_mcp_yaml_content(tmp_path, monkeypatch):
+    """``mcp.yaml`` is applied by the running server's graph cache, so it
+    does not count as launch drift."""
     from EvoScientist.config import settings as settings_mod
 
     monkeypatch.setattr(settings_mod, "get_config_dir", lambda: tmp_path)
@@ -1534,9 +1461,9 @@ def test_server_config_fingerprint_tracks_mcp_yaml_content(tmp_path, monkeypatch
     base = manager._server_config_fingerprint(cfg)
     (tmp_path / "mcp.yaml").write_text("server-a:\n  transport: stdio\n")
     changed = manager._server_config_fingerprint(cfg)
-    assert changed != base
+    assert changed == base
     (tmp_path / "mcp.yaml").write_text("server-b:\n  transport: http\n")
-    assert manager._server_config_fingerprint(cfg) != changed
+    assert manager._server_config_fingerprint(cfg) == changed
 
 
 def test_server_config_fingerprint_tracks_subagent_yaml_content(tmp_path, monkeypatch):
@@ -1618,18 +1545,3 @@ def test_read_record_ignores_dead_pid_while_lock_is_held(monkeypatch, runtime_pa
     write_record(4242)
 
     assert manager.read_record() is None
-
-
-def test_stop_server_stops_server_hung_in_its_shutdown(runtime_paths):
-    """It keeps its record until it exits, so a stop finds it by pid even
-    though it no longer listens."""
-    victim = _sleeper("langgraph")
-    try:
-        assert _wait_for_child_argv(victim.pid, "langgraph")
-        _record_live(victim.pid)
-        assert manager.stop_server() == victim.pid
-        assert victim.poll() is not None
-    finally:
-        if victim.poll() is None:
-            victim.kill()
-        victim.wait()

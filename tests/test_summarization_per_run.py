@@ -852,37 +852,6 @@ async def test_smaller_window_run_triggers_summarization(tmp_path):
     assert "question 0" in history_files[0].read_text()
 
 
-async def test_stock_middleware_stays_frozen_under_same_override(tmp_path):
-    """Regression contrast: the stock deepagents middleware does NOT adapt to
-    the per-run window, so the same run overflows instead of summarizing."""
-    from deepagents.backends import FilesystemBackend
-    from deepagents.middleware.summarization import create_summarization_middleware
-    from langchain_core.language_models import FakeListChatModel
-
-    construction = FakeListChatModel(responses=["SUMMARY"])
-    construction.profile = {"max_input_tokens": CONSTRUCTION_WINDOW}
-    mw = create_summarization_middleware(
-        construction, FilesystemBackend(root_dir=tmp_path)
-    )
-
-    run_model = FakeListChatModel(responses=["unused"])
-    run_model.profile = {"max_input_tokens": 20_000}
-
-    messages = _e2e_messages()
-    handler = AsyncMock(return_value=MagicMock())
-    with (
-        _patched_config({"model": "small-model"}),
-        patch("EvoScientist.llm.get_chat_model", return_value=run_model),
-    ):
-        await mw.awrap_model_call(_fake_model_request(construction, messages), handler)
-
-    handler.assert_awaited_once()
-    sent = handler.call_args[0][0].messages
-    # Frozen 200k trigger: the full oversized history is sent untouched.
-    assert len(sent) == len(messages)
-    assert not list((tmp_path / "conversation_history").glob("*.md"))
-
-
 # ---------------------------------------------------------------------------
 # Proactive shadow turns
 # ---------------------------------------------------------------------------

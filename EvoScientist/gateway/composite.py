@@ -175,6 +175,23 @@ class CompositeGraphGateway:
             return await self._execute.get_state_snapshot(target, thread_id)
         return await self._read.get_state_snapshot(target, thread_id)
 
+    async def wait_until_idle(
+        self,
+        target: GraphTarget,
+        thread_id: str,
+        *,
+        timeout: float,
+    ) -> bool:
+        if _is_uuid(thread_id):
+            return await self._execute.wait_until_idle(
+                target, thread_id, timeout=timeout
+            )
+        return True
+
+    async def cancel(self, target: GraphTarget, thread_id: str) -> None:
+        if _is_uuid(thread_id):
+            await self._execute.cancel(target, thread_id)
+
     async def thread_exists(
         self,
         thread_id: str,

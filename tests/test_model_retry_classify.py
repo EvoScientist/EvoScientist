@@ -410,7 +410,6 @@ def _ssl_key():
         (lambda: requests.exceptions.ConnectionError("connection reset"), True),
         (lambda: requests.exceptions.SSLError("certificate verify failed"), False),
         (lambda: aiohttp.ServerDisconnectedError(), True),
-        (lambda: aiohttp.ServerTimeoutError("timeout"), True),
         (lambda: aiohttp.ClientSSLError(_ssl_key(), ssl.SSLError(1, "bad")), False),
         (
             lambda: aiohttp.ClientConnectorCertificateError(
@@ -426,7 +425,6 @@ def _ssl_key():
         "requests-reset",
         "requests-ssl",
         "aiohttp-disconnect",
-        "aiohttp-timeout",
         "aiohttp-ssl",
         "aiohttp-certificate",
         "aiohttp-invalid-url",

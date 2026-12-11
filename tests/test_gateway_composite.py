@@ -133,6 +133,9 @@ class RecordingGateway:
         self.calls.append(("get_process_status", tid))
         return "running"
 
+    async def cancel(self, target, tid):
+        self.calls.append(("cancel", tid))
+
 
 def _composite(
     read: RecordingGateway, execute: RecordingGateway
@@ -159,6 +162,7 @@ async def test_resolve_uuid_reads_local_only():
     execute = RecordingGateway("exec")
     res = await _composite(read, execute).resolve_thread(UUID)
     assert res.thread_id == UUID
+    assert read.called("resolve_thread")
     assert not execute.called("resolve_thread")
 
 
@@ -168,14 +172,6 @@ async def test_resolve_uuid_miss_does_not_hit_server():
     read = RecordingGateway("read", resolution=ThreadResolution(None, ()))
     execute = RecordingGateway("exec", resolution=ThreadResolution(UUID, ()))
     res = await _composite(read, execute).resolve_thread(UUID)
-    assert res.thread_id is None
-    assert not execute.called("resolve_thread")
-
-
-async def test_resolve_legacy_miss_does_not_hit_server():
-    read = RecordingGateway("read", resolution=ThreadResolution(None, ()))
-    execute = RecordingGateway("exec")
-    res = await _composite(read, execute).resolve_thread(LEGACY)
     assert res.thread_id is None
     assert not execute.called("resolve_thread")
 
@@ -222,17 +218,6 @@ async def test_thread_exists_reads_local_only():
 
 
 # --- Execution routing --------------------------------------------------------
-
-
-async def test_stream_events_uuid_routes_to_server():
-    read = RecordingGateway("r")
-    execute = RecordingGateway("e")
-    # Async generator: delegation happens on iteration, not at call time.
-    async for _ in _composite(read, execute).stream_events(
-        RunRequest(message="hi", thread_id=UUID)
-    ):
-        pass
-    assert execute.called("stream_events")
 
 
 async def test_stream_events_early_close_closes_the_inner_stream():
@@ -423,6 +408,15 @@ async def test_run_and_process_status_route_to_server():
     assert not read.called("get_run_status")
 
 
+async def test_cancel_uuid_server_legacy_nothing():
+    read, execute = RecordingGateway("r"), RecordingGateway("e")
+    comp = _composite(read, execute)
+    await comp.cancel(None, UUID)
+    await comp.cancel(None, LEGACY)
+    assert execute.calls == [("cancel", UUID)]
+    assert read.calls == []
+
+
 # --- delete fan-out -----------------------------------------------------------
 
 
@@ -462,12 +456,6 @@ async def test_delete_missing_server_thread_still_deletes_local():
     assert await _composite(read, execute).delete_thread(UUID) is True
     assert read.called("delete_thread")
     assert execute.called("delete_thread")
-
-
-def test_execute_gateway_exposes_execution_side():
-    read = RecordingGateway("r")
-    execute = RecordingGateway("e")
-    assert _composite(read, execute).execute_gateway is execute
 
 
 async def test_events_property_reflects_execution_side():
@@ -606,14 +594,6 @@ def test_gateways_for_config_explicit_local_backend_over_server_global():
     gws = create_runtime_gateways_for_config(
         SimpleNamespace(gateway_backend="langgraph_server"),
         backend="local",
-    )
-    assert isinstance(gws.graph_gateway, LocalGraphGateway)
-
-
-def test_gateways_for_config_backend_none_falls_back_to_global():
-    """``backend=None`` keeps the pre-per-surface behavior (read the global)."""
-    gws = create_runtime_gateways_for_config(
-        SimpleNamespace(gateway_backend="local"), backend=None
     )
     assert isinstance(gws.graph_gateway, LocalGraphGateway)
 

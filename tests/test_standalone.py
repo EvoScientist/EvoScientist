@@ -47,21 +47,6 @@ def _patch_manager(monkeypatch, *, gateway_backend, default_workdir):
     return config, ensure_calls
 
 
-def test_ensure_dev_server_spawns_on_server_backend(monkeypatch, tmp_path):
-    config, ensure_calls = _patch_manager(
-        monkeypatch, gateway_backend="langgraph_server", default_workdir=str(tmp_path)
-    )
-
-    standalone._ensure_standalone_dev_server(
-        config, workspace_dir=str(tmp_path), backend="langgraph_server"
-    )
-
-    assert len(ensure_calls) == 1
-    assert ensure_calls[0]["workspace_dir"] == str(tmp_path)
-    # The resolved backend is forwarded so the manager spawns in full mode.
-    assert ensure_calls[0]["backend"] == "langgraph_server"
-
-
 def test_ensure_dev_server_logs_server_exposure(monkeypatch, tmp_path, caplog):
     import EvoScientist.langgraph_dev.manager as manager_mod
     from EvoScientist.langgraph_dev.registration import (
@@ -211,6 +196,8 @@ def test_run_standalone_uses_default_workdir(monkeypatch, tmp_path):
     standalone.run_standalone(channel=None, bus=None, use_agent=True)
 
     assert ensure_calls[0]["workspace_dir"] == str(Workspace(tmp_path).root)
+    # The resolved backend is forwarded so the manager spawns in full mode.
+    assert ensure_calls[0]["backend"] == "langgraph_server"
     assert seen["workspace"] == Workspace(tmp_path)
 
 

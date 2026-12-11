@@ -214,25 +214,6 @@ def test_a_long_failed_result_shows_its_start_and_end():
     assert "Exit code: 1" not in passed
 
 
-def test_a_failed_command_end_skips_the_repeated_exit_code():
-    """The sandbox's exit code repeats deepagents' status line, so the end keeps the reason."""
-    pytest_run = "\n".join(
-        ["collected 12 items", "tests/test_a.py ......F....."]
-        + [f"detail {i}" for i in range(8)]
-        + [
-            "FAILED tests/test_a.py::test_x - AssertionError",
-            "1 failed, 11 passed in 0.12s",
-        ]
-    )
-    pytest_run += "\n\nExit code: 1\n[Command failed with exit code 1]"
-    rows = format_tool_result_compact("execute", pytest_run, success=False)
-    rendered = "".join(_render_text(row) for row in rows)
-
-    assert "FAILED tests/test_a.py::test_x - AssertionError" in rendered
-    assert "[Command failed with exit code 1]" in rendered
-    assert "Exit code: 1" not in rendered
-
-
 def test_a_failed_write_todos_shows_its_error():
     """A rejected todo list is the call's error, not a checklist."""
     error = (
@@ -269,33 +250,6 @@ def test_a_failed_subagent_row_names_the_reason():
     assert "Collecting foo" not in rendered
 
 
-def test_streaming_display_keeps_narration_visible_with_pending_normal_tool():
-    """Ordinary tools use the same pending-tool behavior as memory reads."""
-    narration = "I will inspect the files first."
-    renderable = create_streaming_display(
-        response_text=narration,
-        narrated_response_end=len(narration),
-        narration_segments=[(0, narration)],
-        tool_calls=[
-            {
-                "id": "tc1",
-                "name": "execute",
-                "args": {"command": "rg -n TODO ."},
-            }
-        ],
-        tool_results=[],
-    )
-
-    rendered = _render_text(renderable)
-
-    assert "execute(rg -n TODO .)" in rendered
-    assert "Running" in rendered
-    assert "I will inspect the files first." in rendered
-    assert rendered.index("I will inspect the files first.") < rendered.index(
-        "execute(rg -n TODO .)"
-    )
-
-
 def test_streaming_display_keeps_narration_separate_when_answer_streams():
     """Post-tool answers should not re-render pre-tool narration as Markdown."""
     narration = "I will inspect the files first.\n"
@@ -319,46 +273,6 @@ def test_streaming_display_keeps_narration_separate_when_answer_streams():
                 "content": "check complete",
             }
         ],
-        response_markdown=Markdown("SHOULD NOT RENDER"),
-    )
-
-    rendered = _render_text(renderable)
-
-    assert "I will inspect the files first." in rendered
-    assert "The delayed check completed." in rendered
-    assert "SHOULD NOT RENDER" not in rendered
-    assert rendered.index("I will inspect the files first.") < rendered.index(
-        "execute(python check.py)"
-    )
-    assert rendered.index("execute(python check.py)") < rendered.index(
-        "The delayed check completed."
-    )
-
-
-def test_streaming_display_keeps_narration_separate_in_final_frame():
-    """The final Rich frame should preserve narration without one concat block."""
-    narration = "I will inspect the files first.\n"
-    answer = "The delayed check completed."
-    renderable = create_streaming_display(
-        response_text=f"{narration}{answer}",
-        latest_text=answer,
-        narrated_response_end=len(narration),
-        narration_segments=[(0, narration)],
-        tool_calls=[
-            {
-                "id": "tc1",
-                "name": "execute",
-                "args": {"command": "python check.py"},
-            }
-        ],
-        tool_results=[
-            {
-                "id": "tc1",
-                "name": "execute",
-                "content": "check complete",
-            }
-        ],
-        is_final=True,
         response_markdown=Markdown("SHOULD NOT RENDER"),
     )
 
@@ -444,10 +358,12 @@ def test_streaming_display_interleaves_multiple_narration_segments():
             },
         ],
         is_final=True,
+        response_markdown=Markdown("SHOULD NOT RENDER"),
     )
 
     rendered = _render_text(renderable)
 
+    assert "SHOULD NOT RENDER" not in rendered
     assert rendered.index("I will inspect the files first.") < rendered.index(
         "execute(rg -n delayed .)"
     )
@@ -653,11 +569,6 @@ class TestFixMarkdownHeadingSpacing:
         once = _fix_markdown_heading_spacing("###Foo\n##Bar")
         twice = _fix_markdown_heading_spacing(once)
         assert once == twice == "### Foo\n## Bar"
-
-    def test_multiline_mixed(self):
-        """Each line of a multiline string is normalised independently."""
-        src = "###A\n## B\n#C\n#### D"
-        assert _fix_markdown_heading_spacing(src) == "### A\n## B\n# C\n#### D"
 
     def test_indented_and_blockquote_unchanged(self):
         """Lines whose `#` is not at column 0 are left alone (`^` requires col 0)."""

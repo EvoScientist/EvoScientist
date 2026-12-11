@@ -431,6 +431,23 @@ def _isolate_user_dirs(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _fresh_stream_cancel(monkeypatch):
+    """Stop requests live in one process-wide registry. A stop left on the
+    default scope (the TUI's stop key sends one) would end a later test's
+    turn before it streams, since only a turn without its own state clears
+    it on start."""
+    from EvoScientist.stream import display
+
+    default = display._StreamCancelEvent()
+    monkeypatch.setattr(
+        display,
+        "_stream_cancel_events",
+        {display._DEFAULT_STREAM_CANCEL_SCOPE: default},
+    )
+    monkeypatch.setattr(display, "_stream_cancel_handles", {})
+
+
+@pytest.fixture(autouse=True)
 def _fresh_env_origins(monkeypatch):
     """Where this process's configuration variables came from is recorded in
     one dict; what one test records (a flag's, say) would change what the

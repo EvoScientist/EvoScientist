@@ -10,7 +10,6 @@ from langchain_core.messages import SystemMessage
 from EvoScientist.middleware.active_team import (
     ActiveTeamMiddleware,
     _read_active_teams,
-    create_active_team_middleware,
 )
 
 
@@ -55,22 +54,8 @@ def _mock_config():
 
 
 @patch("langgraph.config.get_config")
-def test_read_active_teams_returns_list_when_present(mock_get_config):
-    mock_get_config.return_value = {
-        "configurable": {"active_teams": ["idea-brainstorm"]},
-    }
-    assert _read_active_teams() == ["idea-brainstorm"]
-
-
-@patch("langgraph.config.get_config")
 def test_read_active_teams_returns_empty_when_configurable_missing(mock_get_config):
     mock_get_config.return_value = {}
-    assert _read_active_teams() == []
-
-
-@patch("langgraph.config.get_config")
-def test_read_active_teams_returns_empty_when_active_teams_missing(mock_get_config):
-    mock_get_config.return_value = {"configurable": {"other_field": "x"}}
     assert _read_active_teams() == []
 
 
@@ -91,11 +76,6 @@ def test_read_active_teams_filters_non_string_entries(mock_get_config):
         },
     }
     assert _read_active_teams() == ["idea-brainstorm", "lit-review"]
-
-
-@patch("langgraph.config.get_config", side_effect=RuntimeError("outside context"))
-def test_read_active_teams_returns_empty_outside_runnable_context(mock_get_config):
-    assert _read_active_teams() == []
 
 
 # ---- unit tests: middleware behavior ---------------------------------------
@@ -283,10 +263,3 @@ def test_default_middleware_excludes_active_team_for_async_subagent(
     middleware = _get_default_middleware(workspace=workspace, for_async_subagent=True)
 
     assert not any(isinstance(m, ActiveTeamMiddleware) for m in middleware)
-
-
-# ---- factory --------------------------------------------------------------
-
-
-def test_factory_returns_middleware_instance(workspace):
-    assert isinstance(create_active_team_middleware(workspace), ActiveTeamMiddleware)

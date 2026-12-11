@@ -373,41 +373,6 @@ async def test_on_cmd_completed_awaited_with_ctx_original_agent_and_cmd():
     assert captured["cmd_name"] == "/model"
 
 
-async def test_on_cmd_completed_receives_cmd_for_new_and_compact():
-    """``/new`` / ``/compact`` invoked via channel must flow the cmd into
-    the hook so the callback can still refresh status when the agent
-    didn't swap — mirrors REPL ``interactive.py:1027-1030``."""
-    for cmd_name in ("/new", "/compact"):
-        fake_cmd = MagicMock()
-        fake_cmd.needs_agent.return_value = False
-        fake_cmd.name = cmd_name
-        captured: dict[str, str | None] = {}
-
-        async def _on_completed(ctx, original_agent, cmd, _captured=captured):
-            _captured["cmd_name"] = getattr(cmd, "name", None)
-
-        with (
-            patch(
-                "EvoScientist.commands.manager.manager.resolve",
-                return_value=(fake_cmd, []),
-            ),
-            patch(
-                "EvoScientist.commands.manager.manager.execute",
-                new=AsyncMock(return_value=True),
-            ),
-            patch("EvoScientist.cli.channel._set_channel_response"),
-        ):
-            await dispatch_channel_slash_command(
-                _make_msg(content=cmd_name),
-                agent="same-agent",
-                thread_id="t1",
-                checkpointer=None,
-                append_system=MagicMock(),
-                on_cmd_completed=_on_completed,
-            )
-        assert captured["cmd_name"] == cmd_name, cmd_name
-
-
 async def test_on_cmd_completed_skipped_on_fall_through_and_error():
     """The hook must NOT fire for unresolved slash, non-slash text, or
     when cmd_manager.execute raised."""

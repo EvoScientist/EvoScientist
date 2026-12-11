@@ -16,10 +16,12 @@ from EvoScientist.backends import (
     _NO_RETRY,
     _TURN_ENDED,
     HITL_ROUND_LIMIT_REJECT_MESSAGE,
+    REJECT_WAIT_SECONDS,
     abandoned_tool_messages,
     close_parked_checkpoint,
+    close_stopped_pause,
 )
-from EvoScientist.gateway import GraphTarget
+from EvoScientist.gateway import GraphTarget, RunRequest
 from EvoScientist.gateway.server import (
     LangGraphServerGateway,
     LangGraphServerThreadStore,
@@ -29,11 +31,12 @@ from tests.fakes.common import (
     FakeGraphGateway,
     FakeLangGraphClient,
     FakeLangGraphThreadsClient,
+    FakeLangGraphThreadStream,
     close_result,
 )
 
 BEFORE_TOOLS = ("HumanInTheLoopMiddleware.after_model",)
-REASONS = ["rejected", "unanswered", "round_limit"]
+REASONS = ["rejected", "unanswered", "round_limit", "stopped"]
 
 
 def _call(call_id: str, name: str, **args) -> dict:
@@ -76,32 +79,15 @@ def test_the_retry_ban_forbids_a_retry():
     assert "unless the user" in _NO_RETRY
 
 
-@pytest.mark.parametrize("reason", REASONS)
-def test_a_call_the_user_was_asked_about_is_reported_as_not_executed(reason):
-    text = _ASKED_RESULT[reason].format(name="execute", call_id="c1")
-    assert "The tool was not executed." in text
-    assert text.endswith(_NO_RETRY)
-
-
 def test_each_reason_is_named_in_its_own_words():
     for sentences in (_ASKED_RESULT, _TURN_ENDED):
         assert "rejected" in sentences["rejected"]
         assert "unanswered" in sentences["unanswered"]
         assert "rejected" not in sentences["unanswered"]
         assert HITL_ROUND_LIMIT_REJECT_MESSAGE in sentences["round_limit"]
+        assert "stopped" in sentences["stopped"]
+        assert "rejected" not in sentences["stopped"]
     assert "limit" in HITL_ROUND_LIMIT_REJECT_MESSAGE
-
-
-@pytest.mark.parametrize("reason", REASONS)
-def test_a_call_that_had_started_is_told_how_the_turn_ended(reason):
-    """A sibling that Ctrl+C cut did not stop because of the rejection; what
-    is true for every started call is how the turn ended."""
-    started = AIMessage(
-        content="", tool_calls=[{"name": "task", "args": {}, "id": "t1"}]
-    )
-    (result,) = abandoned_tool_messages([started], reason=reason)
-    assert f"did not finish ({_TURN_ENDED[reason]})." in result.content
-    assert result.content.endswith(_MAY_HAVE_RUN)
 
 
 def test_a_call_that_had_started_comes_with_a_caution():
@@ -123,6 +109,8 @@ def test_a_gated_call_parked_before_tools_was_asked_and_not_executed(reason):
     (message,) = patch
     assert close_result(message.content) == ("asked", reason, True)
     assert "`execute` with id c1" in message.content
+    assert "The tool was not executed." in message.content
+    assert message.content.endswith(_NO_RETRY)
     assert message.status == "error"
     assert message.name == "execute"
 
@@ -177,8 +165,9 @@ def test_a_call_that_had_started_did_not_finish(reason):
     (message,) = patch
     assert close_result(message.content) == ("did not finish", reason, False)
     assert "`task` with id t1" in message.content
+    assert f"did not finish ({_TURN_ENDED[reason]})." in message.content
     # It may have run in part, and the model is told to look before redoing it.
-    assert _MAY_HAVE_RUN in message.content
+    assert message.content.endswith(_MAY_HAVE_RUN)
 
 
 def test_an_invalid_call_beside_a_running_question_was_not_executed():
@@ -352,7 +341,9 @@ def _server_gateway(threads) -> LangGraphServerGateway:
 
 async def test_the_close_through_the_server_gateway_classifies_like_the_local_one():
     """The server returns dict state; the three writes and the sentences are the same."""
-    threads = _ParkedServerThreads(threads=[], states={"t-srv": _parked_server_state()})
+    threads = _ParkedServerThreads(
+        threads=[{"thread_id": "t-srv"}], states={"t-srv": _parked_server_state()}
+    )
     await close_parked_checkpoint(
         _server_gateway(threads), GraphTarget(), "t-srv", reason="rejected"
     )
@@ -372,7 +363,9 @@ async def test_the_close_through_the_server_gateway_answers_an_invalid_call():
     """A malformed call in the server's dict state is closed too (#509)."""
     state = _parked_server_state()
     state["values"]["messages"][-1]["invalid_tool_calls"] = [_invalid("bad-1")]
-    threads = _ParkedServerThreads(threads=[], states={"t-srv": state})
+    threads = _ParkedServerThreads(
+        threads=[{"thread_id": "t-srv"}], states={"t-srv": state}
+    )
     await close_parked_checkpoint(
         _server_gateway(threads), GraphTarget(), "t-srv", reason="rejected"
     )
@@ -401,7 +394,9 @@ async def test_a_server_that_refuses_the_write_fails_the_close_with_one_short_li
                 body=None,
             )
 
-    threads = _Busy(threads=[], states={"t-busy": _parked_server_state()})
+    threads = _Busy(
+        threads=[{"thread_id": "t-busy"}], states={"t-busy": _parked_server_state()}
+    )
     with caplog.at_level(logging.DEBUG, logger="EvoScientist"):
         with pytest.raises(
             RuntimeError, match="Could not close parked HITL checkpoint"
@@ -415,6 +410,375 @@ async def test_a_server_that_refuses_the_write_fails_the_close_with_one_short_li
     assert "\n" not in warnings[0].getMessage()
     assert warnings[0].exc_info is None
     assert threads.states["t-busy"]["next"] == list(BEFORE_TOOLS)
+
+
+def _message_on_a_paused_thread(threads_cls):
+    """A server gateway whose thread is paused at an approval, and its stream."""
+    threads = threads_cls(
+        threads=[{"thread_id": "t-msg", "metadata": {"graph_id": "EvoScientist"}}],
+        states={"t-msg": _parked_server_state()},
+        streams={"t-msg": FakeLangGraphThreadStream("t-msg")},
+    )
+    return _server_gateway(threads), threads
+
+
+async def _send(gateway, message: str) -> list[dict]:
+    async with asyncio.timeout(10):
+        return [
+            event
+            async for event in gateway.stream_events(
+                RunRequest(message=message, thread_id="t-msg")
+            )
+        ]
+
+
+async def test_a_new_message_on_a_paused_server_thread_closes_the_pause_first():
+    """The server would hand the message to the paused approval as its answer."""
+    order: list[str] = []
+
+    class _Recording(_ParkedServerThreads):
+        async def update_state(self, thread_id, values, *, as_node=None):
+            order.append(f"update {as_node}")
+            return await super().update_state(thread_id, values, as_node=as_node)
+
+    gateway, threads = _message_on_a_paused_thread(_Recording)
+    run = threads.streams["t-msg"].run
+    start = run.start
+
+    async def recording_start(**kwargs):
+        order.append("start")
+        return await start(**kwargs)
+
+    run.start = recording_start
+
+    events = await _send(gateway, "never mind, say hi")
+
+    assert order[-1:] == ["start"]
+    assert order.count("start") == 1
+    (closing,) = [
+        values
+        for _, values, _ in threads.state_updates
+        if values and "messages" in values
+    ]
+    assert _results(_texts(closing["messages"])) == {
+        "c1": ("asked", "unanswered", True),
+        "w1": ("not executed", "unanswered", False),
+    }
+    (start,) = threads.streams["t-msg"].run.starts
+    assert "never mind, say hi" in repr(start["input"])
+    assert events[-1]["type"] == "done"
+
+
+def _refusing_threads(status: str):
+    import httpx
+    from langgraph_sdk.errors import ConflictError
+
+    class _Refusing(_ParkedServerThreads):
+        async def update_state(self, thread_id, values, *, as_node=None):
+            raise ConflictError(
+                "Thread has in-flight runs",
+                response=httpx.Response(
+                    409, request=httpx.Request("POST", "http://server/threads/t/state")
+                ),
+                body=None,
+            )
+
+        async def get(self, thread_id):
+            return {**await super().get(thread_id), "status": status}
+
+    return _Refusing
+
+
+@pytest.fixture
+def instant_idle_polls(monkeypatch):
+    """Poll a busy thread without delay; the default deadlines only catch a hang."""
+    monkeypatch.setattr("EvoScientist.gateway.server._IDLE_POLL_SECONDS", 0)
+
+
+@pytest.fixture
+def short_idle_wait(monkeypatch):
+    """Keep a wait that gives up off the wall clock."""
+    monkeypatch.setattr("EvoScientist.backends.PAUSE_CLOSE_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr("EvoScientist.gateway.server._MESSAGE_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr("EvoScientist.gateway.server._IDLE_POLL_SECONDS", 0.01)
+
+
+def _busy_for(polls: int, base=_ParkedServerThreads):
+    """Threads whose status reads ``busy`` for the first *polls* reads; the
+    pause is listed in the state only once the run has stopped, as the
+    server does for a sub-agent's pause while its siblings still work."""
+
+    class _BusyFor(base):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.status_reads = 0
+            self.order: list[str] = []
+
+        async def get(self, thread_id):
+            self.status_reads += 1
+            busy = self.status_reads <= polls
+            self.order.append("busy" if busy else "idle")
+            return {
+                **await super().get(thread_id),
+                "status": "busy" if busy else "idle",
+            }
+
+        async def get_state(self, thread_id):
+            state = await super().get_state(thread_id)
+            if self.status_reads <= polls:
+                return {**state, "next": [], "tasks": [], "interrupts": []}
+            return state
+
+        async def update_state(self, thread_id, values, *, as_node=None):
+            self.order.append("update")
+            return await super().update_state(thread_id, values, as_node=as_node)
+
+    return _BusyFor
+
+
+async def test_the_close_waits_for_the_paused_run_to_stop(instant_idle_polls):
+    """Right after ``done`` the paused run can still be in flight, and the
+    server refuses state writes until it stops."""
+    threads_cls = _busy_for(2)
+    threads = threads_cls(
+        threads=[{"thread_id": "t-srv"}], states={"t-srv": _parked_server_state()}
+    )
+
+    await close_parked_checkpoint(
+        _server_gateway(threads), GraphTarget(), "t-srv", reason="rejected"
+    )
+
+    assert threads.order[:3] == ["busy", "busy", "idle"]
+    assert "update" in threads.order[3:]
+    assert "busy" not in threads.order[3:]
+    assert threads.states["t-srv"]["next"] == []
+
+
+async def test_the_close_gives_up_while_the_run_stays_in_flight(short_idle_wait):
+    from EvoScientist.gateway import ThreadBusyError
+
+    threads = _busy_for(10**6)(
+        threads=[{"thread_id": "t-srv"}], states={"t-srv": _parked_server_state()}
+    )
+
+    with pytest.raises(ThreadBusyError):
+        await close_parked_checkpoint(
+            _server_gateway(threads), GraphTarget(), "t-srv", reason="rejected"
+        )
+
+    assert "update" not in threads.order
+
+
+async def test_the_busy_callback_runs_once_when_the_run_is_still_working(
+    instant_idle_polls,
+):
+    threads = _busy_for(2)(
+        threads=[{"thread_id": "t-srv"}], states={"t-srv": _parked_server_state()}
+    )
+    calls: list[str] = []
+
+    async def on_busy() -> None:
+        calls.append(threads.order[-1])
+
+    await close_parked_checkpoint(
+        _server_gateway(threads),
+        GraphTarget(),
+        "t-srv",
+        reason="rejected",
+        wait_seconds=REJECT_WAIT_SECONDS,
+        on_busy=on_busy,
+    )
+
+    assert calls == ["busy"]
+    assert threads.order[3:] == ["update", "update", "update"]
+
+
+async def test_a_stop_whose_cancel_fails_is_logged_not_raised(caplog):
+    agent = FakeCheckpointAgent(
+        next=BEFORE_TOOLS,
+        values={"messages": [_ai(_call("c1", "execute", command="ls"))]},
+    )
+    gateway = FakeGraphGateway(checkpoint=agent)
+    gateway.idle = False
+
+    async def _failing_cancel(_target, _thread_id):
+        raise RuntimeError("server down")
+
+    gateway.cancel = _failing_cancel
+    with caplog.at_level(logging.WARNING, logger="EvoScientist"):
+        await close_stopped_pause(gateway, GraphTarget(), "t1")
+
+    assert len(caplog.records) == 1
+    assert agent.updates == []
+
+
+def _running_threads(threads_cls, state: dict):
+    """Server threads with one run in flight on ``t-srv``."""
+    stream = FakeLangGraphThreadStream("t-srv")
+    stream.run.status = "running"
+    stream.run._add_run(None)
+    return threads_cls(
+        threads=[{"thread_id": "t-srv"}],
+        states={"t-srv": state},
+        streams={"t-srv": stream},
+    )
+
+
+# ``cancel``'s deadline when a test shortens it.
+_SHORT_CANCEL_SECONDS = 0.5
+
+
+class _SlowWrites(_ParkedServerThreads):
+    """Each state write takes longer than ``cancel``'s shortened deadline."""
+
+    async def update_state(self, thread_id, values, *, as_node=None):
+        await asyncio.sleep(_SHORT_CANCEL_SECONDS + 0.1)
+        return await super().update_state(thread_id, values, as_node=as_node)
+
+
+@pytest.mark.parametrize(
+    "writes",
+    [
+        pytest.param(_ParkedServerThreads, id="quick-close"),
+        # The close runs after the deadline: a slow one is not cut part way.
+        pytest.param(_SlowWrites, id="close-past-the-deadline"),
+    ],
+)
+async def test_cancel_stops_the_runs_waits_and_closes_the_pause(
+    instant_idle_polls, monkeypatch, writes
+):
+    if writes is _SlowWrites:
+        monkeypatch.setattr(
+            "EvoScientist.gateway.server._CANCEL_SECONDS", _SHORT_CANCEL_SECONDS
+        )
+    threads = _running_threads(_busy_for(2, base=writes), _parked_server_state())
+    gateway = _server_gateway(threads)
+
+    await gateway.cancel(GraphTarget(), "t-srv")
+
+    assert gateway.thread_store.client.runs.cancelled == [("t-srv", ["run-1"])]
+    assert threads.order[:3] == ["busy", "busy", "idle"]
+    assert _results(_texts(threads.state_updates[1][1]["messages"])) == {
+        "c1": ("asked", "stopped", True),
+        "w1": ("not executed", "stopped", False),
+    }
+    assert threads.states["t-srv"]["next"] == []
+
+
+async def test_cancel_closes_a_call_a_run_left_without_a_result():
+    """A run stopped mid-step with no pause leaves ``next`` and a dangling call."""
+    state = {
+        "next": ["tools"],
+        "tasks": [{"name": "tools", "interrupts": []}],
+        "interrupts": [],
+        "values": {
+            "messages": [
+                {"type": "human", "content": "go"},
+                {
+                    "type": "ai",
+                    "content": "",
+                    "tool_calls": [_call("t1", "task", description="work")],
+                },
+            ]
+        },
+    }
+    threads = _running_threads(_ParkedServerThreads, state)
+    gateway = _server_gateway(threads)
+
+    await gateway.cancel(GraphTarget(), "t-srv")
+
+    assert gateway.thread_store.client.runs.cancelled == [("t-srv", ["run-1"])]
+    assert _results(_texts(threads.state_updates[1][1]["messages"])) == {
+        "t1": ("did not finish", "stopped", False),
+    }
+    assert threads.states["t-srv"]["next"] == []
+
+
+async def test_cancel_on_a_thread_with_nothing_pending_closes_nothing():
+    state = {
+        "next": [],
+        "tasks": [],
+        "interrupts": [],
+        "values": {"messages": [{"type": "human", "content": "go"}]},
+    }
+    threads = _ParkedServerThreads(
+        threads=[{"thread_id": "t-srv"}], states={"t-srv": state}
+    )
+    gateway = _server_gateway(threads)
+
+    await gateway.cancel(GraphTarget(), "t-srv")
+
+    assert gateway.thread_store.client.runs.cancelled == []
+    assert threads.state_updates == []
+
+
+async def test_cancel_leaves_the_pause_when_the_run_does_not_stop_in_time(
+    short_idle_wait, monkeypatch, caplog
+):
+    """The Rich CLI gives a stop 5 s; the next message closes what is left."""
+    monkeypatch.setattr("EvoScientist.gateway.server._CANCEL_SECONDS", 0.05)
+    threads = _running_threads(_busy_for(10**6), _parked_server_state())
+
+    with caplog.at_level(logging.WARNING, logger="EvoScientist"):
+        await _server_gateway(threads).cancel(GraphTarget(), "t-srv")
+
+    assert "update" not in threads.order
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+
+async def test_a_new_message_waits_for_a_busy_run_before_looking_for_a_pause(
+    instant_idle_polls,
+):
+    """A sub-agent's pause is listed only once its siblings have finished."""
+    gateway, threads = _message_on_a_paused_thread(_busy_for(2))
+
+    await _send(gateway, "never mind")
+
+    assert threads.order[:3] == ["busy", "busy", "idle"]
+    assert "update" in threads.order
+    (start,) = threads.streams["t-msg"].run.starts
+    assert "never mind" in repr(start["input"])
+
+
+async def test_a_new_message_is_refused_while_the_paused_run_stays_busy(
+    short_idle_wait,
+):
+    gateway, threads = _message_on_a_paused_thread(_refusing_threads("busy"))
+    events: list[dict] = []
+
+    async def collect() -> None:
+        async for event in gateway.stream_events(
+            RunRequest(message="never mind", thread_id="t-msg")
+        ):
+            events.append(event)
+
+    from EvoScientist.gateway import ThreadBusyError
+
+    with pytest.raises(ThreadBusyError):
+        await collect()
+
+    assert [event["type"] for event in events] == ["error"]
+    assert threads.streams["t-msg"].run.starts == []
+
+
+async def test_a_new_message_is_refused_when_an_idle_pause_cannot_be_closed():
+    """Sent anyway, the message would become the pause's answer."""
+    from EvoScientist.gateway import PauseNotClosedError
+
+    gateway, threads = _message_on_a_paused_thread(_refusing_threads("interrupted"))
+    events: list[dict] = []
+
+    async def collect() -> None:
+        async for event in gateway.stream_events(
+            RunRequest(message="never mind", thread_id="t-msg")
+        ):
+            events.append(event)
+
+    with pytest.raises(PauseNotClosedError):
+        await collect()
+
+    assert [event["type"] for event in events] == ["error"]
+    assert threads.streams["t-msg"].run.starts == []
 
 
 # -- completeness ----------------------------------------------------------------
@@ -533,7 +897,7 @@ async def test_a_thread_that_stays_stuck_is_reported_in_one_short_line(caplog):
         SimpleNamespace(name="tools", interrupts=(), payload="line\n" + "y" * 5000),
     )
     with caplog.at_level(logging.DEBUG, logger="EvoScientist"):
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError, match="Could not close parked HITL"):
             await _close(agent)
     warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
     assert len(warnings) == 1
@@ -594,3 +958,42 @@ async def test_a_cancelled_crash_recovery_logs_nothing(caplog):
                 agent, {"configurable": {"thread_id": "t1"}}
             )
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize(
+    "detail",
+    ["Thread is already running a task.", "409: Conflict"],
+    ids=["known wording", "other wording"],
+)
+async def test_a_new_message_never_queues_behind_a_busy_run(detail):
+    """The run starts with the ``reject`` strategy: the server refuses a busy
+    thread instead of queueing the message behind a run that may pause. Any
+    409 is that refusal, whatever its wording."""
+    from EvoScientist.gateway import ThreadBusyError
+
+    threads = FakeLangGraphThreadsClient(
+        threads=[{"thread_id": "t-msg"}],
+        states={"t-msg": {"values": {}}},
+        streams={"t-msg": FakeLangGraphThreadStream("t-msg")},
+    )
+    run = threads.streams["t-msg"].run
+    run.start_reply = {
+        "type": "error",
+        "id": 1,
+        "error": "conflict",
+        "message": detail,
+    }
+    events: list[dict] = []
+
+    async def collect() -> None:
+        async for event in _server_gateway(threads).stream_events(
+            RunRequest(message="hi", thread_id="t-msg")
+        ):
+            events.append(event)
+
+    with pytest.raises(ThreadBusyError):
+        await collect()
+
+    assert run.start_strategies == ["reject"]
+    assert run.starts == []
+    assert [event["type"] for event in events] == ["error"]

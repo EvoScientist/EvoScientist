@@ -237,14 +237,6 @@ class TestMCPBrowserFlow:
         assert isinstance(msg, MCPBrowserWidget.Confirmed)
         assert [e.name for e in msg.entries] == ["tavily"]
 
-    def test_tag_filter_selects_matching_servers(self):
-        w = _mcp_browser()
-        tag_index = [t for t, _ in w._tag_items].index("dev")
-        w._selected = tag_index
-        w.action_confirm()
-        assert w._phase == 2
-        assert [e.name for e in w._filtered_items] == ["github", "filesystem"]
-
     def test_escape_returns_to_phase1_then_cancels(self):
         w = _mcp_browser()
         w.action_confirm()

@@ -7,7 +7,8 @@ import random
 import signal
 import sys
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -40,7 +41,9 @@ from ..commands.manager import manager as cmd_manager
 from ..gateway import (
     GraphGateway,
     GraphTarget,
+    PauseNotClosedError,
     RuntimeGateways,
+    ThreadBusyError,
     create_runtime_gateways_for_config,
 )
 from ..paths import SessionDirs
@@ -108,6 +111,7 @@ if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
 
     from ..runtime import AsyncRuntime
+    from ..sessions import PruningCheckpointer
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +121,30 @@ class _StartupSession:
     thread_id: str
     dirs: SessionDirs
     resumed: bool
+
+
+@asynccontextmanager
+async def _checkpointer_on_runtime(
+    async_runtime: "AsyncRuntime | None",
+) -> AsyncIterator["PruningCheckpointer"]:
+    """Keep the Rich CLI checkpointer's full lifetime on its graph loop."""
+    manager = get_checkpointer()
+    if async_runtime is None:
+        async with manager as checkpointer:
+            yield checkpointer
+        return
+
+    checkpointer = await async_runtime.run_async(manager.__aenter__)
+    try:
+        yield checkpointer
+    except BaseException as exc:
+        suppressed = await async_runtime.run_async(
+            partial(manager.__aexit__, type(exc), exc, exc.__traceback__)
+        )
+        if not suppressed:
+            raise
+    else:
+        await async_runtime.run_async(lambda: manager.__aexit__(None, None, None))
 
 
 async def _run_serialized_turn(
@@ -572,7 +600,10 @@ def cmd_interactive(
     )
 
     runtime_gateways = create_runtime_gateways_for_config(
-        config, backend=gateway_backend, events=event_sink
+        config,
+        backend=gateway_backend,
+        events=event_sink,
+        async_runtime=async_runtime,
     )
     graph_gateway = runtime_gateways.graph_gateway
     requested_thread_id = thread_id
@@ -859,7 +890,7 @@ def cmd_interactive(
     async def _async_main_loop():
         """Async main loop with prompt_async and channel queue checking."""
         nonlocal model
-        async with get_checkpointer() as checkpointer:
+        async with _checkpointer_on_runtime(async_runtime) as checkpointer:
             startup = await _resolve_startup_session(
                 requested_thread_id,
                 dirs=state["dirs"],
@@ -1257,6 +1288,10 @@ def cmd_interactive(
                             state["thread_id"],
                         )
                         await _acknowledge_rubric(ready_agent, state["thread_id"])
+                    except (ThreadBusyError, PauseNotClosedError) as e:
+                        # An expected refusal: the chat gets its wording
+                        # (the live view already shows the error event).
+                        response = str(e)
                     except Exception as e:
                         response = f"Error: {e}"
                         console.print(f"[red]Channel error: {e}[/red]")
@@ -1294,34 +1329,51 @@ def cmd_interactive(
                 """
                 from EvoScientist.cli.async_notifier import format_notification_lines
 
+                _notif_tid = target_thread_id or state["thread_id"]
+
+                def _requeue() -> None:
+                    for notification in notifs:
+                        async_notifier.enqueue_task_notification(notification)
+
+                # A thread still busy with an earlier run would refuse the
+                # turn: keep the notifications for a later poll.
+                if not await runtime_gateways.graph_gateway.wait_until_idle(
+                    GraphTarget(**state["dirs"].metadata()), _notif_tid, timeout=0
+                ):
+                    _requeue()
+                    return
                 for line_text, line_style in format_notification_lines(notifs):
                     console.print(line_text, style=line_style, markup=False)
                 meta = build_metadata(state["dirs"], model)
                 await _refresh_status_snapshot(text, reset_streaming_text=True)
                 ready_agent = await _await_agent_ready()
-                response = await run_streaming_async(
-                    ui_backend=state["ui_backend"],
-                    agent=ready_agent,
-                    message=text,
-                    bg_processes=bg_processes,
-                    # Falls back to live state["thread_id"] if no override is
-                    # passed (legacy / direct-call paths). Dedup reader has no
-                    # fallback and returns {} for a falsey id; the asymmetry
-                    # is intentional — we'd rather inject into the live thread
-                    # than drop the notification entirely.
-                    thread_id=target_thread_id or state["thread_id"],
-                    show_thinking=show_thinking,
-                    interactive=True,
-                    metadata=meta,
-                    configurable_extra=_run_configurable_extra(
-                        "followup", target_thread_id or state["thread_id"]
-                    ),
-                    on_stream_event=_handle_stream_status_event,
-                    status_footer_builder=_stream_status_footer,
-                    gateway=runtime_gateways.graph_gateway,
-                    runtime=async_runtime,
-                )
-                _notif_tid = target_thread_id or state["thread_id"]
+                try:
+                    response = await run_streaming_async(
+                        ui_backend=state["ui_backend"],
+                        agent=ready_agent,
+                        message=text,
+                        bg_processes=bg_processes,
+                        # Falls back to live state["thread_id"] if no override is
+                        # passed (legacy / direct-call paths). Dedup reader has no
+                        # fallback and returns {} for a falsey id; the asymmetry
+                        # is intentional — we'd rather inject into the live thread
+                        # than drop the notification entirely.
+                        thread_id=target_thread_id or state["thread_id"],
+                        show_thinking=show_thinking,
+                        interactive=True,
+                        metadata=meta,
+                        configurable_extra=_run_configurable_extra(
+                            "followup", target_thread_id or state["thread_id"]
+                        ),
+                        on_stream_event=_handle_stream_status_event,
+                        status_footer_builder=_stream_status_footer,
+                        gateway=runtime_gateways.graph_gateway,
+                        runtime=async_runtime,
+                    )
+                except ThreadBusyError:
+                    # The thread turned busy after the check.
+                    _requeue()
+                    return
                 if _ch_mod.publish_to_channel_origin(_notif_tid, response):
                     # Forwarded to a channel — print the same closing
                     # "Replied to" line a normal channel turn shows, so the

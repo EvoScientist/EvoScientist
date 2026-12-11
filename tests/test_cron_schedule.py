@@ -48,17 +48,6 @@ def test_create_schedule_targets_scheduler(monkeypatch, workspace):
     assert kw["timezone"] == "Europe/London"
 
 
-def test_list_schedules_uses_server_side_filter(monkeypatch, workspace):
-    crons, fake = _patch_client(monkeypatch, workspace)
-    out = crons.list_schedules(workspace=workspace)
-    assert [c["cron_id"] for c in out] == ["c-1"]
-    # Filtered server-side by run_kind metadata (the workspace is filtered
-    # client-side).
-    assert fake.crons.search.call_args.kwargs["metadata"] == {
-        "run_kind": crons.SCHEDULED_RUN_KIND
-    }
-
-
 def test_delete_schedule(monkeypatch, workspace):
     crons, fake = _patch_client(monkeypatch, workspace)
     (row,) = crons.list_schedules(workspace=workspace)
@@ -126,24 +115,9 @@ def test_scheduler_yaml_loads_as_async():
     assert spec.get("description"), "scheduler must have a non-empty description"
 
 
-def test_langgraph_json_registers_scheduler():
-    """langgraph.json must map scheduler to the graphs:scheduler binding."""
-    import json
-    from pathlib import Path
-
-    import EvoScientist
-
-    root = Path(EvoScientist.__file__).parent
-    manifest = json.loads(
-        (root / "langgraph_dev" / "langgraph.json").read_text(encoding="utf-8")
-    )
-    assert manifest["graphs"]["scheduler"] == (
-        "EvoScientist.langgraph_dev.graphs:scheduler"
-    )
-
-
 def test_scheduler_graph_id_matches_registration():
-    """SCHEDULER_GRAPH_ID must match both langgraph.json and scheduler.yaml top-level key."""
+    """SCHEDULER_GRAPH_ID must match both langgraph.json (bound to
+    graphs:scheduler) and scheduler.yaml top-level key."""
     import json
     from pathlib import Path
 
@@ -158,6 +132,9 @@ def test_scheduler_graph_id_matches_registration():
     )
     assert crons.SCHEDULER_GRAPH_ID in manifest["graphs"], (
         f"SCHEDULER_GRAPH_ID={crons.SCHEDULER_GRAPH_ID!r} not found in langgraph.json graphs"
+    )
+    assert manifest["graphs"][crons.SCHEDULER_GRAPH_ID] == (
+        "EvoScientist.langgraph_dev.graphs:scheduler"
     )
     spec = yaml.safe_load(
         (root / "subagents" / "scheduler.yaml").read_text(encoding="utf-8")

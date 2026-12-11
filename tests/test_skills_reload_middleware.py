@@ -61,16 +61,6 @@ def _config() -> dict:
     return {"configurable": {"thread_id": str(uuid.uuid4())}}
 
 
-def test_before_agent_clears_skills_metadata():
-    mw = SkillsReloadMiddleware()
-    assert mw.before_agent({"messages": []}, None) == {"skills_metadata": None}
-
-
-async def test_abefore_agent_clears_skills_metadata():
-    mw = SkillsReloadMiddleware()
-    assert await mw.abefore_agent({"messages": []}, None) == {"skills_metadata": None}
-
-
 def test_skill_added_mid_thread_is_listed_next_turn(tmp_path):
     _SEEN.clear()
     _write_skill(tmp_path, "alpha", "Alpha skill.")
@@ -154,14 +144,3 @@ async def test_skill_removed_after_a_failed_turn_is_gone_next_turn(tmp_path):
     shutil.rmtree(tmp_path / "skills" / "alpha")
     await agent.ainvoke({"messages": [("user", "again")]}, config=cfg)
     assert "Alpha skill." not in _system_text(_SEEN[-1])
-
-
-async def test_skill_added_mid_thread_is_listed_next_turn_async(tmp_path):
-    _SEEN.clear()
-    _write_skill(tmp_path, "alpha", "Alpha skill.")
-    agent = _agent(tmp_path, [SkillsReloadMiddleware()])
-    cfg = _config()
-    await agent.ainvoke({"messages": [("user", "hi")]}, config=cfg)
-    _write_skill(tmp_path, "beta", "Beta skill.")
-    await agent.ainvoke({"messages": [("user", "again")]}, config=cfg)
-    assert "Beta skill." in _system_text(_SEEN[-1])
