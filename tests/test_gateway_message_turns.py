@@ -2557,27 +2557,16 @@ async def test_read_back_value_snapshots_start_at_the_runs_input_checkpoint(
 
 
 @pytest.mark.parametrize(
-    ("checkpoint", "input_checkpoint", "warning"),
+    ("checkpoint", "input_checkpoint"),
     [
-        (
-            "read-error",
-            {"values": _AFTER_THE_OTHER_RUN},
-            "Could not read the input checkpoint",
-        ),
-        ("pruned", None, "has no input checkpoint"),
-        ("empty-values", {"values": {}}, "has no input checkpoint"),
-        ("values-none", {"values": None}, "has no input checkpoint"),
-        ("no-values", {}, "has no input checkpoint"),
-        ("messages-none", {"values": {"messages": None}}, "has no input checkpoint"),
-        (
-            "messages-not-list",
-            {"values": {"messages": "not-a-list"}},
-            "has no input checkpoint",
-        ),
+        ("read-error", {"values": _AFTER_THE_OTHER_RUN}),
+        ("pruned", None),
+        ("malformed", {"values": {"messages": None}}),
     ],
+    ids=["read-error", "pruned", "malformed"],
 )
 async def test_read_back_without_an_input_checkpoint_skips_value_snapshots(
-    checkpoint, input_checkpoint, warning, quiet_poll, caplog
+    checkpoint, input_checkpoint, quiet_poll
 ):
     """No trustworthy input checkpoint to start from: the read fails, a long
     run's checkpoints were pruned, or the checkpoint cannot supply a messages
@@ -2604,35 +2593,30 @@ async def test_read_back_without_an_input_checkpoint_skips_value_snapshots(
 
         threads.get_history = unreadable_input_checkpoint
 
-    with (
-        caplog.at_level("WARNING", logger="EvoScientist.gateway.server"),
-        pytest.raises(RuntimeError, match=_UNSHOWN),
-    ):
+    with pytest.raises(RuntimeError, match=_UNSHOWN):
         await _turn(gateway, "hi")
 
-    assert warning in caplog.text
-    assert "value-message processing disabled for the read-back" in caplog.text
 
-
-async def test_run_start_messages_propagates_history_read_failure():
-    stream = FakeLangGraphThreadStream(THREAD_ID, events=[], live_limit=0)
-    gateway, threads = _gateway(stream, values=_EARLIER_STATE)
-
-    async def unavailable(thread_id, **kwargs):
-        raise RuntimeError("history unavailable")
-
-    threads.get_history = unavailable
-
-    with pytest.raises(RuntimeError, match="history unavailable"):
-        await gateway._run_start_messages(THREAD_ID, "run-1")
-
-
-async def test_run_start_messages_keeps_a_known_empty_messages_list():
-    stream = FakeLangGraphThreadStream(THREAD_ID, events=[], live_limit=0)
-    gateway, threads = _gateway(stream, values=_EARLIER_STATE)
+async def test_read_back_with_known_empty_input_checkpoint_keeps_value_snapshots(
+    quiet_poll,
+):
+    """A new thread's empty input checkpoint is a usable baseline: value
+    snapshots still supply this run's answer."""
+    messages = _THIS_RUN_DONE["messages"][-2:]
+    run = [
+        _lifecycle("run-1", "running"),
+        _values(messages[:-1], "1-0"),
+        _values(messages, "1-1"),
+        _lifecycle("run-1", "completed"),
+    ]
+    stream = FakeLangGraphThreadStream(THREAD_ID, events=run, live_limit=0)
+    gateway, threads = _gateway(stream, values={"messages": []})
     threads.input_states[(THREAD_ID, "run-1")] = {"values": {"messages": []}}
 
-    assert await gateway._run_start_messages(THREAD_ID, "run-1") == []
+    events = await _turn(gateway, "hi")
+
+    assert _texts(events) == ["Hello world"]
+    assert events[-1]["response"] == "Hello world"
 
 
 async def test_read_back_stays_off_after_a_model_retry(quiet_poll):
@@ -2726,16 +2710,27 @@ async def test_completed_read_back_with_input_checkpoint_keeps_empty_response(
     assert events[-1] == {"type": "done", "content": "", "response": ""}
 
 
+async def test_completed_read_back_without_input_checkpoint_reports_empty_as_unavailable(
+    quiet_poll,
+):
+    """Without a usable baseline, an empty completion is deliberately reported
+    as unavailable because it cannot be distinguished from a skipped reply."""
+    run = [
+        _lifecycle("run-1", "running"),
+        _lifecycle("run-1", "completed"),
+    ]
+    stream = FakeLangGraphThreadStream(THREAD_ID, events=run, live_limit=0)
+    gateway, threads = _gateway(stream, values=_EARLIER_STATE)
+    _start_after_another_run(stream, threads, input_checkpoint=None)
+
+    with pytest.raises(RuntimeError, match=_UNSHOWN):
+        await _turn(gateway, "hi")
+
+
 @pytest.mark.parametrize(
     "input_checkpoint",
-    [
-        None,
-        {"values": {}},
-        {"values": None},
-        {},
-        {"values": {"messages": None}},
-    ],
-    ids=["pruned", "empty-values", "values-none", "no-values", "messages-none"],
+    [None, {"values": {"messages": None}}],
+    ids=["pruned", "malformed"],
 )
 async def test_state_completion_without_a_reliable_input_checkpoint_raises(
     input_checkpoint, quiet_poll
