@@ -75,6 +75,16 @@ Keep tests deterministic and fast—no arbitrary `time.sleep` waits, and respect
 
 If the operator installed the pre-commit hooks, `git commit` runs Ruff and may reformat files and abort the commit. Stage the reformatted files and commit again.
 
+### Writing tests
+
+- **Test through the seam a caller uses**: the public function, CLI command, HTTP route, gateway method, emitted events or files written. Don't call a private helper when a public seam reaches the same code, and don't assert mock call order, private attributes or log text unless that text is the contract. A test should survive a refactor that keeps behaviour.
+- **One behaviour, one test.** Before adding a test, find the test that already covers the behaviour and extend it with a case or an assertion. A review finding is usually a missing case in an existing test, not a new test.
+- **Parametrize over cases that take different branches or different entries of a table the code looks up.** Each status code, error pattern, provider or flag in such a table is its own behaviour, even though they all run the same line; several spellings that reach the same entry are one case.
+- **Don't copy tables or constants into tests** (provider lists, capability maps, defaults). Test what the code does with them. A value that is itself the contract, such as the servers binding to loopback by default, is the behaviour: assert it.
+- **Keep the test change in proportion to the code change.** When the tests run well past the code they cover (as a rough guide, more than about 1.5× its lines), look for overlap with existing tests before pushing.
+- **When a change breaks many tests without changing behaviour, those tests are coupled.** Move them to the public seam instead of updating each expectation.
+- **A test must fail when the behaviour it covers breaks.** Check it: break the code it covers (drop the line, invert the condition), run the test, then undo the break; for a bug fix, also run it against the code before the fix. Failing on the code before the change only because a name or argument the change adds doesn't exist yet proves nothing, and a test that still passes covers nothing. Before removing or merging a test, check that each break it caught still makes a remaining test fail.
+
 ### Running EvoScientist by hand
 
 To exercise a change in the real app, run it against a throwaway data folder, config folder, and ports so it never touches the operator's install or live server:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, ClassVar
 
 from rich.table import Table
@@ -31,9 +32,11 @@ class MCPCommand(Command):
     def _get_server_names(self) -> list[str]:
         if self._server_names_cache is None:
             try:
-                from ...mcp import load_mcp_config
+                from ...mcp.client import _load_user_config
 
-                self._server_names_cache = list(load_mcp_config().keys())
+                self._server_names_cache = [
+                    name for name in _load_user_config() if isinstance(name, str)
+                ]
             except Exception:
                 return []
         return self._server_names_cache
@@ -90,10 +93,11 @@ class MCPCommand(Command):
     async def _mcp_list(self, ctx: CommandContext) -> None:
         """Display a table of all configured MCP servers."""
         from ...mcp import load_mcp_config
-        from ...mcp.client import USER_MCP_CONFIG
+        from ...mcp.client import USER_MCP_CONFIG, skipped_mcp_servers
 
         config = load_mcp_config()
-        if not config:
+        skipped = skipped_mcp_servers()
+        if not config and not skipped:
             ctx.ui.append_system("No MCP servers configured.", style="dim")
             ctx.ui.append_system(
                 "Add one with: /mcp add <name> <command-or-url> [args...]",
@@ -117,24 +121,29 @@ class MCPCommand(Command):
             expose_str = ", ".join(expose_to)
             table.add_row(name, transport, tools_str, expose_str)
 
-        ctx.ui.mount_renderable(table)
+        if config:
+            ctx.ui.mount_renderable(table)
+        for name, reason in skipped.items():
+            ctx.ui.append_system(f"Skipped {name}: {reason}", style="yellow")
         ctx.ui.append_system(f"Config file: {USER_MCP_CONFIG}", style="dim")
 
     async def _mcp_config(self, ctx: CommandContext, name: str) -> None:
         """Show detailed configuration for one or all MCP servers."""
         from ...mcp import load_mcp_config
-        from ...mcp.client import USER_MCP_CONFIG
+        from ...mcp.client import USER_MCP_CONFIG, skipped_mcp_servers
 
         config = load_mcp_config()
-        if not config:
+        skipped = skipped_mcp_servers()
+        if not config and not skipped:
             ctx.ui.append_system("No MCP servers configured.", style="dim")
             return
 
-        if name and name not in config:
+        if name and name not in config and name not in skipped:
             ctx.ui.append_system(f"Server not found: {name}", style="red")
             return
 
-        servers = {name: config[name]} if name else config
+        servers = {k: v for k, v in config.items() if not name or k == name}
+        skipped = {k: v for k, v in skipped.items() if not name or k == name}
         for srv_name, srv in servers.items():
             table = Table(
                 title=f"MCP Server: {srv_name}",
@@ -167,6 +176,8 @@ class MCPCommand(Command):
 
             ctx.ui.mount_renderable(table)
 
+        for srv_name, reason in skipped.items():
+            ctx.ui.append_system(f"Skipped {srv_name}: {reason}", style="yellow")
         ctx.ui.append_system(f"Config file: {USER_MCP_CONFIG}", style="dim")
 
     async def _mcp_add(self, ctx: CommandContext, tokens: list[str]) -> None:
@@ -181,7 +192,7 @@ class MCPCommand(Command):
 
         try:
             kwargs = parse_mcp_add_args(tokens)
-            entry = add_mcp_server(**kwargs)
+            entry = await asyncio.to_thread(add_mcp_server, **kwargs)
             ctx.ui.append_system(
                 f"Added MCP server: {kwargs['name']} ({entry['transport']})",
                 style="green",
@@ -202,7 +213,7 @@ class MCPCommand(Command):
 
         try:
             name, fields = parse_mcp_edit_args(tokens)
-            edit_mcp_server(name, **fields)
+            await asyncio.to_thread(edit_mcp_server, name, **fields)
             ctx.ui.append_system(f"Updated MCP server: {name}", style="green")
             ctx.ui.append_system("Reload with /new to apply.", style="dim")
         except Exception as exc:

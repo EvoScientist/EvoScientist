@@ -18,10 +18,7 @@ from EvoScientist.stream.summarization import (
     _extract_summary_message_text,
     _find_summarization_event_payload,
 )
-from EvoScientist.stream.tool_results import (
-    _extract_command_tool_content,
-    _extract_tool_content,
-)
+from EvoScientist.stream.tool_results import _extract_tool_content
 from tests.fakes.stream_v3 import (
     ErroringV3Agent,
     FakeSubagent,
@@ -116,17 +113,6 @@ class TestExtractToolContent:
         assert is_image is True
         assert "iVBORw0KGgo" not in content
 
-    def test_normal_text_passthrough(self):
-        """Normal text content passes through unchanged."""
-        msg = ToolMessage(
-            content="File written successfully to /output.txt",
-            name="write_file",
-            tool_call_id="tc-write",
-        )
-        content, is_image = _extract_tool_content(msg)
-        assert is_image is False
-        assert content == "File written successfully to /output.txt"
-
     def test_empty_content(self):
         """Empty content returns empty string."""
         msg = ToolMessage(
@@ -152,27 +138,6 @@ class TestExtractToolContent:
         assert is_image is False
         assert "Line 1" in content
         assert "Line 2" in content
-
-    def test_command_tool_content_scans_multiple_messages(self):
-        """Command updates may contain multiple messages; match by tool_call_id."""
-        output = Command(
-            update={
-                "messages": [
-                    ToolMessage(
-                        content="Ignore me",
-                        name="read_file",
-                        tool_call_id="other",
-                    ),
-                    ToolMessage(
-                        content=[{"type": "image", "base64": "iVBORw0KGgo..."}],
-                        name="read_file",
-                        tool_call_id="target",
-                    ),
-                ]
-            }
-        )
-
-        assert _extract_command_tool_content(output, "target") == "[OK] Image displayed"
 
 
 # =============================================================================
@@ -294,20 +259,6 @@ class TestV3ProtocolStreaming:
         assert len(text_events) == 1
         assert text_events[0]["content"] == "should appear"
 
-    async def test_user_message_clears_completed_memory_activity_counts(
-        self, monkeypatch
-    ):
-        calls = []
-        monkeypatch.setattr(
-            "EvoScientist.stream.events.clear_completed_memory_activity_counts",
-            lambda: calls.append(True),
-        )
-        agent = FakeV3Agent([])
-
-        await collect_events(agent, message="new user turn")
-
-        assert calls == [True]
-
     async def test_command_message_clears_completed_memory_activity_counts(
         self, monkeypatch
     ):
@@ -425,37 +376,6 @@ class TestV3ProtocolStreaming:
             state_values=summary_event,
         )
         events = await collect_events(agent)
-        summary_start_events = [
-            e for e in events if e.get("type") == "summarization_start"
-        ]
-        assert summary_start_events == []
-        summary_events = [e for e in events if e.get("type") == "summarization"]
-        assert summary_events == []
-
-    async def test_direct_stream_loads_existing_summarization_event_when_omitted(self):
-        """Public stream_agent_events() suppresses persisted summary replays."""
-        summary_message = HumanMessage(
-            content="Here is a summary of the conversation to date:\n\nKey facts",
-        )
-        summary_event = {
-            "_summarization_event": {
-                "summary_message": summary_message,
-                "cutoff_index": 12,
-                "file_path": None,
-            }
-        }
-        agent = FakeV3Agent(
-            [
-                protocol_event("updates", summary_event),
-                message_delta("real content"),
-            ],
-            state_values=summary_event,
-        )
-
-        events = []
-        async for event in stream_agent_events(agent, "hi", "t1"):
-            events.append(event)
-
         summary_start_events = [
             e for e in events if e.get("type") == "summarization_start"
         ]
@@ -691,6 +611,80 @@ class TestV3ProtocolStreaming:
         assert tool_result["success"] is True
         assert tool_result["id"] == "tc1"
 
+    @pytest.mark.parametrize(
+        ("message", "success"),
+        [
+            ({"content": "Q: Which colour?\nA: red", "artifact": None}, True),
+            ({"content": "PONG", "status": "error"}, False),
+        ],
+    )
+    async def test_a_command_result_from_the_server_shows_its_message(
+        self, message, success
+    ):
+        """The server hands a tool's ``Command`` over in its serialized form."""
+        output = {
+            "graph": None,
+            "update": {
+                "messages": [
+                    {"type": "ai", "content": "Asking the user."},
+                    {
+                        "type": "tool",
+                        "content": "?",
+                        "tool_call_id": "tc1",
+                        "status": "?",
+                    },
+                    {
+                        "type": "tool",
+                        "name": None,
+                        "id": None,
+                        "tool_call_id": "tc1",
+                        "status": "success",
+                        "additional_kwargs": {},
+                        "response_metadata": {},
+                        **message,
+                    },
+                ]
+            },
+            "resume": None,
+            "goto": [],
+            # A field a later langgraph may add.
+            "later_field": None,
+        }
+        agent = FakeV3Agent([tool_started("ask_user", {}), tool_finished(output)])
+
+        events = await collect_events(agent)
+
+        tool_result = next(e for e in events if e.get("type") == "tool_result")
+        assert tool_result["name"] == "ask_user"
+        assert tool_result["content"] == message["content"]
+        assert tool_result["success"] is success
+
+    async def test_a_command_result_keeps_the_name_of_the_tool_that_ran(self):
+        output = Command(
+            update={
+                "messages": [
+                    ToolMessage(content="other", name="grep", tool_call_id="other"),
+                    ToolMessage(content="done", name="read_file", tool_call_id="tc1"),
+                ]
+            }
+        )
+        agent = FakeV3Agent([tool_started("wrapper", {}), tool_finished(output)])
+
+        events = await collect_events(agent)
+
+        tool_result = next(e for e in events if e.get("type") == "tool_result")
+        assert tool_result["name"] == "wrapper"
+        assert tool_result["content"] == "done"
+
+    async def test_a_dict_result_that_is_not_a_command_is_shown_as_is(self):
+        output = {"update": "nightly", "status": "ok"}
+        agent = FakeV3Agent([tool_started("lookup", {}), tool_finished(output)])
+
+        events = await collect_events(agent)
+
+        tool_result = next(e for e in events if e.get("type") == "tool_result")
+        assert tool_result["content"] == str(output)
+
     async def test_a_tool_result_with_error_status_is_a_failure(self):
         """An MCP server's error result reaches the stream as a handled
         ToolMessage whose text carries no error marker."""
@@ -771,8 +765,13 @@ class TestV3ProtocolStreaming:
         results = [e for e in events if e.get("type") == "tool_result"]
         assert [r["success"] for r in results] == [False, True]
 
-    async def test_a_long_result_keeps_its_end(self):
-        """A long command output is cut in the middle, so its exit status stays."""
+    @pytest.mark.parametrize(
+        ("namespace", "result_type"),
+        [((), "tool_result"), (("task", "abc"), "subagent_tool_result")],
+        ids=["main agent", "sub-agent"],
+    )
+    async def test_a_long_result_is_sent_whole(self, namespace, result_type):
+        """Events carry the whole output; renderers shorten it."""
         content = (
             "\n".join(f"collected line {i}" for i in range(400))
             + "\n[Command failed with exit code 1]"
@@ -784,15 +783,17 @@ class TestV3ProtocolStreaming:
             artifact={"exit_code": 1, "truncated": False},
         )
         agent = FakeV3Agent(
-            [tool_started("execute", {"command": "pytest"}), tool_finished(output)]
+            [
+                tool_started("execute", {"command": "pytest"}, namespace=namespace),
+                tool_finished(output, namespace=namespace),
+            ],
+            subagents=[FakeSubagent(namespace, "research-agent")] if namespace else [],
         )
         events = await collect_events(agent)
-        result = next(e for e in events if e.get("type") == "tool_result")
-        assert result["content"].startswith("collected line 0\n")
-        assert "... (truncated) ..." in result["content"]
-        assert result["content"].endswith("[Command failed with exit code 1]")
+        result = next(e for e in events if e.get("type") == result_type)
+        assert result["content"] == content
 
-    async def test_a_long_tool_error_keeps_its_end(self):
+    async def test_a_long_tool_error_is_sent_whole(self):
         message = "boom " * 1000 + "the last words"
         agent = FakeV3Agent(
             [
@@ -810,8 +811,7 @@ class TestV3ProtocolStreaming:
         events = await collect_events(agent)
         result = next(e for e in events if e.get("type") == "tool_result")
         assert result["success"] is False
-        assert len(result["content"]) < 2100
-        assert result["content"].endswith("the last words")
+        assert result["content"] == message
 
     async def test_a_write_todos_result_is_judged_by_its_status(self):
         """Its result echoes the todos, which may name an error."""
@@ -927,6 +927,83 @@ class TestV3ProtocolStreaming:
             "id": "call_probe_1",
         }
         assert done["content"] == "final answer"
+
+    @pytest.mark.filterwarnings(
+        "ignore:The v3 streaming protocol on Pregel is experimental"
+    )
+    async def test_a_result_deepagents_evicts_is_sent_whole(self):
+        """deepagents moves a result over its token limit out of the model's
+        context after the tool returns; the event still carries all of it."""
+        whole = "".join(f"row {i:06d}\n" for i in range(12_000))  # ~132 KB
+
+        @tool
+        def dump() -> str:
+            """Return a large deterministic result."""
+            return whole
+
+        model = _ToolCallingFakeModel(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "dump", "args": {}, "id": "call_dump"}],
+                ),
+                AIMessage(content="final answer"),
+            ]
+        )
+        agent = create_deep_agent(
+            model=model,
+            tools=[dump],
+            system_prompt="Use tools when requested.",
+            checkpointer=InMemorySaver(),
+        )
+
+        events = [
+            event
+            async for event in stream_agent_events(agent, "dump", "evicted-result")
+        ]
+
+        result = next(e for e in events if e.get("type") == "tool_result")
+        assert result["content"] == whole
+        state = await agent.aget_state(
+            {"configurable": {"thread_id": "evicted-result"}}
+        )
+        (stored,) = [m for m in state.values["messages"] if m.type == "tool"]
+        assert stored.content != whole  # the model got the eviction notice
+
+    @pytest.mark.filterwarnings(
+        "ignore:The v3 streaming protocol on Pregel is experimental"
+    )
+    async def test_a_read_audio_file_is_named_not_sent_as_base64(self, tmp_path):
+        """read_file on a binary file that is not an image sends a short line."""
+        (tmp_path / "note.wav").write_bytes(b"RIFF" + bytes(300_000))
+        model = _ToolCallingFakeModel(
+            responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "read_file",
+                            "args": {"file_path": "/note.wav"},
+                            "id": "call_wav",
+                        }
+                    ],
+                ),
+                AIMessage(content="final answer"),
+            ]
+        )
+        agent = create_deep_agent(
+            model=model,
+            backend=CustomSandboxBackend(root_dir=str(tmp_path), virtual_mode=True),
+            system_prompt="Use tools when requested.",
+        )
+
+        events = [
+            event async for event in stream_agent_events(agent, "read", "read-audio")
+        ]
+
+        result = next(e for e in events if e["type"] == "tool_result")
+        assert result["content"].startswith("[OK] File read: /note.wav (audio/")
+        assert len(result["content"]) < 100
 
     @pytest.mark.filterwarnings(
         "ignore:The v3 streaming protocol on Pregel is experimental"
@@ -1957,14 +2034,6 @@ class TestRunInputRubric:
             "rubric": "- a",
         }
 
-    async def test_every_message_clears_a_goal_request_left_on_the_thread(self):
-        """A request whose run never finished must not take over this message."""
-        from EvoScientist.stream.events import build_agent_stream_input
-
-        run_input = await build_agent_stream_input("hi")
-        assert "goal_request" in run_input
-        assert run_input["goal_request"] is None
-
     async def test_a_goal_request_travels_without_a_message(self):
         from EvoScientist.stream.events import build_agent_stream_input
 
@@ -2061,29 +2130,6 @@ class TestRubricEvents:
             }
         ]
 
-    async def test_done_response_keeps_every_pass_on_its_own_paragraph(self):
-        agent = FakeV3Agent(
-            [
-                message_delta("First draft."),
-                message_finish(),
-                custom_subagent_event(
-                    {
-                        "type": "rubric_evaluation_end",
-                        "iteration": 0,
-                        "result": "needs_revision",
-                        "explanation": "one gap",
-                        "criteria": [],
-                    }
-                ),
-                message_delta("Revised answer."),
-                message_finish(),
-            ]
-        )
-        events = await collect_events(agent)
-        done = [e for e in events if e.get("type") == "done"]
-        assert done[-1]["response"] == "First draft.\n\nRevised answer."
-        assert done[-1]["last_pass_response"] == "Revised answer."
-
     @staticmethod
     def _verdict(result: str, iteration: int = 0):
         return custom_subagent_event(
@@ -2134,6 +2180,11 @@ class TestRubricEvents:
         )
         assert done["response"].startswith("Draft.")
         assert done["last_pass_response"] == ""
+
+    async def test_a_failed_pass_with_no_answer_yet_adds_nothing(self):
+        collected = await collect_events(FakeV3Agent([self._verdict("needs_revision")]))
+        assert [e for e in collected if e.get("type") == "text"] == []
+        assert [e for e in collected if e.get("type") == "done"][-1]["response"] == ""
 
 
 class TestModelRetryRollback:

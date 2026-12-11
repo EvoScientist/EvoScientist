@@ -11,7 +11,9 @@ from unittest.mock import MagicMock
 import pytest
 from langchain_core.messages import AIMessage
 
-from EvoScientist.channels.interaction import ApprovalOutcome
+from EvoScientist.backends import PAUSE_CLOSE_WAIT_SECONDS
+from EvoScientist.channels.hitl_budget import HITL_BUDGET_STOP_NOTICE
+from EvoScientist.channels.interaction import REJECTED_FEEDBACK, ApprovalOutcome
 from EvoScientist.paths import Workspace
 from EvoScientist.runtime import AsyncRuntime
 from EvoScientist.stream import display as display_mod
@@ -21,6 +23,7 @@ from tests.fakes.common import (
     attended_config,
     close_result,
     interrupt_event,
+    no_config_rule,
 )
 
 BEFORE_TOOLS = ("HumanInTheLoopMiddleware.after_model",)
@@ -105,6 +108,9 @@ class TestRichLoopClosesAtADecline:
         assert len(gateway.requests) == 1
         assert _closed(agent) == [REJECTED]
         assert agent.next == ()
+        assert [timeout for _tid, timeout in gateway.idle_waits] == [
+            PAUSE_CLOSE_WAIT_SECONDS
+        ]
 
     def test_a_reject_on_the_channel_closes_as_rejected_without_a_limit_notice(self):
         from EvoScientist.channels.hitl_budget import HITL_BUDGET_STOP_NOTICE
@@ -159,6 +165,30 @@ class TestRichLoopClosesAtADecline:
 
         gateway = self._stopped_run(agent, hitl_prompt_fn=_stop_then_decline)
         self._assert_closed_as_rejected(agent, gateway)
+
+    def test_a_stop_at_the_prompt_does_not_wait_for_a_busy_run(self, caplog):
+        """The Rich CLI gives a stopped turn a few seconds to unwind; a pause
+        its run still holds is left to the next message that finds it idle."""
+        agent = _parked_agent()
+        gateway = FakeGraphGateway(stream=_one_approval_then_done(), checkpoint=agent)
+        gateway.idle = False
+
+        def _stop_then_decline(_requests):
+            display_mod.request_stream_cancel("scope-stop")
+            return None
+
+        try:
+            with caplog.at_level(logging.WARNING):
+                self._run(
+                    gateway,
+                    cancel_scope="scope-stop",
+                    hitl_prompt_fn=_stop_then_decline,
+                )
+        finally:
+            display_mod.discard_stream_cancel("scope-stop")
+        assert [timeout for _tid, timeout in gateway.idle_waits] == [0]
+        assert _written(agent) == []
+        assert caplog.records == []
 
     @pytest.mark.parametrize(
         "stop_at_prompt", [False, True], ids=["declined", "stopped"]
@@ -299,13 +329,10 @@ class TestRichResolverSaysWhoDeclined:
 
     @pytest.fixture(autouse=True)
     def _attended(self, monkeypatch):
-        import EvoScientist.channels.interaction as interaction_mod
 
         monkeypatch.setattr(display_mod, "_session_auto_approve", False)
         monkeypatch.setattr(display_mod.console, "print", lambda *_a, **_k: None)
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
+        no_config_rule(monkeypatch)
         # The runner answers; building the real prompt needs a console.
         monkeypatch.setattr("questionary.select", lambda *_a, **_k: object())
 
@@ -408,11 +435,7 @@ class TestConsumerClosesAtADecline:
 
     @pytest.fixture(autouse=True)
     def _no_config_rule(self, monkeypatch):
-        import EvoScientist.channels.interaction as interaction_mod
-
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
+        no_config_rule(monkeypatch)
 
     async def _decline(self, tmp_path, agent, reply, *, stream=None):
         """Park one approval, send ``reply`` (``None`` = say nothing), return what was sent back."""
@@ -505,6 +528,368 @@ class TestConsumerClosesAtADecline:
         assert len(gateway.requests) == 2
         assert closed_at_call == [False, True]
         assert _closed(agent) == [REJECTED]
+
+    async def test_an_unrecognized_reply_resumes_the_approved_sibling_first(
+        self, tmp_path
+    ):
+        """#629: of two pauses the first is approved and the second gets an
+        unrecognized reply. The approved one alone is resumed and that run is
+        read to its end; the pause left is closed, then the reply starts the
+        next turn."""
+        import asyncio
+
+        agent = _parked_agent()
+        first = {**interrupt_event(1), "interrupt_id": "1" * 32}
+        second = {**interrupt_event(2), "interrupt_id": "2" * 32}
+        closed_at_call: list[bool] = []
+
+        async def _fake_stream(_request):
+            closed_at_call.append(bool(_written(agent)))
+            if len(closed_at_call) == 1:
+                yield first
+                yield second
+                return
+            if len(closed_at_call) == 2:
+                yield second  # still parked
+                return
+            yield {"type": "text", "content": "finished"}
+            yield {"type": "done", "content": "finished"}
+
+        consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
+        await self._send(bus)
+        task = asyncio.create_task(consumer.run())
+        replies = iter(["1", "do something else instead"])
+        sent: list[str] = []
+        while not sent or sent[-1] != "finished":
+            out = await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)
+            sent.append(out.content)
+            if "Approval Required" in out.content:
+                await self._send(bus, content=next(replies))
+        await self._stop(consumer, task)
+
+        assert [text for text in sent if "Approval Required" in text] == [
+            sent[0],
+            sent[2],
+        ]
+        assert "echo step-1" in sent[0]
+        assert "echo step-2" in sent[2]
+        assert sent[3] == REJECTED_FEEDBACK
+        assert len(gateway.requests) == 3
+        assert list(gateway.requests[1].message.resume) == [first["interrupt_id"]]
+        assert gateway.requests[2].message == "do something else instead"
+        assert closed_at_call == [False, False, True]
+        assert _closed(agent) == [REJECTED]
+
+    async def test_a_decline_still_sends_what_the_approved_sibling_said(self, tmp_path):
+        """#629: A approved, B rejected. A's resumed work ends at B's pause;
+        what A said is sent after the rejection, before the turn ends."""
+        import asyncio
+
+        agent = _parked_agent()
+        first = {**interrupt_event(1), "interrupt_id": "1" * 32}
+        second = {**interrupt_event(2), "interrupt_id": "2" * 32}
+        calls = 0
+
+        async def _fake_stream(_request):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                yield {
+                    "type": "subagent_text",
+                    "subagent": "general-purpose",
+                    "instance_id": "a",
+                    "content": "A finished",
+                }
+            else:
+                yield first
+            yield second
+
+        consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
+        await self._send(bus)
+        task = asyncio.create_task(consumer.run())
+        replies = iter(["1", "2"])
+        sent: list[str] = []
+        while not sent or sent[-1] != "A finished":
+            out = await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)
+            sent.append(out.content)
+            if "Approval Required" in out.content:
+                await self._send(bus, content=next(replies))
+        await self._stop(consumer, task)
+
+        assert sent[-2:] == [REJECTED_FEEDBACK, "A finished"]
+        assert "No response" not in sent
+        assert len(gateway.requests) == 2
+        assert _closed(agent) == [REJECTED]
+
+    @pytest.mark.parametrize(
+        ("failure", "notice"),
+        [
+            ("error", "Sorry, something went wrong"),
+            ("timeout", "Sorry, the response timed out"),
+        ],
+        ids=["error", "timeout"],
+    )
+    async def test_a_reply_kept_for_a_new_turn_is_reported_when_the_resume_fails(
+        self, tmp_path, failure, notice
+    ):
+        """#629: A approved, B answered with a new instruction. The resume of
+        A fails, so the instruction is not started; the user is told."""
+        import asyncio
+
+        from EvoScientist.channels.consumer import REFEED_NOT_SENT_NOTICE
+
+        agent = _parked_agent()
+        first = {**interrupt_event(1), "interrupt_id": "1" * 32}
+        second = {**interrupt_event(2), "interrupt_id": "2" * 32}
+        calls = 0
+
+        async def _fake_stream(_request):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                if failure == "error":
+                    raise RuntimeError("resume refused")
+                await asyncio.Event().wait()
+            yield first
+            yield second
+
+        consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
+        if failure == "timeout":
+            consumer._inference_timeout = 0.2
+        await self._send(bus)
+        task = asyncio.create_task(consumer.run())
+        replies = iter(["1", "do something else instead"])
+        sent: list[str] = []
+        while not sent or sent[-1] != REFEED_NOT_SENT_NOTICE:
+            out = await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)
+            sent.append(out.content)
+            if "Approval Required" in out.content:
+                await self._send(bus, content=next(replies))
+        await self._stop(consumer, task)
+
+        assert notice in sent[-2]
+        assert len(gateway.requests) == 2
+
+    async def test_a_decline_at_the_first_pause_asks_nothing_more(self, tmp_path):
+        """#629: of two pauses the first is rejected; the second is not asked
+        and nothing is resumed."""
+        agent = _parked_agent()
+
+        async def _fake_stream(_request):
+            yield {**interrupt_event(1), "interrupt_id": "1" * 32}
+            yield {**interrupt_event(2), "interrupt_id": "2" * 32}
+
+        sent, gateway = await self._decline(tmp_path, agent, "2", stream=_fake_stream)
+        assert len([text for text in sent if "Approval Required" in text]) == 1
+        assert len(gateway.requests) == 1
+        assert _closed(agent) == [REJECTED]
+
+    async def test_a_spent_budget_at_the_first_pause_asks_nothing_more(
+        self, tmp_path, monkeypatch
+    ):
+        """#629: the budget refuses the first of two pauses; the second is not
+        asked and nothing is resumed."""
+        import asyncio
+
+        import EvoScientist.channels.consumer as consumer_mod
+
+        resolved = 0
+
+        async def _resolve(*_args, **_kwargs):
+            nonlocal resolved
+            resolved += 1
+            return ApprovalOutcome(budget_exhausted=True)
+
+        monkeypatch.setattr(consumer_mod, "resolve_approval", _resolve)
+        agent = _parked_agent()
+
+        async def _fake_stream(_request):
+            yield {**interrupt_event(1), "interrupt_id": "1" * 32}
+            yield {**interrupt_event(2), "interrupt_id": "2" * 32}
+
+        consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
+        await self._send(bus)
+        task = asyncio.create_task(consumer.run())
+        sent = (await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)).content
+        await self._stop(consumer, task)
+
+        assert sent == HITL_BUDGET_STOP_NOTICE
+        assert resolved == 1
+        assert len(gateway.requests) == 1
+        assert _closed(agent) == [ROUND_LIMIT]
+
+    async def test_a_spent_budget_still_resumes_the_approvals_it_holds(
+        self, tmp_path, monkeypatch
+    ):
+        """#629: the budget refuses the second approval of the run; the first,
+        already approved, is resumed alone, and what it said is sent before
+        the turn ends at the limit."""
+        import asyncio
+
+        import EvoScientist.channels.consumer as consumer_mod
+
+        outcomes = iter(
+            [
+                ApprovalOutcome(decisions=[{"type": "approve"}], prompted=True),
+                ApprovalOutcome(budget_exhausted=True),
+            ]
+        )
+
+        async def _resolve(*_args, **_kwargs):
+            return next(outcomes)
+
+        monkeypatch.setattr(consumer_mod, "resolve_approval", _resolve)
+        agent = _parked_agent()
+        first = {**interrupt_event(1), "interrupt_id": "1" * 32}
+        second = {**interrupt_event(2), "interrupt_id": "2" * 32}
+        calls = 0
+
+        async def _fake_stream(_request):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                yield first
+            else:
+                yield {
+                    "type": "subagent_text",
+                    "subagent": "general-purpose",
+                    "instance_id": "a",
+                    "content": "A finished",
+                }
+            yield second
+
+        consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
+        await self._send(bus)
+        task = asyncio.create_task(consumer.run())
+        sent = [
+            (await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)).content
+            for _ in range(2)
+        ]
+        await self._stop(consumer, task)
+
+        assert sent == [
+            "A finished",
+            HITL_BUDGET_STOP_NOTICE,
+        ]
+        assert len(gateway.requests) == 2
+        assert gateway.requests[1].message.resume == {
+            first["interrupt_id"]: {"decisions": [{"type": "approve"}]}
+        }
+        assert _closed(agent) == [ROUND_LIMIT]
+
+    @pytest.mark.parametrize(
+        ("second", "reply", "resumed"),
+        [
+            ("approval", "/stop", False),
+            ("question", "/stop", False),
+            ("question", "cancel", True),
+        ],
+        ids=["stop-at-approval", "stop-at-question", "cancel-at-question"],
+    )
+    async def test_a_stop_reply_resumes_no_answer_it_holds(
+        self, tmp_path, second, reply, resumed
+    ):
+        """#629: of two pauses the first is approved and the second answered.
+        A /stop resumes nothing, the approved one included; ``cancel`` is an
+        answer to a question and goes out with the approval in one resume."""
+        import asyncio
+
+        agent = _parked_agent()
+        approval = {**interrupt_event(1), "interrupt_id": "1" * 32}
+        if second == "approval":
+            pause = {**interrupt_event(2), "interrupt_id": "2" * 32}
+        else:
+            pause = {
+                "type": "ask_user",
+                "interrupt_id": "3" * 32,
+                "questions": [{"question": "Continue?"}],
+            }
+        calls = 0
+
+        async def _fake_stream(_request):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                yield approval
+                yield pause
+                return
+            yield {"type": "text", "content": "finished"}
+            yield {"type": "done", "content": "finished"}
+
+        consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
+        await self._send(bus)
+        task = asyncio.create_task(consumer.run())
+        replies = iter(["1", reply])
+        asked = 0
+        while asked < 2:
+            out = await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)
+            if "Approval Required" in out.content or "Continue?" in out.content:
+                asked += 1
+                await self._send(bus, content=next(replies))
+        async with asyncio.timeout(10.0):
+            while not (len(gateway.requests) == 2 if resumed else _written(agent)):
+                await asyncio.sleep(0.01)
+        await self._stop(consumer, task)
+
+        if resumed:
+            assert gateway.requests[1].message.resume == {
+                "1" * 32: {"decisions": [{"type": "approve"}]},
+                "3" * 32: {"status": "cancelled"},
+            }
+            assert _closed(agent) == []
+        else:
+            assert len(gateway.requests) == 1
+            assert _closed(agent) == [REJECTED]
+
+    @pytest.mark.parametrize(
+        ("granted", "carries"),
+        [((True, True), True), ((False, True), False), ((True, False), False)],
+        ids=[
+            "every answer from the grant",
+            "the first answer from a human",
+            "the second answer from a human",
+        ],
+    )
+    async def test_the_grant_goes_with_the_resume_only_if_every_answer_carries_it(
+        self, tmp_path, monkeypatch, granted, carries
+    ):
+        import asyncio
+
+        import EvoScientist.channels.consumer as consumer_mod
+        from EvoScientist.backends import HITL_APPROVE_ALL_KEY
+
+        outcomes = iter(
+            ApprovalOutcome(decisions=[{"type": "approve"}], session_granted=g)
+            for g in granted
+        )
+
+        async def _resolve(*_args, **_kwargs):
+            return next(outcomes)
+
+        monkeypatch.setattr(consumer_mod, "resolve_approval", _resolve)
+        calls = 0
+
+        async def _fake_stream(_request):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                yield {**interrupt_event(1), "interrupt_id": "1" * 32}
+                yield {**interrupt_event(2), "interrupt_id": "2" * 32}
+                return
+            yield {"type": "text", "content": "finished"}
+            yield {"type": "done", "content": "finished"}
+
+        agent = _parked_agent()
+        consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
+        await self._send(bus)
+        task = asyncio.create_task(consumer.run())
+        sent = (await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)).content
+        await self._stop(consumer, task)
+
+        assert sent == "finished"
+        assert len(gateway.requests) == 2
+        extra = gateway.requests[1].configurable_extra or {}
+        assert bool(extra.get(HITL_APPROVE_ALL_KEY)) is carries
 
     async def test_a_close_that_fails_ends_the_turn_with_one_short_log_line(
         self, tmp_path, caplog

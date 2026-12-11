@@ -62,6 +62,7 @@ def test_profile_memory_bootstraps_profiles_without_observation_project_dirs(
     )
     middleware.modify_request(_request())
 
+    assert middleware.project_id == _path_project_id(workspace)
     assert (
         memories / "profile" / "projects" / middleware.project_id / "PROJECT_PROFILE.md"
     ).exists()
@@ -648,9 +649,12 @@ def test_profile_memory_write_failure_uses_path_pointers(tmp_path, monkeypatch):
         str(memories), workspace_dir=workspace
     )
 
-    middleware.modify_request(_request())
+    system = _system(middleware.modify_request(_request()))
 
     assert not (memories / "profile" / "USER_PROFILE.md").exists()
+    assert "Profile files are available at:" in system
+    assert "- /memories/profile/USER_PROFILE.md" in system
+    assert "File: /memories/profile/USER_PROFILE.md" not in system
 
 
 def test_profile_memory_read_failure_uses_path_pointers_without_overwriting(
@@ -669,9 +673,12 @@ def test_profile_memory_read_failure_uses_path_pointers_without_overwriting(
     middleware = memory_module.create_memory_middleware(
         str(memories), workspace_dir=workspace
     )
-    middleware.modify_request(_request())
+    system = _system(middleware.modify_request(_request()))
 
     assert soul_path.read_bytes() == original_bytes
+    assert "Profile files are available at:" in system
+    assert "- /memories/profile/SOUL.md" in system
+    assert "File: /memories/profile/SOUL.md" not in system
 
 
 async def test_profile_memory_async_path_inlines_content_under_blockbuster(
@@ -716,23 +723,6 @@ async def test_profile_memory_async_path_inlines_content_under_blockbuster(
     )
 
 
-def test_profile_memory_uses_explicit_workspace_for_project_profile(tmp_path):
-    memories = tmp_path / "memories"
-    active_workspace = tmp_path / "active-workspace"
-    active_workspace.mkdir()
-
-    middleware = memory_module.create_memory_middleware(
-        str(memories), workspace_dir=str(active_workspace)
-    )
-    middleware.modify_request(_request())
-
-    expected_project_id = _path_project_id(active_workspace)
-
-    assert (
-        memories / "profile" / "projects" / expected_project_id / "PROJECT_PROFILE.md"
-    ).exists()
-
-
 async def test_profile_memory_resolves_project_id_once_per_middleware(
     tmp_path, monkeypatch
 ):
@@ -764,52 +754,10 @@ async def test_profile_memory_resolves_project_id_once_per_middleware(
 # ---- profile bootstrap: frontmatter helpers ---------------------------------
 
 
-def test_split_frontmatter_round_trips_and_preserves_body():
-    meta = memory_module._default_user_profile_frontmatter()
-    body = "# User profile\n\n## Stable facts\n- remembered\n"
-
-    text = memory_module._join_frontmatter(meta, body)
-    parsed_meta, parsed_body = memory_module._split_frontmatter(text)
-
-    # Pins the on-disk form the agent's edit_file targets.
-    assert text.startswith("---\nname: ''\n")
-    assert parsed_meta == meta
-    assert parsed_body == body
-
-
-def test_split_frontmatter_without_block_returns_text_unchanged():
-    text = "# User profile\n\n- remembered\n"
-
-    assert memory_module._split_frontmatter(text) == ({}, text)
-
-
-def test_split_frontmatter_malformed_yaml_returns_none_meta():
-    text = "---\nname: [unclosed\n---\n# User profile\n"
-
-    assert memory_module._split_frontmatter(text) == (None, text)
-
-
 def test_split_frontmatter_non_mapping_returns_none_meta():
     text = "---\n- just a list\n---\n# User profile\n"
 
     assert memory_module._split_frontmatter(text) == (None, text)
-
-
-def test_user_profile_template_starts_with_default_frontmatter():
-    template = memory_module.PROFILE_TEMPLATES["/profile/USER_PROFILE.md"]
-    meta, body = memory_module._split_frontmatter(template)
-
-    assert meta == memory_module._default_user_profile_frontmatter()
-    assert meta["name"] == ""
-    assert meta["intro"] == "pending"
-    assert meta["evoscientist"] == {
-        "sessions": 0,
-        "intro_attempts": 0,
-        "last_thread": "",
-        "intro_asked_thread": "",
-    }
-    assert body.startswith("# User profile\n")
-    assert "## Constraints" in body
 
 
 # ---- profile bootstrap: atomic writes ---------------------------------------
@@ -934,24 +882,6 @@ def test_bootstrap_never_replaces_an_empty_user_profile(tmp_path, monkeypatch):
     assert (profile_dir / "USER_PROFILE.md").read_text(encoding="utf-8") == ""
 
 
-def test_ensure_profile_files_does_not_migrate_empty_user_profile(
-    tmp_path, monkeypatch
-):
-    memories = tmp_path / "memories"
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    profile_dir = memories / "profile"
-    profile_dir.mkdir(parents=True)
-    (profile_dir / "USER_PROFILE.md").write_text("", encoding="utf-8")
-
-    middleware = memory_module.create_memory_middleware(
-        str(memories), workspace_dir=workspace
-    )
-    middleware.modify_request(_request())
-
-    assert (profile_dir / "USER_PROFILE.md").read_text(encoding="utf-8") == ""
-
-
 # ---- profile bootstrap: decision --------------------------------------------
 
 
@@ -974,21 +904,12 @@ def _decide(view, *, thread_id="t1", human_messages=1):
     )
 
 
-def test_bootstrap_decision_first_session_first_turn():
-    assert _decide(_view()) == "first"
-
-
 def test_bootstrap_decision_none_once_name_is_set():
     assert _decide(_view(name="Ada")) is None
 
 
 def test_bootstrap_decision_none_once_skipped():
     assert _decide(_view(intro="skipped")) is None
-
-
-def test_bootstrap_decision_none_after_first_turn():
-    assert _decide(_view(), human_messages=2) is None
-    assert _decide(_view(), human_messages=0) is None
 
 
 def test_bootstrap_decision_without_thread_id_is_first():
@@ -1000,15 +921,6 @@ def test_bootstrap_decision_same_thread_keeps_variant_during_first_turn():
     assert _decide(asked) == "first"
     retried = _view(intro_attempts=2, intro_asked_thread="t1", sessions=5)
     assert _decide(retried) == "retry"
-
-
-def test_bootstrap_decision_retry_follows_exponential_backoff():
-    assert _decide(_view(intro_attempts=1, sessions=1)) is None
-    assert _decide(_view(intro_attempts=1, sessions=2, last_thread="t2")) == "retry"
-    assert _decide(_view(intro_attempts=2, sessions=3, last_thread="t3")) is None
-    assert _decide(_view(intro_attempts=2, sessions=4, last_thread="t4")) == "retry"
-    assert _decide(_view(intro_attempts=3, sessions=7, last_thread="t7")) is None
-    assert _decide(_view(intro_attempts=3, sessions=8, last_thread="t8")) == "retry"
 
 
 def test_bootstrap_decision_never_gives_up_but_caps_the_exponent():
@@ -1054,38 +966,6 @@ def test_apply_bootstrap_view_keeps_identity_keys_and_extra_keys():
         "intro_asked_thread": "",
     }
     assert list(merged)[:5] == ["name", "field", "homepage", "intro", "evoscientist"]
-
-
-# ---- profile bootstrap: prompts ---------------------------------------------
-
-
-def test_bootstrap_prompts_are_tagged():
-    first = memory_module.PROFILE_BOOTSTRAP_FIRST
-    retry = memory_module.PROFILE_BOOTSTRAP_RETRY
-
-    for block in (first, retry):
-        assert block.strip().startswith("<profile_bootstrap>")
-        assert block.strip().endswith("</profile_bootstrap>")
-        assert "`edit_file`" in block
-        assert "intro: skipped" in block
-    assert "`ask_user`" in first
-    assert "Do not search the web" in first
-    assert "always double-quoting the value" in first
-    assert "Ask for consent before any survey" in first
-    assert "spend a little time letting you get to" in first
-    assert "continue as on first contact" in retry
-    assert memory_module._PROFILE_BOOTSTRAP_CORE in first
-    assert memory_module._PROFILE_BOOTSTRAP_CORE in retry
-    assert memory_module._PROFILE_BOOTSTRAP_CONSENT in first
-    assert memory_module._PROFILE_BOOTSTRAP_CONSENT in retry
-    assert "yes / later / no" in first
-    assert first.index("Ask for consent") < first.index("ask three things")
-    assert "follow-up" in first
-    assert "Do not repeat the full introduction" in retry
-    assert "spend a little time letting you get to" in retry
-    assert "yes / later / no" in retry
-    assert retry.index("ask for consent") < retry.index("continue as on first contact")
-    assert "frontmatter" not in memory_module.PROFILE_MEMORY_INSTRUCTIONS
 
 
 # ---- profile bootstrap: middleware wiring -----------------------------------
@@ -1265,30 +1145,6 @@ def test_bootstrap_block_absent_after_first_turn(tmp_path, monkeypatch):
     assert "<profile_bootstrap>" not in system
 
 
-def test_bootstrap_block_absent_once_name_or_skip_is_written(tmp_path, monkeypatch):
-    memories, middleware = _bootstrap_middleware(tmp_path, monkeypatch)
-    middleware.modify_request(_bootstrap_request())
-    profile = memories / "profile" / "USER_PROFILE.md"
-
-    profile.write_text(
-        profile.read_text(encoding="utf-8").replace("name: ''", "name: Ada", 1),
-        encoding="utf-8",
-    )
-    assert "<profile_bootstrap>" not in _system(
-        middleware.modify_request(_bootstrap_request())
-    )
-
-    profile.write_text(
-        profile.read_text(encoding="utf-8")
-        .replace("name: Ada", "name: ''", 1)
-        .replace("intro: pending", "intro: skipped", 1),
-        encoding="utf-8",
-    )
-    assert "<profile_bootstrap>" not in _system(
-        middleware.modify_request(_bootstrap_request())
-    )
-
-
 def test_bootstrap_bookkeeping_counts_sessions_and_attempts_once_per_thread(
     tmp_path, monkeypatch
 ):
@@ -1438,38 +1294,24 @@ def test_count_human_messages_and_thread_id_helpers():
     assert memory_module._current_thread_id() is None
 
 
-def test_count_human_messages_ignores_synthetic_summary_messages():
-    from langchain_core.messages import AIMessage, HumanMessage
-
-    summary = HumanMessage(
-        content="summary", additional_kwargs={"lc_source": "summarization"}
-    )
-    assert (
-        memory_module._count_human_messages(
-            {"messages": [summary, AIMessage(content="a")]}
-        )
-        == 0
-    )
-    assert (
-        memory_module._count_human_messages(
-            {"messages": [summary, HumanMessage(content="hi"), AIMessage(content="a")]}
-        )
-        == 1
-    )
-
-
+@pytest.mark.parametrize(
+    "user_turn", [False, True], ids=["summary-only", "summary-and-user-turn"]
+)
 def test_bootstrap_ignores_post_summarization_synthetic_human_message(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, user_turn
 ):
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
     _memories, middleware = _bootstrap_middleware(tmp_path, monkeypatch)
     request = _request()
+    summary = HumanMessage(
+        content="summary", additional_kwargs={"lc_source": "summarization"}
+    )
+    user = [HumanMessage(content="hi")] if user_turn else []
     request.state = {
         "messages": [
-            HumanMessage(
-                content="summary", additional_kwargs={"lc_source": "summarization"}
-            ),
+            summary,
+            *user,
             AIMessage(content="ok"),
             ToolMessage(content="x", tool_call_id="t"),
         ]
@@ -1477,7 +1319,7 @@ def test_bootstrap_ignores_post_summarization_synthetic_human_message(
 
     system = _system(middleware.modify_request(request))
 
-    assert "<profile_bootstrap>" not in system
+    assert ("<profile_bootstrap>" in system) is user_turn
 
 
 # ---- profile bootstrap: assembly --------------------------------------------

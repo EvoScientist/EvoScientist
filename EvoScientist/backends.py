@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import errno
+import logging
 import os
 import posixpath
 import re
@@ -651,14 +652,16 @@ def abandoned_tool_messages(
     rest were simply not executed; anywhere else a valid call had started.
     A malformed call never runs.
     """
-    from langchain_core.messages import ToolMessage
+    from langchain_core.messages import ToolMessage, add_notification_metadata
 
     from .EvoScientist import HITL_INTERRUPT_ON
+    from .message_meta import TURN_CLOSED_SOURCE
 
     results = []
     for call, invalid in _unanswered_calls(messages) or ():
         call_id = call["id"]
         name = call.get("name") or "tool"
+        asked = False
         if invalid or (parked_before_tools and name not in HITL_INTERRUPT_ON):
             content = (
                 f"The tool call for `{name}` with id {call_id} was not executed: "
@@ -666,17 +669,34 @@ def abandoned_tool_messages(
             )
         elif parked_before_tools:
             content = _ASKED_RESULT[reason].format(name=name, call_id=call_id)
+            asked = True
         else:
             content = (
                 f"The tool call for `{name}` with id {call_id} did not finish "
                 f"({_TURN_ENDED[reason]}). {_MAY_HAVE_RUN}"
             )
-        results.append(
-            ToolMessage(
-                content=content, name=name, tool_call_id=call_id, status="error"
-            )
+        result = ToolMessage(
+            content=content, name=name, tool_call_id=call_id, status="error"
         )
+        if asked and reason == "rejected":
+            # Tagged as HumanInTheLoopMiddleware tags a reject it resumes with.
+            result = add_notification_metadata(
+                result, source="hitl_interrupt_decision", data={"decision": "reject"}
+            )
+        else:
+            # Lets a replay tell this result from a tool that failed.
+            result = add_notification_metadata(
+                result, source=TURN_CLOSED_SOURCE, data={"asked": asked}
+            )
+        results.append(result)
     return results
+
+
+# How long a close at the end of a turn waits for the paused run to stop
+# working on the other tasks of its step: the server refuses state writes
+# while it runs. The close is best effort: a pause left open is closed when
+# the next new message finds the thread idle.
+PAUSE_CLOSE_WAIT_SECONDS = 10.0
 
 
 async def close_parked_checkpoint(
@@ -685,6 +705,7 @@ async def close_parked_checkpoint(
     thread_id: str,
     *,
     reason: ParkedCloseReason,
+    wait_seconds: float | None = None,
 ) -> None:
     """End a parked HITL/ask_user turn without another model step.
 
@@ -697,10 +718,23 @@ async def close_parked_checkpoint(
     Finished sibling writes (``ask_user`` beside another tool) stay in
     history; unanswered calls get results worded for ``reason``. A rejecting
     resume is not used: that resumes the agent. Raises when the thread is not
-    left closed with every call answered.
+    left closed with every call answered, and raises ``ThreadBusyError``
+    when the paused run is still working after *wait_seconds* (by default
+    ``PAUSE_CLOSE_WAIT_SECONDS``).
     """
+    from .gateway.types import ThreadBusyError
     from .stream.events import _GatewayCheckpointOps, _recover_interrupted_graph_state
 
+    if wait_seconds is None:
+        wait_seconds = PAUSE_CLOSE_WAIT_SECONDS
+    if not await gateway.wait_until_idle(target, thread_id, timeout=wait_seconds):
+        message = (
+            f"Thread {thread_id} still has a run in flight after "
+            f"{wait_seconds:g} s; its pause was not closed"
+        )
+        if wait_seconds:
+            logging.getLogger(__name__).warning(message)
+        raise ThreadBusyError(message)
     ok = await _recover_interrupted_graph_state(
         _GatewayCheckpointOps(gateway, target, thread_id),
         {"configurable": {"thread_id": thread_id}},
@@ -721,7 +755,9 @@ def build_hitl_resume(interrupt_id: str, decisions: list[dict]) -> "Command":
     call ``execute`` do exactly that, and a flat resume raises
     ``RuntimeError: When there are multiple pending interrupts …``. Resuming a
     single id resolves that interrupt and re-parks the rest (they re-emit on the
-    next stream), so callers drain them one at a time. Safe for N=1 too.
+    next stream), so the Rich CLI drains them one at a time; the TUI and the
+    channels consumer answer them all with ``build_combined_resume``. Safe for
+    N=1 too.
     """
     from langgraph.types import Command
 
@@ -740,13 +776,54 @@ def build_ask_user_resume(interrupt_id: str | None, payload: dict) -> "Command":
     both interrupts are pending at once and a flat resume raises
     ``RuntimeError: When there are multiple pending interrupts …``. The
     keyed resume answers the interrupt the client displayed and re-parks the
-    rest, which re-emit on the next stream and are drained one at a time.
+    rest, which re-emit on the next stream and are drained one at a time (the
+    Rich CLI; the TUI and the consumer use ``build_combined_resume``).
     """
     from langgraph.types import Command
 
     if not interrupt_id or interrupt_id == "default":
         return Command(resume=payload)  # single unkeyed interrupt
     return Command(resume={interrupt_id: payload})
+
+
+_INTERRUPT_ID_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def is_interrupt_id(key: object) -> bool:
+    """Whether *key* has the shape LangGraph gives an interrupt id (xxh3-128 hex)."""
+    return isinstance(key, str) and _INTERRUPT_ID_RE.fullmatch(key) is not None
+
+
+def build_combined_resume(answers: dict[str, Any]) -> "Command":
+    """One resume for every pause of a stopped run, keyed by interrupt id.
+
+    *answers* maps each interrupt id to its answer (``{"decisions": [...]}``
+    for an approval, the ask_user payload for a question). Paused tasks that
+    are not in the map stay parked; tasks still running when a pause was
+    answered are re-run by the resume, so the resume goes out only once the
+    run has stopped.
+
+    One answer resumes exactly as ``build_hitl_resume`` /
+    ``build_ask_user_resume`` do. With more than one, LangGraph reads
+    ``resume`` as an id map only when every key is an interrupt id, so a
+    stray key (the stream decoders' ``"default"``) would hand the whole map
+    to one node as its answer: that raises instead.
+    """
+    from langgraph.types import Command
+
+    if not answers:
+        raise ValueError("build_combined_resume needs at least one answer")
+    if len(answers) == 1:
+        ((interrupt_id, answer),) = answers.items()
+        if not interrupt_id or interrupt_id == "default":
+            return Command(resume=answer)
+        return Command(resume={interrupt_id: answer})
+    if bad := [key for key in answers if not is_interrupt_id(key)]:
+        raise ValueError(
+            f"Cannot combine answers keyed by non-interrupt ids {bad!r}; "
+            "only one such answer can be resumed at a time"
+        )
+    return Command(resume=dict(answers))
 
 
 _SSH_OPTIONS_WITH_VALUE = {

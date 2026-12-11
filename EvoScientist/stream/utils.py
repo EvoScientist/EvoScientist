@@ -140,7 +140,7 @@ def failure_summary(name: str, content: str) -> str:
             kind = errors[-1].group(1)
             message = html.unescape(errors[-1].group(2)).strip()
             return f"{kind}: {message.splitlines()[0]}" if message else kind
-        # The error's opening tag can fall in the part a long result loses.
+        # An error tag without a type still ends the result.
         return "error" if lines[-1].endswith("</error>") else first
     # deepagents appends the real status line after the command's own output.
     status = next(
@@ -208,6 +208,12 @@ def _tool_path_arg(args: dict | None) -> str:
     return str(args.get("file_path") or args.get("path") or "")
 
 
+def _text_arg(args: dict, key: str, default: str = "") -> str:
+    """A tool argument as text: a model can send ``null`` or another type."""
+    value = args.get(key)
+    return default if value is None else str(value)
+
+
 def _is_memory_path(path: str) -> bool:
     """Return True when a virtual path targets the global memories directory."""
     normalized = (path or "").strip()
@@ -243,14 +249,14 @@ def format_tool_compact(name: str, args: dict | None) -> str:
     edit_file, grep, glob, ls, write_todos, read_todos, task,
     tavily_search, think_tool.
     """
-    if not args:
+    if not isinstance(args, dict) or not args:
         return f"{name}()"
 
     name_lower = name.lower()
 
     # Shell execution
     if name_lower == "execute":
-        cmd = args.get("command", "")
+        cmd = _text_arg(args, "command")
         if len(cmd) > 50:
             cmd = cmd[:47] + "\u2026"
         return f"execute({cmd})"
@@ -276,21 +282,21 @@ def format_tool_compact(name: str, args: dict | None) -> str:
 
     # Search operations
     if name_lower == "glob":
-        pattern = args.get("pattern", "")
+        pattern = _text_arg(args, "pattern")
         if len(pattern) > 40:
             pattern = pattern[:37] + "\u2026"
         return f"glob({pattern})"
 
     if name_lower == "grep":
-        pattern = args.get("pattern", "")
-        path = args.get("path", ".")
+        pattern = _text_arg(args, "pattern")
+        path = _text_arg(args, "path", ".")
         if len(pattern) > 30:
             pattern = pattern[:27] + "\u2026"
         return f"grep({pattern}, {path})"
 
     # Directory listing
     if name_lower == "ls":
-        path = args.get("path", ".")
+        path = _text_arg(args, "path", ".")
         return f"ls({path})"
 
     # Todo management
@@ -305,8 +311,8 @@ def format_tool_compact(name: str, args: dict | None) -> str:
 
     # Sub-agent delegation — display as "Cooking with {agent}" instead of "task()"
     if name_lower == "task":
-        sa_type = args.get("subagent_type", "").strip()
-        task_desc = args.get("description", args.get("task", "")).strip()
+        sa_type = _text_arg(args, "subagent_type").strip()
+        task_desc = _text_arg(args, "description", _text_arg(args, "task")).strip()
         task_desc = task_desc.split("\n")[0].strip() if task_desc else ""
         if sa_type:
             if task_desc:
@@ -317,14 +323,14 @@ def format_tool_compact(name: str, args: dict | None) -> str:
 
     # Web search
     if name_lower in ("tavily_search", "internet_search"):
-        query = args.get("query", "")
+        query = _text_arg(args, "query")
         if len(query) > 40:
             query = query[:37] + "\u2026"
         return f"{name}({query})"
 
     # Think/reflection
     if name_lower == "think_tool":
-        reflection = args.get("reflection", "")
+        reflection = _text_arg(args, "reflection")
         if len(reflection) > 40:
             reflection = reflection[:37] + "\u2026"
         return f"think_tool({reflection})"

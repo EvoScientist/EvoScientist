@@ -29,7 +29,7 @@ from EvoScientist.channels.consumer import InboundConsumer
 from EvoScientist.middleware import events as mw_events
 from EvoScientist.paths import Workspace
 from EvoScientist.stream import display as display_mod
-from tests.fakes.common import FakeCheckpointAgent, FakeGraphGateway
+from tests.fakes.common import FakeCheckpointAgent, FakeGraphGateway, no_config_rule
 from tests.fakes.common import StubChannel as _StubChannel
 from tests.fakes.common import attended_config as _attended_config
 from tests.fakes.common import interrupt_event as _interrupt_event
@@ -306,48 +306,6 @@ class TestRichCliHitlRoundBudget:
         assert result == "kept going"
         assert stream_calls == 4
 
-    def test_close_failure_keeps_the_partial_response(self, monkeypatch, caplog):
-        import EvoScientist.channels.hitl_budget as budget_mod
-
-        monkeypatch.setattr(budget_mod, "MAX_HUMAN_HITL_ROUNDS", 0)
-        monkeypatch.setattr(display_mod, "_session_auto_approve", False)
-        monkeypatch.setattr(
-            "EvoScientist.EvoScientist._ensure_config",
-            lambda: SimpleNamespace(
-                auto_approve=False, dangerous_mode=False, shell_allow_list=""
-            ),
-        )
-
-        async def _fake_stream(_request):
-            yield {"type": "text", "content": "partial"}
-            yield _interrupt_event(1)
-
-        agent = FakeCheckpointAgent(update_error=RuntimeError("checkpoint store down"))
-        gateway = FakeGraphGateway(stream=_fake_stream, checkpoint=agent)
-        monkeypatch.setattr(display_mod.console, "print", lambda *_a, **_k: None)
-
-        with caplog.at_level(logging.WARNING, logger="EvoScientist"):
-            result = display_mod._run_streaming(
-                agent=agent,
-                message="hello",
-                thread_id="t1",
-                show_thinking=False,
-                interactive=True,
-                hitl_prompt_fn=lambda _requests: [{"type": "approve"}],
-                gateway=gateway,
-                _state=display_mod.StreamState(),
-            )
-
-        assert result == "partial"
-        assert len(gateway.requests) == 1
-        failures = [
-            r
-            for r in caplog.records
-            if "Could not close the parked checkpoint" in r.getMessage()
-        ]
-        assert len(failures) == 1
-        assert failures[0].exc_info is None
-
     def test_channel_session_grant_resumes_past_50_rounds(self, monkeypatch):
         from langgraph.types import Command  # type: ignore[import-untyped]
 
@@ -511,7 +469,7 @@ class TestRichCliSessionGrantReachesTheGraph:
         monkeypatch.setattr(
             interaction_mod,
             "config_policy_snapshot",
-            lambda reqs: ([{"type": "approve"} for _ in reqs], {}),
+            lambda reqs, _settings=None: ([{"type": "approve"} for _ in reqs], {}),
         )
         gateway = FakeGraphGateway(stream=_interrupts_then_done(2))
         assert self._run(gateway) == "finished"
@@ -737,7 +695,7 @@ class TestRichCliSessionGrantReachesTheGraph:
         monkeypatch.setattr(
             interaction_mod,
             "config_policy_snapshot",
-            lambda reqs: ([{"type": "approve"} for _ in reqs], {}),
+            lambda reqs, _settings=None: ([{"type": "approve"} for _ in reqs], {}),
         )
         gateway = FakeGraphGateway(stream=self._approval_then_question())
         self._run(gateway, ask_user_prompt_fn=lambda _p: ANSWER)
@@ -756,7 +714,7 @@ class TestRichCliSessionGrantReachesTheGraph:
         monkeypatch.setattr(
             interaction_mod,
             "config_policy_snapshot",
-            lambda reqs: ([{"type": "approve"} for _ in reqs], {}),
+            lambda reqs, _settings=None: ([{"type": "approve"} for _ in reqs], {}),
         )
         gateway = FakeGraphGateway(stream=_interrupts_then_done(1))
         self._run(
@@ -776,13 +734,6 @@ class TestRichCliSessionGrantReachesTheGraph:
         monkeypatch.setattr(display_mod, "_session_auto_approve", False)
         gateway = FakeGraphGateway(stream=_interrupts_then_done(0))
         self._run(gateway)
-        assert self._extras(gateway) == [None]
-
-    def test_a_declined_prompt_sends_nothing_more(self, monkeypatch):
-        monkeypatch.setattr(display_mod, "_session_auto_approve", False)
-        _attended_config(monkeypatch)
-        gateway = FakeGraphGateway(stream=_interrupts_then_done(3))
-        self._run(gateway, hitl_prompt_fn=lambda _requests: None)
         assert self._extras(gateway) == [None]
 
     def test_channel_relays_span_the_whole_uninterrupted_stream(self, monkeypatch):
@@ -875,11 +826,8 @@ class TestConsumerSessionGrantReachesTheGraph:
         assert self._keyed(gateway) == [True, True, True]
 
     async def test_the_reply_that_grants_is_sent_unkeyed(self, tmp_path, monkeypatch):
-        import EvoScientist.channels.interaction as interaction_mod
 
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
+        no_config_rule(monkeypatch)
         consumer, bus, gateway = self._consumer(_interrupts_then_done(2), tmp_path)
         await self._send(bus)
         task = asyncio.create_task(consumer.run())
@@ -907,7 +855,7 @@ class TestConsumerSessionGrantReachesTheGraph:
         monkeypatch.setattr(
             interaction_mod,
             "config_policy_snapshot",
-            lambda reqs: ([{"type": "approve"} for _ in reqs], {}),
+            lambda reqs, _settings=None: ([{"type": "approve"} for _ in reqs], {}),
         )
         consumer, bus, gateway = self._consumer(_interrupts_then_done(1), tmp_path)
         consumer._approval_policy.grant_session("stub:other")
@@ -920,24 +868,6 @@ class TestConsumerSessionGrantReachesTheGraph:
         assert outbound.content == "finished"
         # The config rule answered the approval: not the grant, so no key.
         assert self._keyed(gateway) == [False, False]
-
-    async def test_a_declined_reply_sends_no_further_call(self, tmp_path, monkeypatch):
-        import EvoScientist.channels.interaction as interaction_mod
-
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
-        consumer, bus, gateway = self._consumer(_interrupts_then_done(2), tmp_path)
-        await self._send(bus)
-        task = asyncio.create_task(consumer.run())
-        prompt = await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)
-        assert "Approval Required" in prompt.content
-        await self._send(bus, content="2")  # reject
-        await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)
-        await consumer.stop()
-        await task
-
-        assert self._keyed(gateway) == [False]
 
     async def test_a_grant_answer_with_a_reject_is_not_keyed(
         self, tmp_path, monkeypatch
@@ -1040,51 +970,6 @@ class TestConsumerSessionGrantReachesTheGraph:
         assert outbound.content == "finished"
         assert self._keyed(gateway) == [False, False, False]
 
-    async def test_an_approval_that_times_out_sends_no_further_call(
-        self, tmp_path, monkeypatch
-    ):
-        import EvoScientist.channels.interaction as interaction_mod
-
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
-        monkeypatch.setattr(consumer_mod, "HITL_APPROVAL_TIMEOUT", 0.05)
-        consumer, bus, gateway = self._consumer(_interrupts_then_done(2), tmp_path)
-        await self._send(bus)
-        task = asyncio.create_task(consumer.run())
-        prompt = await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)
-        assert "Approval Required" in prompt.content
-        await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)  # timeout notice
-        await consumer.stop()
-        await task
-
-        assert self._keyed(gateway) == [False]
-
-    async def test_a_refed_reply_starts_an_unkeyed_turn(self, tmp_path, monkeypatch):
-        """An unrecognized reply declines the approval and becomes a new turn."""
-        import EvoScientist.channels.interaction as interaction_mod
-
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
-        consumer, bus, gateway = self._consumer(_interrupts_then_done(1), tmp_path)
-        await self._send(bus)
-        task = asyncio.create_task(consumer.run())
-        prompt = await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)
-        assert "Approval Required" in prompt.content
-        await self._send(bus, content="do something else instead")
-        outbound = None
-        for _ in range(4):
-            outbound = await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)
-            if outbound.content == "finished":
-                break
-        await consumer.stop()
-        await task
-
-        assert outbound is not None
-        assert outbound.content == "finished"
-        assert self._keyed(gateway) == [False, False]
-
     async def test_an_ask_user_pause_still_splits_a_granted_turn(
         self, tmp_path, monkeypatch
     ):
@@ -1171,48 +1056,6 @@ class TestConsumerSessionGrantReachesTheGraph:
             "\U0001f9e0\nthinking before.\n\u23f3",
             "\U0001f9e0\nthinking after.\n\u23f3",
         ]
-
-
-def test_resolver_reports_the_grant_only_on_its_fast_path(monkeypatch):
-    import EvoScientist.channels.interaction as interaction_mod
-    from EvoScientist.channels.interaction import ApprovalOutcome
-
-    pending = _interrupt_event(1)
-    monkeypatch.setattr(
-        "EvoScientist.EvoScientist._ensure_config",
-        lambda: SimpleNamespace(
-            auto_approve=False, dangerous_mode=False, shell_allow_list=""
-        ),
-    )
-
-    monkeypatch.setattr(display_mod, "_session_auto_approve", True)
-    assert display_mod._resolve_hitl_approval(pending).session_granted is True
-
-    monkeypatch.setattr(display_mod, "_session_auto_approve", False)
-
-    def _grant(_requests):
-        display_mod._session_auto_approve = True
-        return [{"type": "approve"}]
-
-    granting = display_mod._resolve_hitl_approval(pending, prompt_fn=_grant)
-    assert granting.human_prompted is True
-    assert granting.session_granted is False
-
-    monkeypatch.setattr(display_mod, "_session_auto_approve", False)
-    bridged = display_mod._resolve_hitl_approval(
-        pending,
-        outcome_fn=lambda reqs, _exhausted: ApprovalOutcome(
-            decisions=[{"type": "approve"}], session_granted=True
-        ),
-    )
-    assert bridged.session_granted is True
-
-    monkeypatch.setattr(
-        interaction_mod,
-        "config_policy_snapshot",
-        lambda reqs: ([{"type": "approve"}], {}),
-    )
-    assert display_mod._resolve_hitl_approval(pending).session_granted is False
 
 
 def test_hitl_budget_stop_ignores_human_cap_for_auto_rounds():
@@ -1616,42 +1459,6 @@ class TestConsumerHitlRoundBudget:
         await task
 
 
-def test_tui_loop_does_not_build_a_resume_past_the_total_cap(monkeypatch):
-    """TUI HITL loop, without a Pilot harness.
-
-    Each pause branch calls ``hitl_budget_stop`` before it prompts or
-    builds a resume. Auto rounds ignore the human cap; at the total cap the
-    branch stops with no resume left unsent.
-    """
-    import EvoScientist.channels.hitl_budget as budget_mod
-    from EvoScientist.channels.hitl_budget import hitl_budget_stop
-
-    monkeypatch.setattr(budget_mod, "MAX_HITL_TOTAL_ROUNDS", 2)
-    resumes_built = 0
-    unsent_resume = None
-    for total_rounds in range(1, 6):
-        # The previous iteration's resume, if any, is what this round streams.
-        unsent_resume = None
-        if hitl_budget_stop(
-            human_rounds=0, total_rounds=total_rounds, needs_human=False
-        ):
-            break
-        unsent_resume = {"type": "approve", "round": total_rounds}
-        resumes_built += 1
-
-    assert resumes_built == 1
-    assert unsent_resume is None
-
-
-def test_tui_loop_human_cap_does_not_stop_an_auto_branch():
-    """A session-grant branch keeps resuming after the human cap; a widget
-    branch does not."""
-    from EvoScientist.channels.hitl_budget import hitl_budget_stop
-
-    assert not hitl_budget_stop(human_rounds=50, total_rounds=51, needs_human=False)
-    assert hitl_budget_stop(human_rounds=50, total_rounds=51, needs_human=True)
-
-
 def test_tui_loop_level_total_cap_uses_completed_round_helper(monkeypatch):
     """The TUI loop-top guard is ``hitl_completed_round_cap_reached``,
     not a rewritten copy of the stop condition (issue #469 review)."""
@@ -1738,50 +1545,6 @@ def test_abandoned_tool_messages_closes_invalid_tool_calls():
     assert HITL_ROUND_LIMIT_REJECT_MESSAGE in patch[0].content
 
 
-def test_abandoned_tool_messages_closes_invalid_tool_calls_in_dicts():
-    """The server gateway hands back state messages as dicts (#509).
-
-    ``convert_to_messages`` moves a dict's ``invalid_tool_calls`` into
-    ``additional_kwargs``, so they are read from there.
-    """
-    from EvoScientist.backends import abandoned_tool_messages
-
-    patch = abandoned_tool_messages(
-        [
-            {
-                "type": "ai",
-                "content": "",
-                "tool_calls": [
-                    {
-                        "name": "execute",
-                        "args": {},
-                        "id": "ok-1",
-                        "type": "tool_call",
-                    }
-                ],
-                "invalid_tool_calls": [
-                    {
-                        "name": "execute",
-                        "args": "not-json",
-                        "id": "bad-1",
-                        "error": "parse",
-                        "type": "invalid_tool_call",
-                    }
-                ],
-            },
-            {
-                "type": "tool",
-                "content": "done",
-                "name": "execute",
-                "tool_call_id": "ok-1",
-            },
-        ],
-        reason="round_limit",
-    )
-    assert [message.tool_call_id for message in patch] == ["bad-1"]
-    assert "was not executed" in patch[0].content
-
-
 def test_hitl_pause_unresolved_does_not_replay_without_a_resume():
     from EvoScientist.channels.hitl_budget import hitl_pause_unresolved
 
@@ -1819,21 +1582,6 @@ def test_tui_budget_stop_folds_notice_into_channel_response():
     assert "HITL_BUDGET_STOP_NOTICE" in gate
     assert "channel_hitl_fn" in gate
     assert "channel_ask_user_fn" in gate
-
-
-class _StickyCheckpointAgent:
-    """``aupdate_state`` is a no-op so recovery's verify still sees ``next``."""
-
-    async def aget_state(self, _config):
-        return SimpleNamespace(
-            next=("tools",),
-            tasks=(),
-            interrupts=(object(),),
-            values={},
-        )
-
-    async def aupdate_state(self, *_args, **_kwargs):
-        return None
 
 
 async def test_close_parked_checkpoint_keeps_finished_sibling_results():
@@ -1904,40 +1652,9 @@ async def test_close_parked_checkpoint_keeps_finished_sibling_results():
     assert not verify.interrupts
 
 
-async def test_close_parked_checkpoint_trailing_end_even_without_dangling_calls():
-    """With no unanswered calls the first END still gets a trailing END,
-    matching recovery: the first clear can leave next == ('model',)."""
-    from EvoScientist.backends import close_parked_checkpoint
-    from EvoScientist.gateway import GraphTarget
-
-    agent = FakeCheckpointAgent()
-    gateway = FakeGraphGateway(checkpoint=agent)
-    await close_parked_checkpoint(
-        gateway, GraphTarget(), "t-empty", reason="round_limit"
-    )
-    assert [as_node for _values, as_node in agent.updates] == ["__end__", "__end__"]
-    assert all(values is None for values, _node in agent.updates)
-    verify = await agent.aget_state({})
-    assert verify.next == ()
-    assert not verify.interrupts
-
-
-async def test_close_parked_checkpoint_raises_when_verify_still_stuck():
-    """Unlike the old parallel close, a failed repair is visible."""
-    from EvoScientist.backends import close_parked_checkpoint
-    from EvoScientist.gateway import GraphTarget
-
-    with pytest.raises(RuntimeError, match="Could not close parked HITL"):
-        await close_parked_checkpoint(
-            FakeGraphGateway(checkpoint=_StickyCheckpointAgent()),
-            GraphTarget(),
-            "t-sticky",
-            reason="round_limit",
-        )
-
-
 async def test_close_parked_checkpoint_ignores_local_graph():
-    """After #470, close must use the gateway even if local_graph is present."""
+    """Close goes through the gateway even when local_graph is set; with no
+    unanswered calls it still writes the trailing END and leaves nothing pending."""
     from EvoScientist.backends import close_parked_checkpoint
     from EvoScientist.gateway import GraphTarget
 
@@ -1951,6 +1668,10 @@ async def test_close_parked_checkpoint_ignores_local_graph():
         gateway, GraphTarget(local_graph=sentinel), "t-gateway", reason="round_limit"
     )
     assert [as_node for _values, as_node in agent.updates] == ["__end__", "__end__"]
+    assert all(values is None for values, _node in agent.updates)
+    verify = await agent.aget_state({})
+    assert verify.next == ()
+    assert not verify.interrupts
     assert sentinel.aget_state.await_count == 0
     assert [node for _target, _tid, _values, node in gateway.updated_states] == [
         "__end__",

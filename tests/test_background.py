@@ -1,11 +1,20 @@
 """Tests for EvoScientist.background — the background-process manager."""
 
+import ctypes
+import errno
+import os
+import shlex
+import signal
 import sys
 import time
 
+import psutil
 import pytest
 
 from EvoScientist import background as bg
+
+_posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+_linux_only = pytest.mark.skipif(sys.platform != "linux", reason="Linux prctl")
 
 
 def _sleep_cmd(seconds: int) -> str:
@@ -33,6 +42,60 @@ def _wait_until(predicate, timeout=4.0, interval=0.05):
     return False
 
 
+def _pid_writing_cmd(
+    pid_file, *, shape: str = "child", handles_term: bool = True
+) -> str:
+    """A command that writes its pid (after ignoring SIGTERM, when it does).
+
+    ``shape``: ``child`` keeps the shell as its parent on every POSIX shell (the
+    trailing ``; true`` stops bash replacing itself with a simple command); ``exec``
+    makes it the shell itself; ``orphan`` detaches it from the shell at once.
+    """
+    ignore = "signal.signal(signal.SIGTERM, lambda *a: None); " if handles_term else ""
+    code = (
+        f"import os, signal, sys, time; {ignore}"
+        "open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(600)"
+    )
+    program = f"{shlex.quote(sys.executable)} -c {shlex.quote(code)} {shlex.quote(str(pid_file))}"
+    return {
+        "child": f"{program}; true",
+        "exec": f"exec {program}",
+        "orphan": f"( {program} & ); exec sleep 600",
+    }[shape]
+
+
+def _set_child_subreaper(on: bool) -> None:
+    """Make this process adopt orphaned descendants (Linux ``PR_SET_CHILD_SUBREAPER``)."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, int(on), 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl(PR_SET_CHILD_SUBREAPER)")
+
+
+def _alive(pid: int) -> bool:
+    try:
+        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
+
+
+@pytest.fixture
+def command_pid(tmp_path):
+    """Path the command writes its pid to, and a reader; kills the command at teardown."""
+    pid_file = tmp_path / "command.pid"
+
+    def read() -> int:
+        assert _wait_until(lambda: pid_file.exists() and pid_file.read_text().strip())
+        return int(pid_file.read_text())
+
+    read.path = pid_file
+    yield read
+    if pid_file.exists() and pid_file.read_text().strip():
+        try:
+            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 @pytest.fixture(autouse=True)
 def _clean_registry():
     """Isolate each test: clear the module-global registry and reap leftovers."""
@@ -44,12 +107,6 @@ def _clean_registry():
         except Exception:
             pass
     bg._PROCESSES.clear()
-
-
-def test_launch_returns_id_and_creates_log(tmp_path):
-    pid = bg.launch("echo hi", str(tmp_path))
-    assert pid in bg._PROCESSES
-    assert (tmp_path / ".bg_processes" / f"{pid}.log").exists()
 
 
 def test_launch_applies_agent_shell_overrides(tmp_path, monkeypatch):
@@ -172,18 +229,184 @@ def test_large_log_returns_truncated_tail(tmp_path):
     assert "A" * 5000 not in out  # the head was not loaded
 
 
-def test_stop_kills_running_process(tmp_path):
-    pid = bg.launch(_sleep_cmd(600), str(tmp_path))
+@pytest.mark.parametrize(
+    ("shape", "handles_term", "unreaped"),
+    [
+        pytest.param(None, False, False, id="dies on SIGTERM"),
+        pytest.param("child", True, False, id="handles SIGTERM", marks=_posix_only),
+        pytest.param(
+            "exec", True, False, id="handles SIGTERM, exec", marks=_posix_only
+        ),
+        pytest.param(
+            "orphan",
+            False,
+            True,
+            id="dies on SIGTERM, nothing reaps it",
+            marks=_linux_only,
+        ),
+    ],
+)
+def test_stop_kills_running_process(
+    tmp_path, monkeypatch, request, command_pid, shape, handles_term, unreaped
+):
+    fast = not handles_term
+    # Large for the fast cases, so a stop that waits for the grace period fails.
+    monkeypatch.setattr(bg, "_KILL_GRACE_SECONDS", 10.0 if fast else 0.5)
+    if unreaped:
+        # The orphaned command is adopted by this process, which does not reap
+        # it, as a PID 1 without an init would not: a zombie stays in the group.
+        _set_child_subreaper(True)
+        request.addfinalizer(lambda: _set_child_subreaper(False))
+    if shape is None:
+        pid = bg.launch(_sleep_cmd(600), str(tmp_path))
+    else:
+        pid = bg.launch(
+            _pid_writing_cmd(command_pid.path, shape=shape, handles_term=handles_term),
+            str(tmp_path),
+        )
+        survivor = command_pid()
     assert "RUNNING" in bg.status(pid)
-    out = bg.stop(pid)
+    started = time.monotonic()
+    try:
+        out = bg.stop(pid)
+        elapsed = time.monotonic() - started
+        # Read before the cleanup below reaps the unreaped case's command.
+        survivor_alive = shape is not None and _alive(survivor)
+    finally:
+        if unreaped:
+            os.kill(survivor, signal.SIGKILL)
+            os.waitpid(survivor, 0)
     assert "Stopped" in out
-    assert bg._PROCESSES[pid].popen.poll() is not None  # actually terminated
+    record = bg._PROCESSES[pid]
+    assert record.returncode is not None  # recorded when stop returns
+    if sys.platform != "win32":  # Windows records TerminateProcess's exit code 1
+        assert bg.terminal_status(record) == "interrupted"
+    if fast:
+        assert elapsed < 3.0
+    else:
+        assert elapsed >= bg._KILL_GRACE_SECONDS
+    assert not survivor_alive
 
 
-def test_stop_already_finished_is_graceful(tmp_path):
-    pid = bg.launch(_true_cmd(), str(tmp_path))
+def test_stop_answers_stopped_when_the_job_dies_at_once(tmp_path, monkeypatch):
+    kill = bg._kill_process_tree
+
+    def kill_and_reap(popen, *, forceful):  # the job is gone before stop looks
+        kill(popen, forceful=forceful)
+        popen.wait()
+
+    monkeypatch.setattr(bg, "_kill_process_tree", kill_and_reap)
+    pid = bg.launch(_sleep_cmd(600), str(tmp_path))
+    assert "Stopped" in bg.stop(pid)
+
+
+@_posix_only
+@pytest.mark.parametrize("signal_denied", [False, True])
+def test_stop_kills_a_command_no_scan_sees(
+    tmp_path, monkeypatch, command_pid, signal_denied
+):
+    monkeypatch.setattr(bg, "_KILL_GRACE_SECONDS", 0.2)
+    pid = bg.launch(_pid_writing_cmd(command_pid.path), str(tmp_path))
+    survivor = command_pid()
+    group = bg._PROCESSES[pid].popen.pid
+    scan = bg._group_members
+    killpg = os.killpg
+    scans_after_sigkill = []
+
+    def group_kill(pgid, sig):
+        if pgid == group and signal_denied:
+            # what kill(2) does when no member may be signalled
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        killpg(pgid, sig)
+        if pgid == group and sig == signal.SIGKILL:
+            scans_after_sigkill.append(None)
+
+    # A scan misses every member, as it does a command that forks a successor and
+    # exits faster than a scan; only a group signal reaches such a command, and
+    # nothing forks after a group SIGKILL, so scans see what is left from then on.
+    def scan_blind_until_sigkill(popen):
+        if not scans_after_sigkill:
+            return []
+        scans_after_sigkill.append(scan(popen))
+        return scans_after_sigkill[-1]
+
+    monkeypatch.setattr(os, "killpg", group_kill)
+    monkeypatch.setattr(bg, "_group_members", scan_blind_until_sigkill)
+    out = bg.stop(pid)
+    if signal_denied:
+        assert "Stopped" not in out
+        assert "members it may not signal" in out
+    else:
+        assert "Stopped" in out
+        # stop waited until a scan after its SIGKILL saw the group empty
+        assert scans_after_sigkill[-1] == []
+        assert _wait_until(lambda: not _alive(survivor))
+
+
+@_posix_only
+def test_stop_answers_stopped_while_the_killed_command_is_exiting(
+    tmp_path, monkeypatch, command_pid
+):
+    monkeypatch.setattr(bg, "_KILL_GRACE_SECONDS", 0.2)
+    pid = bg.launch(_pid_writing_cmd(command_pid.path), str(tmp_path))
+    survivor = command_pid()
+    group = bg._PROCESSES[pid].popen.pid
+    killpg = os.killpg
+    refusals = [errno.EPERM]
+
+    def refused_while_the_command_exits(pgid, sig):
+        if (
+            pgid == group
+            and sig == signal.SIGKILL
+            and not _alive(survivor)
+            and refusals
+        ):
+            raise PermissionError(refusals.pop(), "Operation not permitted")
+        killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", refused_while_the_command_exits)
+    assert "Stopped" in bg.stop(pid)
+    assert not _alive(survivor)
+
+
+@pytest.mark.parametrize(
+    "shell_killed_first", [False, pytest.param(True, marks=_posix_only)]
+)
+def test_stop_already_finished_is_graceful(tmp_path, command_pid, shell_killed_first):
+    if shell_killed_first:
+        pid = bg.launch(_pid_writing_cmd(command_pid.path), str(tmp_path))
+        survivor = command_pid()
+        os.kill(bg._PROCESSES[pid].pid, signal.SIGTERM)  # `kill <reported pid>`
+    else:
+        pid = bg.launch(_true_cmd(), str(tmp_path))
     assert _wait_until(lambda: bg._PROCESSES[pid].popen.poll() is not None)
-    assert "already finished" in bg.stop(pid)
+    out = bg.stop(pid)
+    assert "already finished" in out
+    if shell_killed_first:
+        assert f"still running: pids {survivor}." in out
+        assert _alive(survivor)  # named, not killed
+    else:
+        assert "still running" not in out
+
+
+@_posix_only
+def test_stop_names_processes_it_may_not_signal(tmp_path, monkeypatch, command_pid):
+    monkeypatch.setattr(bg, "_KILL_GRACE_SECONDS", 0.2)
+    pid = bg.launch(_pid_writing_cmd(command_pid.path), str(tmp_path))
+    survivor = command_pid()
+    group = bg._PROCESSES[pid].popen.pid
+    killpg = os.killpg
+
+    def denied(pgid, sig):
+        if pgid == group:  # what kill(2) does when no member may be signalled
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", denied)
+    out = bg.stop(pid)
+    assert "Stopped" not in out
+    assert "still running" in out
+    assert str(survivor) in out
 
 
 def test_exited_elapsed_is_frozen(tmp_path, monkeypatch):

@@ -15,23 +15,23 @@ from EvoScientist.channels import interaction as I
 class TestStopCommand:
     @pytest.mark.parametrize(
         "text",
-        ["/stop", "/cancel", " /stop ", "/STOP", "/Cancel", "\t/stop\n"],
+        ["/stop", "/cancel", " /stop ", "/STOP"],
     )
     def test_stop_recognized(self, text):
         assert I.is_stop_command(text) is True
 
     @pytest.mark.parametrize(
         "text",
-        ["stop", "cancel", "/stopp", "1", "", None, "please /stop"],
+        ["stop", "/stopp", "", None, "please /stop"],
     )
     def test_stop_not_recognized(self, text):
         assert I.is_stop_command(text) is False
 
-    @pytest.mark.parametrize("text", ["cancel", "CANCEL", " Cancel ", "\tcancel"])
+    @pytest.mark.parametrize("text", ["cancel", " Cancel "])
     def test_cancel_recognized(self, text):
         assert I.is_cancel_reply(text) is True
 
-    @pytest.mark.parametrize("text", ["/cancel", "cancelled", "c", "", None])
+    @pytest.mark.parametrize("text", ["/cancel", "cancelled", "", None])
     def test_cancel_not_recognized(self, text):
         assert I.is_cancel_reply(text) is False
 
@@ -51,25 +51,20 @@ class TestParseApprovalReply:
             ("yes", "approve"),
             ("approve", "approve"),
             ("ok", "approve"),
-            (" 1 ", "approve"),
             ("  Y  ", "approve"),
-            ("YES", "approve"),
             # reject
             ("2", "reject"),
             ("n", "reject"),
             ("no", "reject"),
             ("reject", "reject"),
-            ("REJECT", "reject"),
             # auto / approve-all
             ("3", "auto"),
             ("a", "auto"),
             ("auto", "auto"),
             ("approve all", "auto"),
-            ("APPROVE ALL", "auto"),
             # unrecognized
             ("hello world", None),
             ("", None),
-            ("maybe", None),
             ("4", None),
         ],
     )
@@ -159,16 +154,6 @@ class TestApprovalPolicy:
             reqs = [{"name": "execute", "args": {"command": "rm -rf /"}}]
             assert p.auto_decision("tg:c1", reqs) == [{"type": "approve"}]
 
-    def test_auto_decision_needs_prompt(self):
-        p = I.ApprovalPolicy()
-        cfg = MagicMock()
-        cfg.auto_approve = False
-        cfg.shell_allow_list = ""
-        cfg.dangerous_mode = False
-        with patch("EvoScientist.EvoScientist._ensure_config", return_value=cfg):
-            reqs = [{"name": "execute", "args": {"command": "rm -rf /"}}]
-            assert p.auto_decision("tg:c1", reqs) is None
-
 
 class TestAutoDecisionConfigPolicy:
     """``auto_decision`` through the config policy: approve / reject / prompt."""
@@ -252,14 +237,6 @@ class TestApprovalPromptFormat:
         for option in ("1=Approve", "2=Reject", "3=Approve all"):
             assert option in got
 
-    def test_with_buttons_drops_text_instruction(self):
-        got = I.format_approval_prompt(
-            [{"name": "execute", "args": {"command": "ls -la"}}],
-            with_buttons=True,
-        )
-        assert "execute: ls -la" in got
-        assert "1=Approve" not in got  # buttons replace the typed-reply hint
-
     def test_no_command_falls_back_to_name(self):
         got = I.format_approval_prompt([{"name": "ask_user", "args": {}}])
         assert "ask_user" in got
@@ -276,12 +253,6 @@ class TestApprovalPromptFormat:
     def test_metadata_no_buttons(self):
         assert I.approval_prompt_metadata({"k": "v"}, with_buttons=False) == {"k": "v"}
 
-    def test_metadata_with_buttons(self):
-        md = I.approval_prompt_metadata({"k": "v"}, with_buttons=True)
-        assert md["k"] == "v"
-        # Button values must be replies parse_approval_reply understands.
-        assert [b["value"] for b in md["buttons"]] == ["1", "2", "3"]
-
 
 class TestQuestionPromptFormat:
     def test_single_question_offers_cancel(self):
@@ -290,26 +261,6 @@ class TestQuestionPromptFormat:
         )
         assert "What dataset?" in got
         assert "cancel" in got
-
-    def test_optional_question_is_marked_and_skippable(self):
-        got = I.format_question_prompt(
-            {"question": "Notes?", "type": "text", "required": False}, 0, 1
-        )
-        assert "(optional)" in got
-        assert "skip" in got.lower()
-
-    def test_multi_question_header_shows_position(self):
-        got = I.format_question_prompt(
-            {
-                "question": "Which?",
-                "type": "multiple_choice",
-                "choices": [{"value": "A"}, {"value": "B"}],
-                "required": False,
-            },
-            1,
-            3,
-        )
-        assert "2/3" in got
 
     def test_choices_get_letters_plus_other(self):
         got = I.format_question_prompt(
