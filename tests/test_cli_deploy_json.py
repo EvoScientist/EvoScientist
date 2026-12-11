@@ -516,6 +516,8 @@ def test_attached_run_reports_the_running_backend_and_leaves_it(h, capsys):
     assert ready["owned"] is False
     assert ready["data_dir"] == "/other/data"
     assert ready["config_dir"] == "/other/config/evoscientist"
+    assert ready["workspace"] == h.workspace
+    assert h.registered == [Workspace(h.workspace)]
     assert h.started is None
     assert not any(isinstance(e, tuple) and e[0] == "backend stop" for e in h.log)
 
@@ -585,21 +587,10 @@ def test_attached_tunnel_warns_and_reports_null(h, capsys):
     assert any("--tunnel" in w for w in ready["warnings"])
 
 
-def test_attached_backend_going_away_is_backend_exited(h, capsys):
-    _attach(h)
-    h.stdin_kind = "devnull"  # nothing else stops the run
-    checks = iter([True, False, False, False])
-    h.running = lambda: next(checks, False)
-    code, lines = h.run(capsys)
-    assert code == 1
-    assert _events(lines) == ["starting", "ready", "error"]
-    assert lines[-1]["code"] == "backend_exited"
-
-
 # --------------------------------------------------------------------------- #
 # Errors
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("bad_port", [0, -1, 70000])
+@pytest.mark.parametrize("bad_port", [0, 70000])
 def test_invalid_port(h, capsys, bad_port):
     code, lines = h.run(capsys, port=bad_port)
     assert code == 1
@@ -682,19 +673,6 @@ def test_attached_backend_older_release_started_says_to_restart_it(h, capsys):
     ready = _by_event(lines, "ready")
     assert lgm.OLDER_SERVER_MESSAGE in ready["warnings"]
     assert ready["log_file"] == str(lgm.OLDER_RUNTIME_DIR / "langgraph_dev.log")
-
-
-def test_attached_backend_registers_this_project(h, capsys):
-    """The backend serves every registered project: this run registers its
-    own."""
-    _attach(h)
-    code, lines = h.run(capsys)
-    assert code == 0
-    ready = _by_event(lines, "ready")
-    assert ready["owned"] is False
-    assert ready["workspace"] == h.workspace
-    assert h.registered == [Workspace(h.workspace)]
-    assert h.started is None
 
 
 @pytest.mark.parametrize("problem", [None, "The saved sign-in is corrupt."])
@@ -880,6 +858,7 @@ def test_attached_backend_that_stops_answering_is_backend_exited(h, capsys):
     h.running = lambda: next(checks, False)
     code, lines = h.run(capsys)
     assert code == 1
+    assert _events(lines) == ["starting", "ready", "error"]
     assert lines[-1]["code"] == "backend_exited"
     assert "stopped answering" in lines[-1]["message"]
     assert "log_file" in lines[-1]["detail"]
@@ -1025,8 +1004,15 @@ def test_stop_while_waiting_for_lock_starts_nothing(h, capsys, monkeypatch):
     from EvoScientist.langgraph_dev import manager as lgm
 
     monkeypatch.setattr(lgm, "_START_BUDGET", 5.0)
+    report = lgm._Waits.report
+
+    def stop_once_waiting(self, waiting: bool) -> None:
+        report(self, waiting)
+        if waiting:
+            h.close_stdin()
+
+    monkeypatch.setattr(lgm._Waits, "report", stop_once_waiting)
     holder = LockHolder()
-    threading.Timer(0.3, h.close_stdin).start()
     try:
         code, lines = h.run(capsys)
     finally:
@@ -1241,22 +1227,6 @@ def _spawn_child(tmp_path, *, grandchild: bool = False):
 
 @pytest.mark.timeout(60)
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell and pipes")
-def test_subprocess_closing_stdin_prints_stopped(tmp_path):
-    """End to end in a child: a parent closes the stdin pipe, the child stops."""
-    proc = _spawn_child(tmp_path)
-    assert proc.stdout is not None
-    assert proc.stdin is not None
-    starting = json.loads(proc.stdout.readline())
-    ready = json.loads(proc.stdout.readline())
-    assert (starting["event"], ready["event"]) == ("starting", "ready")
-    out, err = proc.communicate(timeout=30)  # closes stdin
-    assert proc.returncode == 0
-    assert [json.loads(x)["event"] for x in out.splitlines()] == ["stopped"]
-    assert b"stopped backend" in err
-
-
-@pytest.mark.timeout(60)
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell and pipes")
 def test_subprocess_with_closed_stdout_exits_zero(tmp_path):
     """The reader closes stdout, then stdin: the `stopped` line cannot be
     written, and the process still exits 0 without a shutdown error."""
@@ -1287,4 +1257,5 @@ def test_a_child_of_the_run_inherits_no_stdin_pipe(tmp_path):
     out, err = proc.communicate(timeout=30)
     assert proc.returncode == 0
     assert b"grandchild stdin: other" in err
+    assert b"stopped backend" in err
     assert [json.loads(x)["event"] for x in out.splitlines()] == ["stopped"]

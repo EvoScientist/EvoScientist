@@ -345,7 +345,7 @@ class TestPatch:
         assert response.json() == {"errors": {"provider": "unknown provider"}}
         assert config_file.read_bytes() == before
 
-    def test_channel_access_and_programs_are_read_only(self):
+    def test_approval_bind_and_channel_access_fields_are_read_only(self):
         from dataclasses import fields
 
         from EvoScientist.config.settings import EvoScientistConfig
@@ -353,7 +353,24 @@ class TestPatch:
         names = {f.name for f in fields(EvoScientistConfig)}
         senders = {n for n in names if n.endswith("_allowed_senders")}
         assert senders  # one per channel
-        expected = senders | {"signal_cli_path", "dm_policy", "allowed_channels"}
+        expected = senders | {
+            "dangerous_mode",
+            "auto_approve",
+            "auto_mode",
+            "shell_allow_list",
+            "langgraph_dev_host",
+            "webui_host",
+            "backend_allowed_origins",
+            "signal_cli_path",
+            "dm_policy",
+            "require_mention",
+            "allowed_channels",
+            "discord_allowed_channels",
+            "slack_allowed_channels",
+            "wechat_personal_dm_policy",
+            "wechat_personal_group_policy",
+            "wechat_personal_group_allowed",
+        }
         assert expected <= settings_api.READ_ONLY_FIELDS
         assert settings_api.READ_ONLY_FIELDS <= names
 
@@ -1046,18 +1063,25 @@ class TestRestartRules:
             )
         assert response.json()["restart_fields"] == ["tavily_api_key"]
 
-    def test_mcp_specs_and_version_need_a_restart(self, server, monkeypatch, tmp_path):
+    def test_specs_and_version_need_a_restart(self, server, monkeypatch, tmp_path):
         import importlib.metadata
 
-        from EvoScientist.config.settings import get_config_dir
-
-        get_config_dir().mkdir(parents=True, exist_ok=True)
-        (get_config_dir() / "mcp.yaml").write_text("servers: {}\n", encoding="utf-8")
         (tmp_path / "research.yaml").write_text("name: research\n", encoding="utf-8")
         monkeypatch.setattr(settings_api, "_SUBAGENTS_DIR", str(tmp_path))
         monkeypatch.setattr(importlib.metadata, "version", lambda _name: "999.0")
         body = server.get("/api/settings").json()
-        assert body["restart_fields"] == ["mcp.yaml", "subagents", "version"]
+        assert body["restart_fields"] == ["subagents", "version"]
+
+    def test_mcp_yaml_alone_needs_no_restart(self, server):
+        """The server's graph cache rebuilds on an mcp.yaml edit, so the
+        change applies without a restart."""
+        from EvoScientist.config.settings import get_config_dir
+
+        get_config_dir().mkdir(parents=True, exist_ok=True)
+        (get_config_dir() / "mcp.yaml").write_text("servers: {}\n", encoding="utf-8")
+        body = server.get("/api/settings").json()
+        assert body["restart_fields"] == []
+        assert body["restart_required"] is False
 
 
 class TestTestKeyStoredValues:

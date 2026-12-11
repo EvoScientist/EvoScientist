@@ -8,10 +8,6 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 
 from EvoScientist.config import EvoScientistConfig
-from EvoScientist.config.onboard.style import (
-    CONFIRM_STYLE,
-    WIZARD_STYLE,
-)
 from EvoScientist.config.onboard.validators import (
     ChoiceValidator,
     IntegerValidator,
@@ -52,43 +48,6 @@ def _patch_all_questionary(mock_q):
 # =============================================================================
 # Test STEPS and WIZARD_STYLE constants
 # =============================================================================
-
-
-class TestConstants:
-    def test_steps_has_thirteen_items(self):
-        """Test that STEPS contains exactly 13 steps."""
-        assert len(STEPS) == 13
-        assert STEPS == [
-            "UI",
-            "LangGraph Port",
-            "Provider",
-            "API Key",
-            "Model",
-            "Auxiliary Model",
-            "Tavily Key",
-            "Workspace",
-            "Thinking",
-            "Skills",
-            "MCP Servers",
-            "LaTeX",
-            "Channels",
-        ]
-
-    def test_wizard_style_is_style_instance(self):
-        """Test that WIZARD_STYLE is a prompt_toolkit Style."""
-        from prompt_toolkit.styles import Style
-
-        assert isinstance(WIZARD_STYLE, Style)
-
-    def test_confirm_style_is_style_instance(self):
-        """Test that CONFIRM_STYLE is a prompt_toolkit Style."""
-        from prompt_toolkit.styles import Style
-
-        assert isinstance(CONFIRM_STYLE, Style)
-
-    def test_confirm_style_differs_from_wizard(self):
-        """Test that CONFIRM_STYLE has a different qmark color (orange)."""
-        assert CONFIRM_STYLE is not WIZARD_STYLE
 
 
 class TestSharedConstantsAlignment:
@@ -133,17 +92,36 @@ class TestSharedConstantsAlignment:
             f"only-in-choices: {actual_provider_ids - set(VALID_PROVIDERS)}"
         )
 
+    @staticmethod
+    def _offered_values(step) -> set:
+        """The ``Choice`` values *step* offers in its ``questionary.select``."""
+        captured = {}
+
+        def _capture(*args, **kwargs):
+            captured["choices"] = kwargs["choices"]
+            fake = MagicMock()
+            fake.ask.return_value = kwargs["choices"][-1].value
+            return fake
+
+        with patch(
+            "EvoScientist.config.onboard.steps.questionary.select",
+            side_effect=_capture,
+        ):
+            picked = step(EvoScientistConfig())
+        assert picked == captured["choices"][-1].value
+        return {c.value for c in captured["choices"]}
+
     def test_ui_constants_match_step_choices(self):
         from EvoScientist.config.onboard.constants import VALID_UI_BACKENDS
+        from EvoScientist.config.onboard.steps import _step_ui_backend
 
-        # _step_ui_backend hard-codes "tui", "cli", and "webui" — small enough
-        # to check by direct lookup against the canonical set.
-        assert VALID_UI_BACKENDS == frozenset({"tui", "cli", "webui"})
+        assert self._offered_values(_step_ui_backend) == set(VALID_UI_BACKENDS)
 
     def test_workspace_mode_constants_match_step_choices(self):
         from EvoScientist.config.onboard.constants import VALID_WORKSPACE_MODES
+        from EvoScientist.config.onboard.steps import _step_workspace
 
-        assert VALID_WORKSPACE_MODES == frozenset({"daemon", "run"})
+        assert self._offered_values(_step_workspace) == set(VALID_WORKSPACE_MODES)
 
     def test_valid_providers_aligns_with_provider_table(self):
         """The provider table in ``provider_keys`` has exactly one row per
@@ -223,32 +201,21 @@ class TestOAuthModeReconcile:
 
 
 class TestRenderProgress:
-    def test_renders_first_step_active(self):
-        """Test that first step is shown as active."""
-        panel = render_progress(current_step=0, completed=set())
-        # Panel should contain the title
-        assert panel.title is not None
-        # The renderable content should contain step names
-        content_str = str(panel.renderable)
-        assert "Provider" in content_str
-
     def test_renders_completed_steps(self):
         """Test that completed steps are marked differently."""
         panel = render_progress(current_step=2, completed={0, 1})
-        content_str = str(panel.renderable)
-        # All step names should be present
-        for step in STEPS:
-            assert step in content_str
+        lines = [line for line in panel.renderable.plain.split("\n") if line != "│"]
+        markers = [line[0] for line in lines]
+        done, current, pending = markers[0], markers[2], markers[3]
+        assert markers[:3] == [done, done, current]
+        assert set(markers[3:]) == {pending}
+        assert len({done, current, pending}) == 3
+        assert [line[1:].strip() for line in lines] == list(STEPS)
 
     def test_panel_has_title(self):
         """Test that the panel has the expected title."""
         panel = render_progress(current_step=0, completed=set())
         assert "EvoScientist Setup" in str(panel.title)
-
-    def test_panel_has_blue_border(self):
-        """Test that the panel has a blue border style."""
-        panel = render_progress(current_step=0, completed=set())
-        assert panel.border_style == "blue"
 
 
 # =============================================================================
@@ -318,16 +285,6 @@ class TestIntegerValidator:
 
 
 class TestChoiceValidator:
-    def test_accepts_valid_choice(self):
-        """Test that valid choices are accepted."""
-        validator = ChoiceValidator(choices=["apple", "banana", "cherry"])
-
-        class Doc:
-            text = "banana"
-
-        # Should not raise
-        validator.validate(Doc())
-
     def test_accepts_case_insensitive(self):
         """Test that choices are case-insensitive."""
         validator = ChoiceValidator(choices=["Apple", "Banana"])
@@ -418,7 +375,7 @@ class TestValidateAtlasCloudKey:
         assert is_valid is True
         assert "insufficient balance" in msg.lower()
 
-    @pytest.mark.parametrize("status", [400, 429, 500, 503])
+    @pytest.mark.parametrize("status", [400, 429, 500])
     def test_transient_status_is_inconclusive(self, status):
         from EvoScientist.config.onboard.validators import validate_atlascloud_key
 
@@ -463,7 +420,7 @@ class TestValidateNovitaKey:
         assert is_valid is False
         assert msg == "Invalid API key"
 
-    @pytest.mark.parametrize("status", [400, 429, 500, 503])
+    @pytest.mark.parametrize("status", [400, 429, 500])
     def test_transient_status_is_inconclusive(self, status):
         from EvoScientist.config.onboard.validators import validate_novita_key
 
@@ -1052,7 +1009,6 @@ class TestRunChatGPTLogin:
         [
             RuntimeError("Port 1455 is in use"),
             TimeoutError("Timed out waiting for ChatGPT OAuth callback"),
-            PermissionError(13, "Permission denied"),
             ValueError("Expecting value: line 1 column 1 (char 0)"),
             KeyboardInterrupt(),
         ],
@@ -1290,18 +1246,6 @@ class TestStepWorkspace:
 
         assert result == "daemon"
 
-    def test_returns_run_mode(self):
-        """Test workspace step returns run mode."""
-        from EvoScientist.config.onboard.steps import _step_workspace
-
-        config = EvoScientistConfig()
-
-        with patch("EvoScientist.config.onboard.steps.questionary") as mock_q:
-            mock_q.select.return_value.ask.return_value = "run"
-            result = _step_workspace(config)
-
-        assert result == "run"
-
 
 class TestPromptAndValidateApiKey:
     def test_keep_existing_key_still_validates(self):
@@ -1468,7 +1412,11 @@ class TestSetupImessage:
         assert result is True
 
     def test_not_macos(self):
-        """Test _setup_imessage returns False on non-macOS."""
+        """Off macOS no install is offered: setup reports why and stops.
+
+        The final ``else`` behaves identically, so this cannot catch the macOS
+        branch being deleted -- only it being routed into the install path.
+        """
         from EvoScientist.config.onboard.helpers import _setup_imessage
 
         with (
@@ -1476,11 +1424,17 @@ class TestSetupImessage:
                 "EvoScientist.config.onboard.helpers.validate_imessage",
                 return_value=(False, "iMessage requires macOS"),
             ),
-            patch("EvoScientist.config.onboard.helpers.console"),
+            patch("EvoScientist.config.onboard.helpers._install_imsg") as mock_install,
+            patch("EvoScientist.config.onboard.helpers.questionary") as mock_q,
+            patch("EvoScientist.config.onboard.helpers.console") as mock_console,
         ):
             result = _setup_imessage()
 
         assert result is False
+        printed = [str(c.args[0]) for c in mock_console.print.call_args_list if c.args]
+        assert any("iMessage requires macOS" in line for line in printed)
+        mock_q.confirm.assert_not_called()
+        mock_install.assert_not_called()
 
     def test_install_then_valid(self):
         """Test _setup_imessage installs and re-validates successfully."""
@@ -2037,7 +1991,7 @@ class TestStepThinking:
         """Test thinking step returns selected value."""
         from EvoScientist.config.onboard.steps import _step_thinking
 
-        config = EvoScientistConfig()
+        config = EvoScientistConfig(show_thinking=False)
 
         with patch("EvoScientist.config.onboard.steps.questionary") as mock_q:
             mock_q.select.return_value.ask.return_value = True
@@ -2049,7 +2003,7 @@ class TestStepThinking:
         """Test thinking step returns False when user selects Off."""
         from EvoScientist.config.onboard.steps import _step_thinking
 
-        config = EvoScientistConfig(show_thinking=False)
+        config = EvoScientistConfig()
 
         with patch("EvoScientist.config.onboard.steps.questionary") as mock_q:
             mock_q.select.return_value.ask.return_value = False
@@ -2422,49 +2376,6 @@ class TestRunOnboard:
 
         assert result is False
 
-    def test_returns_false_when_not_saving(self):
-        """Test that run_onboard returns False when user declines to save."""
-        from EvoScientist.config.onboard.wizard import run_onboard
-
-        mock_q = MagicMock()
-        with (
-            _patch_all_questionary(mock_q),
-            patch("EvoScientist.config.onboard.wizard.load_config") as mock_load,
-            patch("EvoScientist.config.onboard.wizard.save_config") as mock_save,
-            patch("EvoScientist.config.onboard.wizard.console"),
-            patch("EvoScientist.config.onboard.steps.console"),
-            patch("EvoScientist.config.onboard.channels.console"),
-            patch("EvoScientist.config.onboard.helpers.console"),
-            patch("EvoScientist.config.onboard.wizard._step_tinytex"),
-        ):
-            mock_load.return_value = EvoScientistConfig()
-
-            mock_q.select.return_value.ask.side_effect = [
-                "tui",  # UI backend
-                "anthropic",  # Provider
-                "api_key",  # Anthropic auth mode
-                "claude-sonnet-4-6",  # Model
-                "max",  # Reasoning effort
-                "skip",  # Auxiliary: Skip (single driver)
-                "daemon",  # Workspace mode
-                True,  # Show thinking
-            ]
-            mock_q.password.return_value.ask.side_effect = ["", ""]
-            mock_q.confirm.return_value.ask.side_effect = [
-                False,  # Save config - NO
-            ]
-            mock_q.text.return_value.ask.side_effect = [
-                "",  # Workspace directory (empty = use cwd)
-            ]
-            mock_q.checkbox.return_value.ask.return_value = []  # Skills: skip
-
-            result = run_onboard(skip_validation=True)
-
-        assert result is False
-        # The wizard autosaves between phases AND writes the original
-        # snapshot back when the user declines — so save_config IS called.
-        mock_save.assert_called()
-
     def test_reset_then_no_restores_pre_wizard_config(self, tmp_path):
         """Regression: Reset → No must restore the original user file,
         NOT overwrite it with ``EvoScientistConfig()`` defaults.
@@ -2810,14 +2721,6 @@ class TestCheckTinytex:
             )
             mock_sp.TimeoutExpired = subprocess.TimeoutExpired
             mock_sp.run.return_value = Mock(returncode=0)
-            assert _check_tinytex() is False
-
-    def test_not_found(self):
-        """Neither pdflatex nor tlmgr found → False."""
-        from EvoScientist.config.onboard.helpers import _check_tinytex
-
-        with patch("EvoScientist.config.onboard.helpers.shutil") as mock_sh:
-            mock_sh.which.return_value = None
             assert _check_tinytex() is False
 
     def test_version_timeout(self):

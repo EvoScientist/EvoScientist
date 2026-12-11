@@ -543,6 +543,7 @@ class _BridgeIO(InteractionIO):
         session_key: str,
         *,
         received_files: ReceivedFiles | None = None,
+        stop: threading.Event | None = None,
     ) -> None:
         self._bus = bus
         self._msg = msg
@@ -550,10 +551,16 @@ class _BridgeIO(InteractionIO):
         self.base_metadata = msg.metadata
         self._session_key = session_key
         self._received_files = received_files
+        self._stop = stop
+
+    def _stopped(self) -> bool:
+        return self._stop is not None and self._stop.is_set()
 
     async def send(self, content: str, *, metadata: dict | None = None) -> bool:
         from ..channels.bus.events import OutboundMessage
 
+        if self._stopped():
+            return False
         try:
             await asyncio.wait_for(
                 self._bus.publish_outbound(
@@ -577,7 +584,14 @@ class _BridgeIO(InteractionIO):
         from ..channels.bus.events import InboundMessage
         from ..stream.display import record_received_media
 
+        # Checked and registered in one bus-loop step, so a stop set before
+        # stop_channel_interaction's resolve can never leave a waiter behind.
+        if self._stopped():
+            return "/stop"
         reply = await _reply_registry.wait_event(self._session_key, timeout)
+        # A reply that beat the stop to the waiter answers nothing.
+        if self._stopped():
+            return "/stop"
         if reply is None:
             return None
         if isinstance(reply.context, InboundMessage):
@@ -800,12 +814,14 @@ def channel_ask_user_prompt(
     msg: ChannelMessage | None = None,
     *,
     received_files: ReceivedFiles | None = None,
+    stop: threading.Event | None = None,
 ) -> dict:
     """Collect answers to ask_user questions from a channel user.
 
     Thin bridge: runs :func:`channels.interaction.resolve_ask_user` on the
     bus loop over a :class:`_BridgeIO` and blocks for the result. Files
-    attached to its replies extend the turn's received files before resuming.
+    attached to its replies extend the turn's received files before resuming;
+    once *stop* is set, nothing more is asked and the wait ends as a ``/stop``.
 
     Returns ``{"answers": [...], "status": "answered"}`` or
     ``{"status": "cancelled"}``.
@@ -823,6 +839,7 @@ def channel_ask_user_prompt(
         ChannelCapabilities(),
         _channel_message_session_key(msg),
         received_files=received_files,
+        stop=stop,
     )
     return _run_engine_on_bus(
         resolve_ask_user(questions, io, timeout=ASK_USER_TIMEOUT),
@@ -836,11 +853,26 @@ def channel_session_granted(msg: ChannelMessage) -> bool:
     return _approval_policy.is_session_granted(_channel_message_session_key(msg))
 
 
+def stop_channel_interaction(msg: ChannelMessage, stop: threading.Event) -> None:
+    """End the approval or question asked with *stop*, as a chat ``/stop`` does."""
+    stop.set()
+    loop = _bus_loop
+    if loop is None:
+        return
+    try:
+        loop.call_soon_threadsafe(
+            _reply_registry.try_resolve, _channel_message_session_key(msg), "/stop"
+        )
+    except RuntimeError:
+        pass
+
+
 def channel_hitl_prompt(
     action_requests: list,
     msg: ChannelMessage,
     *,
     human_budget_exhausted: bool = False,
+    stop: threading.Event | None = None,
 ) -> ApprovalOutcome:
     """Resolve a HITL approval prompt with a channel user.
 
@@ -879,7 +911,7 @@ def channel_hitl_prompt(
     capabilities = (
         channel_obj.capabilities if channel_obj is not None else ChannelCapabilities()
     )
-    io = _BridgeIO(msg.bus_ref, msg, capabilities, session_key)
+    io = _BridgeIO(msg.bus_ref, msg, capabilities, session_key, stop=stop)
 
     async def _hitl_flow() -> ApprovalOutcome:
         outcome = await resolve_approval(

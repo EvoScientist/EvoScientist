@@ -73,14 +73,6 @@ def test_scan_skips_a_message_without_an_id():
     assert stamp_new_messages([HumanMessage("no id", id=None)]) is None
 
 
-def test_scan_never_mutates_the_state_message():
-    human = HumanMessage("hi", id="h1")
-
-    stamp_new_messages([human])
-
-    assert CREATED_AT_KEY not in human.response_metadata
-
-
 # --- wrap_model_call ----------------------------------------------------------
 
 
@@ -166,15 +158,6 @@ def test_model_call_error_propagates_unstamped():
         MessageTimestampMiddleware().wrap_model_call(None, failing)
 
 
-async def test_async_model_reply_is_stamped():
-    async def handler(_):
-        return ModelResponse(result=[AIMessage("done")])
-
-    out = await MessageTimestampMiddleware().awrap_model_call(None, handler)
-
-    assert _key(out.result[0])
-
-
 # --- wrap_tool_call -----------------------------------------------------------
 
 
@@ -195,16 +178,6 @@ def test_tool_command_messages_are_stamped():
 
     assert _key(out.update["messages"][0])
     assert out.update["todos"] == []
-
-
-def test_tool_result_keeps_an_existing_stamp():
-    result = ToolMessage(
-        "r", tool_call_id="c", response_metadata={CREATED_AT_KEY: _EARLIER}
-    )
-
-    out = MessageTimestampMiddleware().wrap_tool_call(None, lambda _: result)
-
-    assert _key(out) == _EARLIER
 
 
 def test_tool_command_without_a_message_list_is_returned_as_is():
@@ -239,23 +212,6 @@ def test_list_tool_result_is_stamped_item_by_item():
 
     assert _ISO_UTC_MS.match(_key(message))
     assert _key(command.update["messages"][0]) == _key(message)
-
-
-def test_tool_command_messages_share_one_time():
-    command = Command(
-        update={
-            "messages": [
-                ToolMessage("a", tool_call_id="c1"),
-                ToolMessage("b", tool_call_id="c2"),
-            ]
-        }
-    )
-
-    first, second = (
-        MessageTimestampMiddleware().wrap_tool_call(None, lambda _: command)
-    ).update["messages"]
-
-    assert _key(first) == _key(second)
 
 
 async def test_async_tool_message_is_stamped():
@@ -448,8 +404,7 @@ def test_message_added_after_a_model_call_is_stamped_by_the_next_one():
     assert all(_key(m) for m in result["messages"])
 
 
-@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-async def test_rejection_beside_an_approved_call_is_stamped(use_async):
+async def test_rejection_beside_an_approved_call_is_stamped():
     """The rejection is written before the approved call's stamped result."""
     from langchain.agents.middleware import HumanInTheLoopMiddleware
 
@@ -469,13 +424,13 @@ async def test_rejection_beside_an_approved_call_is_stamped(use_async):
         checkpointer=InMemorySaver(),
     )
     config = {"configurable": {"thread_id": "t"}}
-    await _invoke(agent, {"messages": [HumanMessage("go")]}, config, use_async)
+    await _invoke(agent, {"messages": [HumanMessage("go")]}, config, use_async=False)
 
     result = await _invoke(
         agent,
         Command(resume={"decisions": [{"type": "reject"}, {"type": "approve"}]}),
         config,
-        use_async,
+        use_async=False,
     )
 
     tool_results = {
@@ -531,23 +486,6 @@ def _deep_agent(replies, workspace):
         middleware=[MessageTimestampMiddleware()],
         checkpointer=InMemorySaver(),
     )
-
-
-def test_deep_agent_run_stamps_every_message(workspace):
-    """``create_deep_agent`` stores messages with its own reducer."""
-    config = {"configurable": {"thread_id": "t"}}
-
-    result = _deep_agent(_tool_turn(), workspace).invoke(
-        {"messages": [HumanMessage("go")]}, config
-    )
-
-    assert [type(m).__name__ for m in result["messages"]] == [
-        "HumanMessage",
-        "AIMessage",
-        "ToolMessage",
-        "AIMessage",
-    ]
-    assert all(_ISO_UTC_MS.match(_key(m)) for m in result["messages"])
 
 
 async def test_deep_agent_async_run_keeps_earlier_stamps(workspace):

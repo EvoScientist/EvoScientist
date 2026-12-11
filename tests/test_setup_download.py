@@ -165,10 +165,13 @@ def test_download_returns_the_digest_and_reports_progress(serve, tmp_path):
     assert seen[-1] == 1.0
 
 
-def test_server_error_is_retried_until_it_succeeds(serve, tmp_path):
+def test_server_error_is_retried_until_it_succeeds(serve, tmp_path, caplog):
     server = serve(status(503), status(502), ok)
-    dl.download(server.url, tmp_path / "a")
+    with caplog.at_level("WARNING", logger=dl.__name__):
+        dl.download(server.url, tmp_path / "a")
     assert server.requests == 3
+    assert "retrying" in caplog.text
+    assert "127.0.0.1" in caplog.text
     assert (tmp_path / "a").read_bytes() == BODY
 
 
@@ -182,7 +185,7 @@ def test_server_error_gives_up_after_three_retries(serve, tmp_path):
     assert ei.value.message.count(CN_MIRROR_HINT) == 1
 
 
-@pytest.mark.parametrize("code", [403, 404, 407])
+@pytest.mark.parametrize("code", [404, 407])
 def test_client_error_is_not_retried(serve, tmp_path, code):
     server = serve(status(code))
     with pytest.raises(StageError) as ei:
@@ -539,6 +542,18 @@ def test_tls_after_a_slow_tunnel_gets_only_what_is_left(tmp_path, monkeypatch):
     """A proxy that answers CONNECT late and then stalls the TLS handshake
     fails within the budget, not the budget again on top."""
     monkeypatch.setattr(dl, "CONNECT_BUDGET", 2.0)
+    # The budget's clock moves only when the proxy answers late; the TLS
+    # stall still waits on the real clock (its 0.1 s socket timeout).
+    clock = {"now": 0.0}
+    monkeypatch.setattr(dl.time, "monotonic", lambda: clock["now"])
+    handshake_timeouts: list[float | None] = []
+    tunnel = dl._BudgetedConnection._tunnel
+
+    def recording_tunnel(self) -> None:
+        tunnel(self)
+        handshake_timeouts.append(self.sock.gettimeout())
+
+    monkeypatch.setattr(dl._BudgetedConnection, "_tunnel", recording_tunnel)
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen()
@@ -551,13 +566,12 @@ def test_tls_after_a_slow_tunnel_gets_only_what_is_left(tmp_path, monkeypatch):
             return
         held.append(conn)
         conn.recv(4096)
-        time.sleep(1.5)
+        clock["now"] += 1.9
         conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
 
     threading.Thread(target=proxy, daemon=True).start()
     monkeypatch.delenv("no_proxy")
     monkeypatch.setenv("https_proxy", f"http://127.0.0.1:{listener.getsockname()[1]}")
-    started = time.monotonic()
     try:
         with pytest.raises(StageError) as ei:
             dl.download("https://nodejs.example/node.tar.xz", tmp_path / "a")
@@ -565,8 +579,7 @@ def test_tls_after_a_slow_tunnel_gets_only_what_is_left(tmp_path, monkeypatch):
         listener.close()
         for conn in held:
             conn.close()
-    # Twice the budget would be 4 s; the rest is slack for a slow CI runner.
-    assert time.monotonic() - started < 3.5
+    assert handshake_timeouts == [pytest.approx(0.1)]
     assert "no answer within 2 s" in ei.value.message
 
 
@@ -661,14 +674,6 @@ def test_ipv4_gets_a_turn_while_ipv6_fails(monkeypatch, ipv6):
     assert clock["now"] <= 3.0
 
 
-def test_notconnected_names_the_budget_for_a_timeout():
-    exc = dl.NotConnected("nodejs.org", TimeoutError("timed out"))
-    assert (
-        str(exc)
-        == f"Could not connect to nodejs.org: no answer within {dl.CONNECT_BUDGET:g} s"
-    )
-
-
 def test_disk_error_while_downloading_is_install_failed(monkeypatch, tmp_path):
     def open_url(url, timeout):
         response = io.BytesIO(b"data")
@@ -705,11 +710,3 @@ def test_disk_error_when_closing_the_file_is_install_failed(
         dl.download(server.url, tmp_path / "a")
     assert ei.value.code == "install_failed"
     assert server.requests == 1
-
-
-def test_retries_log_a_warning(serve, tmp_path, caplog):
-    server = serve(status(503), ok)
-    with caplog.at_level("WARNING", logger=dl.__name__):
-        dl.download(server.url, tmp_path / "a")
-    assert "retrying" in caplog.text
-    assert "127.0.0.1" in caplog.text

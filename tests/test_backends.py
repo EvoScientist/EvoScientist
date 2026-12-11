@@ -4618,6 +4618,68 @@ class TestResumeDeclines:
         assert resume_declines(Command(resume=resume))
 
 
+class TestBuildCombinedResume:
+    """#629: one resume for every pause of a stopped run."""
+
+    _A = "a" * 32
+
+    def test_one_answer_is_keyed_only_by_an_interrupt_id(self):
+        from EvoScientist.backends import build_combined_resume
+
+        answer = {"answers": ["red"], "status": "answered"}
+        assert build_combined_resume({self._A: answer}).resume == {self._A: answer}
+        for interrupt_id in ("default", ""):
+            assert build_combined_resume({interrupt_id: answer}).resume == answer
+
+    @pytest.mark.parametrize("stray", ["default", "A" * 32])
+    def test_several_answers_with_a_non_id_key_raise(self, stray):
+        from EvoScientist.backends import build_combined_resume
+
+        with pytest.raises(ValueError, match="non-interrupt ids"):
+            build_combined_resume({self._A: {"decisions": []}, stray: {}})
+
+    def test_no_answer_raises(self):
+        from EvoScientist.backends import build_combined_resume
+
+        with pytest.raises(ValueError, match="at least one"):
+            build_combined_resume({})
+
+    def test_langgraph_resumes_every_paused_task_in_one_run(self):
+        """The combined map answers both parallel pauses, each with its own answer."""
+        import operator
+        from typing import Annotated, TypedDict
+
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import START, StateGraph
+        from langgraph.types import interrupt
+
+        from EvoScientist.backends import build_combined_resume, is_interrupt_id
+
+        class State(TypedDict):
+            got: Annotated[list, operator.add]
+
+        def node(name):
+            return lambda state: {"got": [(name, interrupt(name))]}
+
+        builder = StateGraph(State)
+        for name in ("a", "b"):
+            builder.add_node(name, node(name))
+            builder.add_edge(START, name)
+        graph = builder.compile(checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "t"}}
+
+        paused = graph.invoke({"got": []}, config)["__interrupt__"]
+        ids = {i.value: i.id for i in paused}
+        # Real interrupt ids pass the check the builder and the gateway use.
+        assert all(map(is_interrupt_id, ids.values()))
+        final = graph.invoke(
+            build_combined_resume({ids["a"]: "for a", ids["b"]: "for b"}), config
+        )
+
+        assert sorted(final["got"]) == [("a", "for a"), ("b", "for b")]
+        assert "__interrupt__" not in final
+
+
 class TestIsHitlApproveAll:
     """The session's "approve all" grant read off configurable.hitl_approve_all."""
 
