@@ -152,10 +152,13 @@ class TestApprovalPolicyAutoDecision:
         )
         p = interaction.ApprovalPolicy(interaction.ApprovalSettings())
         assert p.auto_decision("acp:s1", self._reqs("make test")) is None
+        p.grant_session("acp:s2")
         p.settings = interaction.ApprovalSettings(dangerous_mode=True)
         assert p.auto_decision("acp:s1", self._reqs("make test")) == [
             {"type": "approve"}
         ]
+        # New settings keep the sessions' "Approve all" grants.
+        assert p.is_session_granted("acp:s2")
 
     def test_settings_reject_string_allow_list(self):
         with pytest.raises(TypeError):
