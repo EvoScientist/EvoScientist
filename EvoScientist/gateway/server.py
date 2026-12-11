@@ -1668,8 +1668,8 @@ class LangGraphServerGateway:
         """The thread's messages when the run started, from its input checkpoint.
 
         The pre-run read can be stale: a run the new one queued behind adds its
-        messages after it. ``None`` when the run has no input checkpoint (a
-        resumed run writes none) or it cannot be read (logged).
+        messages after it. ``None`` when the run has no usable input checkpoint
+        (missing, pruned, malformed, or unreadable); each case is logged.
         """
         try:
             history = await self.thread_store.client.threads.get_history(
@@ -1677,17 +1677,24 @@ class LangGraphServerGateway:
             )
         except Exception:
             logger.warning(
-                "Could not read the input checkpoint of run %s on thread %s",
+                "Could not read the input checkpoint of run %s on thread %s; "
+                "value-message processing disabled for the read-back",
                 run_id,
                 thread_id,
                 exc_info=True,
             )
             return None
-        if not history:
-            return None
-        values = history[0].get("values")
+        values = history[0].get("values") if history else None
         messages = values.get("messages") if isinstance(values, dict) else None
-        return messages if isinstance(messages, list) else []
+        if not isinstance(messages, list):
+            logger.warning(
+                "Run %s on thread %s has no usable input checkpoint; "
+                "value-message processing disabled for the read-back",
+                run_id,
+                thread_id,
+            )
+            return None
+        return messages
 
     def _notify(self, text: str) -> None:
         """One line in the turn for an attended frontend; headless ones
@@ -1846,6 +1853,7 @@ class LangGraphServerGateway:
         process_value_messages = True
         thread_ready = False
         binding: dict[str, Any] | None = None
+        new_message = not isinstance(request.message, Command)
         try:
             # Register the thread before the pre-run state read: a thread
             # whose checkpoints exist (shared checkpointer) but which is
@@ -1854,7 +1862,6 @@ class LangGraphServerGateway:
             # replaying prior turns on the next values snapshot (#490).
             await self._ensure_thread(request)
             thread_ready = True
-            new_message = not isinstance(request.message, Command)
             if new_message and await self._thread_is_busy(request.thread_id):
                 # A new message never queues behind a run: one that can still
                 # pause would take it as its answer. Give a stop that is
@@ -2223,6 +2230,7 @@ class LangGraphServerGateway:
                         end_event = event_map
             # The live connection is closed before any read-back opens another.
             recovered: list[tuple[dict[str, Any], list[GraphEvent]]] = []
+            value_messages_disabled = False
             if end_event is None:
                 # The run finished and its live envelopes stopped coming:
                 # read it back from a new connection, which replays it.
@@ -2240,15 +2248,20 @@ class LangGraphServerGateway:
                 # the thread had then is not this turn's, also in the value
                 # snapshots the read-back replays.
                 start_messages = (
-                    None
-                    if isinstance(request.message, Command)
-                    else await self._run_start_messages(request.thread_id, run_id)
+                    await self._run_start_messages(request.thread_id, run_id)
+                    if new_message
+                    else None
                 )
+                if new_message and start_messages is None:
+                    # The pre-run read can predate another run's answer: skip snapshots.
+                    processor.stop_value_messages()
+                    value_messages_disabled = True
                 if start_messages is not None:
                     processor.mark_messages_seen(start_messages)
-                # The new connection replays earlier runs first. Its
-                # events are held until the turn knows it can end with
-                # a result, so the notice is never followed by a loss.
+                # The new connection replays earlier runs first. Hold
+                # its events until the turn can end with a result or an error
+                # (including an unavailable-reply error); only the recovered-turn
+                # notice waits for a result, so it is never followed by a loss.
                 accepting_run = False
                 # Past the cap a long history makes the read-back hit the cap
                 # too: a short budget still reads back a short replay (a busy
@@ -2268,7 +2281,25 @@ class LangGraphServerGateway:
                         if _root_lifecycle_phase(event_map) in _ROOT_END_PHASES:
                             end_event = event_map
                             break
+                unshown_error = _UNSHOWN_REPLY_ERROR + (
+                    f" ({past_replay_cap})" if past_replay_cap else ""
+                )
                 if end_event is not None:
+                    if (
+                        _root_lifecycle_phase(end_event) == "completed"
+                        and value_messages_disabled
+                        and not processor.full_response
+                        and not emitted_interrupt
+                    ):
+                        # With an unusable baseline, an empty completion cannot
+                        # be distinguished from a value-only reply we had to
+                        # skip, so this path deliberately reports it as
+                        # unavailable. Release all held read-back events first so
+                        # the frontend can discard failed live text; the live
+                        # loop already marked this finished run as ended.
+                        for turn_event in released(recovered):
+                            yield turn_event
+                        raise RuntimeError(unshown_error) from stream_error
                     # A failed run ends the turn with its error, not a result.
                     if not told_late and _root_lifecycle_phase(end_event) != "failed":
                         self._notify_recovered_turn()
@@ -2291,10 +2322,6 @@ class LangGraphServerGateway:
                         f"status {finished_status}"
                         + (f" ({past_replay_cap})" if past_replay_cap else "")
                     ) from stream_error
-                # Past the cap, the cap is why the read-back fell short.
-                unshown_error = _UNSHOWN_REPLY_ERROR + (
-                    f" ({past_replay_cap})" if past_replay_cap else ""
-                )
                 # The run's last checkpoint, not the thread's latest state: a
                 # later run on the thread may already have added its own.
                 try:
@@ -2334,6 +2361,11 @@ class LangGraphServerGateway:
                         _is_interrupt_event(e) for _, held in recovered for e in held
                     )
                 ):
+                    # Release all held read-back events before the error so a
+                    # cut-short replay shows what it already recovered, and
+                    # the frontend can discard failed live text.
+                    for turn_event in released(recovered):
+                        yield turn_event
                     raise RuntimeError(
                         _LOST_LIVE_EVENTS_ERROR if emitted_interrupt else unshown_error
                     ) from stream_error
