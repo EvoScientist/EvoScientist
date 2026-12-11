@@ -179,6 +179,34 @@ async def test_history_draws_thinking_for_its_last_five_turns_only(
         assert len(_user_lines(app)) == turns
 
 
+async def test_history_window_keeps_the_thinking_of_its_first_step(
+    monkeypatch, workspace
+):
+    from EvoScientist.cli.widgets.assistant_message import AssistantMessage
+    from EvoScientist.cli.widgets.thinking_widget import ThinkingWidget
+
+    messages: list = [HumanMessage("go")]
+    messages += [
+        AIMessage(
+            content=[
+                {"type": "thinking", "thinking": f"t{i}"},
+                {"type": "text", "text": f"s{i}"},
+            ]
+        )
+        for i in range(55)
+    ]
+
+    app = await capture_app(monkeypatch, workspace, show_thinking=True)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        prepare_app(app, workspace, _gateway(messages))
+
+        await app.handle_session_resume("tid")
+        await pilot.pause()
+
+        assert len(_chat(app, ThinkingWidget)) == len(_chat(app, AssistantMessage))
+
+
 async def test_history_interrupts_a_call_whose_id_comes_back(monkeypatch, workspace):
     from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
 
