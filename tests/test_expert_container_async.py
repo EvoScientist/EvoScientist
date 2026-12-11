@@ -51,17 +51,6 @@ def _skill_info(
 
 
 class TestComposePrompt:
-    def test_returns_body_for_known_skill(self, workspace):
-        mw = ExpertSkillLoaderMiddleware(workspace)
-        with patch(
-            "EvoScientist.tools.skills_manager.list_expert_skills",
-            return_value=[_skill_info()],
-        ):
-            composed = mw._compose_prompt({"skill_name": "literature-review"})
-        # Body preserved, trailing newline guaranteed.
-        assert "You produce manuscript-quality surveys." in composed
-        assert composed.endswith("\n")
-
     def test_missing_skill_name_returns_error_cue(self, workspace):
         mw = ExpertSkillLoaderMiddleware(workspace)
         composed = mw._compose_prompt({})
@@ -132,6 +121,9 @@ class TestComposePrompt:
             return_value=[_skill_info()],
         ):
             composed = mw._compose_prompt({"skill_name": "literature-review"})
+        # Body preserved, trailing newline guaranteed.
+        assert "You produce manuscript-quality surveys." in composed
+        assert composed.endswith("\n")
         assert "## Runtime context" in composed
         assert "``skill_name``: ``literature-review``" in composed
         # Path retention is no longer a middleware responsibility.

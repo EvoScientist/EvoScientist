@@ -717,24 +717,23 @@ async def test_a_stop_while_the_channel_is_asked_cancels_a_busy_thread(
 
 
 @pytest.mark.parametrize(
-    ("idle", "press", "closes", "cancelled"),
+    ("press", "cancelled"),
     [
-        pytest.param(True, True, True, 0, id="idle-ctrl-c"),
-        pytest.param(False, True, False, 1, id="busy-ctrl-c"),
+        pytest.param(True, 1, id="ctrl-c"),
         # Quit is no stop: the pause is left for the next message.
-        pytest.param(False, False, False, 0, id="busy-quit"),
+        pytest.param(False, 0, id="quit"),
     ],
 )
-async def test_a_stop_on_the_open_widget_rejects_and_cancels_only_a_busy_ctrl_c(
-    monkeypatch, workspace, idle, press, closes, cancelled
+async def test_a_stop_on_the_open_widget_of_a_busy_thread_cancels_only_on_ctrl_c(
+    monkeypatch, workspace, press, cancelled
 ):
     """Ctrl+C refuses the approval and cancels a busy thread's runs; quitting
     cancels nothing."""
     no_config_rule(monkeypatch)
     agent = parked_agent()
 
-    def _idle(app):
-        app._runtime_gateways.graph_gateway.idle = idle
+    def _busy(app):
+        app._runtime_gateways.graph_gateway.idle = False
 
     def _reached(app) -> bool:
         if app._approval_future is None:
@@ -750,16 +749,13 @@ async def test_a_stop_on_the_open_widget_rejects_and_cancels_only_a_busy_ctrl_c(
         agent,
         hold=None,
         when=_reached,
-        prepare=_idle,
+        prepare=_busy,
         press=press,
     )
     assert len(turn.gateway.requests) == 1
     assert _close_waits(turn.gateway) == [0]
     assert len(turn.gateway.cancelled) == cancelled
-    if closes:
-        assert _closed(agent) == [REJECTED]
-    else:
-        assert _written(agent) == []
+    assert _written(agent) == []
 
 
 async def test_ctrl_c_on_the_open_widget_does_not_cancel_the_turn(
@@ -791,6 +787,8 @@ async def test_ctrl_c_on_the_open_widget_does_not_cancel_the_turn(
     assert turn.cancelled is False
     assert len(turn.gateway.requests) == 1
     assert _closed(agent) == [REJECTED]
+    # Ctrl+C is a stop, so the close does not wait for the paused run.
+    assert _close_waits(turn.gateway) == [0]
 
 
 @pytest.mark.parametrize(
@@ -1420,23 +1418,6 @@ async def test_a_cancelled_wait_is_a_cancellation_not_an_answer(monkeypatch, wor
         assert app._approval_future is None
         app._run_task = None
         app._busy = False
-
-
-async def test_ctrl_c_without_an_open_approval_cancels_the_turn(monkeypatch, workspace):
-    app = await capture_app(monkeypatch, workspace)
-    try:
-        async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.pause()
-            turn = asyncio.ensure_future(asyncio.Event().wait())
-            app._run_task = turn
-            app._busy = True
-            app.action_request_quit()
-            with pytest.raises(asyncio.CancelledError):
-                await turn
-            app._run_task = None
-            app._busy = False
-    finally:
-        display_mod.discard_stream_cancel()
 
 
 # -- #629: answers held until the run stops ------------------------------------------

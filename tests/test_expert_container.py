@@ -8,7 +8,6 @@ from unittest.mock import patch
 
 from EvoScientist.paths import Workspace
 from EvoScientist.subagents.expert_container import (
-    _compose_system_prompt,
     build_expert_subagent_spec,
     build_expert_subagent_specs,
     expert_prompt_body,
@@ -138,17 +137,6 @@ class TestExpertPromptBody:
             type="expert",
         )
         assert expert_prompt_body(info) == ""
-
-
-# =============================================================================
-# _compose_system_prompt
-# =============================================================================
-
-
-class TestComposeSystemPrompt:
-    def test_passes_body_through(self):
-        prompt = _compose_system_prompt("Do the thing.\n")
-        assert prompt.rstrip() == "Do the thing."
 
 
 # =============================================================================

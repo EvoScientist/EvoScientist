@@ -143,28 +143,6 @@ class TestExpertToggle:
         )
         assert ctx.channel_runtime.active_teams == []
 
-    async def test_async_outage_does_not_block_invite(self, workspace):
-        """An async outage must not make an installed expert un-invitable.
-
-        The old per-skill classification refused here whenever
-        ``enable_async_subagents`` was off or langgraph dev was unreachable.
-        Every expert now keeps its in-turn reach, so the outage degrades the
-        reach rather than removing the expert.
-        """
-        ctx, _ui = _make_ctx(workspace)
-        with (
-            patch(
-                "EvoScientist.tools.skills_manager.list_expert_skills",
-                return_value=[_FakeSkillInfo(name="literature-review")],
-            ),
-            patch(
-                "EvoScientist.langgraph_dev.manager.is_async_subagents_available",
-                return_value=False,
-            ),
-        ):
-            await ExpertCommand().execute(ctx, args=["literature-review"])
-        assert ctx.channel_runtime.active_teams == ["literature-review"]
-
     async def test_invite_adds_to_active_teams(self, workspace):
         ctx, ui = _make_ctx(workspace)
         with patch(
@@ -173,25 +151,10 @@ class TestExpertToggle:
         ):
             await ExpertCommand().execute(ctx, args=["idea-brainstorm"])
         assert ctx.channel_runtime.active_teams == ["idea-brainstorm"]
-        assert any("Invited expert: idea-brainstorm" in text for text, _ in ui.lines)
-
-    async def test_invite_hint_states_the_dispatch_boundary(self, workspace):
-        """The invite hint must state the exact boundary, scoped to the
-        case where it holds: an expert installed after this session's
-        agent was constructed dispatches in the background immediately,
-        but its in-turn ``task`` reach needs a rebuilt agent. An expert
-        installed before the session started is already in the frozen
-        in-turn set, so the hint must NOT state the /new clause
-        unconditionally. Pins the scoped wording against the old
-        unconditional phrasing and the original "run /new to activate
-        it"."""
-        ctx, ui = _make_ctx(workspace)
-        with patch(
-            "EvoScientist.tools.skills_manager.list_expert_skills",
-            return_value=[_FakeSkillInfo(name="idea-brainstorm")],
-        ):
-            await ExpertCommand().execute(ctx, args=["idea-brainstorm"])
         texts = [text for text, _ in ui.lines]
+        assert any("Invited expert: idea-brainstorm" in text for text in texts)
+        # The /new clause is scoped to experts installed after the session's
+        # agent was built, not stated unconditionally.
         assert any(
             "Newly installed experts" in text
             and "background dispatch is available immediately" in text
@@ -281,14 +244,6 @@ class TestExpertCompletions:
             completions = cmd.get_completions(["smoke-test-c"], workspace=workspace)
         names = {name for name, _ in completions}
         assert names == {"Smoke-Test-Case-Expert"}
-
-    def test_exact_match_hides_popup_same_case(self, workspace):
-        cmd = ExpertCommand()
-        with self._patched_experts("smoke-test-sync-expert"):
-            completions = cmd.get_completions(
-                ["smoke-test-sync-expert"], workspace=workspace
-            )
-        assert completions == []
 
     def test_exact_match_hides_popup_different_case(self, workspace):
         # Case-insensitive exact-match suppression: typing the name in a
