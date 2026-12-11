@@ -2701,41 +2701,29 @@ async def test_read_back_without_input_checkpoint_still_shows_streamed_answer(
     assert events[-1]["response"] == "Hello world"
 
 
-async def test_completed_read_back_with_input_checkpoint_keeps_empty_response(
-    quiet_poll,
-):
-    """A reliable baseline leaves value messages enabled, so a run that
-    produced no text can still complete with an empty response."""
+@pytest.mark.parametrize(
+    "input_checkpoint",
+    [{"values": _EARLIER_STATE}, None],
+    ids=["usable-baseline", "no-baseline"],
+)
+async def test_completed_read_back_without_text(input_checkpoint, quiet_poll):
+    """With a usable baseline a run that produced no text completes with an
+    empty response. Without one, an empty completion cannot be told apart
+    from a skipped value-only reply, so it is reported as unavailable."""
     run = [
         _lifecycle("run-1", "running"),
         _lifecycle("run-1", "completed"),
     ]
     stream = FakeLangGraphThreadStream(THREAD_ID, events=run, live_limit=0)
     gateway, threads = _gateway(stream, values=_EARLIER_STATE)
-    _start_after_another_run(
-        stream, threads, input_checkpoint={"values": _EARLIER_STATE}
-    )
+    _start_after_another_run(stream, threads, input_checkpoint=input_checkpoint)
 
-    events = await _turn(gateway, "hi")
-
-    assert events[-1] == {"type": "done", "content": "", "response": ""}
-
-
-async def test_completed_read_back_without_input_checkpoint_reports_empty_as_unavailable(
-    quiet_poll,
-):
-    """Without a usable baseline, an empty completion is deliberately reported
-    as unavailable because it cannot be distinguished from a skipped reply."""
-    run = [
-        _lifecycle("run-1", "running"),
-        _lifecycle("run-1", "completed"),
-    ]
-    stream = FakeLangGraphThreadStream(THREAD_ID, events=run, live_limit=0)
-    gateway, threads = _gateway(stream, values=_EARLIER_STATE)
-    _start_after_another_run(stream, threads, input_checkpoint=None)
-
-    with pytest.raises(RuntimeError, match=_UNSHOWN):
-        await _turn(gateway, "hi")
+    if input_checkpoint is None:
+        with pytest.raises(RuntimeError, match=_UNSHOWN):
+            await _turn(gateway, "hi")
+    else:
+        events = await _turn(gateway, "hi")
+        assert events[-1] == {"type": "done", "content": "", "response": ""}
 
 
 @pytest.mark.parametrize(
