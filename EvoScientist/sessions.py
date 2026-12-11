@@ -1675,8 +1675,8 @@ async def _restore_webui_threads_to_global_store(
             # ghost-removal pass below must still run: every UUID entry the
             # .pckl registry loaded is then stale by definition.
             if await _table_exists(conn, "checkpoints"):
-                # UUID regex: 8-4-4-4-12 hex groups. assistant_id/graph_id
-                # are needed by the WebUI's POST /threads/search filters.
+                # UUID regex: 8-4-4-4-12 hex groups. The WebUI's POST
+                # /threads/search filters on graph_id and the folders.
                 # Every metadata field is MAX-aggregated: an interop thread
                 # mixes CLI rows (no assistant_id/graph_id) with WebUI rows,
                 # and a bare column under GROUP BY would let SQLite pick an
