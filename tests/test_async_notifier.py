@@ -19,35 +19,6 @@ from EvoScientist.gateway import GraphTarget, LocalGraphGateway
 from tests.fakes.common import FakeGraphGateway
 
 
-def test_notification_dataclass_fields():
-    n = async_notifier.AsyncTaskNotification(
-        task_id="tid-1",
-        agent_name="writing-agent",
-        status="success",
-        received_at="2026-05-06T12:00:00Z",
-    )
-    assert n.task_id == "tid-1"
-    assert n.status == "success"
-
-
-def test_notification_queue_is_module_level_fifo():
-    n1 = async_notifier.AsyncTaskNotification("a", "x", "success", "")
-    n2 = async_notifier.AsyncTaskNotification("b", "x", "success", "")
-    async_notifier._notification_queue.put(n1)
-    async_notifier._notification_queue.put(n2)
-    assert async_notifier._notification_queue.get_nowait().task_id == "a"
-    assert async_notifier._notification_queue.get_nowait().task_id == "b"
-
-
-def _drain_queue(q):
-    items = []
-    while True:
-        try:
-            items.append(q.get_nowait())
-        except queue.Empty:
-            return items
-
-
 async def test_read_async_tasks_from_gateway_reads_state_values():
     gateway = FakeGraphGateway(
         state_values={
@@ -265,29 +236,7 @@ def test_dedup_skips_tasks_already_checked_after_terminal():
         ),  # not in map → keep
     ]
     survivors = dedup_notifications(notifs, async_tasks)
-    assert {n.task_id for n in survivors} == {"b", "d"}
-
-
-def test_format_batch_message_single_notification():
-    """format_batch_message produces compact JSON for a single notification."""
-    notifs = [
-        async_notifier.AsyncTaskNotification(
-            task_id="tid-1",
-            agent_name="writing-agent",
-            status="success",
-            received_at="2026-05-07T12:00:00Z",
-            prompt="Done writing.",
-        )
-    ]
-    msg = format_batch_message(notifs)
-    assert msg.startswith("[Async tasks update]")
-    # The task line is valid JSON with the expected fields.
-    task_line = msg.splitlines()[1]
-    obj = json.loads(task_line)
-    assert obj["agent"] == "writing-agent"
-    assert obj["task_id"] == "tid-1"
-    assert obj["status"] == "success"
-    assert async_notifier.UNTRACKED_HINT not in msg
+    assert [n.task_id for n in survivors] == ["b", "d"]
 
 
 def test_format_batch_message_multiple():
@@ -326,6 +275,7 @@ def test_format_batch_message_multiple():
         "task_id": "t2",
     }
     assert "check_async_task" in msg.lower()  # hint to LLM
+    assert async_notifier.UNTRACKED_HINT not in msg
 
 
 def _untracked(task_id="proc-1", pid=4242):
@@ -417,16 +367,6 @@ def test_format_batch_message_unknown_kind_uses_fallback_hint():
     assert "via  " not in msg  # no empty " or ".join(hints)
 
 
-def test_dedup_preserves_order():
-    """dedup_notifications preserves the original order of notifications."""
-    notifs = [
-        async_notifier.AsyncTaskNotification("a", "x", "success", "", ""),
-        async_notifier.AsyncTaskNotification("b", "x", "success", "", ""),
-    ]
-    survivors = dedup_notifications(notifs, async_tasks={})
-    assert [n.task_id for n in survivors] == ["a", "b"]
-
-
 # ============================================================================
 # Tests for consume_notifications (integration path)
 # ============================================================================
@@ -443,7 +383,7 @@ async def test_consume_notifications_calls_runner_with_batched_message():
 
     captured: dict = {}
 
-    async def fake_runner(text: str, notifs: list) -> None:
+    async def fake_runner(text: str, notifs: list, **_) -> None:
         captured["text"] = text
         captured["notifs"] = notifs
 
@@ -461,7 +401,7 @@ async def test_consume_notifications_no_op_when_queue_empty():
 
     called = False
 
-    async def fake_runner(text: str, notifs: list):
+    async def fake_runner(text: str, notifs: list, **_):
         nonlocal called
         called = True
 
@@ -472,86 +412,279 @@ async def test_consume_notifications_no_op_when_queue_empty():
     assert called is False
 
 
-# ============================================================================
-# Tests for TUI consumer reentry guard (_notification_consuming flag)
-# Exercises Fix 2: the flag prevents two overlapping consume coroutines from
-# both eventually calling _inject_notification_tui (and thus _run_turn).
-# ============================================================================
+def _queue_exit(tid: str) -> None:
+    async_notifier.enqueue_bg_process_notification(
+        task_id="p1", agent_name="demo", status="success", origin_cli_thread_id=tid
+    )
 
 
-async def test_notification_consuming_flag_prevents_reentry():
-    """The _notification_consuming guard prevents two overlapping consumers.
+@pytest.mark.parametrize(
+    "status", ["success", "error", "interrupted", "running", "untracked"]
+)
+def test_serve_drops_or_marks_a_queued_exit(monkeypatch, status):
+    """A recorded exit drops the queued notice; any other record is marked."""
+    from EvoScientist.cli.commands import _serve_drain_notifications
+    from EvoScientist.gateway import RuntimeGateways
+    from EvoScientist.runtime import AsyncRuntime
+    from tests.fakes.serve import runtime_state
 
-    Verifies the flag contract used by _consume_notifications_tui:
-    - The flag is checked before scheduling a new consumer.
-    - The flag is cleared in a try/finally so exceptions don't freeze it.
+    gateway = FakeGraphGateway(
+        state_values={"bg_processes": {"p1": {"status": status}}}
+    )
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    _queue_exit("tid")
+    with AsyncRuntime(thread_name="test-notifier-dedup") as runtime:
+        state = runtime_state(
+            runtime_gateways=RuntimeGateways(
+                thread_store=gateway.thread_store, graph_gateway=gateway
+            ),
+            async_runtime=runtime,
+        )
+        state.agent = None  # The server executes this thread's graph.
+        _serve_drain_notifications(runtime_state=state, model=None, show_thinking=False)
 
-    We model the guard using a dict (avoids nonlocal-in-nested-scope issues)
-    and run three scenarios sequentially:
-    1. Normal: flag cleared after first consume finishes → second can run.
-    2. Blocked: flag pre-set to True → guarded_consume bails out immediately.
-    3. Exception path: runner raises → flag is still cleared by finally.
-    """
-    from EvoScientist.cli import async_notifier as an
+    if status in {"running", "untracked"}:
+        assert gateway.requests[0].bg_processes == {"p1": {"status": "success"}}
+    else:
+        assert gateway.requests == []
+    assert gateway.updated_states == []
 
-    state = {"inject_count": 0, "consuming": False}
 
-    async def counting_runner(text: str, notifs: list) -> None:
-        state["inject_count"] += 1
+def _serve_drain(gateway) -> None:
+    from EvoScientist.cli.commands import _serve_drain_notifications
+    from EvoScientist.gateway import RuntimeGateways
+    from EvoScientist.runtime import AsyncRuntime
+    from tests.fakes.serve import runtime_state
 
-    async def fake_state_reader() -> dict:
-        return {}
+    with AsyncRuntime(thread_name="test-notifier-busy") as runtime:
+        state = runtime_state(
+            runtime_gateways=RuntimeGateways(
+                thread_store=gateway.thread_store, graph_gateway=gateway
+            ),
+            async_runtime=runtime,
+        )
+        state.agent = None
+        _serve_drain_notifications(runtime_state=state, model=None, show_thinking=False)
 
-    async def guarded_consume(notif):
-        """Mirror the TUI pattern: check flag, set it, run with try/finally."""
-        if state["consuming"]:
-            return  # blocked
-        state["consuming"] = True
-        try:
-            an._notification_queue.put(notif)
-            await an.consume_notifications(counting_runner, fake_state_reader)
-        finally:
-            state["consuming"] = False
 
-    n1 = an.AsyncTaskNotification("g1", "writing-agent", "success", "", "")
-    n2 = an.AsyncTaskNotification("g2", "data-agent", "success", "", "")
+@pytest.mark.parametrize("refused", [False, True], ids=["busy", "refused"])
+def test_serve_keeps_notifications_while_the_thread_is_busy(monkeypatch, refused):
+    """A busy thread would refuse the turn: skipped up front, or refused
+    between the check and the run's start."""
+    from EvoScientist.gateway import ThreadBusyError
 
-    # Scenario 1: normal flow — flag cleared, second consumer runs fine.
-    await guarded_consume(n1)
-    assert state["inject_count"] == 1
-    assert state["consuming"] is False  # finally ran
+    def refuse(request):
+        async def events():
+            raise ThreadBusyError("busy")
+            yield  # pragma: no cover
 
-    state["inject_count"] = 0
-    await guarded_consume(n2)
-    assert state["inject_count"] == 1
-    assert state["consuming"] is False
+        return events()
 
-    # Scenario 2: flag pre-set (first consumer in-flight) → second bails.
-    state["inject_count"] = 0
-    state["consuming"] = True  # simulate first consumer running
-    an._notification_queue.put(n1)
-    await guarded_consume(n1)  # should be blocked immediately
-    assert state["inject_count"] == 0  # runner never called
-    state["consuming"] = False  # cleanup
+    gateway = FakeGraphGateway(
+        stream=refuse if refused else None,
+        state_values={"bg_processes": {"p1": {"status": "running"}}},
+    )
+    gateway.idle = refused
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    _queue_exit("tid")
 
-    # Scenario 3: exception in runner → flag still cleared by finally.
-    async def raising_runner(text: str, notifs: list) -> None:
-        raise RuntimeError("boom")
+    _serve_drain(gateway)
 
-    async def guarded_consume_raising(notif):
-        if state["consuming"]:
-            return
-        state["consuming"] = True
-        try:
-            an._notification_queue.put(notif)
-            await an.consume_notifications(raising_runner, fake_state_reader)
-        except RuntimeError:
-            pass
-        finally:
-            state["consuming"] = False
+    assert len(gateway.requests) == (1 if refused else 0)
+    assert async_notifier.has_pending_notifications("tid")
+    drain_notifications()
 
-    await guarded_consume_raising(n2)
-    assert state["consuming"] is False  # cleared despite exception
+
+@pytest.mark.parametrize("record_status", ["running", "untracked", None, "offline"])
+@pytest.mark.parametrize("status", ["success", "error", "interrupted", "untracked"])
+async def test_consumer_carries_only_terminal_process_marks(
+    monkeypatch, record_status, status
+):
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    record = {"status": record_status, "returncode": None, "pid": 42}
+    known = record_status in {"running", "untracked"}
+    read = AsyncMock(return_value={"proc-1": record} if known else None)
+    if record_status == "offline":
+        read.side_effect = RuntimeError("offline")
+    notice = async_notifier.AsyncTaskNotification(
+        "proc-1", "demo", status, "", kind="bg-process"
+    )
+    task = async_notifier.AsyncTaskNotification("task-1", "writer", "success", "")
+    for n in (notice, task):
+        async_notifier.enqueue_task_notification(n)
+    runner = AsyncMock()
+    await async_notifier.consume_notifications(
+        runner,
+        AsyncMock(return_value={}),
+        read_bg_processes_state=read,
+    )
+    sent = [notice, task]
+    assert runner.await_args.args == (format_batch_message(sent), sent)
+    marked = known and status != "untracked"
+    expected = {"proc-1": {**record, "status": status}} if marked else None
+    assert runner.await_args.kwargs == {"bg_processes": expected}
+    assert record["status"] == record_status  # No write before the turn.
+
+
+@pytest.mark.parametrize("delivery", ["commit", "fail", "checked"])
+async def test_exit_notice_checkpoint_survives_a_fresh_reader(
+    monkeypatch, tmp_path, delivery
+):
+    from contextlib import nullcontext
+
+    from langchain.agents import create_agent
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from EvoScientist import background
+    from EvoScientist.middleware.background import BackgroundExecutionMiddleware
+    from EvoScientist.stream.events import build_agent_stream_input
+    from tests.fakes.goal import Scripted
+
+    class Saver(InMemorySaver):
+        reject = False
+
+        async def aput(self, *args, **kwargs):
+            if self.reject:
+                raise RuntimeError("checkpoint unavailable")
+            return await super().aput(*args, **kwargs)
+
+    saver = Saver()
+    agent = create_agent(
+        model=Scripted(),
+        middleware=[BackgroundExecutionMiddleware(work_dir=tmp_path, skills_dir=None)],
+        checkpointer=saver,
+    )
+    config = {"configurable": {"thread_id": "legacy"}}
+    # A record without origin_thread_id, as older threads hold.
+    records = _bg_running_registry()["bg_processes"]
+    records["proc-1"].pop("origin_thread_id")
+    await agent.ainvoke({"messages": [], "bg_processes": records}, config)
+    gateway = LocalGraphGateway()
+    target = GraphTarget(local_graph=agent)
+    monkeypatch.setattr(background, "poll_status", lambda _: "success")
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    await async_notifier.enqueue_bg_process_completions_from_state(
+        gateway, target, "legacy"
+    )
+
+    async def deliver(text, notifs, **kwargs):
+        assert (await agent.aget_state(config)).values["bg_processes"] == records
+        if delivery == "checked":
+            # check_process lands after the consumer's read, before its input.
+            checked = {**records["proc-1"], "status": "success", "returncode": 0}
+            await agent.aupdate_state(config, {"bg_processes": {"proc-1": checked}})
+        run_input = await build_agent_stream_input(text, **kwargs)
+        saver.reject = delivery == "fail"
+        await agent.ainvoke(run_input, config)
+
+    failure = pytest.raises(RuntimeError, match="checkpoint unavailable")
+    with failure if delivery == "fail" else nullcontext():
+        await async_notifier.consume_notifications(
+            deliver,
+            AsyncMock(return_value={}),
+            current_thread_id="legacy",
+            read_bg_processes_state=lambda: (
+                async_notifier.read_bg_processes_from_gateway(gateway, target, "legacy")
+            ),
+        )
+    saver.reject = False
+    state = (await agent.aget_state(config)).values
+    committed = delivery in {"commit", "checked"}
+    assert state["bg_processes"]["proc-1"]["status"] == (
+        "success" if committed else "running"
+    )
+    assert any(m.type == "human" for m in state["messages"]) == committed
+    if delivery == "checked":
+        assert state["bg_processes"]["proc-1"]["returncode"] == 0
+    if delivery == "commit":
+        async for snapshot in agent.aget_state_history(config):
+            record = snapshot.values.get("bg_processes", {}).get("proc-1", {})
+            notice = any(m.type == "human" for m in snapshot.values.get("messages", []))
+            assert notice == (record.get("status") == "success")
+    _reset_notifier_state(async_notifier)
+    background._PROCESSES.clear()  # Neither module remembers, as after a restart.
+    await async_notifier.enqueue_bg_process_completions_from_state(
+        gateway, target, "legacy"
+    )
+    assert len(drain_notifications("legacy")) == (0 if committed else 1)
+
+
+@pytest.mark.parametrize("status", ["success", "running"])
+async def test_tui_notification_turn_carries_the_mark(monkeypatch, workspace, status):
+    from tests.fakes.tui import capture_app, prepare_app
+
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    app = await capture_app(monkeypatch, workspace)
+    gateway = FakeGraphGateway(
+        state_values={"bg_processes": {"p1": {"status": status}}}
+    )
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        prepare_app(app, workspace, gateway)
+        _queue_exit(app._conversation_tid)
+        await app._consume_notifications_tui()
+        if status == "running":
+            await app._run_task
+    if status == "running":
+        [request] = gateway.requests
+        assert request.bg_processes == {"p1": {"status": "success"}}
+    else:
+        assert gateway.requests == []
+    assert gateway.updated_states == []
+
+
+def test_rich_notification_turn_carries_the_mark(monkeypatch, workspace):
+    import asyncio
+    from contextlib import asynccontextmanager, nullcontext
+
+    from EvoScientist.cli import interactive
+    from EvoScientist.config import EvoScientistConfig
+    from EvoScientist.gateway import RuntimeGateways
+    from EvoScientist.paths import SessionDirs
+
+    gateway = FakeGraphGateway(
+        state_values={"bg_processes": {"p1": {"status": "running"}}},
+        generated_thread_ids=["tid"],
+    )
+
+    @asynccontextmanager
+    async def checkpointer():
+        yield None
+
+    async def prompt(*args, **kwargs):
+        # The real queue poll delivers the notice while the prompt waits.
+        for _ in range(250):
+            if gateway.requests:
+                break
+            await asyncio.sleep(0.02)
+        raise EOFError
+
+    monkeypatch.setattr(
+        interactive, "PromptSession", lambda **kw: SimpleNamespace(prompt_async=prompt)
+    )
+    monkeypatch.setattr(interactive, "patch_stdout", lambda **_kw: nullcontext())
+    monkeypatch.setattr(interactive, "get_checkpointer", checkpointer)
+    monkeypatch.setattr(interactive, "_load_agent", lambda **kw: object())
+    monkeypatch.setattr(
+        interactive,
+        "create_runtime_gateways_for_config",
+        lambda *a, **kw: RuntimeGateways(
+            graph_gateway=gateway, thread_store=gateway.thread_store
+        ),
+    )
+    monkeypatch.setattr(
+        "EvoScientist.update_check.is_update_available", lambda: (False, None)
+    )
+    monkeypatch.setattr(
+        "EvoScientist.cli.status_bar._get_default_chat_model",
+        lambda: SimpleNamespace(model_name="test"),
+    )
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    _queue_exit("tid")
+    interactive.cmd_interactive(
+        dirs=SessionDirs(workspace), config=EvoScientistConfig()
+    )
+    assert gateway.requests[0].bg_processes == {"p1": {"status": "success"}}
 
 
 # ============================================================================
@@ -598,34 +731,6 @@ def _clean_async_notifier_state():
     _reset_notifier_state(async_notifier)
 
 
-async def test_consume_only_drains_matching_thread():
-    """Notifications tagged with origin_cli_thread_id only drain when the
-    consumer is invoked with the matching current_thread_id."""
-    from EvoScientist.cli import async_notifier as an
-
-    n_a = an.AsyncTaskNotification(
-        "tA", "writing-agent", "success", "", "", origin_cli_thread_id="threadA"
-    )
-    n_b = an.AsyncTaskNotification(
-        "tB", "writing-agent", "success", "", "", origin_cli_thread_id="threadB"
-    )
-    an._enqueue(n_a)
-    an._enqueue(n_b)
-
-    captured: dict = {"runs": []}
-
-    async def runner(text: str, notifs: list) -> None:
-        captured["runs"].append([n.task_id for n in notifs])
-
-    async def state_reader() -> dict:
-        return {}
-
-    await an.consume_notifications(runner, state_reader, current_thread_id="threadA")
-    assert captured["runs"] == [["tA"]]
-    # B's notification should still be queued
-    assert an.has_pending_notifications("threadB")
-
-
 async def test_unrouted_notifications_drain_on_any_thread():
     """Notifications without origin_cli_thread_id (legacy / direct put) drain
     regardless of the current_thread_id arg."""
@@ -637,7 +742,7 @@ async def test_unrouted_notifications_drain_on_any_thread():
 
     captured: dict = {}
 
-    async def runner(text: str, notifs: list) -> None:
+    async def runner(text: str, notifs: list, **_) -> None:
         captured["notifs"] = notifs
 
     async def state_reader() -> dict:
@@ -654,26 +759,31 @@ async def test_thread_switch_drains_pending():
 
     an._enqueue(
         an.AsyncTaskNotification(
+            "tA", "writing-agent", "success", "", "", origin_cli_thread_id="threadA"
+        )
+    )
+    an._enqueue(
+        an.AsyncTaskNotification(
             "tB", "writing-agent", "success", "", "", origin_cli_thread_id="threadB"
         )
     )
 
     captured: dict = {"runs": []}
 
-    async def runner(text: str, notifs: list) -> None:
+    async def runner(text: str, notifs: list, **_) -> None:
         captured["runs"].append([n.task_id for n in notifs])
 
     async def state_reader() -> dict:
         return {}
 
-    # First consume in thread A → no drain, B's notif still queued
+    # First consume in thread A → only A's notif drains, B's still queued
     await an.consume_notifications(runner, state_reader, current_thread_id="threadA")
-    assert captured["runs"] == []
+    assert captured["runs"] == [["tA"]]
     assert an.has_pending_notifications("threadB")
 
     # Now switch to thread B → drains
     await an.consume_notifications(runner, state_reader, current_thread_id="threadB")
-    assert captured["runs"] == [["tB"]]
+    assert captured["runs"] == [["tA"], ["tB"]]
 
 
 def test_has_pending_notifications_respects_routing():
@@ -727,7 +837,7 @@ async def test_consume_notifications_propagates_inject_exception():
         an.AsyncTaskNotification("tX", "writing-agent", "success", "", "")
     )
 
-    async def boom_runner(text: str, notifs: list) -> None:
+    async def boom_runner(text: str, notifs: list, **_) -> None:
         raise RuntimeError("kaboom")
 
     async def state_reader() -> dict:
@@ -735,15 +845,6 @@ async def test_consume_notifications_propagates_inject_exception():
 
     with pytest.raises(RuntimeError, match="kaboom"):
         await an.consume_notifications(boom_runner, state_reader)
-
-
-def _drain_one_queue_helper(q):
-    items = []
-    while True:
-        try:
-            items.append(q.get_nowait())
-        except queue.Empty:
-            return items
 
 
 # ============================================================================
@@ -1934,3 +2035,84 @@ async def test_bg_reader_reserves_process_id_across_concurrent_polls():
 
     assert len(drain_notifications("cli-tid")) == 1
     assert async_notifier._bg_reader_in_flight == set()
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["busy", "refused"])
+def test_rich_keeps_notifications_while_the_thread_is_busy(
+    monkeypatch, workspace, refused
+):
+    import asyncio
+    from contextlib import asynccontextmanager, nullcontext
+
+    from EvoScientist.cli import interactive
+    from EvoScientist.config import EvoScientistConfig
+    from EvoScientist.gateway import RuntimeGateways, ThreadBusyError
+    from EvoScientist.paths import SessionDirs
+
+    refusals: list[object] = []
+
+    def stream(request):
+        async def events():
+            if refused and not refusals:
+                refusals.append(request)
+                raise ThreadBusyError("busy")
+            yield {"type": "done", "content": "ok", "response": "ok"}
+
+        return events()
+
+    gateway = FakeGraphGateway(
+        stream=stream,
+        state_values={"bg_processes": {"p1": {"status": "running"}}},
+        generated_thread_ids=["tid"],
+    )
+    gateway.idle = refused
+    sent_while_busy: list[int] = []
+
+    @asynccontextmanager
+    async def checkpointer():
+        yield None
+
+    async def prompt(*args, **kwargs):
+        # The real queue poll reaches the notice while the prompt waits.
+        for _ in range(250):
+            if refusals if refused else len(gateway.idle_waits) >= 2:
+                break
+            await asyncio.sleep(0.02)
+        sent_while_busy.append(len(gateway.requests))
+        gateway.idle = True
+        for _ in range(250):
+            if len(gateway.requests) >= (2 if refused else 1):
+                break
+            await asyncio.sleep(0.02)
+        raise EOFError
+
+    monkeypatch.setattr(
+        interactive, "PromptSession", lambda **kw: SimpleNamespace(prompt_async=prompt)
+    )
+    monkeypatch.setattr(interactive, "patch_stdout", lambda **_kw: nullcontext())
+    monkeypatch.setattr(interactive, "get_checkpointer", checkpointer)
+    monkeypatch.setattr(interactive, "_load_agent", lambda **kw: object())
+    monkeypatch.setattr(
+        interactive,
+        "create_runtime_gateways_for_config",
+        lambda *a, **kw: RuntimeGateways(
+            graph_gateway=gateway, thread_store=gateway.thread_store
+        ),
+    )
+    monkeypatch.setattr(
+        "EvoScientist.update_check.is_update_available", lambda: (False, None)
+    )
+    monkeypatch.setattr(
+        "EvoScientist.cli.status_bar._get_default_chat_model",
+        lambda: SimpleNamespace(model_name="test"),
+    )
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    _queue_exit("tid")
+    interactive.cmd_interactive(
+        dirs=SessionDirs(workspace), config=EvoScientistConfig()
+    )
+    if not refused:
+        assert sent_while_busy == [0]
+    # Kept, then delivered once the thread is idle (a refused turn: sent again).
+    assert len(gateway.requests) == (2 if refused else 1)
+    drain_notifications()

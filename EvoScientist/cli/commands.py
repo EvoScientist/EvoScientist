@@ -28,7 +28,9 @@ from ..commands.base import (
 from ..gateway import (
     GraphGateway,
     GraphTarget,
+    PauseNotClosedError,
     RunRequest,
+    ThreadBusyError,
 )
 from ..llm.context_window import DEFAULT_CONTEXT_WINDOW_FALLBACK, resolve_context_window
 from ..paths import (
@@ -313,6 +315,15 @@ def _offer_server_start() -> None:
     record = manager.read_record(older=True)
     if record is not None or manager.is_langgraph_dev_running(port=port, host=host):
         if manager.is_lasting(record):
+            recorded_fp = record.fields.get("config_fingerprint")
+            if (
+                not record.older
+                and record.port == port
+                and isinstance(recorded_fp, str)
+                and recorded_fp == manager._server_config_fingerprint(config)
+            ):
+                # Nothing the server reads changed: no restart needed.
+                return
             # ``EvoSci server start`` registers ``default_workdir``.
             start_again = (
                 "then [bold]EvoSci server start[/bold]"
@@ -322,8 +333,8 @@ def _offer_server_start() -> None:
             console.print(
                 "[dim]The background agent server runs with your previous "
                 "settings; to apply the new ones, restart it: [bold]EvoSci "
-                f"server stop[/bold], {start_again} (this ends its running "
-                "background work).[/dim]"
+                f"server stop[/bold], {start_again} (its background jobs end, "
+                "and a run in progress runs again at the next start).[/dim]"
             )
         else:
             console.print(
@@ -2079,6 +2090,10 @@ def _serve_process_message(
                 gateway=runtime_gateways.graph_gateway,
                 runtime=runtime_state.async_runtime,
             )
+        except (ThreadBusyError, PauseNotClosedError) as e:
+            # An expected refusal, not a failure: the chat gets its wording
+            # (the console already shows the server's error event).
+            response = str(e)
         except Exception as e:
             response = f"Error: {e}"
             console.print(f"[red]Serve error: {e}[/red]")
@@ -2111,30 +2126,56 @@ def _serve_drain_notifications(
 
     from .tui_runtime import run_streaming
 
-    def _run_notification_message(text: str, notifs: list) -> None:
+    def _run_notification_message(
+        text: str, notifs: list, *, bg_processes: dict[str, dict] | None = None
+    ) -> None:
         """Synchronous wrapper: run the agent on the synthetic notification text."""
-        # Render the per-task visual frame (matches CLI/TUI aesthetic).
-        from EvoScientist.cli.async_notifier import format_notification_lines
+        from EvoScientist.cli.async_notifier import (
+            enqueue_task_notification,
+            format_notification_lines,
+        )
 
-        for line_text, line_style in format_notification_lines(notifs):
-            console.print(line_text, style=line_style, markup=False)
         # Use the current folders from runtime_state (updated by /resume's
         # session-rebind callback).
         tid = runtime_state.thread_id
+        gateway = runtime_state.runtime_gateways.graph_gateway
+
+        def requeue() -> None:
+            for notification in notifs:
+                enqueue_task_notification(notification)
+
+        async def _idle() -> bool:
+            return await gateway.wait_until_idle(
+                GraphTarget(**runtime_state.dirs.metadata()), tid, timeout=0
+            )
+
+        # A thread still busy with an earlier run would refuse the turn:
+        # keep the notifications for a later poll.
+        if not runtime_state.async_runtime.run_sync(_idle):
+            requeue()
+            return
+        # Render the per-task visual frame (matches CLI/TUI aesthetic).
+        for line_text, line_style in format_notification_lines(notifs):
+            console.print(line_text, style=line_style, markup=False)
         meta = _serve_turn_metadata(runtime_state.dirs, model, tid, channel_runtime)
         try:
             response = run_streaming(
                 ui_backend="cli",
                 agent=runtime_state.agent,
                 message=text,
+                bg_processes=bg_processes,
                 thread_id=tid,
                 show_thinking=show_thinking,
                 interactive=True,
                 metadata=meta,
                 configurable_extra=active_teams_configurable_extra(channel_runtime),
-                gateway=runtime_state.runtime_gateways.graph_gateway,
+                gateway=gateway,
                 runtime=runtime_state.async_runtime,
             )
+        except ThreadBusyError:
+            # The thread turned busy after the check.
+            requeue()
+            return
         except Exception as exc:
             _serve_logger.warning("Notification agent turn failed: %s", exc)
             return
@@ -2148,8 +2189,12 @@ def _serve_drain_notifications(
                     f"{origin.sender or origin.chat_id}[/dim]"
                 )
 
-    async def _run_notification_message_async(text: str, notifs: list) -> None:
-        await _aio.to_thread(_run_notification_message, text, notifs)
+    async def _run_notification_message_async(
+        text: str, notifs: list, *, bg_processes: dict[str, dict] | None = None
+    ) -> None:
+        await _aio.to_thread(
+            _run_notification_message, text, notifs, bg_processes=bg_processes
+        )
 
     async def _read_async_tasks() -> async_notifier.AsyncTasksState:
         thread_id = runtime_state.thread_id
@@ -2166,10 +2211,21 @@ def _serve_drain_notifications(
         return registry or {}
 
     async def _consume() -> None:
+        async def _read_bg_processes() -> dict[str, dict] | None:
+            return await async_notifier.read_bg_processes_from_gateway(
+                runtime_state.runtime_gateways.graph_gateway,
+                GraphTarget(
+                    local_graph=runtime_state.agent,
+                    **runtime_state.dirs.metadata(),
+                ),
+                runtime_state.thread_id,
+            )
+
         await async_notifier.consume_notifications(
             run_message=_run_notification_message_async,
             read_async_tasks_state=_read_async_tasks,
             current_thread_id=runtime_state.thread_id,
+            read_bg_processes_state=_read_bg_processes,
         )
 
     try:

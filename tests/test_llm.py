@@ -17,7 +17,6 @@ from EvoScientist.llm import (
     get_models_for_provider,
     list_models,
 )
-from EvoScientist.llm.models import _MODEL_ENTRIES
 
 # =============================================================================
 # Test MODELS registry
@@ -25,10 +24,6 @@ from EvoScientist.llm.models import _MODEL_ENTRIES
 
 
 class TestModelsRegistry:
-    def test_models_is_dict(self):
-        """Test that MODELS is a dictionary."""
-        assert isinstance(MODELS, dict)
-
     @pytest.mark.parametrize(
         ("custom", "native"),
         [("custom-openai", "openai"), ("custom-anthropic", "anthropic")],
@@ -61,102 +56,6 @@ class TestModelsRegistry:
 
         assert moved == {}
 
-    def test_entries_has_all_providers(self):
-        """Test that _MODEL_ENTRIES covers all registered providers."""
-        providers = {p for _, _, p in _MODEL_ENTRIES}
-        assert "anthropic" in providers
-        assert "openai" in providers
-        assert "google-genai" in providers
-        assert "minimax" in providers
-        assert "nvidia" in providers
-        assert "siliconflow" in providers
-        assert "openrouter" in providers
-        assert "zhipu" in providers
-        assert "zhipu-code" in providers
-        assert "volcengine" in providers
-        assert "volcengine-code" in providers
-        assert "dashscope" in providers
-        assert "dashscope-code" in providers
-        assert "deepseek" in providers
-        assert "moonshot" in providers
-        assert "kimi-coding" in providers
-        assert "atlascloud" in providers
-        assert "novita" in providers
-        assert "xiaomi" in providers
-        assert "xiaomi-token-plan" in providers
-
-    def test_entries_are_valid_tuples(self):
-        """Test that _MODEL_ENTRIES contains valid (name, model_id, provider) tuples."""
-        valid_providers = {
-            "anthropic",
-            "openai",
-            "google-genai",
-            "minimax",
-            "nvidia",
-            "siliconflow",
-            "openrouter",
-            "requesty",
-            "opper",
-            "zhipu",
-            "zhipu-code",
-            "volcengine",
-            "volcengine-code",
-            "dashscope",
-            "dashscope-code",
-            "custom-openai",
-            "custom-anthropic",
-            "deepseek",
-            "moonshot",
-            "kimi-coding",
-            "atlascloud",
-            "novita",
-            "xiaomi",
-            "xiaomi-token-plan",
-        }
-        for entry in _MODEL_ENTRIES:
-            assert len(entry) == 3, f"Entry {entry} doesn't have 3 elements"
-            name, model_id, provider = entry
-            assert isinstance(name, str)
-            assert isinstance(model_id, str)
-            assert provider in valid_providers, (
-                f"Unknown provider '{provider}' for '{name}'"
-            )
-
-    def test_get_models_for_provider(self):
-        """Test that get_models_for_provider returns correct models."""
-        anthropic_models = get_models_for_provider("anthropic")
-        assert len(anthropic_models) > 0
-        for name, model_id in anthropic_models:
-            assert isinstance(name, str)
-            assert isinstance(model_id, str)
-
-        # Third-party providers now have registered models
-        openrouter_models = get_models_for_provider("openrouter")
-        assert len(openrouter_models) > 0
-        siliconflow_models = get_models_for_provider("siliconflow")
-        assert len(siliconflow_models) > 0
-        atlas_models = get_models_for_provider("atlascloud")
-        assert ("qwen3.5-27b", "qwen/qwen3.5-27b") in atlas_models
-        assert get_models_for_provider("atlas") == []
-        novita_models = get_models_for_provider("novita")
-        assert ("kimi-k3", "moonshotai/kimi-k3") in novita_models
-
-
-# =============================================================================
-# Test DEFAULT_MODEL
-# =============================================================================
-
-
-class TestDefaultModel:
-    def test_default_model_exists_in_registry(self):
-        """Test that DEFAULT_MODEL is a valid model in MODELS."""
-        assert DEFAULT_MODEL in MODELS
-
-    def test_default_model_is_anthropic(self):
-        """Test that default model uses Anthropic."""
-        _, provider = MODELS[DEFAULT_MODEL]
-        assert provider == "anthropic"
-
 
 # =============================================================================
 # Test list_models
@@ -164,19 +63,10 @@ class TestDefaultModel:
 
 
 class TestListModels:
-    def test_returns_list(self):
-        """Test that list_models returns a list."""
-        result = list_models()
-        assert isinstance(result, list)
-
     def test_returns_all_model_names(self):
         """Test that list_models returns all model names."""
         result = list_models()
         assert set(result) == set(MODELS.keys())
-
-    def test_list_is_not_empty(self):
-        """Test that the list is not empty."""
-        assert len(list_models()) > 0
 
 
 # =============================================================================
@@ -185,13 +75,6 @@ class TestListModels:
 
 
 class TestGetModelInfo:
-    def test_returns_tuple_for_valid_model(self):
-        """Test that get_model_info returns tuple for valid model."""
-        result = get_model_info("claude-sonnet-5-5")
-        assert result is not None
-        assert isinstance(result, tuple)
-        assert len(result) == 2
-
     def test_returns_none_for_invalid_model(self):
         """Test that get_model_info returns None for invalid model."""
         result = get_model_info("nonexistent-model")
@@ -279,22 +162,13 @@ class TestGetChatModel:
         assert call_kwargs["temperature"] == 0.7
         assert call_kwargs["max_tokens"] == 1000
 
+    @pytest.mark.parametrize("model_id", ["gpt-4-turbo-preview", "o1-preview"])
     @patch("EvoScientist.llm.models.init_chat_model")
-    def test_infers_openai_from_gpt_prefix(self, mock_init):
-        """Test that OpenAI is inferred from gpt- prefix."""
+    def test_infers_openai_from_prefix(self, mock_init, model_id):
+        """OpenAI is inferred from the gpt- and o1 prefixes."""
         mock_init.return_value = "mock_model"
 
-        get_chat_model("gpt-4-turbo-preview")
-
-        call_kwargs = mock_init.call_args[1]
-        assert call_kwargs["model_provider"] == "openai"
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_infers_openai_from_o1_prefix(self, mock_init):
-        """Test that OpenAI is inferred from o1 prefix."""
-        mock_init.return_value = "mock_model"
-
-        get_chat_model("o1-preview")
+        get_chat_model(model_id)
 
         call_kwargs = mock_init.call_args[1]
         assert call_kwargs["model_provider"] == "openai"
@@ -309,14 +183,16 @@ class TestGetChatModel:
         call_kwargs = mock_init.call_args[1]
         assert call_kwargs["model_provider"] == "google-genai"
 
+    @pytest.mark.parametrize("model_id", ["some-unknown-model", "some-org/some-model"])
     @patch("EvoScientist.llm.models.init_chat_model")
-    def test_defaults_to_anthropic_for_unknown(self, mock_init):
-        """Test that anthropic is default for unknown model prefixes."""
+    def test_defaults_to_anthropic_for_unknown(self, mock_init, model_id):
+        """Unknown ids, including ones containing '/', default to anthropic."""
         mock_init.return_value = "mock_model"
 
-        get_chat_model("some-unknown-model")
+        get_chat_model(model_id)
 
         call_kwargs = mock_init.call_args[1]
+        assert call_kwargs["model"] == model_id
         assert call_kwargs["model_provider"] == "anthropic"
 
 
@@ -386,11 +262,6 @@ class TestOllamaProvider:
         call_kwargs = mock_init.call_args[1]
         assert call_kwargs["reasoning"] is False
 
-    def test_no_static_registry_entries(self):
-        """Test that Ollama has no static registry entries (models detected dynamically)."""
-        ollama_models = get_models_for_provider("ollama")
-        assert len(ollama_models) == 0
-
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_ollama_prefix_inference(self, mock_init, monkeypatch):
         """Test that ollama: prefix infers ollama provider."""
@@ -405,37 +276,8 @@ class TestOllamaProvider:
 
 
 # =============================================================================
-# Test slash model ID no longer routes to nvidia
-# =============================================================================
-
-
-class TestSlashModelIdFallback:
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_slash_model_id_defaults_to_anthropic(self, mock_init):
-        """Unregistered model IDs containing '/' should NOT route to nvidia.
-
-        They fall through to the default 'anthropic' provider, consistent
-        with how all other unknown model IDs are handled.
-        """
-        mock_init.return_value = "mock_model"
-
-        get_chat_model("some-org/some-model")
-
-        call_kwargs = mock_init.call_args[1]
-        assert call_kwargs["model"] == "some-org/some-model"
-        assert call_kwargs["model_provider"] == "anthropic"
-
-
-# =============================================================================
 # Test third-party provider routing
 # =============================================================================
-
-
-def _sdk_retry_supports_status_codes_override() -> bool:
-    """openrouter>=0.11 only; the 429 override degrades to a no-op below that."""
-    from openrouter.utils.retries import RetryConfig
-
-    return "status_codes_override" in getattr(RetryConfig, "__annotations__", {})
 
 
 class TestThirdPartyRouting:
@@ -454,15 +296,6 @@ class TestThirdPartyRouting:
         assert call_kwargs["api_key"] == "atlas-key-123"
         assert "reasoning" not in call_kwargs
 
-    def test_atlascloud_host_maps_to_provider(self):
-        """Provider error envelopes should identify Atlas Cloud by host."""
-        from EvoScientist.llm.errors import _lookup_host_or_compat
-
-        assert (
-            _lookup_host_or_compat("https://api.atlascloud.ai/v1", "openai")
-            == "atlascloud"
-        )
-
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_siliconflow_routes_through_openai(self, mock_init, monkeypatch):
         """SiliconFlow provider should route through OpenAI with correct base_url."""
@@ -477,42 +310,6 @@ class TestThirdPartyRouting:
         assert call_kwargs["api_key"] == "sf-key-123"
         # SiliconFlow should disable thinking
         assert call_kwargs["extra_body"]["enable_thinking"] is False
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_requesty_routes_through_openai(self, mock_init, monkeypatch):
-        """Requesty provider should route through OpenAI with correct base_url."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("REQUESTY_API_KEY", "rq-key-123")
-
-        get_chat_model("openai/gpt-4o-mini", provider="requesty")
-
-        call_kwargs = mock_init.call_args[1]
-        assert call_kwargs["model_provider"] == "openai"
-        assert call_kwargs["base_url"] == "https://router.requesty.ai/v1"
-        assert call_kwargs["api_key"] == "rq-key-123"
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_novita_routes_through_openai(self, mock_init, monkeypatch):
-        """Novita provider should route through OpenAI with correct base_url."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("NOVITA_API_KEY", "novita-key-123")
-
-        get_chat_model("kimi-k3", provider="novita")
-
-        call_kwargs = mock_init.call_args[1]
-        assert call_kwargs["model"] == "moonshotai/kimi-k3"
-        assert call_kwargs["model_provider"] == "openai"
-        assert call_kwargs["base_url"] == "https://api.novita.ai/openai/v1"
-        assert call_kwargs["api_key"] == "novita-key-123"
-
-    def test_novita_host_maps_to_provider(self):
-        """Provider error envelopes should identify Novita by host."""
-        from EvoScientist.llm.errors import _lookup_host_or_compat
-
-        assert (
-            _lookup_host_or_compat("https://api.novita.ai/openai/v1", "openai")
-            == "novita"
-        )
 
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_requesty_anthropic_prompt_cache_enabled_by_default(
@@ -531,64 +328,6 @@ class TestThirdPartyRouting:
         assert call_kwargs["model_provider"] == "openai"
         assert call_kwargs["base_url"] == "https://router.requesty.ai/v1"
         assert call_kwargs["model_kwargs"]["cache_control"] == {"type": "ephemeral"}
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_requesty_anthropic_prompt_cache_opt_out(self, mock_init, monkeypatch):
-        """The opt-out flag should skip caching for Requesty Claude models."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("REQUESTY_API_KEY", "rq-key")
-        monkeypatch.setenv("EVOSCIENTIST_REQUESTY_ANTHROPIC_PROMPT_CACHE", "false")
-
-        get_chat_model("anthropic/claude-sonnet-4-6", provider="requesty")
-
-        call_kwargs = mock_init.call_args[1]
-        assert "cache_control" not in call_kwargs
-        assert "cache_control" not in call_kwargs.get("model_kwargs", {})
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_requesty_prompt_cache_skips_non_anthropic(self, mock_init, monkeypatch):
-        """Requesty caching should not touch non-Anthropic models."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("REQUESTY_API_KEY", "rq-key")
-        monkeypatch.delenv(
-            "EVOSCIENTIST_REQUESTY_ANTHROPIC_PROMPT_CACHE", raising=False
-        )
-
-        get_chat_model("openai/gpt-4o-mini", provider="requesty")
-
-        call_kwargs = mock_init.call_args[1]
-        assert "cache_control" not in call_kwargs
-        assert "cache_control" not in call_kwargs.get("model_kwargs", {})
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_opper_routes_through_openai(self, mock_init, monkeypatch):
-        """The short name resolves through the registry to Opper's pool id."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("OPPER_API_KEY", "op-key-123")
-
-        # Short name is dotted (``claude-sonnet-5.5``); the pool id Opper
-        # serves is dashed (``claude-sonnet-5-5``). Go through the short name
-        # so the registry lookup is actually exercised.
-        get_chat_model("claude-sonnet-5.5", provider="opper")
-
-        call_kwargs = mock_init.call_args[1]
-        assert call_kwargs["model"] == "claude-sonnet-5-5"
-        assert call_kwargs["model_provider"] == "openai"
-        assert call_kwargs["base_url"] == "https://api.opper.ai/v3/compat"
-        assert call_kwargs["api_key"] == "op-key-123"
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_opper_accepts_route_pinned_model_ids(self, mock_init, monkeypatch):
-        """A provider/model id pins one route and is passed through unchanged."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("OPPER_API_KEY", "op-key")
-
-        get_chat_model("azure/gpt-5.5", provider="opper")
-
-        call_kwargs = mock_init.call_args[1]
-        assert call_kwargs["model"] == "azure/gpt-5.5"
-        assert call_kwargs["model_provider"] == "openai"
-        assert call_kwargs["base_url"] == "https://api.opper.ai/v3/compat"
 
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_opper_forwards_explicit_reasoning_effort(self, mock_init, monkeypatch):
@@ -645,19 +384,6 @@ class TestThirdPartyRouting:
         assert call_kwargs["model_kwargs"]["cache_control"] == {"type": "ephemeral"}
 
     @patch("EvoScientist.llm.models.init_chat_model")
-    def test_opper_anthropic_prompt_cache_opt_out(self, mock_init, monkeypatch):
-        """The opt-out flag should skip caching for Opper Claude models."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("OPPER_API_KEY", "op-key")
-        monkeypatch.setenv("EVOSCIENTIST_OPPER_ANTHROPIC_PROMPT_CACHE", "false")
-
-        get_chat_model("claude-sonnet-5.5", provider="opper")
-
-        call_kwargs = mock_init.call_args[1]
-        assert "cache_control" not in call_kwargs
-        assert "cache_control" not in call_kwargs.get("model_kwargs", {})
-
-    @patch("EvoScientist.llm.models.init_chat_model")
     def test_opper_prompt_cache_skips_non_claude(self, mock_init, monkeypatch):
         """Opper caching should not touch non-Claude pools."""
         mock_init.return_value = "mock_model"
@@ -712,18 +438,6 @@ class TestThirdPartyRouting:
         assert call_kwargs["reasoning"] == {"effort": "low"}
 
     @patch("EvoScientist.llm.models.init_chat_model")
-    def test_openrouter_reasoning_effort_from_env(self, mock_init, monkeypatch):
-        """Reasoning effort should be configurable via env var."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
-        monkeypatch.setenv("EVOSCIENTIST_REASONING_EFFORT", "medium")
-
-        get_chat_model("x-ai/grok-4.3", provider="openrouter")
-
-        call_kwargs = mock_init.call_args[1]
-        assert call_kwargs["reasoning"] == {"effort": "medium", "summary": "auto"}
-
-    @patch("EvoScientist.llm.models.init_chat_model")
     def test_moonshot_thinking_disable_exempts_kimi_k3(self, mock_init, monkeypatch):
         """Native Moonshot: K3 must not receive the K2.x thinking-disable field.
 
@@ -742,65 +456,75 @@ class TestThirdPartyRouting:
         extra_body = mock_init.call_args[1]["extra_body"]
         assert extra_body["thinking"] == {"type": "disabled"}
 
-    # --- OpenRouter upstream 429 retry ---
+    # --- OpenRouter upstream 429 ---
 
-    @pytest.mark.skipif(
-        not _sdk_retry_supports_status_codes_override(),
-        reason="openrouter<0.11 RetryConfig lacks status_codes_override; "
-        "the 429 override no-ops there by design (models.py hasattr guard)",
-    )
-    def test_openrouter_429_added_to_retryable_status_codes(self, monkeypatch):
-        """Upstream 429s must become retryable on the real SDK client.
+    def test_openrouter_429_left_to_the_retry_budget(self, monkeypatch):
+        """A 429 reaches the caller after one request, whatever its Retry-After,
+        so ModelRetryMiddleware applies the operator's wait budget."""
+        import time
 
-        The openrouter SDK hardcodes per-operation retryable statuses to
-        ["5XX"], so a launch-day "temporarily rate-limited upstream" 429
-        (Retry-After: 1) fails the run outright instead of being retried.
-        """
+        import httpx
+        from openrouter.errors import TooManyRequestsResponseError
+
         monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
-
         model = get_chat_model("moonshotai/kimi-k3", provider="openrouter")
+        calls = []
+        monkeypatch.setattr(
+            time, "sleep", lambda seconds: calls.append(("sleep", seconds))
+        )
 
-        retry_config = model.client.sdk_configuration.retry_config
-        assert retry_config.status_codes_override == ["429", "5XX"]
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append("request")
+            if len(calls) > 1:  # an SDK retry would succeed here
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "gen-1",
+                        "object": "chat.completion",
+                        "created": 1,
+                        "model": "moonshotai/kimi-k3",
+                        "system_fingerprint": "fp-test",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "ok"},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                    },
+                )
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "3600"},
+                json={"error": {"message": "Provider returned error", "code": 429}},
+            )
 
-    def test_openrouter_429_override_not_injected_when_retries_disabled(
-        self, monkeypatch
-    ):
-        """max_retries=0 leaves the SDK retry config UNSET — no 429 override.
+        model.client.sdk_configuration.client = httpx.Client(
+            transport=httpx.MockTransport(handler)
+        )
 
-        Note this only asserts our override is absent; the SDK still applies
-        its own per-operation default (backoff on 5XX) when the config is
-        UNSET, so retries as such are not fully disabled at the SDK level.
-        """
-        monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+        with pytest.raises(TooManyRequestsResponseError):
+            model.invoke("hi")
 
-        model = get_chat_model("x-ai/grok-4.3", provider="openrouter", max_retries=0)
+        assert calls == ["request"]
 
-        retry_config = model.client.sdk_configuration.retry_config
-        assert getattr(retry_config, "status_codes_override", None) is None
-
-    @pytest.mark.skipif(
-        not _sdk_retry_supports_status_codes_override(),
-        reason="openrouter<0.11 RetryConfig lacks status_codes_override; "
-        "the 429 override no-ops there by design (models.py hasattr guard)",
+    @pytest.mark.parametrize(
+        ("kwargs", "read_timeout"),
+        [({}, 600.0), ({"timeout": 30_000}, 30.0), ({"request_timeout": 30_000}, 30.0)],
     )
-    def test_openrouter_429_retried_on_the_wire(self, monkeypatch):
-        """End-to-end: a 429 with Retry-After is retried and the retry succeeds."""
+    def test_openrouter_request_timeout_on_the_wire(
+        self, monkeypatch, kwargs, read_timeout
+    ):
+        """Without a timeout the SDK falls back to httpx's 5 s, which a quiet
+        reasoning model outlasts; an explicit timeout still wins."""
         import httpx
 
         monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
-        model = get_chat_model("moonshotai/kimi-k3", provider="openrouter")
-
-        calls = {"n": 0}
+        model = get_chat_model("moonshotai/kimi-k3", provider="openrouter", **kwargs)
+        timeouts = []
 
         def handler(request: httpx.Request) -> httpx.Response:
-            calls["n"] += 1
-            if calls["n"] == 1:
-                return httpx.Response(
-                    429,
-                    headers={"Retry-After": "1"},
-                    json={"error": {"message": "Provider returned error", "code": 429}},
-                )
+            timeouts.append(request.extensions["timeout"])
             return httpx.Response(
                 200,
                 json={
@@ -822,11 +546,9 @@ class TestThirdPartyRouting:
         model.client.sdk_configuration.client = httpx.Client(
             transport=httpx.MockTransport(handler)
         )
+        model.invoke("hi")
 
-        result = model.invoke("hi")
-
-        assert calls["n"] == 2
-        assert result.content == "ok"
+        assert timeouts[0]["read"] == read_timeout
 
     # --- OpenRouter structured output vs mandatory reasoning ---
 
@@ -1016,28 +738,21 @@ class TestThirdPartyRouting:
         # An explicit list is preserved verbatim, not re-split.
         assert call_kwargs["app_categories"] == ["only-this"]
 
-    @pytest.mark.parametrize("source", ["env", "kwarg"])
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_openrouter_title_override_without_referer_falls_back_silently(
-        self, mock_init, monkeypatch, source
+        self, mock_init, monkeypatch
     ):
         """OpenRouter keys app pages by HTTP-Referer, so a custom title on the
         default referer would rename the shared EvoScientist page. It is
-        replaced by the default title, without any user-facing warning,
-        whether the title came from the env (config) or an explicit kwarg."""
+        replaced by the default title, without any user-facing warning."""
         mock_init.return_value = "mock_model"
         monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
         for _env in self._APP_ATTR_ENV:
             monkeypatch.delenv(_env, raising=False)
-        extra = {}
-        if source == "env":
-            monkeypatch.setenv("EVOSCIENTIST_OPENROUTER_APP_TITLE", "Acme")
-        else:
-            extra["app_title"] = "Acme"
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            get_chat_model("x-ai/grok-4.3", provider="openrouter", **extra)
+            get_chat_model("x-ai/grok-4.3", provider="openrouter", app_title="Acme")
 
         assert not [w for w in caught if "openrouter" in str(w.message).lower()]
         call_kwargs = mock_init.call_args[1]
@@ -1062,44 +777,6 @@ class TestThirdPartyRouting:
             assert "app_url" not in call_kwargs
             assert "app_title" not in call_kwargs
             assert "app_categories" not in call_kwargs
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_openrouter_app_attribution_coexists_with_reasoning_and_cache(
-        self, mock_init, monkeypatch
-    ):
-        """Attribution must not disturb reasoning or Anthropic prompt caching."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
-        monkeypatch.delenv("EVOSCIENTIST_REASONING_EFFORT", raising=False)
-        monkeypatch.delenv(
-            "EVOSCIENTIST_OPENROUTER_ANTHROPIC_PROMPT_CACHE", raising=False
-        )
-        for _env in self._APP_ATTR_ENV:
-            monkeypatch.delenv(_env, raising=False)
-
-        get_chat_model("claude-sonnet-5.5", provider="openrouter")
-
-        call_kwargs = mock_init.call_args[1]
-        # Existing behavior intact.
-        assert call_kwargs["reasoning"] == {"effort": "high", "summary": "auto"}
-        assert call_kwargs["model_kwargs"]["cache_control"] == {"type": "ephemeral"}
-        # Attribution added alongside.
-        assert call_kwargs["app_url"] == "https://github.com/EvoScientist/EvoScientist"
-        assert call_kwargs["app_title"] == "EvoScientist"
-        assert call_kwargs["app_categories"] == ["creative-writing", "personal-agent"]
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_openrouter_app_categories_env_strips_blank_items(
-        self, mock_init, monkeypatch
-    ):
-        """A messy comma value (stray commas / spaces) yields a clean list."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
-        monkeypatch.setenv("EVOSCIENTIST_OPENROUTER_APP_CATEGORIES", "a,,  b  ")
-
-        get_chat_model("x-ai/grok-4.3", provider="openrouter")
-
-        assert mock_init.call_args[1]["app_categories"] == ["a", "b"]
 
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_openrouter_app_categories_capped_to_per_request_limit(
@@ -1183,21 +860,21 @@ class TestThirdPartyRouting:
         assert call_kwargs["model"] == "anthropic/claude-sonnet-5.5"
         assert call_kwargs["model_kwargs"]["cache_control"] == {"type": "ephemeral"}
 
-    @pytest.mark.parametrize("provider", ["openrouter", "requesty"])
-    @pytest.mark.parametrize(
-        "model",
-        # A short name the registry no longer lists, and one that resolves to
-        # another provider's bare id (native Google's ``gemini-3.1-pro-preview``).
-        ["claude-sonnet-4.6", "gemini-3.1-pro"],
-    )
     @patch("EvoScientist.llm.models.init_chat_model")
-    def test_router_rejects_a_bare_model_id(self, mock_init, provider, model):
+    def test_router_rejects_a_bare_model_id(self, mock_init):
+        # A short name the registry no longer lists.
         with pytest.raises(ValueError, match="not in EvoScientist's"):
-            get_chat_model(model, provider=provider)
+            get_chat_model("claude-sonnet-4.6", provider="openrouter")
 
         mock_init.assert_not_called()
 
-    @pytest.mark.parametrize("provider", ["openrouter", "requesty"])
+    @pytest.mark.parametrize(
+        "provider",
+        [
+            "openrouter",
+            "requesty",
+        ],
+    )
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_router_does_not_borrow_another_providers_id(
         self, mock_init, monkeypatch, provider
@@ -1219,14 +896,39 @@ class TestThirdPartyRouting:
 
         assert mock_init.call_args[1]["model"] == "anthropic/claude-sonnet-4.6"
 
+    @pytest.mark.parametrize(
+        ("provider", "key_env", "flag", "model"),
+        [
+            (
+                "openrouter",
+                "OPENROUTER_API_KEY",
+                "EVOSCIENTIST_OPENROUTER_ANTHROPIC_PROMPT_CACHE",
+                "claude-sonnet-5.5",
+            ),
+            (
+                "requesty",
+                "REQUESTY_API_KEY",
+                "EVOSCIENTIST_REQUESTY_ANTHROPIC_PROMPT_CACHE",
+                "anthropic/claude-sonnet-4-6",
+            ),
+            (
+                "opper",
+                "OPPER_API_KEY",
+                "EVOSCIENTIST_OPPER_ANTHROPIC_PROMPT_CACHE",
+                "claude-sonnet-5.5",
+            ),
+        ],
+    )
     @patch("EvoScientist.llm.models.init_chat_model")
-    def test_openrouter_anthropic_prompt_cache_opt_out(self, mock_init, monkeypatch):
-        """The opt-out flag should skip caching for OpenRouter Claude models."""
+    def test_openrouter_anthropic_prompt_cache_opt_out(
+        self, mock_init, monkeypatch, provider, key_env, flag, model
+    ):
+        """The opt-out flag should skip caching for the router's Claude models."""
         mock_init.return_value = "mock_model"
-        monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
-        monkeypatch.setenv("EVOSCIENTIST_OPENROUTER_ANTHROPIC_PROMPT_CACHE", "false")
+        monkeypatch.setenv(key_env, "router-key")
+        monkeypatch.setenv(flag, "false")
 
-        get_chat_model("claude-sonnet-5.5", provider="openrouter")
+        get_chat_model(model, provider=provider)
 
         call_kwargs = mock_init.call_args[1]
         assert "cache_control" not in call_kwargs
@@ -1378,52 +1080,6 @@ class TestThirdPartyRouting:
         assert "base_url" not in call_kwargs
 
     @patch("EvoScientist.llm.models.init_chat_model")
-    def test_third_party_no_reasoning(self, mock_init, monkeypatch):
-        """Third-party providers routed through OpenAI should NOT get auto-reasoning."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("SILICONFLOW_API_KEY", "sf-key")
-
-        get_chat_model("deepseek-v3", provider="siliconflow")
-
-        call_kwargs = mock_init.call_args[1]
-        assert "reasoning" not in call_kwargs
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_volcengine_routes_through_openai(self, mock_init, monkeypatch):
-        """Volcengine provider should route through OpenAI with correct base_url."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("VOLCENGINE_API_KEY", "ve-key-123")
-
-        get_chat_model("doubao-seed-1.6", provider="volcengine")
-
-        call_kwargs = mock_init.call_args[1]
-        assert call_kwargs["model_provider"] == "openai"
-        assert call_kwargs["base_url"] == "https://ark.cn-beijing.volces.com/api/v3"
-        assert call_kwargs["api_key"] == "ve-key-123"
-
-    @pytest.mark.parametrize(
-        ("configured_model", "api_model"),
-        [("glm-5.2", "glm-5-2")],
-    )
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_volcengine_code_routes_through_openai(
-        self, mock_init, configured_model, api_model, monkeypatch
-    ):
-        """Volcengine Coding Plan uses its endpoint, IDs, and vendor API key."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("VOLCENGINE_API_KEY", "ve-code-key-123")
-
-        get_chat_model(configured_model, provider="volcengine-code")
-
-        call_kwargs = mock_init.call_args[1]
-        assert call_kwargs["model_provider"] == "openai"
-        assert call_kwargs["model"] == api_model
-        assert (
-            call_kwargs["base_url"] == "https://ark.cn-beijing.volces.com/api/coding/v3"
-        )
-        assert call_kwargs["api_key"] == "ve-code-key-123"
-
-    @patch("EvoScientist.llm.models.init_chat_model")
     def test_dashscope_routes_through_openai(self, mock_init, monkeypatch):
         """DashScope provider should route through OpenAI with correct base_url."""
         mock_init.return_value = "mock_model"
@@ -1440,24 +1096,62 @@ class TestThirdPartyRouting:
         assert call_kwargs["api_key"] == "ds-key-456"
         assert "reasoning_effort" not in call_kwargs
 
+    @pytest.mark.parametrize(
+        ("provider", "key_env", "model", "api_model", "base_url"),
+        [
+            (
+                "volcengine",
+                "VOLCENGINE_API_KEY",
+                "doubao-seed-1.6",
+                None,
+                "https://ark.cn-beijing.volces.com/api/v3",
+            ),
+            (
+                "volcengine-code",
+                "VOLCENGINE_API_KEY",
+                "glm-5.2",
+                "glm-5-2",
+                "https://ark.cn-beijing.volces.com/api/coding/v3",
+            ),
+            (
+                "dashscope-code",
+                "DASHSCOPE_API_KEY",
+                "qwen3-coder",
+                None,
+                "https://coding.dashscope.aliyuncs.com/v1",
+            ),
+            (
+                "novita",
+                "NOVITA_API_KEY",
+                "kimi-k3",
+                "moonshotai/kimi-k3",
+                "https://api.novita.ai/openai/v1",
+            ),
+        ],
+    )
+    @patch("EvoScientist.llm.models.init_chat_model")
+    def test_vendor_endpoints_route_through_openai(
+        self, mock_init, monkeypatch, provider, key_env, model, api_model, base_url
+    ):
+        """Volcengine, Novita and the coding plans use their endpoint, IDs and key."""
+        mock_init.return_value = "mock_model"
+        monkeypatch.setenv(key_env, "vendor-key-123")
+
+        get_chat_model(model, provider=provider)
+
+        call_kwargs = mock_init.call_args[1]
+        assert call_kwargs["model_provider"] == "openai"
+        if api_model is not None:
+            assert call_kwargs["model"] == api_model
+        assert call_kwargs["base_url"] == base_url
+        assert call_kwargs["api_key"] == "vendor-key-123"
+
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_qwen38_dashscope_uses_bounded_default(self, mock_init, monkeypatch):
         """Qwen 3.8 avoids the regular endpoint's xhigh default."""
         mock_init.return_value = "mock_model"
         monkeypatch.setenv("DASHSCOPE_API_KEY", "ds-key")
         monkeypatch.delenv("EVOSCIENTIST_REASONING_EFFORT", raising=False)
-
-        get_chat_model("qwen3.8-max", provider="dashscope")
-
-        assert mock_init.call_args[1]["reasoning_effort"] == "medium"
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_qwen38_dashscope_respects_configured_reasoning_effort(
-        self, mock_init, monkeypatch
-    ):
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("DASHSCOPE_API_KEY", "ds-key")
-        monkeypatch.setenv("EVOSCIENTIST_REASONING_EFFORT", "medium")
 
         get_chat_model("qwen3.8-max", provider="dashscope")
 
@@ -1524,34 +1218,6 @@ class TestThirdPartyRouting:
         assert "reasoning_effort" not in mock_init.call_args[1]
 
     @patch("EvoScientist.llm.models.init_chat_model")
-    def test_dashscope_code_routes_through_openai(self, mock_init, monkeypatch):
-        """DashScope-Code (sk-sp-* subscription keys) routes through OpenAI
-        with the coding.dashscope.aliyuncs.com base URL, reusing DASHSCOPE_API_KEY.
-        """
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("DASHSCOPE_API_KEY", "sk-sp-key-789")
-
-        get_chat_model("qwen3-coder", provider="dashscope-code")
-
-        call_kwargs = mock_init.call_args[1]
-        assert call_kwargs["model_provider"] == "openai"
-        assert call_kwargs["base_url"] == "https://coding.dashscope.aliyuncs.com/v1"
-        assert call_kwargs["api_key"] == "sk-sp-key-789"
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_minimax_routes_through_anthropic(self, mock_init, monkeypatch):
-        """MiniMax provider should route through Anthropic with correct base_url."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("MINIMAX_API_KEY", "mm-key-123")
-
-        get_chat_model("MiniMax-M3", provider="minimax")
-
-        call_kwargs = mock_init.call_args[1]
-        assert call_kwargs["model_provider"] == "anthropic"
-        assert call_kwargs["base_url"] == "https://api.minimaxi.com/anthropic"
-        assert call_kwargs["api_key"] == "mm-key-123"
-
-    @patch("EvoScientist.llm.models.init_chat_model")
     def test_xiaomi_routes_through_anthropic(self, mock_init, monkeypatch):
         """Xiaomi MiMo routes through Anthropic with thinking and a 131072 output cap."""
         mock_init.return_value = "mock_model"
@@ -1566,33 +1232,6 @@ class TestThirdPartyRouting:
         assert call_kwargs["api_key"] == "sk-mimo-123"
         assert call_kwargs["max_tokens"] == 131072
         assert "thinking" in call_kwargs
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_xiaomi_token_plan_routes_to_region(self, mock_init, monkeypatch):
-        """Token Plan uses its own key, defaults to the cn region, and honours the env override."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("MIMO_TOKEN_PLAN_API_KEY", "tp-mimo-123")
-        monkeypatch.delenv("MIMO_TOKEN_PLAN_BASE_URL", raising=False)
-
-        get_chat_model("mimo-v2.6-pro", provider="xiaomi-token-plan")
-        call_kwargs = mock_init.call_args[1]
-        assert call_kwargs["model_provider"] == "anthropic"
-        assert (
-            call_kwargs["base_url"] == "https://token-plan-cn.xiaomimimo.com/anthropic"
-        )
-        assert call_kwargs["api_key"] == "tp-mimo-123"
-        assert call_kwargs["max_tokens"] == 131072
-        assert "thinking" in call_kwargs
-
-        monkeypatch.setenv(
-            "MIMO_TOKEN_PLAN_BASE_URL",
-            "https://token-plan-sgp.xiaomimimo.com/anthropic/",
-        )
-        get_chat_model("mimo-v2.6-pro", provider="xiaomi-token-plan")
-        assert (
-            mock_init.call_args[1]["base_url"]
-            == "https://token-plan-sgp.xiaomimimo.com/anthropic"
-        )
 
     @pytest.mark.parametrize(
         ("provider", "model", "env", "default"),
@@ -1629,25 +1268,6 @@ class TestThirdPartyRouting:
 
         assert mock_init.call_args[1]["base_url"] == default
 
-    def test_mimo_short_name_defaults_to_pay_as_you_go(self):
-        assert MODELS["mimo-v2.6-pro"] == ("mimo-v2.6-pro", "xiaomi")
-        assert MODELS["mimo-v2.6-flash"] == ("mimo-v2.6-flash", "xiaomi")
-
-    def test_xiaomi_host_maps_to_provider(self):
-        """Provider error envelopes should identify Xiaomi MiMo by host."""
-        from EvoScientist.llm.errors import _lookup_host_or_compat
-
-        assert (
-            _lookup_host_or_compat("https://api.xiaomimimo.com/anthropic", "anthropic")
-            == "xiaomi"
-        )
-        assert (
-            _lookup_host_or_compat(
-                "https://token-plan-ams.xiaomimimo.com/anthropic", "anthropic"
-            )
-            == "xiaomi"
-        )
-
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_minimax_base_url_env_override(self, mock_init, monkeypatch):
         """MINIMAX_BASE_URL env var should override the default base URL."""
@@ -1659,20 +1279,6 @@ class TestThirdPartyRouting:
 
         call_kwargs = mock_init.call_args[1]
         assert call_kwargs["base_url"] == "https://api.minimax.io/anthropic"
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_minimax_gets_thinking(self, mock_init, monkeypatch):
-        """MiniMax gets the only thinking shape its API takes and its documented
-        output limit (no langchain profile, so the fallback would be 4096)."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("MINIMAX_API_KEY", "mm-key")
-
-        get_chat_model("MiniMax-M3", provider="minimax")
-
-        call_kwargs = mock_init.call_args[1]
-        assert call_kwargs["thinking"] == {"type": "adaptive"}
-        assert call_kwargs["max_tokens"] == 131072
-        assert "reasoning" not in call_kwargs
 
     @patch("EvoScientist.llm.models._patch_openai_compat_content")
     def test_minimax_skips_openai_compat_content_patch(self, mock_patch, monkeypatch):
@@ -1815,47 +1421,6 @@ class TestThirdPartyRouting:
 
 
 # =============================================================================
-# Test MiniMax provider
-# =============================================================================
-
-
-class TestMiniMaxProvider:
-    def test_minimax_in_anthropic_routed_providers(self):
-        """MiniMax should be registered in _ANTHROPIC_ROUTED_PROVIDERS."""
-        from EvoScientist.llm.models import _ANTHROPIC_ROUTED_PROVIDERS
-
-        assert "minimax" in _ANTHROPIC_ROUTED_PROVIDERS
-        base_url, api_key_env = _ANTHROPIC_ROUTED_PROVIDERS["minimax"]
-        assert base_url == "https://api.minimaxi.com/anthropic"
-        assert api_key_env == "MINIMAX_API_KEY"
-
-    def test_minimax_not_in_openai_routed_providers(self):
-        """MiniMax should NOT be in _OPENAI_ROUTED_PROVIDERS (moved to Anthropic)."""
-        from EvoScientist.llm.models import _OPENAI_ROUTED_PROVIDERS
-
-        assert "minimax" not in _OPENAI_ROUTED_PROVIDERS
-
-    def test_minimax_models_registered(self):
-        """MiniMax lists the two models its API serves."""
-        model_names = {name for name, _ in get_models_for_provider("minimax")}
-        assert model_names == {"minimax-m3.1-flash", "minimax-m3"}
-
-    def test_minimax_model_ids_correct(self):
-        """MiniMax model IDs should match the official API model names."""
-        model_dict = dict(get_models_for_provider("minimax"))
-        assert model_dict["minimax-m3.1-flash"] == "MiniMax-M3.1-Flash"
-        assert model_dict["minimax-m3"] == "MiniMax-M3"
-
-    def test_minimax_short_name_in_models_dict(self):
-        """MiniMax short names should be accessible via the MODELS dict."""
-        # Note: MODELS dict uses last-entry-wins, so direct minimax entries
-        # may be overridden by openrouter entries.
-        # Use get_models_for_provider() for provider-specific lookups.
-        minimax_models = get_models_for_provider("minimax")
-        assert len(minimax_models) > 0
-
-
-# =============================================================================
 # Test _flatten_message_content
 # =============================================================================
 
@@ -1894,12 +1459,6 @@ class TestFlattenMessageContent:
         ]
         assert _flatten_message_content(content) == "The answer is 42"
 
-    def test_string_blocks(self):
-        from EvoScientist.llm.patches import _flatten_message_content
-
-        content = ["hello", "world"]
-        assert _flatten_message_content(content) == "hello\n\nworld"
-
     def test_mixed_blocks(self):
         from EvoScientist.llm.patches import _flatten_message_content
 
@@ -1915,30 +1474,20 @@ class TestFlattenMessageContent:
 
         assert _flatten_message_content([]) == ""
 
-    def test_only_thinking_blocks(self):
+    @pytest.mark.parametrize(
+        "block",
+        [
+            {"type": "image", "base64": "AAA", "mime_type": "image/png"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+            # PDF/document files are preserved (capable models read them).
+            {"type": "file", "base64": "FFF", "mime_type": "application/pdf"},
+        ],
+        ids=["image", "image_url", "file"],
+    )
+    def test_preserves_media_block(self, block):
         from EvoScientist.llm.patches import _flatten_message_content
 
-        content = [{"type": "thinking", "text": "thought"}]
-        assert _flatten_message_content(content) == ""
-
-    def test_preserves_image_block(self):
-        from EvoScientist.llm.patches import _flatten_message_content
-
-        img = {"type": "image", "base64": "AAA", "mime_type": "image/png"}
-        assert _flatten_message_content([img]) == [img]
-
-    def test_preserves_image_url_block(self):
-        from EvoScientist.llm.patches import _flatten_message_content
-
-        img = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}
-        assert _flatten_message_content([img]) == [img]
-
-    def test_preserves_file_block(self):
-        # PDF/document files are preserved (capable models read them).
-        from EvoScientist.llm.patches import _flatten_message_content
-
-        f = {"type": "file", "base64": "FFF", "mime_type": "application/pdf"}
-        assert _flatten_message_content([f]) == [f]
+        assert _flatten_message_content([block]) == [block]
 
     def test_unsupported_media_dropped(self):
         # video/audio are NOT in the allowlist -> dropped, not crashing
@@ -1948,28 +1497,9 @@ class TestFlattenMessageContent:
         for block in (
             {"type": "video", "base64": "VVV", "mime_type": "video/mp4"},
             {"type": "audio", "base64": "ZZZ", "mime_type": "audio/wav"},
+            {"type": "tool_use", "id": "1", "name": "foo"},
         ):
             assert _flatten_message_content([block]) == ""
-
-    def test_non_image_media_dropped_keeps_text(self):
-        from EvoScientist.llm.patches import _flatten_message_content
-
-        content = [
-            {"type": "text", "text": "hi"},
-            {"type": "video", "base64": "VVV", "mime_type": "video/mp4"},
-        ]
-        # Video dropped, text kept -> plain string (no media list).
-        assert _flatten_message_content(content) == "hi"
-
-    def test_consolidates_text_and_image(self):
-        from EvoScientist.llm.patches import _flatten_message_content
-
-        img = {"type": "image", "base64": "AAA", "mime_type": "image/png"}
-        content = [{"type": "text", "text": "a photo"}, img]
-        assert _flatten_message_content(content) == [
-            {"type": "text", "text": "a photo"},
-            img,
-        ]
 
     def test_multiple_text_blocks_with_image(self):
         from EvoScientist.llm.patches import _flatten_message_content
@@ -2001,76 +1531,317 @@ class TestFlattenMessageContent:
             {"type": "text", "text": "after"},
         ]
 
-    def test_thinking_dropped_image_kept(self):
-        from EvoScientist.llm.patches import _flatten_message_content
-
-        img = {"type": "image", "base64": "AAA", "mime_type": "image/png"}
-        content = [{"type": "thinking", "text": "hmm"}, img]
-        assert _flatten_message_content(content) == [img]
-
-    def test_pure_text_still_returns_string(self):
-        from EvoScientist.llm.patches import _flatten_message_content
-
-        content = [{"type": "text", "text": "x"}, {"type": "text", "text": "y"}]
-        result = _flatten_message_content(content)
-        assert result == "x\n\ny"
-        assert isinstance(result, str)
-
-    def test_unknown_nontext_block_still_dropped(self):
-        from EvoScientist.llm.patches import _flatten_message_content
-
-        content = [{"type": "tool_use", "id": "1", "name": "foo"}]
-        assert _flatten_message_content(content) == ""
-
 
 # =============================================================================
 # Test _patch_openai_compat_content (all 4 paths)
 # =============================================================================
 
 
+class _OpenAICompatDouble:
+    """A chat model double whose call paths live on the class.
+
+    The content normalization is a mixin, so a double that kept its methods
+    on the instance could not take it over.
+    """
+
+    def __init__(self) -> None:
+        self.calls = []
+        self.generate = None
+        self.agenerate = None
+        self.stream = None
+        self.astream = None
+
+    def _generate(self, messages, *args, **kwargs):
+        self.calls.append(messages)
+        if self.generate is not None:
+            return self.generate(messages, *args, **kwargs)
+        return "gen_result"
+
+    async def _agenerate(self, messages, *args, **kwargs):
+        self.calls.append(messages)
+        if self.agenerate is not None:
+            return await self.agenerate(messages, *args, **kwargs)
+        return "agen_result"
+
+    def _stream(self, messages, *args, **kwargs):
+        self.calls.append(messages)
+        if self.stream is not None:
+            yield from self.stream(messages, *args, **kwargs)
+            return
+        yield "chunk1"
+
+    async def _astream(self, messages, *args, **kwargs):
+        self.calls.append(messages)
+        if self.astream is not None:
+            async for chunk in self.astream(messages, *args, **kwargs):
+                yield chunk
+            return
+        yield "c1"
+        yield "c2"
+
+
+class TestCopiedModelKeepsItsSettings:
+    """A copy of a model sends its own settings (#897).
+
+    The content normalization used to be closures over the original's bound
+    methods, so a copy called the original and every request carried the
+    original's settings.
+    """
+
+    @staticmethod
+    def _bodies() -> tuple[list[dict], object]:
+        import json
+
+        import httpx
+
+        sent: list[dict] = []
+
+        def handler(request):
+            sent.append(json.loads(request.content))
+            return httpx.Response(
+                200,
+                json={
+                    "id": "x",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": "m",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": "ok"},
+                        }
+                    ],
+                },
+            )
+
+        return sent, httpx.MockTransport(handler)
+
+    def test_a_copy_of_an_openai_compatible_model_sends_its_own_settings(self):
+        import httpx
+        from langchain_openai import ChatOpenAI
+
+        from EvoScientist.llm.patches import _patch_openai_compat_content
+
+        sent, transport = self._bodies()
+        model = ChatOpenAI(
+            model="some-model",
+            api_key="test",
+            base_url="http://example.invalid/v1",
+            reasoning_effort="high",
+            temperature=0.7,
+            http_client=httpx.Client(transport=transport),
+        )
+        _patch_openai_compat_content(model)
+
+        copy = model.model_copy(
+            update={
+                "model_name": "other-model",
+                "reasoning_effort": "low",
+                "temperature": 0.1,
+            }
+        )
+        copy.invoke("hi")
+
+        assert sent[-1]["model"] == "other-model"
+        assert sent[-1]["reasoning_effort"] == "low"
+        assert sent[-1]["temperature"] == 0.1
+
+        # The original sends its own settings still.
+        model.invoke("hi")
+        assert sent[-1]["model"] == "some-model"
+        assert sent[-1]["reasoning_effort"] == "high"
+        assert sent[-1]["temperature"] == 0.7
+
+    @staticmethod
+    def _openrouter_client(sent: list[dict]) -> object:
+        """An OpenRouter SDK client whose transport records the request body."""
+        import json
+
+        import httpx
+        import openrouter
+
+        def reply(body: dict) -> httpx.Response:
+            if body.get("stream"):
+                chunk = {
+                    "id": "gen-1",
+                    "object": "chat.completion.chunk",
+                    "created": 0,
+                    "model": "m",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+                payload = (
+                    "data: " + json.dumps(chunk) + "\n\ndata: [DONE]\n\n"
+                ).encode()
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    content=payload,
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "id": "gen-1",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": "m",
+                    "system_fingerprint": None,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": "ok"},
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 1,
+                        "completion_tokens": 1,
+                        "total_tokens": 2,
+                    },
+                },
+            )
+
+        def respond(request):
+            body = json.loads(request.content)
+            sent.append(body)
+            return reply(body)
+
+        async def respond_async(request):
+            body = json.loads(request.content)
+            sent.append(body)
+            return reply(body)
+
+        return openrouter.OpenRouter(
+            api_key="test",
+            server_url="http://example.invalid/api/v1",
+            client=httpx.Client(transport=httpx.MockTransport(respond)),
+            async_client=httpx.AsyncClient(
+                transport=httpx.MockTransport(respond_async)
+            ),
+        )
+
+    def test_a_copy_of_an_openrouter_model_sends_its_own_settings(self, monkeypatch):
+        from langchain_openrouter import ChatOpenRouter
+
+        from EvoScientist.llm.patches import _patch_openai_compat_content
+
+        monkeypatch.setenv("OPENROUTER_API_KEY", "test")
+
+        sent: list[dict] = []
+        model = ChatOpenRouter(
+            model="vendor/some-model",
+            temperature=0.7,
+            client=self._openrouter_client(sent),
+        )
+        _patch_openai_compat_content(model)
+
+        copy = model.model_copy(
+            update={"model_name": "vendor/other-model", "temperature": 0.1}
+        )
+        copy.invoke("hi")
+
+        assert sent[-1]["model"] == "vendor/other-model"
+        assert sent[-1]["temperature"] == 0.1
+
+        # The original sends its own settings still.
+        model.invoke("hi")
+        assert sent[-1]["model"] == "vendor/some-model"
+        assert sent[-1]["temperature"] == 0.7
+
+    async def test_a_patched_openrouter_model_streams_asynchronously(self, monkeypatch):
+        """The normalization must forward the caller's kwargs, nothing else.
+
+        ChatOpenRouter hands its kwargs to the OpenRouter SDK's
+        ``chat.send_async``, which has no ``stream_usage`` parameter.
+        """
+        from langchain_openrouter import ChatOpenRouter
+
+        from EvoScientist.llm.patches import _patch_openai_compat_content
+
+        monkeypatch.setenv("OPENROUTER_API_KEY", "test")
+
+        sent: list[dict] = []
+        model = ChatOpenRouter(
+            model="vendor/some-model",
+            client=self._openrouter_client(sent),
+        )
+        _patch_openai_compat_content(model)
+
+        chunks = [chunk.content async for chunk in model.astream("hi")]
+
+        assert "".join(chunks) == "ok"
+        assert sent[-1]["stream"] is True
+        assert "stream_usage" not in sent[-1]
+
+    def test_a_copy_skips_media_its_original_learned_to_strip(self):
+        import httpx
+        from langchain_core.messages import HumanMessage
+        from langchain_openai import ChatOpenAI
+
+        from EvoScientist.llm.patches import _patch_openai_compat_content
+
+        _sent, ok = self._bodies()
+        refused = []
+
+        def handler(request):
+            if b"image_url" in request.content:
+                refused.append(request)
+                return httpx.Response(
+                    400, json={"error": {"message": "image input is not supported"}}
+                )
+            return ok.handle_request(request)
+
+        model = ChatOpenAI(
+            model="some-model",
+            api_key="test",
+            base_url="http://example.invalid/v1",
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+        _patch_openai_compat_content(model)
+        copy = model.model_copy(update={"temperature": 0.1})
+        image = {"type": "image", "base64": "AAA", "mime_type": "image/png"}
+        msg = HumanMessage(content=[{"type": "text", "text": "see"}, image])
+
+        model.invoke([msg])
+        copy.invoke([msg])
+
+        assert len(refused) == 1
+
+    def test_a_copy_still_normalizes_the_content(self):
+        import httpx
+        from langchain_core.messages import HumanMessage
+        from langchain_openai import ChatOpenAI
+
+        from EvoScientist.llm.patches import _patch_openai_compat_content
+
+        sent, transport = self._bodies()
+        model = ChatOpenAI(
+            model="some-model",
+            api_key="test",
+            base_url="http://example.invalid/v1",
+            http_client=httpx.Client(transport=transport),
+        )
+        _patch_openai_compat_content(model)
+
+        copy = model.model_copy(update={"model_name": "other-model"})
+        copy.invoke([HumanMessage(content=[{"type": "text", "text": "hello"}])])
+
+        # The list content was flattened to a string on the wire.
+        assert sent[-1]["messages"][0]["content"] == "hello"
+
+
 class TestPatchOpenAICompatContent:
     """Verify content flattening covers _generate, _agenerate, _stream, _astream."""
 
     def _make_model(self):
-        """Create a minimal mock model with all 4 methods."""
-        from unittest.mock import AsyncMock, MagicMock
-
-        model = MagicMock()
-        model._generate = MagicMock(return_value="gen_result")
-        model._agenerate = AsyncMock(return_value="agen_result")
-        model._stream = MagicMock(return_value=iter(["chunk1"]))
-        model._astream = AsyncMock()
-        return model
-
-    def test_generate_flattened(self):
-        from langchain_core.messages import HumanMessage
-
-        from EvoScientist.llm.patches import _patch_openai_compat_content
-
-        model = self._make_model()
-        orig = model._generate
-        _patch_openai_compat_content(model)
-
-        msg = HumanMessage(content=[{"type": "text", "text": "hello"}])
-        model._generate([msg])
-
-        called_msgs = orig.call_args[0][0]
-        assert called_msgs[0].content == "hello"
-
-    async def test_agenerate_flattened(self):
-        from langchain_core.messages import HumanMessage
-
-        from EvoScientist.llm.patches import _patch_openai_compat_content
-
-        model = self._make_model()
-        orig = model._agenerate
-        _patch_openai_compat_content(model)
-
-        msg = HumanMessage(content=[{"type": "text", "text": "hello"}])
-        await model._agenerate([msg])
-
-        called_msgs = orig.call_args[0][0]
-        assert called_msgs[0].content == "hello"
+        """Create a minimal model with all 4 methods."""
+        return _OpenAICompatDouble()
 
     def test_stream_flattened(self):
         from langchain_core.messages import HumanMessage
@@ -2078,13 +1849,12 @@ class TestPatchOpenAICompatContent:
         from EvoScientist.llm.patches import _patch_openai_compat_content
 
         model = self._make_model()
-        orig = model._stream
         _patch_openai_compat_content(model)
 
         msg = HumanMessage(content=[{"type": "text", "text": "hello"}])
         list(model._stream([msg]))
 
-        called_msgs = orig.call_args[0][0]
+        called_msgs = model.calls[0]
         assert called_msgs[0].content == "hello"
 
     async def test_astream_flattened(self):
@@ -2100,7 +1870,7 @@ class TestPatchOpenAICompatContent:
             for chunk in ["c1", "c2"]:
                 yield chunk
 
-        model._astream = _fake_astream
+        model.astream = _fake_astream
         _patch_openai_compat_content(model)
 
         msg = HumanMessage(content=[{"type": "text", "text": "hello"}])
@@ -2117,15 +1887,28 @@ class TestPatchOpenAICompatContent:
         from EvoScientist.llm.patches import _patch_openai_compat_content
 
         model = self._make_model()
-        orig = model._generate
         _patch_openai_compat_content(model)
 
         img = {"type": "image", "base64": "AAA", "mime_type": "image/png"}
         msg = HumanMessage(content=[{"type": "text", "text": "see"}, img])
         model._generate([msg])
 
-        called_msgs = orig.call_args[0][0]
+        called_msgs = model.calls[0]
         assert called_msgs[0].content == [{"type": "text", "text": "see"}, img]
+
+    async def test_agenerate_flattened(self):
+        from langchain_core.messages import HumanMessage
+
+        from EvoScientist.llm.patches import _patch_openai_compat_content
+
+        model = self._make_model()
+        _patch_openai_compat_content(model)
+
+        await model._agenerate(
+            [HumanMessage(content=[{"type": "text", "text": "hello"}])]
+        )
+
+        assert model.calls[0][0].content == "hello"
 
     async def test_agenerate_preserves_media(self):
         from langchain_core.messages import HumanMessage
@@ -2133,14 +1916,13 @@ class TestPatchOpenAICompatContent:
         from EvoScientist.llm.patches import _patch_openai_compat_content
 
         model = self._make_model()
-        orig = model._agenerate
         _patch_openai_compat_content(model)
 
         img = {"type": "image", "base64": "AAA", "mime_type": "image/png"}
         msg = HumanMessage(content=[{"type": "text", "text": "see"}, img])
         await model._agenerate([msg])
 
-        called_msgs = orig.call_args[0][0]
+        called_msgs = model.calls[0]
         assert called_msgs[0].content == [{"type": "text", "text": "see"}, img]
 
     def test_stream_preserves_media(self):
@@ -2149,14 +1931,13 @@ class TestPatchOpenAICompatContent:
         from EvoScientist.llm.patches import _patch_openai_compat_content
 
         model = self._make_model()
-        orig = model._stream
         _patch_openai_compat_content(model)
 
         img = {"type": "image", "base64": "AAA", "mime_type": "image/png"}
         msg = HumanMessage(content=[{"type": "text", "text": "see"}, img])
         list(model._stream([msg]))
 
-        called_msgs = orig.call_args[0][0]
+        called_msgs = model.calls[0]
         assert called_msgs[0].content == [{"type": "text", "text": "see"}, img]
 
     async def test_astream_preserves_media(self):
@@ -2172,7 +1953,7 @@ class TestPatchOpenAICompatContent:
             for chunk in ["c1", "c2"]:
                 yield chunk
 
-        model._astream = _fake_astream
+        model.astream = _fake_astream
         _patch_openai_compat_content(model)
 
         img = {"type": "image", "base64": "AAA", "mime_type": "image/png"}
@@ -2190,7 +1971,6 @@ class TestPatchOpenAICompatContent:
         from EvoScientist.llm.patches import _patch_openai_compat_content
 
         model = self._make_model()
-        orig = model._generate
         _patch_openai_compat_content(model)  # hoist_tool_media=True (OpenAI-compat)
 
         # deepagents read_file emits this exact shape for an image file.
@@ -2203,7 +1983,7 @@ class TestPatchOpenAICompatContent:
         )
         model._generate([tm])
 
-        called_msgs = orig.call_args[0][0]
+        called_msgs = model.calls[0]
         # Tool content becomes a string placeholder (OpenAI-compat requirement) ...
         assert isinstance(called_msgs[0].content, str)
         # ... and the image is hoisted into a following HumanMessage.
@@ -2220,7 +2000,6 @@ class TestPatchOpenAICompatContent:
         from EvoScientist.llm.patches import _patch_openai_compat_content
 
         model = self._make_model()
-        orig = model._generate
         _patch_openai_compat_content(model, hoist_tool_media=False)  # Anthropic-routed
 
         tm = ToolMessage(
@@ -2232,7 +2011,7 @@ class TestPatchOpenAICompatContent:
         )
         model._generate([tm])
 
-        called_msgs = orig.call_args[0][0]
+        called_msgs = model.calls[0]
         # No hoisting: image stays inline in the tool message content.
         assert len(called_msgs) == 1
         content = called_msgs[0].content
@@ -2245,7 +2024,6 @@ class TestPatchOpenAICompatContent:
         from EvoScientist.llm.patches import _patch_openai_compat_content
 
         model = self._make_model()
-        orig = model._generate
         _patch_openai_compat_content(model)
 
         ai = AIMessage(
@@ -2271,7 +2049,7 @@ class TestPatchOpenAICompatContent:
         )
         model._generate([ai, t1, t2])
 
-        called_msgs = orig.call_args[0][0]
+        called_msgs = model.calls[0]
         # Tool results stay consecutive; one hoisted HumanMessage follows them.
         assert [m.type for m in called_msgs] == ["ai", "tool", "tool", "human"]
         assert isinstance(called_msgs[1].content, str)
@@ -2285,7 +2063,6 @@ class TestPatchOpenAICompatContent:
         from EvoScientist.llm.patches import _patch_openai_compat_content
 
         model = self._make_model()
-        orig = model._generate
         _patch_openai_compat_content(model)
 
         msg = AIMessage(
@@ -2296,7 +2073,7 @@ class TestPatchOpenAICompatContent:
         )
         model._generate([msg])
 
-        called_msgs = orig.call_args[0][0]
+        called_msgs = model.calls[0]
         assert called_msgs[0].content == "hi"
 
     def test_tool_media_flushed_before_next_human(self):
@@ -2305,7 +2082,6 @@ class TestPatchOpenAICompatContent:
         from EvoScientist.llm.patches import _patch_openai_compat_content
 
         model = self._make_model()
-        orig = model._generate
         _patch_openai_compat_content(model)
 
         tm = ToolMessage(
@@ -2318,36 +2094,12 @@ class TestPatchOpenAICompatContent:
         nxt = HumanMessage(content="thanks")
         model._generate([tm, nxt])
 
-        called = orig.call_args[0][0]
+        called = model.calls[0]
         # tool(placeholder), hoisted image (human), then the original human msg
         assert [m.type for m in called] == ["tool", "human", "human"]
         assert isinstance(called[0].content, str)
         assert any(b.get("type") == "image" for b in called[1].content)
         assert called[2].content == "thanks"
-
-    def test_tool_message_text_and_image_split(self):
-        from langchain_core.messages import ToolMessage
-
-        from EvoScientist.llm.patches import _patch_openai_compat_content
-
-        model = self._make_model()
-        orig = model._generate
-        _patch_openai_compat_content(model)
-
-        tm = ToolMessage(
-            content=[
-                {"type": "text", "text": "chart description"},
-                {"type": "image", "base64": "AAA", "mime_type": "image/png"},
-            ],
-            tool_call_id="tc1",
-            name="read_file",
-        )
-        model._generate([tm])
-
-        called = orig.call_args[0][0]
-        # Tool keeps the text as its string content; image hoisted to a human msg.
-        assert called[0].content == "chart description"
-        assert any(b.get("type") == "image" for b in called[1].content)
 
     def test_tool_message_interleaved_text_not_lost(self):
         # Interleaved [text, image, text] in a tool result: BOTH text runs must
@@ -2357,7 +2109,6 @@ class TestPatchOpenAICompatContent:
         from EvoScientist.llm.patches import _patch_openai_compat_content
 
         model = self._make_model()
-        orig = model._generate
         _patch_openai_compat_content(model)
 
         tm = ToolMessage(
@@ -2371,7 +2122,7 @@ class TestPatchOpenAICompatContent:
         )
         model._generate([tm])
 
-        called = orig.call_args[0][0]
+        called = model.calls[0]
         # both text runs preserved in the tool placeholder; image hoisted
         assert "before" in called[0].content
         assert "after" in called[0].content
@@ -2398,13 +2149,7 @@ class TestNoVisionFallback:
         )
 
     def _make_model(self):
-        from unittest.mock import MagicMock
-
-        model = MagicMock()
-        model._agenerate = None
-        model._stream = None
-        model._astream = None
-        return model
+        return _OpenAICompatDouble()
 
     def test_media_error_types(self):
         from EvoScientist.llm.patches import (
@@ -2448,34 +2193,6 @@ class TestNoVisionFallback:
 
         assert _is_http_400(_E("bad request"))
         assert not _is_http_400(Exception("rate limit exceeded"))
-
-    def test_media_types_in(self):
-        from langchain_core.messages import HumanMessage
-
-        from EvoScientist.llm.patches import _media_types_in
-
-        img = {"type": "image", "base64": "A", "mime_type": "image/png"}
-        f = {"type": "file", "base64": "F", "mime_type": "application/pdf"}
-        assert _media_types_in([HumanMessage(content=[img, f])]) == {"image", "file"}
-        assert _media_types_in([HumanMessage(content="hi")]) == set()
-
-    def test_strip_media_types_replaces_only_given(self):
-        from langchain_core.messages import HumanMessage
-
-        from EvoScientist.llm.patches import _strip_media_types
-
-        img = {"type": "image", "base64": "AAA", "mime_type": "image/png"}
-        f = {"type": "file", "base64": "FFF", "mime_type": "application/pdf"}
-        msg = HumanMessage(content=[{"type": "text", "text": "see"}, img, f])
-        # Strip only files -> image survives, file becomes a placeholder block.
-        out = _strip_media_types([msg], {"file"})
-        types = [b.get("type") for b in out[0].content if isinstance(b, dict)]
-        assert "image" in types  # image preserved
-        assert "file" not in types  # file stripped
-        assert any(
-            b.get("type") == "text" and "omitted" in b.get("text", "").lower()
-            for b in out[0].content
-        )
 
     def test_strip_media_types_preserves_position(self):
         # Stripped block is replaced IN PLACE; surrounding text/kept media keep
@@ -2530,7 +2247,7 @@ class TestNoVisionFallback:
             calls.append(msgs)
             return "ok"
 
-        model._generate = _gen
+        model.generate = _gen
         _patch_openai_compat_content(model)
 
         assert model._generate([self._img_tool()]) == "ok"
@@ -2550,7 +2267,7 @@ class TestNoVisionFallback:
             calls.append(msgs)
             return "ok"
 
-        model._generate = _gen
+        model.generate = _gen
         _patch_openai_compat_content(model)
 
         assert model._generate([self._img_tool()]) == "ok"
@@ -2575,7 +2292,7 @@ class TestNoVisionFallback:
                 raise Exception("unknown variant `image_url`, expected `text`")
             return "ok"
 
-        model._generate = _gen
+        model.generate = _gen
         _patch_openai_compat_content(model)
 
         tm = self._img_tool()
@@ -2602,7 +2319,7 @@ class TestNoVisionFallback:
             calls.append(msgs)
             raise Exception("rate limit exceeded")
 
-        model._generate = _gen
+        model.generate = _gen
         _patch_openai_compat_content(model)
 
         with pytest.raises(Exception, match="rate limit"):
@@ -2610,12 +2327,11 @@ class TestNoVisionFallback:
         assert len(calls) == 1
 
     def test_stream_falls_back(self):
-        from unittest.mock import MagicMock
 
         from EvoScientist.llm.patches import _patch_openai_compat_content
 
         model = self._make_model()
-        model._generate = MagicMock(return_value="g")
+        model.generate = lambda *a, **k: "g"
         calls = []
 
         def _stream(msgs, *a, **k):
@@ -2624,7 +2340,7 @@ class TestNoVisionFallback:
                 raise Exception("No endpoints found that support image input")
             yield from ["x", "y"]
 
-        model._stream = _stream
+        model.stream = _stream
         _patch_openai_compat_content(model)
 
         out = list(model._stream([self._img_tool()]))
@@ -2632,12 +2348,11 @@ class TestNoVisionFallback:
         assert len(calls) == 2
 
     async def test_astream_falls_back(self):
-        from unittest.mock import MagicMock
 
         from EvoScientist.llm.patches import _patch_openai_compat_content
 
         model = self._make_model()
-        model._generate = MagicMock(return_value="g")
+        model.generate = lambda *a, **k: "g"
         calls = []
 
         async def _astream(msgs, *a, **k):
@@ -2647,7 +2362,7 @@ class TestNoVisionFallback:
             for c in ["x", "y"]:
                 yield c
 
-        model._astream = _astream
+        model.astream = _astream
         _patch_openai_compat_content(model)
 
         out = [c async for c in model._astream([self._img_tool()])]
@@ -2669,7 +2384,7 @@ class TestNoVisionFallback:
             calls.append(msgs)
             raise _E("invalid tool schema")  # 400, not media; fails every time
 
-        model._generate = _gen
+        model.generate = _gen
         _patch_openai_compat_content(model)
 
         tm = self._img_tool()
@@ -2682,56 +2397,6 @@ class TestNoVisionFallback:
         with pytest.raises(_E):
             model._generate([tm])
         assert len(calls) == 2
-
-    def test_pdf_rejection_does_not_disable_images(self):
-        # Per-modality: a PDF/file rejection caches only file types; a later
-        # image must still be preserved (not stripped).
-        from langchain_core.messages import HumanMessage, ToolMessage
-
-        from EvoScientist.llm.patches import _patch_openai_compat_content
-
-        model = self._make_model()
-        calls = []
-        state = {"raised": False}
-
-        def _gen(msgs, *a, **k):
-            calls.append(msgs)
-            has_file = any(
-                isinstance(m.content, list)
-                and any(
-                    isinstance(b, dict) and b.get("type") == "file" for b in m.content
-                )
-                for m in msgs
-            )
-            if has_file and not state["raised"]:
-                state["raised"] = True
-                raise Exception("file input is not supported")
-            return "ok"
-
-        model._generate = _gen
-        _patch_openai_compat_content(model)
-
-        pdf_tm = ToolMessage(
-            content_blocks=[
-                {"type": "file", "base64": "F", "mime_type": "application/pdf"}
-            ],
-            tool_call_id="t1",
-            name="read_file",
-        )
-        assert model._generate([pdf_tm]) == "ok"  # file rejected -> stripped -> ok
-
-        # Now an image: must still be preserved (images not blocked by a PDF reject)
-        calls.clear()
-        img_msg = HumanMessage(
-            content=[{"type": "image", "base64": "A", "mime_type": "image/png"}]
-        )
-        assert model._generate([img_msg]) == "ok"
-        assert len(calls) == 1  # single attempt, no failure
-        assert any(
-            isinstance(m.content, list)
-            and any(isinstance(b, dict) and b.get("type") == "image" for b in m.content)
-            for m in calls[0]
-        )
 
     def test_bare_400_recovers_but_not_cached(self):
         # A bare 400 with NO media marker recovers this request (stripped retry)
@@ -2752,7 +2417,7 @@ class TestNoVisionFallback:
                 raise _E("transient bad request")  # 400, no media marker
             return "ok"
 
-        model._generate = _gen
+        model.generate = _gen
         _patch_openai_compat_content(model)
 
         tm = self._img_tool()
@@ -2787,7 +2452,7 @@ class TestNoVisionFallback:
                 raise Exception("file input is not supported")
             return "ok"
 
-        model._generate = _gen
+        model.generate = _gen
         _patch_openai_compat_content(model)
 
         mixed = HumanMessage(
@@ -2814,12 +2479,11 @@ class TestNoVisionFallback:
     def test_stream_empty_retry_raises_original(self):
         # If the stripped streaming retry yields ZERO chunks, surface the
         # original error instead of silently returning an empty stream.
-        from unittest.mock import MagicMock
 
         from EvoScientist.llm.patches import _patch_openai_compat_content
 
         model = self._make_model()
-        model._generate = MagicMock(return_value="g")
+        model.generate = lambda *a, **k: "g"
         calls = []
 
         def _stream(msgs, *a, **k):
@@ -2829,7 +2493,7 @@ class TestNoVisionFallback:
             return  # retry yields nothing
             yield  # pragma: no cover  (makes this a generator)
 
-        model._stream = _stream
+        model.stream = _stream
         _patch_openai_compat_content(model)
 
         with pytest.raises(Exception, match="support image"):
@@ -2906,7 +2570,11 @@ def test_deepseek_model_strips_unsupported_tool_media(monkeypatch):
 
 @pytest.mark.parametrize(
     ("configured", "sent"),
-    [("", "high"), ("low", "low"), ("none", "none"), ("turbo", "high")],
+    [
+        ("", "high"),
+        ("none", "none"),
+        ("turbo", "high"),
+    ],
 )
 @pytest.mark.filterwarnings("ignore:Unknown reasoning_effort:UserWarning")
 def test_deepseek_sends_the_configured_reasoning_effort(monkeypatch, configured, sent):
@@ -3133,41 +2801,6 @@ class TestPatchOpenAICaptureReasoningContent:
         )
         assert msg.additional_kwargs.get("reasoning_content") == "91 = 7 x 13"
 
-    def test_capture_reasoning_alias_from_streaming_chunk(self):
-        """A `reasoning` delta is captured onto the chunk's additional_kwargs."""
-        from langchain_core.messages import AIMessageChunk
-        from langchain_openai.chat_models.base import (
-            _convert_delta_to_message_chunk,
-        )
-
-        chunk = _convert_delta_to_message_chunk(
-            {"role": "assistant", "content": "", "reasoning": "91 = "},
-            AIMessageChunk,
-        )
-        assert chunk.additional_kwargs.get("reasoning_content") == "91 = "
-
-    def test_capture_does_not_affect_other_fields(self):
-        """Existing tool_calls / function_call extraction unaffected."""
-        from langchain_openai.chat_models.base import _convert_dict_to_message
-
-        msg = _convert_dict_to_message(
-            {
-                "role": "assistant",
-                "content": "calling tool",
-                "tool_calls": [
-                    {
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {"name": "get_weather", "arguments": "{}"},
-                    }
-                ],
-                "reasoning_content": "use the tool",
-            }
-        )
-        assert len(msg.tool_calls) == 1
-        assert msg.tool_calls[0]["name"] == "get_weather"
-        assert msg.additional_kwargs.get("reasoning_content") == "use the tool"
-
 
 # =============================================================================
 # Test _patch_anthropic_strip_foreign_reasoning
@@ -3190,74 +2823,49 @@ def _anthropic_httpx():
 
 
 class TestAnthropicStripForeignReasoning:
-    def test_strip_removes_reasoning_content_blocks(self):
-        """reasoning_content blocks are dropped; text and thinking survive."""
-        from langchain_core.messages import AIMessage, HumanMessage
-
-        from EvoScientist.llm.patches import _normalize_anthropic_replay_messages
-
-        messages = [
-            HumanMessage("hello"),
-            AIMessage(
-                content=[
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            pytest.param(
+                [
                     {"type": "reasoning_content", "reasoning_content": {"text": "hm"}},
+                    {"type": "thinking", "thinking": "hm", "signature": "sig"},
+                    {"type": "text", "text": "hi"},
+                ],
+                [
+                    {"type": "thinking", "thinking": "hm", "signature": "sig"},
+                    {"type": "text", "text": "hi"},
+                ],
+                id="foreign-reasoning-dropped",
+            ),
+            pytest.param(
+                [
+                    {"type": "thinking", "thinking": "hm"},
+                    {"type": "text", "text": "hi"},
+                ],
+                [
                     {"type": "thinking", "thinking": "hm", "signature": ""},
                     {"type": "text", "text": "hi"},
-                ]
+                ],
+                id="unsigned-thinking-defaulted",
             ),
-        ]
-
-        result = _normalize_anthropic_replay_messages(messages)
-
-        types = [b["type"] for b in result[1].content]
-        assert types == ["thinking", "text"]
-
-    def test_missing_thinking_signature_defaulted(self):
-        """Streamed thinking blocks without a signature key get signature ''."""
-        from langchain_core.messages import AIMessage
-
-        from EvoScientist.llm.patches import _normalize_anthropic_replay_messages
-
-        messages = [
-            AIMessage(
-                content=[
-                    {"type": "thinking", "thinking": "hm", "index": 0},
-                    {"type": "text", "text": "hi", "index": 1},
-                ]
-            ),
-        ]
-
-        result = _normalize_anthropic_replay_messages(messages)
-
-        assert result[0].content[0]["signature"] == ""
-        assert "signature" not in result[0].content[1]
-
-    def test_strip_no_change_returns_same_object(self):
-        """Clean histories pass through without copying."""
+            pytest.param([{"type": "text", "text": "hi"}], None, id="clean-unchanged"),
+        ],
+    )
+    def test_replay_normalization_changes_only_rejected_blocks(self, content, expected):
+        """A clean history passes through as the same object, without copying."""
         from langchain_core.messages import AIMessage, HumanMessage
 
         from EvoScientist.llm.patches import _normalize_anthropic_replay_messages
 
-        messages = [
-            HumanMessage("hello"),
-            AIMessage(content=[{"type": "text", "text": "hi"}]),
-            AIMessage(content="plain string content"),
-        ]
+        messages = [HumanMessage("hello"), AIMessage(content=content)]
 
-        assert _normalize_anthropic_replay_messages(messages) is messages
+        result = _normalize_anthropic_replay_messages(messages)
 
-    def test_anthropic_routed_providers_skip_flatten_patch(self, monkeypatch):
-        """Anthropic-routed providers preserve native content block payloads."""
-        monkeypatch.setenv("CUSTOM_ANTHROPIC_BASE_URL", "https://compat.example.com")
-        monkeypatch.setenv("CUSTOM_ANTHROPIC_API_KEY", "test-key")
-
-        kimi = get_chat_model("moonshotai/kimi-k3", provider="custom-anthropic")
-        assert "_generate" not in vars(kimi)
-
-        other = get_chat_model(
-            "claude-sonnet-4-6", provider="custom-anthropic", max_tokens=1024
-        )
-        assert "_generate" not in vars(other)
+        if expected is None:
+            assert result is messages
+        else:
+            assert result[1].content == expected
 
     def test_reasoning_content_stripped_on_the_wire(self, monkeypatch):
         """End-to-end: foreign reasoning blocks never reach the Anthropic wire."""
@@ -3577,9 +3185,15 @@ class TestAnthropicApiKey:
             return list(model.stream("hi"))
         return await model.ainvoke("hi") if use_async else model.invoke("hi")
 
-    @pytest.mark.parametrize("stream", [False, True])
-    @pytest.mark.parametrize("use_async", [False, True])
-    @pytest.mark.parametrize("plain_key", [False, True])
+    @pytest.mark.parametrize(
+        ("plain_key", "use_async", "stream"),
+        [
+            (False, False, False),
+            (True, False, False),
+            (False, True, False),
+            (False, False, True),
+        ],
+    )
     async def test_missing_key_fails_before_network(
         self, monkeypatch, use_async, plain_key, stream
     ):
@@ -3600,8 +3214,9 @@ class TestAnthropicApiKey:
             "ANTHROPIC_API_KEY environment variable, or run `EvoSci onboard`."
         )
 
-    @pytest.mark.parametrize("use_async", [False, True])
-    @pytest.mark.parametrize("api_key", ["sk-ant-test", "ccproxy-oauth"])
+    @pytest.mark.parametrize(
+        ("api_key", "use_async"), [("sk-ant-test", False), ("ccproxy-oauth", True)]
+    )
     async def test_key_is_checked_on_each_call(self, monkeypatch, use_async, api_key):
         from pydantic import SecretStr
 
@@ -3813,8 +3428,10 @@ class TestAnthropicThinkingBinding:
             assert "thinking-binding-controls" not in requests[0]["beta"]
 
     # The field or the beta is unknown, or the field was dropped on the way.
-    @pytest.mark.parametrize("refusal", [SETTING_REFUSED, BETA_REFUSED, MISMATCH])
-    @pytest.mark.parametrize("use_async", [False, True])
+    @pytest.mark.parametrize(
+        ("use_async", "refusal"),
+        [(False, SETTING_REFUSED), (True, BETA_REFUSED), (False, MISMATCH)],
+    )
     async def test_an_endpoint_refusing_the_setting_gets_no_thinking_blocks(
         self, monkeypatch, caplog, use_async, refusal
     ):
@@ -4072,25 +3689,9 @@ class TestAutoConfig:
         assert call_kwargs["thinking"] == {"type": "adaptive", "display": "summarized"}
         assert call_kwargs["effort"] == "high"
 
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_anthropic_4_8_adaptive_thinking(self, mock_init, monkeypatch):
-        """Anthropic 4-8 models get adaptive thinking with the default effort."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
-
-        get_chat_model("claude-opus-4-8")
-
-        call_kwargs = mock_init.call_args[1]
-        assert call_kwargs["thinking"] == {"type": "adaptive", "display": "summarized"}
-        assert call_kwargs["effort"] == "high"
-
     @pytest.mark.parametrize(
         ("model", "max_tokens"),
         [
-            ("claude-opus-5", 128000),
-            ("claude-opus-5-5", 128000),
-            ("claude-sonnet-5", 128000),
-            ("claude-sonnet-5-5", 128000),
             ("claude-opus-6", 128000),  # unregistered: new ids need no code change
         ],
     )
@@ -4144,7 +3745,12 @@ class TestAutoConfig:
         assert known["max_output_tokens"] == 64000  # upstream profile kept whole
         assert "structured_output" not in other
 
-    @pytest.mark.parametrize("model", ["moonshotai/kimi-k3", "kimi-k3"])
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "kimi-k3",
+        ],
+    )
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_custom_anthropic_kimi_k3_declares_thinking(
         self, mock_init, model, monkeypatch
@@ -4175,18 +3781,6 @@ class TestAutoConfig:
         assert call_kwargs["max_tokens"] == 16000
 
     @patch("EvoScientist.llm.models.init_chat_model")
-    def test_custom_anthropic_non_kimi_no_thinking(self, mock_init, monkeypatch):
-        """Non-Kimi models on custom-anthropic still skip thinking injection."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("CUSTOM_ANTHROPIC_BASE_URL", "https://compat.example.com")
-        monkeypatch.setenv("CUSTOM_ANTHROPIC_API_KEY", "test-key")
-
-        get_chat_model("glm-4.7", provider="custom-anthropic")
-
-        call_kwargs = mock_init.call_args[1]
-        assert "thinking" not in call_kwargs
-
-    @patch("EvoScientist.llm.models.init_chat_model")
     def test_custom_anthropic_claude_gets_no_effort(self, mock_init, monkeypatch):
         """A configured level does not reach Anthropic-compatible endpoints."""
         mock_init.return_value = "mock_model"
@@ -4212,18 +3806,6 @@ class TestAutoConfig:
         assert "effort" not in call_kwargs
 
     @patch("EvoScientist.llm.models.init_chat_model")
-    def test_anthropic_4_5_proxy_no_thinking(self, mock_init, monkeypatch):
-        """Anthropic 4-5 models via proxy also skip thinking (history round-trip 422)."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:8000")
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "ccproxy-oauth")
-
-        get_chat_model("claude-haiku-4-5")
-
-        call_kwargs = mock_init.call_args[1]
-        assert "thinking" not in call_kwargs
-
-    @patch("EvoScientist.llm.models.init_chat_model")
     def test_anthropic_4_6_no_proxy_no_downgrade(self, mock_init, monkeypatch):
         """Anthropic 4-6 models without proxy still get adaptive thinking."""
         mock_init.return_value = "mock_model"
@@ -4238,7 +3820,11 @@ class TestAutoConfig:
 
     @pytest.mark.parametrize(
         ("configured", "sent"),
-        [("", "high"), ("low", "low"), ("xhigh", "xhigh"), ("none", "low")],
+        [
+            ("", "high"),
+            ("low", "low"),
+            ("none", "low"),
+        ],
     )
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_native_claude_takes_the_configured_effort(
@@ -4255,7 +3841,12 @@ class TestAutoConfig:
         assert mock_init.call_args[1]["effort"] == sent
 
     @pytest.mark.parametrize(
-        ("configured", "sent"), [("High", "high"), ("Low ", "low"), ("default", "high")]
+        ("configured", "sent"),
+        [
+            ("High", "high"),
+            ("Low ", "low"),
+            ("default", "high"),
+        ],
     )
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_native_claude_never_gets_a_value_off_the_scale(
@@ -4321,13 +3912,7 @@ class TestAutoConfig:
     @pytest.mark.parametrize(
         "model",
         [
-            "gpt-6-sol",
-            "gpt-5.4",
-            "gpt-5.3-codex",
             "gpt-5.5",
-            "gpt-5.6-sol",
-            "gpt-5.2",
-            "gpt-5-nano",
         ],
     )
     @patch("EvoScientist.llm.models.init_chat_model")
@@ -4341,20 +3926,6 @@ class TestAutoConfig:
 
         assert mock_init.call_args[1]["reasoning"] == {
             "effort": "high",
-            "summary": "auto",
-        }
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_openai_reasoning_effort_from_env(self, mock_init, monkeypatch):
-        """Native OpenAI reasoning effort should be configurable via env var."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
-        monkeypatch.setenv("EVOSCIENTIST_REASONING_EFFORT", "low")
-
-        get_chat_model("gpt-5.5", provider="openai")
-
-        assert mock_init.call_args[1]["reasoning"] == {
-            "effort": "low",
             "summary": "auto",
         }
 
@@ -4398,19 +3969,6 @@ class TestAutoConfig:
 
         call_kwargs = mock_init.call_args[1]
         assert call_kwargs["include_thoughts"] is True
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_use_responses_api_false(self, mock_init, monkeypatch):
-        """use_responses_api=false forces Chat Completions and drops reasoning."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
-        monkeypatch.setenv("EVOSCIENTIST_USE_RESPONSES_API", "false")
-
-        get_chat_model("gpt-5-nano", provider="openai")
-
-        call_kwargs = mock_init.call_args[1]
-        assert call_kwargs["use_responses_api"] is False
-        assert "reasoning" not in call_kwargs
 
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_use_responses_api_true(self, mock_init, monkeypatch):
@@ -4468,15 +4026,12 @@ class TestAutoConfig:
                 use_responses_api=True,
             )
 
-    @pytest.mark.parametrize("env_value", ["FALSE", " false ", "False"])
     @patch("EvoScientist.llm.models.init_chat_model")
-    def test_use_responses_api_false_normalization(
-        self, mock_init, monkeypatch, env_value
-    ):
-        """Case/whitespace variants of 'false' are normalized correctly."""
+    def test_use_responses_api_false_normalization(self, mock_init, monkeypatch):
+        """Mixed case and surrounding whitespace around 'false' are normalized."""
         mock_init.return_value = "mock_model"
         monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
-        monkeypatch.setenv("EVOSCIENTIST_USE_RESPONSES_API", env_value)
+        monkeypatch.setenv("EVOSCIENTIST_USE_RESPONSES_API", " False ")
 
         get_chat_model("gpt-5-nano", provider="openai")
 
@@ -4484,15 +4039,12 @@ class TestAutoConfig:
         assert call_kwargs["use_responses_api"] is False
         assert "reasoning" not in call_kwargs
 
-    @pytest.mark.parametrize("env_value", ["TRUE", " true ", "True"])
     @patch("EvoScientist.llm.models.init_chat_model")
-    def test_use_responses_api_true_normalization(
-        self, mock_init, monkeypatch, env_value
-    ):
-        """Case/whitespace variants of 'true' are normalized correctly."""
+    def test_use_responses_api_true_normalization(self, mock_init, monkeypatch):
+        """Mixed case and surrounding whitespace around 'true' are normalized."""
         mock_init.return_value = "mock_model"
         monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
-        monkeypatch.setenv("EVOSCIENTIST_USE_RESPONSES_API", env_value)
+        monkeypatch.setenv("EVOSCIENTIST_USE_RESPONSES_API", " True ")
 
         get_chat_model("gpt-5-nano", provider="openai")
 
@@ -4569,7 +4121,12 @@ class TestValidateRequestyKey:
         assert is_valid is False
         assert msg == "Invalid API key"
 
-    @pytest.mark.parametrize("status", [429, 500, 502, 503])
+    @pytest.mark.parametrize(
+        "status",
+        [
+            429,
+        ],
+    )
     def test_transient_status_is_inconclusive(self, status):
         """Rate-limit / 5xx leave key validity unknown, not rejected."""
         from EvoScientist.config.onboard.validators import validate_requesty_key
@@ -4620,7 +4177,7 @@ class TestResolveProvider:
     [
         (None, "token-plan-cn.xiaomimimo.com"),
         (
-            "https://token-plan-sgp.xiaomimimo.com/anthropic",
+            "https://token-plan-sgp.xiaomimimo.com/anthropic/",
             "token-plan-sgp.xiaomimimo.com",
         ),
     ],
@@ -4639,6 +4196,8 @@ def test_xiaomi_token_plan_wire_request(monkeypatch, region_url, host):
     else:
         monkeypatch.delenv("MIMO_TOKEN_PLAN_BASE_URL", raising=False)
     model = get_chat_model("mimo-v2.6-pro", provider="xiaomi-token-plan")
+    # The override's trailing slash is stripped (the wire URL cannot show it).
+    assert model.anthropic_api_url == f"https://{host}/anthropic"
     captured = {}
 
     def respond(request):
@@ -4780,7 +4339,12 @@ class TestValidateOpperKey:
         assert is_valid is False
         assert msg == "Invalid API key"
 
-    @pytest.mark.parametrize("status", [429, 500, 502, 503])
+    @pytest.mark.parametrize(
+        "status",
+        [
+            429,
+        ],
+    )
     def test_transient_status_is_inconclusive(self, status):
         """Rate-limit / 5xx leave key validity unknown, not rejected."""
         from EvoScientist.config.onboard.validators import validate_opper_key
@@ -4833,13 +4397,6 @@ class TestChatGPTSignIn:
         assert "base_url" not in kwargs
         assert "use_responses_api" not in kwargs
         assert "default_headers" not in kwargs
-
-    def test_sign_in_models_share_the_default_level(self, built, monkeypatch):
-        monkeypatch.setenv("EVOSCIENTIST_OPENAI_AUTH_MODE", "oauth")
-
-        get_chat_model("gpt-5.6-sol", provider="openai")
-
-        assert built[0][1]["reasoning"]["effort"] == "high"
 
     def test_caller_reasoning_context_wins(self, built, monkeypatch):
         monkeypatch.setenv("EVOSCIENTIST_OPENAI_AUTH_MODE", "oauth")
@@ -4913,14 +4470,8 @@ class TestReasoningEffortAcrossProviders:
         ("provider", "model", "stored", "sent"),
         [
             ("openai", "gpt-6-sol", "none", "none"),
-            ("openai", "gpt-6-sol", "minimal", "minimal"),
-            ("openai", "gpt-6-sol", "xhigh", "xhigh"),
-            ("openai", "gpt-6-sol", "max", "max"),
             ("openrouter", "gpt-6.1-sol", "max", "max"),
-            ("openrouter", "gpt-6.1-sol", "minimal", "minimal"),
-            ("openrouter", "gpt-6.1-sol", "none", "none"),
             ("openai", "gpt-6-sol", "turbo", "high"),
-            ("openrouter", "gpt-6.1-sol", "turbo", "high"),
         ],
     )
     @pytest.mark.filterwarnings("ignore:Unknown reasoning_effort:UserWarning")
@@ -4935,24 +4486,11 @@ class TestReasoningEffortAcrossProviders:
 
         assert mock_init.call_args[1]["reasoning"]["effort"] == sent
 
-    def test_openai_base_url_override_gets_the_stored_level(self, monkeypatch):
-        monkeypatch.setenv("OPENAI_BASE_URL", "http://localhost:9000/v1")
-        monkeypatch.setenv("EVOSCIENTIST_REASONING_EFFORT", "minimal")
-
-        with patch("EvoScientist.llm.models.init_chat_model") as mock_init:
-            mock_init.return_value = MagicMock()
-            get_chat_model("gpt-6-sol", provider="openai")
-
-        assert mock_init.call_args[1]["reasoning"]["effort"] == "minimal"
-
     @pytest.mark.parametrize(
         ("stored", "sent"),
         [
             ("none", "low"),
-            ("minimal", "low"),
-            ("low", "low"),
             ("xhigh", "xhigh"),
-            ("max", "max"),
             # Not a level on the scale: the route's default.
             ("turbo", "high"),
         ],

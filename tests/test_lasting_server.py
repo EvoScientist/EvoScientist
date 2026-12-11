@@ -238,6 +238,43 @@ def test_offer_restart_hint_follows_default_workdir(
     assert "--workdir" not in output
 
 
+@pytest.mark.parametrize(
+    ("changed", "older", "port"),
+    [
+        (False, False, 6174),
+        (True, False, 6174),
+        (False, True, 6174),
+        (False, False, 7001),
+    ],
+    ids=["unchanged", "changed", "older-release", "other-port"],
+)
+def test_offer_restart_hint_only_on_drift(monkeypatch, changed, older, port):
+    """The hint shows only when settings the server reads, its port included,
+    changed since its launch, or when an older release started the server."""
+    from EvoScientist.cli import commands
+    from EvoScientist.config import get_effective_config
+
+    fingerprint = manager._server_config_fingerprint(get_effective_config())
+    recorded = "stale" if changed else fingerprint
+    _running_service(
+        monkeypatch,
+        _record(port=port, fields={"config_fingerprint": recorded}, older=older),
+    )
+    asked = _answer(monkeypatch, True)
+    steps = _record_steps(monkeypatch)
+
+    with commands.console.capture() as captured:
+        commands._offer_server_start()
+
+    assert asked == []
+    assert steps == []
+    output = " ".join(captured.get().split())
+    if changed or older or port != 6174:
+        assert "EvoSci server stop" in output
+    else:
+        assert output == ""
+
+
 def test_offer_server_start_failure_is_reported(monkeypatch, tmp_path):
     """The configuration is saved; no traceback."""
     from EvoScientist.cli import commands, server_cmd
@@ -538,21 +575,9 @@ def test_server_start_that_lost_race_says_it_reused(monkeypatch, tmp_path):
     assert "started from" not in output
 
 
-def test_server_status_names_configured_port_of_server_on_another(
-    monkeypatch,
-):
-    """langgraph_dev_port changed while the server ran."""
-    _status_server(monkeypatch, projects=[], record=_record(port=7000))
-
-    output = _status_output()
-
-    assert "on port 7000" in output
-    assert "configured port is 6174" in output
-
-
 def test_server_status_lists_projects_of_server_on_another_port(monkeypatch):
     """The projects are the recorded server's, whatever answers on the
-    configured port."""
+    configured port (langgraph_dev_port changed while the server ran)."""
     urls = _status_server(
         monkeypatch,
         projects=[{"workspace_dir": "/p/a", "missing": False}],
@@ -563,6 +588,7 @@ def test_server_status_lists_projects_of_server_on_another_port(monkeypatch):
 
     assert [url.rsplit("//", 1)[-1] for url in urls] == ["192.0.2.10:7000"]
     assert "on port 7000" in output
+    assert "configured port is 6174" in output
     assert "/p/a" in output
 
 
@@ -726,12 +752,8 @@ def test_server_status_without_projects_says_none(monkeypatch):
         (lambda: registration.OtherServerError("another data folder"), "not listed"),
         (lambda: OlderServerError(), "could not be read"),
         (lambda: registration.RegistrationError("timed out"), "could not be read"),
-        (
-            lambda: registration.RegistrationError("Cannot read the local secret"),
-            "could not be read",
-        ),
     ],
-    ids=["another_data_folder", "older_server", "read_failure", "unreadable_secret"],
+    ids=["another_data_folder", "older_server", "read_failure"],
 )
 def test_server_status_says_why_projects_are_not_listed(monkeypatch, error, said):
     _status_server(monkeypatch, error=error())

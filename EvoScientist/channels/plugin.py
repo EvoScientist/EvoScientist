@@ -46,9 +46,7 @@ class ConfigAdapter(Protocol):
 class SecurityAdapter(Protocol):
     """DM policy and security warnings."""
 
-    def resolve_dm_policy(
-        self, ctx: Any
-    ) -> str: ...  # "open" | "allowlist" | "pairing"
+    def resolve_dm_policy(self, ctx: Any) -> str: ...  # "open" | "allowlist"
     def collect_warnings(self, ctx: Any) -> list[str]: ...
 
 
@@ -126,16 +124,6 @@ class ActionsAdapter(Protocol):
 
 
 @runtime_checkable
-class PairingAdapter(Protocol):
-    """DM pairing flow."""
-
-    id_label: str
-
-    def normalize_entry(self, entry: str) -> str: ...
-    async def notify_approval(self, ctx: Any) -> None: ...
-
-
-@runtime_checkable
 class OnboardingAdapter(Protocol):
     """Interactive setup wizard hooks."""
 
@@ -210,7 +198,6 @@ class ChannelPlugin:
     status: StatusAdapter | None = None
     heartbeat: HeartbeatAdapter | None = None
     actions: ActionsAdapter | None = None
-    pairing: PairingAdapter | None = None
     onboarding: OnboardingAdapter | None = None
 
     # Lifecycle
@@ -237,7 +224,6 @@ class ChannelPlugin:
             "status",
             "heartbeat",
             "actions",
-            "pairing",
             "onboarding",
         ]
         return [s for s in slot_names if getattr(self, s, None) is not None]

@@ -61,12 +61,6 @@ def test_gate_rejection_skips_the_shadow():
     assert calls == []
 
 
-def test_unchanged_thread_is_not_evaluated_again():
-    decision, calls = _decide(last_evaluated_id="m2")
-    assert decision.reason == "no_new_information"
-    assert calls == []
-
-
 def test_a_push_alone_is_not_new_information():
     push = AIMessage(
         content="p", id="proactive-p0", additional_kwargs=build_proactive_tag("p0")

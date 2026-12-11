@@ -127,8 +127,6 @@ def _expected(root: Path, case: str):
     [
         "unchanged",
         "modified",
-        "replaced",
-        "alias",
         "initial-unchanged",
         "initial-modified",
         "text-only",
@@ -287,19 +285,26 @@ async def _tui_handler(monkeypatch, workspace, msg, gateway):
         await app._process_channel_message(msg)
 
 
-@pytest.mark.parametrize("handler", [_serve_handler, _rich_handler, _tui_handler])
+_ALL_CASES = [
+    "unchanged",
+    "modified",
+    "replaced",
+    "alias",
+    "initial-unchanged",
+    "initial-modified",
+    "text-only",
+    "multiple",
+]
+_WIRING_CASES = ["unchanged", "modified", "initial-unchanged", "initial-modified"]
+
+
+# Every file-state case runs on serve; rich and tui share its bridge, so they
+# only need the reply and initial-media wiring cases.
 @pytest.mark.parametrize(
-    "case",
-    [
-        "unchanged",
-        "modified",
-        "replaced",
-        "alias",
-        "initial-unchanged",
-        "initial-modified",
-        "text-only",
-        "multiple",
-    ],
+    ("case", "handler"),
+    [(case, _serve_handler) for case in _ALL_CASES]
+    + [(case, _rich_handler) for case in _WIRING_CASES]
+    + [(case, _tui_handler) for case in _WIRING_CASES],
 )
 async def test_channel_question_answer_attachments(
     monkeypatch, workspace, handler, case

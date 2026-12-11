@@ -1,6 +1,6 @@
 [project]
 name = "EvoScientist"
-version = "0.4.4"
+version = "0.4.6"
 description = "EvoScientist: Towards Self-Evolving AI Scientists for End-to-End Scientific Discovery"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -16,7 +16,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
 ]
 dependencies = [
-    "deepagents[quickjs]~=0.7.41",
+    "deepagents[quickjs]~=0.7.44",
     "langchain-quickjs>=0.4.0",
     "langchain>=1.4.6",
     "langchain-anthropic>=1.7.6",
@@ -27,9 +27,9 @@ dependencies = [
     "langchain-nvidia-ai-endpoints>=1.5.0",
     "langchain-google-genai>=4.4.2",
     "langchain-ollama>=1.1.0",
-    "langchain-openrouter>=0.2.9",
-    # 0.11.0+ SSE regressions: teardown noise + mid-turn ReadTimeout
-    "openrouter>=0.10.8,<0.11.0",
+    "langchain-openrouter>=0.3.0",
+    # 1.3.73 lifts the SDK's pydantic<2.13 cap
+    "openrouter>=1.3.73",
     "tavily-python>=0.7",
     "pyyaml>=6.0",
     "rich>=15.0",

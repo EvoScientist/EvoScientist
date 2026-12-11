@@ -17,57 +17,6 @@ from EvoScientist.paths import Workspace
 client = TestClient(app, base_url="http://localhost")
 
 
-def test_get_models_returns_entries_and_default():
-    mock_cfg = EvoScientistConfig(
-        model="claude-sonnet-4-6", provider="custom-anthropic"
-    )
-    with patch(
-        "EvoScientist.langgraph_dev.http.get_effective_config", return_value=mock_cfg
-    ):
-        resp = client.get("/api/models")
-    assert resp.status_code == 200
-    body = resp.json()
-    assert "entries" in body
-    assert "default" in body
-    assert body["default"] == {
-        "name": "claude-sonnet-4-6",
-        "provider": "custom-anthropic",
-    }
-    assert isinstance(body["entries"], list)
-    assert len(body["entries"]) > 0
-    # Every entry has the three required keys
-    for entry in body["entries"]:
-        assert set(entry.keys()) == {"name", "model_id", "provider"}
-        assert isinstance(entry["name"], str)
-        assert entry["name"]
-        assert isinstance(entry["model_id"], str)
-        assert entry["model_id"]
-        assert isinstance(entry["provider"], str)
-        assert entry["provider"]
-
-
-def test_entries_preserve_registry_order():
-    """The picker uses position-in-list to rank providers per short name —
-    the JSON must preserve the order returned by ``list_models_by_provider``.
-
-    Stubs ``get_effective_config`` to keep the assertion focused on
-    registry order rather than implicitly depending on the ambient
-    deploy config.
-    """
-    from EvoScientist.llm.models import list_models_by_provider
-
-    expected = [
-        {"name": n, "model_id": m, "provider": p}
-        for n, m, p in list_models_by_provider()
-    ]
-    mock_cfg = EvoScientistConfig()
-    with patch(
-        "EvoScientist.langgraph_dev.http.get_effective_config", return_value=mock_cfg
-    ):
-        resp = client.get("/api/models")
-    assert resp.json()["entries"] == expected
-
-
 def test_default_passes_through_arbitrary_config_pair():
     """If config.yaml names a (name, provider) pair that isn't in the
     registry (typo, retired model), still report it as default — the
@@ -130,9 +79,9 @@ def test_ollama_models_appended_when_base_url_configured():
 
 
 def test_ollama_discovery_skipped_when_base_url_absent():
-    """No Ollama discovery should happen when ``ollama_base_url`` is unset —
-    matches the ``/model`` picker's gating. The probe function should never
-    be called in that case.
+    """No Ollama or custom-openai discovery should happen when their base
+    URLs are unset — matches the ``/model`` picker's gating. The probe
+    functions should never be called in that case.
     """
     mock_cfg = EvoScientistConfig(
         model="claude-sonnet-4-6", provider="custom-anthropic"
@@ -143,6 +92,10 @@ def test_ollama_discovery_skipped_when_base_url_absent():
         calls.append(base_url)
         return []
 
+    async def spy_discover_custom_openai(base_url, api_key=None, *, timeout):
+        calls.append(base_url)
+        return ["fake-agent"]
+
     with (
         patch(
             "EvoScientist.langgraph_dev.http.get_effective_config",
@@ -152,11 +105,16 @@ def test_ollama_discovery_skipped_when_base_url_absent():
             "EvoScientist.llm.ollama_discovery.discover_ollama_models",
             new=spy_discover,
         ),
+        patch(
+            "EvoScientist.llm.custom_openai_discovery.discover_custom_openai_models",
+            new=spy_discover_custom_openai,
+        ),
     ):
         body = client.get("/api/models").json()
 
     assert calls == []
-    # Response is exactly the static registry — no Ollama additions whatsoever.
+    # Response is exactly the static registry, in registry order — no
+    # discovered additions whatsoever.
     from EvoScientist.llm.models import list_models_by_provider
 
     assert body["entries"] == [
@@ -252,37 +210,6 @@ def test_custom_openai_defaults_kept_when_discovery_empty():
     ]
 
 
-def test_custom_openai_discovery_skipped_when_base_url_absent():
-    mock_cfg = EvoScientistConfig(
-        model="claude-sonnet-4-6", provider="custom-anthropic"
-    )
-    calls: list[str | None] = []
-
-    async def spy_discover(base_url, api_key=None, *, timeout):
-        calls.append(base_url)
-        return ["fake-agent"]
-
-    with (
-        patch(
-            "EvoScientist.langgraph_dev.http.get_effective_config",
-            return_value=mock_cfg,
-        ),
-        patch(
-            "EvoScientist.llm.custom_openai_discovery.discover_custom_openai_models",
-            new=spy_discover,
-        ),
-    ):
-        body = client.get("/api/models").json()
-
-    assert calls == []
-    from EvoScientist.llm.models import list_models_by_provider
-
-    assert body["entries"] == [
-        {"name": n, "model_id": m, "provider": p}
-        for n, m, p in list_models_by_provider()
-    ]
-
-
 # ---- /api/teams -----------------------------------------------------------
 
 
@@ -315,76 +242,38 @@ def _expert_info(name: str, *, description: str = ""):
     )
 
 
-def test_get_teams_returns_installed_expert_skills(project):
-    experts = [
-        _expert_info("expert-a", description="First expert"),
-        _expert_info("expert-b", description="Second expert"),
-    ]
+@pytest.mark.parametrize(
+    "described",
+    [
+        [("expert-a", "First expert"), ("expert-b", "Second expert")],
+        [],
+    ],
+    ids=["two-experts", "none-installed"],
+)
+def test_get_teams_returns_installed_expert_skills(project, described):
+    """Each gallery card carries name and description only, in loader order."""
+    experts = [_expert_info(name, description=desc) for name, desc in described]
     with patch(
         "EvoScientist.tools.skills_manager.list_expert_skills",
         return_value=experts,
     ):
         resp = _get_teams(project)
     assert resp.status_code == 200
-    body = resp.json()
-    assert "teams" in body
-    names = [t["name"] for t in body["teams"]]
-    assert names == ["expert-a", "expert-b"]
-
-
-def test_get_teams_omits_backend_implementation_fields(project):
-    """Never leak SKILL.md body / role / dispatch / source / path / etc.
-    onto the gallery endpoint — those are backend-only."""
-    experts = [_expert_info("expert-a")]
-    with patch(
-        "EvoScientist.tools.skills_manager.list_expert_skills",
-        return_value=experts,
-    ):
-        body = _get_teams(project).json()
-    entry = body["teams"][0]
-    forbidden = {
-        "system_prompt",
-        "role",
-        "default_dispatch",
-        "type",
-        "source",
-        "path",
-        "tools",
-        "skills",
-        "tags",
-        "_async",
+    assert resp.json() == {
+        "teams": [{"name": name, "description": desc} for name, desc in described]
     }
-    assert not (set(entry.keys()) & forbidden), (
-        f"leaked backend fields: {set(entry.keys()) & forbidden}"
-    )
 
 
-def test_get_teams_entry_is_name_and_description(project):
-    """Each gallery card carries name and description only."""
-    experts = [_expert_info("minimal-expert", description="Minimal expert")]
-    with patch(
-        "EvoScientist.tools.skills_manager.list_expert_skills",
-        return_value=experts,
-    ):
-        body = _get_teams(project).json()
-    entry = body["teams"][0]
-    assert entry == {"name": "minimal-expert", "description": "Minimal expert"}
-
-
-def test_get_teams_returns_empty_list_when_no_experts_installed(project):
-    with patch(
-        "EvoScientist.tools.skills_manager.list_expert_skills",
-        return_value=[],
-    ):
-        body = _get_teams(project).json()
-    assert body == {"teams": []}
-
-
-def test_get_teams_calls_loader_with_include_system_true(project):
+def test_get_teams_calls_loader_with_include_system_true(project, tmp_path):
     """First-party experts ship as builtin skills; the endpoint must
     include the builtin tier or the gallery will be empty on a fresh
     workspace with no user-installed experts, and it must look in the
     named project."""
+    from EvoScientist.langgraph_dev import registry
+
+    other = Workspace(tmp_path / "other")
+    other.root.mkdir()
+    registry.REGISTRY.set_registered(other.key, True)
     calls = []
 
     def spy(include_system=False, *, workspace):
@@ -396,26 +285,9 @@ def test_get_teams_calls_loader_with_include_system_true(project):
         new=spy,
     ):
         _get_teams(project)
-    assert calls == [(True, project)]
-
-
-def test_get_teams_lists_named_project(project, tmp_path):
-    from EvoScientist.langgraph_dev import registry
-
-    other = Workspace(tmp_path / "other")
-    other.root.mkdir()
-    registry.REGISTRY.set_registered(other.key, True)
-    calls = []
-
-    def spy(include_system=False, *, workspace):
-        calls.append(workspace)
-        return []
-
-    with patch("EvoScientist.tools.skills_manager.list_expert_skills", new=spy):
-        resp = client.get("/api/teams", params={"workspace_dir": other.key})
-
+        resp = _get_teams(other)
     assert resp.status_code == 200
-    assert calls == [other]
+    assert calls == [(True, project), (True, other)]
 
 
 @pytest.mark.parametrize(
@@ -439,12 +311,6 @@ def test_get_teams_requires_workspace_dir():
 
     assert resp.status_code == 400
     assert resp.json()["error"] == "workspace_dir_required"
-
-
-def test_get_workspace_route_is_gone(project):
-    """The server reports no project of its own; a client lists the
-    registered ones (``GET /api/workspaces``)."""
-    assert client.get("/api/workspace").status_code == 404
 
 
 def test_get_workspaces_refuses_a_foreign_origin():
@@ -479,29 +345,28 @@ def test_get_bg_process_status_unknown_for_missing_process():
 # still-running bg job.
 
 
-def test_get_bg_processes_running_returns_id_and_name(monkeypatch):
-    monkeypatch.setattr(
-        "EvoScientist.background.running_records",
-        lambda: [
-            {"process_id": "p1", "name": "train", "status": "running", "pid": 10},
-            {"process_id": "p2", "name": "eval", "status": "running", "pid": 11},
-        ],
-    )
+@pytest.mark.parametrize(
+    ("records", "running"),
+    [
+        (
+            [
+                {"process_id": "p1", "name": "train", "status": "running", "pid": 10},
+                {"process_id": "p2", "name": "eval", "status": "running", "pid": 11},
+            ],
+            [
+                {"process_id": "p1", "name": "train"},
+                {"process_id": "p2", "name": "eval"},
+            ],
+        ),
+        ([], []),
+    ],
+    ids=["two-running", "none-running"],
+)
+def test_get_bg_processes_running_returns_id_and_name(monkeypatch, records, running):
+    monkeypatch.setattr("EvoScientist.background.running_records", lambda: records)
     resp = client.get("/api/bg_processes/running")
     assert resp.status_code == 200
-    assert resp.json() == {
-        "running": [
-            {"process_id": "p1", "name": "train"},
-            {"process_id": "p2", "name": "eval"},
-        ]
-    }
-
-
-def test_get_bg_processes_running_empty_when_none(monkeypatch):
-    monkeypatch.setattr("EvoScientist.background.running_records", lambda: [])
-    resp = client.get("/api/bg_processes/running")
-    assert resp.status_code == 200
-    assert resp.json() == {"running": []}
+    assert resp.json() == {"running": running}
 
 
 # ---- /api/policy ----------------------------------------------------------
@@ -606,13 +471,13 @@ def test_post_policy_resolves_off_the_event_loop(monkeypatch):
     assert not any(on_loop_thread)
 
 
-def test_post_policy_requires_action_requests():
-    resp = client.post("/api/policy", json={"command": "ls"})
-    assert resp.status_code == 400
-
-
-def test_post_policy_rejects_non_list_action_requests():
-    resp = client.post("/api/policy", json={"action_requests": "ls"})
+@pytest.mark.parametrize(
+    "payload",
+    [{"command": "ls"}, {"action_requests": "ls"}],
+    ids=["missing", "not-a-list"],
+)
+def test_post_policy_requires_action_requests(payload):
+    resp = client.post("/api/policy", json=payload)
     assert resp.status_code == 400
 
 

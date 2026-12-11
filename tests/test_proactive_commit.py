@@ -109,7 +109,7 @@ def test_last_non_proactive_message_id_skips_pushes_and_id_less_messages():
         HumanMessage(content="q", id="m1"),
         AIMessage(content="a", id="m2"),
         push,
-        AIMessage(content="no id"),
+        AIMessage(content="no id", id=None),
     ]
     assert last_non_proactive_message_id(messages) == "m2"
     assert last_non_proactive_message_id([push]) is None

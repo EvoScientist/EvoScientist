@@ -74,28 +74,6 @@ def test_cancel_scheduled_task_prefix_match():
     assert "c-7-abc" in out
 
 
-def test_list_scheduled_tasks_formats_rows():
-    list_scheduled_tasks = _tool("list_scheduled_tasks")
-
-    with (
-        patch("EvoScientist.cron.schedule.is_available", return_value=True),
-        patch(
-            "EvoScientist.cron.schedule.list_schedules",
-            return_value=[
-                {
-                    "cron_id": "c-1-xyz",
-                    "schedule": "0 9 * * *",
-                    "enabled": True,
-                    "metadata": {"name": "daily"},
-                }
-            ],
-        ),
-    ):
-        out = list_scheduled_tasks.invoke({})
-    assert "daily" in out
-    assert "0 9 * * *" in out
-
-
 # ---------------------------------------------------------------------------
 # B2: ambiguous prefix in cancel_scheduled_task tool
 # ---------------------------------------------------------------------------
@@ -201,3 +179,5 @@ def test_list_scheduled_tasks_marks_graded_rows():
     graded, plain = out.splitlines()
     assert "rubric" in graded
     assert "rubric" not in plain
+    assert "plain" in plain
+    assert "0 9 * * *" in plain

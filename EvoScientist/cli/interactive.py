@@ -40,7 +40,9 @@ from ..commands.manager import manager as cmd_manager
 from ..gateway import (
     GraphGateway,
     GraphTarget,
+    PauseNotClosedError,
     RuntimeGateways,
+    ThreadBusyError,
     create_runtime_gateways_for_config,
 )
 from ..paths import SessionDirs
@@ -1257,6 +1259,10 @@ def cmd_interactive(
                             state["thread_id"],
                         )
                         await _acknowledge_rubric(ready_agent, state["thread_id"])
+                    except (ThreadBusyError, PauseNotClosedError) as e:
+                        # An expected refusal: the chat gets its wording
+                        # (the live view already shows the error event).
+                        response = str(e)
                     except Exception as e:
                         response = f"Error: {e}"
                         console.print(f"[red]Channel error: {e}[/red]")
@@ -1283,6 +1289,7 @@ def cmd_interactive(
                 notifs: list,
                 *,
                 target_thread_id: str | None,
+                bg_processes: dict[str, dict] | None = None,
             ) -> None:
                 """Inject a batched async-task notification as a synthetic user message.
 
@@ -1293,33 +1300,51 @@ def cmd_interactive(
                 """
                 from EvoScientist.cli.async_notifier import format_notification_lines
 
+                _notif_tid = target_thread_id or state["thread_id"]
+
+                def _requeue() -> None:
+                    for notification in notifs:
+                        async_notifier.enqueue_task_notification(notification)
+
+                # A thread still busy with an earlier run would refuse the
+                # turn: keep the notifications for a later poll.
+                if not await runtime_gateways.graph_gateway.wait_until_idle(
+                    GraphTarget(**state["dirs"].metadata()), _notif_tid, timeout=0
+                ):
+                    _requeue()
+                    return
                 for line_text, line_style in format_notification_lines(notifs):
                     console.print(line_text, style=line_style, markup=False)
                 meta = build_metadata(state["dirs"], model)
                 await _refresh_status_snapshot(text, reset_streaming_text=True)
                 ready_agent = await _await_agent_ready()
-                response = await run_streaming_async(
-                    ui_backend=state["ui_backend"],
-                    agent=ready_agent,
-                    message=text,
-                    # Falls back to live state["thread_id"] if no override is
-                    # passed (legacy / direct-call paths). Dedup reader has no
-                    # fallback and returns {} for a falsey id; the asymmetry
-                    # is intentional — we'd rather inject into the live thread
-                    # than drop the notification entirely.
-                    thread_id=target_thread_id or state["thread_id"],
-                    show_thinking=show_thinking,
-                    interactive=True,
-                    metadata=meta,
-                    configurable_extra=_run_configurable_extra(
-                        "followup", target_thread_id or state["thread_id"]
-                    ),
-                    on_stream_event=_handle_stream_status_event,
-                    status_footer_builder=_stream_status_footer,
-                    gateway=runtime_gateways.graph_gateway,
-                    runtime=async_runtime,
-                )
-                _notif_tid = target_thread_id or state["thread_id"]
+                try:
+                    response = await run_streaming_async(
+                        ui_backend=state["ui_backend"],
+                        agent=ready_agent,
+                        message=text,
+                        bg_processes=bg_processes,
+                        # Falls back to live state["thread_id"] if no override is
+                        # passed (legacy / direct-call paths). Dedup reader has no
+                        # fallback and returns {} for a falsey id; the asymmetry
+                        # is intentional — we'd rather inject into the live thread
+                        # than drop the notification entirely.
+                        thread_id=target_thread_id or state["thread_id"],
+                        show_thinking=show_thinking,
+                        interactive=True,
+                        metadata=meta,
+                        configurable_extra=_run_configurable_extra(
+                            "followup", target_thread_id or state["thread_id"]
+                        ),
+                        on_stream_event=_handle_stream_status_event,
+                        status_footer_builder=_stream_status_footer,
+                        gateway=runtime_gateways.graph_gateway,
+                        runtime=async_runtime,
+                    )
+                except ThreadBusyError:
+                    # The thread turned busy after the check.
+                    _requeue()
+                    return
                 if _ch_mod.publish_to_channel_origin(_notif_tid, response):
                     # Forwarded to a channel — print the same closing
                     # "Replied to" line a normal channel turn shows, so the
@@ -1386,6 +1411,20 @@ def cmd_interactive(
                 except Exception:
                     return {}
 
+            async def _read_current_bg_processes(
+                target_thread_id: str | None,
+            ) -> dict[str, dict] | None:
+                if not target_thread_id:
+                    return {}
+                return await async_notifier.read_bg_processes_from_gateway(
+                    runtime_gateways.graph_gateway,
+                    GraphTarget(
+                        local_graph=agent_loader.agent,
+                        **state["dirs"].metadata(),
+                    ),
+                    target_thread_id,
+                )
+
             async def _check_channel_queue() -> None:
                 """Poll the channel + notification queues and dispatch."""
                 while True:
@@ -1440,18 +1479,24 @@ def cmd_interactive(
                         )
                         try:
                             await async_notifier.consume_notifications(
-                                run_message=lambda text, notifs, _tid=current_tid: (
+                                run_message=lambda text, notifs, *, bg_processes=None, _tid=current_tid: (
                                     _run_serialized_turn(
                                         turn_lock,
                                         lambda: _inject_notification_message(
                                             text,
                                             notifs,
                                             target_thread_id=_tid,
+                                            bg_processes=bg_processes,
                                         ),
                                     )
                                 ),
                                 read_async_tasks_state=read_async_tasks_state,
                                 current_thread_id=current_tid,
+                                read_bg_processes_state=(
+                                    lambda _tid=current_tid: _read_current_bg_processes(
+                                        _tid
+                                    )
+                                ),
                             )
                         except Exception:
                             _channel_logger.warning(

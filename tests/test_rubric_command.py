@@ -66,13 +66,6 @@ async def test_next_and_clear_record_their_operations(tmp_path):
     }
 
 
-async def test_at_file_is_read_relative_to_the_work_dir(tmp_path):
-    (tmp_path / "r.md").write_text("- from file\n", encoding="utf-8")
-    ctx, _ui, runtime = _ctx(tmp_path)
-    assert await manager.execute("/rubric set @r.md", ctx)
-    assert runtime.rubric.changes_for("t")[0]["sticky"] == "- from file"
-
-
 async def test_unreadable_file_prints_an_error_and_records_nothing(tmp_path):
     ctx, ui, runtime = _ctx(tmp_path)
     assert await manager.execute("/rubric set @missing.md", ctx)

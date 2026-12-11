@@ -59,6 +59,25 @@ class StreamEventEmitter:
         )
 
     @staticmethod
+    def file_change(
+        tool_call_id: str,
+        change: dict[str, Any],
+        *,
+        subagent: str = "",
+        instance_id: str = "",
+    ) -> StreamEvent:
+        """What a file tool changed, once its result is stored."""
+        data: dict[str, Any] = {
+            "type": "file_change",
+            "id": tool_call_id,
+            "file_change": change,
+        }
+        if subagent:
+            data["subagent"] = subagent
+            data["instance_id"] = instance_id
+        return StreamEvent("file_change", data)
+
+    @staticmethod
     def subagent_start(
         name: str, description: str, instance_id: str, tool_call_id: str
     ) -> StreamEvent:
@@ -343,33 +362,50 @@ class StreamEventEmitter:
         interrupt_id: str,
         action_requests: list,
         review_configs: list | None = None,
+        *,
+        subagent: str = "",
+        instance_id: str = "",
     ) -> StreamEvent:
-        """Human-in-the-loop interrupt event."""
-        return StreamEvent(
-            "interrupt",
-            {
-                "type": "interrupt",
-                "interrupt_id": interrupt_id,
-                "action_requests": action_requests,
-                "review_configs": review_configs or [],
-            },
-        )
+        """Human-in-the-loop interrupt event.
+
+        Each action request names its ``tool_call_id``; *subagent* and
+        *instance_id* name the sub-agent that asks, as its ``subagent_*``
+        events do.
+        """
+        data: dict[str, Any] = {
+            "type": "interrupt",
+            "interrupt_id": interrupt_id,
+            "action_requests": action_requests,
+            "review_configs": review_configs or [],
+        }
+        if instance_id:
+            data["subagent"] = subagent
+            data["instance_id"] = instance_id
+        return StreamEvent("interrupt", data)
 
     @staticmethod
     def ask_user_interrupt(
         interrupt_id: str,
         questions: list,
         tool_call_id: str = "",
+        *,
+        subagent: str = "",
+        instance_id: str = "",
     ) -> StreamEvent:
-        """Agent-initiated ask_user interrupt event."""
+        """Agent-initiated ask_user interrupt event; *subagent* and
+        *instance_id* as on :meth:`interrupt`."""
+        data: dict[str, Any] = {
+            "type": "ask_user",
+            "interrupt_id": interrupt_id,
+            "questions": questions,
+            "tool_call_id": tool_call_id,
+        }
+        if instance_id:
+            data["subagent"] = subagent
+            data["instance_id"] = instance_id
         return StreamEvent(
             "ask_user",
-            {
-                "type": "ask_user",
-                "interrupt_id": interrupt_id,
-                "questions": questions,
-                "tool_call_id": tool_call_id,
-            },
+            data,
         )
 
     @staticmethod
