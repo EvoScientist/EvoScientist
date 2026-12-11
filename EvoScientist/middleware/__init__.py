@@ -23,6 +23,7 @@ from .error_normalization import (
     ErrorNormalizationMiddleware,
     ModelRefusalDetectionMiddleware,
 )
+from .file_diffs import FileDiffMiddleware
 from .memory import (
     EvoMemoryMiddleware,
     create_memory_middleware,
@@ -63,6 +64,7 @@ __all__ = [
     "ErrorNormalizationMiddleware",
     "EvoMemoryLifecycleMiddleware",
     "EvoMemoryMiddleware",
+    "FileDiffMiddleware",
     "MessageTimestampMiddleware",
     "ModelFallbackMiddleware",
     "ModelRefusalDetectionMiddleware",

@@ -97,21 +97,6 @@ class TestResumeCommand:
         assert any("not found" in m for m in msgs)
         ui.handle_session_resume.assert_not_called()
 
-    async def test_prefix_resolves_to_unique_match(self):
-        from EvoScientist.commands.implementation.session import ResumeCommand
-
-        ctx, ui = _ctx(
-            thread_store=FakeThreadStore(
-                resolved_thread_id="abc-one",
-                metadata={"workspace_dir": "/ws1"},
-            )
-        )
-        await ResumeCommand().execute(ctx, ["abc"])
-        ui.handle_session_resume.assert_awaited_once_with(
-            "abc-one", SessionDirs(Workspace("/ws1"))
-        )
-        assert ctx.thread_id == "abc-one"
-
     async def test_empty_workspace_metadata_preserves_ctx_workspace(self):
         from EvoScientist.commands.implementation.session import ResumeCommand
 

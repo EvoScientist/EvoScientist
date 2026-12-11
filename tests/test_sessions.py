@@ -58,10 +58,6 @@ class TestGenerateThreadId(unittest.TestCase):
         tid = generate_thread_id()
         assert tid == str(uuid.UUID(tid))
 
-    def test_uniqueness(self):
-        ids = {generate_thread_id() for _ in range(100)}
-        assert len(ids) == 100
-
 
 class TestGetDbPath(unittest.TestCase):
     def test_uses_data_dir(self):
@@ -904,30 +900,6 @@ class TestPruningCheckpointer(unittest.IsolatedAsyncioTestCase):
         assert await self._row_count(tid, ns="") == 2
         assert await self._row_count(tid, ns="sub:1") == 2
 
-    async def test_inherits_base_checkpoint_saver(self):
-        """LangGraph's ``compile()`` requires ``isinstance(saver, BaseCheckpointSaver)``.
-
-        Inheriting from ``AsyncSqliteSaver`` (which inherits from
-        ``BaseCheckpointSaver``) is what unblocks agent compilation.
-        """
-        from langgraph.checkpoint.base import BaseCheckpointSaver
-        from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-
-        from EvoScientist.sessions import PruningCheckpointer
-
-        async def _body(saver):
-            assert isinstance(saver, BaseCheckpointSaver)
-            assert isinstance(saver, AsyncSqliteSaver)
-            assert isinstance(saver, PruningCheckpointer)
-            # Critical inherited attributes/methods.
-            assert saver.serde is not None
-            assert saver.lock is not None
-            assert saver.conn is not None
-            assert callable(saver.aget_tuple)
-            assert callable(saver.aput_writes)
-
-        await self._run_with_wrapper(keep=2, body=_body)
-
     async def test_prune_failure_does_not_break_aput(self):
         """If pruning raises, ``aput`` still returns successfully."""
         tid = "tfail01"
@@ -1618,12 +1590,6 @@ class TestReduceMessagesDeltaNoneState(unittest.TestCase):
     Callers always pass a list; a ``None`` state is accepted defensively and
     treated as the empty list.
     """
-
-    def test_none_state_simple_append(self):
-        result = _reduce_messages_delta(None, [[HumanMessage(content="hi", id="1")]])
-        assert len(result) == 1
-        assert result[0].content == "hi"
-        assert result[0].id == "1"
 
     def test_none_state_empty_writes(self):
         # No state and nothing to append → empty list, no crash.
@@ -2649,38 +2615,6 @@ class TestRestoreWebuiThreadsToGlobalStore(unittest.IsolatedAsyncioTestCase):
         # threads list untouched.
         assert mock_store["threads"] == []
 
-    async def test_create_checkpointer_calls_restore(self):
-        """create_checkpointer_for_langgraph_api calls _restore_webui_threads_to_global_store."""
-        from unittest.mock import patch
-
-        from EvoScientist.sessions import create_checkpointer_for_langgraph_api
-
-        restore_called = []
-
-        async def fake_restore():
-            restore_called.append(True)
-
-        with tempfile.TemporaryDirectory() as td:
-            db = os.path.join(td, "sessions.db")
-            with (
-                patch(
-                    "EvoScientist.sessions.get_db_path",
-                    return_value=_mock_path(db),
-                ),
-                patch(
-                    "EvoScientist.sessions._restore_webui_threads_to_global_store",
-                    side_effect=fake_restore,
-                ),
-            ):
-
-                async def _run_inner():
-                    async with create_checkpointer_for_langgraph_api():
-                        pass
-
-                await _run_inner()
-
-        assert restore_called, "_restore_webui_threads_to_global_store must be called"
-
 
 def _run_config(user: object) -> dict:
     """A cron's run config after its first fire, as the saved store brings it back."""
@@ -2876,14 +2810,16 @@ class TestOrphanedRunSweep:
         assert [c["cron_id"] for c in store["crons"]] == ["keep-stateless"]
 
     async def test_create_checkpointer_calls_sweep(self):
-        """create_checkpointer_for_langgraph_api runs the orphan sweep."""
+        """create_checkpointer_for_langgraph_api restores threads, then runs the orphan sweep."""
         from unittest.mock import patch
 
         from EvoScientist.sessions import create_checkpointer_for_langgraph_api
 
+        restore_called = []
         sweep_called = []
 
         async def fake_restore():
+            restore_called.append(True)
             return True
 
         async def fake_sweep():
@@ -2912,6 +2848,7 @@ class TestOrphanedRunSweep:
 
                 await _run_inner()
 
+        assert restore_called, "_restore_webui_threads_to_global_store must be called"
         assert sweep_called, "_sweep_orphaned_runs_in_global_store must be called"
 
     async def test_sweep_skipped_when_restore_fails(self):

@@ -38,9 +38,13 @@ from .summarization import (
     _find_summarization_event_payload,
     _summarization_event_signature,
 )
-from .tool_results import _command_tool_message, _extract_tool_content
+from .tool_results import (
+    _command_tool_message,
+    _extract_tool_content,
+    is_file_change,
+)
 from .tool_selection import _ToolSelectionSuppressor
-from .utils import DisplayLimits, cut_middle, tool_result_succeeded
+from .utils import tool_result_succeeded
 
 if TYPE_CHECKING:
     from ..backends import ParkedCloseReason
@@ -597,6 +601,7 @@ class _V3EventProcessor:
         # for a message whose text or end has not: a completion from final
         # state repeats neither.
         self._shown_tool_results: set[str] = set()
+        self._shown_file_changes: set[tuple[tuple[str, ...], str]] = set()
         self._root_thinking_open = False
         # Root messages by the id their ``message-start`` gives: the one
         # streaming, the one the open thinking belongs to, and those whose
@@ -767,7 +772,7 @@ class _V3EventProcessor:
                     self._mark_value_messages_seen(_event_data(event))
             return events
         if method == "input.requested":
-            return self._process_input_requested(event.get("params"))
+            return self._process_input_requested(event.get("params"), namespace)
         if method == "custom":
             payload = _as_raw_map(_event_data(event))
             # A goal event is about the thread, whichever run wrote it (the
@@ -849,6 +854,31 @@ class _V3EventProcessor:
             ).data
         ]
 
+    def _process_file_change(
+        self,
+        namespace: tuple[str, ...],
+        payload: dict[str, Any],
+        subagent: _SubagentInfo | None,
+    ) -> list[dict[str, Any]]:
+        """What a file tool changed, as the file-diff middleware reports it."""
+        call_id = payload.get("tool_call_id")
+        change = payload.get("file_change")
+        if not isinstance(call_id, str) or not is_file_change(change):
+            return []
+        # Scoped like the tool calls: two sub-agents' calls can share an id.
+        key = (self._tool_scope(namespace, subagent), call_id)
+        if key in self._shown_file_changes:
+            return []
+        self._shown_file_changes.add(key)
+        return [
+            self.emitter.file_change(
+                call_id,
+                change,  # type: ignore[arg-type]
+                subagent=subagent.name if subagent else "",
+                instance_id=subagent.instance_id if subagent else "",
+            ).data
+        ]
+
     def _process_custom_event(
         self, data: object, subagent: _SubagentInfo | None = None
     ) -> list[dict[str, Any]]:
@@ -871,6 +901,8 @@ class _V3EventProcessor:
             return self._process_model_call(payload, subagent)
         if kind == "model_retry":
             return self._process_model_retry(payload, subagent)
+        if kind == "file_change":
+            return self._process_file_change(self._namespace, payload, subagent)
         if kind in (
             "rubric_evaluation_start",
             "rubric_evaluation_end",
@@ -1093,10 +1125,9 @@ class _V3EventProcessor:
         events: list[dict[str, Any]] = []
         for index, message in enumerate(turn):
             if isinstance(message, ToolMessage):
-                if (
-                    message.tool_call_id not in self._shown_tool_results
-                    and message.tool_call_id not in dangling_call_ids
-                ):
+                if message.tool_call_id in dangling_call_ids:
+                    continue
+                if message.tool_call_id not in self._shown_tool_results:
                     events.extend(
                         self._process_tool_event(
                             (),
@@ -1109,6 +1140,16 @@ class _V3EventProcessor:
                             None,
                         )
                     )
+                events.extend(
+                    self._process_file_change(
+                        (),
+                        {
+                            "tool_call_id": message.tool_call_id,
+                            "file_change": message.artifact,
+                        },
+                        None,
+                    )
+                )
                 continue
             if not isinstance(message, AIMessage):
                 continue
@@ -1439,12 +1480,9 @@ class _V3EventProcessor:
             # structured __interrupt__ update; the real result arrives on resume.
             if event_type == "tool-error" and _is_interrupt_error_message(message):
                 return events
+            # Events carry the whole result; renderers shorten it.
             if event_type == "tool-error":
-                content = cut_middle(
-                    str(message or ""),
-                    DisplayLimits.TOOL_RESULT_MAX,
-                    DisplayLimits.TOOL_RESULT_TAIL,
-                )
+                content = str(message or "")
                 success = False
             else:
                 output = data_map.get("output")
@@ -1469,11 +1507,7 @@ class _V3EventProcessor:
                     artifact = output.artifact
                 else:
                     raw_content = "" if output is None else str(output)
-                content = cut_middle(
-                    raw_content,
-                    DisplayLimits.TOOL_RESULT_MAX,
-                    DisplayLimits.TOOL_RESULT_TAIL,
-                )
+                content = raw_content
                 success = tool_result_succeeded(
                     name, raw_content, status=status, artifact=artifact
                 )
@@ -1535,7 +1569,9 @@ class _V3EventProcessor:
             events.extend(self._process_interrupt_value(interrupt_id, interrupt_value))
         return events
 
-    def _process_input_requested(self, params: object) -> list[dict[str, Any]]:
+    def _process_input_requested(
+        self, params: object, namespace: tuple[str, ...] = ()
+    ) -> list[dict[str, Any]]:
         params_map = _as_raw_map(params)
         if params_map is None:
             return []
@@ -1543,19 +1579,28 @@ class _V3EventProcessor:
         if data is None:
             return []
         interrupt_id = str(data.get("interrupt_id") or "default")
+        # The namespace that raised it: a sub-agent's ``tools:<task id>``.
+        subagent = self.subagents.resolve(namespace) if namespace else None
         # ``langchain_protocol.InputRequestedData`` carries the interrupt
         # value as ``payload``.
-        return self._process_interrupt_value(interrupt_id, data.get("payload"))
+        return self._process_interrupt_value(
+            interrupt_id, data.get("payload"), subagent
+        )
 
     def _process_interrupt_value(
         self,
         interrupt_id: str,
         interrupt_value: object,
+        subagent: _SubagentInfo | None = None,
     ) -> list[dict[str, Any]]:
         interrupt_map = _as_raw_map(interrupt_value)
         if interrupt_map is None:
             return []
 
+        asker = {
+            "subagent": subagent.name if subagent else "",
+            "instance_id": subagent.instance_id if subagent else "",
+        }
         iv_type = interrupt_map.get("type")
         if iv_type == "ask_user":
             raw_questions = interrupt_map.get("questions")
@@ -1566,6 +1611,7 @@ class _V3EventProcessor:
                     interrupt_id,
                     questions,
                     tc_id,
+                    **asker,
                 ).data
             )
 
@@ -1579,12 +1625,20 @@ class _V3EventProcessor:
                     interrupt_id,
                     action_reqs,
                     review_cfgs,
+                    **asker,
                 ).data
             )
         return []
 
     def _dedupe_interrupt_event(self, event: dict[str, Any]) -> list[dict[str, Any]]:
-        signature = repr(event)
+        # Keyed on the id: the same interrupt can come with its namespace (the
+        # live event) and without it (read back from state).
+        interrupt_id = event.get("interrupt_id")
+        signature = (
+            f"{event.get('type')}:{interrupt_id}"
+            if interrupt_id and interrupt_id != "default"
+            else repr(event)
+        )
         if signature in self._emitted_interrupts:
             return []
         self._emitted_interrupts.add(signature)

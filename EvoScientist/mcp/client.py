@@ -873,6 +873,50 @@ def parse_mcp_edit_args(tokens: list[str]) -> tuple[str, dict]:
 # =============================================================================
 
 
+# Type each known server field must have. Other keys are not read, so they
+# are not checked.
+_FIELD_TYPES: dict[str, type | tuple[type, ...]] = {
+    "transport": str,
+    "command": str,
+    "url": str,
+    "args": list,
+    "env": dict,
+    "headers": dict,
+    "tools": list,
+    "expose_to": (str, list),
+}
+# Fields whose empty (null) value is valid: all tools, no env, no headers.
+_NULLABLE_FIELDS = frozenset({"tools", "env", "headers"})
+
+
+def _entry_problems(server: Any) -> list[str]:
+    """Why ``load_mcp_config`` skips this ``mcp.yaml`` entry; empty if it loads."""
+    if not isinstance(server, dict):
+        return ["it has no settings"]
+    problems = []
+    for key, expected in _FIELD_TYPES.items():
+        value = server.get(key)
+        if value is None:
+            if key in server and key not in _NULLABLE_FIELDS:
+                problems.append(f"{key} has no value")
+        elif not isinstance(value, expected):
+            problems.append(f"{key} has the wrong type ({type(value).__name__})")
+        elif key in ("tools", "expose_to") and not all(
+            isinstance(item, str) for item in value
+        ):
+            problems.append(f"{key} has a non-string item")
+    return problems
+
+
+def skipped_mcp_servers() -> dict[str, str]:
+    """The ``mcp.yaml`` entries ``load_mcp_config`` skips, with the reason."""
+    return {
+        name: ", ".join(problems)
+        for name, server in _load_user_config().items()
+        if (problems := _entry_problems(server))
+    }
+
+
 def load_mcp_config() -> dict[str, Any]:
     """Load MCP configuration from user config.
 
@@ -892,7 +936,19 @@ def load_mcp_config() -> dict[str, Any]:
         logger.warning("Failed to load MCP config %s: %s", USER_MCP_CONFIG, exc)
         return {}
 
-    return _interpolate_value(data)
+    servers: dict[str, Any] = {}
+    for name, server in data.items():
+        if problems := _entry_problems(server):
+            logger.warning(
+                "Skipping MCP server %r in %s: %s",
+                name,
+                USER_MCP_CONFIG,
+                ", ".join(problems),
+            )
+            continue
+        servers[name] = server
+
+    return _interpolate_value(servers)
 
 
 _WINDOWS = os.name == "nt"

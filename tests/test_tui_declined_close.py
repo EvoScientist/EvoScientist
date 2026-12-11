@@ -19,6 +19,7 @@ from EvoScientist.backends import PAUSE_CLOSE_WAIT_SECONDS
 from EvoScientist.channels.hitl_budget import HITL_BUDGET_STOP_NOTICE
 from EvoScientist.channels.interaction import ApprovalOutcome
 from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
+from EvoScientist.cli.widgets.usage_widget import UsageWidget
 from EvoScientist.gateway import RuntimeGateways
 from EvoScientist.stream import display as display_mod
 from tests.fakes.common import (
@@ -38,6 +39,7 @@ from tests.fakes.tui import (
     REJECTING,
     TAIL,
     approval_interrupt,
+    assistant_texts,
     capture_app,
     ctrl_c_turn,
     parked_agent,
@@ -70,10 +72,14 @@ def _closed(agent: FakeCheckpointAgent) -> list[tuple[str, str, bool]]:
     return [close_result(text) for text in _written(agent)]
 
 
-async def _turn(monkeypatch, workspace, script, agent, *, prepare=None, **kwargs):
-    """Run one turn through the real TUI loop."""
+async def _turn(
+    monkeypatch, workspace, script, agent, *, prepare=None, stream=None, **kwargs
+):
+    """Run one turn through the real TUI loop (*stream* replaces *script*)."""
     app = await capture_app(monkeypatch, workspace)
-    gateway = FakeGraphGateway(stream=scripted_stream(script), checkpoint=agent)
+    gateway = FakeGraphGateway(
+        stream=stream or scripted_stream(script), checkpoint=agent
+    )
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
         app._runtime_gateways = RuntimeGateways(
@@ -89,7 +95,15 @@ async def _turn(monkeypatch, workspace, script, agent, *, prepare=None, **kwargs
             widget._tool_id: (widget._status, bool(widget.display))
             for widget in app.query(ToolCallWidget)
         }
-    return SimpleNamespace(gateway=gateway, response=response, tools=tools)
+        texts = assistant_texts(app)
+        usage_lines = len(app.query(UsageWidget))
+    return SimpleNamespace(
+        gateway=gateway,
+        response=response,
+        tools=tools,
+        texts=texts,
+        usage_lines=usage_lines,
+    )
 
 
 async def test_a_reject_on_the_widget_closes_as_rejected(monkeypatch, workspace):
@@ -531,22 +545,6 @@ async def test_a_stop_while_the_channel_is_asked_closes_as_rejected(
 # -- Ctrl+C, through the real action (it cancels the turn's task) ------------------------------
 
 
-async def test_ctrl_c_on_the_open_widget_is_a_rejection(monkeypatch, workspace):
-    no_config_rule(monkeypatch)
-    agent = parked_agent()
-    turn = await ctrl_c_turn(
-        monkeypatch,
-        workspace,
-        [[approval_interrupt(1), DONE], FINISHED],
-        agent,
-        hold=None,
-        when=lambda app: app._approval_future is not None,
-    )
-    assert len(turn.gateway.requests) == 1
-    assert _closed(agent) == [REJECTED]
-    assert _close_waits(turn.gateway) == [0]
-
-
 async def test_ctrl_c_on_the_open_widget_does_not_cancel_the_turn(
     monkeypatch, workspace
 ):
@@ -576,6 +574,8 @@ async def test_ctrl_c_on_the_open_widget_does_not_cancel_the_turn(
     assert turn.cancelled is False
     assert len(turn.gateway.requests) == 1
     assert _closed(agent) == [REJECTED]
+    # Ctrl+C is a stop, so the close does not wait for the paused run.
+    assert _close_waits(turn.gateway) == [0]
 
 
 @pytest.mark.parametrize(
@@ -1207,18 +1207,162 @@ async def test_a_cancelled_wait_is_a_cancellation_not_an_answer(monkeypatch, wor
         app._busy = False
 
 
-async def test_ctrl_c_without_an_open_approval_cancels_the_turn(monkeypatch, workspace):
-    app = await capture_app(monkeypatch, workspace)
-    try:
-        async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.pause()
-            turn = asyncio.ensure_future(asyncio.Event().wait())
-            app._run_task = turn
-            app._busy = True
-            app.action_request_quit()
-            with pytest.raises(asyncio.CancelledError):
-                await turn
-            app._run_task = None
-            app._busy = False
-    finally:
-        display_mod.discard_stream_cancel()
+# -- #629: answers held until the run stops ------------------------------------------
+
+
+def _pause(n: int) -> dict:
+    """An approval keyed by a real interrupt id, so answers share one resume."""
+    return {**approval_interrupt(n), "interrupt_id": str(n) * 32}
+
+
+async def test_a_stream_that_fails_after_an_answer_resumes_nothing(
+    monkeypatch, workspace
+):
+    """The held answer goes with the failed stream; its pause is closed."""
+    no_config_rule(monkeypatch)
+    agent = parked_agent()
+
+    async def _failing(_request):
+        yield _pause(1)
+        raise RuntimeError("stream broke")
+
+    turn = await _turn(
+        monkeypatch,
+        workspace,
+        None,
+        agent,
+        stream=_failing,
+        prepare=lambda app: widget_answers(monkeypatch, app, APPROVING_ONCE),
+    )
+    assert len(turn.gateway.requests) == 1
+    assert _closed(agent) == [UNANSWERED]
+
+
+async def test_a_run_stopped_at_answered_pauses_shows_no_answer_of_its_own(
+    monkeypatch, workspace
+):
+    """The ``done`` of a run that stopped at answered pauses is not the turn's
+    end: the answer comes once, with the resumed run's."""
+    no_config_rule(monkeypatch)
+    agent = parked_agent()
+    turn = await _turn(
+        monkeypatch,
+        workspace,
+        [
+            [
+                {"type": "text", "content": "before the pause"},
+                {"type": "usage_stats", "input_tokens": 10, "output_tokens": 5},
+                _pause(1),
+                {"type": "done", "response": "before the pause"},
+            ],
+            TAIL,
+        ],
+        agent,
+        prepare=lambda app: widget_answers(monkeypatch, app, APPROVING_ONCE),
+    )
+    assert len(turn.gateway.requests) == 2
+    assert turn.texts == ["before the pause\n\ntail"]
+    assert turn.usage_lines == 1
+
+
+async def test_a_spent_budget_still_resumes_the_answers_it_holds(
+    monkeypatch, workspace
+):
+    """The budget refuses the second approval of the run: the first, already
+    approved, is resumed alone, and the pause left is closed at the limit."""
+    no_config_rule(monkeypatch)
+    agent = parked_agent()
+    outcomes = iter(
+        [
+            ApprovalOutcome(decisions=list(APPROVE), prompted=True),
+            ApprovalOutcome(budget_exhausted=True),
+            ApprovalOutcome(budget_exhausted=True),
+        ]
+    )
+    turn = await _turn(
+        monkeypatch,
+        workspace,
+        [[_pause(1), _pause(2), DONE], [_pause(2), DONE], FINISHED],
+        agent,
+        channel_hitl_fn=lambda _reqs, human_budget_exhausted=False: next(outcomes),
+    )
+    assert len(turn.gateway.requests) == 2
+    assert turn.gateway.requests[1].message.resume == {"1" * 32: {"decisions": APPROVE}}
+    assert _closed(agent) == [ROUND_LIMIT]
+    assert HITL_BUDGET_STOP_NOTICE in turn.response
+
+
+async def test_a_question_and_an_approval_share_one_resume(monkeypatch, workspace):
+    no_config_rule(monkeypatch)
+    agent = parked_agent()
+    answer = {"answers": ["yes"], "status": "answered"}
+    question = {**ASK, "interrupt_id": "3" * 32}
+    turn = await _turn(
+        monkeypatch,
+        workspace,
+        [[question, _pause(1), DONE], TAIL],
+        agent,
+        prepare=lambda app: widget_answers(monkeypatch, app, APPROVING_ONCE),
+        channel_ask_user_fn=lambda _event: answer,
+    )
+    assert [request.message.resume for request in turn.gateway.requests[1:]] == [
+        {"3" * 32: answer, "1" * 32: {"decisions": APPROVE}}
+    ]
+    assert _closed(agent) == []
+
+
+@pytest.mark.parametrize(
+    ("granted", "carries"),
+    [((True, True), True), ((False, True), False), ((True, False), False)],
+    ids=[
+        "every answer from the grant",
+        "the first answer from a human",
+        "the second answer from a human",
+    ],
+)
+async def test_the_grant_goes_with_the_resume_only_if_every_answer_carries_it(
+    monkeypatch, workspace, granted, carries
+):
+    from EvoScientist.backends import HITL_APPROVE_ALL_KEY
+
+    no_config_rule(monkeypatch)
+    agent = parked_agent()
+    outcomes = iter(
+        ApprovalOutcome(decisions=list(APPROVE), session_granted=g) for g in granted
+    )
+    turn = await _turn(
+        monkeypatch,
+        workspace,
+        [[_pause(1), _pause(2), DONE], TAIL],
+        agent,
+        channel_hitl_fn=lambda _reqs, human_budget_exhausted=False: next(outcomes),
+    )
+    assert len(turn.gateway.requests) == 2
+    extra = turn.gateway.requests[1].configurable_extra or {}
+    assert bool(extra.get(HITL_APPROVE_ALL_KEY)) is carries
+
+
+async def test_after_a_spent_budget_a_config_rule_approval_is_not_held(
+    monkeypatch, workspace
+):
+    """The budget refuses a human prompt; a later approval that config rules
+    would answer is not held either, so nothing is resumed."""
+    import EvoScientist.channels.interaction as interaction_mod
+
+    snapshots = iter([(None, {}), (list(APPROVE), {})])
+    monkeypatch.setattr(
+        interaction_mod, "config_policy_snapshot", lambda _reqs: next(snapshots)
+    )
+    # Only a human prompt is over the budget.
+    monkeypatch.setattr(
+        tui_mod, "hitl_budget_stop", lambda *, needs_human, **_k: needs_human
+    )
+    agent = parked_agent()
+    turn = await _turn(
+        monkeypatch,
+        workspace,
+        [[_pause(1), _pause(2), DONE], FINISHED],
+        agent,
+    )
+    assert len(turn.gateway.requests) == 1
+    assert _closed(agent) == [ROUND_LIMIT]

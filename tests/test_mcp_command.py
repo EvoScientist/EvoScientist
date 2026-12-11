@@ -1,6 +1,10 @@
 """Tests for the /mcp command (MCPCommand subcommand dispatch)."""
 
+import io
 from unittest.mock import MagicMock, patch
+
+import pytest
+from rich.console import Console
 
 from EvoScientist.paths import SessionDirs
 from tests.fakes.common import TEST_WORKSPACE
@@ -88,27 +92,8 @@ class TestMCPCommandDispatch:
         msgs = [c.args[0] for c in ui.append_system.call_args_list]
         assert any("Server not found" in m for m in msgs)
 
-    async def test_install_delegates_to_install_mcp_command(self):
-        """/mcp install should instantiate InstallMCPCommand and execute it."""
-        from EvoScientist.commands.implementation.mcp import MCPCommand
-
-        ctx, _ui = _ctx()
-        with patch(
-            "EvoScientist.commands.implementation.mcp_install.InstallMCPCommand"
-        ) as klass:
-            instance = MagicMock()
-            instance.execute = MagicMock(return_value=None)
-
-            async def fake_execute(ctx, args):
-                return None
-
-            instance.execute = fake_execute
-            klass.return_value = instance
-            await MCPCommand().execute(ctx, ["install", "foo"])
-        klass.assert_called_once()
-
     async def test_install_without_git_prints_the_git_message(self, no_git):
-        """The real /mcp install route (the test above mocks the class out)."""
+        """/mcp install runs the real install command."""
         from unittest.mock import AsyncMock
 
         from EvoScientist.commands.implementation.mcp import MCPCommand
@@ -124,6 +109,33 @@ class TestMCPCommandDispatch:
             for m in msgs
         )
 
+    async def test_install_with_name_configures_that_server(
+        self, tmp_path, monkeypatch
+    ):
+        from unittest.mock import AsyncMock
+
+        import yaml
+
+        from EvoScientist.commands.implementation.mcp import MCPCommand
+        from EvoScientist.mcp.registry import MCPServerEntry
+
+        cfg_file = tmp_path / "mcp.yaml"
+        monkeypatch.setattr("EvoScientist.mcp.client.USER_CONFIG_DIR", tmp_path)
+        monkeypatch.setattr("EvoScientist.mcp.client.USER_MCP_CONFIG", cfg_file)
+        index = [
+            MCPServerEntry(name=name, transport="http", url=f"https://{name}.test")
+            for name in ("foo", "bar")
+        ]
+        monkeypatch.setattr(
+            "EvoScientist.mcp.registry.fetch_marketplace_index", lambda: index
+        )
+        ctx, ui = _ctx()
+        ui.flush = AsyncMock()
+        ui.wait_for_mcp_browse = AsyncMock(return_value=None)
+        await MCPCommand().execute(ctx, ["install", "foo"])
+        saved = yaml.safe_load(cfg_file.read_text())
+        assert saved == {"foo": {"transport": "http", "url": "https://foo.test"}}
+
     async def test_unknown_subcommand_prints_help(self):
         from EvoScientist.commands.implementation.mcp import MCPCommand
 
@@ -131,3 +143,57 @@ class TestMCPCommandDispatch:
         await MCPCommand().execute(ctx, ["bogus"])
         msgs = [c.args[0] for c in ui.append_system.call_args_list]
         assert any("MCP commands:" in m for m in msgs)
+
+
+class TestSkippedEntry:
+    """An mcp.yaml entry the loader skips stays visible, with the reason."""
+
+    GOOD = "good:\n  transport: stdio\n  command: echo\n"
+    SKIPPED = "newsrv:\n  transport: stdio\n  command:\n"
+
+    @pytest.fixture(params=[True, False], ids=["with-good", "only-skipped"])
+    def mcp_yaml(self, request, monkeypatch, tmp_path):
+        cfg = tmp_path / "mcp.yaml"
+        cfg.write_text((self.GOOD if request.param else "") + self.SKIPPED)
+        monkeypatch.setattr("EvoScientist.mcp.client.USER_MCP_CONFIG", cfg)
+        return cfg
+
+    @pytest.mark.parametrize(
+        "args", [["list"], ["config"], ["config", "newsrv"]], ids="-".join
+    )
+    async def test_slash_views_name_it(self, mcp_yaml, args):
+        from EvoScientist.commands.implementation.mcp import MCPCommand
+
+        ctx, ui = _ctx()
+        await MCPCommand().execute(ctx, args)
+        msgs = [c.args[0] for c in ui.append_system.call_args_list]
+        assert "Skipped newsrv: command has no value" in msgs
+        assert not any("not found" in m or "No MCP" in m for m in msgs)
+        shows_good = "good" in mcp_yaml.read_text() and "newsrv" not in args
+        assert ui.mount_renderable.called is shows_good
+
+    @pytest.mark.parametrize("view", ["list", "config"])
+    def test_cli_views_name_it(self, mcp_yaml, monkeypatch, view):
+        from EvoScientist.cli import mcp_ui
+
+        out = io.StringIO()
+        console = Console(file=out, width=200, color_system=None)
+        monkeypatch.setattr(mcp_ui, "console", console)
+        if view == "list":
+            mcp_ui._mcp_list_servers()
+        else:
+            assert mcp_ui._show_mcp_config("newsrv") == "ok"
+        assert "Skipped newsrv: command has no value" in out.getvalue()
+        assert "not found" not in out.getvalue()
+        assert "No MCP" not in out.getvalue()
+        shows_good = "good" in mcp_yaml.read_text() and view == "list"
+        assert ("MCP Servers" in out.getvalue()) is shows_good
+
+    def test_completion_offers_it(self, monkeypatch, tmp_path):
+        from EvoScientist.commands.implementation.mcp import MCPCommand
+
+        cfg = tmp_path / "mcp.yaml"
+        cfg.write_text(self.GOOD + self.SKIPPED + "12306:\n")
+        monkeypatch.setattr("EvoScientist.mcp.client.USER_MCP_CONFIG", cfg)
+        names = [n for n, _ in MCPCommand().get_completions(["edit", ""])]
+        assert names == ["good", "newsrv"]

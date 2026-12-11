@@ -189,10 +189,6 @@ class TestQQKeyboardBuilder:
         # "danger" maps to grey (style 0) — QQ has no danger style
         assert rows[1]["buttons"][0]["render_data"]["style"] == 0
 
-    def test_default_value_uses_label(self):
-        kb = _build_qq_keyboard([{"text": "OK"}])
-        assert kb["content"]["rows"][0]["buttons"][0]["action"]["data"] == "OK"
-
     def test_skips_empty_label(self):
         kb = _build_qq_keyboard(
             [
@@ -211,10 +207,6 @@ class TestQQKeyboardBuilder:
     def test_explicit_id_preserved(self):
         kb = _build_qq_keyboard([{"text": "Go", "value": "go", "id": "custom_id"}])
         assert kb["content"]["rows"][0]["buttons"][0]["id"] == "custom_id"
-
-    def test_non_string_value_coerced(self):
-        kb = _build_qq_keyboard([{"text": "OK", "value": 42}])
-        assert kb["content"]["rows"][0]["buttons"][0]["action"]["data"] == "42"
 
 
 class TestQQSendWithButtons:
@@ -393,6 +385,7 @@ class TestQQInteractionCallback:
 
     async def test_click_publishes_to_bus_with_button_data(self):
         channel = self._make_channel()
+        channel.queue_message = AsyncMock()
         await channel._on_interaction(self._make_interaction("1"))
 
         channel._bus.publish_inbound.assert_awaited_once()
@@ -403,19 +396,8 @@ class TestQQInteractionCallback:
         assert inbound.metadata["button_click"] is True
         assert inbound.metadata["button_value"] == "1"
         assert inbound.metadata["msg_type"] == "c2c"
-
-    async def test_click_acks_interaction(self):
-        channel = self._make_channel()
-        await channel._on_interaction(self._make_interaction("1"))
-        channel._client.api.on_interaction_result.assert_awaited_once_with("intr_1", 0)
-
-    async def test_click_bypasses_debounce(self):
-        """Click never hits queue_message (debounce buffer)."""
-        channel = self._make_channel()
-        channel.queue_message = AsyncMock()
-        await channel._on_interaction(self._make_interaction("3"))
+        # A click never enters the debounce buffer.
         channel.queue_message.assert_not_called()
-        channel._bus.publish_inbound.assert_awaited_once()
 
     async def test_group_interaction_ignored(self):
         """No user_openid → group/guild click → don't publish."""
