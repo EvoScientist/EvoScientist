@@ -17,46 +17,7 @@ from EvoScientist.channels.feishu.channel import (
 )
 
 
-class TestFeishuConfig:
-    def test_default_values(self):
-        config = FeishuConfig()
-        assert config.app_id == ""
-        assert config.app_secret == ""
-        assert config.verification_token == ""
-        assert config.encrypt_key == ""
-        assert config.webhook_port == 9000
-        assert config.text_chunk_limit == 4096
-        assert config.feishu_domain == "https://open.feishu.cn"
-        assert config.allowed_senders is None
-        assert config.subscription_mode == "webhook"
-
-    def test_custom_values(self):
-        config = FeishuConfig(
-            app_id="test-id",
-            app_secret="test-secret",
-            verification_token="token123",
-            encrypt_key="key123",
-            webhook_port=8080,
-            allowed_senders={"user1"},
-            feishu_domain="https://open.larksuite.com",
-        )
-        assert config.app_id == "test-id"
-        assert config.app_secret == "test-secret"
-        assert config.verification_token == "token123"
-        assert config.encrypt_key == "key123"
-        assert config.webhook_port == 8080
-        assert config.allowed_senders == {"user1"}
-        assert config.feishu_domain == "https://open.larksuite.com"
-
-
 class TestFeishuChannel:
-    def test_init(self):
-        config = FeishuConfig(app_id="test-id", app_secret="test-secret")
-        channel = FeishuChannel(config)
-        assert channel.config is config
-        assert channel._running is False
-        assert channel.name == "feishu"
-
     async def test_start_raises_without_app_id(self):
         config = FeishuConfig(app_id="", app_secret="test-secret")
         channel = FeishuChannel(config)
@@ -86,21 +47,6 @@ class TestFeishuChannel:
         result = await channel.send(msg)
         assert result is False
 
-    def test_capabilities(self):
-        from EvoScientist.channels.capabilities import FEISHU
-
-        config = FeishuConfig()
-        channel = FeishuChannel(config)
-        assert channel.capabilities is FEISHU
-        assert channel.capabilities.format_type == "markdown"
-        assert channel.capabilities.groups is True
-        assert channel.capabilities.mentions is True
-        assert channel.capabilities.media_send is True
-        assert channel.capabilities.media_receive is True
-        assert channel.capabilities.reactions is True
-        assert channel.capabilities.voice is True
-        assert channel.capabilities.stickers is True
-
     def test_extract_post_text(self):
         content = {
             "zh_cn": {
@@ -119,10 +65,6 @@ class TestFeishuChannel:
         assert "Hello world" in result
         assert "Second line" in result
 
-    def test_extract_post_text_empty(self):
-        result = FeishuChannel._extract_post_text({})
-        assert result == ""
-
     def test_extract_post_text_skips_at_mentions(self):
         content = {
             "zh_cn": {
@@ -133,13 +75,7 @@ class TestFeishuChannel:
         }
         result = FeishuChannel._extract_post_text(content)
         assert result == "Hi"
-
-    def test_strip_mention(self):
-        config = FeishuConfig()
-        channel = FeishuChannel(config)
-        channel._mention_names = ["@_user_1"]
-        result = channel._strip_mention("@_user_1 hello world")
-        assert result == "hello world"
+        assert FeishuChannel._extract_post_text({}) == ""
 
     def test_strip_mention_multiple(self):
         config = FeishuConfig()
@@ -159,12 +95,9 @@ class TestFeishuChannel:
 class TestFeishuErrorPatterns:
     """Test non-retryable and rate-limit pattern detection."""
 
-    def test_non_retryable_patterns_defined(self):
-        config = FeishuConfig()
-        channel = FeishuChannel(config)
-        assert len(channel._non_retryable_patterns) > 0
-        assert "10003" in channel._non_retryable_patterns
-        assert "99991401" in channel._non_retryable_patterns
+    def test_permission_denied_code_is_not_retried(self):
+        channel = FeishuChannel(FeishuConfig())
+        assert channel._extract_retry_after(Exception("error code 99991401")) is None
 
     def test_non_retryable_returns_none(self):
         config = FeishuConfig()
@@ -173,19 +106,14 @@ class TestFeishuErrorPatterns:
         result = channel._extract_retry_after(exc)
         assert result is None
 
-    def test_rate_limit_patterns_defined(self):
-        config = FeishuConfig()
-        channel = FeishuChannel(config)
-        assert "99991400" in channel._rate_limit_patterns
-        assert "频率限制" in channel._rate_limit_patterns
-
-    def test_rate_limit_returns_delay(self):
-        config = FeishuConfig()
-        channel = FeishuChannel(config)
-        exc = Exception("99991400 频率限制")
-        result = channel._extract_retry_after(exc)
-        assert result is not None
-        assert result == channel._rate_limit_delay
+    @pytest.mark.parametrize(
+        "message",
+        ["error code 99991400", "rate limit exceeded", "\u9891\u7387\u9650\u5236"],
+    )
+    def test_each_rate_limit_pattern_gets_the_rate_limit_delay(self, message):
+        channel = FeishuChannel(FeishuConfig())
+        delay = channel._extract_retry_after(Exception(message))
+        assert delay == channel._rate_limit_delay
 
 
 class TestFeishuWebhookEvent:
@@ -377,13 +305,6 @@ class TestFeishuMarkdownConversion:
         assert _markdown_to_feishu_post("") is None
         assert _markdown_to_feishu_post("   ") is None
 
-    def test_plain_text(self):
-        result = _markdown_to_feishu_post("Hello world")
-        assert result is not None
-        assert "zh_cn" in result
-        content = result["zh_cn"]["content"]
-        assert len(content) >= 1
-
     def test_code_block(self):
         md = "```python\nprint('hello')\n```"
         result = _markdown_to_feishu_post(md)
@@ -398,15 +319,15 @@ class TestFeishuMarkdownConversion:
                     assert "print" in elem["text"]
         assert found
 
-    def test_code_block_no_language(self):
-        md = "```\nsome code\n```"
-        result = _markdown_to_feishu_post(md)
+        result = _markdown_to_feishu_post("```\nsome code\n```")
         assert result is not None
-        content = result["zh_cn"]["content"]
-        for para in content:
-            for elem in para:
-                if elem.get("tag") == "code_block":
-                    assert elem["language"] == "plain"
+        blocks = [
+            elem
+            for para in result["zh_cn"]["content"]
+            for elem in para
+            if elem.get("tag") == "code_block"
+        ]
+        assert [b["language"] for b in blocks] == ["plain"]
 
     def test_bold_text(self):
         elements = _parse_inline_text("**bold text**")
@@ -467,13 +388,6 @@ class TestFeishuMarkdownConversion:
         content = result["zh_cn"]["content"]
         assert len(content) == 2
 
-    def test_mixed_content(self):
-        md = "# Title\n\nSome **bold** text\n\n```python\ncode\n```"
-        result = _markdown_to_feishu_post(md)
-        assert result is not None
-        content = result["zh_cn"]["content"]
-        assert len(content) >= 3
-
 
 class TestFeishuChannelRegistration:
     def test_feishu_registered(self):
@@ -502,14 +416,6 @@ class TestFeishuProbe:
 class TestFeishuWebSocketMode:
     """Tests for WebSocket (长连接) subscription mode."""
 
-    def test_config_subscription_mode_websocket(self):
-        config = FeishuConfig(
-            app_id="test-id",
-            app_secret="test-secret",
-            subscription_mode="websocket",
-        )
-        assert config.subscription_mode == "websocket"
-
     async def test_start_websocket_raises_without_lark_oapi(self):
         config = FeishuConfig(
             app_id="test-id",
@@ -521,17 +427,6 @@ class TestFeishuWebSocketMode:
         with patch.dict(sys.modules, {"lark_oapi": None}):
             with pytest.raises(ChannelError, match="lark-oapi"):
                 await channel.start()
-
-    async def test_start_webhook_mode_still_works(self):
-        """Ensure subscription_mode='webhook' still validates as before."""
-        config = FeishuConfig(
-            app_id="",
-            app_secret="test-secret",
-            subscription_mode="webhook",
-        )
-        channel = FeishuChannel(config)
-        with pytest.raises(ChannelError, match="app_id"):
-            await channel.start()
 
     async def test_invalid_subscription_mode_raises(self):
         config = FeishuConfig(

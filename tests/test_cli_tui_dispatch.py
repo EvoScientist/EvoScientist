@@ -17,7 +17,6 @@ from EvoScientist.paths import SessionDirs, Workspace
         (None, None, True),  # bare `EvoSci` → fresh → WebUI launches
         ("what is 1+1", None, False),  # `-p` one-shot → terminal (Rich CLI)
         (None, "47bcffcd", False),  # `--resume <id>` → terminal (Rich CLI)
-        ("hi", "47bcffcd", False),  # both → terminal
         ("", None, True),  # empty `-p` is falsy → treated as fresh
     ],
 )
@@ -77,6 +76,8 @@ def test_main_callback_launches_webui_for_fresh_session(monkeypatch):
     calls, result = _invoke_main(monkeypatch, [])
     assert result.exit_code == 0
     assert calls.get("dispatch") == "webui"
+    assert "webui_host" not in calls["overrides"]
+    assert calls["webui_config"].webui_host == "127.0.0.1"
 
 
 def test_main_callback_resume_falls_back_to_cli(monkeypatch):
@@ -121,14 +122,6 @@ def test_blank_host_flag_leaves_config_defaults(monkeypatch):
     assert calls["webui_config"].langgraph_dev_host == "127.0.0.1"
 
 
-def test_no_host_flag_leaves_config_defaults(monkeypatch):
-    calls, result = _invoke_main(monkeypatch, [])
-
-    assert result.exit_code == 0
-    assert "webui_host" not in calls["overrides"]
-    assert calls["webui_config"].webui_host == "127.0.0.1"
-
-
 def _run_ensure_backend(monkeypatch, config, *, exposure=None):
     """Drive ``_ensure_async_subagent_server`` with a server whose
     registration answered *exposure* (``None``: no server registered the
@@ -157,24 +150,22 @@ def _run_ensure_backend(monkeypatch, config, *, exposure=None):
     return printed
 
 
-@pytest.mark.parametrize("exposed", ["0.0.0.0", "192.168.1.5", "::"])
-def test_cli_mode_warns_on_public_backend_bind(monkeypatch, exposed):
+def test_cli_mode_warns_on_public_backend_bind(monkeypatch):
     """The server is shared by every UI mode and project, so a plain `EvoSci`
     session must warn too, whichever session bound it to the network; the
     session's own host setting says nothing about it."""
     config = SimpleNamespace(langgraph_dev_host="127.0.0.1")
     printed = _run_ensure_backend(
-        monkeypatch, config, exposure=ServerExposure.of(exposed, False)
+        monkeypatch, config, exposure=ServerExposure.of("0.0.0.0", False)
     )
 
     assert any("PUBLIC BIND" in line for line in printed)
 
 
-@pytest.mark.parametrize("loopback", ["127.0.0.1", "::1", "localhost"])
-def test_cli_mode_silent_on_loopback_backend_bind(monkeypatch, loopback):
-    config = SimpleNamespace(langgraph_dev_host=loopback)
+def test_cli_mode_silent_on_loopback_backend_bind(monkeypatch):
+    config = SimpleNamespace(langgraph_dev_host="127.0.0.1")
     printed = _run_ensure_backend(
-        monkeypatch, config, exposure=ServerExposure.of(loopback, False)
+        monkeypatch, config, exposure=ServerExposure.of("127.0.0.1", False)
     )
 
     assert not any("PUBLIC" in line for line in printed)

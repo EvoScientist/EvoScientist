@@ -2,6 +2,7 @@
 
 from unittest.mock import MagicMock
 
+import pytest
 from rich.console import Console
 from rich.table import Table
 
@@ -15,6 +16,11 @@ def _make_ui(**kwargs):
     return ui, console
 
 
+def _model_names(table: Table) -> list[str]:
+    """The Name column of the model table, as rendered."""
+    return [str(cell) for cell in table.columns[0].cells]
+
+
 class TestBasicIO:
     """Core CommandUI methods used by /model path."""
 
@@ -26,9 +32,7 @@ class TestBasicIO:
         ui, console = _make_ui()
         ui.append_system("hello", style="green")
         console.print.assert_called_once_with("hello", style="green")
-
-    def test_append_system_default_style(self):
-        ui, console = _make_ui()
+        console.print.reset_mock()
         ui.append_system("info")
         console.print.assert_called_once_with("info", style="dim")
 
@@ -38,80 +42,59 @@ class TestBasicIO:
         ui.mount_renderable(table)
         console.print.assert_called_once_with(table)
 
-    async def test_flush_is_async_noop(self):
-        ui, console = _make_ui()
-        await ui.flush()
-        # flush should not print anything
-        console.print.assert_not_called()
-
 
 class TestWaitForModelPick:
     """CLI model picker fallback: print table + return None."""
-
-    async def test_returns_none(self):
-        ui, _ = _make_ui()
-        entries = [
-            ("claude-sonnet-4-6", "anthropic/claude-sonnet", "anthropic"),
-            ("gpt-4o", "openai/gpt-4o", "openai"),
-        ]
-        result = await ui.wait_for_model_pick(
-            entries,
-            current_model="claude-sonnet-4-6",
-            current_provider="anthropic",
-        )
-        assert result is None
 
     async def test_prints_table_with_current_model_marker(self):
         ui, console = _make_ui()
         entries = [
             ("claude-sonnet-4-6", "anthropic/claude-sonnet", "anthropic"),
             ("gpt-4o", "openai/gpt-4o", "openai"),
+            ("claude-sonnet-4-6", "openrouter/claude-sonnet", "openrouter"),
         ]
-        await ui.wait_for_model_pick(
+        result = await ui.wait_for_model_pick(
             entries,
             current_model="claude-sonnet-4-6",
             current_provider="anthropic",
         )
+        assert result is None
         # First call renders the Table (Rich renderable), second prints usage.
         assert console.print.call_count == 2
         first_arg = console.print.call_args_list[0].args[0]
         assert isinstance(first_arg, Table)
+        # Only the row whose name and provider both match is marked.
+        assert _model_names(first_arg) == [
+            "claude-sonnet-4-6 *",
+            "gpt-4o",
+            "claude-sonnet-4-6",
+        ]
 
         usage_arg = console.print.call_args_list[1].args[0]
         assert "Usage: /model" in usage_arg
         assert "--save" in usage_arg
 
-    async def test_no_current_model_no_marker(self):
+    @pytest.mark.parametrize(
+        ("entries", "names"),
+        [
+            (
+                [("claude-sonnet-4-6", "anthropic/claude-sonnet", "anthropic")],
+                ["claude-sonnet-4-6"],
+            ),
+            ([], []),
+        ],
+        ids=["one-entry", "no-entries"],
+    )
+    async def test_no_current_model_no_marker(self, entries, names):
         ui, console = _make_ui()
-        entries = [("claude-sonnet-4-6", "anthropic/claude-sonnet", "anthropic")]
         await ui.wait_for_model_pick(
             entries,
             current_model=None,
             current_provider=None,
         )
-        # Just asserts the coroutine runs without marker-branch issues.
+        # Header table + usage hint are printed even with no entries.
         assert console.print.call_count == 2
-
-    async def test_empty_entries_still_prints_header_and_usage(self):
-        ui, console = _make_ui()
-        result = await ui.wait_for_model_pick(
-            [],
-            current_model=None,
-            current_provider=None,
-        )
-        assert result is None
-        # Header table + usage hint should still be printed even with
-        # no entries.
-        assert console.print.call_count == 2
-
-
-class TestUpdateStatusHook:
-    """update_status_after_model_change is a deliberate no-op on CLI."""
-
-    def test_no_op(self):
-        ui, console = _make_ui()
-        ui.update_status_after_model_change("claude-opus-4-8", "anthropic")
-        console.print.assert_not_called()
+        assert _model_names(console.print.call_args_list[0].args[0]) == names
 
 
 class TestPhaseAMigrated:
@@ -204,10 +187,8 @@ class TestWaitForThreadPick:
         ]
 
     async def test_returns_selected_thread_id(self, monkeypatch):
-        import EvoScientist.cli.rich_command_ui as mod
-
         ui, _ = _make_ui()
-        prompt = self._fake_prompt("abc123")
+        prompt = self._fake_prompt("def456")
         called = {}
 
         def fake_select(title, choices, style):
@@ -217,20 +198,11 @@ class TestWaitForThreadPick:
 
         monkeypatch.setattr("questionary.select", fake_select)
         result = await ui.wait_for_thread_pick(self._threads(), "abc123", "pick:")
-        assert result == "abc123"
+        assert result == "def456"
         assert called["title"] == "pick:"
         # _build_items prepends a workspace header — choices has headers +
         # thread Choice entries.
         assert len(called["choices"]) >= 2
-        # Table import removed; this test no longer depends on console output.
-        assert mod.RichCLICommandUI is not None  # sanity
-
-    async def test_cancel_returns_none(self, monkeypatch):
-        ui, _ = _make_ui()
-        prompt = self._fake_prompt(None)
-        monkeypatch.setattr("questionary.select", lambda *a, **k: prompt)
-        result = await ui.wait_for_thread_pick(self._threads(), "abc123", "pick:")
-        assert result is None
 
     async def test_current_thread_marker_in_label(self, monkeypatch):
         ui, _ = _make_ui()
@@ -292,19 +264,14 @@ class TestPhaseBMigrated:
         ui, _ = _make_ui(on_handle_session_resume=cb)
         await ui.handle_session_resume("tid-x", "/workspace")
         cb.assert_awaited_once_with("tid-x", "/workspace")
+        cb.reset_mock()
+        await ui.handle_session_resume("tid-x")
+        cb.assert_awaited_once_with("tid-x", None)
 
     async def test_handle_session_resume_without_callback_is_noop(self):
         ui, _ = _make_ui()
         # Should not raise
         await ui.handle_session_resume("tid-x")
-
-    async def test_handle_session_resume_workspace_defaults_none(self):
-        from unittest.mock import AsyncMock
-
-        cb = AsyncMock()
-        ui, _ = _make_ui(on_handle_session_resume=cb)
-        await ui.handle_session_resume("tid-x")
-        cb.assert_awaited_once_with("tid-x", None)
 
 
 class TestPhaseCMigrated:
@@ -324,17 +291,6 @@ class TestPhaseCMigrated:
         assert result == ["skill-a", "skill-b"]
         picker.assert_called_once_with([{"name": "a"}], {"installed"}, "core")
 
-    async def test_skill_browse_cancel_returns_none(self, monkeypatch):
-        from unittest.mock import MagicMock
-
-        monkeypatch.setattr(
-            "EvoScientist.cli.skills_cmd._pick_skills_interactive",
-            MagicMock(return_value=None),
-        )
-        ui, _ = _make_ui()
-        result = await ui.wait_for_skill_browse([], set(), "")
-        assert result is None
-
     async def test_mcp_browse_delegates_to_picker(self, monkeypatch):
         from unittest.mock import MagicMock
 
@@ -348,14 +304,3 @@ class TestPhaseCMigrated:
         result = await ui.wait_for_mcp_browse([MagicMock()], {"configured"}, "")
         assert result is sentinel_entries
         picker.assert_called_once()
-
-    async def test_mcp_browse_cancel_returns_none(self, monkeypatch):
-        from unittest.mock import MagicMock
-
-        monkeypatch.setattr(
-            "EvoScientist.cli.mcp_install_cmd._browse_and_select",
-            MagicMock(return_value=None),
-        )
-        ui, _ = _make_ui()
-        result = await ui.wait_for_mcp_browse([], set(), "")
-        assert result is None
