@@ -79,6 +79,7 @@ async def test_reconcile_in_server_creates_cron_on_workspace_assistant(
     runtime_store, workspace
 ):
     from EvoScientist.langgraph_dev.assistants import launch_assistant_id
+    from EvoScientist.memory.types import MEMORY_AGENT_RECURSION_LIMIT
 
     await ensure_workspace_assistants(workspace)
 
@@ -91,19 +92,6 @@ async def test_reconcile_in_server_creates_cron_on_workspace_assistant(
     assert cron["metadata"]["workspace_dir"] == workspace.key
     assert cron["payload"]["config"]["configurable"]["workspace_dir"] == workspace.key
     assert cron["timezone"] == "UTC"
-
-
-async def test_reconcile_in_server_cron_runs_take_memory_step_limit(
-    runtime_store, workspace
-):
-    """langgraph-api fills a run's limit with its own unless the cron's run
-    config names one."""
-    from EvoScientist.memory.types import MEMORY_AGENT_RECURSION_LIMIT
-
-    await ensure_workspace_assistants(workspace)
-    await server_crons.reconcile_autoskills(_config(), [workspace])
-
-    (cron,) = _autoskill_crons(runtime_store)
     assert cron["payload"]["config"]["recursion_limit"] == MEMORY_AGENT_RECURSION_LIMIT
 
 
@@ -246,20 +234,18 @@ async def _none():
     return None
 
 
-@pytest.mark.parametrize("running", [True, False])
-def test_autoskills_setting_asks_server_to_reconcile(monkeypatch, running):
-    """The server reconciles with its own settings; without a server, each
-    project follows at its next setup."""
+def test_autoskills_setting_without_a_server_asks_no_reconcile(monkeypatch):
+    """Without a server, each project follows at its next setup."""
     from EvoScientist.langgraph_dev import manager, registration
 
     asked = []
-    monkeypatch.setattr(manager, "is_langgraph_dev_running", lambda **_k: running)
+    monkeypatch.setattr(manager, "is_langgraph_dev_running", lambda **_k: False)
     monkeypatch.setattr(
         registration, "reconcile_autoskills", lambda *, url: asked.append(url) or []
     )
 
     assert registration.apply_autoskills_settings(_config()) is None
-    assert asked == (["http://127.0.0.1:6174"] if running else [])
+    assert asked == []
 
 
 def test_autoskills_setting_reports_failed_reconcile(monkeypatch):

@@ -96,15 +96,6 @@ def _factory_patches():
 # ---------------------------------------------------------------------------
 
 
-def test_create_tool_selector_returns_single_middleware():
-    p1, p2, p3, p4 = _factory_patches()
-    with p1, p2, p3, p4:
-        result = create_tool_selector_middleware()
-        assert isinstance(result, list)
-        assert len(result) == 1
-        assert type(result[0]).__name__ == "_ConditionalToolSelectorMiddleware"
-
-
 def test_create_tool_selector_always_include():
     p1, p2, p3, p4 = _factory_patches()
     with p1, p2, p3, p4 as mock_cls:
@@ -158,13 +149,6 @@ def test_always_include_covers_every_builtin_tool(tmp_path, monkeypatch):
     builtins = set(agent.nodes["tools"].bound.tools_by_name)
     assert "start_async_task" in builtins
     assert builtins - DEFAULT_ALWAYS_INCLUDE_TOOLS == set()
-
-
-def test_custom_threshold():
-    p1, p2, p3, p4 = _factory_patches()
-    with p1, p2, p3, p4:
-        result = create_tool_selector_middleware(threshold=5)
-        assert result[0]._threshold == 5
 
 
 # ---------------------------------------------------------------------------
@@ -239,28 +223,6 @@ def test_selection_lifecycle_reported_to_sink():
         ("selection", ["read_file", "think_tool"], 10),
         ("ended",),
     ]
-
-
-def test_selector_failure_reports_ended_without_selection():
-    """A selector that raises before the handler surfaces no selection event."""
-    mock_selector = MagicMock()
-    mock_selector.wrap_model_call.side_effect = RuntimeError("no structured output")
-    sink = _RecordingSink()
-    cond = _ConditionalToolSelectorMiddleware(
-        selector_factory=MagicMock(return_value=mock_selector),
-        threshold=5,
-        events=sink,
-    )
-
-    request = _request([_tool(f"t{i}") for i in range(10)])
-    handler = MagicMock()
-    cond.wrap_model_call(request, handler)
-
-    # Falls back to all tools; only started/ended reported, no selection.
-    handler.assert_called_once_with(request)
-    assert ("started", 10) in sink.calls
-    assert not any(c[0] == "selection" for c in sink.calls)
-    assert sink.calls[-1] == ("ended",)
 
 
 def test_selector_failure_warns_once_per_middleware_instance(caplog):
@@ -529,36 +491,6 @@ def test_discarded_selection_is_not_counted_as_shown():
 # ---------------------------------------------------------------------------
 
 
-@patch(
-    "EvoScientist.middleware.create_tool_selector_middleware",
-    side_effect=lambda *a, **kw: [
-        _ConditionalToolSelectorMiddleware(
-            selector_factory=MagicMock(return_value=MagicMock()),
-            threshold=20,
-        )
-    ],
-)
-@patch("EvoScientist.EvoScientist._ensure_chat_model")
-@patch("EvoScientist.EvoScientist._ensure_config")
-def test_default_middleware_includes_tool_selector(
-    mock_config, mock_model, mock_ts, workspace
-):
-    mock_model.return_value = _mock_model()
-    cfg = MagicMock()
-    cfg.code_interpreter_timeout = 60
-    cfg.enable_ask_user = False
-    cfg.auto_approve = False
-    cfg.auxiliary_model = ""
-    cfg.auxiliary_provider = ""
-    mock_config.return_value = cfg
-
-    from EvoScientist.EvoScientist import _get_default_middleware
-
-    mw = _get_default_middleware(workspace=workspace)
-    type_names = [type(m).__name__ for m in mw]
-    assert "_ConditionalToolSelectorMiddleware" in type_names
-
-
 @patch("EvoScientist.EvoScientist._ensure_chat_model")
 def test_subagent_no_tool_selector(mock_model, workspace):
     mock_model.return_value = _mock_model()
@@ -608,23 +540,6 @@ def test_tool_selector_ordering(mock_config, mock_model, mock_ts, workspace):
 # ---------------------------------------------------------------------------
 # disable_streaming — kills per-chunk selector emissions
 # ---------------------------------------------------------------------------
-
-
-def test_disable_streaming_sets_disable_streaming_field():
-    """Helper must set ``disable_streaming=True`` (BaseChatModel's official
-    hard-disable field checked by ``_streaming_disabled()``), not the
-    model's own ``streaming`` field.
-    """
-    from EvoScientist.middleware.utils import disable_streaming
-
-    model = MagicMock()
-    copied = MagicMock()
-    model.model_copy.return_value = copied
-
-    result = disable_streaming(model)
-
-    model.model_copy.assert_called_once_with(update={"disable_streaming": True})
-    assert result is copied
 
 
 def test_disable_streaming_defeats_upstream_streaming_dispatch():

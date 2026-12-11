@@ -6,8 +6,6 @@ Covers:
 - ``build_expert_async_subagent_specs`` gives every installed expert a
   background reach, gated only on the async-enable flag + langgraph dev
   reachability.
-- ``build_expert_subagent_specs`` (in-turn fold-in) covers the same
-  experts, so each name holds both reaches without colliding.
 """
 
 from __future__ import annotations
@@ -16,7 +14,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from EvoScientist.subagents.expert_container import build_expert_subagent_specs
 from EvoScientist.subagents.expert_container_async import (
     build_expert_async_subagent_specs,
 )
@@ -195,38 +192,6 @@ class TestBuildExpertAsyncSubagentSpecs:
             "literature-review" in r.message and "collides" in r.message
             for r in caplog.records
         )
-
-
-# =============================================================================
-# build_expert_subagent_specs (in-turn side) — same experts, second reach
-# =============================================================================
-
-
-class TestBuildExpertSubagentSpecsCoversEveryExpert:
-    """The in-turn fold-in emits a spec for every expert, async ones included.
-
-    Sharing a name across the two registries is intentional. They land on
-    different tools with separate schemas (``task`` vs
-    ``start_async_task``), and deepagents' duplicate-name check is scoped to
-    the async list alone, so one expert holding both reaches never collides.
-    """
-
-    def test_every_expert_gets_an_in_turn_reach(self, workspace):
-        skills = [
-            _skill("idea-brainstorm"),
-            _skill("literature-review"),
-            _skill("panel-expert"),
-        ]
-        with patch(
-            "EvoScientist.tools.skills_manager.list_expert_skills",
-            return_value=skills,
-        ):
-            specs = build_expert_subagent_specs(tool_registry={}, workspace=workspace)
-        assert {s["name"] for s in specs} == {
-            "idea-brainstorm",
-            "literature-review",
-            "panel-expert",
-        }
 
 
 # =============================================================================

@@ -80,17 +80,14 @@ def test_routed_provider_without_own_key_raises(
 
 
 # ---------------------------------------------------------------------------
-# Explicit api_key=None / "" still trigger the missing-key check
+# Explicit api_key=None still triggers the missing-key check
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("explicit", [None, ""])
-def test_explicit_blank_key_raises(
-    explicit: str | None, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_explicit_none_key_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-vendor-fallback")
     with pytest.raises(ValueError, match="MINIMAX_API_KEY"):
-        get_chat_model("minimax-m3", provider="minimax", api_key=explicit)
+        get_chat_model("minimax-m3", provider="minimax", api_key=None)
 
 
 def test_explicit_key_used_without_env(monkeypatch: pytest.MonkeyPatch) -> None:

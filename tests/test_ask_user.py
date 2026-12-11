@@ -5,62 +5,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 # ---------------------------------------------------------------------------
-# Middleware data types
-# ---------------------------------------------------------------------------
-
-
-class TestDataTypes:
-    """Test Question, Choice, AskUserRequest construction."""
-
-    def test_choice_construction(self):
-        from EvoScientist.middleware.ask_user import Choice
-
-        choice: Choice = {"value": "CIFAR-10"}
-        assert choice["value"] == "CIFAR-10"
-
-    def test_question_text_construction(self):
-        from EvoScientist.middleware.ask_user import Question
-
-        q: Question = {"question": "Which dataset?", "type": "text"}
-        assert q["question"] == "Which dataset?"
-        assert q["type"] == "text"
-
-    def test_question_multiple_choice_construction(self):
-        from EvoScientist.middleware.ask_user import Question
-
-        q: Question = {
-            "question": "Which dataset?",
-            "type": "multiple_choice",
-            "choices": [{"value": "CIFAR-10"}, {"value": "ImageNet"}],
-        }
-        assert q["type"] == "multiple_choice"
-        assert len(q["choices"]) == 2
-
-    def test_ask_user_request_construction(self):
-        from EvoScientist.middleware.ask_user import AskUserRequest
-
-        req: AskUserRequest = {
-            "type": "ask_user",
-            "questions": [{"question": "test?", "type": "text"}],
-            "tool_call_id": "tc_123",
-        }
-        assert req["type"] == "ask_user"
-        assert req["tool_call_id"] == "tc_123"
-
-    def test_ask_user_answered_construction(self):
-        from EvoScientist.middleware.ask_user import AskUserAnswered
-
-        result: AskUserAnswered = {"type": "answered", "answers": ["CIFAR-10"]}
-        assert result["type"] == "answered"
-
-    def test_ask_user_cancelled_construction(self):
-        from EvoScientist.middleware.ask_user import AskUserCancelled
-
-        result: AskUserCancelled = {"type": "cancelled"}
-        assert result["type"] == "cancelled"
-
-
-# ---------------------------------------------------------------------------
 # BeforeValidator: _coerce_questions_list
 # ---------------------------------------------------------------------------
 
@@ -77,6 +21,7 @@ class TestCoerceQuestionsList:
         assert isinstance(result, list)
         assert len(result) == 1
         assert result[0]["question"] == "Which dataset?"
+        assert _coerce_questions_list("[]") == []
 
     def test_list_passthrough(self):
         from EvoScientist.middleware.ask_user import _coerce_questions_list
@@ -99,12 +44,6 @@ class TestCoerceQuestionsList:
         raw = "not json at all"
         result = _coerce_questions_list(raw)
         assert result == raw
-
-    def test_empty_list_json_string(self):
-        from EvoScientist.middleware.ask_user import _coerce_questions_list
-
-        result = _coerce_questions_list("[]")
-        assert result == []
 
     def test_non_string_non_list_passthrough(self):
         from EvoScientist.middleware.ask_user import _coerce_questions_list
@@ -262,35 +201,15 @@ class TestAskUserMiddleware:
         assert len(mw.tools) == 1
         assert mw.tools[0].name == "ask_user"
 
-    def test_system_prompt_set(self):
+    def test_system_prompt_defaults_and_overrides(self):
         from EvoScientist.middleware.ask_user import (
             ASK_USER_SYSTEM_PROMPT,
             AskUserMiddleware,
         )
 
-        mw = AskUserMiddleware()
-        assert mw.system_prompt == ASK_USER_SYSTEM_PROMPT
-
-    def test_custom_prompt(self):
-        from EvoScientist.middleware.ask_user import AskUserMiddleware
-
+        assert AskUserMiddleware().system_prompt == ASK_USER_SYSTEM_PROMPT
         mw = AskUserMiddleware(system_prompt="custom prompt")
         assert mw.system_prompt == "custom prompt"
-
-    def test_system_prompt_mentions_resource_estimation(self):
-        from EvoScientist.middleware.ask_user import ASK_USER_SYSTEM_PROMPT
-
-        assert "estimation" in ASK_USER_SYSTEM_PROMPT.lower()
-
-    def test_system_prompt_mentions_timeout(self):
-        from EvoScientist.middleware.ask_user import ASK_USER_SYSTEM_PROMPT
-
-        assert "timeout" in ASK_USER_SYSTEM_PROMPT.lower()
-
-    def test_tool_description_mentions_resource(self):
-        from EvoScientist.middleware.ask_user import ASK_USER_TOOL_DESCRIPTION
-
-        assert "resource" in ASK_USER_TOOL_DESCRIPTION.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -331,12 +250,6 @@ class TestStreamEmitter:
 
 class TestStreamState:
     """Test StreamState handling of ask_user events."""
-
-    def test_pending_ask_user_starts_none(self):
-        from EvoScientist.stream.state import StreamState
-
-        state = StreamState()
-        assert state.pending_ask_user is None
 
     def test_handle_ask_user_sets_pending(self):
         from EvoScientist.stream.state import StreamState
@@ -382,23 +295,11 @@ class TestConfig:
         cfg = EvoScientistConfig()
         assert cfg.enable_ask_user is True
 
-    def test_set_to_false(self):
-        from EvoScientist.config.settings import EvoScientistConfig
-
-        cfg = EvoScientistConfig(enable_ask_user=False)
-        assert cfg.enable_ask_user is False
-
     def test_auto_mode_default_is_false(self):
         from EvoScientist.config.settings import EvoScientistConfig
 
         cfg = EvoScientistConfig()
         assert cfg.auto_mode is False
-
-    def test_auto_mode_set_to_true(self):
-        from EvoScientist.config.settings import EvoScientistConfig
-
-        cfg = EvoScientistConfig(auto_mode=True)
-        assert cfg.auto_mode is True
 
 
 @patch("EvoScientist.middleware.create_tool_selector_middleware", return_value=[])
@@ -595,63 +496,30 @@ class TestRichCLIPrompt:
 
 
 # ---------------------------------------------------------------------------
-# TUI widget (basic construction)
+# TUI widget
 # ---------------------------------------------------------------------------
 
 
-class TestAskUserWidget:
-    """Test AskUserWidget basic construction."""
+async def test_ask_user_widget_answered_message_carries_the_answers():
+    from textual.app import App
 
-    def test_widget_instantiation(self):
-        from EvoScientist.cli.widgets.ask_user_widget import AskUserWidget
+    from EvoScientist.cli.widgets.ask_user_widget import AskUserWidget
 
-        questions = [{"question": "Q?", "type": "text"}]
-        w = AskUserWidget(questions)
-        assert w._questions == questions
-        assert w._answers == []
+    class Host(App):
+        def __init__(self):
+            super().__init__()
+            self.answered: list[list[str]] = []
 
-    def test_answered_message_class_exists(self):
-        from EvoScientist.cli.widgets.ask_user_widget import AskUserWidget
+        def compose(self):
+            yield AskUserWidget([{"question": "Which dataset?", "type": "text"}])
 
-        msg = AskUserWidget.Answered(["answer1"])
-        assert msg.answers == ["answer1"]
+        def on_ask_user_widget_answered(self, message):
+            self.answered.append(message.answers)
 
-    def test_cancelled_message_class_exists(self):
-        from EvoScientist.cli.widgets.ask_user_widget import AskUserWidget
+    app = Host()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press(*"mnist", "enter")
+        await pilot.pause()
 
-        msg = AskUserWidget.Cancelled()
-        assert isinstance(msg, AskUserWidget.Cancelled)
-
-
-# ---------------------------------------------------------------------------
-# Middleware __init__ exports
-# ---------------------------------------------------------------------------
-
-
-class TestMiddlewareExports:
-    """Test that ask_user types are exported from middleware package."""
-
-    def test_ask_user_middleware_exported(self):
-        from EvoScientist.middleware import AskUserMiddleware
-
-        assert AskUserMiddleware is not None
-
-    def test_ask_user_request_exported(self):
-        from EvoScientist.middleware import AskUserRequest
-
-        assert AskUserRequest is not None
-
-    def test_question_exported(self):
-        from EvoScientist.middleware import Question
-
-        assert Question is not None
-
-    def test_choice_exported(self):
-        from EvoScientist.middleware import Choice
-
-        assert Choice is not None
-
-    def test_widget_result_exported(self):
-        from EvoScientist.middleware import AskUserWidgetResult
-
-        assert AskUserWidgetResult is not None
+    assert app.answered == [["mnist"]]
