@@ -315,25 +315,38 @@ def test_stop_kills_a_command_no_scan_sees(
     pid = bg.launch(_pid_writing_cmd(command_pid.path), str(tmp_path))
     survivor = command_pid()
     group = bg._PROCESSES[pid].popen.pid
+    scan = bg._group_members
+    killpg = os.killpg
+    scans_after_sigkill = []
+
+    def group_kill(pgid, sig):
+        if pgid == group and signal_denied:
+            # what kill(2) does when no member may be signalled
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        killpg(pgid, sig)
+        if pgid == group and sig == signal.SIGKILL:
+            scans_after_sigkill.append(None)
+
     # A scan misses every member, as it does a command that forks a successor and
-    # exits faster than a scan; only a group signal reaches such a command.
-    monkeypatch.setattr(bg, "_group_members", lambda popen: [])
-    if signal_denied:
-        killpg = os.killpg
+    # exits faster than a scan; only a group signal reaches such a command, and
+    # nothing forks after a group SIGKILL, so scans see what is left from then on.
+    def scan_blind_until_sigkill(popen):
+        if not scans_after_sigkill:
+            return []
+        scans_after_sigkill.append(scan(popen))
+        return scans_after_sigkill[-1]
 
-        def denied(pgid, sig):
-            if pgid == group:  # what kill(2) does when no member may be signalled
-                raise PermissionError(errno.EPERM, "Operation not permitted")
-            killpg(pgid, sig)
-
-        monkeypatch.setattr(os, "killpg", denied)
+    monkeypatch.setattr(os, "killpg", group_kill)
+    monkeypatch.setattr(bg, "_group_members", scan_blind_until_sigkill)
     out = bg.stop(pid)
     if signal_denied:
         assert "Stopped" not in out
         assert "members it may not signal" in out
     else:
         assert "Stopped" in out
-        assert _wait_until(lambda: not _alive(survivor))
+        # stop waited until a scan after its SIGKILL saw the group empty
+        assert scans_after_sigkill[-1] == []
+        assert not _alive(survivor)
 
 
 @_posix_only

@@ -491,7 +491,8 @@ def stop(process_id: str) -> str:
 
     SIGTERM, then SIGKILL after ``_KILL_GRACE_SECONDS``, then up to the same time
     again for the exit, so a stop takes at most about twice the grace period (three
-    times when its final SIGKILL is refused). A running job is stopped as a whole
+    times when its final SIGKILL is refused, or reaches a member no scan saw that
+    is slow to exit). A running job is stopped as a whole
     group, ``nohup ... &`` children included; when members remain that it may not
     signal, the answer says so instead of "Stopped".
     A job that already finished is not signalled: processes of its group that are
@@ -523,24 +524,32 @@ def stop(process_id: str) -> str:
             "use kill <PID> if they should stop."
         )
 
+    def survivors_answer() -> str | None:
+        survivors = _group_members(proc.popen)
+        if not survivors:
+            return None
+        return (
+            f"Could not stop background process {process_id} (name={proc.name!r}): "
+            "processes of this job are still running after SIGKILL was attempted: "
+            f"pids {', '.join(map(str, survivors))}."
+        )
+
     if not _wait_until_stopped(proc):
         if _still_running(proc.popen):
             _kill_process_tree(proc.popen, forceful=True)
-        if not _wait_until_stopped(proc):
-            survivors = _group_members(proc.popen)
-            if survivors:
-                return (
-                    f"Could not stop background process {process_id} "
-                    f"(name={proc.name!r}): processes of this job are still "
-                    "running after SIGKILL was attempted: pids "
-                    f"{', '.join(map(str, survivors))}."
-                )
+        if not _wait_until_stopped(proc) and (answer := survivors_answer()):
+            return answer
 
     if not _kill_unseen_members(proc.popen):
         return (
             f"Could not stop background process {process_id} (name={proc.name!r}): "
             "its process group still has members it may not signal."
         )
+    # A member that SIGKILL just reached keeps its memory and ports until the
+    # kernel has torn it down. Nothing forks after a group SIGKILL, so a scan now
+    # sees what is left; an empty group costs one killpg probe.
+    if not _wait_until_stopped(proc) and (answer := survivors_answer()):
+        return answer
     with _LOCK:
         _record_exit(proc)
         name = proc.name
