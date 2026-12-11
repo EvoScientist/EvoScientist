@@ -194,13 +194,11 @@ async def test_a_channel_reject_on_a_busy_thread_tells_the_chat_at_once(
         prepare=_busy,
     )
     assert _closed(agent) == [REJECTED]
-    # The turn holds the app's message loop: no hour-long wait there.
     assert _close_waits(turn.gateway)[-1] == PAUSE_CLOSE_WAIT_SECONDS
-    # Neither a chat's /stop nor Ctrl+C (the TUI's own scope) reaches a
-    # channel turn's wait: no stop hint in the chat or on the console.
+    # A chat's /stop does not end the wait, Ctrl+C does: the stop hint is
+    # on the console only.
     assert published == [REJECT_WAIT_NOTICE_NO_STOP]
-    assert shown.count(REJECT_WAIT_NOTICE_NO_STOP) == 1
-    assert REJECT_WAIT_NOTICE not in shown
+    assert shown.count(REJECT_WAIT_NOTICE) == 1
     assert REJECT_WAIT_NOTICE not in turn.response
 
 
@@ -246,6 +244,54 @@ async def test_a_stop_during_the_reject_wait_cancels_the_runs(
     )
     assert len(turn.gateway.cancelled) == cancelled
     assert _written(agent) == []
+
+
+async def test_ctrl_c_during_a_channel_turns_reject_wait_cancels_the_runs(
+    monkeypatch, workspace
+):
+    """A channel turn runs as the app's own task: Ctrl+C reaches its wait."""
+    from EvoScientist.cli.channel import ChannelMessage, _register_channel_request
+
+    no_config_rule(monkeypatch)
+    waiting = asyncio.Event()
+
+    async def _busy_until_stopped(self, target, thread_id, *, timeout):
+        self.idle_waits.append((thread_id, timeout))
+        if timeout:
+            waiting.set()
+            await asyncio.Event().wait()
+        return False
+
+    monkeypatch.setattr(FakeGraphGateway, "wait_until_idle", _busy_until_stopped)
+    monkeypatch.setattr(tui_mod._ch_mod, "publish_to_channel_origin", lambda *_a: True)
+    monkeypatch.setattr(
+        tui_mod._ch_mod,
+        "channel_hitl_prompt",
+        lambda *_a, **_k: ApprovalOutcome(prompted=True, rejected=True),
+    )
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[approval_interrupt(1), DONE], FINISHED]),
+        checkpoint=parked_agent(),
+    )
+    msg = ChannelMessage(
+        msg_id="m-1", content="hello", sender="u1", channel_type="imessage"
+    )
+    app = await capture_app(monkeypatch, workspace)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        app._runtime_gateways = RuntimeGateways(
+            thread_store=gateway.thread_store, graph_gateway=gateway
+        )
+        monkeypatch.setattr(
+            app, "_await_agent_ready", AsyncMock(return_value=MagicMock())
+        )
+        _register_channel_request(msg)
+        app._start_channel_turn(msg)
+        await asyncio.wait_for(waiting.wait(), 10)
+        app.action_request_quit()
+        while app._busy:
+            await pilot.pause()
+    assert gateway.cancelled == [app._conversation_tid]
 
 
 async def test_a_widget_nobody_answered_closes_as_unanswered(monkeypatch, workspace):
