@@ -84,6 +84,22 @@ class TestWeChatChannelInit:
         channel._post_api.assert_awaited_once()
         assert channel._post_api.await_args.args[1]["text"]["content"] == "print(1)"
 
+    async def test_send_media_skips_caption_that_strips_to_nothing(self):
+        channel = WeChatChannel(WeChatMPConfig(), backend="wechatmp")
+        channel._http_client = MagicMock()
+        channel._access_token = "token"
+        channel._token_expires = float("inf")
+        channel._upload_media = AsyncMock(return_value="media")  # type: ignore[method-assign]
+        channel._post_api = AsyncMock()  # type: ignore[method-assign]
+
+        assert await channel.send_media("openid", "a.png", "```python\n```") is True
+        channel._post_api.assert_awaited_once()
+
+        channel._post_api.reset_mock()
+        assert await channel.send_media("openid", "a.png", "**look**") is True
+        assert channel._post_api.await_count == 2
+        assert channel._post_api.await_args.args[1]["text"]["content"] == "look"
+
 
 # ── Markdown stripping tests ──────────────────────────────────────
 
@@ -129,6 +145,11 @@ class TestStripMarkdown:
                 id="crlf",
             ),
             pytest.param("Run ```py\nx\n```\nok", "Run x\nok", id="mid-line"),
+            pytest.param(
+                "Run ```py\n    first()\n    second()  \n```",
+                "Run     first()\n    second()  ",
+                id="mid-line-spaces",
+            ),
             pytest.param(
                 "Run ``` make ```\n  ```ls``` ok\n```sh\npwd\n```",
                 "Run make\n  ls ok\npwd",

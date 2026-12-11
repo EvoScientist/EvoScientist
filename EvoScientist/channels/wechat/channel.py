@@ -50,7 +50,11 @@ def _strip_markdown(text: str) -> str:
     text = re.sub(
         r"(?m)^[ \t]*(`{3,})[^`\n]*\n([\s\S]*?)(?:\n[ \t]*)?\1`*[ \t]*\r?$"
         r"|```(?:[^`\n]*\n)?([\s\S]*?)```",
-        lambda m: m[2] if m[2] is not None else m[3].strip(),
+        lambda m: (
+            m[2]
+            if m[2] is not None
+            else (re.sub(r"\r?\n[ \t]*$", "", m[3]) if "\n" in m[0] else m[3].strip())
+        ),
         text,
     )
     # Remove inline code
@@ -765,8 +769,8 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
 
         await self._post_api(url, body)
 
-        # Send caption separately if provided
-        if caption:
+        # Send caption separately if provided (skip one that strips to nothing)
+        if caption and _strip_markdown(caption).strip():
             if self._backend == "wecom":
                 if chat_id.startswith("wr"):
                     await self._wecom_send_group_text(token, chat_id, caption)
