@@ -31,6 +31,7 @@ from tests.fakes.common import (
     attended_config,
     close_result,
     interrupt_event,
+    no_config_rule,
 )
 
 BEFORE_TOOLS = ("HumanInTheLoopMiddleware.after_model",)
@@ -427,13 +428,10 @@ class TestRichResolverSaysWhoDeclined:
 
     @pytest.fixture(autouse=True)
     def _attended(self, monkeypatch):
-        import EvoScientist.channels.interaction as interaction_mod
 
         monkeypatch.setattr(display_mod, "_session_auto_approve", False)
         monkeypatch.setattr(display_mod.console, "print", lambda *_a, **_k: None)
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
+        no_config_rule(monkeypatch)
         # The runner answers; building the real prompt needs a console.
         monkeypatch.setattr("questionary.select", lambda *_a, **_k: object())
 
@@ -532,11 +530,7 @@ class TestConsumerClosesAtADecline:
 
     @pytest.fixture(autouse=True)
     def _no_config_rule(self, monkeypatch):
-        import EvoScientist.channels.interaction as interaction_mod
-
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
+        no_config_rule(monkeypatch)
 
     async def _decline(
         self, tmp_path, agent, reply, *, stream=None, busy=False, idle=True

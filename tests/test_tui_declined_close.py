@@ -520,7 +520,9 @@ async def test_after_a_decline_a_later_allow_listed_command_does_not_resume(
 
     snapshots = iter([(None, {}), (list(APPROVE), {})])
     monkeypatch.setattr(
-        interaction_mod, "config_policy_snapshot", lambda _reqs: next(snapshots)
+        interaction_mod,
+        "config_policy_snapshot",
+        lambda _reqs, _settings=None: next(snapshots),
     )
     agent = parked_agent()
     waits: list[int] = []
@@ -1566,7 +1568,9 @@ async def test_after_a_spent_budget_a_config_rule_approval_is_not_held(
 
     snapshots = iter([(None, {}), (list(APPROVE), {})])
     monkeypatch.setattr(
-        interaction_mod, "config_policy_snapshot", lambda _reqs: next(snapshots)
+        interaction_mod,
+        "config_policy_snapshot",
+        lambda _reqs, _settings=None: next(snapshots),
     )
     # Only a human prompt is over the budget.
     monkeypatch.setattr(
