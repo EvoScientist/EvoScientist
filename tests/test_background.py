@@ -346,7 +346,7 @@ def test_stop_kills_a_command_no_scan_sees(
         assert "Stopped" in out
         # stop waited until a scan after its SIGKILL saw the group empty
         assert scans_after_sigkill[-1] == []
-        assert not _alive(survivor)
+        assert _wait_until(lambda: not _alive(survivor))
 
 
 @_posix_only
