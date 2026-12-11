@@ -1,5 +1,7 @@
 """Tests for EvoScientist/stream/utils.py pure functions."""
 
+import pytest
+
 from EvoScientist.stream.utils import (
     _shorten_path,
     count_lines,
@@ -63,6 +65,42 @@ class TestFormatToolCompact:
     def test_execute(self):
         result = format_tool_compact("execute", {"command": "ls -la"})
         assert result == "execute(ls -la)"
+
+    @pytest.mark.parametrize(
+        ("name", "args", "shown"),
+        [
+            ("execute", {"command": None}, "execute()"),
+            ("glob", {"pattern": None}, "glob()"),
+            ("grep", {"pattern": None, "path": None}, "grep(, .)"),
+            ("task", {"subagent_type": "a", "description": None}, "Cooking with a"),
+            ("tavily_search", {"query": None}, "tavily_search()"),
+            ("think_tool", {"reflection": None}, "think_tool()"),
+            ("ls", {"path": None}, "ls(.)"),
+            ("execute", {"command": ["ls", "-la"]}, "execute(['ls', '-la'])"),
+            (
+                "task",
+                {"subagent_type": "a", "description": None, "task": "do x"},
+                "Cooking with a — do x",
+            ),
+            ("execute", '{"command": "ls', "execute()"),
+        ],
+        ids=[
+            "execute",
+            "glob",
+            "grep",
+            "task",
+            "search",
+            "think",
+            "ls",
+            "not a string",
+            "task falls back",
+            "args not parsed",
+        ],
+    )
+    def test_malformed_argument_is_still_shown(self, name, args, shown):
+        """A model can send ``null`` or another type for a string argument, or
+        arguments that never parsed; a stored call is drawn on every restore."""
+        assert format_tool_compact(name, args) == shown
 
     def test_execute_long_command(self):
         long_cmd = "x" * 60

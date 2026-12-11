@@ -133,6 +133,9 @@ class RecordingGateway:
         self.calls.append(("get_process_status", tid))
         return "running"
 
+    async def cancel(self, target, tid):
+        self.calls.append(("cancel", tid))
+
 
 def _composite(
     read: RecordingGateway, execute: RecordingGateway
@@ -403,6 +406,15 @@ async def test_run_and_process_status_route_to_server():
     assert (await comp.get_run_status(None, UUID, "run1")) == "success"
     assert (await comp.get_process_status(None, UUID, "proc1")) == "running"
     assert not read.called("get_run_status")
+
+
+async def test_cancel_uuid_server_legacy_nothing():
+    read, execute = RecordingGateway("r"), RecordingGateway("e")
+    comp = _composite(read, execute)
+    await comp.cancel(None, UUID)
+    await comp.cancel(None, LEGACY)
+    assert execute.calls == [("cancel", UUID)]
+    assert read.calls == []
 
 
 # --- delete fan-out -----------------------------------------------------------

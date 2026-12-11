@@ -264,7 +264,7 @@ async def test_parallel_subagent_pauses_name_the_subagent_that_asks():
     """Two sub-agents pause in one step. The first prompt comes live under its
     ``tools:<task id>`` namespace; the second only from thread state, where
     the task that lists it gives the same namespace (as a recorded server run
-    showed)."""
+    showed). Both end paused."""
     second = {"id": "interrupt-2", "value": _STATE_INTERRUPT["value"]}
     stream = FakeLangGraphThreadStream(
         THREAD_ID,
@@ -297,6 +297,8 @@ async def test_parallel_subagent_pauses_name_the_subagent_that_asks():
         ("interrupt-1", "alpha", "tools:task-a"),
         ("interrupt-2", "beta", "tools:task-b"),
     ]
+    # Both askers end paused, the one read from state too.
+    assert _ends(events) == {"tools:task-a": True, "tools:task-b": True}
 
 
 _ANSWERED_INTERRUPT = {
@@ -1933,19 +1935,20 @@ async def test_resume_turn_shows_a_prompt_the_read_back_held_once(quiet_poll):
 
 
 class _TailAfterStatusStream(FakeLangGraphThreadStream):
-    """The run's first envelopes arrive, then nothing until the turn has asked
-    for the status, then the rest: the grace period must catch them live."""
+    """The run's first *head* envelopes arrive, then nothing until the turn has
+    asked for the status, then the rest: the grace period must catch them live."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, head: int = 2, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        self.head = head
         self.status_asked = asyncio.Event()
 
     async def _thread_events(self) -> AsyncIterator[dict[str, Any]]:
         await self.run.started.wait()
-        yield self.queued_events[0]
-        yield self.queued_events[1]
+        for event in self.queued_events[: self.head]:
+            yield event
         await self.status_asked.wait()
-        for event in self.queued_events[2:]:
+        for event in self.queued_events[self.head :]:
             yield event
         await asyncio.Event().wait()
 
@@ -3846,3 +3849,310 @@ async def test_read_back_stops_at_its_budget(replay_cap):
             pass
 
     assert loop.time() - started < server_mod._REPLAY_MAX_SECONDS
+
+
+# --- sub-agents across a pause ------------------------------------------------
+
+
+def _subagent_lifecycle_started(task_id: str, name: str) -> dict[str, Any]:
+    """A sub-agent's lifecycle start, caused by the ``task`` call ``call-1``."""
+    event = _lifecycle("run-1", "started", [f"tools:{task_id}"])
+    event["params"]["data"].update(
+        graph_name=name, cause={"type": "toolCall", "tool_call_id": "call-1"}
+    )
+    return event
+
+
+def _subagent_events(events: list[dict]) -> list[dict]:
+    return [e for e in events if e["type"] in ("subagent_start", "subagent_end")]
+
+
+_TASK_STARTED = _tool(
+    "tool-started",
+    "1-0",
+    tool_name="task",
+    input={"description": "Survey the literature", "subagent_type": "research"},
+)
+
+
+@pytest.mark.parametrize(
+    ("task_call", "description"),
+    [
+        pytest.param([_TASK_STARTED], "Survey the literature", id="task-call"),
+        # A resumed stream can lack the ``task`` call.
+        pytest.param([], "", id="no-task-call"),
+    ],
+)
+async def test_subagent_start_carries_the_task_call_description(task_call, description):
+    events = await _live_events(
+        [
+            _lifecycle("run-1", "running"),
+            *task_call,
+            _subagent_lifecycle_started("task-1", "research"),
+            _lifecycle("run-1", "completed", ["tools:task-1"]),
+            _lifecycle("run-1", "completed"),
+        ]
+    )
+
+    assert _subagent_events(events) == [
+        {
+            "type": "subagent_start",
+            "name": "research",
+            "description": description,
+            "instance_id": "tools:task-1",
+            "tool_call_id": "call-1",
+        },
+        {"type": "subagent_end", "name": "research", "instance_id": "tools:task-1"},
+    ]
+
+
+def _sibling_lifecycle_started() -> dict[str, Any]:
+    event = _lifecycle("run-1", "started", ["tools:task-2"])
+    event["params"]["data"].update(
+        graph_name="writer", cause={"type": "toolCall", "tool_call_id": "call-2"}
+    )
+    return event
+
+
+_TWO_SUBAGENTS = [
+    _lifecycle("run-1", "running"),
+    _subagent_lifecycle_started("task-1", "research"),
+    _sibling_lifecycle_started(),
+]
+_ASKER_AND_SIBLING_PAUSE = [
+    *_TWO_SUBAGENTS,
+    _input_requested(["tools:task-1"]),
+    _lifecycle("run-1", "interrupted"),
+]
+# The prompt names the sub-agent that asks.
+_ASKER_INTERRUPT = {
+    **_INTERRUPT_EVENT,
+    "subagent": "research",
+    "instance_id": "tools:task-1",
+}
+
+
+def _ends(events: list[dict]) -> dict[str, bool]:
+    return {
+        e["instance_id"]: e.get("paused", False)
+        for e in events
+        if e["type"] == "subagent_end"
+    }
+
+
+@pytest.mark.parametrize(
+    ("ending", "interrupts", "asker_paused"),
+    [
+        pytest.param(
+            [_input_requested(["tools:task-1"]), _lifecycle("run-1", "interrupted")],
+            [],
+            True,
+            id="pause",
+        ),
+        pytest.param([_lifecycle("run-1", "completed")], None, False, id="completed"),
+        # A cancel also ends the run with a root ``interrupted``, but no prompt.
+        pytest.param([_lifecycle("run-1", "interrupted")], [], False, id="cancelled"),
+        pytest.param(
+            [
+                _input_requested(["tools:task-1", "tools:inner"]),
+                _lifecycle("run-1", "interrupted"),
+            ],
+            [],
+            True,
+            id="nested-pause",
+        ),
+    ],
+)
+async def test_open_subagents_end_paused_only_when_they_ask_at_the_turns_pause(
+    ending, interrupts, asker_paused
+):
+    events = await _live_events([*_TWO_SUBAGENTS, *ending], interrupts=interrupts)
+
+    assert _ends(events) == {"tools:task-1": asker_paused, "tools:task-2": False}
+
+
+@pytest.mark.parametrize(
+    ("live_limit", "read_back_limit"),
+    [(0, 4), (3, 0)],
+    ids=["read-back", "run's checkpoint"],
+)
+async def test_pause_seen_only_in_the_read_back_ends_the_asker_paused(
+    live_limit, read_back_limit, quiet_poll
+):
+    """The prompt the live stream lost comes from the read-back, or from the
+    run's last checkpoint, which lists it under the asker's task."""
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=_ASKER_AND_SIBLING_PAUSE,
+        live_limit=live_limit,
+        read_back_limit=read_back_limit,
+    )
+    gateway, threads = _gateway(stream, interrupts=[])
+    _state_after_start(
+        stream,
+        threads,
+        {
+            "values": {},
+            "interrupts": [_STATE_INTERRUPT],
+            "tasks": [
+                {"id": "task-1", "name": "tools", "interrupts": [_STATE_INTERRUPT]}
+            ],
+        },
+    )
+
+    events = await _turn(gateway, "hi")
+
+    assert [e for e in events if e["type"] == "interrupt"] == [_ASKER_INTERRUPT]
+    assert _ends(events) == {"tools:task-1": True, "tools:task-2": False}
+
+
+async def test_main_agent_question_read_from_state_names_no_subagent(quiet_poll):
+    """The main agent's ``ask_user`` pauses in a ``tools`` task too: read
+    from state, with no sub-agent of this turn behind it, it stays unnamed."""
+    question = {
+        "id": "interrupt-q",
+        "value": {"type": "ask_user", "questions": [{"question": "Continue?"}]},
+    }
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[_lifecycle("run-1", "running"), _lifecycle("run-1", "interrupted")],
+    )
+    gateway, threads = _gateway(stream, interrupts=[])
+    _state_after_start(
+        stream,
+        threads,
+        {
+            "values": {},
+            "interrupts": [question],
+            "tasks": [{"id": "task-q", "name": "tools", "interrupts": [question]}],
+        },
+    )
+
+    events = await _turn(gateway, "hi")
+
+    (asked,) = [e for e in events if e["type"] == "ask_user"]
+    assert "subagent" not in asked
+    assert "instance_id" not in asked
+
+
+@pytest.mark.parametrize(
+    ("status", "paused"),
+    [("interrupted", True), ("timeout", False), ("error", False)],
+)
+async def test_lost_run_end_after_a_shown_prompt_ends_the_asker_paused_unless_failed(
+    status, paused, quiet_poll
+):
+    """The live prompt is shown, then the run's end is lost for good: the turn
+    ends with an error, and only a failed run takes the asker's pause along."""
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID, events=_ASKER_AND_SIBLING_PAUSE, live_limit=4, read_back_limit=0
+    )
+    stream.run.status = status
+    gateway, threads = _gateway(stream, interrupts=[])
+    _state_after_start(stream, threads, {"values": {}})
+    events: list[dict] = []
+
+    async def collect() -> None:
+        async with asyncio.timeout(GUARD_SECONDS):
+            async for event in gateway.stream_events(
+                RunRequest(message="hi", thread_id=THREAD_ID)
+            ):
+                events.append(event)
+
+    with pytest.raises(RuntimeError, match="Lost the run's live events"):
+        await collect()
+
+    assert [e for e in events if e["type"] == "interrupt"] == [_ASKER_INTERRUPT]
+    assert gateway.thread_store.client.runs.cancelled == []
+    assert _ends(events) == {"tools:task-1": paused, "tools:task-2": False}
+
+
+async def test_run_failed_after_a_pause_ends_the_asker_plainly(quiet_poll):
+    """The root ``interrupted`` comes at the first prompt while a sibling task
+    still works; when that sibling then fails, the status says ``error`` before
+    the turn ends at the root ``interrupted``, and the asker waits at no pause."""
+    stream = _TailAfterStatusStream(
+        THREAD_ID,
+        events=[
+            _lifecycle("run-1", "running"),
+            _subagent_lifecycle_started("task-1", "research"),
+            _input_requested(["tools:task-1"]),
+            _lifecycle("run-1", "interrupted"),
+        ],
+        head=3,
+    )
+    stream.run.status = "error"
+    gateway, _ = _gateway(stream, interrupts=[])
+    runs = gateway.thread_store.client.runs
+    get = runs.get
+
+    async def get_and_release(thread_id: str, run_id: str) -> dict[str, Any]:
+        run = await get(thread_id, run_id)
+        stream.status_asked.set()
+        return run
+
+    runs.get = get_and_release
+
+    events = await _turn(gateway, "hi")
+
+    assert runs.gets == [(THREAD_ID, "run-1")]
+    assert _ends(events) == {"tools:task-1": False}
+    assert [e for e in events if e["type"] == "interrupt"]
+    assert not [e for e in events if e["type"] == "error"]
+
+
+async def test_root_failed_after_a_shown_prompt_ends_the_asker_plainly():
+    """A sibling's failure fails the run after the asker's prompt was shown."""
+    gateway, _ = _gateway(
+        FakeLangGraphThreadStream(
+            THREAD_ID,
+            events=[
+                *_TWO_SUBAGENTS,
+                _input_requested(["tools:task-1"]),
+                _lifecycle("run-1", "failed"),
+            ],
+            stay_open=True,
+        ),
+        interrupts=[],
+    )
+    events: list[dict] = []
+
+    async def collect() -> None:
+        async with asyncio.timeout(GUARD_SECONDS):
+            async for event in gateway.stream_events(
+                RunRequest(message="hi", thread_id=THREAD_ID)
+            ):
+                events.append(event)
+
+    with pytest.raises(RuntimeError):
+        await collect()
+
+    assert [e for e in events if e["type"] == "interrupt"] == [_ASKER_INTERRUPT]
+    assert _ends(events) == {"tools:task-1": False, "tools:task-2": False}
+
+
+async def test_pause_whose_prompt_comes_only_from_state_ends_the_asker_paused():
+    """The live stream ends at the root ``interrupted`` without the prompt;
+    the state read after it lists the prompt under the asker's task."""
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[*_TWO_SUBAGENTS, _lifecycle("run-1", "interrupted")],
+        stay_open=True,
+    )
+    gateway, threads = _gateway(stream, interrupts=[])
+    _state_after_start(
+        stream,
+        threads,
+        {
+            "values": {},
+            "interrupts": [_STATE_INTERRUPT],
+            "tasks": [
+                {"id": "task-1", "name": "tools", "interrupts": [_STATE_INTERRUPT]}
+            ],
+        },
+    )
+
+    events = await _turn(gateway, "hi")
+
+    assert [e for e in events if e["type"] == "interrupt"] == [_ASKER_INTERRUPT]
+    assert _ends(events) == {"tools:task-1": True, "tools:task-2": False}

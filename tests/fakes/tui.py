@@ -31,7 +31,7 @@ from tests.fakes.common import FakeCheckpointAgent, FakeGraphGateway
 # top-level event loop, so each test boots it via :func:`capture_app`.
 
 
-async def capture_app(monkeypatch, workspace) -> object:
+async def capture_app(monkeypatch, workspace, *, show_thinking: bool = False) -> object:
     """Build an ``EvoTextualInteractiveApp`` without entering its main loop."""
     from pathlib import Path
 
@@ -92,7 +92,7 @@ async def capture_app(monkeypatch, workspace) -> object:
     try:
         await asyncio.to_thread(
             tui_mod.run_textual_interactive,
-            show_thinking=False,
+            show_thinking=show_thinking,
             channel_send_thinking=False,
             # The banner shows this folder: keep it short, so it fits one line on
             # the 80-column screen whatever the temp folder is called (it wraps on

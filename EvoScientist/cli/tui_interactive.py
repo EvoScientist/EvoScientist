@@ -2104,20 +2104,76 @@ def run_textual_interactive(
                 """Close the pause the turn ends at; mark what still runs rejected.
 
                 A stopped turn does not wait for a paused run that is still
-                busy; the next message that finds the thread idle closes it.
+                busy: this turn's stop cancels its runs, while on quit the
+                next message that finds the thread idle closes it.
+                A decline waits for the other tasks of the step; a stop during
+                that wait (Ctrl+C) cancels them. A channel turn waits only the
+                short time: a chat's ``/stop`` does not end its wait, so the
+                chat is told without the stop hint; a ``/stop`` made during it
+                cancels them when the wait gives up.
                 """
-                from ..backends import close_parked_checkpoint
+                from ..backends import (
+                    REJECT_WAIT_GAVE_UP_NOTICE,
+                    REJECT_WAIT_NOTICE,
+                    REJECT_WAIT_NOTICE_NO_STOP,
+                    REJECT_WAIT_SECONDS,
+                    close_parked_checkpoint,
+                    stop_thread_runs,
+                )
 
                 _tid = thread_id_override or self._conversation_tid
+                _target = GraphTarget(local_graph=agent, **self._dirs.metadata())
+                declined = reason == "rejected" and not stopped
+                _channel_turn = (
+                    channel_hitl_fn is not None or channel_ask_user_fn is not None
+                )
+
+                def _tell_wait(notice: str, chat_notice: str) -> None:
+                    self._append_system(notice, style="yellow")
+                    if _channel_turn:
+                        _ch_mod.publish_to_channel_origin(_tid, chat_notice)
+
+                async def _show_wait_notice() -> None:
+                    _tell_wait(REJECT_WAIT_NOTICE, REJECT_WAIT_NOTICE_NO_STOP)
+
                 try:
                     await close_parked_checkpoint(
                         graph_gateway,
-                        GraphTarget(local_graph=agent, **self._dirs.metadata()),
+                        _target,
                         _tid,
                         reason=reason,
-                        wait_seconds=0 if stopped else None,
+                        # A channel turn holds the app, and its chat's /stop
+                        # acts only when the wait ends: it keeps the short one.
+                        wait_seconds=(
+                            0
+                            if stopped
+                            else REJECT_WAIT_SECONDS
+                            if declined and not _channel_turn
+                            else None
+                        ),
+                        on_busy=_show_wait_notice if declined else None,
                     )
-                except Exception:
+                except asyncio.CancelledError:
+                    # Only this turn's stop (Ctrl+C sets the scope of the turn
+                    # it cancels) cancels the other tasks; on quit the pause is
+                    # left for the next message.
+                    if declined and is_stream_cancel_requested(cancel_scope):
+                        await stop_thread_runs(graph_gateway, _target, _tid)
+                    raise
+                except Exception as exc:
+                    busy = isinstance(exc, ThreadBusyError)
+                    # Read at the failure, not from *stopped*: quit sets no
+                    # stop, and a chat's /stop may land after the close began.
+                    if (
+                        busy
+                        and reason == "rejected"
+                        and is_stream_cancel_requested(cancel_scope)
+                    ):
+                        await stop_thread_runs(graph_gateway, _target, _tid)
+                    elif declined and busy:
+                        _tell_wait(
+                            REJECT_WAIT_GAVE_UP_NOTICE, REJECT_WAIT_GAVE_UP_NOTICE
+                        )
                     # The close has logged why; the turn ends either way.
                     _channel_logger.debug(
                         "Parked HITL checkpoint close failed on thread %s",
@@ -4222,12 +4278,9 @@ def run_textual_interactive(
                             self._drain_queue()
 
         async def _render_history(self, thread_id_value: str) -> None:
-            """Render conversation history from a saved thread.
-
-            Restores human messages and AI responses (with Markdown and
-            thinking panels). Tool calls and other intermediate steps are
-            skipped — they are difficult to faithfully reproduce from
-            checkpoint data.
+            """Render conversation history from a saved thread, as a live
+            turn shows it: messages, thinking panels and tool calls with
+            their results. Sub-agent work inside a ``task`` is not stored.
             """
             messages = await self._runtime_gateways.graph_gateway.get_thread_messages(
                 thread_id_value
@@ -4235,22 +4288,32 @@ def run_textual_interactive(
             if not messages:
                 return
 
-            from ..message_meta import harness_label
+            from ..stream.replay import history_events
 
             HISTORY_WINDOW = 50
+            TOOLS_PER_TURN = 10
+            # Older turns show a line for their calls and no thinking: each
+            # widget costs layout.
+            FULL_TURNS = 5
             container = self.query_one("#chat", VerticalScroll)
 
-            # Only human and ai messages; skip tool/system/other
-            display = [
-                m for m in messages if getattr(m, "type", None) in ("human", "ai")
+            events = await asyncio.to_thread(history_events, messages)
+            # The window counts user and assistant messages and summaries; the
+            # thinking and tool calls between them come along.
+            shown = [
+                i
+                for i, event in enumerate(events)
+                if event["type"] in ("user_message", "summarization", "text")
             ]
-
-            if len(display) > HISTORY_WINDOW:
-                skipped = len(display) - HISTORY_WINDOW
-                display = display[-HISTORY_WINDOW:]
+            if len(shown) > HISTORY_WINDOW:
+                start = shown[-HISTORY_WINDOW]
+                while start > 0 and events[start - 1]["type"] == "thinking":
+                    start -= 1
+                events = events[start:]
                 await container.mount(
                     SystemMessage(
-                        f"── ... {skipped} earlier messages ──", msg_style="dim"
+                        f"── ... {len(shown) - HISTORY_WINDOW} earlier messages ──",
+                        msg_style="dim",
                     )
                 )
             else:
@@ -4258,52 +4321,88 @@ def run_textual_interactive(
                     SystemMessage("── Conversation history ──", msg_style="dim")
                 )
 
-            for message in display:
-                msg_type = getattr(message, "type", None)
-                content = getattr(message, "content", "") or ""
+            # One of the last FULL_TURNS turns shows its last TOOLS_PER_TURN
+            # calls, an older one none; a line stands in for the rest, at the
+            # first of them.
+            turns: list[list[int]] = [[]]
+            turn_starts = [0]
+            for i, event in enumerate(events):
+                # A harness label (a pinned skill, rubric feedback) is no turn.
+                if event["type"] == "summarization" or (
+                    event["type"] == "user_message" and not event.get("label")
+                ):
+                    turns.append([])
+                    turn_starts.append(i)
+                elif event["type"] == "tool_call":
+                    turns[-1].append(i)
+            recent_start = turn_starts[max(0, len(turns) - FULL_TURNS)]
+            hidden: set[int] = set()
+            hidden_lines: dict[int, str] = {}
+            for n, calls in enumerate(turns):
+                kept = TOOLS_PER_TURN if n >= len(turns) - FULL_TURNS else 0
+                extra = calls[: max(0, len(calls) - kept)]
+                if extra:
+                    hidden.update(extra)
+                    which = "earlier tool calls" if kept else "tool calls"
+                    hidden_lines[extra[0]] = f"  ... {len(extra)} {which}"
 
-                if msg_type == "human":
-                    label = harness_label(message)
-                    if label is not None:
-                        await container.mount(SystemMessage(label, msg_style="dim"))
-                        continue
-                    if isinstance(content, list):
-                        parts = [
-                            block.get("text", "")
-                            for block in content
-                            if isinstance(block, dict) and block.get("type") == "text"
-                        ]
-                        content = " ".join(parts) if parts else ""
-                    content = content.strip()
-                    if content:
-                        await container.mount(UserMessage(content))
-
-                elif msg_type == "ai":
-                    # Extract thinking and text blocks from content list
-                    thinking_text = ""
-                    text_content = ""
-                    if isinstance(content, list):
-                        for block in content:
-                            if not isinstance(block, dict):
-                                continue
-                            if block.get("type") == "thinking":
-                                thinking_text += block.get("thinking", "")
-                            elif block.get("type") == "text":
-                                text_content += block.get("text", "")
-                    else:
-                        text_content = content or ""
-                    text_content = text_content.strip()
-
-                    # Render thinking as collapsed panel (click to expand)
-                    if thinking_text.strip() and show_thinking:
-                        w = ThinkingWidget(show_thinking=True)
-                        await container.mount(w)
-                        w.append_text(thinking_text)
-                        w.finalize()
-
-                    # Render AI response with full Markdown
-                    if text_content:
-                        await container.mount(AssistantMessage(text_content))
+            tool_widgets: dict[str, ToolCallWidget] = {}
+            with self.app.batch_update():
+                for i, event in enumerate(events):
+                    event_type = event["type"]
+                    if event_type == "user_message":
+                        if event.get("label"):
+                            await container.mount(
+                                SystemMessage(event["label"], msg_style="dim")
+                            )
+                        else:
+                            await container.mount(UserMessage(event["content"]))
+                    elif event_type == "thinking":
+                        if show_thinking and i >= recent_start:
+                            w = ThinkingWidget(show_thinking=True)
+                            await container.mount(w)
+                            w.append_text(event["content"])
+                            w.finalize()
+                    elif event_type == "summarization":
+                        sw = SummarizationWidget()
+                        await container.mount(sw)
+                        sw.append_text(event["content"])
+                        sw.finalize()
+                    elif event_type == "text":
+                        await container.mount(
+                            AssistantMessage(event["content"].strip())
+                        )
+                    elif event_type == "tool_call":
+                        if i in hidden_lines:
+                            await container.mount(
+                                SystemMessage(hidden_lines[i], msg_style="dim")
+                            )
+                        # Some providers number call ids per message, so an id
+                        # can come back; the earlier call got no result.
+                        earlier = tool_widgets.pop(event["id"], None)
+                        if earlier is not None:
+                            earlier.set_interrupted()
+                        if i in hidden:
+                            continue
+                        tw = ToolCallWidget(event["name"], event["args"], event["id"])
+                        await container.mount(tw)
+                        tool_widgets[event["id"]] = tw
+                    elif event_type == "tool_result":
+                        tw = tool_widgets.pop(event["id"], None)
+                        if tw is None:
+                            continue
+                        ended = event.get("ended")
+                        if ended == "rejected":
+                            tw.set_rejected()
+                        elif ended == "interrupted":
+                            tw.set_interrupted()
+                        elif event["success"]:
+                            tw.set_success(event["content"])
+                        else:
+                            tw.set_error(event["content"])
+            # Calls with no result recorded.
+            for tw in tool_widgets.values():
+                tw.set_interrupted()
 
             await container.mount(
                 SystemMessage("── End of history ──", msg_style="dim")

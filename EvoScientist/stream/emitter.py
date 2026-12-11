@@ -20,6 +20,15 @@ class StreamEventEmitter:
     """Stream event emitter - creates standardized event dicts."""
 
     @staticmethod
+    def user_message(content: str, *, label: str = "") -> StreamEvent:
+        """A stored user message, in history replay only; ``label`` names a
+        harness-added one, which has no content."""
+        data: dict[str, Any] = {"type": "user_message", "content": content}
+        if label:
+            data["label"] = label
+        return StreamEvent("user_message", data)
+
+    @staticmethod
     def thinking(content: str, thinking_id: int = 0) -> StreamEvent:
         """Thinking content event."""
         return StreamEvent(
@@ -45,18 +54,21 @@ class StreamEventEmitter:
         content: str,
         success: bool,
         tool_call_id: str,
+        *,
+        ended: str = "",
     ) -> StreamEvent:
-        """Tool result event."""
-        return StreamEvent(
-            "tool_result",
-            {
-                "type": "tool_result",
-                "name": name,
-                "content": content,
-                "success": success,
-                "id": tool_call_id,
-            },
-        )
+        """Tool result event; ``ended`` (history replay only) marks a call
+        that was ``interrupted`` or ``rejected`` instead of run."""
+        data: dict[str, Any] = {
+            "type": "tool_result",
+            "name": name,
+            "content": content,
+            "success": success,
+            "id": tool_call_id,
+        }
+        if ended:
+            data["ended"] = ended
+        return StreamEvent("tool_result", data)
 
     @staticmethod
     def file_change(

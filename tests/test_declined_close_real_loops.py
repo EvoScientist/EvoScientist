@@ -34,7 +34,7 @@ from EvoScientist.EvoScientist import create_cli_agent
 from EvoScientist.gateway import RuntimeGateways
 from EvoScientist.gateway.local import LocalGraphGateway
 from EvoScientist.paths import Workspace
-from tests.fakes.common import close_result
+from tests.fakes.common import close_result, no_config_rule
 from tests.fakes.tui import capture_app
 
 pytestmark = pytest.mark.usefixtures("no_mcp")
@@ -386,11 +386,7 @@ def _channel_consumer(agent, tmp_path):
 
 
 async def test_the_consumer_closes_a_declined_sub_agent_command(tmp_path, monkeypatch):
-    import EvoScientist.channels.interaction as interaction_mod
-
-    monkeypatch.setattr(
-        interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-    )
+    no_config_rule(monkeypatch)
     scripts = {
         "go": [AIMessage("", tool_calls=[_task("t1", "SUBA")])],
         "SUBA": [
@@ -558,7 +554,7 @@ PARALLEL_CASES = pytest.mark.parametrize("case", ["approve", "decline", "a-by-ru
 def _config_rule(monkeypatch, case: str, a_answered: threading.Event) -> None:
     import EvoScientist.channels.interaction as interaction_mod
 
-    def _snapshot(reqs):
+    def _snapshot(reqs, _settings=None):
         commands = [str(req.get("args", {}).get("command", "")) for req in reqs]
         if case == "a-by-rule" and all(c.endswith(" a") for c in commands):
             a_answered.set()
@@ -739,11 +735,7 @@ async def test_the_tui_runs_a_command_asked_beside_two_questions_once(
 ):
     """#629: once the command is approved and both questions are answered,
     the command has run once."""
-    import EvoScientist.channels.interaction as interaction_mod
-
-    monkeypatch.setattr(
-        interaction_mod, "config_policy_snapshot", lambda _reqs: (None, {})
-    )
+    no_config_rule(monkeypatch)
     agent = _agent(tmp_path, _questions_and_a_command(tmp_path))
     asked: list[str] = []
 
@@ -784,11 +776,7 @@ async def test_the_consumer_runs_a_command_asked_beside_two_questions_once(
 ):
     """#629 on a chat: the questions are asked once the run has stopped, so
     the command must be able to end before they are answered; it runs once."""
-    import EvoScientist.channels.interaction as interaction_mod
-
-    monkeypatch.setattr(
-        interaction_mod, "config_policy_snapshot", lambda _reqs: (None, {})
-    )
+    no_config_rule(monkeypatch)
     work = tmp_path / "work"
     work.mkdir()
     (work / "go.txt").write_text("")

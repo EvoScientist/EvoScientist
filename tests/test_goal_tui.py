@@ -1275,15 +1275,12 @@ async def test_a_command_cut_by_ctrl_c_leaves_an_open_approval_alone(
     monkeypatch, workspace
 ):
     """The same with a tool approval open in the turn that took the app."""
-    from EvoScientist.channels import interaction as interaction_mod
     from EvoScientist.cli.widgets.approval_widget import ApprovalWidget
-    from tests.fakes.common import FakeGraphGateway, FakeThreadStore
+    from tests.fakes.common import FakeGraphGateway, FakeThreadStore, no_config_rule
     from tests.fakes.common import interrupt_event as _interrupt_event
 
     # No config rule answers the approval: the widget is shown.
-    monkeypatch.setattr(
-        interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-    )
+    no_config_rule(monkeypatch)
 
     class _Pausing(FakeGraphGateway):
         async def stream_events(self, request):

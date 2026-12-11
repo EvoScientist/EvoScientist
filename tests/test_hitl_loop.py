@@ -29,7 +29,7 @@ from EvoScientist.channels.consumer import InboundConsumer
 from EvoScientist.middleware import events as mw_events
 from EvoScientist.paths import Workspace
 from EvoScientist.stream import display as display_mod
-from tests.fakes.common import FakeCheckpointAgent, FakeGraphGateway
+from tests.fakes.common import FakeCheckpointAgent, FakeGraphGateway, no_config_rule
 from tests.fakes.common import StubChannel as _StubChannel
 from tests.fakes.common import attended_config as _attended_config
 from tests.fakes.common import interrupt_event as _interrupt_event
@@ -469,7 +469,7 @@ class TestRichCliSessionGrantReachesTheGraph:
         monkeypatch.setattr(
             interaction_mod,
             "config_policy_snapshot",
-            lambda reqs: ([{"type": "approve"} for _ in reqs], {}),
+            lambda reqs, _settings=None: ([{"type": "approve"} for _ in reqs], {}),
         )
         gateway = FakeGraphGateway(stream=_interrupts_then_done(2))
         assert self._run(gateway) == "finished"
@@ -695,7 +695,7 @@ class TestRichCliSessionGrantReachesTheGraph:
         monkeypatch.setattr(
             interaction_mod,
             "config_policy_snapshot",
-            lambda reqs: ([{"type": "approve"} for _ in reqs], {}),
+            lambda reqs, _settings=None: ([{"type": "approve"} for _ in reqs], {}),
         )
         gateway = FakeGraphGateway(stream=self._approval_then_question())
         self._run(gateway, ask_user_prompt_fn=lambda _p: ANSWER)
@@ -714,7 +714,7 @@ class TestRichCliSessionGrantReachesTheGraph:
         monkeypatch.setattr(
             interaction_mod,
             "config_policy_snapshot",
-            lambda reqs: ([{"type": "approve"} for _ in reqs], {}),
+            lambda reqs, _settings=None: ([{"type": "approve"} for _ in reqs], {}),
         )
         gateway = FakeGraphGateway(stream=_interrupts_then_done(1))
         self._run(
@@ -826,11 +826,8 @@ class TestConsumerSessionGrantReachesTheGraph:
         assert self._keyed(gateway) == [True, True, True]
 
     async def test_the_reply_that_grants_is_sent_unkeyed(self, tmp_path, monkeypatch):
-        import EvoScientist.channels.interaction as interaction_mod
 
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
+        no_config_rule(monkeypatch)
         consumer, bus, gateway = self._consumer(_interrupts_then_done(2), tmp_path)
         await self._send(bus)
         task = asyncio.create_task(consumer.run())
@@ -858,7 +855,7 @@ class TestConsumerSessionGrantReachesTheGraph:
         monkeypatch.setattr(
             interaction_mod,
             "config_policy_snapshot",
-            lambda reqs: ([{"type": "approve"} for _ in reqs], {}),
+            lambda reqs, _settings=None: ([{"type": "approve"} for _ in reqs], {}),
         )
         consumer, bus, gateway = self._consumer(_interrupts_then_done(1), tmp_path)
         consumer._approval_policy.grant_session("stub:other")

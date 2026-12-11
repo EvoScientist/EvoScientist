@@ -1,4 +1,4 @@
-"""Onboarding wizard entry point and progress display."""
+"""Onboarding wizard entry point."""
 
 from __future__ import annotations
 
@@ -7,8 +7,6 @@ import os
 
 import questionary
 from rich.markup import escape
-from rich.panel import Panel
-from rich.text import Text
 
 from ...paths import Workspace, start_workspace_path
 from ...runtime import AsyncRuntime
@@ -59,65 +57,6 @@ from .style import (
     _print_step_skipped,
     console,
 )
-
-STEPS = [
-    "UI",
-    "LangGraph Port",
-    "Provider",
-    "API Key",
-    "Model",
-    "Auxiliary Model",
-    "Tavily Key",
-    "Workspace",
-    "Thinking",
-    "Skills",
-    "MCP Servers",
-    "LaTeX",
-    "Channels",
-]
-
-
-def render_progress(current_step: int, completed: set[int]) -> Panel:
-    """Render the progress indicator panel.
-
-    Args:
-        current_step: Index of the current step (0-based).
-        completed: Set of completed step indices.
-
-    Returns:
-        A Rich Panel displaying the progress.
-    """
-    lines = []
-    for i, step_name in enumerate(STEPS):
-        if i in completed:
-            icon = Text("●", style="green bold")
-            label = Text(f" {step_name}", style="green")
-        elif i == current_step:
-            icon = Text("◉", style="cyan bold")
-            label = Text(f" {step_name}", style="cyan bold")
-        else:
-            icon = Text("○", style="dim")
-            label = Text(f" {step_name}", style="dim")
-
-        line = Text()
-        line.append_text(icon)
-        line.append_text(label)
-        lines.append(line)
-
-        # Add connector line between steps
-        if i < len(STEPS) - 1:
-            if i in completed:
-                connector_style = "green"
-            elif i == current_step:
-                connector_style = "cyan"
-            else:
-                connector_style = "dim"
-            lines.append(Text("│", style=connector_style))
-
-    # Join all lines with newlines
-    content = Text("\n").join(lines)
-    return Panel(content, title="[bold]EvoScientist Setup[/bold]", border_style="blue")
-
 
 # =============================================================================
 # Main onboard function
