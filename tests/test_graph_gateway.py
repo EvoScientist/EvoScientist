@@ -1043,7 +1043,17 @@ async def test_langgraph_server_gateway_streams_root_protocol_events():
     assert created_metadata["agent_name"] is None
     assert created_metadata["workspace_dir"] == "/tmp/ws"
     assert isinstance(created_metadata["updated_at"], str)
-    assert threads.metadata_updates == [("abc12345", threads.created[0]["metadata"])]
+    # The refresh never writes the request's folders; this thread is unbound.
+    assert threads.metadata_updates == [
+        (
+            "abc12345",
+            {
+                key: value
+                for key, value in threads.created[0]["metadata"].items()
+                if key != "workspace_dir"
+            },
+        )
+    ]
     assert threads.stream_calls == [("abc12345", "writing-agent")]
     run_request_id = stream.run.starts[0]["metadata"].get(
         "_evoscientist_gateway_request_id"
@@ -4255,3 +4265,85 @@ async def test_server_gateway_delete_uses_explicit_graph_target():
     assert await gateway.delete_thread(thread_id, GraphTarget(graph_id="custom"))
     assert threads.deleted == [thread_id]
     assert threads.searches == []
+
+
+@pytest.mark.parametrize(
+    ("stored", "stamp", "requested", "written"),
+    [
+        # Bound to /ws/a: a run for /ws/b is refused and must not relabel it.
+        ("/ws/a", {"workspace_dir": "/ws/a"}, "/ws/b", "/ws/a"),
+        # Labelled /ws/b by such a run before: the binding heals it.
+        ("/ws/b", {"workspace_dir": "/ws/a"}, "/ws/a", "/ws/a"),
+        # Not bound yet: it keeps the folders it was created with.
+        ("/ws/a", {}, "/ws/b", "/ws/a"),
+    ],
+    ids=["bound", "mislabelled", "unbound"],
+)
+async def test_server_gateway_refresh_writes_the_threads_binding(
+    stored, stamp, requested, written
+):
+    stream = FakeLangGraphThreadStream("abc12345", events=[])
+    threads = FakeLangGraphThreadsClient(
+        threads=[{"thread_id": "abc12345", "metadata": {"workspace_dir": stored}}],
+        states={"abc12345": {"values": {}, "metadata": stamp}},
+        streams={"abc12345": stream},
+    )
+    gateway = LangGraphServerGateway(
+        LangGraphServerThreadStore(client=FakeLangGraphClient(threads))
+    )
+
+    _ = [
+        event
+        async for event in gateway.stream_events(
+            RunRequest(
+                message="hi",
+                thread_id="abc12345",
+                # The CLI sends its folders in the metadata too.
+                metadata={"workspace_dir": requested, "model": "m"},
+                target=GraphTarget(workspace_dir=requested),
+            )
+        )
+    ]
+
+    assert threads.threads[0]["metadata"]["workspace_dir"] == written
+    assert threads.threads[0]["metadata"]["model"] == "m"
+
+
+@pytest.mark.parametrize(
+    ("stamp", "written"),
+    [
+        ({"workspace_dir": "/ws/a", "run_dir": "/ws/a/runs/z"}, "/ws/a/runs/z"),
+        ({"workspace_dir": "/ws/a"}, None),
+        ({}, "/ws/a/runs/x"),
+    ],
+    ids=["bound to a run", "bound to the workspace", "unbound"],
+)
+async def test_server_gateway_refresh_writes_the_bindings_run_folder(stamp, written):
+    stream = FakeLangGraphThreadStream("abc12345", events=[])
+    threads = FakeLangGraphThreadsClient(
+        threads=[
+            {
+                "thread_id": "abc12345",
+                "metadata": {"workspace_dir": "/ws/a", "run_dir": "/ws/a/runs/x"},
+            }
+        ],
+        states={"abc12345": {"values": {}, "metadata": stamp}},
+        streams={"abc12345": stream},
+    )
+    gateway = LangGraphServerGateway(
+        LangGraphServerThreadStore(client=FakeLangGraphClient(threads))
+    )
+
+    _ = [
+        event
+        async for event in gateway.stream_events(
+            RunRequest(
+                message="hi",
+                thread_id="abc12345",
+                metadata={"workspace_dir": "/ws/a", "run_dir": "/ws/a/runs/y"},
+                target=GraphTarget(workspace_dir="/ws/a", run_dir="/ws/a/runs/y"),
+            )
+        )
+    ]
+
+    assert threads.threads[0]["metadata"]["run_dir"] == written
