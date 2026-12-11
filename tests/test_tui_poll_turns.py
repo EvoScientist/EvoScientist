@@ -507,6 +507,106 @@ async def test_channel_turn_accepts_terminal_input(monkeypatch, workspace, inter
             runs.finish_all()
 
 
+@pytest.mark.parametrize("prompt", ["approval", "question"])
+async def test_ctrl_c_closes_a_channel_prompt_the_turn_left_open(
+    monkeypatch, workspace, prompt
+):
+    class _Bus:
+        async def publish_outbound(self, _message):
+            pass
+
+    loop = asyncio.new_event_loop()
+    bus_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    bus_thread.start()
+    monkeypatch.setattr(channel_mod, "_bus_loop", loop)
+    msg = ChannelMessage(
+        msg_id="id-ask",
+        content="please run ls",
+        sender="u1",
+        channel_type="imessage",
+        metadata={},
+        channel_ref=None,
+        bus_ref=_Bus(),
+        chat_id="chat-a",
+        message_id="ts-ask",
+    )
+    session_key = channel_mod._channel_message_session_key(msg)
+
+    async def _stream(*_args, **kwargs):
+        if prompt == "approval":
+            ask, payload = kwargs["channel_hitl_fn"], [{"name": "execute", "args": {}}]
+        else:
+            ask, payload = (
+                kwargs["channel_ask_user_fn"],
+                {"questions": [{"question": "?"}]},
+            )
+        try:
+            await asyncio.to_thread(ask, payload)
+        except asyncio.CancelledError:
+            # The stream's own cleanup runs here: the prompt is closed already.
+            await _until(lambda: session_key not in channel_mod._reply_registry)
+            raise
+        return "ok"
+
+    app = await _app(monkeypatch, workspace)
+    async with app.run_test(size=(100, 40)) as pilot:
+        try:
+            await pilot.pause()
+            _wire(app, workspace, _Runs())
+            monkeypatch.setattr(app, "_stream_with_widgets", _stream)
+            _register_channel_request(msg)
+            _message_queue.put(msg)
+            app._poll_channel_queue()
+            await _until(lambda: session_key in channel_mod._reply_registry)
+
+            await pilot.press("ctrl+c")
+            await _until(lambda: not app._busy)
+            await _until(lambda: session_key not in channel_mod._reply_registry)
+        finally:
+            loop.call_soon_threadsafe(channel_mod._reply_registry.clear)
+            await asyncio.wrap_future(
+                asyncio.run_coroutine_threadsafe(asyncio.sleep(0.1), loop)
+            )
+            loop.call_soon_threadsafe(loop.stop)
+            bus_thread.join(timeout=5)
+            loop.close()
+
+
+async def test_ctrl_c_stops_the_scope_of_the_turn_it_cancels(monkeypatch, workspace):
+    started: list[str | None] = []
+    stopped: list[tuple[bool, bool]] = []
+
+    async def _stream(*_args, cancel_scope=None, **_kwargs):
+        started.append(cancel_scope)
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            stopped.append(
+                (
+                    display_mod.is_stream_cancel_requested(cancel_scope),
+                    display_mod.is_stream_cancel_requested(),
+                )
+            )
+            raise
+
+    app = await _app(monkeypatch, workspace)
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        _wire(app, workspace, _Runs())
+        monkeypatch.setattr(app, "_stream_with_widgets", _stream)
+        _channel_message("from the channel")
+        app._poll_channel_queue()
+        await _until(lambda: len(started) == 1)
+        await pilot.press("ctrl+c")
+        await _until(lambda: not app._busy)
+
+        app._start_turn("from the terminal")
+        await _until(lambda: len(started) == 2)
+        await pilot.press("ctrl+c")
+        await _until(lambda: not app._busy)
+    assert stopped == [(True, False), (True, True)]
+
+
 async def test_a_channel_turn_waits_for_input_typed_before_it_starts(
     monkeypatch, workspace
 ):

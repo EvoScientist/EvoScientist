@@ -250,6 +250,57 @@ def _feed_reply_when_ready(loop, session_key, reply, *, tries=200):
 
 
 class TestHitlPromptBridge:
+    @pytest.mark.parametrize("prompt", ["approval", "question"])
+    @pytest.mark.parametrize("when", ["before", "while sending", "before the answer"])
+    def test_a_stopped_prompt_leaves_no_wait(self, monkeypatch, prompt, when):
+        monkeypatch.setattr(
+            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
+        )
+        sent = []
+
+        class _Bus:
+            async def publish_outbound(self, message):
+                sent.append(message.content)
+                if when == "while sending":
+                    channel_mod.stop_channel_interaction(msg, stop)
+                    await asyncio.sleep(0.05)
+
+        msg = ChannelMessage(
+            msg_id="m1",
+            content="",
+            sender="u1",
+            channel_type="fake",
+            chat_id="chat1",
+            bus_ref=_Bus(),
+        )
+        stop = threading.Event()
+        with _BusLoopThread() as loop:
+            monkeypatch.setattr(channel_mod, "_bus_loop", loop)
+            if when == "before":
+                channel_mod.stop_channel_interaction(msg, stop)
+            elif when == "before the answer":
+
+                async def _answer_after_the_stop():
+                    while "fake:chat1" not in channel_mod._reply_registry:
+                        await asyncio.sleep(0.01)
+                    stop.set()
+                    channel_mod._reply_registry.try_resolve("fake:chat1", "a")
+
+                asyncio.run_coroutine_threadsafe(_answer_after_the_stop(), loop)
+            if prompt == "approval":
+                outcome = channel_mod.channel_hitl_prompt(
+                    [{"name": "execute"}], msg, stop=stop
+                )
+                assert outcome.decisions is None
+            else:
+                answer = channel_mod.channel_ask_user_prompt(
+                    {"questions": [{"question": "?"}]}, msg, stop=stop
+                )
+                assert answer == {"status": "cancelled"}
+        assert len(sent) == (0 if when == "before" else 1)
+        assert "fake:chat1" not in channel_mod._reply_registry
+        assert not channel_mod._approval_policy.is_session_granted("fake:chat1")
+
     def test_no_bus_loop_rejects(self, monkeypatch):
         monkeypatch.setattr(
             interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
