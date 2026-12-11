@@ -66,7 +66,9 @@ async def test_a_config_rule_answer_is_not_keyed(monkeypatch, workspace):
     import EvoScientist.channels.interaction as interaction_mod
 
     monkeypatch.setattr(
-        interaction_mod, "config_policy_snapshot", lambda reqs: (list(APPROVE), {})
+        interaction_mod,
+        "config_policy_snapshot",
+        lambda reqs, _settings=None: (list(APPROVE), {}),
     )
     extras = await run_turn(monkeypatch, workspace, [[_interrupt(1)], FINISHED_REPLY])
     assert _keyed(extras) == [False, False]
@@ -127,7 +129,9 @@ async def test_an_answer_not_from_the_grant_drops_a_key_the_turn_started_with(
     import EvoScientist.channels.interaction as interaction_mod
 
     monkeypatch.setattr(
-        interaction_mod, "config_policy_snapshot", lambda reqs: (list(APPROVE), {})
+        interaction_mod,
+        "config_policy_snapshot",
+        lambda reqs, _settings=None: (list(APPROVE), {}),
     )
     extras = await run_turn(
         monkeypatch,
