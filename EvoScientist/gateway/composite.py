@@ -188,6 +188,10 @@ class CompositeGraphGateway:
             )
         return True
 
+    async def cancel(self, target: GraphTarget, thread_id: str) -> None:
+        if _is_uuid(thread_id):
+            await self._execute.cancel(target, thread_id)
+
     async def thread_exists(
         self,
         thread_id: str,

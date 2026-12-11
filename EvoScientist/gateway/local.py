@@ -212,6 +212,13 @@ class LocalGraphGateway:
     ) -> bool:
         return True
 
+    async def cancel(self, target: GraphTarget, thread_id: str) -> None:
+        from ..backends import close_parked_checkpoint
+
+        await close_parked_checkpoint(
+            self, target, thread_id, reason="stopped", wait_seconds=0
+        )
+
     async def update_state_values(
         self,
         target: GraphTarget,

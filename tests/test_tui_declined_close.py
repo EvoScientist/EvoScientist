@@ -15,7 +15,13 @@ pytest.importorskip("textual")
 from langchain_core.messages import AIMessage
 
 import EvoScientist.cli.tui_interactive as tui_mod
-from EvoScientist.backends import PAUSE_CLOSE_WAIT_SECONDS
+from EvoScientist.backends import (
+    PAUSE_CLOSE_WAIT_SECONDS,
+    REJECT_WAIT_GAVE_UP_NOTICE,
+    REJECT_WAIT_NOTICE,
+    REJECT_WAIT_NOTICE_NO_STOP,
+    REJECT_WAIT_SECONDS,
+)
 from EvoScientist.channels.hitl_budget import HITL_BUDGET_STOP_NOTICE
 from EvoScientist.channels.interaction import ApprovalOutcome
 from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
@@ -106,21 +112,208 @@ async def _turn(
     )
 
 
-async def test_a_reject_on_the_widget_closes_as_rejected(monkeypatch, workspace):
+def _rejecting_and_recording(monkeypatch, shown: list[str]):
+    def _prepare(app):
+        widget_answers(monkeypatch, app, REJECTING)
+        monkeypatch.setattr(
+            app, "_append_system", lambda text, **_k: shown.append(text)
+        )
+
+    return _prepare
+
+
+@pytest.mark.parametrize(
+    ("busy", "idle", "wait_notices", "gave_up_notices", "closes"),
+    [
+        pytest.param(False, True, 0, 0, True, id="idle"),
+        pytest.param(True, True, 1, 0, True, id="busy-then-idle"),
+        pytest.param(False, False, 1, 1, False, id="gives-up"),
+    ],
+)
+async def test_a_reject_on_the_widget_waits_for_a_busy_thread(
+    monkeypatch, workspace, busy, idle, wait_notices, gave_up_notices, closes
+):
     no_config_rule(monkeypatch)
     agent = parked_agent()
+    shown: list[str] = []
+    rejecting = _rejecting_and_recording(monkeypatch, shown)
+
+    def _prepare(app):
+        rejecting(app)
+        gateway = app._runtime_gateways.graph_gateway
+        gateway.busy_until_waited = busy
+        gateway.idle = idle
+
     turn = await _turn(
         monkeypatch,
         workspace,
         [[approval_interrupt(1), DONE], FINISHED],
         agent,
-        prepare=lambda app: widget_answers(monkeypatch, app, REJECTING),
+        prepare=_prepare,
     )
     assert len(turn.gateway.requests) == 1
+    assert _close_waits(turn.gateway)[-1] == REJECT_WAIT_SECONDS
+    assert shown.count(REJECT_WAIT_NOTICE) == wait_notices
+    assert shown.count(REJECT_WAIT_GAVE_UP_NOTICE) == gave_up_notices
+    assert turn.gateway.cancelled == []
+    if closes:
+        assert _closed(agent) == [REJECTED]
+        assert agent.next == ()
+    else:
+        assert _written(agent) == []
+
+
+async def test_a_channel_reject_on_a_busy_thread_tells_the_chat_at_once(
+    monkeypatch, workspace
+):
+    no_config_rule(monkeypatch)
+    agent = parked_agent()
+    published: list[str] = []
+    monkeypatch.setattr(
+        tui_mod._ch_mod,
+        "publish_to_channel_origin",
+        lambda _tid, text: published.append(text) or True,
+    )
+
+    shown: list[str] = []
+
+    def _busy(app):
+        app._runtime_gateways.graph_gateway.busy_until_waited = True
+        monkeypatch.setattr(
+            app, "_append_system", lambda text, **_k: shown.append(text)
+        )
+
+    turn = await _turn(
+        monkeypatch,
+        workspace,
+        [[approval_interrupt(1), DONE], FINISHED],
+        agent,
+        channel_hitl_fn=lambda _reqs, human_budget_exhausted=False: ApprovalOutcome(
+            prompted=True, rejected=True
+        ),
+        prepare=_busy,
+    )
     assert _closed(agent) == [REJECTED]
-    assert agent.next == ()
-    # Only a stop skips the wait for a paused run that is still busy.
-    assert _close_waits(turn.gateway) == [PAUSE_CLOSE_WAIT_SECONDS]
+    assert _close_waits(turn.gateway)[-1] == PAUSE_CLOSE_WAIT_SECONDS
+    # A chat's /stop does not end the wait, Ctrl+C does: the stop hint is
+    # on the console only.
+    assert published == [REJECT_WAIT_NOTICE_NO_STOP]
+    assert shown.count(REJECT_WAIT_NOTICE) == 1
+    assert REJECT_WAIT_NOTICE not in turn.response
+
+
+@pytest.mark.parametrize(
+    ("press", "cancelled"),
+    [
+        pytest.param(True, 1, id="ctrl-c"),
+        # Only a user's stop cancels the other tasks; on quit the pause stays.
+        pytest.param(False, 0, id="quit"),
+    ],
+)
+async def test_a_stop_during_the_reject_wait_cancels_the_runs(
+    monkeypatch, workspace, press, cancelled
+):
+    no_config_rule(monkeypatch)
+    waiting = asyncio.Event()
+
+    async def _busy_until_stopped(self, target, thread_id, *, timeout):
+        self.idle_waits.append((thread_id, timeout))
+        if timeout:
+            waiting.set()
+            await asyncio.Event().wait()
+        return False
+
+    def _reached(app) -> bool:
+        if not waiting.is_set():
+            return False
+        if not press:
+            app._run_task.cancel()
+        return True
+
+    monkeypatch.setattr(FakeGraphGateway, "wait_until_idle", _busy_until_stopped)
+    agent = parked_agent()
+    turn = await ctrl_c_turn(
+        monkeypatch,
+        workspace,
+        [[approval_interrupt(1), DONE], FINISHED],
+        agent,
+        hold=None,
+        when=_reached,
+        prepare=lambda app: widget_answers(monkeypatch, app, REJECTING),
+        press=press,
+    )
+    assert len(turn.gateway.cancelled) == cancelled
+    assert _written(agent) == []
+
+
+async def test_ctrl_c_during_a_channel_turns_reject_wait_cancels_the_runs(
+    monkeypatch, workspace
+):
+    """A channel turn runs as the app's own task: Ctrl+C reaches its wait."""
+    import queue
+
+    import EvoScientist.cli.channel as channel_mod
+    from EvoScientist.cli.channel import (
+        ChannelMessage,
+        _message_queue,
+        _register_channel_request,
+    )
+
+    no_config_rule(monkeypatch)
+    # The channel queue and request maps are module-wide.
+    for name, fresh in (
+        ("_thread_channel_origins", {}),
+        ("_channel_requests", {}),
+        ("_session_requests", {}),
+        ("_cancelled_channel_messages", set()),
+    ):
+        monkeypatch.setattr(channel_mod, name, fresh)
+    while True:
+        try:
+            _message_queue.get_nowait()
+        except queue.Empty:
+            break
+    waiting = asyncio.Event()
+
+    async def _busy_until_stopped(self, target, thread_id, *, timeout):
+        self.idle_waits.append((thread_id, timeout))
+        if timeout:
+            waiting.set()
+            await asyncio.Event().wait()
+        return False
+
+    monkeypatch.setattr(FakeGraphGateway, "wait_until_idle", _busy_until_stopped)
+    monkeypatch.setattr(tui_mod._ch_mod, "publish_to_channel_origin", lambda *_a: True)
+    monkeypatch.setattr(
+        tui_mod._ch_mod,
+        "channel_hitl_prompt",
+        lambda *_a, **_k: ApprovalOutcome(prompted=True, rejected=True),
+    )
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[approval_interrupt(1), DONE], FINISHED]),
+        checkpoint=parked_agent(),
+    )
+    msg = ChannelMessage(
+        msg_id="m-1", content="hello", sender="u1", channel_type="imessage"
+    )
+    app = await capture_app(monkeypatch, workspace)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        app._runtime_gateways = RuntimeGateways(
+            thread_store=gateway.thread_store, graph_gateway=gateway
+        )
+        monkeypatch.setattr(
+            app, "_await_agent_ready", AsyncMock(return_value=MagicMock())
+        )
+        _register_channel_request(msg)
+        _message_queue.put(msg)
+        app._poll_channel_queue()
+        await asyncio.wait_for(waiting.wait(), 10)
+        await pilot.press("ctrl+c")
+        async with asyncio.timeout(10):
+            while app._busy:
+                await pilot.pause()
+    assert gateway.cancelled == [app._conversation_tid]
 
 
 async def test_a_widget_nobody_answered_closes_as_unanswered(monkeypatch, workspace):
@@ -144,6 +337,7 @@ async def test_a_widget_nobody_answered_closes_as_unanswered(monkeypatch, worksp
     )
     assert len(turn.gateway.requests) == 1
     assert _closed(agent) == [UNANSWERED]
+    assert _close_waits(turn.gateway) == [PAUSE_CLOSE_WAIT_SECONDS]
     assert "Approval left unanswered." in shown
     assert "Tool execution rejected." not in shown
 
@@ -544,7 +738,94 @@ async def test_a_stop_while_the_channel_is_asked_closes_as_rejected(
     assert _close_waits(turn.gateway) == [0]
 
 
+@pytest.mark.parametrize("late", [False, True], ids=["before-the-close", "during-it"])
+async def test_a_stop_while_the_channel_is_asked_cancels_a_busy_thread(
+    monkeypatch, workspace, late
+):
+    """The chat's /stop may land while the close already waits: it still
+    cancels the runs rather than leaving the pause behind."""
+    no_config_rule(monkeypatch)
+    agent = parked_agent()
+
+    async def _busy(self, target, thread_id, *, timeout):
+        self.idle_waits.append((thread_id, timeout))
+        if late and timeout:
+            display_mod.request_stream_cancel("tui-stop-busy")
+        return False
+
+    def _stopped(_reqs, human_budget_exhausted=False):
+        if not late:
+            display_mod.request_stream_cancel("tui-stop-busy")
+        return ApprovalOutcome(prompted=True, rejected=True)
+
+    shown: list[str] = []
+
+    def _record(app):
+        monkeypatch.setattr(
+            app, "_append_system", lambda text, **_k: shown.append(text)
+        )
+
+    monkeypatch.setattr(FakeGraphGateway, "wait_until_idle", _busy)
+    try:
+        turn = await _turn(
+            monkeypatch,
+            workspace,
+            [[approval_interrupt(1), DONE], FINISHED],
+            agent,
+            channel_hitl_fn=_stopped,
+            cancel_scope="tui-stop-busy",
+            prepare=_record,
+        )
+    finally:
+        display_mod.discard_stream_cancel("tui-stop-busy")
+    assert _written(agent) == []
+    assert len(turn.gateway.cancelled) == 1
+    assert REJECT_WAIT_GAVE_UP_NOTICE not in shown
+
+
 # -- Ctrl+C, through the real action (it cancels the turn's task) ------------------------------
+
+
+@pytest.mark.parametrize(
+    ("press", "cancelled"),
+    [
+        pytest.param(True, 1, id="ctrl-c"),
+        # Quit is no stop: the pause is left for the next message.
+        pytest.param(False, 0, id="quit"),
+    ],
+)
+async def test_a_stop_on_the_open_widget_of_a_busy_thread_cancels_only_on_ctrl_c(
+    monkeypatch, workspace, press, cancelled
+):
+    """Ctrl+C refuses the approval and cancels a busy thread's runs; quitting
+    cancels nothing."""
+    no_config_rule(monkeypatch)
+    agent = parked_agent()
+
+    def _busy(app):
+        app._runtime_gateways.graph_gateway.idle = False
+
+    def _reached(app) -> bool:
+        if app._approval_future is None:
+            return False
+        if not press:
+            app._run_task.cancel()
+        return True
+
+    turn = await ctrl_c_turn(
+        monkeypatch,
+        workspace,
+        [[approval_interrupt(1), DONE], FINISHED],
+        agent,
+        hold=None,
+        when=_reached,
+        prepare=_busy,
+        press=press,
+    )
+    assert len(turn.gateway.requests) == 1
+    assert _close_waits(turn.gateway) == [0]
+    assert len(turn.gateway.cancelled) == cancelled
+    assert _written(agent) == []
 
 
 async def test_ctrl_c_on_the_open_widget_does_not_cancel_the_turn(
@@ -578,6 +859,8 @@ async def test_ctrl_c_on_the_open_widget_does_not_cancel_the_turn(
     assert _closed(agent) == [REJECTED]
     # Ctrl+C is a stop, so the close does not wait for the paused run.
     assert _close_waits(turn.gateway) == [0]
+    # An idle thread has no run to stop.
+    assert turn.gateway.cancelled == []
 
 
 @pytest.mark.parametrize(
