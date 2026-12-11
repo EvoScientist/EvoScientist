@@ -8,6 +8,8 @@ dangerous-command detection), not raw ``str.startswith``.
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from EvoScientist.channels import interaction
 
 
@@ -128,6 +130,60 @@ class TestApprovalPolicyAutoDecision:
         p = self._policy()
         p.grant_session("tg:c1")
         assert p.auto_decision("tg:c1", []) == []
+
+    def test_policy_settings_decide_without_reading_the_config(self, monkeypatch):
+        """A policy given its own settings (one per session of a frontend that
+        serves several) never loads the process config."""
+
+        reads = []
+        monkeypatch.setattr(
+            "EvoScientist.EvoScientist._ensure_config", lambda: reads.append(1)
+        )
+        p = interaction.ApprovalPolicy(
+            interaction.ApprovalSettings(shell_allow_list=("ls",))
+        )
+        assert p.auto_decision("acp:s1", self._reqs("ls -la")) == [{"type": "approve"}]
+        assert p.auto_decision("acp:s1", self._reqs("rm -rf build")) is None
+        assert reads == []
+
+    def test_policy_settings_changed_between_operations_apply(self, monkeypatch):
+        monkeypatch.setattr(
+            "EvoScientist.EvoScientist._ensure_config", lambda: self._cfg()
+        )
+        p = interaction.ApprovalPolicy(interaction.ApprovalSettings())
+        assert p.auto_decision("acp:s1", self._reqs("make test")) is None
+        p.settings = interaction.ApprovalSettings(dangerous_mode=True)
+        assert p.auto_decision("acp:s1", self._reqs("make test")) == [
+            {"type": "approve"}
+        ]
+        p.grant_session("acp:s1")
+        p.settings = interaction.ApprovalSettings()
+        assert p.auto_decision("acp:s1", self._reqs("make test")) == [
+            {"type": "approve"}
+        ]
+        assert p.auto_decision("acp:s2", self._reqs("make test")) is None
+
+    def test_settings_reject_string_allow_list(self):
+        with pytest.raises(TypeError):
+            interaction.ApprovalSettings(shell_allow_list="ls,git status")
+
+    def test_malformed_allow_list_raises(self, monkeypatch):
+        """A config that loads but holds a bad setting raises, rather than
+        falling back as if the config could not be read."""
+        monkeypatch.setattr(
+            "EvoScientist.EvoScientist._ensure_config",
+            lambda: self._cfg(allow=5),
+        )
+        with pytest.raises(AttributeError):
+            interaction.config_policy_snapshot(self._reqs("ls"))
+
+    def test_settings_from_config_split_the_allow_list(self):
+        settings = interaction.ApprovalSettings.from_config(
+            self._cfg(auto_approve=True, allow=" ls, git status ,,")
+        )
+        assert settings == interaction.ApprovalSettings(
+            auto_approve=True, shell_allow_list=("ls", "git status")
+        )
 
 
 class TestResolveConfigDecisions:

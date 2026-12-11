@@ -102,7 +102,10 @@ def _snapshot_has_pending_interrupt(snapshot: Any) -> bool:
 
 
 def _snapshot_interrupt_ids(snapshot: Any) -> set[str]:
-    """Return interrupt IDs currently persisted at the root or task level."""
+    """Return interrupt IDs currently persisted at the root or task level.
+
+    The server gateway's snapshot keeps each interrupt as the SDK's dict.
+    """
     if snapshot is None:
         return set()
     interrupts = list(getattr(snapshot, "interrupts", None) or ())
@@ -111,7 +114,12 @@ def _snapshot_interrupt_ids(snapshot: Any) -> set[str]:
     return {
         str(interrupt_id)
         for interrupt in interrupts
-        if (interrupt_id := getattr(interrupt, "id", None)) is not None
+        if (
+            interrupt_id := interrupt.get("id")
+            if isinstance(interrupt, Mapping)
+            else getattr(interrupt, "id", None)
+        )
+        is not None
     }
 
 

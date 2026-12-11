@@ -150,6 +150,11 @@ def test_submissions_share_one_owned_loop(runtime):
     assert first is second
 
 
+def test_is_current_loop_identifies_only_the_owned_loop(runtime):
+    assert not runtime.is_current_loop()
+    assert runtime.run_sync(lambda: asyncio.sleep(0, result=runtime.is_current_loop()))
+
+
 def test_submit_propagates_context_variables(runtime):
     request_id: contextvars.ContextVar[str] = contextvars.ContextVar("request_id")
     token = request_id.set("request-42")
