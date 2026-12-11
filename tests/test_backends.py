@@ -4395,6 +4395,38 @@ async def test_write_with_an_unpaired_surrogate_leaves_the_file(
     assert disk.read_bytes() == "x\U0001f600y".encode()
 
 
+@pytest.mark.parametrize("route", _AGENT_FILE_ROUTES)
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_grep_tool_honours_ignore_case(
+    route, use_async, tmp_path, workspace, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from deepagents.middleware.filesystem import FilesystemMiddleware
+
+    backend, file_path, _disk = _agent_file_route(
+        route, tmp_path, workspace, monkeypatch
+    )
+    grep = {t.name: t for t in FilesystemMiddleware(backend=backend).tools}["grep"]
+    runtime = SimpleNamespace(tool_call_id="c", state={})
+
+    # Search the file's own folder, so a file under a mounted route is found
+    # only through that route.
+    folder = file_path.rsplit("/", 1)[0] or "/"
+
+    async def found(**args) -> bool:
+        if use_async:
+            out = await grep.coroutine(
+                runtime=runtime, pattern="HELLO", path=folder, **args
+            )
+        else:
+            out = grep.func(runtime=runtime, pattern="HELLO", path=folder, **args)
+        return file_path in str(out.content)
+
+    assert await found(ignore_case=True)
+    assert not await found()
+
+
 def test_memory_worker_excludes_delete_tool():
     from EvoScientist.memory.agents.memory_worker import _MEMORY_WORKER_EXCLUDED_TOOLS
 

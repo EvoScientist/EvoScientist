@@ -3134,12 +3134,17 @@ class MergedSkillsBackend(BackendProtocol):
     # -- grep: search all tiers --
 
     def grep(
-        self, pattern: str, path: str | None = None, glob: str | None = None
+        self,
+        pattern: str,
+        path: str | None = None,
+        glob: str | None = None,
+        *,
+        ignore_case: bool = False,
     ) -> GrepResult:
         matches = []
         for backend in self._backends():
             try:
-                result = backend.grep(pattern, path, glob)
+                result = backend.grep(pattern, path, glob, ignore_case=ignore_case)
                 matches.extend(result.matches or [])
             except Exception:
                 pass
@@ -3677,13 +3682,24 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         *,
         max_count: int | None = None,
         context_lines: int = 0,
+        ignore_case: bool = False,
     ) -> GrepResult:
         if path is not None and self._in_media(path):
             return self._media_view.grep(
-                pattern, path, glob, max_count=max_count, context_lines=context_lines
+                pattern,
+                path,
+                glob,
+                max_count=max_count,
+                context_lines=context_lines,
+                ignore_case=ignore_case,
             )
         result = super().grep(
-            pattern, path, glob, max_count=max_count, context_lines=context_lines
+            pattern,
+            path,
+            glob,
+            max_count=max_count,
+            context_lines=context_lines,
+            ignore_case=ignore_case,
         )
         result.matches = self._tool_paths(result.matches)
         return result
