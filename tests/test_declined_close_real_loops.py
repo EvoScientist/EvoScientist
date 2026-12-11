@@ -735,13 +735,7 @@ async def test_the_tui_runs_a_command_asked_beside_two_questions_once(
 ):
     """#629: once the command is approved and both questions are answered,
     the command has run once."""
-    import EvoScientist.channels.interaction as interaction_mod
-
-    monkeypatch.setattr(
-        interaction_mod,
-        "config_policy_snapshot",
-        lambda _reqs, _settings=None: (None, {}),
-    )
+    no_config_rule(monkeypatch)
     agent = _agent(tmp_path, _questions_and_a_command(tmp_path))
     asked: list[str] = []
 

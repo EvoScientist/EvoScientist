@@ -94,7 +94,9 @@ class ApprovalSettings:
     sessions in one process (each with its own mode) passes its own. They
     decide only what this policy does with an approval request: whether a
     run raises one at all is the run's ``hitl_suppressed``, which such a
-    frontend sets per run, and the backend guard keeps reading the config.
+    frontend sets per run, and the backend keeps the config's
+    ``dangerous_mode``, which lifts workspace confinement and the
+    dangerous-command guard.
     """
 
     auto_approve: bool = False
@@ -151,9 +153,6 @@ def config_policy_snapshot(
     Config-load errors return ``(None, {})``: the auto path fails closed
     (the human is prompted), and the reply path fails open (when the policy
     cannot speak, the human's interactive approval stands).
-
-    *settings* replace the config load: a caller that passes them owns the
-    snapshot (it takes them once per operation).
     """
     if settings is None:
         try:

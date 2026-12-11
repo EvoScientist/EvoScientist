@@ -152,13 +152,16 @@ class TestApprovalPolicyAutoDecision:
         )
         p = interaction.ApprovalPolicy(interaction.ApprovalSettings())
         assert p.auto_decision("acp:s1", self._reqs("make test")) is None
-        p.grant_session("acp:s2")
         p.settings = interaction.ApprovalSettings(dangerous_mode=True)
         assert p.auto_decision("acp:s1", self._reqs("make test")) == [
             {"type": "approve"}
         ]
-        # New settings keep the sessions' "Approve all" grants.
-        assert p.is_session_granted("acp:s2")
+        p.grant_session("acp:s1")
+        p.settings = interaction.ApprovalSettings()
+        assert p.auto_decision("acp:s1", self._reqs("make test")) == [
+            {"type": "approve"}
+        ]
+        assert p.auto_decision("acp:s2", self._reqs("make test")) is None
 
     def test_settings_reject_string_allow_list(self):
         with pytest.raises(TypeError):
@@ -171,7 +174,7 @@ class TestApprovalPolicyAutoDecision:
             "EvoScientist.EvoScientist._ensure_config",
             lambda: self._cfg(allow=5),
         )
-        with pytest.raises(Exception):  # noqa: B017, PT011
+        with pytest.raises(AttributeError):
             interaction.config_policy_snapshot(self._reqs("ls"))
 
     def test_settings_from_config_split_the_allow_list(self):
