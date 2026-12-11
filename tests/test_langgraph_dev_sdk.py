@@ -132,22 +132,24 @@ def test_a_reshaped_sdk_still_gives_a_client_and_its_stream_handle(monkeypatch, 
         assert ProtocolSseTransport.open_event_stream(None, {}) is handle
 
 
-@pytest.mark.parametrize("failure", ["read_error", "error_status"])
+@pytest.mark.parametrize("failure", ["read_error", "error_status", "left_early"])
 async def test_thread_stream_pre_headers_failure_leaves_no_unretrieved_future(
     monkeypatch, failure
 ):
-    """A raw ``stream.events`` SSE that fails before its headers must not log
-    "Future exception was never retrieved" when its hidden ready future is GC'd."""
+    """A thread stream whose SSE fails before its headers, or that is closed
+    before they arrive, must leave asyncio nothing to report once it is GC'd."""
     from langgraph_sdk._async.http import HttpClient
     from langgraph_sdk._async.threads import ThreadsClient
 
-    def respond(request: httpx.Request) -> httpx.Response:
+    async def respond(request: httpx.Request) -> httpx.Response:
         if failure == "read_error":
             raise httpx.ReadError("boom", request=request)
+        if failure == "left_early":
+            await asyncio.Event().wait()
         return httpx.Response(503, request=request)
 
     # Start from the SDK's own method, whatever an earlier test left there;
-    # building a client is what applies the patch.
+    # building a client is what applies the patch, once.
     current = ProtocolSseTransport.open_event_stream
     monkeypatch.setattr(
         ProtocolSseTransport,
@@ -155,6 +157,9 @@ async def test_thread_stream_pre_headers_failure_leaves_no_unretrieved_future(
         getattr(current, "__wrapped__", current),
     )
     sdk.get_langgraph_async_client(url="http://test")
+    patched = ProtocolSseTransport.open_event_stream
+    sdk.get_langgraph_async_client(url="http://test")
+    assert ProtocolSseTransport.open_event_stream is patched
     loop = asyncio.get_running_loop()
     loop_errors = []
     previous_handler = loop.get_exception_handler()
@@ -165,17 +170,22 @@ async def test_thread_stream_pre_headers_failure_leaves_no_unretrieved_future(
     )
     try:
         threads = ThreadsClient(HttpClient(raw))
-        stream = threads.stream(None, assistant_id="agent")
+        # A thread id starts the SDK's lifecycle watcher, which awaits its own
+        # ready future; leaving before the headers cancels that future.
+        stream = threads.stream(
+            "t-1" if failure == "left_early" else None, assistant_id="agent"
+        )
         async with stream:
             events = stream.events
-            assert [event async for event in events] == []
+            if failure == "left_early":
+                await asyncio.sleep(0)
+            else:
+                assert [event async for event in events] == []
         del stream, events
         gc.collect()
         await asyncio.sleep(0)
 
-        assert "Future exception was never retrieved" not in [
-            context.get("message") for context in loop_errors
-        ]
+        assert loop_errors == []
     finally:
         loop.set_exception_handler(previous_handler)
         await raw.aclose()
