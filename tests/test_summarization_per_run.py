@@ -11,7 +11,7 @@ patterns from ``tests/test_context_editing_middleware.py`` and
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -412,18 +412,41 @@ async def test_async_resolution_leaves_the_event_loop():
     assert mw._get_profile_limits() == 32_768
 
 
-def test_input_budget_reserves_the_run_models_output():
-    """A 128K construction ``max_tokens`` must not zero a 200K run's budget."""
+@pytest.mark.parametrize(
+    ("window", "run_max_tokens", "tokens", "fits"),
+    [
+        # A 128K construction ``max_tokens`` must not cut a 200K run's budget.
+        (200_000, None, 100_000, True),
+        # An output below the budget is reserved whole: 190K - 100K = 90K.
+        (200_000, 100_000, 100_000, False),
+        # An output that fills the run's window reserves a quarter of it:
+        # 128K * 0.95 - 32K = 89.6K tokens of input.
+        (128_000, 128_000, 60_000, True),
+        (128_000, 128_000, 100_000, False),
+    ],
+)
+async def test_the_run_models_budget_decides_what_is_sent_whole(
+    window, run_max_tokens, tokens, fits
+):
+    from langchain_core.exceptions import ContextOverflowError
+
     mw, construction = _make_mw(1_000_000)
     construction.max_tokens = 128_000
-    small = MagicMock(spec=["profile"])
-    small.profile = {"max_input_tokens": 200_000}
+    small = MagicMock(spec=["profile", "max_tokens"])
+    small.profile = {"max_input_tokens": window}
+    small.max_tokens = run_max_tokens
+    messages = [HumanMessage(content="word " * (tokens * 4 // 5))]
+    handler = AsyncMock(return_value=MagicMock())
     with (
         _patched_config({"model": "small-model"}),
         patch("EvoScientist.llm.get_chat_model", return_value=small),
+        suppress(ContextOverflowError),
     ):
-        mw._sync_limits()
-    assert mw._input_budget(_fake_model_request(construction)) == 190_000
+        await mw.awrap_model_call(_fake_model_request(construction, messages), handler)
+    sent_whole = (
+        handler.await_count == 1 and handler.call_args[0][0].messages == messages
+    )
+    assert sent_whole is fits
 
 
 async def test_summary_follows_the_run_model():

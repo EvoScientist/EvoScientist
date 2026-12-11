@@ -719,7 +719,7 @@ def test_run_mode_media_listing_stays_inside_media_folder(run_dirs, media_file):
     expected = [file_tool_path(media_file)]
     assert [entry["path"] for entry in backend.ls(media).entries] == expected
     assert [match["path"] for match in backend.glob("*", media).matches] == expected
-    matches = backend.grep("attachment", media).matches
+    matches = backend.grep("ATTACHMENT", media, ignore_case=True).matches
     assert [match["path"] for match in matches] == expected
     assert backend.read(expected[0]).error is None
     linked = backend.ls(_tool_path(run_dirs.workspace.media_dir / "root"))

@@ -33,6 +33,8 @@ Usage::
 
 from __future__ import annotations
 
+from typing import Any
+
 from langchain.agents.middleware.types import ModelRequest
 from langchain_quickjs import CodeInterpreterMiddleware
 
@@ -51,8 +53,12 @@ _MEMORY_FIRST_INTERPRETER_PROMPT = (
 class EvoCodeInterpreterMiddleware(CodeInterpreterMiddleware):
     """Code interpreter middleware with EvoScientist's memory preflight hint."""
 
-    def _prepare_for_call(self, request: ModelRequest) -> str:
-        return super()._prepare_for_call(request) + _MEMORY_FIRST_INTERPRETER_PROMPT
+    # langchain-quickjs 0.4.1 passes keywords (``deferred``) that 0.4.0 does not.
+    def _prepare_for_call(self, request: ModelRequest, **kwargs: Any) -> str:
+        return (
+            super()._prepare_for_call(request, **kwargs)
+            + _MEMORY_FIRST_INTERPRETER_PROMPT
+        )
 
     # A run that ends in the first start hook skips before_agent; on a thread's
     # first run there is no slot yet and upstream would raise.

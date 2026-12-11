@@ -107,6 +107,7 @@ _MODEL_ENTRIES: list[tuple[str, str, str]] = [
     ("claude-sonnet-5-5", "claude-sonnet-5-5", "anthropic"),
     ("claude-haiku-5-5", "claude-haiku-5-5", "anthropic"),
     # OpenAI
+    ("gpt-6.3-astra", "gpt-6.3-astra", "openai"),
     ("gpt-6.2-sol", "gpt-6.2-sol", "openai"),
     ("gpt-6.2-astra", "gpt-6.2-astra", "openai"),
     ("gpt-6.1-terra", "gpt-6.1-terra", "openai"),
@@ -180,6 +181,7 @@ _MODEL_ENTRIES: list[tuple[str, str, str]] = [
     ("claude-opus-5.5", "anthropic/claude-opus-5.5", "openrouter"),
     ("claude-sonnet-5.5", "anthropic/claude-sonnet-5.5", "openrouter"),
     ("claude-haiku-5.5", "anthropic/claude-haiku-5.5", "openrouter"),
+    ("gpt-6.3-astra", "openai/gpt-6.3-astra", "openrouter"),
     ("gpt-6.2-sol", "openai/gpt-6.2-sol", "openrouter"),
     ("gpt-6.2-astra", "openai/gpt-6.2-astra", "openrouter"),
     ("gpt-6.1-terra", "openai/gpt-6.1-terra", "openrouter"),

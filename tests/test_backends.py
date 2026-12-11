@@ -4395,6 +4395,68 @@ async def test_write_with_an_unpaired_surrogate_leaves_the_file(
     assert disk.read_bytes() == "x\U0001f600y".encode()
 
 
+@pytest.mark.parametrize("route", _AGENT_FILE_ROUTES)
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_grep_tool_honours_ignore_case(
+    route, use_async, tmp_path, workspace, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from deepagents.middleware.filesystem import FilesystemMiddleware
+
+    backend, file_path, _disk = _agent_file_route(
+        route, tmp_path, workspace, monkeypatch
+    )
+    grep = {t.name: t for t in FilesystemMiddleware(backend=backend).tools}["grep"]
+    runtime = SimpleNamespace(tool_call_id="c", state={})
+
+    # Search the file's own folder, so a file under a mounted route is found
+    # only through that route.
+    folder = file_path.rsplit("/", 1)[0] or "/"
+
+    async def found(**args) -> bool:
+        if use_async:
+            out = await grep.coroutine(
+                runtime=runtime, pattern="HELLO", path=folder, **args
+            )
+        else:
+            out = grep.func(runtime=runtime, pattern="HELLO", path=folder, **args)
+        return file_path in str(out.content)
+
+    assert await found(ignore_case=True)
+    assert not await found()
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_skills_root_skill_md_does_not_hide_the_other_skills(
+    use_async, workspace
+):
+    from deepagents.middleware.skills import SkillsMiddleware
+
+    import EvoScientist.EvoScientist as es_mod
+
+    for folder, name in (
+        (workspace.skills_dir / "alpha", "alpha"),
+        (workspace.skills_dir, "stray"),
+    ):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: The {name} skill.\n---\n"
+        )
+    skills = SkillsMiddleware(
+        backend=es_mod._get_default_backend(workspace), sources=["/skills/"]
+    )
+
+    if use_async:
+        loaded = await skills.abefore_agent({}, None, {})
+    else:
+        loaded = skills.before_agent({}, None, {})
+
+    names = {skill["name"] for skill in loaded["skills_metadata"]}
+    assert "alpha" in names
+    assert "stray" not in names
+
+
 def test_memory_worker_excludes_delete_tool():
     from EvoScientist.memory.agents.memory_worker import _MEMORY_WORKER_EXCLUDED_TOOLS
 
