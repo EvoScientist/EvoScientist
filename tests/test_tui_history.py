@@ -61,7 +61,7 @@ async def test_history_shows_tool_calls_with_their_results(monkeypatch, workspac
         await pilot.pause()
         prepare_app(app, workspace, gateway)
 
-        await app._render_history("tid")
+        await app.handle_session_resume("tid")
         await pilot.pause()
 
         tools = _chat(app, ToolCallWidget)
@@ -99,7 +99,7 @@ async def test_history_window_keeps_a_long_turn_with_its_prompt_and_answer(
         await pilot.pause()
         prepare_app(app, workspace, _gateway(messages))
 
-        await app._render_history("tid")
+        await app.handle_session_resume("tid")
         await pilot.pause()
 
         lines = system_lines(app)
@@ -140,7 +140,7 @@ async def test_history_draws_tool_calls_for_its_last_five_turns_only(
         await pilot.pause()
         prepare_app(app, workspace, _gateway(messages))
 
-        await app._render_history("tid")
+        await app.handle_session_resume("tid")
         await pilot.pause()
 
         assert [t.tool_id for t in _chat(app, ToolCallWidget)] == [
@@ -172,7 +172,7 @@ async def test_history_draws_thinking_for_its_last_five_turns_only(
         await pilot.pause()
         prepare_app(app, workspace, _gateway(messages))
 
-        await app._render_history("tid")
+        await app.handle_session_resume("tid")
         await pilot.pause()
 
         assert len(_chat(app, ThinkingWidget)) == drawn * 2
@@ -197,7 +197,7 @@ async def test_history_interrupts_a_call_whose_id_comes_back(monkeypatch, worksp
         await pilot.pause()
         prepare_app(app, workspace, gateway)
 
-        await app._render_history("tid")
+        await app.handle_session_resume("tid")
         await pilot.pause()
 
         assert [t._status for t in _chat(app, ToolCallWidget)] == [
@@ -259,7 +259,7 @@ async def test_history_shows_a_summary_and_maps_closed_calls_to_widget_states(
         await pilot.pause()
         prepare_app(app, workspace, gateway)
 
-        await app._render_history("tid")
+        await app.handle_session_resume("tid")
         await pilot.pause()
 
         assert [w._content for w in _chat(app, SummarizationWidget)] == [
