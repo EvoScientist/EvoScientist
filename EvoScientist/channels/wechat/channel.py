@@ -50,11 +50,7 @@ def _strip_markdown(text: str) -> str:
     text = re.sub(
         r"(?m)^[ \t]*(`{3,})[^`\n]*\n([\s\S]*?)(?:\n[ \t]*)?\1`*[ \t]*\r?$"
         r"|```(?:[^`\n]*\n)?([\s\S]*?)```",
-        lambda m: (
-            m[2]
-            if m[2] is not None
-            else (re.sub(r"\r?\n[ \t]*$", "", m[3]) if "\n" in m[0] else m[3].strip())
-        ),
+        lambda m: m[2] if m[2] is not None else m[3].strip(),
         text,
     )
     # Remove inline code

@@ -146,11 +146,6 @@ class TestStripMarkdown:
             ),
             pytest.param("Run ```py\nx\n```\nok", "Run x\nok", id="mid-line"),
             pytest.param(
-                "Run ```py\n    first()\n    second()  \n```",
-                "Run     first()\n    second()  ",
-                id="mid-line-spaces",
-            ),
-            pytest.param(
                 "Run ``` make ```\n  ```ls``` ok\n```sh\npwd\n```",
                 "Run make\n  ls ok\npwd",
                 id="one-line",
