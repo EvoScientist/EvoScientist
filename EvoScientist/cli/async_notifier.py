@@ -221,6 +221,9 @@ async def read_async_tasks_from_gateway(
 # reservation per run until the queued notice has had a chance to commit.
 _reader_enqueued_task_ids: set[tuple[str, str]] = set()
 
+# A missing checkpoint receipt allows one retry per run in this process.
+_reader_released_task_ids: set[tuple[str, str]] = set()
+
 # (task_id, run_id) pairs with a status read currently in flight, so
 # concurrent reader invocations (idle tick racing a turn-boundary read)
 # cannot both pass the enqueued-set check and double-enqueue the same
@@ -242,11 +245,14 @@ _idle_reader_active_seen: dict[str | None, bool] = {}
 def release_async_notification_reservations(
     notified_async_runs: dict[str, str] | None, thread_id: str | None
 ) -> None:
-    """Let the next reader check the checkpoint for these runs' receipts."""
-    if not notified_async_runs:
+    """Allow the reader to check for a missing receipt once more per run."""
+    newly_released = {
+        (task_id, run_id) for run_id, task_id in (notified_async_runs or {}).items()
+    } - _reader_released_task_ids
+    if not newly_released:
         return
-    for run_id, task_id in notified_async_runs.items():
-        _reader_enqueued_task_ids.discard((task_id, run_id))
+    _reader_released_task_ids.update(newly_released)
+    _reader_enqueued_task_ids.difference_update(newly_released)
     if thread_id is not None:
         _idle_reader_active_seen[thread_id] = True
 

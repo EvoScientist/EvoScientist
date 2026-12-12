@@ -27,6 +27,7 @@ async def test_task_completion_delivered_once_per_run_after_reopening_checkpoint
     def open_agent(saver):
         monkeypatch.setattr(notifier, "_notifications_by_thread", {})
         monkeypatch.setattr(notifier, "_reader_enqueued_task_ids", set())
+        monkeypatch.setattr(notifier, "_reader_released_task_ids", set())
         monkeypatch.setattr(notifier, "_idle_reader_active_seen", {})
         monkeypatch.setattr(notifier, "_idle_reader_last_poll", {})
         middleware = EvoAsyncSubAgentMiddleware(

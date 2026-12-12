@@ -106,6 +106,7 @@ def _fresh_queues(monkeypatch):
     """The channel and notification queues are module-wide."""
     _empty_queues()
     monkeypatch.setattr(async_notifier, "_reader_enqueued_task_ids", set())
+    monkeypatch.setattr(async_notifier, "_reader_released_task_ids", set())
     monkeypatch.setattr(async_notifier, "_idle_reader_active_seen", {})
     monkeypatch.setattr(channel_mod, "_thread_channel_origins", {})
     monkeypatch.setattr(channel_mod, "_channel_requests", {})

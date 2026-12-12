@@ -580,7 +580,7 @@ def test_serve_keeps_notifications_while_the_thread_is_busy(monkeypatch, refused
     drain_notifications()
 
 
-async def test_serve_idle_reader_retries_after_a_failed_notification_stream(
+async def test_serve_idle_reader_retries_a_failed_notification_stream_only_once(
     monkeypatch,
 ):
     import asyncio
@@ -605,7 +605,14 @@ async def test_serve_idle_reader_retries_after_a_failed_notification_stream(
     ]
     assert not async_notifier.has_pending_notifications("tid")
     await poll(gateway, target, "tid", min_interval_s=0)
-    assert [n.run_id for n in drain_notifications("tid")] == ["run-1"]
+    assert async_notifier.has_pending_notifications("tid")
+    await asyncio.to_thread(_serve_drain, gateway)
+    # Serve reads the checkpoint without throttling immediately after a drain.
+    await async_notifier.enqueue_completions_from_state(gateway, target, "tid")
+    assert [req.notified_async_runs for req in gateway.requests] == [
+        {"run-1": "task-1"}
+    ] * 2
+    assert not async_notifier.has_pending_notifications("tid")
 
 
 @pytest.mark.parametrize("record_status", ["running", "untracked", None, "offline"])
@@ -640,6 +647,26 @@ async def test_consumer_carries_only_terminal_process_marks(
         "notified_async_runs": None,
     }
     assert record["status"] == record_status  # No write before the turn.
+
+
+@pytest.mark.parametrize("receipt", [{}, {"run-1": "task-1"}], ids=["unsent", "sent"])
+async def test_consumer_skips_a_notice_another_client_delivered(monkeypatch, receipt):
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    target = GraphTarget()
+    gateway = FakeGraphGateway(
+        state_values=_running_registry(), run_statuses={"run-1": "success"}
+    )
+    await async_notifier.enqueue_completions_from_state(gateway, target, "tid")
+    assert async_notifier.has_pending_notifications("tid")
+    # Another client can commit the receipt while our notice is still queued.
+    gateway.state_values["notified_async_runs"] = receipt
+    runner = AsyncMock()
+    await async_notifier.consume_notifications(
+        runner,
+        lambda: async_notifier.read_async_tasks_from_gateway(gateway, target, "tid"),
+        current_thread_id="tid",
+    )
+    assert runner.await_count == (0 if receipt else 1)
 
 
 @pytest.mark.parametrize("delivery", ["commit", "fail", "checked"])
@@ -913,6 +940,7 @@ def _drain_all(an_mod):
 def _reset_notifier_state(an_mod):
     _drain_all(an_mod)
     an_mod._reader_enqueued_task_ids.clear()
+    an_mod._reader_released_task_ids.clear()
     an_mod._idle_reader_last_poll.clear()
     an_mod._idle_reader_active_seen.clear()
     an_mod._reader_enqueued_process_ids.clear()
