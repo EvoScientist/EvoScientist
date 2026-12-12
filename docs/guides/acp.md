@@ -20,9 +20,12 @@ A session starts in Auto-approve only when `auto_approve` or `auto_mode` is set 
 
 When the editor asks, **Allow for this session** covers later calls of the same tool in that session. It is not offered for deletions and scheduled tasks, and switching the mode withdraws it.
 
+## Questions
+
+When the agent asks you something (`ask_user`), editors that support forms show one: pick a choice, or pick **Other** and type your answer. Declining the form tells the agent you chose not to answer, and it carries on. Editors without forms get the questions as a message that ends the turn; answer them in your next prompt.
+
 ## Current limits
 
-- Questions the agent asks (`ask_user`) end the turn as a message; answer them in your next prompt.
 - The editor's own MCP servers are not connected; the session uses the servers in EvoScientist's `mcp.yaml`.
 - Sessions cannot be listed, reopened or deleted from the editor yet.
 - Images and audio in prompts are not accepted.

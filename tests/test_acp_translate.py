@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from EvoScientist.acp.questions import form_answers
 from EvoScientist.acp.translate import Translator, diff_hunks, host_path
 
 WORK = Path("/work/project")
@@ -97,3 +98,23 @@ def test_usage_is_sent_only_with_a_known_context_size(size, sent):
         {"type": "usage_stats", "input_tokens": 1200, "output_tokens": 30}
     )
     assert [(u.used, u.size) for u in updates] == ([(1200, size)] if sent else [])
+
+
+_CHOICE = {"question": "Pick", "type": "multiple_choice", "choices": [{"value": "A"}]}
+
+
+@pytest.mark.parametrize(
+    ("question", "content", "resume"),
+    [
+        (_CHOICE, {"q1": "A"}, {"answers": ["A"], "status": "answered"}),
+        (
+            _CHOICE,
+            {"q1": "Other", "q1_other": " mine "},
+            {"answers": ["mine"], "status": "answered"},
+        ),
+        (_CHOICE, {"q1": "Other"}, {"status": "cancelled"}),
+        ({**_CHOICE, "required": False}, {}, {"answers": [""], "status": "answered"}),
+    ],
+)
+def test_form_answers_read_other_and_required(question, content, resume):
+    assert form_answers([question], content) == resume

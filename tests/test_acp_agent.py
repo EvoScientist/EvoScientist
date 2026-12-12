@@ -10,8 +10,13 @@ from typing import Any
 import pytest
 from acp import RequestError
 from acp.schema import (
+    AcceptElicitationResponse,
     AllowedOutcome,
+    ClientCapabilities,
+    DeclineElicitationResponse,
     DeniedOutcome,
+    ElicitationCapabilities,
+    ElicitationFormCapabilities,
     EmbeddedResourceContentBlock,
     ImageContentBlock,
     RequestPermissionResponse,
@@ -45,9 +50,10 @@ def _approval(name: str = "execute", args: dict | None = None, n: int = 1) -> di
 class FakeEditor:
     """The client side: records updates, answers permission requests."""
 
-    def __init__(self, *answers: str | None) -> None:
+    def __init__(self, *answers: Any) -> None:
         self.updates: list[Any] = []
         self.asked: list[Any] = []
+        self.forms: list[Any] = []
         self._answers = list(answers)
         self.on_ask: asyncio.Event = asyncio.Event()
 
@@ -68,6 +74,18 @@ class FakeEditor:
             outcome=AllowedOutcome(outcome="selected", option_id=answer)
         )
 
+    async def create_elicitation(self, message: str, mode: Any, **_kw: Any) -> Any:
+        self.forms.append(mode)
+        self.on_ask.set()
+        answer = self._answers.pop(0)
+        if answer == "hold":
+            await asyncio.Event().wait()
+        if answer is None:
+            return DeclineElicitationResponse(action="decline")
+        if isinstance(answer, Exception):
+            raise answer
+        return AcceptElicitationResponse(action="accept", content=answer)
+
     def messages(self) -> str:
         return "".join(
             u.content.text
@@ -86,7 +104,9 @@ def config():
     )
 
 
-async def _session(monkeypatch, tmp_path, config, gateway, editor, **new_kwargs):
+async def _session(
+    monkeypatch, tmp_path, config, gateway, editor, *, forms=False, **new_kwargs
+):
     monkeypatch.setattr(
         "EvoScientist.langgraph_dev.manager.serve_project",
         lambda _config, _folder: SimpleNamespace(served=True, error=None),
@@ -97,6 +117,13 @@ async def _session(monkeypatch, tmp_path, config, gateway, editor, **new_kwargs)
     )
     agent = EvoScientistAgent(config)
     agent.on_connect(editor)
+    if forms:
+        await agent.initialize(
+            protocol_version=1,
+            client_capabilities=ClientCapabilities(
+                elicitation=ElicitationCapabilities(form=ElicitationFormCapabilities())
+            ),
+        )
     response = await agent.new_session(cwd=str(tmp_path), **new_kwargs)
     return agent, response.session_id
 
@@ -325,6 +352,104 @@ async def test_questions_end_the_turn_as_a_message(monkeypatch, tmp_path, config
         for m in values["messages"]
     ]
     assert [close_result(text)[1] for text in written] == ["unanswered"]
+
+
+_FORM_QUESTION = {
+    "type": "ask_user",
+    "interrupt_id": "q-1",
+    "tool_call_id": "ask-1",
+    "questions": [
+        {"question": "Your name?", "type": "text"},
+        {
+            "question": "Which dataset?",
+            "type": "multiple_choice",
+            "choices": [{"value": "A"}, {"value": "B"}],
+        },
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    ("answer", "resume"),
+    [
+        (
+            {"q1": "Ada", "q2": "Other", "q2_other": "C"},
+            {"answers": ["Ada", "C"], "status": "answered"},
+        ),
+        (None, {"status": "cancelled"}),
+    ],
+)
+async def test_questions_in_a_form_resume_the_agent(
+    monkeypatch, tmp_path, config, answer, resume
+):
+    """A submitted form answers the questions; a declined one resumes as
+    cancelled. Either way the agent carries on."""
+    gateway = FakeGraphGateway(stream=scripted_stream([[_FORM_QUESTION, DONE], [DONE]]))
+    editor = FakeEditor(answer)
+    agent, sid = await _session(
+        monkeypatch, tmp_path, config, gateway, editor, forms=True
+    )
+
+    response = await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    assert response.stop_reason == "end_turn"
+    form = editor.forms[0]
+    assert form.tool_call_id == "ask-1"
+    assert form.requested_schema.properties["q2"].enum == ["A", "B", "Other"]
+    assert form.requested_schema.required == ["q1", "q2"]
+    assert gateway.requests[1].message.resume == {"q-1": resume}
+
+
+async def test_refused_form_falls_back_to_a_message(monkeypatch, tmp_path, config):
+    agent_state = parked_agent(name="ask_user")
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[_FORM_QUESTION, DONE]]), checkpoint=agent_state
+    )
+    editor = FakeEditor(RequestError(-32601, "Method not found"))
+    agent, sid = await _session(
+        monkeypatch, tmp_path, config, gateway, editor, forms=True
+    )
+
+    response = await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    assert response.stop_reason == "end_turn"
+    assert "Which dataset?" in editor.messages()
+    assert len(gateway.requests) == 1
+
+
+async def test_subagent_form_is_shown_on_its_task_call(monkeypatch, tmp_path, config):
+    start = {"type": "subagent_start", "instance_id": "i1", "tool_call_id": "task-1"}
+    question = {**_FORM_QUESTION, "tool_call_id": "inner-ask", "instance_id": "i1"}
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[start, question, DONE], [DONE]])
+    )
+    editor = FakeEditor({"q1": "Ada", "q2": "A"})
+    agent, sid = await _session(
+        monkeypatch, tmp_path, config, gateway, editor, forms=True
+    )
+
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    assert editor.forms[0].tool_call_id == "task-1"
+
+
+async def test_cancel_while_a_form_is_open_stops_the_thread(
+    monkeypatch, tmp_path, config
+):
+    gateway = FakeGraphGateway(stream=scripted_stream([[_FORM_QUESTION, DONE]]))
+    editor = FakeEditor("hold")
+    agent, sid = await _session(
+        monkeypatch, tmp_path, config, gateway, editor, forms=True
+    )
+
+    turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
+    await asyncio.wait_for(editor.on_ask.wait(), 5)
+    await agent.cancel(session_id=sid)
+    response = await asyncio.wait_for(turn, 5)
+
+    assert response.stop_reason == "cancelled"
+    assert len(gateway.requests) == 1
+    assert gateway.cancelled == [sid]
 
 
 async def test_cancel_while_running_stops_the_thread(monkeypatch, tmp_path, config):

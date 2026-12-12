@@ -149,6 +149,8 @@ class EvoScientistAgent:
         self._server: asyncio.Task | None = None
         self._gateway: Any = None
         self._register_lock = asyncio.Lock()
+        # Whether the editor shows forms (``elicitation.form``).
+        self._forms = False
 
     def on_connect(self, conn: Client) -> None:
         self._conn = conn
@@ -211,6 +213,8 @@ class EvoScientistAgent:
     ) -> InitializeResponse:
         from importlib.metadata import version
 
+        elicitation = getattr(client_capabilities, "elicitation", None)
+        self._forms = getattr(elicitation, "form", None) is not None
         return InitializeResponse(
             protocol_version=PROTOCOL_VERSION,
             agent_capabilities=AgentCapabilities(
@@ -464,12 +468,26 @@ class EvoScientistAgent:
             if not pauses:
                 return "end_turn"
             questions = [e for e in pauses.values() if e.get("type") == "ask_user"]
-            if questions:
+            if questions and not self._forms:
                 await self._end_at_questions(session, questions)
                 return "end_turn"
             answers: dict[str, Any] = {}
-            session.phase = "permission"
             for interrupt_id, event in pauses.items():
+                if event.get("type") == "ask_user":
+                    session.phase = "question"
+                    try:
+                        answers[interrupt_id] = await self._ask_form(
+                            session, translator, event
+                        )
+                    except RequestError:
+                        # The editor advertised forms but refused one: ask
+                        # in messages from now on.
+                        logger.warning("The editor refused a form", exc_info=True)
+                        self._forms = False
+                        await self._end_at_questions(session, questions)
+                        return "end_turn"
+                    continue
+                session.phase = "permission"
                 decisions = await self._decide(session, translator, event)
                 if decisions is None:
                     declined = [i for i in pauses if i not in answers]
@@ -479,6 +497,35 @@ class EvoScientistAgent:
                 await self._close_declined(session, list(pauses))
                 return "end_turn"
             run_input = build_combined_resume(answers)
+
+    async def _ask_form(
+        self, session: _Session, translator: Translator, event: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Ask an ``ask_user`` pause's questions as one form; a declined or
+        dismissed form resumes as cancelled, and the agent carries on."""
+        from acp.schema import AcceptElicitationResponse, ElicitationFormSessionMode
+
+        from .questions import CANCELLED, form_answers, form_schema
+
+        assert self._conn is not None
+        questions = [q for q in event.get("questions") or [] if isinstance(q, Mapping)]
+        count = len(questions)
+        response = await self._conn.create_elicitation(
+            message="EvoScientist has a question"
+            if count == 1
+            else f"EvoScientist has {count} questions",
+            mode=ElicitationFormSessionMode(
+                session_id=session.session_id,
+                # A sub-agent's call is shown on its ``task``, as approvals are.
+                tool_call_id=translator.task_call_for(event.get("instance_id"))
+                or event.get("tool_call_id")
+                or None,
+                requested_schema=form_schema(questions),
+            ),
+        )
+        if isinstance(response, AcceptElicitationResponse):
+            return form_answers(questions, response.content)
+        return dict(CANCELLED)
 
     async def _end_at_questions(
         self, session: _Session, questions: list[Mapping[str, Any]]
