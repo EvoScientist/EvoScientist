@@ -36,10 +36,11 @@ from EvoScientist.cli.channel import (
 from EvoScientist.commands import manager as cmd_manager
 from EvoScientist.commands.base import CommandContext
 from EvoScientist.config import EvoScientistConfig
+from EvoScientist.gateway import GraphTarget
 from EvoScientist.paths import SessionDirs
 from EvoScientist.stream import display as display_mod
 from tests.fakes.common import BusLoopThread, FakeGraphGateway, FakeThreadStore
-from tests.fakes.tui import NoHistory, capture_app, submit
+from tests.fakes.tui import NoHistory, capture_app, prepare_app, submit
 
 NOTICE = "notice"
 
@@ -103,6 +104,9 @@ def _empty_queues() -> None:
 def _fresh_queues(monkeypatch):
     """The channel and notification queues are module-wide."""
     _empty_queues()
+    monkeypatch.setattr(async_notifier, "_reader_enqueued_task_ids", set())
+    monkeypatch.setattr(async_notifier, "_reader_released_task_ids", set())
+    monkeypatch.setattr(async_notifier, "_idle_reader_active_seen", {})
     monkeypatch.setattr(channel_mod, "_thread_channel_origins", {})
     monkeypatch.setattr(channel_mod, "_channel_requests", {})
     monkeypatch.setattr(channel_mod, "_session_requests", {})
@@ -153,6 +157,16 @@ def _notification(app, task_id: str) -> None:
             received_at="2026-10-18T00:00:00Z",
             origin_cli_thread_id=app._conversation_tid,
         )
+    )
+
+
+async def _discover_completed_run(app, gateway):
+    gateway.state_values["async_tasks"] = {
+        "task-1": {"status": "running", "run_id": "run-1", "agent_name": "worker"}
+    }
+    gateway.run_statuses["run-1"] = "success"
+    await async_notifier.enqueue_completions_from_state(
+        gateway, GraphTarget(), app._conversation_tid
     )
 
 
@@ -755,7 +769,7 @@ async def test_ctrl_c_before_notifier_request_requeues_the_batch(
             _wire(app, workspace, runs)
             app._await_agent_ready = AsyncMock(side_effect=load_agent)
             tid = app._conversation_tid
-            _notification(app, "task-1")
+            await _discover_completed_run(app, runs.gateway)
             app._poll_channel_queue()
             await _until(lambda: not has_pending_notifications(tid))
             app.call_later(app.action_request_quit)
@@ -764,14 +778,61 @@ async def test_ctrl_c_before_notifier_request_requeues_the_batch(
             assert runs.started == []
             await _until(lambda: has_pending_notifications(tid))
 
+            # A reader racing the requeued batch must not add the same run twice.
+            await async_notifier.enqueue_completions_from_state(
+                runs.gateway, GraphTarget(), tid
+            )
             ready.set()
             await _poll_until(app, lambda: runs.started == [NOTICE])
+            [request] = runs.gateway.requests
+            assert request.message.count('"task_id": "task-1"') == 1
+            runs.gateway.state_values["notified_async_runs"] = (
+                request.notified_async_runs
+            )
             runs.finish_all()
             await _poll_until(app, lambda: _idle(app, runs))
             assert runs.started == [NOTICE]
         finally:
             ready.set()
             runs.finish_all()
+
+
+@pytest.mark.parametrize("committed_before_error", [False, True])
+async def test_failed_notifier_stream_retries_only_uncommitted_input(
+    monkeypatch, workspace, committed_before_error
+):
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    committed = []
+
+    async def stream(request):
+        # The async iterator starts after the TUI has marked the request sent.
+        first = len(gateway.requests) == 1
+        if committed_before_error or not first:
+            gateway.state_values["notified_async_runs"] = request.notified_async_runs
+            committed.append(request)
+        if first:
+            raise ConnectionError("gateway restarting")
+        yield {"type": "done", "response": "ok"}
+
+    gateway = FakeGraphGateway(stream=stream)
+    app = await _app(monkeypatch, workspace)
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        prepare_app(app, workspace, gateway)
+        tid = app._conversation_tid
+        await _discover_completed_run(app, gateway)
+        # One delivery attempt, one opportunity to retry, and one poll after commit.
+        for _ in range(3):
+            await async_notifier.enqueue_completions_from_state_throttled(
+                gateway, GraphTarget(), tid, min_interval_s=0
+            )
+            if has_pending_notifications(tid):
+                await app._consume_notifications_tui()
+                await app._run_task
+        assert len(gateway.requests) == (1 if committed_before_error else 2)
+        [delivered] = committed
+        assert delivered.notified_async_runs == {"run-1": "task-1"}
+        assert delivered.message.count('"task_id": "task-1"') == 1
 
 
 async def test_ctrl_c_before_notifier_request_survives_input_typed_since(

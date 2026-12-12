@@ -49,6 +49,7 @@ class StreamingTUIBackend(Protocol):
         approve_all_at_start: bool = False,
         goal_request: dict[str, Any] | None = None,
         bg_processes: dict[str, dict] | None = None,
+        notified_async_runs: dict[str, str] | None = None,
     ) -> str:
         """Run streaming and return final response text."""
 
@@ -89,6 +90,7 @@ class RichStreamingBackend:
         approve_all_at_start: bool = False,
         goal_request: dict[str, Any] | None = None,
         bg_processes: dict[str, dict] | None = None,
+        notified_async_runs: dict[str, str] | None = None,
     ) -> str:
         return _run_streaming(
             agent=agent,
@@ -118,4 +120,5 @@ class RichStreamingBackend:
             approve_all_at_start=approve_all_at_start,
             goal_request=goal_request,
             bg_processes=bg_processes,
+            notified_async_runs=notified_async_runs,
         )

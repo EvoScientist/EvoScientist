@@ -2127,7 +2127,11 @@ def _serve_drain_notifications(
     from .tui_runtime import run_streaming
 
     def _run_notification_message(
-        text: str, notifs: list, *, bg_processes: dict[str, dict] | None = None
+        text: str,
+        notifs: list,
+        *,
+        bg_processes: dict[str, dict] | None = None,
+        notified_async_runs: dict[str, str] | None = None,
     ) -> None:
         """Synchronous wrapper: run the agent on the synthetic notification text."""
         from EvoScientist.cli.async_notifier import (
@@ -2164,6 +2168,7 @@ def _serve_drain_notifications(
                 agent=runtime_state.agent,
                 message=text,
                 bg_processes=bg_processes,
+                notified_async_runs=notified_async_runs,
                 thread_id=tid,
                 show_thinking=show_thinking,
                 interactive=True,
@@ -2176,9 +2181,6 @@ def _serve_drain_notifications(
             # The thread turned busy after the check.
             requeue()
             return
-        except Exception as exc:
-            _serve_logger.warning("Notification agent turn failed: %s", exc)
-            return
         if publish_to_channel_origin(tid, response or ""):
             # Mirror a normal channel turn's closing "Replied to" line so the
             # forwarded notification reads as terminated in the serve log.
@@ -2190,10 +2192,18 @@ def _serve_drain_notifications(
                 )
 
     async def _run_notification_message_async(
-        text: str, notifs: list, *, bg_processes: dict[str, dict] | None = None
+        text: str,
+        notifs: list,
+        *,
+        bg_processes: dict[str, dict] | None = None,
+        notified_async_runs: dict[str, str] | None = None,
     ) -> None:
         await _aio.to_thread(
-            _run_notification_message, text, notifs, bg_processes=bg_processes
+            _run_notification_message,
+            text,
+            notifs,
+            bg_processes=bg_processes,
+            notified_async_runs=notified_async_runs,
         )
 
     async def _read_async_tasks() -> async_notifier.AsyncTasksState:

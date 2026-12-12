@@ -42,6 +42,8 @@ gets polled and reported as a spurious ``interrupted``.
 
 class AsyncTaskState(TypedDict, total=False):
     status: str
+    # Read-side view of the checkpoint receipt for this record's current run.
+    completion_notified: bool
     last_checked_at: str
     last_updated_at: str
     # Registry fields carried by the deepagents ``async_tasks`` channel; the
@@ -79,6 +81,7 @@ class AsyncTaskNotification:
     # ``untracked`` one the agent can only check from its shell.
     pid: int | None = None
     started_at: str | None = None
+    run_id: str | None = None
 
 
 # Per-thread routing: notifications with ``origin_cli_thread_id`` land in
@@ -180,7 +183,7 @@ async def read_async_tasks_from_gateway(
     target: GraphTarget,
     thread_id: str,
 ) -> AsyncTasksState | None:
-    """Read ``async_tasks`` state through the active graph gateway.
+    """Read task records and flag current runs already notified in this thread.
 
     Returns ``None`` when the read fails, so callers can distinguish a
     transient failure from a genuinely empty registry (``{}``). Display-side
@@ -195,7 +198,16 @@ async def read_async_tasks_from_gateway(
     except Exception:
         return None
     values = values or {}
-    return values.get("async_tasks", {})
+    tasks = values.get("async_tasks", {})
+    notified = values.get("notified_async_runs", {})
+    if not tasks or not notified:
+        return tasks
+    return {
+        task_id: {**task, "completion_notified": True}
+        if notified.get(task.get("run_id")) == task_id
+        else task
+        for task_id, task in tasks.items()
+    }
 
 
 # (task_id, run_id) pairs the reader has already enqueued a completion for.
@@ -206,10 +218,11 @@ async def read_async_tasks_from_gateway(
 # the same ``task_id`` (the revision re-dispatches with
 # ``multitask_strategy="interrupt"``), and the revision's completion must
 # surface even when the original run's completion already notified — one
-# enqueue per run, so poll re-enqueue noise stays deduped while a revision
-# still notifies exactly once. Combined with the terminal-in-state skip
-# below, one completion yields exactly one enqueue.
+# reservation per run until the queued notice has had a chance to commit.
 _reader_enqueued_task_ids: set[tuple[str, str]] = set()
+
+# A missing checkpoint receipt allows one retry per run in this process.
+_reader_released_task_ids: set[tuple[str, str]] = set()
 
 # (task_id, run_id) pairs with a status read currently in flight, so
 # concurrent reader invocations (idle tick racing a turn-boundary read)
@@ -227,6 +240,21 @@ _reader_in_flight: set[tuple[str, str]] = set()
 IDLE_READER_MIN_INTERVAL_SECONDS: Final = 3.0
 _idle_reader_last_poll: dict[str | None, float] = {}
 _idle_reader_active_seen: dict[str | None, bool] = {}
+
+
+def release_async_notification_reservations(
+    notified_async_runs: dict[str, str] | None, thread_id: str | None
+) -> None:
+    """Allow the reader to check for a missing receipt once more per run."""
+    newly_released = {
+        (task_id, run_id) for run_id, task_id in (notified_async_runs or {}).items()
+    } - _reader_released_task_ids
+    if not newly_released:
+        return
+    _reader_released_task_ids.update(newly_released)
+    _reader_enqueued_task_ids.difference_update(newly_released)
+    if thread_id is not None:
+        _idle_reader_active_seen[thread_id] = True
 
 
 async def _run_was_rotated(
@@ -288,9 +316,8 @@ async def enqueue_completions_from_state(
         return 1
     still_active = 0
     for task_id, task in registry.items():
-        if task.get("status") in TERMINAL_STATUSES:
-            # Already terminal in state → the agent saw it via a check-tool
-            # writeback; nothing for the reader to surface.
+        if task.get("completion_notified") or task.get("status") in TERMINAL_STATUSES:
+            # Either the notice was delivered or a check tool saw the result.
             continue
         run_id = task.get("run_id")
         if not run_id:
@@ -330,6 +357,7 @@ async def enqueue_completions_from_state(
                     received_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     prompt=str(task.get("description", "")),
                     origin_cli_thread_id=thread_id,
+                    run_id=run_id,
                 )
             )
             _reader_enqueued_task_ids.add(run_key)
@@ -392,7 +420,7 @@ async def enqueue_completions_from_state_throttled(
 # Process ids the bg-process reader has already surfaced an exit for. The mirrored
 # ``bg_processes[*].status`` goes terminal when a tool observes the exit or a
 # notification turn records it. This set keeps one enqueue per CLI process,
-# whether or not that turn completes, mirroring ``_reader_enqueued_task_ids``.
+# whether or not that turn completes.
 _reader_enqueued_process_ids: set[str] = set()
 # Process ids a reader invocation is currently awaiting a status for. The
 # idle tick and a turn-boundary read can interleave at the status await;
@@ -706,7 +734,7 @@ def dedup_notifications(
 ) -> list[AsyncTaskNotification]:
     """Filter notifications the thread already records as seen.
 
-    Async tasks require a terminal status checked at or after the task's last update.
+    Async tasks can already have a delivery receipt or a recorded status check.
     Background processes use a terminal thread record or a local observation.
     An ``untracked`` mark alone does not suppress a notice: the reader stores
     that mark before enqueueing its first delivery.
@@ -730,6 +758,11 @@ def dedup_notifications(
             survivors.append(n)
             continue
         task = async_tasks.get(n.task_id)
+        if n.run_id and task and task.get("run_id"):
+            # The queued completion may have already been delivered or the
+            # task may have been revised while the notification waited.
+            if task["run_id"] != n.run_id or task.get("completion_notified"):
+                continue
         if (
             task
             and task.get("status") in TERMINAL_STATUSES
@@ -868,6 +901,7 @@ class RunMessage(Protocol):
         notifs: list[AsyncTaskNotification],
         *,
         bg_processes: dict[str, dict] | None = None,
+        notified_async_runs: dict[str, str] | None = None,
     ) -> Awaitable[None]: ...
 
 
@@ -938,4 +972,16 @@ async def consume_notifications(
         and bg_processes is not None
         and n.task_id in bg_processes
     }
-    await run_message(text, survivors, bg_processes=marks or None)
+    notified = {
+        n.run_id: n.task_id for n in survivors if n.kind == "agent" and n.run_id
+    }
+    try:
+        await run_message(
+            text,
+            survivors,
+            bg_processes=marks or None,
+            notified_async_runs=notified or None,
+        )
+    except (Exception, asyncio.CancelledError):
+        release_async_notification_reservations(notified, current_thread_id)
+        raise

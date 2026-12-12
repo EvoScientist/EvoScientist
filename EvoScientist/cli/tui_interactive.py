@@ -71,6 +71,7 @@ from .async_notifier import (
     has_pending_notifications,
     read_async_tasks_from_gateway,
     read_bg_processes_from_gateway,
+    release_async_notification_reservations,
 )
 from .channel import (
     ChannelMessage,
@@ -1430,6 +1431,7 @@ def run_textual_interactive(
             *,
             target_thread_id: str | None = None,
             bg_processes: dict[str, dict] | None = None,
+            notified_async_runs: dict[str, str] | None = None,
         ) -> None:
             """Run a synthetic user turn for the batched async-task notification.
 
@@ -1496,6 +1498,7 @@ def run_textual_interactive(
                     on_request_sent=mark_sent,
                     on_request_refused=mark_refused,
                     bg_processes=bg_processes,
+                    notified_async_runs=notified_async_runs,
                 )
                 # Read here, not in the done-callback: a turn started from the
                 # queue clears the stop flag before that callback runs.
@@ -1517,12 +1520,17 @@ def run_textual_interactive(
             # Taken in this step, so the next poll tick does not re-enter.
             self._own_app(_run_and_publish())
 
-            def requeue_if_unsent(task: asyncio.Future) -> None:
+            def finish_notification_turn(task: asyncio.Future) -> None:
                 if refused or (not sent and (task.cancelled() or stopped)):
                     for notification in notifs:
                         enqueue_task_notification(notification)
+                else:
+                    # Starting the stream does not guarantee the input committed.
+                    release_async_notification_reservations(
+                        notified_async_runs, effective_tid
+                    )
 
-            self._run_task.add_done_callback(requeue_if_unsent)
+            self._run_task.add_done_callback(finish_notification_turn)
 
         async def _read_async_tasks_tui(self, target_thread_id: str) -> AsyncTasksState:
             """Read async_tasks from agent state for dedup, against a frozen tid.
@@ -1531,14 +1539,11 @@ def run_textual_interactive(
             the start of the consume call so a mid-consume thread switch cannot
             make us read the wrong thread's state.
             """
-            agent = self._agent_loader.agent
-            if agent is None:
-                return {}
             try:
                 registry = await read_async_tasks_from_gateway(
                     self._graph_gateway(),
                     GraphTarget(
-                        local_graph=agent,
+                        local_graph=self._agent_loader.agent,
                         **self._dirs.metadata(),
                     ),
                     target_thread_id,
@@ -1816,6 +1821,7 @@ def run_textual_interactive(
             approve_all_at_start: bool = False,
             goal_request: dict[str, Any] | None = None,
             bg_processes: dict[str, dict] | None = None,
+            notified_async_runs: dict[str, str] | None = None,
             on_request_sent: Callable[[], None] | None = None,
             on_request_refused: Callable[[], None] | None = None,
         ) -> str:
@@ -2301,6 +2307,7 @@ def run_textual_interactive(
                                 # resume ignores it.
                                 goal_request=goal_request,
                                 bg_processes=bg_processes,
+                                notified_async_runs=notified_async_runs,
                             )
                         ),
                         cancel_scope,
@@ -3379,6 +3386,7 @@ def run_textual_interactive(
             rubric_mode: str | None = "thread",
             goal_request: dict[str, Any] | None = None,
             bg_processes: dict[str, dict] | None = None,
+            notified_async_runs: dict[str, str] | None = None,
             on_request_sent: Callable[[], None] | None = None,
             on_request_refused: Callable[[], None] | None = None,
         ) -> str:
@@ -3453,6 +3461,7 @@ def run_textual_interactive(
                     rubric_mode=rubric_mode,
                     goal_request=goal_request,
                     bg_processes=bg_processes,
+                    notified_async_runs=notified_async_runs,
                     on_request_sent=on_request_sent,
                     on_request_refused=on_request_refused,
                 )
