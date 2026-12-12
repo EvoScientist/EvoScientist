@@ -999,3 +999,46 @@ async def test_requests_naming_a_child_session_are_refused(
             await call
         assert caught.value.code == -32602
     await agent.cancel(session_id=child)  # a notification: ignored
+
+
+@pytest.mark.parametrize("idle", [True, False])
+async def test_sign_in_restarts_an_out_of_date_server_only_when_idle(
+    monkeypatch, tmp_path, idle
+):
+    import EvoScientist.acp.agent as agent_mod
+    from EvoScientist.langgraph_dev.manager import CONFIG_DRIFT_MESSAGE
+
+    configured = EvoScientistConfig(
+        provider="anthropic", model="claude-sonnet-4-5", anthropic_api_key="sk-test"
+    )
+    monkeypatch.setattr(agent_mod, "current_config", lambda: configured)
+    starts: list[bool] = []
+
+    def serve(_config, folder):
+        # The first start finds the server another run left with old settings.
+        drift = folder is None and not starts
+        if folder is None:
+            starts.append(drift)
+        return SimpleNamespace(served=True, error=None, drift=drift)
+
+    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
+    monkeypatch.setattr(agent_mod, "_stop_idle_server", lambda: idle)
+    gateway = FakeGraphGateway(stream=scripted_stream([[DONE]]))
+    monkeypatch.setattr(
+        "EvoScientist.gateway.runtime.create_runtime_gateways",
+        lambda **_kw: SimpleNamespace(graph_gateway=gateway),
+    )
+    unconfigured = EvoScientistConfig(
+        provider="openrouter", model="x", openrouter_api_key=""
+    )
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    editor = FakeEditor()
+    agent = EvoScientistAgent(unconfigured)
+    agent.on_connect(editor)
+
+    await agent.authenticate(method_id="evoscientist-onboard")
+    sid = (await agent.new_session(cwd=str(tmp_path))).session_id
+    await agent.prompt(session_id=sid, prompt=_text("hi"))
+
+    assert len(starts) == (2 if idle else 1)
+    assert (CONFIG_DRIFT_MESSAGE in editor.messages()) is not idle
