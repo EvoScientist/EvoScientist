@@ -54,16 +54,20 @@ class FakeEditor:
         self.updates: list[Any] = []
         self.asked: list[Any] = []
         self.forms: list[Any] = []
+        self.sent: list[tuple[str, Any]] = []
         self._answers = list(answers)
         self.on_ask: asyncio.Event = asyncio.Event()
 
     async def session_update(self, session_id: str, update: Any, **_kw: Any) -> None:
         self.updates.append(update)
+        self.sent.append((session_id, update))
 
     async def request_permission(
         self, session_id: str, tool_call: Any, options: list[Any], **_kw: Any
     ) -> RequestPermissionResponse:
-        self.asked.append(SimpleNamespace(tool_call=tool_call, options=options))
+        self.asked.append(
+            SimpleNamespace(session_id=session_id, tool_call=tool_call, options=options)
+        )
         self.on_ask.set()
         answer = self._answers.pop(0)
         if answer == "hold":
@@ -105,7 +109,15 @@ def config():
 
 
 async def _session(
-    monkeypatch, tmp_path, config, gateway, editor, *, forms=False, **new_kwargs
+    monkeypatch,
+    tmp_path,
+    config,
+    gateway,
+    editor,
+    *,
+    forms=False,
+    subagents=False,
+    **new_kwargs,
 ):
     monkeypatch.setattr(
         "EvoScientist.langgraph_dev.manager.serve_project",
@@ -117,11 +129,16 @@ async def _session(
     )
     agent = EvoScientistAgent(config)
     agent.on_connect(editor)
-    if forms:
+    if forms or subagents:
+        from acp.schema import SubagentCapabilities
+
         await agent.initialize(
             protocol_version=1,
             client_capabilities=ClientCapabilities(
                 elicitation=ElicitationCapabilities(form=ElicitationFormCapabilities())
+                if forms
+                else None,
+                subagents=SubagentCapabilities() if subagents else None,
             ),
         )
     response = await agent.new_session(cwd=str(tmp_path), **new_kwargs)
@@ -849,3 +866,136 @@ def test_acp_onboard_runs_the_wizard_and_exits(monkeypatch, saved, code):
 
     assert ran == [True]
     assert result.exit_code == code
+
+
+# --- sub-agents as child sessions --------------------------------------------
+
+_START = {
+    "type": "subagent_start",
+    "name": "research",
+    "description": "Find three papers",
+    "instance_id": "i1",
+    "tool_call_id": "task-1",
+}
+
+
+def _child_states(editor, sid):
+    return [
+        (u.session_id, u.state.state)
+        for to, u in editor.sent
+        if to == sid and u.session_update == "subagent_update"
+    ]
+
+
+async def test_subagent_work_goes_to_its_child_session(monkeypatch, tmp_path, config):
+    script = [
+        [
+            {"type": "tool_call", "name": "task", "args": {}, "id": "task-1"},
+            _START,
+            {
+                "type": "subagent_text",
+                "subagent": "research",
+                "content": "looking",
+                "instance_id": "i1",
+            },
+            {
+                "type": "subagent_tool_call",
+                "subagent": "research",
+                "name": "execute",
+                "args": {"command": "ls"},
+                "id": "in-1",
+                "instance_id": "i1",
+            },
+            {
+                "type": "subagent_tool_result",
+                "subagent": "research",
+                "name": "execute",
+                "content": "a b",
+                "success": True,
+                "id": "in-1",
+                "instance_id": "i1",
+            },
+            {"type": "subagent_end", "name": "research", "instance_id": "i1"},
+            DONE,
+        ]
+    ]
+    gateway = FakeGraphGateway(stream=scripted_stream(script))
+    editor = FakeEditor()
+    agent, sid = await _session(
+        monkeypatch, tmp_path, config, gateway, editor, subagents=True
+    )
+
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    child = f"{sid}/i1"
+    announce = next(u for to, u in editor.sent if u.session_update == "subagent_update")
+    assert (announce.session_id, announce.title, announce.description) == (
+        child,
+        "research",
+        "Find three papers",
+    )
+    assert [u.session_update for to, u in editor.sent if to == child] == [
+        "session_message",
+        "agent_message_chunk",
+        "tool_call",
+        "tool_call_update",
+    ]
+    assert _child_states(editor, sid) == [(child, "running"), (child, "idle")]
+    # The parent's ``task`` card no longer carries the sub-agent's calls.
+    assert not [u for to, u in editor.sent if to == sid and getattr(u, "content", None)]
+
+
+async def test_subagent_approval_is_asked_in_its_child_session(
+    monkeypatch, tmp_path, config
+):
+    no_config_rule(monkeypatch)
+    approval = {**_approval(), "instance_id": "i1", "subagent": "research"}
+    paused_end = {
+        "type": "subagent_end",
+        "name": "research",
+        "instance_id": "i1",
+        "paused": True,
+    }
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[_START, approval, paused_end, DONE]]),
+        checkpoint=parked_agent(),
+    )
+    editor = FakeEditor("reject")
+    agent, sid = await _session(
+        monkeypatch, tmp_path, config, gateway, editor, subagents=True
+    )
+
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    child = f"{sid}/i1"
+    asked = editor.asked[0]
+    assert (asked.session_id, asked.tool_call.tool_call_id) == (child, "call-1")
+    assert _child_states(editor, sid) == [
+        (child, "running"),
+        (child, "requires_action"),  # paused at the approval
+        (child, "requires_action"),  # while the editor asks
+        (child, "running"),
+        (child, "idle"),  # the turn ended
+    ]
+
+
+async def test_requests_naming_a_child_session_are_refused(
+    monkeypatch, tmp_path, config
+):
+    gateway = FakeGraphGateway(stream=scripted_stream([[_START, DONE]]))
+    agent, sid = await _session(
+        monkeypatch, tmp_path, config, gateway, FakeEditor(), subagents=True
+    )
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    child = f"{sid}/i1"
+    for call in (
+        agent.close_session(session_id=child),
+        agent.delete_session(session_id=child),
+        agent.load_session(cwd=str(tmp_path), session_id=child),
+        agent.prompt(session_id=child, prompt=_text("hi")),
+    ):
+        with pytest.raises(RequestError) as caught:
+            await call
+        assert caught.value.code == -32602
+    await agent.cancel(session_id=child)  # a notification: ignored

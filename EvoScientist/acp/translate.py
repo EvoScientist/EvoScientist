@@ -26,6 +26,8 @@ from acp.schema import (
     ToolCallStart,
     UsageUpdate,
 )
+from acp.schema import SessionUpdateSessionMessage as SessionMessage
+from acp.schema import SessionUpdateSubagentUpdate as SubagentUpdate
 
 SessionUpdate = (
     AgentMessageChunk
@@ -368,3 +370,120 @@ class Translator:
                 session_update="usage_update", used=used, size=self.context_size
             )
         ]
+
+
+class ChildSessions:
+    """Sub-agents as child sessions, for editors that show them.
+
+    Each sub-agent instance is one child session, announced on the parent
+    with ``subagent_update``; its text, tool calls and file changes go to the
+    child with its own :class:`Translator`. A paused sub-agent's child stays
+    open, and the same instance resuming continues it.
+    """
+
+    def __init__(self, parent_id: str, work_dir: Path) -> None:
+        self.parent_id = parent_id
+        self.work_dir = work_dir
+        self._ids: dict[str, str] = {}
+        self._translators: dict[str, Translator] = {}
+        # Children announced and not yet idle.
+        self._open: set[str] = set()
+
+    @property
+    def ids(self) -> frozenset[str]:
+        return frozenset(self._ids.values())
+
+    def child_for(self, instance_id: Any) -> str | None:
+        return self._ids.get(str(instance_id or ""))
+
+    def handles(self, event: Mapping[str, Any]) -> bool:
+        kind = str(event.get("type") or "")
+        return kind.startswith("subagent_") or (
+            kind == "file_change" and bool(event.get("instance_id"))
+        )
+
+    def state(self, child_id: str, state: Any) -> tuple[str, SubagentUpdate]:
+        """A child's new state, sent on the parent."""
+        return self.parent_id, SubagentUpdate(
+            session_update="subagent_update", session_id=child_id, state=state
+        )
+
+    def translate(self, event: Mapping[str, Any]) -> list[tuple[str, Any]]:
+        """``(session id, update)`` pairs for a sub-agent event."""
+        kind = event.get("type")
+        if kind == "subagent_start":
+            return self._start(event)
+        child_id = self.child_for(event.get("instance_id"))
+        if child_id is None:
+            return []
+        translator = self._translators[child_id]
+        if kind == "subagent_end":
+            if event.get("paused"):
+                return [self.state(child_id, {"state": "requires_action"})]
+            self._open.discard(child_id)
+            return [(child_id, update) for update in translator.close_open_calls()] + [
+                self.state(child_id, {"state": "idle", "stop_reason": "end_turn"})
+            ]
+        plain = {
+            "subagent_text": "text",
+            "subagent_tool_call": "tool_call",
+            "subagent_tool_result": "tool_result",
+            "file_change": "file_change",
+        }.get(str(kind))
+        if plain is None:
+            return []
+        inner = {k: v for k, v in event.items() if k not in ("instance_id", "subagent")}
+        return [(child_id, u) for u in translator.translate({**inner, "type": plain})]
+
+    def _start(self, event: Mapping[str, Any]) -> list[tuple[str, Any]]:
+        instance_id = str(event.get("instance_id") or "")
+        if not instance_id:
+            return []
+        child_id = self._ids.get(instance_id)
+        if child_id is not None:
+            self._open.add(child_id)
+            return [self.state(child_id, {"state": "running"})]
+        child_id = f"{self.parent_id}/{instance_id}"
+        self._ids[instance_id] = child_id
+        self._translators[child_id] = Translator(self.work_dir)
+        self._open.add(child_id)
+        description = str(event.get("description") or "")
+        updates: list[tuple[str, Any]] = [
+            (
+                self.parent_id,
+                SubagentUpdate(
+                    session_update="subagent_update",
+                    session_id=child_id,
+                    title=str(event.get("name") or "sub-agent"),
+                    description=description or None,
+                    cwd=str(self.work_dir),
+                    state={"state": "running"},
+                ),
+            )
+        ]
+        if description:
+            updates.append(
+                (
+                    child_id,
+                    SessionMessage(
+                        session_update="session_message",
+                        message_id=f"{child_id}/task",
+                        sender_session_id=self.parent_id,
+                        content=[text(description)],
+                    ),
+                )
+            )
+        return updates
+
+    def finish(self, stop_reason: str) -> list[tuple[str, Any]]:
+        """Every child still open goes idle when the parent's turn ends."""
+        updates: list[tuple[str, Any]] = []
+        for child_id in sorted(self._open):
+            updates += [
+                (child_id, u) for u in self._translators[child_id].close_open_calls()
+            ]
+            updates.append(
+                self.state(child_id, {"state": "idle", "stop_reason": stop_reason})
+            )
+        self._open.clear()
+        return updates
