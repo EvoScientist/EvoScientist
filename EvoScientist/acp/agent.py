@@ -314,7 +314,24 @@ class EvoScientistAgent:
         if method_id != _AUTH_METHOD:
             raise RequestError(_INVALID_PARAMS, f"Unknown auth method {method_id}")
         self._require_credentials()
+        await self._ready_gateway()
+        await self._restart_for_sign_in()
         return AuthenticateResponse()
+
+    async def _restart_for_sign_in(self) -> None:
+        """A server started before sign-in runs without the new credentials:
+        restart it when it is idle. A busy one keeps running, and sessions get
+        the notice to restart it."""
+        from ..langgraph_dev.manager import CONFIG_DRIFT_MESSAGE
+
+        if CONFIG_DRIFT_MESSAGE not in self._server_notices:
+            return
+        if not await asyncio.to_thread(_stop_idle_server):
+            return
+        self._server_notices.remove(CONFIG_DRIFT_MESSAGE)
+        self._server = self._gateway = None
+        self.start_server()
+        await self._ready_gateway()
 
     def _open(self, session_id: str, dirs: Any, *, mcp_servers: Any) -> _Session:
         """Hold a session for *session_id*, with the config's mode and model."""
@@ -1003,6 +1020,24 @@ class EvoScientistAgent:
                 sid,
                 exc_info=True,
             )
+
+
+def _stop_idle_server() -> bool:
+    """Stop this data folder's server when nothing runs on it; whether it
+    stopped. A server ``EvoSci deploy`` or the desktop app owns is left."""
+    from ..deploy.busy import backend_has_active_runs
+    from ..langgraph_dev import manager
+
+    record = manager.read_record(older=True)
+    if record is None or manager.owned_by_its_starter(record):
+        return False
+    if backend_has_active_runs(record.url):
+        return False
+    try:
+        return manager.stop_server(keep_owned=True, record=record) is not None
+    except manager.ServerKeptError:
+        logger.warning("Could not restart the server after sign-in", exc_info=True)
+        return False
 
 
 def current_config() -> Any:
