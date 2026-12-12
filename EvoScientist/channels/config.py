@@ -12,8 +12,27 @@ common account patterns:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from typing import Any
+
+from .logging_caps import register_proxy_secrets, register_secret
+
+
+def secret_field() -> Any:
+    """A ``str`` credential field; ``Channel`` registers it for log redaction.
+
+    ``repr=False`` also hides values too short to redact.
+    """
+    return field(default="", repr=False, metadata={"secret": True})
+
+
+def register_config_secrets(config: Any) -> None:
+    """Register *config*'s secret fields and proxy password for log redaction."""
+    if is_dataclass(config):
+        for f in fields(config):
+            if f.metadata.get("secret"):
+                register_secret(getattr(config, f.name, None))
+    register_proxy_secrets(getattr(config, "proxy", None))
 
 
 @dataclass

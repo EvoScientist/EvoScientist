@@ -1104,6 +1104,22 @@ class TestChannelReconnect:
         assert ch._startup_error.startswith("Discord bot failed to connect: 407")
         assert "proxy-secret" not in ch._startup_error
 
+    async def test_stored_start_error_hides_registered_secret(self):
+        """A library error that echoes a configured token back, outside a URL."""
+        from EvoScientist.channels.logging_caps import register_secret
+
+        register_secret("123456:FAKE-bot-token")
+        ch = StubChannel()
+
+        async def fatal_start():
+            raise ChannelError(
+                "The token `123456:FAKE-bot-token` was rejected by the server."
+            )
+
+        ch.start = fatal_start
+        await ch.run()
+        assert ch._startup_error == "The token `***` was rejected by the server."
+
 
 class TestExtractRetryAfter:
     def test_generic_errors_use_default_retry_delay(self):
@@ -2236,3 +2252,70 @@ class TestStoredErrorsHideUrlSecrets:
 
         assert mgr._health["stub"].last_failure_error.startswith("407")
         assert "proxy-secret" not in mgr._health["stub"].last_failure_error
+
+
+class TestStoredErrorsHideRegisteredSecrets:
+    """The same stored errors replace registered secrets that sit outside a URL."""
+
+    _ERROR = "401 Unauthorized: invalid token fake-access-token-0000"
+
+    async def test_account_start_error_hides_registered_secret(self):
+        from EvoScientist.channels.logging_caps import register_secret
+
+        register_secret("fake-access-token-0000")
+        error = self._ERROR
+
+        class _FailingPlugin:
+            id = "stub"
+            config_adapter = None
+
+            async def start(self, _config, *, account_id):
+                raise RuntimeError(error)
+
+        accounts = AccountManager()
+        accounts.register_plugin(_FailingPlugin())
+        with pytest.raises(RuntimeError):
+            await accounts.start_account("stub", "a1")
+        assert accounts._states["stub:a1"].error == (
+            "401 Unauthorized: invalid token ***"
+        )
+
+    async def test_account_stop_error_hides_registered_secret(self):
+        from EvoScientist.channels.logging_caps import register_secret
+
+        register_secret("fake-access-token-0000")
+        error = self._ERROR
+
+        class _FailingStopPlugin:
+            id = "stub"
+            config_adapter = None
+
+            async def start(self, _config, *, account_id):
+                pass
+
+            async def stop(self, *, account_id):
+                raise RuntimeError(error)
+
+        accounts = AccountManager()
+        accounts.register_plugin(_FailingStopPlugin())
+        await accounts.start_account("stub", "a1")
+        state = accounts._states["stub:a1"]
+        state.snapshot = SimpleNamespace(mark_disconnected=MagicMock())
+        with pytest.raises(RuntimeError):
+            await accounts.stop_account("stub", "a1")
+        assert state.error == "401 Unauthorized: invalid token ***"
+        snapshot_error = state.snapshot.mark_disconnected.call_args.kwargs["error"]
+        assert snapshot_error == state.error
+
+    def test_outbound_failure_error_hides_registered_secret(self, tmp_path):
+        from EvoScientist.channels.logging_caps import register_secret
+
+        register_secret("fake-access-token-0000")
+        mgr = ChannelManager(MessageBus(), media_dir=tmp_path)
+        mgr.register(StubChannel())
+
+        mgr._record_outbound_failure("stub", self._ERROR)
+
+        assert mgr._health["stub"].last_failure_error == (
+            "401 Unauthorized: invalid token ***"
+        )

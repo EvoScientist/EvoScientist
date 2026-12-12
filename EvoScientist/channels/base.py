@@ -24,10 +24,11 @@ from ..paths import file_tool_path
 from ..runtime import AsyncRuntime
 from .bus.events import InboundMessage, OutboundMessage
 from .capabilities import ChannelCapabilities
+from .config import register_config_secrets
 from .debug import TraceMixin, debug_trace_enabled
 from .formatter import UnifiedFormatter
 from .interaction import is_slash_command
-from .logging_caps import scrub_url_secrets
+from .logging_caps import redact_secrets
 from .plugin import ChannelMeta, ChannelPlugin
 
 _logger = logging.getLogger(__name__)
@@ -302,6 +303,9 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
     _ready_attrs: tuple[str, ...] = ()
     # The config.yaml key this channel's ``dm_policy`` comes from.
     _dm_policy_setting: str = "dm_policy"
+    # Config fields that identify the account, so that each account's
+    # rotating secrets get their own redaction slot.
+    _account_fields: tuple[str, ...] = ()
 
     def __init__(self, config, *, queue_maxsize: int = 1000):
         ChannelPlugin.__init__(self)
@@ -309,6 +313,7 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         self.meta = ChannelMeta(id=self.name, label=self.name.title())
 
         self.config = config
+        register_config_secrets(config)
 
         # Cache STT config at startup to avoid loading it on every message
         from ..config.settings import load_config as _load_cfg
@@ -461,6 +466,13 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
                 )
             )
         return middlewares
+
+    def _secret_slot(self, kind: str) -> str:
+        """The ``register_secret`` slot for this account's *kind* of secret."""
+        account = ":".join(
+            str(getattr(self.config, field, "")) for field in self._account_fields
+        )
+        return f"{self.name}:{account}:{kind}"
 
     def is_debug_trace_enabled(self) -> bool:
         """Return whether extra per-message diagnostics should be emitted."""
@@ -1352,7 +1364,7 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
                 break
             except ChannelError as e:
                 # Shown in the CLI's channel panel, which bypasses logging.
-                self._startup_error = scrub_url_secrets(str(e))
+                self._startup_error = redact_secrets(str(e))
                 self._startup_event.set()
                 self._trace_event(
                     "channel_fatal_error",

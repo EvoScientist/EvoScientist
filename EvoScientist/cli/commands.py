@@ -3659,7 +3659,7 @@ def _configure_logging():
     from ..channels.logging_caps import (
         quiet_credential_url_loggers,
         redact_root_handlers,
-        scrub_url_secrets,
+        redact_secrets,
     )
     from ..config import get_effective_config
 
@@ -3685,7 +3685,7 @@ def _configure_logging():
             if record.levelno == logging.WARNING:
                 # Use Rich console to print dim warning
                 # Printed directly, so the formatter's scrub never sees it.
-                msg = scrub_url_secrets(record.getMessage())
+                msg = redact_secrets(record.getMessage())
                 console.print(
                     f"[dim yellow]\u26a0\ufe0f  Warning:[/dim yellow] [dim]{escape(msg)}[/dim]"
                 )
