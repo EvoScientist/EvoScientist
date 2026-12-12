@@ -64,6 +64,9 @@ def make_scheduling_tools(workspace: Workspace) -> list:
         expression yourself before calling (e.g. 'every 10 minutes' -> '*/10 * * * *',
         'every day at 7am' -> '0 7 * * *', 'every Monday 9am' -> '0 9 * * 1').
 
+        Scheduled runs have the MCP servers in mcp.yaml, not ones an editor
+        attached to this conversation.
+
         Args:
             name: short human label for the task (e.g. "uk-weather").
             cron: 5-field cron expression.
