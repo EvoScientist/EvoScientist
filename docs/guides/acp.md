@@ -24,9 +24,12 @@ When the editor asks, **Allow for this session** covers later calls of the same 
 
 When the agent asks you something (`ask_user`), editors that support forms show one: pick a choice, or pick **Other** and type your answer. Declining the form tells the agent you chose not to answer, and it carries on. Editors without forms get the questions as a message that ends the turn; answer them in your next prompt.
 
+## Past sessions
+
+Editors can list the conversations in a folder, reopen one with its history, and delete one. The list includes conversations started in the TUI, the WebUI or a channel in that folder, as long as they ran on the background server. A reopened conversation replays what it stores: after a context compaction, that is the summary and the messages since, and a sub-agent's work shows only as its final result. If another app left the conversation waiting at an approval or a question, your next message closes it as unanswered.
+
 ## Current limits
 
 - The editor's own MCP servers are not connected; the session uses the servers in EvoScientist's `mcp.yaml`.
-- Sessions cannot be listed, reopened or deleted from the editor yet.
 - Images and audio in prompts are not accepted.
 - When a background process or an async sub-agent finishes, the agent is not told until you mention it.

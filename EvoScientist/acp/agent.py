@@ -17,6 +17,7 @@ from typing import Any
 from acp import (
     PROTOCOL_VERSION,
     InitializeResponse,
+    LoadSessionResponse,
     NewSessionResponse,
     PromptResponse,
     RequestError,
@@ -27,11 +28,20 @@ from acp.interfaces import Client
 from acp.schema import (
     AgentCapabilities,
     AllowedOutcome,
+    CloseSessionResponse,
     ConfigOptionUpdate,
     CurrentModeUpdate,
+    DeleteSessionResponse,
     Implementation,
+    ListSessionsResponse,
     PermissionOption,
     PromptCapabilities,
+    ResumeSessionResponse,
+    SessionCapabilities,
+    SessionCloseCapabilities,
+    SessionDeleteCapabilities,
+    SessionListCapabilities,
+    SessionResumeCapabilities,
     ToolCallUpdate,
 )
 
@@ -53,6 +63,9 @@ logger = logging.getLogger(__name__)
 _AUTH_REQUIRED = -32000
 _INVALID_PARAMS = -32602
 _INTERNAL = -32603
+_NOT_FOUND = -32002
+# Sessions per ``session/list`` page.
+_PAGE = 20
 
 _ALLOW = "allow"
 _ALLOW_SESSION = "allow-session"
@@ -218,7 +231,14 @@ class EvoScientistAgent:
         return InitializeResponse(
             protocol_version=PROTOCOL_VERSION,
             agent_capabilities=AgentCapabilities(
-                prompt_capabilities=PromptCapabilities(embedded_context=True)
+                load_session=True,
+                prompt_capabilities=PromptCapabilities(embedded_context=True),
+                session_capabilities=SessionCapabilities(
+                    list=SessionListCapabilities(),
+                    resume=SessionResumeCapabilities(),
+                    close=SessionCloseCapabilities(),
+                    delete=SessionDeleteCapabilities(),
+                ),
             ),
             auth_methods=[],
             agent_info=Implementation(
@@ -228,9 +248,7 @@ class EvoScientistAgent:
             ),
         )
 
-    async def new_session(
-        self, cwd: str, mcp_servers: list[Any] | None = None, **kwargs: Any
-    ) -> NewSessionResponse:
+    def _require_credentials(self) -> None:
         config = self._config
         if not provider_ready(config, config.provider):
             raise RequestError(
@@ -238,6 +256,31 @@ class EvoScientistAgent:
                 f"EvoScientist has no credentials for {config.provider}. "
                 "Run `EvoSci onboard` in a terminal to set them up.",
             )
+
+    def _open(self, session_id: str, dirs: Any, *, mcp_servers: Any) -> _Session:
+        """Hold a session for *session_id*, with the config's mode and model."""
+        from ..gateway.types import GraphTarget
+
+        config = self._config
+        model = (config.model, config.provider)
+        session = _Session(
+            session_id=session_id,
+            work_dir=dirs.work_dir,
+            target=GraphTarget(**dirs.metadata()),
+            dirs=dirs,
+            mode=initial_mode(config),
+            model=model,
+            context_size=_context_size(model[0]),
+            settings=_ask_settings(config),
+            mcp_notice=bool(mcp_servers),
+        )
+        self._sessions[session_id] = session
+        return session
+
+    async def new_session(
+        self, cwd: str, mcp_servers: list[Any] | None = None, **kwargs: Any
+    ) -> NewSessionResponse:
+        self._require_credentials()
         folder = Path(cwd)
         if not folder.is_absolute():
             raise RequestError(_INVALID_PARAMS, f"cwd must be an absolute path: {cwd}")
@@ -249,29 +292,190 @@ class EvoScientistAgent:
         from ..paths import SessionDirs, Workspace
 
         dirs = SessionDirs(Workspace(folder))
-        target = GraphTarget(**dirs.metadata())
         thread_id = await gateway.create_thread(
-            target, metadata=build_metadata(dirs, config.model)
+            GraphTarget(**dirs.metadata()),
+            metadata=build_metadata(dirs, self._config.model),
         )
-        mode = initial_mode(config)
-        model = (config.model, config.provider)
-        session = _Session(
-            session_id=thread_id,
-            work_dir=dirs.work_dir,
-            target=target,
-            dirs=dirs,
-            mode=mode,
-            model=model,
-            context_size=_context_size(model[0]),
-            settings=_ask_settings(config),
-            mcp_notice=bool(mcp_servers),
-        )
-        self._sessions[thread_id] = session
+        session = self._open(thread_id, dirs, mcp_servers=mcp_servers)
         return NewSessionResponse(
             session_id=thread_id,
-            modes=mode_state(mode),
-            config_options=config_options(mode, model, await model_entries(config)),
+            modes=mode_state(session.mode),
+            config_options=await self._options(session),
         )
+
+    async def load_session(
+        self,
+        cwd: str,
+        session_id: str,
+        mcp_servers: list[Any] | None = None,
+        **kwargs: Any,
+    ) -> LoadSessionResponse:
+        session = await self._reopen(cwd, session_id, mcp_servers)
+        await self._replay(session)
+        await self._tell_left_paused(session)
+        return LoadSessionResponse(
+            modes=mode_state(session.mode), config_options=await self._options(session)
+        )
+
+    async def resume_session(
+        self,
+        session_id: str,
+        cwd: str,
+        mcp_servers: list[Any] | None = None,
+        **kwargs: Any,
+    ) -> ResumeSessionResponse:
+        session = await self._reopen(cwd, session_id, mcp_servers)
+        await self._tell_left_paused(session)
+        return ResumeSessionResponse(
+            modes=mode_state(session.mode), config_options=await self._options(session)
+        )
+
+    async def _reopen(
+        self, cwd: str, session_id: str, mcp_servers: list[Any] | None
+    ) -> _Session:
+        """A stored conversation as a session, in the folder it belongs to."""
+        from ..paths import SessionDirs, normalize_path
+
+        self._require_credentials()
+        gateway = await self._ready_gateway()
+        metadata = await gateway.get_thread_metadata(session_id) or {}
+        dirs = await asyncio.to_thread(
+            SessionDirs.from_stored,
+            metadata.get("workspace_dir"),
+            metadata.get("run_dir"),
+        )
+        if dirs is None:
+            raise RequestError(
+                _NOT_FOUND, f"Unknown session {session_id}", {"sessionId": session_id}
+            )
+        root = dirs.workspace.root
+        if await asyncio.to_thread(normalize_path, cwd) != root:
+            raise RequestError(
+                _INVALID_PARAMS, f"Session {session_id} belongs to {root}, not {cwd}"
+            )
+        await self._register(root)
+        return self._open(session_id, dirs, mcp_servers=mcp_servers)
+
+    async def _replay(self, session: _Session) -> None:
+        """Send the stored conversation as the updates a live turn sends."""
+        from acp.schema import UserMessageChunk
+
+        from ..stream.replay import history_events
+        from .translate import text
+
+        gateway = await self._ready_gateway()
+        messages = await gateway.get_thread_messages(session.session_id)
+        translator = Translator(session.work_dir)
+        for event in history_events(messages):
+            kind = event.get("type")
+            if kind == "user_message":
+                if event.get("content"):
+                    update: Any = UserMessageChunk(
+                        session_update="user_message_chunk",
+                        content=text(event["content"]),
+                    )
+                    await self._send(session.session_id, update)
+            elif kind == "summarization":
+                summary = event.get("content") or ""
+                await self._send(
+                    session.session_id,
+                    agent_message(
+                        f"_Summary of the earlier conversation:_\n\n{summary}\n\n"
+                    ),
+                )
+            else:
+                for update in translator.translate(event):
+                    await self._send(session.session_id, update)
+        for update in translator.close_open_calls():
+            await self._send(session.session_id, update)
+
+    async def _tell_left_paused(self, session: _Session) -> None:
+        """A pause another app left open is closed by the next message."""
+        from ..stream.events import _snapshot_interrupt_ids
+
+        gateway = await self._ready_gateway()
+        try:
+            snapshot = await gateway.get_state_snapshot(
+                session.target, session.session_id
+            )
+        except Exception:
+            logger.warning(
+                "Could not read the state of thread %s",
+                session.session_id,
+                exc_info=True,
+            )
+            return
+        if _snapshot_interrupt_ids(snapshot):
+            await self._send(
+                session.session_id,
+                agent_message(
+                    "_This conversation stopped at an approval or a question in "
+                    "another app. Your next message closes it as unanswered._\n\n"
+                ),
+            )
+
+    async def list_sessions(
+        self, cwd: str | None = None, cursor: str | None = None, **kwargs: Any
+    ) -> ListSessionsResponse:
+        from acp.schema import SessionInfo
+
+        from ..gateway.types import DEFAULT_GRAPH_ID
+        from ..paths import Workspace
+
+        gateway = await self._ready_gateway()
+        try:
+            offset = int(cursor or 0)
+        except ValueError as exc:
+            raise RequestError(_INVALID_PARAMS, f"Invalid cursor {cursor}") from exc
+        metadata: dict[str, Any] = {"graph_id": DEFAULT_GRAPH_ID}
+        if cwd:
+            metadata["workspace_dir"] = Workspace(Path(cwd)).key
+        threads = await gateway.thread_store.client.threads.search(
+            metadata=metadata,
+            limit=_PAGE,
+            offset=offset,
+            sort_by="updated_at",
+            sort_order="desc",
+        )
+        sessions = []
+        for thread in threads:
+            thread_metadata = thread.get("metadata") or {}
+            workspace_dir = thread_metadata.get("workspace_dir")
+            if not workspace_dir:
+                continue
+            messages = await gateway.get_thread_messages(thread["thread_id"])
+            updated = thread.get("updated_at")
+            sessions.append(
+                SessionInfo(
+                    session_id=thread["thread_id"],
+                    cwd=str(Workspace.as_stored(workspace_dir).root),
+                    title=_title(messages),
+                    updated_at=updated.isoformat()
+                    if hasattr(updated, "isoformat")
+                    else updated,
+                )
+            )
+        return ListSessionsResponse(
+            sessions=sessions,
+            next_cursor=str(offset + _PAGE) if len(threads) == _PAGE else None,
+        )
+
+    async def close_session(
+        self, session_id: str, **kwargs: Any
+    ) -> CloseSessionResponse:
+        session = self._sessions.pop(session_id, None)
+        if session is not None and session.turn is not None and not session.cancelled:
+            session.cancelled = True
+            session.turn.cancel()
+        return CloseSessionResponse()
+
+    async def delete_session(
+        self, session_id: str, **kwargs: Any
+    ) -> DeleteSessionResponse:
+        await self.close_session(session_id)
+        gateway = await self._ready_gateway()
+        await gateway.delete_thread(session_id)
+        return DeleteSessionResponse()
 
     async def _register(self, folder: Path) -> None:
         """Register *folder* with the server, which makes its assistant."""
@@ -672,6 +876,13 @@ class EvoScientistAgent:
                 sid,
                 exc_info=True,
             )
+
+
+def _title(messages: list[Any]) -> str | None:
+    """The newest thing the user said, as the CLI's session list shows it."""
+    from ..gateway.server import _thread_preview
+
+    return _thread_preview(messages) or None
 
 
 def _ask_settings(config: Any) -> Any:
