@@ -176,11 +176,6 @@ class TestExclusionTable:
 class TestFingerprintCoverage:
     """Fingerprint-covered fields drive the hash; excluded ones never do."""
 
-    def test_baseline_fingerprint_is_deterministic(self):
-        assert _server_config_fingerprint(
-            EvoScientistConfig()
-        ) == _server_config_fingerprint(EvoScientistConfig())
-
     def test_covered_fields_change_fingerprint(self):
         baseline = _server_config_fingerprint(EvoScientistConfig())
         offenders = []

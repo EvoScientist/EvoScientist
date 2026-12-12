@@ -509,36 +509,6 @@ async def test_cli_and_server_upgrade_before_reading(
     assert restored["metadata"]["run_dir"] == run_meta["run_dir"]
 
 
-async def test_server_restores_a_run_mode_thread_with_its_run_dir(
-    workspace, sessions_db, monkeypatch
-):
-    """The server's startup restore lists a run-mode thread with its run folder,
-    so the WebUI shows where it ran."""
-    import EvoScientist.sessions as sessions
-
-    run = workspace.runs_dir / TS_RUN
-    thread_id = str(uuid.uuid4())
-    meta = {
-        "graph_id": "EvoScientist",
-        "updated_at": "2026-09-01T00:00:00+00:00",
-        **SessionDirs(workspace, run).metadata(),
-    }
-    _write_rows(sessions_db, [(thread_id, "c1", meta)])
-    store: dict = {"threads": []}
-    monkeypatch.setitem(
-        sys.modules,
-        "langgraph_runtime_inmem.database",
-        SimpleNamespace(GLOBAL_STORE=store),
-    )
-    monkeypatch.setattr(sessions, "_known_workspace_keys", lambda: {workspace.key})
-    async with sessions.create_checkpointer_for_langgraph_api():
-        pass
-    (restored,) = store["threads"]
-    assert str(restored["thread_id"]) == thread_id
-    assert restored["metadata"]["workspace_dir"] == meta["workspace_dir"]
-    assert restored["metadata"]["run_dir"] == meta["run_dir"]
-
-
 def _stamped(folders: SessionDirs, monkeypatch) -> dict:
     """Metadata the server's checkpointer writes after a factory decided *folders*."""
     import contextvars
@@ -715,22 +685,6 @@ async def test_channel_attachment_reference_reaches_file_tools(
 
 
 @pytest.mark.usefixtures("_plain_config")
-def test_run_mode_file_tools_list_channel_media(run_dirs, media_file):
-    """An agent finds attachments by listing or searching ``<root>/media``."""
-    from EvoScientist.EvoScientist import _get_default_backend
-
-    run_dirs.run_dir.mkdir(parents=True)
-    backend = _get_default_backend(run_dirs.workspace, work_dir=run_dirs.work_dir)
-    media = _tool_path(run_dirs.workspace.media_dir)
-
-    listed = [entry["path"] for entry in backend.ls(media).entries]
-    globbed = [match["path"] for match in backend.glob("*.pdf", media).matches]
-    grepped = [match["path"] for match in backend.grep("attachment", media).matches]
-    assert listed == globbed == grepped == [file_tool_path(media_file)]
-    assert backend.read(listed[0]).error is None
-
-
-@pytest.mark.usefixtures("_plain_config")
 @pytest.mark.parametrize("folder", ["media", "uploads"])
 def test_run_mode_lists_media_through_symlinked_folder(run_dirs, folder):
     """Either spelling of a symlinked media folder lists the attachments
@@ -765,8 +719,9 @@ def test_run_mode_media_listing_stays_inside_media_folder(run_dirs, media_file):
     expected = [file_tool_path(media_file)]
     assert [entry["path"] for entry in backend.ls(media).entries] == expected
     assert [match["path"] for match in backend.glob("*", media).matches] == expected
-    matches = backend.grep("attachment", media).matches
+    matches = backend.grep("ATTACHMENT", media, ignore_case=True).matches
     assert [match["path"] for match in matches] == expected
+    assert backend.read(expected[0]).error is None
     linked = backend.ls(_tool_path(run_dirs.workspace.media_dir / "root"))
     assert linked.error is not None
     assert linked.entries is None

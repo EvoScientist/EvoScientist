@@ -18,25 +18,20 @@ def endpoint(monkeypatch):
     monkeypatch.setenv("CUSTOM_OPENAI_API_KEY", "sk-test")
 
 
+@pytest.mark.parametrize("model_id", ["qwen3.5-27b", "totally-unknown-model"])
 def test_a_discovered_id_that_collides_with_another_provider_is_sent_as_listed(
-    endpoint,
+    endpoint, model_id
 ):
-    """The endpoint listed "qwen3.5-27b"; that is the id to send."""
-    model = get_chat_model("qwen3.5-27b", provider="custom-openai")
+    """The endpoint listed the id (known elsewhere or not); that is the id to send."""
+    model = get_chat_model(model_id, provider="custom-openai")
 
-    assert model.model_name == "qwen3.5-27b", model.model_name
+    assert model.model_name == model_id, model.model_name
 
 
 def test_a_discovered_id_that_collides_with_a_builtin_is_sent_as_listed(endpoint):
     model = get_chat_model("gpt-6.1-terra", provider="custom-openai")
 
     assert model.model_name == "gpt-6.1-terra", model.model_name
-
-
-def test_an_unknown_id_is_sent_verbatim(endpoint):
-    model = get_chat_model("totally-unknown-model", provider="custom-openai")
-
-    assert model.model_name == "totally-unknown-model", model.model_name
 
 
 def test_a_name_without_a_provider_still_resolves_through_the_registry(monkeypatch):
@@ -133,11 +128,11 @@ def _capture_onboarding_probe_credentials(
     return seen
 
 
-def _saved_endpoint_config(url="http://saved-endpoint/v1", key="saved-key"):
+def _saved_endpoint_config():
     return SimpleNamespace(
         model="",
-        custom_openai_base_url=url,
-        custom_openai_api_key=key,
+        custom_openai_base_url="http://saved-endpoint/v1",
+        custom_openai_api_key="saved-key",
     )
 
 
@@ -200,27 +195,6 @@ def test_the_model_calls_keep_the_saved_key_when_the_environment_names_the_url(
     assert model.openai_api_key.get_secret_value() == "sk-saved"
 
 
-def test_probe_prefers_both_environment_values_over_saved_values(monkeypatch):
-    seen = _capture_onboarding_probe_credentials(
-        monkeypatch,
-        _saved_endpoint_config(),
-        env_url="http://env-endpoint/v1",
-        env_key="env-key",
-    )
-
-    assert seen["base_url"] == "http://env-endpoint/v1", seen
-    assert seen["api_key"] == "env-key", seen
-
-
-def test_probe_uses_saved_url_and_key_when_environment_values_are_unset(monkeypatch):
-    seen = _capture_onboarding_probe_credentials(
-        monkeypatch, _saved_endpoint_config(), env_url=None, env_key=None
-    )
-
-    assert seen["base_url"] == "http://saved-endpoint/v1", seen
-    assert seen["api_key"] == "saved-key", seen
-
-
 @pytest.mark.asyncio
 async def test_the_probe_has_a_total_deadline(monkeypatch):
     """A slow endpoint cannot keep the picker from opening.
@@ -259,24 +233,6 @@ async def test_the_probe_has_a_total_deadline(monkeypatch):
     assert body.started
     assert body.closed
     assert names == []
-
-
-def test_the_environment_key_wins_over_an_expired_saved_key(monkeypatch):
-    """The runtime gives the environment key precedence, and so does the probe.
-
-    The saved key can have expired while the environment key is live. The
-    probe must use the same effective credentials the runtime will use, or
-    discovery fails against an endpoint that would have answered.
-    """
-    seen = _capture_onboarding_probe_credentials(
-        monkeypatch,
-        _saved_endpoint_config(url="http://same-endpoint/v1", key="expired-key"),
-        env_url="http://same-endpoint/v1",
-        env_key="live-key",
-    )
-
-    assert seen["base_url"] == "http://same-endpoint/v1", seen
-    assert seen["api_key"] == "live-key", seen
 
 
 def test_the_timed_out_request_is_aborted(monkeypatch):

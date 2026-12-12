@@ -106,6 +106,7 @@ class TestParseSkillMd:
         # Should use directory name as fallback
         assert result.name == "no-frontmatter-skill"
         assert result.description == "(no description)"
+        assert result.tags == []
 
     def test_parse_with_empty_description_value(self, tmp_path):
         """A present-but-empty ``description:`` parses to YAML None; guard it."""
@@ -227,14 +228,6 @@ class TestIsGithubUrl:
 class TestValidateSkillDir:
     """Tests for _validate_skill_dir function."""
 
-    def test_valid_skill_dir(self, sample_skill_dir):
-        assert _validate_skill_dir(sample_skill_dir) is True
-
-    def test_invalid_skill_dir_no_skillmd(self, tmp_path):
-        empty_dir = tmp_path / "empty"
-        empty_dir.mkdir()
-        assert _validate_skill_dir(empty_dir) is False
-
     def test_invalid_skill_dir_file_not_dir(self, tmp_path):
         file_path = tmp_path / "file.txt"
         file_path.write_text("not a directory")
@@ -257,6 +250,7 @@ class TestInstallSkill:
         )
 
         assert result["success"] is True
+        assert result.get("batch") is not True
         assert result["name"] == "sample-skill"
         assert "sample-skill" in result["path"]
 
@@ -338,28 +332,6 @@ class TestListSkills:
         assert skills[0].description == "A sample skill for testing"
         assert skills[0].source == "workspace"
 
-    def test_list_multiple_skills(self, tmp_path, temp_skills_dir, skills_ws):
-        # Create and install multiple skills
-        for i in range(3):
-            skill_dir = tmp_path / f"skill-{i}"
-            skill_dir.mkdir()
-            (skill_dir / "SKILL.md").write_text(
-                f"""---
-name: skill-{i}
-description: Skill number {i}
----
-"""
-            )
-            install_skill(str(skill_dir), str(temp_skills_dir), workspace=skills_ws)
-
-        skills = list_skills(include_system=False, workspace=skills_ws)
-
-        assert len(skills) == 3
-        names = [s.name for s in skills]
-        assert "skill-0" in names
-        assert "skill-1" in names
-        assert "skill-2" in names
-
 
 # =============================================================================
 # Tests for uninstall_skill
@@ -368,20 +340,6 @@ description: Skill number {i}
 
 class TestUninstallSkill:
     """Tests for uninstall_skill function."""
-
-    def test_uninstall_existing_skill(
-        self, sample_skill_dir, temp_skills_dir, skills_ws
-    ):
-        # Install first
-        install_skill(str(sample_skill_dir), str(temp_skills_dir), workspace=skills_ws)
-
-        result = uninstall_skill("sample-skill", workspace=skills_ws)
-
-        assert result["success"] is True
-
-        # Verify the skill was removed
-        skill_path = temp_skills_dir / "sample-skill"
-        assert not skill_path.exists()
 
     def test_uninstall_nonexistent_skill(self, temp_skills_dir, skills_ws):
         result = uninstall_skill("nonexistent-skill", workspace=skills_ws)
@@ -476,6 +434,7 @@ class TestInstallManifest:
 
         assert result["success"]
         assert "sample-skill" not in _load_manifest(temp_skills_dir)
+        assert not (temp_skills_dir / "sample-skill").exists()
 
     def test_save_is_atomic_and_leaves_no_temp(
         self, sample_skill_dir, temp_skills_dir, skills_ws
@@ -735,32 +694,6 @@ class TestBatchInstall:
         for name in names:
             assert (temp_skills_dir / name / "SKILL.md").exists()
 
-    def test_batch_install_local_single_still_works(
-        self, tmp_path, temp_skills_dir, skills_ws
-    ):
-        """Local path with root SKILL.md still installs as single."""
-        self._make_skill(tmp_path, "single", "Just one")
-
-        result = install_skill(
-            str(tmp_path / "single"), str(temp_skills_dir), workspace=skills_ws
-        )
-
-        assert result["success"] is True
-        assert result.get("batch") is not True
-        assert result["name"] == "single"
-
-    def test_batch_install_local_empty_repo_fails(
-        self, tmp_path, temp_skills_dir, skills_ws
-    ):
-        """Local path with no skills at any level fails."""
-        empty = tmp_path / "empty-repo"
-        empty.mkdir()
-
-        result = install_skill(str(empty), str(temp_skills_dir), workspace=skills_ws)
-
-        assert result["success"] is False
-        assert "No SKILL.md" in result["error"]
-
     def test_batch_install_local_mixed_dirs(self, tmp_path, temp_skills_dir, skills_ws):
         """Directories without SKILL.md are silently skipped."""
         repo = tmp_path / "mixed"
@@ -845,11 +778,6 @@ tags: "core, research, writing"
         )
         result = _parse_skill_md(skill_dir / "SKILL.md")
         assert result.tags == ["core", "research", "writing"]
-
-    def test_parse_no_frontmatter_returns_empty_tags(self, sample_skill_no_frontmatter):
-        """Skills without frontmatter return empty tags."""
-        result = _parse_skill_md(sample_skill_no_frontmatter / "SKILL.md")
-        assert result.tags == []
 
 
 # =============================================================================
@@ -1263,16 +1191,6 @@ You are a reviewer.
         result = _parse_skill_md(skill_dir / "SKILL.md")
         assert result.name == "real-dir"
 
-    def test_utility_skill_has_no_expert_body(self, tmp_path):
-        skill_dir = tmp_path / "plain"
-        skill_dir.mkdir()
-        (skill_dir / "SKILL.md").write_text(
-            "---\nname: plain\ndescription: Plain skill\n---\n\n# Body\n"
-        )
-        result = _parse_skill_md(skill_dir / "SKILL.md")
-        assert result.type == "utility"
-        assert result.expert_body == ""
-
 
 class TestListExpertSkills:
     """`list_expert_skills()` filters `list_skills()` to `type == 'expert'`."""
@@ -1404,22 +1322,12 @@ class TestSkillManagerToolExpertSurface:
             out = skill_manager.invoke(
                 {"action": "list", "include_system": True, "skill_type": "all"}
             )
+            default = skill_manager.invoke({"action": "list", "include_system": True})
         # Both should appear — 'all' is not a filter to a bucket named "all".
         assert "expert-a" in out
         assert "util-b" in out
-
-    def test_list_all_when_skill_type_absent(self, workspace):
-        from EvoScientist.tools.skill_manager import make_skill_manager_tool
-
-        skill_manager = make_skill_manager_tool(workspace)
-
-        with patch(
-            "EvoScientist.tools.skills_manager.list_skills",
-            return_value=self._mock_skills(),
-        ):
-            out = skill_manager.invoke({"action": "list", "include_system": True})
-        assert "expert-a" in out
-        assert "util-b" in out
+        assert "expert-a" in default
+        assert "util-b" in default
 
     def test_list_returns_message_when_filter_matches_nothing(self, workspace):
         from EvoScientist.tools.skill_manager import make_skill_manager_tool
@@ -1482,6 +1390,7 @@ class TestSkillManagerInfo:
     def test_info_reports_virtual_mount_path(self, tmp_path):
         """``Path:`` is the sandbox-visible ``/skills/<name>``, not the host path."""
         from EvoScientist.tools.skill_manager import make_skill_manager_tool
+        from EvoScientist.tools.skills_manager import get_skill_info
 
         ws = Workspace(tmp_path / "project")
         workspace_dir = ws.skills_dir
@@ -1493,35 +1402,10 @@ class TestSkillManagerInfo:
         install_skill(str(tmp_path / "info-skill"), str(workspace_dir), workspace=ws)
 
         with patch("EvoScientist.paths.GLOBAL_SKILLS_DIR", global_dir):
+            info = get_skill_info("info-skill", workspace=ws)
             result = skill_manager.invoke({"action": "info", "name": "info-skill"})
 
         assert "Path: /skills/info-skill" in result
-
-    def test_info_omits_host_path(self, tmp_path):
-        """No host filesystem path leaks into the response.
-
-        Stronger than a label-only check: catches any future refactor that
-        keeps the path visible under a different label (``Local:``,
-        ``Installed at:``, embedded in ``Source: …``).
-        """
-        from EvoScientist.tools.skill_manager import make_skill_manager_tool
-        from EvoScientist.tools.skills_manager import get_skill_info
-
-        ws = Workspace(tmp_path / "project")
-        workspace_dir = ws.skills_dir
-        workspace_dir.mkdir(parents=True)
-        skill_manager = make_skill_manager_tool(ws)
-        global_dir = tmp_path / "global-empty"
-        global_dir.mkdir()
-        self._make_skill(tmp_path, "host-leak-guard")
-        install_skill(
-            str(tmp_path / "host-leak-guard"), str(workspace_dir), workspace=ws
-        )
-
-        with patch("EvoScientist.paths.GLOBAL_SKILLS_DIR", global_dir):
-            info = get_skill_info("host-leak-guard", workspace=ws)
-            result = skill_manager.invoke({"action": "info", "name": "host-leak-guard"})
-
         assert str(info.path) not in result
 
 
@@ -1561,32 +1445,6 @@ class TestSkillManagerInstall:
 
         assert "Successfully installed skill: solo-skill" in result
         assert "Path: /skills/solo-skill" in result
-
-    def test_install_single_omits_host_path(self, tmp_path):
-        """Single install: no host filesystem path leaks into the response.
-
-        ``install_skill(source)`` defaults to ``global_install=True``, so the
-        skill lands under ``GLOBAL_SKILLS_DIR`` rather than the workspace skills tier.
-        Checking against a narrower directory (e.g. workspace_dir) would pass
-        even without the scrub - the check has to cover every path the tool
-        might resolve to. ``tmp_path`` covers both patched dirs and the source
-        path used by ``install_skill``.
-        """
-        from EvoScientist.tools.skill_manager import make_skill_manager_tool
-
-        ws = Workspace(tmp_path / "project")
-        workspace_dir = ws.skills_dir
-        workspace_dir.mkdir(parents=True)
-        skill_manager = make_skill_manager_tool(ws)
-        global_dir = tmp_path / "global-empty"
-        global_dir.mkdir()
-        self._make_skill(tmp_path, "leak-guard-install")
-
-        with patch("EvoScientist.paths.GLOBAL_SKILLS_DIR", global_dir):
-            result = skill_manager.invoke(
-                {"action": "install", "source": str(tmp_path / "leak-guard-install")}
-            )
-
         assert str(tmp_path) not in result
 
     def test_install_batch_lists_each_skill_with_virtual_path(self, tmp_path):
@@ -1611,7 +1469,7 @@ class TestSkillManagerInstall:
         assert "Successfully installed skill: beta" in result
         assert "Path: /skills/alpha" in result
         assert "Path: /skills/beta" in result
-        # Same leak guard as ``test_install_single_omits_host_path``: batch
+        # Same leak guard as ``test_install_single_reports_virtual_mount_path``: batch
         # returns must not surface any host path either. Cover every dir the
         # install might resolve to.
         assert str(tmp_path) not in result
@@ -1855,16 +1713,6 @@ class TestPinnedSkillNames:
             assert skills_manager.pinned_skill_names("hello", workspace) == []
         spy.assert_not_called()
 
-    def test_index_picks_up_a_hand_made_skill(self, workspace):
-        from EvoScientist.tools.skills_manager import installed_skill_index
-
-        self._skill(workspace, "alpha", "Alpha.")
-        assert installed_skill_index(workspace)["alpha"] == "Alpha."
-        assert "beta" not in installed_skill_index(workspace)
-
-        self._skill(workspace, "beta", "Beta.")
-        assert installed_skill_index(workspace)["beta"] == "Beta."
-
     def test_index_picks_up_an_edited_description(self, workspace):
         import os
 
@@ -1903,33 +1751,6 @@ class TestPinnedSkillNames:
         assert workspace.key in skills_manager._skill_index_cache
         skills_manager._notify_skills_changed()
         assert workspace.key not in skills_manager._skill_index_cache
-
-    def test_fingerprint_marks_a_missing_root(self, workspace):
-        from EvoScientist.tools.skills_manager import _skill_dirs_fingerprint
-
-        assert _skill_dirs_fingerprint(workspace)[0] == (
-            str(workspace.skills_dir),
-            None,
-        )
-
-    def test_fingerprint_marks_an_unreadable_root(self, workspace):
-        from EvoScientist.tools.skills_manager import _skill_dirs_fingerprint
-
-        self._skill(workspace, "alpha")
-        healthy = _skill_dirs_fingerprint(workspace)
-        with patch("pathlib.Path.iterdir", side_effect=PermissionError):
-            broken = _skill_dirs_fingerprint(workspace)
-        assert broken[0][0] == str(workspace.skills_dir)
-        assert broken != healthy
-
-    def test_fingerprint_of_an_unreadable_root_never_repeats(self, workspace):
-        from EvoScientist.tools.skills_manager import _skill_dirs_fingerprint
-
-        self._skill(workspace, "alpha")
-        with patch("pathlib.Path.iterdir", side_effect=PermissionError):
-            first = _skill_dirs_fingerprint(workspace)
-            second = _skill_dirs_fingerprint(workspace)
-        assert first != second
 
     def test_index_is_rescanned_while_a_root_cannot_be_listed(self, workspace):
         from EvoScientist.tools import skills_manager

@@ -4395,6 +4395,68 @@ async def test_write_with_an_unpaired_surrogate_leaves_the_file(
     assert disk.read_bytes() == "x\U0001f600y".encode()
 
 
+@pytest.mark.parametrize("route", _AGENT_FILE_ROUTES)
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_grep_tool_honours_ignore_case(
+    route, use_async, tmp_path, workspace, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from deepagents.middleware.filesystem import FilesystemMiddleware
+
+    backend, file_path, _disk = _agent_file_route(
+        route, tmp_path, workspace, monkeypatch
+    )
+    grep = {t.name: t for t in FilesystemMiddleware(backend=backend).tools}["grep"]
+    runtime = SimpleNamespace(tool_call_id="c", state={})
+
+    # Search the file's own folder, so a file under a mounted route is found
+    # only through that route.
+    folder = file_path.rsplit("/", 1)[0] or "/"
+
+    async def found(**args) -> bool:
+        if use_async:
+            out = await grep.coroutine(
+                runtime=runtime, pattern="HELLO", path=folder, **args
+            )
+        else:
+            out = grep.func(runtime=runtime, pattern="HELLO", path=folder, **args)
+        return file_path in str(out.content)
+
+    assert await found(ignore_case=True)
+    assert not await found()
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_skills_root_skill_md_does_not_hide_the_other_skills(
+    use_async, workspace
+):
+    from deepagents.middleware.skills import SkillsMiddleware
+
+    import EvoScientist.EvoScientist as es_mod
+
+    for folder, name in (
+        (workspace.skills_dir / "alpha", "alpha"),
+        (workspace.skills_dir, "stray"),
+    ):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: The {name} skill.\n---\n"
+        )
+    skills = SkillsMiddleware(
+        backend=es_mod._get_default_backend(workspace), sources=["/skills/"]
+    )
+
+    if use_async:
+        loaded = await skills.abefore_agent({}, None, {})
+    else:
+        loaded = skills.before_agent({}, None, {})
+
+    names = {skill["name"] for skill in loaded["skills_metadata"]}
+    assert "alpha" in names
+    assert "stray" not in names
+
+
 def test_memory_worker_excludes_delete_tool():
     from EvoScientist.memory.agents.memory_worker import _MEMORY_WORKER_EXCLUDED_TOOLS
 
@@ -4616,6 +4678,68 @@ class TestResumeDeclines:
         from EvoScientist.backends import resume_declines
 
         assert resume_declines(Command(resume=resume))
+
+
+class TestBuildCombinedResume:
+    """#629: one resume for every pause of a stopped run."""
+
+    _A = "a" * 32
+
+    def test_one_answer_is_keyed_only_by_an_interrupt_id(self):
+        from EvoScientist.backends import build_combined_resume
+
+        answer = {"answers": ["red"], "status": "answered"}
+        assert build_combined_resume({self._A: answer}).resume == {self._A: answer}
+        for interrupt_id in ("default", ""):
+            assert build_combined_resume({interrupt_id: answer}).resume == answer
+
+    @pytest.mark.parametrize("stray", ["default", "A" * 32])
+    def test_several_answers_with_a_non_id_key_raise(self, stray):
+        from EvoScientist.backends import build_combined_resume
+
+        with pytest.raises(ValueError, match="non-interrupt ids"):
+            build_combined_resume({self._A: {"decisions": []}, stray: {}})
+
+    def test_no_answer_raises(self):
+        from EvoScientist.backends import build_combined_resume
+
+        with pytest.raises(ValueError, match="at least one"):
+            build_combined_resume({})
+
+    def test_langgraph_resumes_every_paused_task_in_one_run(self):
+        """The combined map answers both parallel pauses, each with its own answer."""
+        import operator
+        from typing import Annotated, TypedDict
+
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import START, StateGraph
+        from langgraph.types import interrupt
+
+        from EvoScientist.backends import build_combined_resume, is_interrupt_id
+
+        class State(TypedDict):
+            got: Annotated[list, operator.add]
+
+        def node(name):
+            return lambda state: {"got": [(name, interrupt(name))]}
+
+        builder = StateGraph(State)
+        for name in ("a", "b"):
+            builder.add_node(name, node(name))
+            builder.add_edge(START, name)
+        graph = builder.compile(checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "t"}}
+
+        paused = graph.invoke({"got": []}, config)["__interrupt__"]
+        ids = {i.value: i.id for i in paused}
+        # Real interrupt ids pass the check the builder and the gateway use.
+        assert all(map(is_interrupt_id, ids.values()))
+        final = graph.invoke(
+            build_combined_resume({ids["a"]: "for a", ids["b"]: "for b"}), config
+        )
+
+        assert sorted(final["got"]) == [("a", "for a"), ("b", "for b")]
+        assert "__interrupt__" not in final
 
 
 class TestIsHitlApproveAll:

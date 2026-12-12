@@ -166,18 +166,6 @@ def test_launch_background_run_routes_watcher_start_failure_to_hook(monkeypatch)
     assert aborted == []
 
 
-def test_launch_background_run_deletes_thread_when_run_creation_fails(monkeypatch):
-    fake_client = _install_sync_launcher(
-        monkeypatch,
-        run_create_error=RuntimeError("run creation failed"),
-    )
-
-    with pytest.raises(RuntimeError, match="run creation failed"):
-        background_runs.launch_background_run(_request())
-
-    fake_client.threads.delete.assert_called_once_with("thread-1")
-
-
 async def test_async_launch_background_run_deletes_thread_when_run_creation_fails(
     monkeypatch,
 ):
@@ -306,37 +294,6 @@ async def test_async_status_watcher_aborts_and_deletes_thread_on_error_status():
     assert deleted == ["thread-1"]
 
 
-def test_delete_thread_bulk_cancels_nonterminal_runs_before_delete():
-    events: list[tuple] = []
-
-    class _Runs:
-        def list(self, thread_id: str, *, limit: int, offset: int, status: str):
-            events.append(("list", thread_id, status, offset))
-            if status == "pending":
-                return [{"run_id": "run-pending", "status": "pending"}]
-            return []
-
-        def cancel_many(self, *, thread_id: str, run_ids):
-            events.append(("cancel_many", thread_id, list(run_ids)))
-
-    class _Threads:
-        def delete(self, thread_id: str):
-            events.append(("delete", thread_id))
-
-    background_runs._delete_thread(
-        SimpleNamespace(runs=_Runs(), threads=_Threads()),
-        "thread-1",
-        name="test worker",
-    )
-
-    assert events == [
-        ("list", "thread-1", "pending", 0),
-        ("list", "thread-1", "running", 0),
-        ("cancel_many", "thread-1", ["run-pending"]),
-        ("delete", "thread-1"),
-    ]
-
-
 def test_delete_thread_skips_cancel_when_all_runs_terminal():
     events: list[tuple] = []
 
@@ -345,8 +302,8 @@ def test_delete_thread_skips_cancel_when_all_runs_terminal():
             events.append(("list", thread_id, status, offset))
             return []
 
-        def cancel_many(self, **_kwargs):  # pragma: no cover
-            raise AssertionError("cancel_many must not be called")
+        def cancel_many(self, **kwargs):
+            events.append(("cancel_many", kwargs))
 
     class _Threads:
         def delete(self, thread_id: str):

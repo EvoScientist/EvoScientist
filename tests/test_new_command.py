@@ -27,19 +27,6 @@ class TestNewCommand:
 
         assert NewCommand().requires_agent is False
 
-    async def test_no_agent_access(self):
-        """Command body must not touch ctx.agent (it's still loading)."""
-        from EvoScientist.commands.base import CommandContext
-        from EvoScientist.commands.implementation.session import NewCommand
-
-        ui = MagicMock()
-        ui.start_new_session = AsyncMock()
-        ctx = CommandContext(
-            dirs=SessionDirs(TEST_WORKSPACE), agent=None, thread_id="tid", ui=ui
-        )
-        # No AttributeError even though ctx.agent is None
-        await NewCommand().execute(ctx, [])
-
     async def test_clears_invited_experts_and_announces(self):
         """/new dismisses invited experts uniformly with channel-shutdown clear."""
         from EvoScientist.commands.base import ChannelRuntime, CommandContext

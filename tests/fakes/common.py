@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import threading
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -32,6 +33,23 @@ from EvoScientist.paths import Workspace
 TEST_WORKSPACE = Workspace("/nonexistent/evosci-test-workspace")
 
 _DEFAULT_COPY_RESPONSE = object()
+
+
+class BusLoopThread:
+    """A dedicated event loop running in a background thread (like the bus)."""
+
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+
+    def __enter__(self):
+        self._thread.start()
+        return self.loop
+
+    def __exit__(self, *exc):
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self._thread.join(timeout=2)
+        self.loop.close()
 
 
 class FakeCommandUI(CommandUI):
@@ -355,9 +373,13 @@ class FakeGraphGateway(GraphGateway):
         self.process_status_error = process_status_error
         self.process_status_calls: list[str] = []
         self.checkpoint = checkpoint
-        # What ``wait_until_idle`` answers, and its calls.
+        # What ``wait_until_idle`` answers, and its calls. ``busy_until_waited``:
+        # busy when looked at (``timeout=0``), idle at the end of any wait.
         self.idle = True
+        self.busy_until_waited = False
         self.idle_waits: list[tuple[str, float]] = []
+        # The threads ``cancel`` was called for.
+        self.cancelled: list[str] = []
         self.requests: list[RunRequest] = []
         self.clone_calls: list[
             tuple[str, dict[str, Any] | None, GraphTarget | None]
@@ -507,7 +529,12 @@ class FakeGraphGateway(GraphGateway):
         timeout: float,
     ) -> bool:
         self.idle_waits.append((thread_id, timeout))
+        if self.busy_until_waited:
+            return timeout > 0
         return self.idle
+
+    async def cancel(self, target: GraphTarget, thread_id: str) -> None:
+        self.cancelled.append(thread_id)
 
     async def get_run_status(
         self,
@@ -667,11 +694,20 @@ class FakeLangGraphRunModule:
         return {"type": "success", "id": 1, "result": result}
 
     async def respond_command(self, params: dict[str, Any]) -> dict[str, Any]:
-        """``input.respond`` posted to ``/threads/{id}/commands``."""
+        """``input.respond`` posted to ``/threads/{id}/commands``.
+
+        A ``responses`` batch is recorded as one respond, merged into one
+        resume as the server does; its ``namespace`` lists each entry's.
+        """
+        entries = params.get("responses") or [params]
         self.responds.append(
             {
-                "input": {params["interrupt_id"]: params["response"]},
-                "namespace": params["namespace"],
+                "input": {e["interrupt_id"]: e["response"] for e in entries},
+                "namespace": (
+                    [e["namespace"] for e in entries]
+                    if "responses" in params
+                    else params["namespace"]
+                ),
                 "config": params["config"],
                 "metadata": params["metadata"],
             }
@@ -1174,7 +1210,9 @@ def no_config_rule(monkeypatch) -> None:
     import EvoScientist.channels.interaction as interaction_mod
 
     monkeypatch.setattr(
-        interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
+        interaction_mod,
+        "config_policy_snapshot",
+        lambda reqs, _settings=None: (None, {}),
     )
 
 

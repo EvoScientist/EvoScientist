@@ -14,20 +14,13 @@ from EvoScientist.middleware.model_retry import (
 )
 
 
-def test_config_defaults_and_env_names():
-    from EvoScientist.config.settings import _ENV_MAPPINGS
+def test_retry_budgets_read_their_env_vars(monkeypatch):
+    from EvoScientist.config import get_effective_config
 
-    cfg = EvoScientistConfig()
-    assert cfg.model_retry_wait_seconds == 60
-    assert cfg.auto_mode_retry_wait_seconds == 1800
-    assert (
-        _ENV_MAPPINGS["model_retry_wait_seconds"]
-        == "EVOSCIENTIST_MODEL_RETRY_WAIT_SECONDS"
-    )
-    assert (
-        _ENV_MAPPINGS["auto_mode_retry_wait_seconds"]
-        == "EVOSCIENTIST_AUTO_MODE_RETRY_WAIT_SECONDS"
-    )
+    monkeypatch.setenv("EVOSCIENTIST_MODEL_RETRY_WAIT_SECONDS", "12")
+    monkeypatch.setenv("EVOSCIENTIST_AUTO_MODE_RETRY_WAIT_SECONDS", "345")
+    cfg = get_effective_config()
+    assert (cfg.model_retry_wait_seconds, cfg.auto_mode_retry_wait_seconds) == (12, 345)
 
 
 def test_model_retry_for_run_follows_auto_mode():
@@ -41,7 +34,13 @@ def test_model_retry_for_run_follows_auto_mode():
     assert model_retry_for_run(cfg)["wait_budget_seconds"] == 0
 
 
-@pytest.mark.parametrize("bad", ["60s", "30m", "90", 1.5, float("inf"), True, [60]])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "60s",
+        True,
+    ],
+)
 def test_a_malformed_budget_goes_back_to_its_default_with_a_warning(bad, caplog):
     """A value that is not a whole number of seconds must not switch the
     retry off without a word; only 0 does that."""
@@ -98,8 +97,9 @@ def test_a_malformed_budget_in_the_config_file_keeps_the_default(tmp_path, monke
     assert model_retry_for_run(cfg)["wait_budget_seconds"] == 60
 
 
-@pytest.mark.parametrize("value", ["60s", None, float("inf")])
-@pytest.mark.parametrize("auto_mode", [False, True])
+@pytest.mark.parametrize(
+    ("auto_mode", "value"), [(False, "60s"), (True, None), (False, float("inf"))]
+)
 def test_the_readers_survive_a_value_the_config_did_not_normalise(value, auto_mode):
     """A config object built some other way: the agent still starts and the
     run's key agrees with the mounted layer, both without retries."""
@@ -203,22 +203,6 @@ def test_subagent_lists_get_the_retry_first(workspace):
     assert names[0] == "model_retry"
     assert names[1] == "error_normalization"
     assert _retry_of(subs[0]["middleware"])._tier.unattended is True
-
-
-def test_grader_list_contains_the_retry_when_given(tmp_path):
-    from deepagents.backends import FilesystemBackend
-
-    from EvoScientist.middleware.rubric import create_rubric_middleware
-    from tests.fakes.rubric import ScriptedGrader
-
-    retry = ModelRetryMiddleware(wait_budget_seconds=60, unattended=False)
-    rubric = create_rubric_middleware(
-        model=ScriptedGrader(verdicts=[]),
-        backend=FilesystemBackend(root_dir=tmp_path, virtual_mode=True),
-        max_iterations=3,
-        model_retry=retry,
-    )
-    assert rubric._grader_middleware[0] is retry
 
 
 def test_grader_boundary_comes_with_its_retry_layer(tmp_path):

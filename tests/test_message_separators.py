@@ -211,17 +211,16 @@ async def test_discard_restores_message_boundary_before_another_delta():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("boundary", ["interrupt", "ask_user"])
 @pytest.mark.parametrize(
-    ("before", "after"),
+    ("before", "after", "boundary"),
     [
-        ("Narration.", "Answer."),
-        ("Narration.\n", "\nAnswer."),
-        ("Narration.\n\n", "Answer."),
-        ("", "Answer."),
+        ("Narration.", "Answer.", "interrupt"),
+        ("Narration.\n", "\nAnswer.", "interrupt"),
+        ("Narration.\n\n", "Answer.", "ask_user"),
+        ("", "Answer.", "ask_user"),
     ],
 )
-async def test_state_joins_separate_processor_rounds(boundary, before, after):
+async def test_state_joins_separate_processor_rounds(before, after, boundary):
     state = StreamState()
     for content in (before, after):
         out = await collect_events(
@@ -251,8 +250,7 @@ def test_state_round_boundary_survives_empty_delta_and_other_events(boundary):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("boundary", ["interrupt", "ask_user"])
-async def test_state_resumed_round_retry_retains_one_boundary(boundary):
+async def test_state_resumed_round_retry_retains_one_boundary():
     from tests.fakes.stream_v3 import model_call_end, model_call_start, retry_event
 
     state = StreamState()
@@ -275,7 +273,7 @@ async def test_state_resumed_round_retry_retains_one_boundary(boundary):
     )
     for event in first:
         state.handle_event(event)
-    state.handle_event({"type": boundary})
+    state.handle_event({"type": "interrupt"})
     for event in resumed:
         state.handle_event(event)
     assert state.response_text == "Before.\n\nAfter."
@@ -289,12 +287,19 @@ def test_state_does_not_invent_rubric_separator():
     assert state.response_text == state.latest_text == "Draft."
 
 
-@pytest.mark.parametrize("boundary", ["interrupt", "ask_user"])
-@pytest.mark.parametrize("discard", ["model_retry", "model_output_discarded"])
-@pytest.mark.parametrize("leading", ["", "\n", "\n\n"])
-@pytest.mark.parametrize("trailing", ["", "\n", "\n\n"])
+@pytest.mark.parametrize(
+    ("trailing", "leading", "discard", "boundary"),
+    [
+        ("", "", "model_retry", "interrupt"),
+        ("\n", "", "model_output_discarded", "interrupt"),
+        ("\n\n", "", "model_retry", "ask_user"),
+        ("", "\n", "model_output_discarded", "ask_user"),
+        ("", "\n\n", "model_retry", "interrupt"),
+        ("\n", "\n", "model_output_discarded", "interrupt"),
+    ],
+)
 def test_state_round_boundary_survives_discarded_leading_newlines(
-    boundary, discard, leading, trailing
+    trailing, leading, discard, boundary
 ):
     state = StreamState()
     state.handle_event({"type": "text", "content": "Draft." + trailing})

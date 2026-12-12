@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Collection, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PureWindowsPath
@@ -556,7 +556,7 @@ def resolve_action_decision(
 # straight back to the model. Surfaces call ``close_parked_checkpoint`` so the
 # clear → patch → clear → verify sequence is shared with crash recovery, and
 # say why the turn ended.
-ParkedCloseReason = Literal["round_limit", "rejected", "unanswered"]
+ParkedCloseReason = Literal["round_limit", "rejected", "unanswered", "stopped"]
 
 HITL_ROUND_LIMIT_REJECT_MESSAGE = "approval round limit reached"
 
@@ -583,6 +583,11 @@ _ASKED_RESULT: dict[ParkedCloseReason, str] = {
         f"({HITL_ROUND_LIMIT_REJECT_MESSAGE}). The tool was not executed. "
         f"{_NO_RETRY}"
     ),
+    "stopped": (
+        "The approval request for the tool call `{name}` with id {call_id} was "
+        "withdrawn when the user stopped the turn. The tool was not executed. "
+        f"{_NO_RETRY}"
+    ),
 }
 # How the turn ended, for a call that did not run or did not finish: no retry ban.
 _TURN_ENDED: dict[ParkedCloseReason, str] = {
@@ -591,6 +596,7 @@ _TURN_ENDED: dict[ParkedCloseReason, str] = {
         "the turn ended with an approval request or question left unanswered"
     ),
     "round_limit": HITL_ROUND_LIMIT_REJECT_MESSAGE,
+    "stopped": "the turn ended when the user stopped it",
 }
 
 
@@ -652,14 +658,16 @@ def abandoned_tool_messages(
     rest were simply not executed; anywhere else a valid call had started.
     A malformed call never runs.
     """
-    from langchain_core.messages import ToolMessage
+    from langchain_core.messages import ToolMessage, add_notification_metadata
 
     from .EvoScientist import HITL_INTERRUPT_ON
+    from .message_meta import TURN_CLOSED_SOURCE
 
     results = []
     for call, invalid in _unanswered_calls(messages) or ():
         call_id = call["id"]
         name = call.get("name") or "tool"
+        asked = False
         if invalid or (parked_before_tools and name not in HITL_INTERRUPT_ON):
             content = (
                 f"The tool call for `{name}` with id {call_id} was not executed: "
@@ -667,16 +675,26 @@ def abandoned_tool_messages(
             )
         elif parked_before_tools:
             content = _ASKED_RESULT[reason].format(name=name, call_id=call_id)
+            asked = True
         else:
             content = (
                 f"The tool call for `{name}` with id {call_id} did not finish "
                 f"({_TURN_ENDED[reason]}). {_MAY_HAVE_RUN}"
             )
-        results.append(
-            ToolMessage(
-                content=content, name=name, tool_call_id=call_id, status="error"
-            )
+        result = ToolMessage(
+            content=content, name=name, tool_call_id=call_id, status="error"
         )
+        if asked and reason == "rejected":
+            # Tagged as HumanInTheLoopMiddleware tags a reject it resumes with.
+            result = add_notification_metadata(
+                result, source="hitl_interrupt_decision", data={"decision": "reject"}
+            )
+        else:
+            # Lets a replay tell this result from a tool that failed.
+            result = add_notification_metadata(
+                result, source=TURN_CLOSED_SOURCE, data={"asked": asked}
+            )
+        results.append(result)
     return results
 
 
@@ -685,6 +703,19 @@ def abandoned_tool_messages(
 # while it runs. The close is best effort: a pause left open is closed when
 # the next new message finds the thread idle.
 PAUSE_CLOSE_WAIT_SECONDS = 10.0
+# A decline waits up to an hour for the other tasks of the step; a stop
+# cancels them (``GraphGateway.cancel``).
+REJECT_WAIT_SECONDS = 3600.0
+_REJECT_WAIT = (
+    "Waiting for the other tasks of this step to finish before ending the turn"
+)
+REJECT_WAIT_NOTICE = f"{_REJECT_WAIT} (stop to cancel them)."
+# For a surface where a stop cannot reach the wait.
+REJECT_WAIT_NOTICE_NO_STOP = f"{_REJECT_WAIT}."
+REJECT_WAIT_GAVE_UP_NOTICE = (
+    "Stopped waiting for the other tasks; the approval is left open until the "
+    "next message."
+)
 
 
 async def close_parked_checkpoint(
@@ -694,6 +725,8 @@ async def close_parked_checkpoint(
     *,
     reason: ParkedCloseReason,
     wait_seconds: float | None = None,
+    on_busy: Callable[[], Awaitable[None]] | None = None,
+    interrupt_ids: Collection[str] | None = None,
 ) -> None:
     """End a parked HITL/ask_user turn without another model step.
 
@@ -708,13 +741,23 @@ async def close_parked_checkpoint(
     resume is not used: that resumes the agent. Raises when the thread is not
     left closed with every call answered, and raises ``ThreadBusyError``
     when the paused run is still working after *wait_seconds* (by default
-    ``PAUSE_CLOSE_WAIT_SECONDS``).
+    ``PAUSE_CLOSE_WAIT_SECONDS``). *on_busy* is awaited once before the
+    wait when the run is still working. With *interrupt_ids*, a thread
+    parked at none of them has moved on to another pause, which is left open.
     """
     from .gateway.types import ThreadBusyError
-    from .stream.events import _GatewayCheckpointOps, _recover_interrupted_graph_state
+    from .stream.events import (
+        _GatewayCheckpointOps,
+        _recover_interrupted_graph_state,
+        _snapshot_interrupt_ids,
+    )
 
     if wait_seconds is None:
         wait_seconds = PAUSE_CLOSE_WAIT_SECONDS
+    if on_busy is not None and not await gateway.wait_until_idle(
+        target, thread_id, timeout=0
+    ):
+        await on_busy()
     if not await gateway.wait_until_idle(target, thread_id, timeout=wait_seconds):
         message = (
             f"Thread {thread_id} still has a run in flight after "
@@ -723,9 +766,34 @@ async def close_parked_checkpoint(
         if wait_seconds:
             logging.getLogger(__name__).warning(message)
         raise ThreadBusyError(message)
+    ops = _GatewayCheckpointOps(gateway, target, thread_id)
+    config = {"configurable": {"thread_id": thread_id}}
+    snapshot = None
+    if interrupt_ids is not None:
+        try:
+            snapshot = await ops.aget_state(config)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Could not read the state of thread %s; its declined pause "
+                "was left open",
+                thread_id,
+                exc_info=True,
+            )
+            raise
+        pending = _snapshot_interrupt_ids(snapshot)
+        if pending and pending.isdisjoint(interrupt_ids):
+            logging.getLogger(__name__).info(
+                "Thread %s is parked at another pause (%s); the declined pause "
+                "(%s) is no longer pending, so it is left open",
+                thread_id,
+                ", ".join(sorted(pending)),
+                ", ".join(sorted(interrupt_ids)),
+            )
+            return
     ok = await _recover_interrupted_graph_state(
-        _GatewayCheckpointOps(gateway, target, thread_id),
-        {"configurable": {"thread_id": thread_id}},
+        ops,
+        config,
+        snapshot=snapshot,
         close_interrupts=True,
         close_reason=reason,
     )
@@ -733,6 +801,39 @@ async def close_parked_checkpoint(
         raise RuntimeError(
             f"Could not close parked HITL checkpoint on thread {thread_id}"
         )
+
+
+async def stop_thread_runs(gateway, target, thread_id: str) -> None:
+    """Cancel the thread's runs and close its pause (``GraphGateway.cancel``).
+
+    A failure is logged, not raised: the turn ends either way.
+    """
+    try:
+        await gateway.cancel(target, thread_id)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "Could not stop the runs on thread %s or close its approval; the "
+            "next message closes it once the thread is idle",
+            thread_id,
+            exc_info=True,
+        )
+
+
+async def close_stopped_pause(gateway, target, thread_id: str) -> None:
+    """Close the approval a stop left open, as rejected, without waiting.
+
+    When another task of the step is still running, the thread's runs are
+    stopped instead (``stop_thread_runs``), which closes the pause as
+    stopped. Other close failures raise, as ``close_parked_checkpoint``'s do.
+    """
+    from .gateway.types import ThreadBusyError
+
+    try:
+        await close_parked_checkpoint(
+            gateway, target, thread_id, reason="rejected", wait_seconds=0
+        )
+    except ThreadBusyError:
+        await stop_thread_runs(gateway, target, thread_id)
 
 
 def build_hitl_resume(interrupt_id: str, decisions: list[dict]) -> "Command":
@@ -743,7 +844,9 @@ def build_hitl_resume(interrupt_id: str, decisions: list[dict]) -> "Command":
     call ``execute`` do exactly that, and a flat resume raises
     ``RuntimeError: When there are multiple pending interrupts …``. Resuming a
     single id resolves that interrupt and re-parks the rest (they re-emit on the
-    next stream), so callers drain them one at a time. Safe for N=1 too.
+    next stream), so the Rich CLI drains them one at a time; the TUI and the
+    channels consumer answer them all with ``build_combined_resume``. Safe for
+    N=1 too.
     """
     from langgraph.types import Command
 
@@ -762,13 +865,54 @@ def build_ask_user_resume(interrupt_id: str | None, payload: dict) -> "Command":
     both interrupts are pending at once and a flat resume raises
     ``RuntimeError: When there are multiple pending interrupts …``. The
     keyed resume answers the interrupt the client displayed and re-parks the
-    rest, which re-emit on the next stream and are drained one at a time.
+    rest, which re-emit on the next stream and are drained one at a time (the
+    Rich CLI; the TUI and the consumer use ``build_combined_resume``).
     """
     from langgraph.types import Command
 
     if not interrupt_id or interrupt_id == "default":
         return Command(resume=payload)  # single unkeyed interrupt
     return Command(resume={interrupt_id: payload})
+
+
+_INTERRUPT_ID_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def is_interrupt_id(key: object) -> bool:
+    """Whether *key* has the shape LangGraph gives an interrupt id (xxh3-128 hex)."""
+    return isinstance(key, str) and _INTERRUPT_ID_RE.fullmatch(key) is not None
+
+
+def build_combined_resume(answers: dict[str, Any]) -> "Command":
+    """One resume for every pause of a stopped run, keyed by interrupt id.
+
+    *answers* maps each interrupt id to its answer (``{"decisions": [...]}``
+    for an approval, the ask_user payload for a question). Paused tasks that
+    are not in the map stay parked; tasks still running when a pause was
+    answered are re-run by the resume, so the resume goes out only once the
+    run has stopped.
+
+    One answer resumes exactly as ``build_hitl_resume`` /
+    ``build_ask_user_resume`` do. With more than one, LangGraph reads
+    ``resume`` as an id map only when every key is an interrupt id, so a
+    stray key (the stream decoders' ``"default"``) would hand the whole map
+    to one node as its answer: that raises instead.
+    """
+    from langgraph.types import Command
+
+    if not answers:
+        raise ValueError("build_combined_resume needs at least one answer")
+    if len(answers) == 1:
+        ((interrupt_id, answer),) = answers.items()
+        if not interrupt_id or interrupt_id == "default":
+            return Command(resume=answer)
+        return Command(resume={interrupt_id: answer})
+    if bad := [key for key in answers if not is_interrupt_id(key)]:
+        raise ValueError(
+            f"Cannot combine answers keyed by non-interrupt ids {bad!r}; "
+            "only one such answer can be resumed at a time"
+        )
+    return Command(resume=dict(answers))
 
 
 _SSH_OPTIONS_WITH_VALUE = {
@@ -2985,17 +3129,25 @@ class MergedSkillsBackend(BackendProtocol):
             result = backend.ls(path)
             for item in result.entries or []:
                 merged[item["path"]] = item
+        if not path.strip("/"):
+            # deepagents loads a source whose root holds SKILL.md as that one skill.
+            merged.pop("/SKILL.md", None)
         return LsResult(entries=sorted(merged.values(), key=lambda x: x["path"]))
 
     # -- grep: search all tiers --
 
     def grep(
-        self, pattern: str, path: str | None = None, glob: str | None = None
+        self,
+        pattern: str,
+        path: str | None = None,
+        glob: str | None = None,
+        *,
+        ignore_case: bool = False,
     ) -> GrepResult:
         matches = []
         for backend in self._backends():
             try:
-                result = backend.grep(pattern, path, glob)
+                result = backend.grep(pattern, path, glob, ignore_case=ignore_case)
                 matches.extend(result.matches or [])
             except Exception:
                 pass
@@ -3533,13 +3685,24 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         *,
         max_count: int | None = None,
         context_lines: int = 0,
+        ignore_case: bool = False,
     ) -> GrepResult:
         if path is not None and self._in_media(path):
             return self._media_view.grep(
-                pattern, path, glob, max_count=max_count, context_lines=context_lines
+                pattern,
+                path,
+                glob,
+                max_count=max_count,
+                context_lines=context_lines,
+                ignore_case=ignore_case,
             )
         result = super().grep(
-            pattern, path, glob, max_count=max_count, context_lines=context_lines
+            pattern,
+            path,
+            glob,
+            max_count=max_count,
+            context_lines=context_lines,
+            ignore_case=ignore_case,
         )
         result.matches = self._tool_paths(result.matches)
         return result

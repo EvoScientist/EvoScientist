@@ -300,6 +300,18 @@ class GraphGateway(Protocol):
         has nothing in flight between turns and returns ``True`` at once.
         """
 
+    async def cancel(self, target: GraphTarget, thread_id: str) -> None:
+        """Stop what runs on the thread and close what it left open as stopped.
+
+        Closes a pause, and the calls a run cut mid-step left without a
+        result; a clean thread with nothing running is left as it is. Raises
+        when the thread could not be closed. A stop that does not settle
+        within a few seconds is logged: the runs may still be going, and the
+        next message closes the pause once the thread is idle.
+        A local backend's run is stopped by cancelling its task, so there it
+        only closes the thread.
+        """
+
     async def update_state_values(
         self,
         target: GraphTarget,

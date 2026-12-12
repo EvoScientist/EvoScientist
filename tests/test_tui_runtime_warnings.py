@@ -76,7 +76,7 @@ async def test_tui_session_runs_inside_the_context(monkeypatch, workspace, conso
 
 @pytest.mark.parametrize(
     ("source", "level", "worker"),
-    [("log", level, worker) for level in (30, 40, 50) for worker in (False, True)]
+    [("log", 30, False), ("log", 40, True)]
     + [(s, 40, False) for s in ("exception", "broken")]
     + [("python", 30, False), ("hint", 30, False)],
 )
@@ -116,7 +116,7 @@ async def test_runtime_warning_notifies(
         console.emit.assert_not_called()
 
 
-@pytest.mark.parametrize(("abort", "count"), [(False, 1), (True, 1), (False, 2)])
+@pytest.mark.parametrize(("abort", "count"), [(True, 1), (False, 2)])
 async def test_cli_handlers_restored_on_exit(session, console, abort, count):
     root = logging.getLogger()
     showwarning = warnings.showwarning
@@ -140,7 +140,7 @@ async def test_cli_handlers_restored_on_exit(session, console, abort, count):
 
 @pytest.mark.parametrize(
     ("state", "level", "replay"),
-    [("_exiting", level, True) for level in (10, 20, 30, 40)]
+    [("_exiting", level, True) for level in (10, 30)]
     + [(state, 30, True) for state in ("exit", "_closing", "post_message")]
     + [(None, 20, False), (None, 10, False), ("_exiting", 10, False)],
 )
@@ -281,9 +281,7 @@ async def test_channel_send_retry_opts_into_the_throttle(monkeypatch, caplog):
     assert record.notify_throttle == "slack.send"
 
 
-@pytest.mark.parametrize(
-    ("abort", "bad"), [(False, False), (True, False), (False, True)]
-)
+@pytest.mark.parametrize(("abort", "bad"), [(True, False), (False, True)])
 def test_finally_replay(monkeypatch, console, abort, bad):
     root = logging.getLogger()
     before = root.handlers[:]

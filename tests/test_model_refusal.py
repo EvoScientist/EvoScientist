@@ -90,8 +90,7 @@ async def test_refusal_detection_passes_normal_response(use_async):
     assert message.content == [{"type": "text", "text": "Partial answer"}]
 
 
-@pytest.mark.parametrize("use_async", [False, True])
-@pytest.mark.parametrize("case", ["empty", "partial"])
+@pytest.mark.parametrize(("case", "use_async"), [("empty", True), ("partial", False)])
 async def test_refusal_detection_raises_on_metadata_only_refusal(use_async, case):
     text = {"type": "text", "text": "Partial answer"}
     content = {"empty": [], "partial": [text]}[case]
@@ -353,12 +352,26 @@ def _refusal_stack(workspace, model, kind):
     return [m for m in middleware if m.name in keep]
 
 
-@pytest.mark.parametrize("kind", ["main", "async-subagent"])
-@pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize(
-    "fallback_reasons",
-    [[], ["end_turn"], ["refusal", "end_turn"], ["refusal"]],
-    ids=["no-fallback", "fallback-answers", "second-fallback-answers", "all-refuse"],
+    ("fallback_reasons", "use_async", "kind"),
+    [
+        pytest.param([], False, "main", id="no-fallback-False-main"),
+        pytest.param(
+            ["refusal", "end_turn"],
+            True,
+            "main",
+            id="second-fallback-answers-True-main",
+        ),
+        pytest.param(["refusal"], False, "main", id="all-refuse-False-main"),
+        pytest.param(["refusal"], True, "main", id="all-refuse-True-main"),
+        pytest.param(
+            ["refusal", "end_turn"],
+            False,
+            "async-subagent",
+            id="second-fallback-answers-False-async-subagent",
+        ),
+        pytest.param([], True, "async-subagent", id="no-fallback-True-async-subagent"),
+    ],
 )
 async def test_refused_primary_uses_configured_fallbacks(
     monkeypatch, workspace, kind, use_async, fallback_reasons

@@ -43,6 +43,8 @@ class TestRunGit:
                 run_git(["--version"], timeout=5)
 
         assert excinfo.value.__cause__ is missing
+        # Callers already turn RuntimeError into a clean error result.
+        assert isinstance(excinfo.value, RuntimeError)
         message = str(excinfo.value)
         assert message.startswith("git was not found on PATH.")
         assert "https://git-scm.com/downloads" in message
@@ -65,10 +67,6 @@ class TestRunGit:
         record = next(r for r in caplog.records if r.name == "EvoScientist.git_cli")
         assert record.getMessage() == "could not start git"
         assert record.exc_info[1] is too_many
-
-    def test_git_not_found_is_a_runtime_error(self):
-        # Callers already turn RuntimeError into a clean error result.
-        assert issubclass(GitNotFoundError, RuntimeError)
 
     def test_other_start_errors_name_the_cause(self):
         """git is on PATH but cannot start: no install hint, the real cause."""
@@ -252,11 +250,6 @@ class TestCloneRepo:
 
         argv = run.call_args.args[0]
         assert argv[argv.index("--branch") + 1] == "v1"
-
-    def test_missing_git_raises_git_not_found(self):
-        with patch(_RUN, side_effect=FileNotFoundError(2, "No such file", "git")):
-            with pytest.raises(GitNotFoundError):
-                clone_repo("owner/repo", None, "/tmp/dest")
 
     def test_timeout_reports_timed_out(self):
         with patch(_RUN, side_effect=subprocess.TimeoutExpired("git", CLONE_TIMEOUT)):

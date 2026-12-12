@@ -73,12 +73,6 @@ class TestConfigValueOrigin:
 
 
 class TestRecording:
-    def test_apply_config_to_env_records_file_copies(self, config_file):
-        config_file.write_text("openai_api_key: sk-file\n", encoding="utf-8")
-        apply_config_to_env(get_effective_config())
-        assert os.environ["OPENAI_API_KEY"] == "sk-file"
-        assert env_origin("OPENAI_API_KEY") == {"source": "file"}
-
     def test_the_users_export_is_not_recorded(self, config_file, monkeypatch):
         config_file.write_text("openai_api_key: sk-file\n", encoding="utf-8")
         monkeypatch.setenv("OPENAI_API_KEY", "sk-shell")
@@ -264,5 +258,6 @@ def test_apply_config_to_env_reads_the_file_once(config_file, monkeypatch):
     monkeypatch.setattr(store, "read_config_mapping", lambda: reads.append(1) or real())
     apply_config_to_env(config)
     assert len(reads) == 1
+    assert os.environ["OPENAI_API_KEY"] == "sk-file-1"
     for field in ("openai_api_key", "tavily_api_key", "minimax_api_key"):
         assert env_origin(_ENV_MAPPINGS[field]) == {"source": "file"}

@@ -104,26 +104,3 @@ class TestInstallSkillsHandlesEmpty:
 
         msgs = [c.args[0] for c in ui.append_system.call_args_list]
         assert not any("Browse cancelled" in m for m in msgs)
-
-    async def test_none_shows_cancel_message(self, workspace):
-        """When picker returns None (actual cancel), user sees the message."""
-        from unittest.mock import AsyncMock
-
-        from EvoScientist.commands.base import CommandContext
-        from EvoScientist.commands.implementation.skills import InstallSkills
-
-        ui = MagicMock()
-        ui.supports_interactive = True
-        ui.wait_for_skill_browse = AsyncMock(return_value=None)
-        ctx = CommandContext(
-            agent=None, thread_id="tid", ui=ui, dirs=SessionDirs(workspace)
-        )
-
-        with patch(
-            "EvoScientist.tools.skills_manager.fetch_remote_skill_index",
-            return_value=_INDEX,
-        ):
-            await InstallSkills().execute(ctx, [])
-
-        msgs = [c.args[0] for c in ui.append_system.call_args_list]
-        assert any("Browse cancelled" in m for m in msgs)

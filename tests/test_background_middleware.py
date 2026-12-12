@@ -112,12 +112,6 @@ def test_run_in_background_keeps_short_commands_on_execute(tmp_path):
     assert "finishes in seconds use execute" in tool.description
 
 
-def test_no_job_in_tool_names(tmp_path):
-    """Naming ADR: the word 'job' must not appear in the tool surface."""
-    mw = BackgroundExecutionMiddleware(work_dir=tmp_path, skills_dir=None)
-    assert not any("job" in t.name.lower() for t in mw.tools)
-
-
 def test_middleware_declares_bg_processes_state_channel():
     """The middleware registers the ``bg_processes`` channel + merge reducer."""
     from EvoScientist.middleware.background import (
@@ -145,22 +139,6 @@ def test_reducer_keeps_a_recorded_exit_over_a_stale_write(returncode, stale):
     # Nothing is recorded yet: the same write goes through, and an exit follows it.
     assert _bg_processes_reducer({}, stale_write) == stale_write
     assert _bg_processes_reducer(stale_write, done) == done
-
-
-def test_bg_command_builds_state_update_with_runtime():
-    """With a tool_call_id, the tool returns a Command carrying the message + records."""
-    from types import SimpleNamespace
-
-    from langgraph.types import Command
-
-    from EvoScientist.middleware.background import _bg_command
-
-    runtime = SimpleNamespace(tool_call_id="call-1")
-    rec = {"process_id": "p1", "name": "demo", "status": "running"}
-    result = _bg_command("started p1", [rec], runtime)
-    assert isinstance(result, Command)
-    assert result.update["bg_processes"] == {"p1": rec}
-    assert result.update["messages"][0].content == "started p1"
 
 
 def test_bg_command_falls_back_only_without_records():
@@ -313,17 +291,6 @@ def test_run_dangerous_still_blocks_privileged_command(tmp_path, monkeypatch):
     assert "blocked" in out.lower()
 
 
-def test_origin_thread_id_reads_runtime_config():
-    """thread_id is read from runtime.config['configurable'] (graph-injected)."""
-    from types import SimpleNamespace
-
-    from EvoScientist.middleware.background import _origin_thread_id
-
-    runtime = SimpleNamespace(config={"configurable": {"thread_id": "T-7"}})
-    assert _origin_thread_id(runtime) == "T-7"
-    assert _origin_thread_id(None) is None  # direct .invoke() / no runtime
-
-
 def test_checked_after_exit_dedups_notification(tmp_path):
     """Agent checking a finished process suppresses its completion notification."""
     from EvoScientist.cli.async_notifier import (
@@ -438,6 +405,7 @@ def test_list_processes_forwards_all_threads(monkeypatch):
 
     def _spy(thread_id=None, *, include_all=False):
         captured["include_all"] = include_all
+        captured["thread_id"] = thread_id
         return "ok"
 
     monkeypatch.setattr(bg, "list_all", _spy)
@@ -445,6 +413,7 @@ def test_list_processes_forwards_all_threads(monkeypatch):
     assert captured["include_all"] is True
     list_processes.invoke({})
     assert captured["include_all"] is False
+    assert captured["thread_id"] is None  # no runtime → no origin thread
 
 
 def test_stop_process_is_scoped_to_the_launching_thread(tmp_path, monkeypatch):

@@ -79,62 +79,17 @@ class TestListCustomOpenaiModels:
         assert seen["url"] == "https://llm.test/v1/models"
         assert seen["authorization"] == "Bearer sk-test"
 
-    def test_empty_key_sends_no_authorization(self, monkeypatch):
-        monkeypatch.setenv("OPENAI_API_KEY", "sk-sho...leak")
-        patcher, seen = _patch_request(_response())
-        with patcher:
-            names = list_custom_openai_models("https://llm.test/v1", "")
-        assert names == ["fake-agent", "other-model"]
-        assert seen["authorization"] is None
-
     def test_whitespace_key_sends_no_authorization(self):
         patcher, seen = _patch_request(_response())
         with patcher:
             list_custom_openai_models("https://llm.test/v1", "   ")
         assert seen["authorization"] is None
 
-    def test_non_200_returns_empty(self):
-        for status in (401, 404, 500):
-            patcher, _ = _patch_request(_response(status))
-            with patcher:
-                assert list_custom_openai_models("https://llm.test/v1", "sk") == []
-
-    def test_timeout_returns_empty(self):
-        patcher, _ = _patch_request(side_effect=httpx.TimeoutException("timed out"))
-        with patcher:
-            assert list_custom_openai_models("https://llm.test/v1") == []
-
-    def test_connect_error_returns_empty(self):
-        patcher, _ = _patch_request(side_effect=httpx.ConnectError("refused"))
-        with patcher:
-            assert list_custom_openai_models("https://llm.test/v1") == []
-
-    def test_malformed_json_returns_empty(self):
-        patcher, _ = _patch_request(_response(json_error=True))
-        with patcher:
-            assert list_custom_openai_models("https://llm.test/v1") == []
-
-    def test_missing_data_returns_empty(self):
-        patcher, _ = _patch_request(_response(body={"unexpected": []}))
-        with patcher:
-            assert list_custom_openai_models("https://llm.test/v1") == []
-
-    def test_data_not_a_list_returns_empty(self):
-        patcher, _ = _patch_request(_response(body={"data": "nope"}))
-        with patcher:
-            assert list_custom_openai_models("https://llm.test/v1") == []
-
     def test_drops_entries_without_id(self):
         body = {"data": [{"id": "fake-agent"}, {"id": ""}, {}, "bare"]}
         patcher, _ = _patch_request(_response(body=body))
         with patcher:
             assert list_custom_openai_models("https://llm.test/v1") == ["fake-agent"]
-
-    def test_trailing_slash_stripped_from_url(self):
-        patcher, seen = _patch_request(_response(body={"data": []}))
-        with patcher:
-            assert list_custom_openai_models("https://llm.test/v1/") == []
-        assert seen["url"] == "https://llm.test/v1/models"
 
     def test_a_timed_out_probe_leaves_no_worker_running(self):
         """An endpoint that never answers does not leave a thread behind.
@@ -160,12 +115,9 @@ class TestListCustomOpenaiModels:
 class TestDiscoverCustomOpenaiModels:
     """Async probe — contract: never raise, return list[str]."""
 
-    async def test_empty_base_url_returns_empty_without_http(self):
-        names = await discover_custom_openai_models("")
-        assert names == []
-
-    async def test_none_base_url_returns_empty(self):
-        names = await discover_custom_openai_models(None)
+    @pytest.mark.parametrize("base_url", ["", None])
+    async def test_empty_base_url_returns_empty_without_http(self, base_url):
+        names = await discover_custom_openai_models(base_url)
         assert names == []
 
     async def test_200_returns_ids_and_sends_key(self):

@@ -6,7 +6,6 @@ import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from EvoScientist.channels.debug import (
-    TraceMixin,
     debug_trace_enabled,
     emit_debug_event,
     emit_debug_event_if,
@@ -255,31 +254,6 @@ async def test_format_fallback_emits_event(caplog):
         await ch._send_with_format_fallback(_failing_send, "<b>hi</b>", "hi")
     assert "outbound_format_fallback" in caplog.text
     assert call_count == 2
-
-
-# ── TraceMixin tests ─────────────────────────────────────────────────
-
-
-def _make_trace_stub(logger_name: str = "tests.mixin") -> TraceMixin:
-    """Create a minimal TraceMixin instance for testing."""
-
-    class _Stub(TraceMixin):
-        name = "stub"
-
-        def __init__(self):
-            self._debug_trace = True
-            self._trace_logger = logging.getLogger(logger_name)
-
-    return _Stub()
-
-
-def test_trace_mixin_trace_event(caplog):
-    stub = _make_trace_stub("tests.mixin")
-    with caplog.at_level(logging.DEBUG, logger="tests.mixin"):
-        stub._trace_event("some_event", key="val")
-    assert "event=some_event" in caplog.text
-    assert "channel=stub" in caplog.text
-    assert "key=val" in caplog.text
 
 
 async def test_standalone_dispatcher_treats_false_send_as_error(caplog):

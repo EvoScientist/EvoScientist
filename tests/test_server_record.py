@@ -110,14 +110,6 @@ def test_write_record_removes_starters_variables(server_env):
         assert name not in os.environ
 
 
-def test_write_record_records_server_its_starter_does_not_own(server_env, monkeypatch):
-    monkeypatch.setenv(server_record.LASTING_VAR, "0")
-
-    server_record.write_record()
-
-    assert _read()["lasting"] is False
-
-
 def test_write_record_names_owner_of_server_it_does_not_outlive(
     server_env, monkeypatch
 ):
@@ -126,7 +118,9 @@ def test_write_record_names_owner_of_server_it_does_not_outlive(
 
     server_record.write_record()
 
-    assert _read()[server_record.OWNER_PID_KEY] == 10
+    record = _read()
+    assert record[server_record.OWNER_PID_KEY] == 10
+    assert record["lasting"] is False
 
 
 def test_write_record_names_no_owner_of_lasting_server(server_env):
@@ -142,7 +136,11 @@ def test_write_record_names_no_owner_it_cannot_find(server_env, monkeypatch):
 
     server_record.write_record()
 
-    assert server_record.OWNER_PID_KEY not in _read()
+    record = _read()
+    assert server_record.OWNER_PID_KEY not in record
+    # The server names itself, not the starter it cannot find.
+    assert record["pid"] == 30
+    assert record[server_record.BREAK_GROUP_KEY] is False
 
 
 def test_write_record_without_starter_names_itself(server_env, monkeypatch):
@@ -160,18 +158,6 @@ def test_write_record_without_starter_names_itself(server_env, monkeypatch):
     assert record["pid"] == 30
     assert "lasting" not in record
     assert "config_fingerprint" not in record
-    assert record[server_record.BREAK_GROUP_KEY] is False
-
-
-def test_write_record_names_itself_when_starter_is_not_ancestor(
-    server_env, monkeypatch
-):
-    monkeypatch.setenv(server_record.SPAWNER_PID_VAR, "999")
-
-    server_record.write_record()
-
-    record = _read()
-    assert record["pid"] == 30
     assert record[server_record.BREAK_GROUP_KEY] is False
 
 
@@ -281,12 +267,6 @@ def test_write_record_failure_stops_server(server_env, monkeypatch, caplog):
 
     assert "Could not write the server's record" in caplog.text
     assert server_env == []
-
-
-def test_write_record_writes_server_as_starting(server_env):
-    server_record.write_record()
-
-    assert _read()[server_record.PHASE_KEY] == server_record.STARTING
 
 
 def test_mark_serving_without_agents_shell_still_writes(server_env, monkeypatch):

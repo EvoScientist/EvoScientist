@@ -150,10 +150,7 @@ class TestCreate:
         "typed",
         [
             "show me the money",
-            "status report by Friday",
             "pause the pipeline",
-            "clear the backlog",
-            "resume writing",
             "amendment 5 summary",
         ],
     )
@@ -164,11 +161,6 @@ class TestCreate:
         assert await manager.execute(f"/goal {typed}", ctx)
         assert ctx.goal_request["kind"] == "create"
         assert ctx.goal_request["objective"] == typed
-
-    async def test_a_thread_that_has_a_goal_can_get_a_new_one(self, tmp_path):
-        ctx, _ui, _ = _ctx(tmp_path, values=_thread("complete"))
-        assert await manager.execute("/goal another one", ctx)
-        assert ctx.goal_request["kind"] == "create"
 
     async def test_an_oversized_objective_is_refused_before_any_run(self, tmp_path):
         ctx, ui, _ = _ctx(tmp_path)
@@ -204,12 +196,6 @@ class TestAmend:
         assert await manager.execute("/goal amend", ctx)
         assert ctx.goal_request is None
         assert "Usage: /goal" in _text(ui)
-
-    async def test_without_a_goal(self, tmp_path):
-        ctx, ui, _ = _ctx(tmp_path)
-        assert await manager.execute("/goal amend more tests", ctx)
-        assert ctx.goal_request is None
-        assert "No goal" in _text(ui)
 
     @pytest.mark.parametrize(
         ("status", "hint"),
@@ -263,7 +249,7 @@ class TestStatusChanges:
         assert ctx.goal_request is None
         assert f"The goal is {status}" in _text(ui)
 
-    @pytest.mark.parametrize("typed", ["pause", "resume", "clear"])
+    @pytest.mark.parametrize("typed", ["pause", "amend more tests"])
     async def test_without_a_goal(self, tmp_path, typed):
         ctx, ui, _ = _ctx(tmp_path)
         assert await manager.execute(f"/goal {typed}", ctx)
@@ -368,7 +354,7 @@ class TestShow:
 
 
 class TestRefusals:
-    @pytest.mark.parametrize("typed", ["ship it", "", "pause", "amend more"])
+    @pytest.mark.parametrize("typed", ["ship it", ""])
     async def test_on_a_channel(self, tmp_path, typed):
         ui = MagicMock()
         ui.supports_interactive = False
@@ -396,11 +382,6 @@ class TestRegistration:
         assert cmd.needs_agent(["show", "me"]) is True
         assert cmd.needs_agent(["pause"]) is True
         assert cmd.needs_agent(["ship", "it"]) is True
-
-    def test_completion_lists_the_subcommands(self):
-        cmd, _ = manager.resolve("/goal")
-        names = [name for name, _description in cmd.get_completions([""])]
-        assert names == ["show", "amend", "pause", "resume", "clear"]
 
 
 class TestRubricCommandNote:

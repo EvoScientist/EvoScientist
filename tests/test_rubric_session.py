@@ -33,6 +33,9 @@ class TestReadRubricText:
         (tmp_path / "blank.md").write_text(" \n", encoding="utf-8")
         with pytest.raises(RubricTextError, match="is empty"):
             read_rubric_text("@blank.md", base_dir=tmp_path)
+        (tmp_path / "bom.md").write_bytes(b"\xef\xbb\xbf")
+        with pytest.raises(RubricTextError, match="is empty"):
+            read_rubric_text("@bom.md", base_dir=tmp_path)
 
     def test_missing_directory_and_binary_files_raise_could_not_read(self, tmp_path):
         with pytest.raises(RubricTextError, match="could not read"):

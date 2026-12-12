@@ -575,21 +575,9 @@ def test_server_start_that_lost_race_says_it_reused(monkeypatch, tmp_path):
     assert "started from" not in output
 
 
-def test_server_status_names_configured_port_of_server_on_another(
-    monkeypatch,
-):
-    """langgraph_dev_port changed while the server ran."""
-    _status_server(monkeypatch, projects=[], record=_record(port=7000))
-
-    output = _status_output()
-
-    assert "on port 7000" in output
-    assert "configured port is 6174" in output
-
-
 def test_server_status_lists_projects_of_server_on_another_port(monkeypatch):
     """The projects are the recorded server's, whatever answers on the
-    configured port."""
+    configured port (langgraph_dev_port changed while the server ran)."""
     urls = _status_server(
         monkeypatch,
         projects=[{"workspace_dir": "/p/a", "missing": False}],
@@ -600,6 +588,7 @@ def test_server_status_lists_projects_of_server_on_another_port(monkeypatch):
 
     assert [url.rsplit("//", 1)[-1] for url in urls] == ["192.0.2.10:7000"]
     assert "on port 7000" in output
+    assert "configured port is 6174" in output
     assert "/p/a" in output
 
 
@@ -763,12 +752,8 @@ def test_server_status_without_projects_says_none(monkeypatch):
         (lambda: registration.OtherServerError("another data folder"), "not listed"),
         (lambda: OlderServerError(), "could not be read"),
         (lambda: registration.RegistrationError("timed out"), "could not be read"),
-        (
-            lambda: registration.RegistrationError("Cannot read the local secret"),
-            "could not be read",
-        ),
     ],
-    ids=["another_data_folder", "older_server", "read_failure", "unreadable_secret"],
+    ids=["another_data_folder", "older_server", "read_failure"],
 )
 def test_server_status_says_why_projects_are_not_listed(monkeypatch, error, said):
     _status_server(monkeypatch, error=error())

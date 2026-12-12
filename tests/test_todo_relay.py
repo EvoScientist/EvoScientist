@@ -201,11 +201,14 @@ async def test_tui_task_list_empties_when_the_list_is_cleared(monkeypatch, works
 
 async def test_tui_task_list_goes_above_the_call_that_wrote_it(monkeypatch, workspace):
     pytest.importorskip("textual")
+    from rich.console import Console
+
     from EvoScientist.cli.widgets.todo_widget import TodoWidget
     from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
     from tests.fakes.tui import run_turn
 
     orders: list = []
+    todos: list = []
 
     def watch_chat(app):
         chat = app.query_one("#chat")
@@ -213,6 +216,7 @@ async def test_tui_task_list_goes_above_the_call_that_wrote_it(monkeypatch, work
 
         async def mount_and_record(*widgets, **kwargs):
             await mount(*widgets, **kwargs)
+            todos.extend(w for w in widgets if isinstance(w, TodoWidget))
             orders.append(
                 [
                     type(w)
@@ -223,9 +227,15 @@ async def test_tui_task_list_goes_above_the_call_that_wrote_it(monkeypatch, work
 
         monkeypatch.setattr(chat, "mount", mount_and_record)
 
-    await run_turn(monkeypatch, workspace, [_turn([("A", True)])], prepare=watch_chat)
+    await run_turn(
+        monkeypatch, workspace, [_turn([("Search papers", True)])], prepare=watch_chat
+    )
 
     assert orders[-1] == [TodoWidget, ToolCallWidget]
+    console = Console(width=80)
+    with console.capture() as shown:
+        console.print(todos[0].content)
+    assert "Search papers" in shown.get()
 
 
 class TestStandaloneConsumer:

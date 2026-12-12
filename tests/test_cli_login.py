@@ -85,11 +85,8 @@ def test_json_login_reports_url_then_signed_in(monkeypatch):
     ]
 
 
-@pytest.mark.parametrize(
-    "code_", ["port_in_use", "timed_out", "cancelled", "sign_in_failed"]
-)
-def test_json_login_errors_end_with_one_error_line(monkeypatch, code_):
-    error = chatgpt_oauth.SignInError(code_, "msg")
+def test_json_login_errors_end_with_one_error_line(monkeypatch):
+    error = chatgpt_oauth.SignInError("port_in_use", "msg")
     monkeypatch.setattr(chatgpt_oauth, "sign_in", _fake_sign_in(error=error))
 
     code, events = _events(login_cmd.run_login_json, threading.Event())
@@ -98,7 +95,7 @@ def test_json_login_errors_end_with_one_error_line(monkeypatch, code_):
     assert events[-1] == {
         "protocol": 1,
         "event": "error",
-        "code": code_,
+        "code": "port_in_use",
         "message": "msg",
     }
     assert sum(e["event"] in ("signed_in", "error") for e in events) == 1

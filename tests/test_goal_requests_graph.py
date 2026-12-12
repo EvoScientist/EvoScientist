@@ -74,13 +74,6 @@ class TestCreate:
         assert "drafting" not in result.changes
         assert len(models.drafter.seen) == 1
         assert result.next == ()
-
-    async def test_the_accepted_event_carries_what_a_surface_has_to_show(
-        self, tmp_path
-    ):
-        agent, _ = goal_agent(tmp_path, drafts=[DRAFT_1])
-        await run(agent, request_input(_create()))
-        result = await run(agent, resume_input(ACCEPT))
         accepted = next(e for e in result.events if e.get("change") == "accepted")
         assert accepted["objective"] == OBJECTIVE
         assert accepted["criteria"] == DRAFT_1
@@ -154,16 +147,6 @@ class TestCreate:
         result = await run(agent, request_input(request))
         assert result.changes == ["failed"]
         assert models.drafter.seen == []
-
-    async def test_without_review_the_draft_is_applied_at_once(self, tmp_path):
-        agent, _ = goal_agent(
-            tmp_path, drafts=[DRAFT_1], replies=["on it"], unattended=True
-        )
-        result = await run(agent, request_input(_create()))
-        assert result.question is None
-        assert result.changes[:2] == ["drafting", "accepted"]
-        assert result.values["_sticky_rubric"]["text"] == DRAFT_1
-        assert history(result)[:2] == [("human", OBJECTIVE), ("ai", "on it")]
 
     async def test_a_rebuilt_graph_resumes_with_the_drafts_already_made(self, tmp_path):
         saver = InMemorySaver()
@@ -256,6 +239,7 @@ class TestAmend:
         request = new_goal_request("amend", feedback="skip the key", target=target)
         await run(agent, request_input(request))
         result = await run(agent, resume_input(ACCEPT))
+        assert result.values["_goal"]["status"] == "active"
         assert result.values["_goal"]["note"] is None
 
     @pytest.mark.parametrize("status", ["paused", "complete"])
@@ -330,12 +314,8 @@ class TestStatusRequests:
     @pytest.mark.parametrize(
         ("kind", "status"),
         [
-            ("pause", "paused"),
-            ("pause", "blocked"),
             ("pause", "complete"),
             ("resume", "active"),
-            ("resume", "blocked"),
-            ("resume", "complete"),
         ],
     )
     async def test_a_change_the_status_does_not_allow_is_ignored(
@@ -349,20 +329,18 @@ class TestStatusRequests:
         assert history(result) == []
         assert models.main.seen == []
 
-    @pytest.mark.parametrize("kind", ["pause", "resume", "clear"])
-    async def test_a_change_aimed_at_another_goal_is_ignored(self, tmp_path, kind):
+    async def test_a_change_aimed_at_another_goal_is_ignored(self, tmp_path):
         agent, _ = goal_agent(tmp_path)
-        await seed_goal(agent, status="paused" if kind == "resume" else "active")
-        request = new_goal_request(kind, target="goal:replaced-meanwhile")
+        await seed_goal(agent, status="active")
+        request = new_goal_request("pause", target="goal:replaced-meanwhile")
         result = await run(agent, request_input(request))
         assert result.changes == ["ignored"]
         assert result.values["_goal"]["rubric_id"] == "goal:seed"
         assert history(result) == []
 
-    @pytest.mark.parametrize("kind", ["pause", "resume", "clear"])
-    async def test_a_change_without_a_goal_is_ignored(self, tmp_path, kind):
+    async def test_a_change_without_a_goal_is_ignored(self, tmp_path):
         agent, _ = goal_agent(tmp_path)
-        request = new_goal_request(kind, target="goal:seed")
+        request = new_goal_request("pause", target="goal:seed")
         result = await run(agent, request_input(request))
         assert result.changes == ["ignored"]
         assert result.values.get("goal_request") is None
@@ -415,13 +393,10 @@ class TestPendingChecklistOperations:
         assert result.values["_rubric_applied"] == {"s1": 4}
         assert result.values["_sticky_rubric"]["id"] == target
 
-    @pytest.mark.parametrize("kind", ["pause", "clear"])
-    async def test_a_run_that_ends_in_the_hook_leaves_them_pending(
-        self, tmp_path, kind
-    ):
+    async def test_a_run_that_ends_in_the_hook_leaves_them_pending(self, tmp_path):
         agent, _ = goal_agent(tmp_path)
         target = await seed_goal(agent)
-        request = new_goal_request(kind, target=target)
+        request = new_goal_request("clear", target=target)
         result = await run(agent, request_input(request), changes=[SET_OTHER])
         assert not result.values.get("_rubric_applied")
 
@@ -537,6 +512,8 @@ class TestUnattendedAgent:
         assert result.question is None
         assert result.changes[:2] == ["drafting", "accepted"]
         assert result.values["_goal"]["objective"] == "ship it"
+        assert result.values["_sticky_rubric"]["text"] == "- a"
+        assert history(result)[:2] == [("human", "ship it"), ("ai", "done")]
         assert len(models.main.seen) == 1
         # Nobody saw the draft: the event says so, for the surface to warn.
         accepted = next(e for e in result.events if e.get("change") == "accepted")

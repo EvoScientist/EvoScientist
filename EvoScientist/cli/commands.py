@@ -3526,7 +3526,9 @@ def _main_callback(
                         )
                         raise typer.Exit(1)
                 else:
-                    tid = await graph_gateway.create_thread()
+                    tid = await graph_gateway.create_thread(
+                        GraphTarget(**dirs.metadata())
+                    )
                     session_dirs = dirs
                 if in_process:
                     console.print("[dim]Loading agent...[/dim]")

@@ -400,7 +400,10 @@ class _PerRunLimitsSummarizationMiddleware(SummarizationMiddleware):
             value = request.model_settings.get(key, getattr(state[0], key, None))
             if isinstance(value, int) and not isinstance(value, bool):
                 output = max(output, value)
-        return max(0, int(state[1] * 0.95) - output)
+        headroom = int(state[1] * 0.95)
+        # As upstream: an output that fills the budget reserves a quarter of the window.
+        reserved = output if output < headroom else min(output, state[1] // 4)
+        return max(0, headroom - reserved)
 
 
 def create_per_run_summarization_middleware(

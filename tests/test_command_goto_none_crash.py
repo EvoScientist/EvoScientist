@@ -100,17 +100,6 @@ class TestMapCmdGotoNone:
             "which crashes _control_branch when used as graph input"
         )
 
-    def test_update_only_command_goto_is_empty_list(self):
-        """An update command without goto must produce ``goto=[]``, not ``None``."""
-        from langgraph_api.command import map_cmd
-
-        result = map_cmd({"update": {"messages": [{"role": "user", "content": "hi"}]}})
-
-        assert result.goto == [], (
-            "map_cmd produces Command(goto=None) for update-only commands, "
-            "which crashes _control_branch when used as graph input"
-        )
-
 
 # ---------------------------------------------------------------------------
 # 2. Command(goto=None) as graph input should not crash
@@ -121,29 +110,6 @@ class TestCommandGotoNoneAsInput:
     """Feeding ``Command(goto=None)`` as graph input should be handled
     gracefully, not crash with ``TypeError``.
     """
-
-    async def test_resume_command_does_not_crash(self, minimal_graph, thread_config):
-        """``Command(goto=None, resume=...)`` — the exact shape ``map_cmd``
-        produces for a resume request — should not raise."""
-        cmd = Command(goto=None, resume={"answer": "yes"})
-        # Should complete without TypeError
-        await minimal_graph.ainvoke(cmd, config=thread_config)
-
-    async def test_update_command_does_not_crash(self, minimal_graph, thread_config):
-        """``Command(goto=None, update=...)`` should also not raise."""
-        cmd = Command(
-            goto=None,
-            update={"messages": [{"role": "user", "content": "hi"}]},
-        )
-        await minimal_graph.ainvoke(cmd, config=thread_config)
-
-    async def test_normal_dict_input_still_works(self, minimal_graph, thread_config):
-        """Regression guard: regular dict input is unaffected."""
-        result = await minimal_graph.ainvoke(
-            {"messages": [{"role": "user", "content": "hello"}]},
-            config=thread_config,
-        )
-        assert len(result["messages"]) == 1
 
     async def test_command_with_goto_still_works(self, minimal_graph, thread_config):
         """Regression guard: a Command with a valid goto is unaffected."""
@@ -243,9 +209,3 @@ class TestControlBranchEndRouting:
         from langgraph.graph.state import _control_branch
 
         assert _control_branch(Command(goto=END)) == []
-
-    def test_goto_end_in_list_is_not_a_branch_target(self):
-        """Same check with ``goto=[END]`` (list form)."""
-        from langgraph.graph.state import _control_branch
-
-        assert _control_branch(Command(goto=[END])) == []

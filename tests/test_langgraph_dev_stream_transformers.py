@@ -24,26 +24,5 @@ def test_stream_transformers_returns_a_fresh_custom_factory_list():
     # A fresh list per call, as langgraph-api's contract requires.
     assert stream_transformers() == [CustomTransformer]
     assert stream_transformers() is not first
-
-
-def test_custom_transformer_declares_the_custom_stream_mode():
-    (transformer,) = stream_transformers()
     # The ``custom`` mode is what carries the middleware-event mirror to clients.
-    assert "custom" in transformer.required_stream_modes
-
-
-def test_langgraph_api_registration_stores_the_factory():
-    """The factory satisfies langgraph-api's registration contract.
-
-    Uses a stand-in module namespace so the registration path is covered
-    without importing ``langgraph_api.graph`` (which needs a server config).
-    ``main_graph`` re-exports the same symbol, so this is what langgraph-api
-    reads at deploy time.
-    """
-    from types import SimpleNamespace
-
-    module = SimpleNamespace(stream_transformers=stream_transformers)
-
-    factory = getattr(module, "stream_transformers", None)
-    assert callable(factory)
-    assert [t.required_stream_modes for t in factory()] == [("custom",)]
+    assert "custom" in first[0].required_stream_modes

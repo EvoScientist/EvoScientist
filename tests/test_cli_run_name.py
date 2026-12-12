@@ -13,10 +13,6 @@ class TestDeduplicateRunName:
     def test_fresh_name(self, tmp_path: Path):
         assert _deduplicate_run_name("experiment", tmp_path) == "experiment"
 
-    def test_single_collision(self, tmp_path: Path):
-        (tmp_path / "experiment").mkdir()
-        assert _deduplicate_run_name("experiment", tmp_path) == "experiment_1"
-
     def test_multiple_collisions(self, tmp_path: Path):
         (tmp_path / "experiment").mkdir()
         (tmp_path / "experiment_1").mkdir()

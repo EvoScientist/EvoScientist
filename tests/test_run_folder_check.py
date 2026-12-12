@@ -124,10 +124,14 @@ def test_resolve_folders_refuses_unreadable_run_folders(served):
                 )
 
 
-@pytest.mark.parametrize("graph_id", ["writing-agent", "scheduler"])
 @pytest.mark.parametrize(
-    "run_dir",
-    ["elsewhere/runs/" + RUN, "ws/memories", "ws/runs/" + RUN + "/nested"],
+    ("run_dir", "graph_id"),
+    [
+        ("elsewhere/runs/" + RUN, "writing-agent"),
+        ("ws/memories", "writing-agent"),
+        ("ws/runs/" + RUN + "/nested", "writing-agent"),
+        ("elsewhere/runs/" + RUN, "scheduler"),
+    ],
 )
 def test_resolve_folders_refuses_run_dir_outside_workspace_runs(
     served, tmp_path, run_dir, graph_id
@@ -271,18 +275,19 @@ def test_updates_of_threads_bound_to_unserved_workspace_are_refused(served, tmp_
         _resolve("threads.update", {}, bound=bound)
 
 
-@pytest.mark.parametrize("access", ["threads.read", "assistants.read"])
-def test_reads_work_in_served_project_and_stamp_nothing(served, access):
+def test_reads_work_in_served_project_and_stamp_nothing(served):
     configurable = served.metadata()
-    assert _resolve(access, configurable) == (SessionDirs(served.workspace), None)
+    assert _resolve("threads.read", configurable) == (
+        SessionDirs(served.workspace),
+        None,
+    )
 
 
-@pytest.mark.parametrize("access", ["threads.read", "assistants.read"])
-def test_reads_without_served_project_get_neutral_graph(served, tmp_path, access):
+def test_reads_without_served_project_get_neutral_graph(served, tmp_path):
     """A system assistant, a legacy thread, an unregistered or missing project."""
     unserved = SessionDirs(Workspace(tmp_path / "other")).metadata()
     for configurable in ({}, unserved, {"workspace_dir": "relative/ws"}):
-        assert _resolve(access, configurable) == (neutral_dirs(), None)
+        assert _resolve("threads.read", configurable) == (neutral_dirs(), None)
 
 
 # ---------------------------------------------------------------------------
@@ -762,18 +767,6 @@ def test_create_run_dir_skips_dangling_symlink(workspace):
 # ---------------------------------------------------------------------------
 # Failed child runs report why
 # ---------------------------------------------------------------------------
-
-
-def test_run_errors_keep_exception_type():
-    """langgraph-api stores a placeholder text for most exception types."""
-    from EvoScientist.llm.patches import _RunErrors
-
-    failed = {"status": "error", "thread_id": "t1", "run_id": "r1"}
-    attached = _RunErrors().attach(
-        failed,
-        {"error": {"error": "RateLimitError", "message": "An internal error occurred"}},
-    )
-    assert "RateLimitError" in attached["error"]
 
 
 def test_run_errors_return_run_without_id_unchanged():

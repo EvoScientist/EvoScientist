@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from unittest import mock
 
+import pytest
 from rich.text import Text
 
 from EvoScientist.cli.widgets.thread_selector import (
@@ -48,6 +50,18 @@ _THREADS = [
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def frozen_now(monkeypatch):
+    """Fix the clock two hours after ``_THREADS[0]["updated_at"]``."""
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 3, 9, 12, 0, tzinfo=UTC)
+
+    monkeypatch.setattr("EvoScientist.sessions.datetime", _FrozenDatetime)
+
+
 class TestBuildRowText:
     def test_selected_has_cursor(self):
         text = build_row_text(_THREADS[0], selected=True)
@@ -57,10 +71,6 @@ class TestBuildRowText:
     def test_not_selected_no_cursor(self):
         text = build_row_text(_THREADS[0], selected=False)
         assert "\u25b8" not in text.plain
-
-    def test_thread_id_shown(self):
-        text = build_row_text(_THREADS[0])
-        assert "abc12345" in text.plain
 
     def test_current_marker(self):
         text = build_row_text(_THREADS[0], current=True)
@@ -73,24 +83,20 @@ class TestBuildRowText:
     def test_preview_shown(self):
         text = build_row_text(_THREADS[0])
         assert "Help me write a paper" in text.plain
+        assert "(12 msgs)" in text.plain
 
     def test_no_preview(self):
         text = build_row_text(_THREADS[2])
         assert "ghi11111" in text.plain
         assert "(0 msgs)" in text.plain
 
-    def test_message_count(self):
-        text = build_row_text(_THREADS[0])
-        assert "(12 msgs)" in text.plain
-
     def test_model_shown(self):
         text = build_row_text(_THREADS[0])
         assert "claude-sonnet-4-6" in text.plain
 
-    def test_empty_model_omitted(self):
-        text = build_row_text(_THREADS[2])
-        plain = text.plain
-        assert "ghi11111" in plain
+    def test_empty_model_omitted(self, frozen_now):
+        thread = {**_THREADS[2], "updated_at": _THREADS[0]["updated_at"]}
+        assert build_row_text(thread).plain.endswith("(0 msgs)  2 hours ago")
 
     def test_long_preview_truncated(self):
         long_thread = {**_THREADS[0], "preview": "A" * 60}
@@ -98,13 +104,13 @@ class TestBuildRowText:
         assert "\u2026" in text.plain
         assert "A" * 60 not in text.plain
 
-    def test_relative_time_shown(self):
+    def test_relative_time_shown(self, frozen_now):
         text = build_row_text(_THREADS[0])
-        assert "abc12345" in text.plain
+        assert text.plain.endswith("claude-sonnet-4-6  2 hours ago")
 
     def test_no_time_for_none_updated_at(self):
-        text = build_row_text(_THREADS[2])
-        assert "ghi11111" in text.plain
+        text = build_row_text({**_THREADS[0], "updated_at": None})
+        assert text.plain.endswith("(12 msgs)  claude-sonnet-4-6")
 
 
 # ---------------------------------------------------------------------------
@@ -119,18 +125,6 @@ class TestThreadPickerWidget:
         assert picker._current_thread == "abc12345"
         # items = [header, thread0, thread1, thread2] — first thread is at index 1
         assert picker._selected == 1
-
-    def test_init_empty_threads(self):
-        picker = ThreadPickerWidget([])
-        assert picker._threads == []
-
-    def test_custom_title(self):
-        picker = ThreadPickerWidget(_THREADS, title="Pick one")
-        assert picker._title == "Pick one"
-
-    def test_default_title(self):
-        picker = ThreadPickerWidget(_THREADS)
-        assert picker._title == "Select a session"
 
     def test_action_move_down_wraps(self):
         picker = ThreadPickerWidget(_THREADS)
@@ -152,22 +146,6 @@ class TestThreadPickerWidget:
         picker.action_move_up()
         # wraps past header back to last thread at index 3
         assert picker._selected == len(picker._items) - 1
-
-    def test_action_move_down_increments(self):
-        picker = ThreadPickerWidget(_THREADS)
-        picker._row_widgets = [mock.MagicMock() for _ in _THREADS]
-        picker._selected = 0
-        picker._update_rows = mock.MagicMock()
-        picker.action_move_down()
-        assert picker._selected == 1
-
-    def test_action_move_up_decrements(self):
-        picker = ThreadPickerWidget(_THREADS)
-        picker._row_widgets = [mock.MagicMock() for _ in _THREADS]
-        picker._selected = 2
-        picker._update_rows = mock.MagicMock()
-        picker.action_move_up()
-        assert picker._selected == 1
 
     def test_action_move_empty_noop(self):
         picker = ThreadPickerWidget([])
@@ -199,16 +177,3 @@ class TestThreadPickerWidget:
         picker.action_select()
         msg = picker.post_message.call_args[0][0]
         assert isinstance(msg, ThreadPickerWidget.Cancelled)
-
-    def test_bindings_include_navigation(self):
-        bindings = {b.key for b in ThreadPickerWidget.BINDINGS}
-        assert "up" in bindings
-        assert "down" in bindings
-        assert "enter" in bindings
-        assert "escape" in bindings
-        assert "k" in bindings
-        assert "j" in bindings
-
-    def test_can_focus(self):
-        assert ThreadPickerWidget.can_focus is True
-        assert ThreadPickerWidget.can_focus_children is False

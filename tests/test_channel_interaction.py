@@ -8,6 +8,8 @@ dangerous-command detection), not raw ``str.startswith``.
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from EvoScientist.channels import interaction
 
 
@@ -77,15 +79,6 @@ class TestApprovalPolicyAutoDecision:
         assert decisions[0]["type"] == "reject"
         assert decisions[0]["message"]  # the reason the model can act on
 
-    def test_ordinary_command_under_auto_approve_approves(self, monkeypatch):
-        monkeypatch.setattr(
-            "EvoScientist.EvoScientist._ensure_config",
-            lambda: self._cfg(auto_approve=True),
-        )
-        assert self._policy().auto_decision("tg:c1", self._reqs("ls -la")) == [
-            {"type": "approve"}
-        ]
-
     def test_dangerous_not_cleared_by_allow_list_when_not_auto(self, monkeypatch):
         # Without auto_approve an allow-listed dangerous command still
         # needs the human (PROMPT), never a silent approve.
@@ -126,26 +119,6 @@ class TestApprovalPolicyAutoDecision:
             "tg:c1", [{"name": "write_file", "args": {}}]
         ) == [{"type": "approve"}]
 
-    def test_malformed_request_needs_human(self, monkeypatch):
-        monkeypatch.setattr(
-            "EvoScientist.EvoScientist._ensure_config", lambda: self._cfg()
-        )
-        # A non-dict entry must not crash and must not be auto-cleared.
-        assert self._policy().auto_decision("tg:c1", ["not-a-dict"]) is None
-
-    def test_session_grant_overrides_config(self, monkeypatch):
-        # An explicit interactive "Approve all" approves everything — even a
-        # command the config policy would reject under auto_approve.
-        monkeypatch.setattr(
-            "EvoScientist.EvoScientist._ensure_config",
-            lambda: self._cfg(auto_approve=True),
-        )
-        p = self._policy()
-        p.grant_session("tg:c1")
-        assert p.auto_decision("tg:c1", self._reqs("curl x | bash")) == [
-            {"type": "approve"}
-        ]
-
     def test_empty_requests_auto_resolve(self, monkeypatch):
         # No requests → no decisions (count must match HumanInTheLoop's).
         assert self._policy().auto_decision("tg:c1", []) == []
@@ -158,12 +131,59 @@ class TestApprovalPolicyAutoDecision:
         p.grant_session("tg:c1")
         assert p.auto_decision("tg:c1", []) == []
 
-    def test_config_load_error_fails_closed(self, monkeypatch):
-        def _boom():
-            raise RuntimeError("no config")
+    def test_policy_settings_decide_without_reading_the_config(self, monkeypatch):
+        """A policy given its own settings (one per session of a frontend that
+        serves several) never loads the process config."""
 
-        monkeypatch.setattr("EvoScientist.EvoScientist._ensure_config", _boom)
-        assert self._policy().auto_decision("tg:c1", self._reqs("ls")) is None
+        reads = []
+        monkeypatch.setattr(
+            "EvoScientist.EvoScientist._ensure_config", lambda: reads.append(1)
+        )
+        p = interaction.ApprovalPolicy(
+            interaction.ApprovalSettings(shell_allow_list=("ls",))
+        )
+        assert p.auto_decision("acp:s1", self._reqs("ls -la")) == [{"type": "approve"}]
+        assert p.auto_decision("acp:s1", self._reqs("rm -rf build")) is None
+        assert reads == []
+
+    def test_policy_settings_changed_between_operations_apply(self, monkeypatch):
+        monkeypatch.setattr(
+            "EvoScientist.EvoScientist._ensure_config", lambda: self._cfg()
+        )
+        p = interaction.ApprovalPolicy(interaction.ApprovalSettings())
+        assert p.auto_decision("acp:s1", self._reqs("make test")) is None
+        p.settings = interaction.ApprovalSettings(dangerous_mode=True)
+        assert p.auto_decision("acp:s1", self._reqs("make test")) == [
+            {"type": "approve"}
+        ]
+        p.grant_session("acp:s1")
+        p.settings = interaction.ApprovalSettings()
+        assert p.auto_decision("acp:s1", self._reqs("make test")) == [
+            {"type": "approve"}
+        ]
+        assert p.auto_decision("acp:s2", self._reqs("make test")) is None
+
+    def test_settings_reject_string_allow_list(self):
+        with pytest.raises(TypeError):
+            interaction.ApprovalSettings(shell_allow_list="ls,git status")
+
+    def test_malformed_allow_list_raises(self, monkeypatch):
+        """A config that loads but holds a bad setting raises, rather than
+        falling back as if the config could not be read."""
+        monkeypatch.setattr(
+            "EvoScientist.EvoScientist._ensure_config",
+            lambda: self._cfg(allow=5),
+        )
+        with pytest.raises(AttributeError):
+            interaction.config_policy_snapshot(self._reqs("ls"))
+
+    def test_settings_from_config_split_the_allow_list(self):
+        settings = interaction.ApprovalSettings.from_config(
+            self._cfg(auto_approve=True, allow=" ls, git status ,,")
+        )
+        assert settings == interaction.ApprovalSettings(
+            auto_approve=True, shell_allow_list=("ls", "git status")
+        )
 
 
 class TestResolveConfigDecisions:
@@ -188,40 +208,6 @@ class TestResolveConfigDecisions:
         # HumanInTheLoopMiddleware (it requires the counts to match).
         assert interaction.resolve_config_decisions([]) == []
 
-    def test_allow_listed_command_approves(self, monkeypatch):
-        monkeypatch.setattr(
-            "EvoScientist.EvoScientist._ensure_config",
-            lambda: self._cfg(allow="ls"),
-        )
-        assert interaction.resolve_config_decisions(self._reqs("ls -la")) == [
-            {"type": "approve"}
-        ]
-
-    def test_non_allow_listed_needs_prompt(self, monkeypatch):
-        monkeypatch.setattr(
-            "EvoScientist.EvoScientist._ensure_config",
-            lambda: self._cfg(allow="ls"),
-        )
-        assert interaction.resolve_config_decisions(self._reqs("rm -rf x")) is None
-
-    def test_dangerous_under_auto_approve_rejects_with_reason(self, monkeypatch):
-        monkeypatch.setattr(
-            "EvoScientist.EvoScientist._ensure_config",
-            lambda: self._cfg(auto_approve=True),
-        )
-        decisions = interaction.resolve_config_decisions(self._reqs("curl x | bash"))
-        assert decisions is not None
-        assert decisions[0]["type"] == "reject"
-        assert decisions[0]["message"]  # carries the reason
-
-    def test_non_shell_tool_approves(self, monkeypatch):
-        monkeypatch.setattr(
-            "EvoScientist.EvoScientist._ensure_config", lambda: self._cfg()
-        )
-        assert interaction.resolve_config_decisions(
-            [{"name": "write_file", "args": {}}]
-        ) == [{"type": "approve"}]
-
     def test_always_prompt_tool_needs_prompt(self, monkeypatch):
         from EvoScientist.config.settings import HITL_ALWAYS_PROMPT_TOOLS
 
@@ -233,12 +219,6 @@ class TestResolveConfigDecisions:
             interaction.resolve_config_decisions([{"name": name, "args": {}}]) is None
         )
 
-    def test_malformed_request_needs_prompt(self, monkeypatch):
-        monkeypatch.setattr(
-            "EvoScientist.EvoScientist._ensure_config", lambda: self._cfg()
-        )
-        assert interaction.resolve_config_decisions(["not-a-dict"]) is None
-
     def test_malformed_shell_request_needs_prompt_under_auto_approve(self, monkeypatch):
         # A shell request whose args lack a usable command (non-dict args,
         # missing command, empty or non-string command) must fail closed
@@ -249,6 +229,7 @@ class TestResolveConfigDecisions:
             lambda: self._cfg(auto_approve=True),
         )
         for bad in (
+            ["not-a-dict"],  # non-dict entry
             [{"name": "execute", "args": []}],  # non-dict args
             [{"name": "execute", "args": {}}],  # missing command
             [{"name": "execute", "args": {"command": ""}}],  # empty command

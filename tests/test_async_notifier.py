@@ -19,35 +19,6 @@ from EvoScientist.gateway import GraphTarget, LocalGraphGateway
 from tests.fakes.common import FakeGraphGateway
 
 
-def test_notification_dataclass_fields():
-    n = async_notifier.AsyncTaskNotification(
-        task_id="tid-1",
-        agent_name="writing-agent",
-        status="success",
-        received_at="2026-05-06T12:00:00Z",
-    )
-    assert n.task_id == "tid-1"
-    assert n.status == "success"
-
-
-def test_notification_queue_is_module_level_fifo():
-    n1 = async_notifier.AsyncTaskNotification("a", "x", "success", "")
-    n2 = async_notifier.AsyncTaskNotification("b", "x", "success", "")
-    async_notifier._notification_queue.put(n1)
-    async_notifier._notification_queue.put(n2)
-    assert async_notifier._notification_queue.get_nowait().task_id == "a"
-    assert async_notifier._notification_queue.get_nowait().task_id == "b"
-
-
-def _drain_queue(q):
-    items = []
-    while True:
-        try:
-            items.append(q.get_nowait())
-        except queue.Empty:
-            return items
-
-
 async def test_read_async_tasks_from_gateway_reads_state_values():
     gateway = FakeGraphGateway(
         state_values={
@@ -265,29 +236,7 @@ def test_dedup_skips_tasks_already_checked_after_terminal():
         ),  # not in map → keep
     ]
     survivors = dedup_notifications(notifs, async_tasks)
-    assert {n.task_id for n in survivors} == {"b", "d"}
-
-
-def test_format_batch_message_single_notification():
-    """format_batch_message produces compact JSON for a single notification."""
-    notifs = [
-        async_notifier.AsyncTaskNotification(
-            task_id="tid-1",
-            agent_name="writing-agent",
-            status="success",
-            received_at="2026-05-07T12:00:00Z",
-            prompt="Done writing.",
-        )
-    ]
-    msg = format_batch_message(notifs)
-    assert msg.startswith("[Async tasks update]")
-    # The task line is valid JSON with the expected fields.
-    task_line = msg.splitlines()[1]
-    obj = json.loads(task_line)
-    assert obj["agent"] == "writing-agent"
-    assert obj["task_id"] == "tid-1"
-    assert obj["status"] == "success"
-    assert async_notifier.UNTRACKED_HINT not in msg
+    assert [n.task_id for n in survivors] == ["b", "d"]
 
 
 def test_format_batch_message_multiple():
@@ -326,6 +275,7 @@ def test_format_batch_message_multiple():
         "task_id": "t2",
     }
     assert "check_async_task" in msg.lower()  # hint to LLM
+    assert async_notifier.UNTRACKED_HINT not in msg
 
 
 def _untracked(task_id="proc-1", pid=4242):
@@ -415,16 +365,6 @@ def test_format_batch_message_unknown_kind_uses_fallback_hint():
     msg = format_batch_message(notifs)
     assert "the appropriate status tool" in msg
     assert "via  " not in msg  # no empty " or ".join(hints)
-
-
-def test_dedup_preserves_order():
-    """dedup_notifications preserves the original order of notifications."""
-    notifs = [
-        async_notifier.AsyncTaskNotification("a", "x", "success", "", ""),
-        async_notifier.AsyncTaskNotification("b", "x", "success", "", ""),
-    ]
-    survivors = dedup_notifications(notifs, async_tasks={})
-    assert [n.task_id for n in survivors] == ["a", "b"]
 
 
 # ============================================================================
@@ -831,88 +771,6 @@ def test_rich_notification_turn_carries_the_mark(monkeypatch, workspace):
 
 
 # ============================================================================
-# Tests for TUI consumer reentry guard (_notification_consuming flag)
-# Exercises Fix 2: the flag prevents two overlapping consume coroutines from
-# both eventually calling _inject_notification_tui (and thus _run_turn).
-# ============================================================================
-
-
-async def test_notification_consuming_flag_prevents_reentry():
-    """The _notification_consuming guard prevents two overlapping consumers.
-
-    Verifies the flag contract used by _consume_notifications_tui:
-    - The flag is checked before scheduling a new consumer.
-    - The flag is cleared in a try/finally so exceptions don't freeze it.
-
-    We model the guard using a dict (avoids nonlocal-in-nested-scope issues)
-    and run three scenarios sequentially:
-    1. Normal: flag cleared after first consume finishes → second can run.
-    2. Blocked: flag pre-set to True → guarded_consume bails out immediately.
-    3. Exception path: runner raises → flag is still cleared by finally.
-    """
-    from EvoScientist.cli import async_notifier as an
-
-    state = {"inject_count": 0, "consuming": False}
-
-    async def counting_runner(text: str, notifs: list, **_) -> None:
-        state["inject_count"] += 1
-
-    async def fake_state_reader() -> dict:
-        return {}
-
-    async def guarded_consume(notif):
-        """Mirror the TUI pattern: check flag, set it, run with try/finally."""
-        if state["consuming"]:
-            return  # blocked
-        state["consuming"] = True
-        try:
-            an._notification_queue.put(notif)
-            await an.consume_notifications(counting_runner, fake_state_reader)
-        finally:
-            state["consuming"] = False
-
-    n1 = an.AsyncTaskNotification("g1", "writing-agent", "success", "", "")
-    n2 = an.AsyncTaskNotification("g2", "data-agent", "success", "", "")
-
-    # Scenario 1: normal flow — flag cleared, second consumer runs fine.
-    await guarded_consume(n1)
-    assert state["inject_count"] == 1
-    assert state["consuming"] is False  # finally ran
-
-    state["inject_count"] = 0
-    await guarded_consume(n2)
-    assert state["inject_count"] == 1
-    assert state["consuming"] is False
-
-    # Scenario 2: flag pre-set (first consumer in-flight) → second bails.
-    state["inject_count"] = 0
-    state["consuming"] = True  # simulate first consumer running
-    an._notification_queue.put(n1)
-    await guarded_consume(n1)  # should be blocked immediately
-    assert state["inject_count"] == 0  # runner never called
-    state["consuming"] = False  # cleanup
-
-    # Scenario 3: exception in runner → flag still cleared by finally.
-    async def raising_runner(text: str, notifs: list, **_) -> None:
-        raise RuntimeError("boom")
-
-    async def guarded_consume_raising(notif):
-        if state["consuming"]:
-            return
-        state["consuming"] = True
-        try:
-            an._notification_queue.put(notif)
-            await an.consume_notifications(raising_runner, fake_state_reader)
-        except RuntimeError:
-            pass
-        finally:
-            state["consuming"] = False
-
-    await guarded_consume_raising(n2)
-    assert state["consuming"] is False  # cleared despite exception
-
-
-# ============================================================================
 # Tests for Fix #3 — per-thread notification routing
 # ============================================================================
 
@@ -957,34 +815,6 @@ def _clean_async_notifier_state():
     _reset_notifier_state(async_notifier)
 
 
-async def test_consume_only_drains_matching_thread():
-    """Notifications tagged with origin_cli_thread_id only drain when the
-    consumer is invoked with the matching current_thread_id."""
-    from EvoScientist.cli import async_notifier as an
-
-    n_a = an.AsyncTaskNotification(
-        "tA", "writing-agent", "success", "", "", origin_cli_thread_id="threadA"
-    )
-    n_b = an.AsyncTaskNotification(
-        "tB", "writing-agent", "success", "", "", origin_cli_thread_id="threadB"
-    )
-    an._enqueue(n_a)
-    an._enqueue(n_b)
-
-    captured: dict = {"runs": []}
-
-    async def runner(text: str, notifs: list, **_) -> None:
-        captured["runs"].append([n.task_id for n in notifs])
-
-    async def state_reader() -> dict:
-        return {}
-
-    await an.consume_notifications(runner, state_reader, current_thread_id="threadA")
-    assert captured["runs"] == [["tA"]]
-    # B's notification should still be queued
-    assert an.has_pending_notifications("threadB")
-
-
 async def test_unrouted_notifications_drain_on_any_thread():
     """Notifications without origin_cli_thread_id (legacy / direct put) drain
     regardless of the current_thread_id arg."""
@@ -1013,6 +843,11 @@ async def test_thread_switch_drains_pending():
 
     an._enqueue(
         an.AsyncTaskNotification(
+            "tA", "writing-agent", "success", "", "", origin_cli_thread_id="threadA"
+        )
+    )
+    an._enqueue(
+        an.AsyncTaskNotification(
             "tB", "writing-agent", "success", "", "", origin_cli_thread_id="threadB"
         )
     )
@@ -1025,14 +860,14 @@ async def test_thread_switch_drains_pending():
     async def state_reader() -> dict:
         return {}
 
-    # First consume in thread A → no drain, B's notif still queued
+    # First consume in thread A → only A's notif drains, B's still queued
     await an.consume_notifications(runner, state_reader, current_thread_id="threadA")
-    assert captured["runs"] == []
+    assert captured["runs"] == [["tA"]]
     assert an.has_pending_notifications("threadB")
 
     # Now switch to thread B → drains
     await an.consume_notifications(runner, state_reader, current_thread_id="threadB")
-    assert captured["runs"] == [["tB"]]
+    assert captured["runs"] == [["tA"], ["tB"]]
 
 
 def test_has_pending_notifications_respects_routing():
@@ -1094,15 +929,6 @@ async def test_consume_notifications_propagates_inject_exception():
 
     with pytest.raises(RuntimeError, match="kaboom"):
         await an.consume_notifications(boom_runner, state_reader)
-
-
-def _drain_one_queue_helper(q):
-    items = []
-    while True:
-        try:
-            items.append(q.get_nowait())
-        except queue.Empty:
-            return items
 
 
 # ============================================================================

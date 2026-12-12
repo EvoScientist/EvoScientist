@@ -1995,10 +1995,13 @@ async def test_lifecycle_schedules_turn_worker_without_awaiting(tmp_path, monkey
 
 
 def test_lifecycle_skips_memory_worker_without_runtime_thread_id(tmp_path, monkeypatch):
-    def fail_launch(*_args, **_kwargs):
-        raise AssertionError("worker should not launch without a source thread id")
-
-    monkeypatch.setattr(memory_lifecycle, "launch_memory_worker", fail_launch)
+    launched = []
+    # Recorded, not raised: the hook logs and swallows a failed launch.
+    monkeypatch.setattr(
+        memory_lifecycle,
+        "launch_memory_worker",
+        lambda *args, **kwargs: launched.append(args),
+    )
     middleware = memory_lifecycle.EvoMemoryLifecycleMiddleware(
         memory_dir=tmp_path / "memories",
         workspace_dir=tmp_path / "workspace",
@@ -2011,6 +2014,8 @@ def test_lifecycle_skips_memory_worker_without_runtime_thread_id(tmp_path, monke
         {"messages": [HumanMessage("hi"), AIMessage("done", name="EvoScientist")]},
         fake_runtime(),
     )
+
+    assert launched == []
 
 
 def test_execution_summary_tool_uses_worker_metadata(tmp_path, monkeypatch):
@@ -2781,15 +2786,16 @@ def test_memory_worker_skips_when_langgraph_dev_unavailable(tmp_path, monkeypatc
     monkeypatch.setattr(
         background_runs, "default_background_run_url", lambda: "http://x"
     )
+    probes: list = []
+    clients: list = []
     monkeypatch.setattr(
         "EvoScientist.langgraph_dev.manager.is_langgraph_dev_running",
-        lambda **_kwargs: False,
+        lambda **kwargs: probes.append(kwargs) or False,
     )
-
-    def fail_get_sync_client(*_args, **_kwargs):
-        raise AssertionError("client should not be created")
-
-    monkeypatch.setattr("langgraph_sdk.get_sync_client", fail_get_sync_client)
+    monkeypatch.setattr(
+        "langgraph_sdk.get_sync_client",
+        lambda *args, **kwargs: clients.append(kwargs),
+    )
 
     middleware = memory_lifecycle.EvoMemoryLifecycleMiddleware(
         memory_dir=tmp_path / "memories",
@@ -2802,6 +2808,9 @@ def test_memory_worker_skips_when_langgraph_dev_unavailable(tmp_path, monkeypatc
         {"messages": [HumanMessage("hi"), AIMessage("done", name="EvoScientist")]},
         fake_runtime("thread-1"),
     )
+
+    assert probes == [{"base_url": "http://x"}]
+    assert clients == []
 
 
 def test_memory_worker_marks_active_status(tmp_path, monkeypatch):
@@ -3192,53 +3201,6 @@ def test_memory_pipeline_wait_gives_linker_its_own_timeout_after_worker():
     assert timed_out_phases == []
 
 
-def test_memory_worker_status_dedupes_overlapping_observation_deltas(tmp_path):
-    memory_dir = tmp_path / "memories"
-    before = worker_activity.snapshot_memory_outputs(memory_dir)
-    _mark_worker_started(
-        memory_dir,
-        thread_id="thread-1",
-        run_id="run-1",
-        before_outputs=before,
-    )
-    _mark_worker_started(
-        memory_dir,
-        thread_id="thread-2",
-        run_id="run-2",
-        before_outputs=before,
-    )
-    observation_path = memory_dir / "observations" / "global" / "O-1.md"
-    observation_path.parent.mkdir(parents=True)
-    observation_path.write_text("# Observation\n", encoding="utf-8")
-
-    first_delta = worker_activity.mark_memory_worker_finished("thread-1", "run-1")
-    second_delta = worker_activity.mark_memory_worker_finished("thread-2", "run-2")
-    status = worker_activity.memory_worker_status()
-
-    assert first_delta == worker_activity.MemoryOutputDelta(
-        memory_dir=memory_dir,
-        observation_paths=("observations/global/O-1.md",),
-    )
-    assert second_delta == worker_activity.MemoryOutputDelta(memory_dir=memory_dir)
-    assert status.is_running is False
-    assert status.observations_recorded == 1
-
-
-def test_memory_output_snapshot_uses_posix_relative_paths(tmp_path):
-    memory_dir = tmp_path / "memories"
-    profile_path = memory_dir / "profile" / "USER_PROFILE.md"
-    profile_path.parent.mkdir(parents=True)
-    profile_path.write_text("# User profile\n", encoding="utf-8")
-    observation_path = memory_dir / "observations" / "global" / "O-1.md"
-    observation_path.parent.mkdir(parents=True)
-    observation_path.write_text("# Observation\n", encoding="utf-8")
-
-    snapshot = worker_activity.snapshot_memory_outputs(memory_dir)
-
-    assert set(snapshot.profile_files) == {"profile/USER_PROFILE.md"}
-    assert snapshot.observation_files == frozenset({"observations/global/O-1.md"})
-
-
 def test_memory_worker_clear_does_not_recount_already_credited_file(tmp_path):
     memory_dir = tmp_path / "memories"
     before = worker_activity.snapshot_memory_outputs(memory_dir)
@@ -3254,14 +3216,22 @@ def test_memory_worker_clear_does_not_recount_already_credited_file(tmp_path):
         run_id="run-2",
         before_outputs=before,
     )
+    _mark_worker_started(
+        memory_dir,
+        thread_id="thread-3",
+        run_id="run-3",
+        before_outputs=before,
+    )
     observation_path = memory_dir / "observations" / "global" / "O-1.md"
     observation_path.parent.mkdir(parents=True)
     observation_path.write_text("# Observation\n", encoding="utf-8")
 
     first_delta = worker_activity.mark_memory_worker_finished("thread-1", "run-1")
     assert worker_activity.memory_worker_status().observations_recorded == 1
-    worker_activity.clear_completed_memory_activity_counts()
     second_delta = worker_activity.mark_memory_worker_finished("thread-2", "run-2")
+    assert worker_activity.memory_worker_status().observations_recorded == 1
+    worker_activity.clear_completed_memory_activity_counts()
+    third_delta = worker_activity.mark_memory_worker_finished("thread-3", "run-3")
     status = worker_activity.memory_worker_status()
 
     assert first_delta == worker_activity.MemoryOutputDelta(
@@ -3269,6 +3239,7 @@ def test_memory_worker_clear_does_not_recount_already_credited_file(tmp_path):
         observation_paths=("observations/global/O-1.md",),
     )
     assert second_delta == worker_activity.MemoryOutputDelta(memory_dir=memory_dir)
+    assert third_delta == worker_activity.MemoryOutputDelta(memory_dir=memory_dir)
     assert status.is_running is False
     assert status.observations_recorded == 0
 
@@ -3318,34 +3289,6 @@ class TestObservationCache:
         yield
         store._file_parse_cache.clear()
         store._cached_max_files = None
-
-    def test_cache_returns_same_documents_without_reparse(self, tmp_path, monkeypatch):
-        """A second call with unchanged files must hit the cache, not re-read."""
-        from EvoScientist.memory.observations import store
-
-        memories = tmp_path / "memories"
-        _write_observation(
-            memories / "observations" / "global" / "O-1.md", "O-1", "first"
-        )
-
-        parse_calls: list[int] = []
-        real_parse = store._parse_observation_search_document
-
-        def _counting_parse(*args, **kwargs):
-            parse_calls.append(1)
-            return real_parse(*args, **kwargs)
-
-        monkeypatch.setattr(
-            store, "_parse_observation_search_document", _counting_parse
-        )
-
-        docs1 = list_observation_documents(memory_dir=memories, project_id="P-test")
-        assert len(docs1) == 1
-        assert len(parse_calls) == 1
-
-        docs2 = list_observation_documents(memory_dir=memories, project_id="P-test")
-        assert len(docs2) == 1
-        assert len(parse_calls) == 1, "second call must hit the cache, not re-parse"
 
     def test_cache_invalidates_on_file_modification(self, tmp_path, monkeypatch):
         """Changing a file's mtime must force a re-read."""

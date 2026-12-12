@@ -169,6 +169,7 @@ def test_second_sticky_turn_starts_at_iteration_zero(tmp_path):
     results, values = _run(agent, "two", mode="thread")
     assert results == ["needs_revision", "satisfied"]
     assert [e["iteration"] for e in values["_rubric_evaluations"]] == [0, 1]
+    assert len({e["grading_run_id"] for e in values["_rubric_evaluations"]}) == 1
 
 
 def test_next_survives_an_interrupted_run(tmp_path):
@@ -245,29 +246,3 @@ def test_a_missing_start_is_replaced_by_the_current_message(tmp_path):
     _run(agent, "new task", mode="thread")
     assert "new task" in grader.last_payload
     assert "old task" not in grader.last_payload
-
-
-def test_evaluations_keep_only_the_current_grading(tmp_path):
-    agent, _ = _agent(tmp_path, [FAIL, PASS, PASS], ["a", "b", "c", "d"])
-    _run(agent, "one", mode="thread", changes=[_op(1, sticky="- s")])
-    _, values = _run(agent, "two", mode="thread")
-    assert len(values["_rubric_evaluations"]) == 1
-    assert len({e["grading_run_id"] for e in values["_rubric_evaluations"]}) == 1
-
-
-def test_scheduler_without_marker_requirement_grades_its_input_as_before(tmp_path):
-    grader = ScriptedGrader(verdicts=[PASS])
-    rubric = create_rubric_middleware(
-        model=grader,
-        backend=FilesystemBackend(root_dir=tmp_path, virtual_mode=True),
-        max_iterations=2,
-    )
-    agent = create_agent(
-        model=MainModel(messages=iter([AIMessage("a")])),
-        tools=[],
-        middleware=[rubric],
-        checkpointer=InMemorySaver(),
-    )
-    results, values = _run(agent, "task", rubric="- s")
-    assert results == ["satisfied"]
-    assert values["rubric"] is None

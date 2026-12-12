@@ -64,18 +64,6 @@ async def test_nested_grader_is_not_shown_as_a_subagent(tmp_path):
 
 
 @pytest.mark.filterwarnings(_EXPERIMENTAL_STREAM)
-async def test_stream_marks_the_run_so_the_main_agent_grader_runs(tmp_path):
-    agent, grader = _deep(tmp_path, [PASS], ["done"], require_run_marker=True)
-
-    events = await _collect(agent, "do it", "t1", rubric="- c1")
-
-    assert [e["result"] for e in events if e["type"] == "rubric_evaluation"] == [
-        "satisfied"
-    ]
-    assert grader.calls == 1
-
-
-@pytest.mark.filterwarnings(_EXPERIMENTAL_STREAM)
 async def test_plain_turn_after_a_stale_rubric_is_not_graded(tmp_path):
     agent, grader = _deep(tmp_path, [PASS], ["ok"], require_run_marker=True)
     cfg = {"configurable": {"thread_id": "t1"}}

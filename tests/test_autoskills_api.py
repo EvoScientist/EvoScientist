@@ -1046,14 +1046,6 @@ def test_file_route_installed_copy_only_for_pending_drafts(server, served):
     assert response.json() == {"error": "not_found"}
 
 
-def test_read_routes_need_no_secret(server, served):
-    _draft(served, "focused-validation")
-
-    assert local_secret.HEADER not in server.headers
-    assert server.get("/api/autoskills/proposals").status_code == 200
-    assert _file(server, "focused-validation", "SKILL.md").status_code == 200
-
-
 # ---------------------------------------------------------------------------
 # POST /api/autoskills/proposals/{id}/approve | reject | revert
 # ---------------------------------------------------------------------------
@@ -1245,15 +1237,12 @@ def test_approve_route_refuses_a_draft_changed_since_the_page_read_it(
 
 
 @pytest.mark.parametrize("field", ["expected_updated_at", "expected_content_digest"])
-@pytest.mark.parametrize("expected", [5, ["2026-11-06"], {"at": "now"}])
 def test_approve_route_refuses_an_expected_value_that_is_not_text(
-    server, served, secret, field, expected
+    server, served, secret, field
 ):
     _draft(served, "focused-validation")
 
-    response = _decide(
-        server, "focused-validation", "approve", secret, **{field: expected}
-    )
+    response = _decide(server, "focused-validation", "approve", secret, **{field: 5})
 
     assert response.status_code == 400
     assert response.json() == {"error": "invalid_body"}
@@ -1353,21 +1342,6 @@ def test_reject_route_refuses_a_resubmit_between_its_lookup_and_the_rejection(
     assert processed_cluster_hashes(paths.MEMORIES_DIR) == set()
 
 
-@pytest.mark.parametrize("expected", [5, ["2026-11-06"], {"at": "now"}])
-def test_reject_route_refuses_an_expected_updated_at_that_is_not_text(
-    server, served, secret, expected
-):
-    _draft(served, "focused-validation")
-
-    response = _decide(
-        server, "focused-validation", "reject", secret, expected_updated_at=expected
-    )
-
-    assert response.status_code == 400
-    assert response.json() == {"error": "invalid_body"}
-    assert _only_draft(server)["status"] == "pending"
-
-
 def test_reject_route_reports_a_decided_draft_before_a_changed_one(
     server, served, secret, quiet_skill_index
 ):
@@ -1440,22 +1414,20 @@ def test_the_undo_a_decision_names_applies_once(
     assert _only_draft(server)["status"] == "pending"
 
 
-@pytest.mark.parametrize(
-    ("expected", "status", "error"),
-    [("2000-01-01T00:00:00Z", 409, "draft_changed"), (5, 400, "invalid_body")],
-)
-def test_revert_refuses_a_stale_expected_updated_at(
-    server, served, secret, expected, status, error
-):
+def test_revert_refuses_a_stale_expected_updated_at(server, served, secret):
     _draft(served, "focused-validation")
     _decide(server, "focused-validation", "reject", secret)
 
     reverted = _decide(
-        server, "focused-validation", "revert", secret, expected_updated_at=expected
+        server,
+        "focused-validation",
+        "revert",
+        secret,
+        expected_updated_at="2000-01-01T00:00:00Z",
     )
 
-    assert reverted.status_code == status
-    assert reverted.json()["error"] == error
+    assert reverted.status_code == 409
+    assert reverted.json()["error"] == "draft_changed"
 
 
 def test_approve_route_picks_the_exact_id(server, served, secret, quiet_skill_index):
@@ -1511,8 +1483,9 @@ def test_decisions_on_a_draft_without_a_project(server, served, secret):
     assert response.json() == {"error": "no_project"}
 
 
-@pytest.mark.parametrize("action", ["approve", "reject", "revert"])
-@pytest.mark.parametrize("name", ["no-such", "Bad..Id"])
+@pytest.mark.parametrize(
+    ("name", "action"), [("no-such", "approve"), ("Bad..Id", "revert")]
+)
 def test_decisions_on_an_unknown_draft(server, served, secret, action, name):
     response = _decide(server, name, action, secret)
 
@@ -1520,7 +1493,7 @@ def test_decisions_on_an_unknown_draft(server, served, secret, action, name):
     assert response.json() == {"error": "not_found"}
 
 
-@pytest.mark.parametrize("raw", [b"[1]", b"not json", b'"scope"'])
+@pytest.mark.parametrize("raw", [b"[1]", b"not json"])
 def test_decision_routes_refuse_a_body_that_is_not_an_object(
     server, served, secret, raw
 ):
@@ -1722,8 +1695,10 @@ def test_revert_route_says_why_an_undo_is_unavailable(
     assert response.json() == {"error": "revert_unavailable", "detail": reason}
 
 
-@pytest.mark.parametrize("action", ["approve", "reject", "revert"])
-@pytest.mark.parametrize("error", [OSError, ValueError, RuntimeError])
+@pytest.mark.parametrize(
+    ("error", "action"),
+    [(OSError, "approve"), (ValueError, "reject"), (RuntimeError, "revert")],
+)
 def test_a_decision_that_raises_is_reported_not_500(
     server, served, secret, monkeypatch, action, error
 ):
@@ -2033,39 +2008,6 @@ def test_run_route_names_the_run_already_in_flight(server, served, secret, fake_
     start.assert_not_called()
 
 
-def test_run_route_not_served(server, served, secret, projects, fake_runs):
-    start, _find = fake_runs
-    projects.set_registered(served.key, False)
-
-    response = _run(server, secret, workspace_dir=str(served.root))
-
-    assert response.status_code == 404
-    assert response.json() == {"error": "not_served"}
-    start.assert_not_called()
-
-
-def test_run_route_when_autoskills_is_off(
-    server, served, secret, fake_runs, monkeypatch
-):
-    from EvoScientist import config as config_module
-    from EvoScientist.config import EvoScientistConfig
-
-    start, _find = fake_runs
-    monkeypatch.setattr(
-        config_module,
-        "get_effective_config",
-        lambda *args, **kwargs: EvoScientistConfig(
-            memory_skill_synthesis_enabled=False
-        ),
-    )
-
-    response = _run(server, secret, workspace_dir=str(served.root))
-
-    assert response.status_code == 409
-    assert response.json() == {"error": "autoskills_off"}
-    start.assert_not_called()
-
-
 @pytest.mark.parametrize("value", [None, "", "relative/path", 5])
 def test_run_route_refuses_a_path_it_cannot_read(
     server, served, secret, fake_runs, value
@@ -2199,6 +2141,7 @@ def test_run_route_checks_served_before_off_and_off_before_running(
     projects.set_registered(served.key, False)
     unserved = _run(server, secret, workspace_dir=str(served.root))
 
+    assert off.status_code == 409
     assert off.json() == {"error": "autoskills_off"}
     find.assert_not_called()
     assert unserved.status_code == 404

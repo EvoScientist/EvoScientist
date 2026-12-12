@@ -12,6 +12,7 @@ import sqlite3
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from deepagents import create_deep_agent
@@ -19,6 +20,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables.config import var_child_runnable_config
+from langgraph.pregel import Pregel
 from langgraph.types import Command
 
 pytestmark = pytest.mark.filterwarnings(
@@ -110,6 +112,22 @@ async def _run(agent: Any, input: Any, config: dict) -> None:
                 pass
     finally:
         var_child_runnable_config.reset(token)
+
+
+async def _enter(agent: Any, input: Any, config: dict | None = None) -> list[Any]:
+    """Enter a run through the served ``astream`` without running the graph;
+    returns the configs the run went on with."""
+    seen: list[Any] = []
+
+    async def no_run(self, input, config=None, **kw):
+        seen.append(config)
+        return
+        yield  # pragma: no cover
+
+    with patch.object(Pregel, "astream", no_run):
+        async for _ in agent.astream(input, config):
+            pass
+    return seen
 
 
 async def _cut_mid_batch(agent: Any, thread_id: str) -> None:
@@ -228,38 +246,38 @@ async def test_next_run_keeps_finished_results_and_closes_the_rest(
 
 
 @pytest.mark.parametrize(
-    ("input", "configurable"),
+    ("input", "configurable", "repaired"),
     [
-        pytest.param(None, {}, id="none-input"),
-        pytest.param(Command(resume="x"), {}, id="command"),
-        pytest.param(_message("hello"), {"checkpoint_ns": "sub"}, id="namespace"),
-        pytest.param(_message("hello"), {"__pregel_task_id": "t"}, id="parent-task"),
-        pytest.param(_message("hello"), {"__pregel_resuming": True}, id="resuming"),
-        pytest.param(_message("hello"), {"run_id": "run-1"}, id="same-run"),
+        pytest.param(_message("hello"), {}, True, id="new-input"),
+        pytest.param(None, {}, False, id="none-input"),
+        pytest.param(Command(resume="x"), {}, False, id="command"),
+        pytest.param(
+            _message("hello"), {"__pregel_task_id": "t"}, False, id="parent-task"
+        ),
+        pytest.param(
+            _message("hello"), {"__pregel_resuming": True}, False, id="resuming"
+        ),
+        pytest.param(_message("hello"), {"run_id": "run-1"}, False, id="same-run"),
     ],
 )
-async def test_no_repair_where_the_run_keeps_or_does_not_own_the_tasks(
-    saver, input, configurable
+async def test_entry_repairs_only_new_input_on_the_threads_own_run(
+    saver, input, configurable, repaired
 ):
-    from EvoScientist.langgraph_dev.main_graph import _repair_before_run
-
     agent = _agent(saver)
     await _cut_mid_batch(agent, "t1")
     config = {"configurable": {"thread_id": "t1"}}
     before = await agent.aget_state(config)
 
     configurable = {"run_id": "run-2", **configurable}
-    await _repair_before_run(agent, input, _run_config("t1", **configurable))
+    await _enter(agent, input, _run_config("t1", **configurable))
 
     after = await agent.aget_state(config)
-    assert after.config == before.config
-    assert after.next == before.next
+    assert (after.config != before.config) is repaired
+    assert (after.next == ()) is repaired
 
 
 async def test_run_addressed_to_an_earlier_checkpoint_forks_unrepaired(saver):
     """Editing or regenerating an earlier message forks from its checkpoint."""
-    from EvoScientist.langgraph_dev.main_graph import _repair_before_run
-
     agent = _agent(saver)
     await _cut_mid_batch(agent, "t1")
     config = {"configurable": {"thread_id": "t1"}}
@@ -267,76 +285,34 @@ async def test_run_addressed_to_an_earlier_checkpoint_forks_unrepaired(saver):
     earlier = [snap async for snap in agent.aget_state_history(config)][1]
     assert earlier.config != before.config
 
-    repaired = await _repair_before_run(
-        agent,
-        _message("hello"),
-        _run_config(
-            "t1",
-            checkpoint_ns="",
-            checkpoint_id=earlier.config["configurable"]["checkpoint_id"],
-        ),
+    run_config = _run_config(
+        "t1",
+        checkpoint_ns="",
+        checkpoint_id=earlier.config["configurable"]["checkpoint_id"],
     )
 
-    assert repaired is False
+    assert await _enter(agent, _message("hello"), run_config) == [run_config]
     after = await agent.aget_state(config)
     assert after.config == before.config
     assert after.next == before.next
 
 
 @pytest.mark.parametrize("ambient", [False, True], ids=["given", "ambient"])
-async def test_run_addressed_to_the_head_keeps_the_rest_of_its_config(
-    saver, monkeypatch, ambient
-):
+async def test_run_addressed_to_the_head_keeps_the_rest_of_its_config(saver, ambient):
     """After the repair the run drops the checkpoint it addressed, nothing else."""
-    from langgraph.pregel import Pregel
-
-    seen: list[Any] = []
-
-    async def no_run(self, input, config=None, **kw):
-        seen.append(config)
-        return
-        yield  # pragma: no cover
-
     agent = _agent(saver)
     await _cut_mid_batch(agent, "t1")
     head = await agent.aget_state({"configurable": {"thread_id": "t1"}})
     head_id = head.config["configurable"]["checkpoint_id"]
     config = _run_config("t1", checkpoint_ns="", checkpoint_id=head_id)
-    monkeypatch.setattr(Pregel, "astream", no_run)
     token = var_child_runnable_config.set(config if ambient else None)
     try:
-        async for _ in agent.astream(_message("hello"), None if ambient else config):
-            pass
+        seen = await _enter(agent, _message("hello"), None if ambient else config)
     finally:
         var_child_runnable_config.reset(token)
 
     expected = _run_config("t1", checkpoint_ns="")
     assert seen == [{"configurable": expected["configurable"]} if ambient else expected]
-
-
-async def test_fresh_run_repairs_the_parked_thread(saver):
-    """The control for the skips above: a new run's input repairs it."""
-    from EvoScientist.langgraph_dev.main_graph import _repair_before_run
-
-    agent = _agent(saver)
-    await _cut_mid_batch(agent, "t1")
-
-    await _repair_before_run(agent, _message("hello"), _run_config("t1", "run-2"))
-
-    assert (await agent.aget_state({"configurable": {"thread_id": "t1"}})).next == ()
-
-
-async def test_completed_turn_is_left_alone(saver):
-    from EvoScientist.langgraph_dev.main_graph import _repair_before_run
-
-    agent = _agent(saver)
-    await _run(agent, _message("hi"), _run_config("t1", "run-1"))
-    config = {"configurable": {"thread_id": "t1"}}
-    before = await agent.aget_state(config)
-
-    await _repair_before_run(agent, _message("hello"), _run_config("t1", "run-2"))
-
-    assert (await agent.aget_state(config)).config == before.config
 
 
 async def test_thread_parked_on_purpose_gets_the_same_values(tmp_path, saver):
@@ -361,27 +337,23 @@ async def test_thread_parked_on_purpose_gets_the_same_values(tmp_path, saver):
 
 
 async def test_unreadable_thread_is_logged_and_the_run_goes_on(saver, caplog):
-    from EvoScientist.langgraph_dev.main_graph import _repair_before_run
-
     agent = _agent(saver)
 
     async def unreadable(config):
         raise RuntimeError("database is locked")
 
     agent.aget_state = unreadable
+    config = _run_config("t1")
     with caplog.at_level("WARNING", logger="EvoScientist.langgraph_dev.main_graph"):
-        await _repair_before_run(agent, _message("hello"), _run_config("t1"))
+        assert await _enter(agent, _message("hello"), config) == [config]
 
-    assert "database is locked" in caplog.text
+    assert [r.name for r in caplog.records] == ["EvoScientist.langgraph_dev.main_graph"]
 
 
 @pytest.mark.parametrize("parent_run", [True, False], ids=["nested", "root"])
 async def test_astream_reads_a_parent_runs_config(saver, monkeypatch, parent_run):
     """A graph run inside another run's node gets the parent's config only
     through ``ensure_config``; that config marks it nested, so no repair."""
-    from langchain_core.runnables.config import var_child_runnable_config
-    from langgraph.pregel import Pregel
-
     import EvoScientist.langgraph_dev.main_graph as main_graph
 
     repairs: list[dict] = []
@@ -390,21 +362,15 @@ async def test_astream_reads_a_parent_runs_config(saver, monkeypatch, parent_run
         repairs.append(config)
         return True
 
-    async def no_run(self, input, config=None, **kw):
-        return
-        yield  # pragma: no cover
-
     agent = _agent(saver)
     await _cut_mid_batch(agent, "t1")
     monkeypatch.setattr(main_graph, "_recover_interrupted_graph_state", spy)
-    monkeypatch.setattr(Pregel, "astream", no_run)
     parent = {"configurable": {"thread_id": "t1", "run_id": "run-2"}}
     if parent_run:
         parent["configurable"]["__pregel_task_id"] = "parent-task"
     token = var_child_runnable_config.set(parent)
     try:
-        async for _ in agent.astream(_message("hello")):
-            pass
+        await _enter(agent, _message("hello"))
     finally:
         var_child_runnable_config.reset(token)
 
@@ -412,11 +378,9 @@ async def test_astream_reads_a_parent_runs_config(saver, monkeypatch, parent_run
 
 
 async def test_graph_without_a_checkpointer_is_skipped_quietly(caplog):
-    from EvoScientist.langgraph_dev.main_graph import _repair_before_run
-
     agent = _agent(None)
     with caplog.at_level("WARNING"):
-        await _repair_before_run(agent, _message("hello"), _run_config("t1"))
+        await _enter(agent, _message("hello"), _run_config("t1"))
 
     assert caplog.text == ""
 
@@ -427,8 +391,6 @@ async def test_graph_without_a_checkpointer_is_skipped_quietly(caplog):
     ids=["no-thread", "namespace"],
 )
 async def test_config_without_a_root_thread_is_not_read(saver, thread_id, configurable):
-    from EvoScientist.langgraph_dev.main_graph import _repair_before_run
-
     agent = _agent(saver)
     reads: list[dict] = []
 
@@ -436,8 +398,6 @@ async def test_config_without_a_root_thread_is_not_read(saver, thread_id, config
         reads.append(config)
 
     agent.aget_state = read
-    await _repair_before_run(
-        agent, _message("hello"), _run_config(thread_id, **configurable)
-    )
+    await _enter(agent, _message("hello"), _run_config(thread_id, **configurable))
 
     assert reads == []

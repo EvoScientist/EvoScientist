@@ -9,6 +9,7 @@ import pytest
 
 pytest.importorskip("textual")
 
+from EvoScientist.channels.interaction import ApprovalOutcome
 from EvoScientist.cli.widgets.loading_widget import LoadingWidget
 from EvoScientist.gateway import RuntimeGateways
 from EvoScientist.middleware import events as mw_events
@@ -19,7 +20,10 @@ from tests.fakes.tui import capture_app
 
 @pytest.mark.parametrize("pause", ["interrupt", "ask_user"])
 async def test_pause_closes_stream_in_tui_turn_context(monkeypatch, workspace, pause):
-    """A TUI pause must release the run sink before the resumed round."""
+    """A TUI pause must release the run sink before the resumed round.
+
+    The paused run's stream ends with its ``done``; the TUI reads it to the
+    end before it resumes."""
     stream_calls = 0
     started_in: list[asyncio.Task | None] = []
     closed_in: list[asyncio.Task | None] = []
@@ -49,7 +53,7 @@ async def test_pause_closes_stream_in_tui_turn_context(monkeypatch, workspace, p
                         "interrupt_id": "question-1",
                         "questions": [{"question": "Continue?"}],
                     }
-                await asyncio.Event().wait()
+                yield {"type": "done", "response": ""}
             else:
                 yield {"type": "text", "content": "final answer"}
                 yield {"type": "done", "response": "final answer"}
@@ -95,6 +99,84 @@ async def test_pause_closes_stream_in_tui_turn_context(monkeypatch, workspace, p
     assert stream_calls == 2
     assert closed_in == started_in
     assert sink_at_start == [None, None]
+    assert loop_errors == []
+
+
+@pytest.mark.parametrize("pause", ["interrupt", "ask_user"])
+async def test_a_stop_at_a_pause_closes_the_open_stream_in_tui_turn_context(
+    monkeypatch, workspace, pause
+):
+    """A channel /stop at a pause leaves the turn while the run's stream is
+    still open; the TUI closes it in its own task."""
+    scope = f"test-channel:{pause}"
+    started_in: list[asyncio.Task | None] = []
+    closed_in: list[asyncio.Task | None] = []
+    loop_errors: list[dict] = []
+
+    async def _fake_stream(_request):
+        started_in.append(asyncio.current_task())
+        token = mw_events.bind_run_event_sink(MagicMock())
+        try:
+            if pause == "interrupt":
+                yield {
+                    "type": "interrupt",
+                    "interrupt_id": "1" * 32,
+                    "action_requests": [
+                        {"name": "execute", "args": {"command": "echo ok"}}
+                    ],
+                }
+            else:
+                yield {
+                    "type": "ask_user",
+                    "interrupt_id": "2" * 32,
+                    "questions": [{"question": "Continue?"}],
+                }
+            await asyncio.Event().wait()
+        finally:
+            closed_in.append(asyncio.current_task())
+            mw_events.reset_run_event_sink(token)
+
+    def _stop_approval(_reqs, human_budget_exhausted=False):
+        display_mod.request_stream_cancel(scope)
+        return ApprovalOutcome(prompted=True, rejected=True)
+
+    def _stop_question(_event):
+        display_mod.request_stream_cancel(scope)
+        return None
+
+    app = await capture_app(monkeypatch, workspace)
+    gateway = FakeGraphGateway(stream=_fake_stream)
+    try:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app._runtime_gateways = RuntimeGateways(
+                thread_store=gateway.thread_store, graph_gateway=gateway
+            )
+            monkeypatch.setattr(
+                app, "_await_agent_ready", AsyncMock(return_value=MagicMock())
+            )
+            loop = asyncio.get_running_loop()
+            previous_exception_handler = loop.get_exception_handler()
+            loop.set_exception_handler(
+                lambda _loop, context: loop_errors.append(context)
+            )
+            try:
+                await asyncio.wait_for(
+                    app._stream_with_widgets(
+                        "hello",
+                        channel_hitl_fn=_stop_approval,
+                        channel_ask_user_fn=_stop_question,
+                        cancel_scope=scope,
+                    ),
+                    timeout=10,
+                )
+            finally:
+                loop.set_exception_handler(previous_exception_handler)
+    finally:
+        display_mod.discard_stream_cancel(scope)
+
+    assert len(started_in) == 1
+    assert closed_in == started_in
     assert loop_errors == []
 
 

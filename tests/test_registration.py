@@ -78,15 +78,6 @@ def test_prepare_workdir_refuses_known_project_with_missing_folder(tmp_path):
     assert not gone.root.exists()
 
 
-def test_prepare_workdir_without_registry_creates_folder(tmp_path):
-    """Before any server created the table, no path is known."""
-    folder = tmp_path / "project"
-
-    prepare_workdir(folder)
-
-    assert folder.is_dir()
-
-
 def test_is_known_project_reads_data_folder_with_uri_characters(monkeypatch, tmp_path):
     from EvoScientist.langgraph_dev.registry import Registry
 
@@ -458,19 +449,16 @@ def test_ensure_unusable_lock_is_failed_start(monkeypatch, runtime_paths, tmp_pa
     assert manager.SERVER_UNAVAILABLE
 
 
-@pytest.mark.parametrize("error", [PermissionError("pid file"), ValueError("bug")])
-def test_ensure_start_error_leaves_no_server(
-    monkeypatch, reused_server, tmp_path, error
-):
+def test_ensure_start_error_leaves_no_server(monkeypatch, reused_server, tmp_path):
     """The session must not keep the server it had before the call."""
     from EvoScientist.langgraph_dev import manager
 
     def broken(*_a, **_k):
-        raise error
+        raise PermissionError("pid file")
 
     monkeypatch.setattr(manager, "_find_or_start", broken)
 
-    with pytest.raises(type(error)):
+    with pytest.raises(PermissionError):
         manager.ensure_server(reused_server, workspace_dir=tmp_path)
     assert not manager.is_async_subagents_available()
 
@@ -505,18 +493,24 @@ def test_cli_refuses_known_project_with_missing_folder(tmp_path):
 
 def test_cli_refusal_prints_path_with_brackets(monkeypatch, tmp_path):
     """A segment like ``[lab]`` is part of the path, not markup."""
+    import io
+
     import typer
+    from rich.console import Console
 
     from EvoScientist.cli import commands
     from EvoScientist.langgraph_dev.registry import Registry
 
     gone = Workspace(tmp_path / "[lab]" / "gone")
     Registry().set_registered(gone.key, True)
+    # Wide enough that Rich never folds the temp path inside ``[lab]``.
+    out = io.StringIO()
+    monkeypatch.setattr(commands, "console", Console(file=out, width=500))
 
-    with commands.console.capture() as captured, pytest.raises(typer.Exit):
+    with pytest.raises(typer.Exit):
         commands._prepare_workdir_or_exit(gone.root)
 
-    assert "[lab]" in captured.get()
+    assert "[lab]" in out.getvalue()
 
 
 async def test_session_move_refuses_known_project_with_missing_folder(tmp_path):

@@ -248,9 +248,13 @@ def test_serve_dangerous_sets_dangerous_mode(monkeypatch, tmp_path):
     assert captured["cli_overrides"] == {"dangerous_mode": True}
 
 
-def test_serve_sigterm_cancels_active_message_scope_before_shutdown(
-    monkeypatch, tmp_path
+@pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGINT"])
+def test_serve_stop_signal_cancels_active_message_scope_before_shutdown(
+    monkeypatch, tmp_path, signal_name
 ):
+    """SIGINT also raises KeyboardInterrupt into the running message, which
+    ends the loop the way SIGTERM's shutdown event does."""
+    signum = getattr(signal, signal_name)
     handlers = {}
     message = commands.ChannelMessage(
         msg_id="message-1",
@@ -270,9 +274,14 @@ def test_serve_sigterm_cancels_active_message_scope_before_shutdown(
         return previous
 
     cancelled_scopes = []
+    interrupted = []
 
     def _fake_process_message(*args, **kwargs):
-        handlers[signal.SIGTERM](signal.SIGTERM, None)
+        try:
+            handlers[signum](signum, None)
+        except KeyboardInterrupt:
+            interrupted.append(signal_name)
+            raise
 
     monkeypatch.setattr(signal, "signal", _fake_signal)
     monkeypatch.setattr(
@@ -288,48 +297,7 @@ def test_serve_sigterm_cancels_active_message_scope_before_shutdown(
     )
 
     assert cancelled_scopes == ["channel:telegram:chat-1:message-1"]
-
-
-def test_serve_sigint_cancels_active_message_scope_before_interrupt(
-    monkeypatch, tmp_path
-):
-    handlers = {}
-    message = commands.ChannelMessage(
-        msg_id="message-2",
-        content="run a long command",
-        sender="user",
-        channel_type="telegram",
-        chat_id="chat-2",
-    )
-
-    class _OneMessageQueue:
-        def get(self, timeout=None):
-            return message
-
-    def _fake_signal(signum, handler):
-        previous = handlers.get(signum, signal.SIG_DFL)
-        handlers[signum] = handler
-        return previous
-
-    cancelled_scopes = []
-
-    def _fake_process_message(*args, **kwargs):
-        handlers[signal.SIGINT](signal.SIGINT, None)
-
-    monkeypatch.setattr(signal, "signal", _fake_signal)
-    monkeypatch.setattr(
-        "EvoScientist.stream.display.request_stream_cancel",
-        cancelled_scopes.append,
-    )
-
-    run_serve_once(
-        monkeypatch,
-        serve_config(default_workdir=str(tmp_path)),
-        message_queue=_OneMessageQueue(),
-        process_message=_fake_process_message,
-    )
-
-    assert cancelled_scopes == ["channel:telegram:chat-2:message-2"]
+    assert interrupted == ([signal_name] if signal_name == "SIGINT" else [])
 
 
 def test_serve_says_where_its_dangerous_flag_applies(monkeypatch, tmp_path):

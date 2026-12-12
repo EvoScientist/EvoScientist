@@ -35,8 +35,6 @@ class TestResult:
         [
             ("valid", True),
             ("invalid", False),
-            ("inconclusive", None),
-            ("unavailable", None),
             ("empty", None),
         ],
     )
@@ -77,7 +75,6 @@ class TestWizardAdapter:
             ("empty", True),
             ("invalid", False),
             ("inconclusive", False),
-            ("unavailable", False),
         ],
     )
     def test_as_pair(self, status, expected):

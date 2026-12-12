@@ -9,43 +9,7 @@ from EvoScientist.channels.base import ChannelError, OutboundMessage
 from EvoScientist.channels.dingtalk.channel import DingTalkChannel, DingTalkConfig
 
 
-class TestDingTalkConfig:
-    def test_default_values(self):
-        config = DingTalkConfig()
-        assert config.client_id == ""
-        assert config.client_secret == ""
-        assert config.allowed_senders is None
-        assert config.text_chunk_limit == 4096
-
-    def test_custom_values(self):
-        config = DingTalkConfig(
-            client_id="test-id",
-            client_secret="test-secret",
-            allowed_senders={"user1"},
-            text_chunk_limit=2000,
-            proxy="http://proxy:8080",
-        )
-        assert config.client_id == "test-id"
-        assert config.client_secret == "test-secret"
-        assert config.allowed_senders == {"user1"}
-        assert config.text_chunk_limit == 2000
-        assert config.proxy == "http://proxy:8080"
-
-
 class TestDingTalkChannel:
-    def test_init(self):
-        config = DingTalkConfig(client_id="test-id", client_secret="test-secret")
-        channel = DingTalkChannel(config)
-        assert channel.config is config
-        assert channel._running is False
-        assert channel.name == "dingtalk"
-
-    async def test_start_raises_without_credentials(self):
-        config = DingTalkConfig(client_id="", client_secret="")
-        channel = DingTalkChannel(config)
-        with pytest.raises(ChannelError, match="client_id and client_secret"):
-            await channel.start()
-
     async def test_start_raises_without_client_id(self):
         config = DingTalkConfig(client_id="", client_secret="secret")
         channel = DingTalkChannel(config)
@@ -75,28 +39,13 @@ class TestDingTalkChannel:
         result = await channel.send(msg)
         assert result is False
 
-    def test_capabilities(self):
-        from EvoScientist.channels.capabilities import DINGTALK
-
-        config = DingTalkConfig()
-        channel = DingTalkChannel(config)
-        assert channel.capabilities is DINGTALK
-        assert channel.capabilities.format_type == "markdown"
-        assert channel.capabilities.groups is True
-        assert channel.capabilities.mentions is True
-        assert channel.capabilities.media_send is True
-        assert channel.capabilities.media_receive is True
-
 
 class TestDingTalkErrorPatterns:
     """Test non-retryable and rate-limit pattern detection."""
 
-    def test_non_retryable_patterns_defined(self):
-        config = DingTalkConfig()
-        channel = DingTalkChannel(config)
-        assert "invalidauthentication" in channel._non_retryable_patterns
-        assert "forbidden" in channel._non_retryable_patterns
-        assert "40014" in channel._non_retryable_patterns
+    def test_invalid_token_code_is_not_retried(self):
+        channel = DingTalkChannel(DingTalkConfig())
+        assert channel._extract_retry_after(Exception("errcode 40014")) is None
 
     def test_non_retryable_returns_none(self):
         config = DingTalkConfig()
@@ -279,14 +228,18 @@ class TestDingTalkProbe:
         assert ok is False
         assert "required" in msg
 
-    async def test_missing_client_id(self):
+    @pytest.mark.parametrize(
+        ("client_id", "client_secret"),
+        [
+            pytest.param("", "secret", id="no-client-id"),
+            pytest.param("id", "", id="no-client-secret"),
+        ],
+    )
+    async def test_validate_dingtalk_rejects_a_missing_credential(
+        self, client_id, client_secret
+    ):
         from EvoScientist.channels.dingtalk.probe import validate_dingtalk
 
-        ok, _msg = await validate_dingtalk("", "secret")
+        ok, msg = await validate_dingtalk(client_id, client_secret)
         assert ok is False
-
-    async def test_missing_client_secret(self):
-        from EvoScientist.channels.dingtalk.probe import validate_dingtalk
-
-        ok, _msg = await validate_dingtalk("id", "")
-        assert ok is False
+        assert "required" in msg

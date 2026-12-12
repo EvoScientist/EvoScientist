@@ -64,6 +64,10 @@ _IDLE_POLL_SECONDS = 0.5
 # enough for a stop that is still landing (``cancel_many`` does not wait).
 _MESSAGE_WAIT_SECONDS = 5.0
 _BUSY_THREAD_NOTICE = "Waiting for the task still running on this thread."
+# How long ``cancel`` waits for the runs to stop. Its close runs after this
+# deadline, and both must fit in the 5 s the Rich CLI gives a stopped turn to
+# settle (``STREAM_CANCEL_SETTLE_TIMEOUT``): the rest is the close's margin.
+_CANCEL_SECONDS = 3.0
 _REPLAY_QUIET_SECONDS = 2.0
 _REPLAY_FIRST_EVENT_SECONDS = 5.0
 _REPLAY_MAX_SECONDS = 30.0
@@ -184,10 +188,34 @@ def _input_requested_event_from_interrupt(
 
 
 def _state_interrupts(state: ThreadState) -> list[Mapping[str, object]]:
+    """The state's interrupts, each with the namespace of the task that raised it.
+
+    The state's own ``interrupts`` carry no namespace; each pending task lists
+    its own. A sub-agent runs in a ``tools`` task, whose ``tools:<task id>`` is
+    the namespace its events carry; other tasks' interrupts are left without
+    one, so a root hook's pause is never taken for a sub-agent's. A ``tools``
+    task can also be the main agent's own tool call (``ask_user``), which the
+    state does not tell apart: only a sub-agent this turn has seen is named.
+    """
     interrupts = state.get("interrupts")
     if not isinstance(interrupts, list):
         return []
-    return [interrupt for interrupt in interrupts if isinstance(interrupt, Mapping)]
+    namespaces: dict[object, list[str]] = {}
+    for task in state.get("tasks") or ():
+        if (
+            not isinstance(task, Mapping)
+            or task.get("name") != "tools"
+            or not task.get("id")
+        ):
+            continue
+        for interrupt in task.get("interrupts") or ():
+            if isinstance(interrupt, Mapping) and interrupt.get("id"):
+                namespaces[interrupt["id"]] = [f"tools:{task['id']}"]
+    return [
+        {**interrupt, "namespace": namespaces.get(interrupt.get("id"), [])}
+        for interrupt in interrupts
+        if isinstance(interrupt, Mapping)
+    ]
 
 
 def _as_tuple(value: object) -> tuple[Any, ...]:
@@ -198,6 +226,23 @@ def _as_tuple(value: object) -> tuple[Any, ...]:
     if isinstance(value, list):
         return tuple(value)
     return (value,)
+
+
+# The thread metadata fields that name its folders.
+_FOLDER_KEYS = ("workspace_dir", "run_dir")
+
+
+def _binding_stamp(state: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The folders a thread's newest checkpoint is stamped with, or ``None``.
+
+    The server stamps the folders a thread is bound to on every checkpoint it
+    writes and refuses runs for others, so these are the folders the thread
+    works in.
+    """
+    metadata = state.get("metadata")
+    if not isinstance(metadata, Mapping) or not metadata.get("workspace_dir"):
+        return None
+    return {key: metadata.get(key) for key in _FOLDER_KEYS}
 
 
 def _busy_thread_message(thread_id: str) -> str:
@@ -269,8 +314,13 @@ _QUIET = object()
 
 def _resume_target(
     thread_id: str, response: object, pending: list[str]
-) -> tuple[str, object]:
-    """The pending interrupt *response* answers, and the answer itself.
+) -> list[tuple[str, object]]:
+    """The interrupts *response* answers, each with its answer.
+
+    A payload of two or more keys that are all interrupt ids answers each of
+    them (``build_combined_resume`` builds it once the run has stopped); a
+    map that mixes ids with other keys is refused rather than sent whole as
+    one interrupt's answer.
 
     A single-key payload keyed by a pending id answers that interrupt
     (``build_hitl_resume`` keys approvals that way). A single-key payload whose
@@ -283,10 +333,21 @@ def _resume_target(
     string value) and ``{"answers": [...], "status": "answered"}`` (two keys)
     are not keyed.
     """
+    from ..backends import is_interrupt_id
+
+    if isinstance(response, Mapping) and len(response) > 1:
+        ids = [key for key in response if is_interrupt_id(key)]
+        if len(ids) == len(response):
+            return [(key, response[key]) for key in ids]
+        if ids:
+            raise RuntimeError(
+                f"Thread {thread_id}: a resume keyed by interrupt ids has "
+                f"other keys too ({sorted(set(response) - set(ids))!r})"
+            )
     if isinstance(response, Mapping) and len(response) == 1:
         (key,) = response
         if str(key) in pending or isinstance(response[key], Mapping):
-            return str(key), response[key]
+            return [(str(key), response[key])]
     if not pending:
         raise RuntimeError(
             f"Thread {thread_id} has no pending interrupt; nothing to resume"
@@ -296,7 +357,7 @@ def _resume_target(
             f"Thread {thread_id} has {len(pending)} pending interrupts; "
             "resume requires an id-keyed payload matching one of them"
         )
-    return pending[0], response
+    return [(pending[0], response)]
 
 
 def _is_interrupt_event(event: Mapping[str, object]) -> bool:
@@ -790,6 +851,12 @@ class _ServerSubagentTracker:
     # Paths whose child already ended. A late event for one of these must not
     # announce a second start with no matching end.
     _ended: set[tuple[str, ...]] = field(default_factory=set)
+    # ``task`` call descriptions by call id, for the start of the sub-agent
+    # whose lifecycle names that call as its cause.
+    _task_descriptions: dict[str, str] = field(default_factory=dict)
+    # Paths of the sub-agents that raised a prompt, with their ancestors: at
+    # a pause only these wait for the answer; the others run to their end.
+    _asking: set[tuple[str, ...]] = field(default_factory=set)
 
     def process(self, event: Mapping[str, Any]) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
@@ -798,6 +865,12 @@ class _ServerSubagentTracker:
         params = _as_raw_map(event.get("params"))
         data = _as_raw_map(params.get("data")) if params is not None else None
 
+        if method == "tools" and data is not None:
+            self._remember_task_description(data)
+        elif method == "input.requested":
+            self._asking.update(
+                namespace[:depth] for depth in range(1, len(namespace) + 1)
+            )
         if method == "lifecycle":
             phase = data.get("event") if data is not None else None
             if phase == "started" and namespace:
@@ -824,16 +897,36 @@ class _ServerSubagentTracker:
             self.registry.register(head, self._parse_namespace_segment(head[0])[0])
         return events
 
-    def finish(self) -> list[dict[str, Any]]:
+    def process_recovered(self, envelope: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """A prompt read back from thread state, recorded only for a sub-agent
+        this turn has seen: its ``tools`` task can also be the main agent's own
+        tool call (see ``_state_interrupts``)."""
+        if self.registry.resolve(tuple(_event_namespace(envelope))) is None:
+            return []
+        return self.process(envelope)
+
+    def finish(self, *, paused: bool = False) -> list[dict[str, Any]]:
+        """End the sub-agents still open; at a pause those that asked end as paused."""
         events: list[dict[str, Any]] = []
         for path in sorted(
             self._active.keys(), key=lambda item: len(item), reverse=True
         ):
-            events.extend(self._end(path))
+            events.extend(self._end(path, paused=paused and path in self._asking))
         self._active.clear()
         self._ended.clear()
+        self._task_descriptions.clear()
+        self._asking.clear()
         self.registry.close()
         return events
+
+    def _remember_task_description(self, data: Mapping[str, Any]) -> None:
+        if data.get("event") != "tool-started" or data.get("tool_name") != "task":
+            return
+        call_id = data.get("tool_call_id")
+        args = _as_raw_map(data.get("input"))
+        description = args.get("description") if args is not None else None
+        if isinstance(call_id, str) and isinstance(description, str):
+            self._task_descriptions[call_id] = description
 
     def _lifecycle_name(self, data: Mapping[str, Any] | None) -> str | None:
         """The name to announce for a nested run the lifecycle event names.
@@ -874,19 +967,21 @@ class _ServerSubagentTracker:
         return [
             self.emitter.subagent_start(
                 resolved,
-                "",
+                self._task_descriptions.get(tool_call_id or "", ""),
                 instance_id=instance_id,
                 tool_call_id=tool_call_id or parsed_tool_call_id or "",
             ).data
         ]
 
-    def _end(self, path: tuple[str, ...]) -> list[dict[str, Any]]:
+    def _end(
+        self, path: tuple[str, ...], *, paused: bool = False
+    ) -> list[dict[str, Any]]:
         name = self._active.get(path)
         if name is None:
             return []
         self._active.pop(path, None)
         self._ended.add(path)
-        end = self.emitter.subagent_end(name, instance_id=":".join(path))
+        end = self.emitter.subagent_end(name, instance_id=":".join(path), paused=paused)
         return [end.data]
 
     @staticmethod
@@ -1097,6 +1192,7 @@ class LangGraphServerGateway:
         self,
         request: RunRequest,
         *,
+        binding: Mapping[str, Any] | None = None,
         thread_ready: bool = False,
         on_run_attempt: Callable[[], None],
         request_id: str,
@@ -1120,14 +1216,21 @@ class LangGraphServerGateway:
         # Best-effort: the graph is selected by the stream's assistant_id and
         # the workspace by server config, so a failed refresh only leaves
         # listing metadata stale until the next successful turn.
+        # The folders written are the thread's binding, never the request's:
+        # the server refuses a run for other folders, and that run must not
+        # relabel the thread. An unbound thread keeps the folders it was
+        # created with until a run binds it.
         metadata = _build_thread_metadata(
             graph_id=self._target_graph_id(request.target),
-            workspace_dir=(
-                request.target.workspace_dir if request.target is not None else None
-            ),
-            run_dir=request.target.run_dir if request.target is not None else None,
-            metadata=request.metadata,
+            workspace_dir=None,
+            metadata={
+                key: value
+                for key, value in (request.metadata or {}).items()
+                if key not in _FOLDER_KEYS
+            },
         )
+        if binding is not None:
+            metadata.update(binding)
         try:
             await self.thread_store.client.threads.update(
                 request.thread_id, metadata=metadata
@@ -1231,9 +1334,24 @@ class LangGraphServerGateway:
             for interrupt in _state_interrupts(state)
             if (interrupt_id := interrupt.get("id"))
         ]
-        interrupt_id, answer = _resume_target(thread_id, response, pending)
-        # The server checks the id; for a subgraph's interrupt it accepts an
-        # empty namespace, the only one thread state could give here.
+        targets = _resume_target(thread_id, response, pending)
+        # The server checks each id; for a subgraph's interrupt it accepts an
+        # empty namespace, the only one thread state could give here. Several
+        # answers go out as one batch, which the server merges into one resume.
+        if len(targets) == 1:
+            ((interrupt_id, answer),) = targets
+            answers: dict[str, object] = {
+                "interrupt_id": interrupt_id,
+                "namespace": [],
+                "response": answer,
+            }
+        else:
+            answers = {
+                "responses": [
+                    {"interrupt_id": interrupt_id, "namespace": [], "response": answer}
+                    for interrupt_id, answer in targets
+                ]
+            }
         try:
             reply = await client.http.post(
                 f"/threads/{thread_id}/commands",
@@ -1241,9 +1359,7 @@ class LangGraphServerGateway:
                     "id": 1,
                     "method": "input.respond",
                     "params": {
-                        "interrupt_id": interrupt_id,
-                        "namespace": [],
-                        "response": answer,
+                        **answers,
                         "config": config,
                         "metadata": (dict(metadata) if metadata is not None else None),
                     },
@@ -1258,7 +1374,8 @@ class LangGraphServerGateway:
         if isinstance(reply, Mapping) and reply.get("type") == "error":
             raise RuntimeError(
                 f"Thread {thread_id} refused the answer to interrupt "
-                f"{interrupt_id}: {reply.get('error')}: {reply.get('message')}"
+                f"{', '.join(interrupt_id for interrupt_id, _ in targets)}: "
+                f"{reply.get('error')}: {reply.get('message')}"
             )
         on_run_attempt()
         return await self._find_run_for_request(thread_id, request_id)
@@ -1288,6 +1405,40 @@ class LangGraphServerGateway:
                 return False
             await asyncio.sleep(_IDLE_POLL_SECONDS)
         return True
+
+    async def cancel(self, target: GraphTarget, thread_id: str) -> None:
+        from ..backends import close_parked_checkpoint
+
+        try:
+            async with asyncio.timeout(_CANCEL_SECONDS):
+                try:
+                    await _acancel_thread_runs(
+                        self.thread_store.client, thread_id, name="stop", strict=True
+                    )
+                except NotFoundError:
+                    # The listed runs have ended, or the thread is gone.
+                    pass
+                if not await self.wait_until_idle(
+                    target, thread_id, timeout=_CANCEL_SECONDS
+                ):
+                    raise TimeoutError
+        except TimeoutError:
+            # A run past the runtime's cancel window keeps going.
+            logger.warning(
+                "Stopping thread %s took more than %g s; its runs may still be "
+                "going, and its pause, if any, is closed by the next message "
+                "once the thread is idle",
+                thread_id,
+                _CANCEL_SECONDS,
+            )
+            return
+        # Outside the deadline: on an idle thread the close is a few state
+        # writes, and a close cut part way leaves calls with no result. It
+        # also closes calls a run cut mid-step left; a clean thread gets no
+        # writes.
+        await close_parked_checkpoint(
+            self, target, thread_id, reason="stopped", wait_seconds=0
+        )
 
     async def _find_run_for_request(
         self, thread_id: str, request_id: str
@@ -1518,8 +1669,8 @@ class LangGraphServerGateway:
         """The thread's messages when the run started, from its input checkpoint.
 
         The pre-run read can be stale: a run the new one queued behind adds its
-        messages after it. ``None`` when the run has no input checkpoint (a
-        resumed run writes none) or it cannot be read (logged).
+        messages after it. ``None`` when the run has no usable input checkpoint
+        (missing, pruned, malformed, or unreadable); each case is logged.
         """
         try:
             history = await self.thread_store.client.threads.get_history(
@@ -1527,17 +1678,24 @@ class LangGraphServerGateway:
             )
         except Exception:
             logger.warning(
-                "Could not read the input checkpoint of run %s on thread %s",
+                "Could not read the input checkpoint of run %s on thread %s; "
+                "value-message processing disabled for the read-back",
                 run_id,
                 thread_id,
                 exc_info=True,
             )
             return None
-        if not history:
-            return None
-        values = history[0].get("values")
+        values = history[0].get("values") if history else None
         messages = values.get("messages") if isinstance(values, dict) else None
-        return messages if isinstance(messages, list) else []
+        if not isinstance(messages, list):
+            logger.warning(
+                "Run %s on thread %s has no usable input checkpoint; "
+                "value-message processing disabled for the read-back",
+                run_id,
+                thread_id,
+            )
+            return None
+        return messages
 
     def _notify(self, text: str) -> None:
         """One line in the turn for an attended frontend; headless ones
@@ -1575,6 +1733,7 @@ class LangGraphServerGateway:
         self,
         thread_id: str,
         processor: _V3EventProcessor,
+        tracker: _ServerSubagentTracker,
         *,
         paused: bool,
         prompted: bool,
@@ -1618,11 +1777,9 @@ class LangGraphServerGateway:
         if prompted and written_by is not None and written_by != run_id:
             return events
         for interrupt in _state_interrupts(state):
-            events.extend(
-                await processor.process(
-                    _input_requested_event_from_interrupt(interrupt)
-                )
-            )
+            envelope = _input_requested_event_from_interrupt(interrupt)
+            events.extend(tracker.process_recovered(envelope))
+            events.extend(await processor.process(envelope))
         return events
 
     def _deliver_custom_middleware_events(
@@ -1696,6 +1853,8 @@ class LangGraphServerGateway:
         existing_summarization_event: Mapping[str, object] | None = None
         process_value_messages = True
         thread_ready = False
+        binding: dict[str, Any] | None = None
+        new_message = not isinstance(request.message, Command)
         try:
             # Register the thread before the pre-run state read: a thread
             # whose checkpoints exist (shared checkpointer) but which is
@@ -1704,7 +1863,6 @@ class LangGraphServerGateway:
             # replaying prior turns on the next values snapshot (#490).
             await self._ensure_thread(request)
             thread_ready = True
-            new_message = not isinstance(request.message, Command)
             if new_message and await self._thread_is_busy(request.thread_id):
                 # A new message never queues behind a run: one that can still
                 # pause would take it as its answer. Give a stop that is
@@ -1724,6 +1882,7 @@ class LangGraphServerGateway:
                     # would start, which then takes the message as its answer.
                     raise ThreadBusyError(_busy_thread_message(request.thread_id))
             state = await self.thread_store.client.threads.get_state(request.thread_id)
+            binding = _binding_stamp(state)
             if new_message and _snapshot_has_pending_interrupt(
                 _thread_state_as_snapshot(state)
             ):
@@ -1801,6 +1960,9 @@ class LangGraphServerGateway:
         # ``failed``): the cleanup has nothing to cancel. A root ``completed``
         # or ``interrupted`` sets ``run_completed`` instead.
         run_ended = False
+        # The run ended in an error or timeout status, or a root ``failed``:
+        # none of its sub-agents waits at a pause.
+        run_failed = False
         emitted_interrupt = False
         run_cleaned_up = False
         accepting_run = False
@@ -1906,6 +2068,7 @@ class LangGraphServerGateway:
                             past_replay_cap = exc
                 run_id = await self._start_or_resume(
                     request,
+                    binding=binding,
                     thread_ready=thread_ready,
                     on_run_attempt=mark_run_attempted,
                     request_id=request_id,
@@ -2044,6 +2207,7 @@ class LangGraphServerGateway:
                         else:
                             closed_status_failures = 0
                         run_ended = finished_status is not None
+                        run_failed = finished_status in ("error", "timeout")
                         if run_ended and stream_closed:
                             # No live envelope can come any more.
                             break
@@ -2067,6 +2231,7 @@ class LangGraphServerGateway:
                         end_event = event_map
             # The live connection is closed before any read-back opens another.
             recovered: list[tuple[dict[str, Any], list[GraphEvent]]] = []
+            value_messages_disabled = False
             if end_event is None:
                 # The run finished and its live envelopes stopped coming:
                 # read it back from a new connection, which replays it.
@@ -2084,15 +2249,20 @@ class LangGraphServerGateway:
                 # the thread had then is not this turn's, also in the value
                 # snapshots the read-back replays.
                 start_messages = (
-                    None
-                    if isinstance(request.message, Command)
-                    else await self._run_start_messages(request.thread_id, run_id)
+                    await self._run_start_messages(request.thread_id, run_id)
+                    if new_message
+                    else None
                 )
+                if new_message and start_messages is None:
+                    # The pre-run read can predate another run's answer: skip snapshots.
+                    processor.stop_value_messages()
+                    value_messages_disabled = True
                 if start_messages is not None:
                     processor.mark_messages_seen(start_messages)
-                # The new connection replays earlier runs first. Its
-                # events are held until the turn knows it can end with
-                # a result, so the notice is never followed by a loss.
+                # The new connection replays earlier runs first. Hold
+                # its events until the turn can end with a result or an error
+                # (including an unavailable-reply error); only the recovered-turn
+                # notice waits for a result, so it is never followed by a loss.
                 accepting_run = False
                 # Past the cap a long history makes the read-back hit the cap
                 # too: a short budget still reads back a short replay (a busy
@@ -2112,7 +2282,25 @@ class LangGraphServerGateway:
                         if _root_lifecycle_phase(event_map) in _ROOT_END_PHASES:
                             end_event = event_map
                             break
+                unshown_error = _UNSHOWN_REPLY_ERROR + (
+                    f" ({past_replay_cap})" if past_replay_cap else ""
+                )
                 if end_event is not None:
+                    if (
+                        _root_lifecycle_phase(end_event) == "completed"
+                        and value_messages_disabled
+                        and not processor.full_response
+                        and not emitted_interrupt
+                    ):
+                        # With an unusable baseline, an empty completion cannot
+                        # be distinguished from a value-only reply we had to
+                        # skip, so this path deliberately reports it as
+                        # unavailable. Release all held read-back events first so
+                        # the frontend can discard failed live text; the live
+                        # loop already marked this finished run as ended.
+                        for turn_event in released(recovered):
+                            yield turn_event
+                        raise RuntimeError(unshown_error) from stream_error
                     # A failed run ends the turn with its error, not a result.
                     if not told_late and _root_lifecycle_phase(end_event) != "failed":
                         self._notify_recovered_turn()
@@ -2135,10 +2323,6 @@ class LangGraphServerGateway:
                         f"status {finished_status}"
                         + (f" ({past_replay_cap})" if past_replay_cap else "")
                     ) from stream_error
-                # Past the cap, the cap is why the read-back fell short.
-                unshown_error = _UNSHOWN_REPLY_ERROR + (
-                    f" ({past_replay_cap})" if past_replay_cap else ""
-                )
                 # The run's last checkpoint, not the thread's latest state: a
                 # later run on the thread may already have added its own.
                 try:
@@ -2166,11 +2350,9 @@ class LangGraphServerGateway:
                 )
                 state_events = list(answer_events or [])
                 for interrupt in _state_interrupts(state):
-                    state_events.extend(
-                        await processor.process(
-                            _input_requested_event_from_interrupt(interrupt)
-                        )
-                    )
+                    envelope = _input_requested_event_from_interrupt(interrupt)
+                    state_events.extend(tracker.process_recovered(envelope))
+                    state_events.extend(await processor.process(envelope))
                 # A prompt the read-back already holds is a result too: the
                 # state's copy of it is not emitted twice.
                 if (
@@ -2180,6 +2362,11 @@ class LangGraphServerGateway:
                         _is_interrupt_event(e) for _, held in recovered for e in held
                     )
                 ):
+                    # Release all held read-back events before the error so a
+                    # cut-short replay shows what it already recovered, and
+                    # the frontend can discard failed live text.
+                    for turn_event in released(recovered):
+                        yield turn_event
                     raise RuntimeError(
                         _LOST_LIVE_EVENTS_ERROR if emitted_interrupt else unshown_error
                     ) from stream_error
@@ -2196,18 +2383,25 @@ class LangGraphServerGateway:
             if phase == "failed":
                 # End the turn through the error path, like a local failure.
                 run_ended = True
+                run_failed = True
                 raise RuntimeError(_run_failure_message(end_event))
             paused = phase == "interrupted"
             run_completed = True
             for event in await self._paused_interrupt_events(
                 request.thread_id,
                 processor,
+                tracker,
                 paused=paused,
                 prompted=emitted_interrupt,
                 run_id=run_id,
             ):
                 yield event
-            for event in tracker.finish():
+            # A root ``interrupted`` can come at the first prompt while a
+            # sibling task still works: when a status poll (live, or before a
+            # read-back) saw the run fail first, no sub-agent waits at it.
+            for event in tracker.finish(
+                paused=(paused or emitted_interrupt) and not run_failed
+            ):
                 yield event
         except _PauseStateReadError as exc:
             # Pause already accepted; emit the gateway error shape and leave
@@ -2221,7 +2415,7 @@ class LangGraphServerGateway:
                 # The turn already shows its prompt; cancel or repair could
                 # stop a task still working or clear the pause it answers.
                 yield emitter.error(str(exc)).data
-                for event in tracker.finish():
+                for event in tracker.finish(paused=not run_failed):
                     yield event
                 raise
             # Cancel this request's run, then repair, both before the first yield:
