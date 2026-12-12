@@ -164,3 +164,64 @@ def test_file_change_keeps_the_tool_output_with_the_diff():
 
     assert [item.type for item in update.content] == ["content", "diff"]
     assert update.content[0].content.text == "Updated /a"
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ({"deleted": True}, "Deleted {path}"),
+        ({"added": 12, "removed": 0}, "{path}: +12 -0 lines, too large to show"),
+        ({}, "{path}: too large to show"),
+    ],
+)
+def test_file_changes_without_a_diff_have_a_readable_summary(change, expected):
+    (update,) = Translator(WORK).translate(
+        {
+            "type": "file_change",
+            "id": "edit",
+            "file_change": {"path": "/draft.md", **change},
+        }
+    )
+
+    assert update.tool_call_id == "edit"
+    (summary,) = update.content
+    assert summary.type == "content"
+    assert summary.content.text == expected.format(path=WORK / "draft.md")
+
+
+def test_retry_marks_only_discarded_calls_that_the_editor_has_seen():
+    translator = Translator(WORK)
+    for call_id in ("discarded", "retained"):
+        translator.translate({"type": "tool_call", "name": "read_file", "id": call_id})
+
+    failed, notice = translator.translate(
+        {
+            "type": "model_retry",
+            "discarded": {"tool_call_ids": ["discarded", "unseen"]},
+            "reason": "rate limited",
+            "wait_seconds": 1.5,
+        }
+    )
+
+    assert (failed.session_update, failed.tool_call_id, failed.status) == (
+        "tool_call_update",
+        "discarded",
+        "failed",
+    )
+    assert notice.session_update == "agent_message_chunk"
+    assert "rate limited" in notice.content.text
+    assert "1.5 s" in notice.content.text
+
+
+def test_replayed_tool_call_updates_the_existing_card():
+    translator = Translator(WORK)
+    event = {"type": "tool_call", "name": "edit_file", "id": "edit"}
+    (started,) = translator.translate(event)
+    (replayed,) = translator.translate({**event, "args": {"file_path": "/draft.md"}})
+
+    assert started.session_update == "tool_call"
+    assert replayed.session_update == "tool_call_update"
+    assert replayed.tool_call_id == started.tool_call_id
+    assert [location.path for location in replayed.locations] == [
+        str(WORK / "draft.md")
+    ]
