@@ -335,6 +335,32 @@ def _patch_mcp_stdio_kill_on_cancel() -> None:
             pass  # Can't track it; kill as the SDK would.
         return True
 
+    async def _kill(process: Any) -> None:
+        try:
+            await terminate(process)
+        except Exception:
+            logger.debug("Failed to kill cancelled MCP stdio server", exc_info=True)
+
+    async def _kill_through_cancels(process: Any) -> None:
+        """Run the kill in its own task and wait for it to finish.
+
+        An anyio shield does not hold off a native ``task.cancel()`` (such as
+        ``asyncio.timeout``'s), so a kill awaited in this task could be cut
+        short and leave the server running (#580).  Cancelling the waiting task
+        does not reach the kill's own task: every cancellation is held off until
+        the kill ends, which the SDK's own termination timeout bounds, and the
+        caller then re-raises.  The anyio shield stops a cancelled anyio scope
+        (such as the SDK's ``fail_after``) from re-cancelling the wait on every
+        loop pass.
+        """
+        kill = asyncio.ensure_future(_kill(process))
+        with anyio.CancelScope(shield=True):
+            while not kill.done():
+                try:
+                    await asyncio.shield(kill)
+                except asyncio.CancelledError:
+                    pass  # The caller re-raises its own cancellation after.
+
     @wraps(create)
     async def _create_killable_process(*args: Any, **kwargs: Any):
         process = await create(*args, **kwargs)
@@ -345,15 +371,7 @@ def _patch_mcp_stdio_kill_on_cancel() -> None:
                 return await wait()
             except anyio.get_cancelled_exc_class():
                 if _claim_kill(process):
-                    # Bounded by the SDK's own termination timeout.
-                    with anyio.CancelScope(shield=True):
-                        try:
-                            await terminate(process)
-                        except Exception:
-                            logger.debug(
-                                "Failed to kill cancelled MCP stdio server",
-                                exc_info=True,
-                            )
+                    await _kill_through_cancels(process)
                 raise
 
         try:
