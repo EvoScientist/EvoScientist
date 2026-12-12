@@ -90,6 +90,16 @@ from ..paths import SessionDirs, Workspace
 _logger = logging.getLogger(__name__)
 
 
+def _share_session_mcp(child_thread_id: str, runtime: Any) -> None:
+    """The sub-agent uses the MCP servers its launching session attached."""
+    from ..mcp import session_sets
+
+    config = getattr(runtime, "config", None) or {}
+    parent = (config.get("configurable") or {}).get("thread_id")
+    if isinstance(parent, str) and parent:
+        session_sets.link(child_thread_id, session_sets.owner(parent))
+
+
 @contextmanager
 def _caller_model_scope(runtime: ToolRuntime):
     """Forward the launching run's model to any ``runs.create`` in the block.
@@ -393,6 +403,7 @@ def _build_expert_start_tool(
         try:
             client = clients.get_sync(subagent_type)
             thread = client.threads.create()
+            _share_session_mcp(thread["thread_id"], runtime)
             with _caller_model_scope(runtime):
                 run = client.runs.create(
                     thread_id=thread["thread_id"],
@@ -441,6 +452,7 @@ def _build_expert_start_tool(
         try:
             client = clients.get_async(subagent_type)
             thread = await client.threads.create()
+            _share_session_mcp(thread["thread_id"], runtime)
             with _caller_model_scope(runtime):
                 run = await client.runs.create(
                     thread_id=thread["thread_id"],

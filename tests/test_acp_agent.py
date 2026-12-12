@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 from acp import RequestError
@@ -999,3 +999,117 @@ async def test_requests_naming_a_child_session_are_refused(
             await call
         assert caught.value.code == -32602
     await agent.cancel(session_id=child)  # a notification: ignored
+
+
+# --- the editor's MCP servers -------------------------------------------------
+
+
+class _FakeMCP:
+    made: ClassVar[list[_FakeMCP]] = []
+
+    def __init__(self, url, thread_id, servers, cwd):
+        self.thread_id, self.servers, self.cwd = thread_id, servers, cwd
+        self.statuses = {
+            "good": {"status": "connected"},
+            "bad": {"status": "failed", "error": "boom"},
+        }
+        self.attached = asyncio.Event()
+        self.attached.set()
+        self.closed = False
+        _FakeMCP.made.append(self)
+
+    def failures(self):
+        return [
+            f"{n}: {s['error']}"
+            for n, s in self.statuses.items()
+            if s["status"] != "connected"
+        ]
+
+    async def close(self):
+        self.closed = True
+
+
+async def test_editor_mcp_servers_attach_report_failures_once_and_close(
+    monkeypatch, tmp_path, config
+):
+    from acp.schema import EnvVariable, McpServerStdio
+
+    monkeypatch.setattr("EvoScientist.acp.mcp.SessionMCP", _FakeMCP)
+    _FakeMCP.made = []
+    gateway = FakeGraphGateway(stream=scripted_stream([[DONE], [DONE]]))
+    editor = FakeEditor()
+    server = McpServerStdio(
+        name="good",
+        command="node",
+        args=["s.js"],
+        env=[EnvVariable(name="K", value="v")],
+    )
+    agent, sid = await _session(
+        monkeypatch, tmp_path, config, gateway, editor, mcp_servers=[server]
+    )
+
+    await agent.prompt(session_id=sid, prompt=_text("one"))
+    await agent.prompt(session_id=sid, prompt=_text("two"))
+    await agent.close_session(session_id=sid)
+
+    held = _FakeMCP.made[0]
+    assert held.thread_id == sid
+    assert held.cwd == str(Workspace(tmp_path).root)
+    assert held.servers == [
+        {
+            "name": "good",
+            "transport": "stdio",
+            "command": "node",
+            "args": ["s.js"],
+            "env": {"K": "v"},
+        }
+    ]
+    assert editor.messages().count("bad: boom") == 1
+    assert held.closed
+
+
+@pytest.mark.parametrize(
+    ("server", "expected"),
+    [
+        (
+            {
+                "type": "http",
+                "name": "h",
+                "url": "https://x",
+                "headers": [{"name": "A", "value": "1"}],
+            },
+            {
+                "name": "h",
+                "transport": "streamable_http",
+                "url": "https://x",
+                "headers": {"A": "1"},
+            },
+        ),
+        (
+            {"type": "sse", "name": "s", "url": "https://y", "headers": []},
+            {"name": "s", "transport": "sse", "url": "https://y", "headers": {}},
+        ),
+    ],
+)
+def test_editor_url_servers_become_loader_entries(server, expected):
+    from EvoScientist.acp.mcp import editor_servers
+
+    assert editor_servers([server]) == [expected]
+
+
+async def test_attaching_that_keeps_failing_is_reported(monkeypatch):
+    import EvoScientist.acp.mcp as acp_mcp
+
+    def refuse(_url):
+        raise RuntimeError("the server is older than this EvoScientist")
+
+    monkeypatch.setattr(acp_mcp, "_secret_headers", refuse)
+    held = acp_mcp.SessionMCP("http://127.0.0.1:1", "t-1", [], "/w")
+    try:
+        await asyncio.wait_for(held.attached.wait(), 5)
+        assert held.failures() == [
+            "the editor's MCP servers: could not attach them (the server is older "
+            "than this EvoScientist)"
+        ]
+    finally:
+        held.stop()

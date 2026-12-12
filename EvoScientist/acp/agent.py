@@ -35,6 +35,7 @@ from acp.schema import (
     DeleteSessionResponse,
     Implementation,
     ListSessionsResponse,
+    McpCapabilities,
     PermissionOption,
     PromptCapabilities,
     ResumeSessionResponse,
@@ -82,11 +83,6 @@ _REJECT = "reject"
 # Tools the config rules always ask about; no grant covers them.
 _ALWAYS_ASK = frozenset({"delete", "schedule_task"})
 
-_MCP_GAP = (
-    "EvoScientist does not connect the editor's MCP servers yet; this session "
-    "uses the MCP servers in EvoScientist's own mcp.yaml."
-)
-
 
 class _Stopped(Exception):
     """The editor answered a permission request as cancelled."""
@@ -112,6 +108,8 @@ class _Session:
     translator: Translator | None = None
     # Sub-agents as child sessions, when the editor shows them.
     children: ChildSessions | None = None
+    # The editor's MCP servers, attached on the server.
+    mcp: Any = None
 
 
 def _tool_path(uri: str, work_dir: Path) -> str:
@@ -277,6 +275,7 @@ class EvoScientistAgent:
             agent_capabilities=AgentCapabilities(
                 load_session=True,
                 prompt_capabilities=PromptCapabilities(embedded_context=True),
+                mcp_capabilities=McpCapabilities(http=True, sse=True),
                 session_capabilities=SessionCapabilities(
                     list=SessionListCapabilities(),
                     resume=SessionResumeCapabilities(),
@@ -332,11 +331,25 @@ class EvoScientistAgent:
             model=model,
             context_size=_context_size(model[0]),
             settings=_ask_settings(config),
-            notices=[_MCP_GAP] * bool(mcp_servers) + self._server_notices,
+            notices=list(self._server_notices),
             children=ChildSessions(session_id, dirs.work_dir)
             if self._subagents
             else None,
         )
+        if mcp_servers:
+            from ..langgraph_dev.sdk import configured_langgraph_dev_url
+            from .mcp import SessionMCP, editor_servers
+
+            session.mcp = SessionMCP(
+                configured_langgraph_dev_url(),
+                session_id,
+                editor_servers(mcp_servers),
+                str(dirs.work_dir),
+            )
+        previous = self._sessions.get(session_id)
+        if previous is not None and previous.mcp is not None:
+            # Reopened: the new session attaches its servers again.
+            previous.mcp.stop()
         self._sessions[session_id] = session
         return session
 
@@ -537,6 +550,8 @@ class EvoScientistAgent:
     ) -> CloseSessionResponse:
         self._refuse_child(session_id)
         session = self._sessions.pop(session_id, None)
+        if session is not None and session.mcp is not None:
+            await session.mcp.close()
         if session is not None and session.turn is not None and not session.cancelled:
             session.cancelled = True
             session.turn.cancel()
@@ -705,6 +720,14 @@ class EvoScientistAgent:
 
         gateway = await self._ready_gateway()
         sid = session.session_id
+        if session.mcp is not None:
+            await session.mcp.attached.wait()
+            if failures := session.mcp.failures():
+                session.notices.append(
+                    "These MCP servers could not be connected and are left out: "
+                    + "; ".join(failures)
+                )
+                session.mcp.statuses = {}
         for notice in session.notices:
             await self._send(sid, agent_message(f"_{notice}_\n\n"))
         session.notices.clear()

@@ -24,6 +24,10 @@ When the editor asks, **Allow for this session** covers later calls of the same 
 
 When the agent asks you something (`ask_user`), editors that support forms show one: pick a choice, or pick **Other** and type your answer. Declining the form tells the agent you chose not to answer, and it carries on. Editors without forms get the questions as a message that ends the turn; answer them in your next prompt.
 
+## MCP servers
+
+MCP servers configured in the editor (stdio, HTTP or SSE) are available to that session only, next to the ones in EvoScientist's `mcp.yaml`; their tools are named `<server>_<tool>`. EvoScientist keeps one connection per server while the session is open, so a stdio server is one process that keeps its state, started in the session's folder. A server that cannot connect is reported at your first prompt and left out. Sub-agents of the session use the same servers; once the session has closed, a background sub-agent that still runs gets an error from them and carries on with its other tools. Scheduled tasks use only `mcp.yaml`. Like `mcp.yaml` tools, editor tools run without asking.
+
 ## Sub-agents
 
 In editors that show sub-agents, each sub-agent the agent starts gets its own session: its task, its messages, its tool calls and its approvals appear there, and the main session shows it running, waiting for you, or done. Other editors show a sub-agent's tool calls on its `task` call.
@@ -34,6 +38,5 @@ Editors can list the conversations in a folder, reopen one with its history, and
 
 ## Current limits
 
-- The editor's own MCP servers are not connected; the session uses the servers in EvoScientist's `mcp.yaml`.
 - Images and audio in prompts are not accepted.
 - When a background process or an async sub-agent finishes, the agent is not told until you mention it.
