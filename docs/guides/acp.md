@@ -4,10 +4,10 @@
 
 ## Set up
 
-1. Install and configure EvoScientist once in a terminal (`EvoSci onboard`).
-2. In the editor, add a custom ACP agent whose command is `EvoSci` with the argument `acp`. See your editor's documentation for where agent servers are configured.
+1. In the editor, add a custom ACP agent whose command is `EvoSci` with the argument `acp`. See your editor's documentation for where agent servers are configured.
+2. If EvoScientist has no model credentials yet, editors that support it offer **Set up EvoScientist**: it runs the setup wizard (`EvoSci acp --onboard`) in a terminal. In other editors, run `EvoSci onboard` in a terminal, then start a new session.
 
-Each editor session is an EvoScientist conversation in the folder the editor opens. Turns run on the shared background server (`EvoSci server status`), which starts on the first session if it is not running.
+Each editor session is an EvoScientist conversation in the folder the editor opens. Turns run on the shared background server (`EvoSci server status`), which starts on the first session if it is not running. The server reads your settings when it starts: if you change them while it runs, the session says so, and `EvoSci server stop` applies them (its background jobs end).
 
 ## Modes and models
 
