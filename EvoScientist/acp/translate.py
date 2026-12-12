@@ -461,18 +461,34 @@ class ChildSessions:
                 ),
             )
         ]
-        if description:
-            updates.append(
-                (
-                    child_id,
-                    SessionMessage(
-                        session_update="session_message",
-                        message_id=f"{child_id}/task",
-                        sender_session_id=self.parent_id,
-                        content=[text(description)],
-                    ),
-                )
-            )
+        # The task, as each side's transcript holds it: sent in the parent
+        # (where editors draw the sub-agent's card) and received in the child,
+        # each pointing at the other. A sub-agent first seen on a resume has
+        # no description: its name stands in, so it still gets a card.
+        task = description or str(event.get("name") or "sub-agent")
+        sent, received = f"{child_id}/task-sent", f"{child_id}/task"
+        updates += [
+            (
+                self.parent_id,
+                SessionMessage(
+                    session_update="session_message",
+                    message_id=sent,
+                    recipient_session_id=child_id,
+                    recipient_message_id=received,
+                    content=[text(task)],
+                ),
+            ),
+            (
+                child_id,
+                SessionMessage(
+                    session_update="session_message",
+                    message_id=received,
+                    sender_session_id=self.parent_id,
+                    sender_message_id=sent,
+                    content=[text(task)],
+                ),
+            ),
+        ]
         return updates
 
     def finish(self, stop_reason: str) -> list[tuple[str, Any]]:
