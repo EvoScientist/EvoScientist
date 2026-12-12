@@ -603,3 +603,141 @@ async def test_prompt_content_blocks_become_the_message(monkeypatch, tmp_path, c
     message = gateway.requests[0].message
     assert message.split("\n\n")[:2] == ["look at", "/src/a.py"]
     assert message.split("\n\n")[2] == "/notes.md\n```\nbody\n```"
+
+
+# --- reopening, listing and removing sessions -------------------------------
+
+
+def _stored(tmp_path, **store_kwargs) -> FakeGraphGateway:
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from tests.fakes.common import FakeThreadStore
+
+    store = FakeThreadStore(
+        metadata={"workspace_dir": Workspace(tmp_path).key},
+        messages=[HumanMessage(content="hi there"), AIMessage(content="hello")],
+        **store_kwargs,
+    )
+    return FakeGraphGateway(thread_store=store)
+
+
+async def _agent(monkeypatch, config, gateway, editor) -> EvoScientistAgent:
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.serve_project",
+        lambda _config, _folder: SimpleNamespace(served=True, error=None),
+    )
+    monkeypatch.setattr(
+        "EvoScientist.gateway.runtime.create_runtime_gateways",
+        lambda **_kw: SimpleNamespace(graph_gateway=gateway),
+    )
+    agent = EvoScientistAgent(config)
+    agent.on_connect(editor)
+    return agent
+
+
+@pytest.mark.parametrize(
+    ("method", "replayed"), [("load_session", True), ("resume_session", False)]
+)
+@pytest.mark.parametrize("left_paused", [True, False])
+async def test_reopened_session_replays_on_load_and_tells_of_a_left_pause(
+    monkeypatch, tmp_path, config, method, replayed, left_paused
+):
+    gateway = _stored(tmp_path)
+    if left_paused:
+        gateway.checkpoint = parked_agent()
+        gateway.checkpoint.interrupts = ({"id": "i-1"},)
+    editor = FakeEditor()
+    agent = await _agent(monkeypatch, config, gateway, editor)
+
+    response = await getattr(agent, method)(cwd=str(tmp_path), session_id="t-1")
+
+    assert response.modes.current_mode_id == "ask"
+    users = [
+        u.content.text
+        for u in editor.updates
+        if u.session_update == "user_message_chunk"
+    ]
+    assert users == (["hi there"] if replayed else [])
+    assert ("hello" in editor.messages()) is replayed
+    assert ("another app" in editor.messages()) is left_paused
+    # The reopened session takes prompts.
+    gateway.stream = scripted_stream([[DONE]])
+    await agent.prompt(session_id="t-1", prompt=_text("again"))
+    assert gateway.requests[0].thread_id == "t-1"
+
+
+@pytest.mark.parametrize(
+    ("metadata", "code"),
+    [(None, -32002), ({"workspace_dir": "/somewhere/else"}, -32602)],
+)
+async def test_load_refuses_unknown_sessions_and_other_folders(
+    monkeypatch, tmp_path, config, metadata, code
+):
+    gateway = _stored(tmp_path)
+    gateway.thread_store.metadata = metadata
+    agent = await _agent(monkeypatch, config, gateway, FakeEditor())
+
+    with pytest.raises(RequestError) as caught:
+        await agent.load_session(cwd=str(tmp_path), session_id="t-1")
+
+    assert caught.value.code == code
+
+
+async def test_list_pages_the_folders_threads(monkeypatch, tmp_path, config):
+    key = Workspace(tmp_path).key
+    searches: list[dict] = []
+
+    async def search(**kwargs):
+        searches.append(kwargs)
+        rows = [
+            {
+                "thread_id": f"t-{i}",
+                "metadata": {"workspace_dir": key},
+                "updated_at": "2026-12-12T00:00:00Z",
+            }
+            for i in range(20)
+        ]
+        rows[3]["metadata"] = {}  # no folder: not a session
+        return rows
+
+    gateway = _stored(tmp_path)
+    gateway.thread_store.client = SimpleNamespace(
+        threads=SimpleNamespace(search=search)
+    )
+    agent = await _agent(monkeypatch, config, gateway, FakeEditor())
+
+    first = await agent.list_sessions(cwd=str(tmp_path))
+    second = await agent.list_sessions(cwd=str(tmp_path), cursor=first.next_cursor)
+
+    assert len(first.sessions) == 19
+    assert first.sessions[0].title == "hi there"
+    assert first.sessions[0].cwd == str(Workspace(tmp_path).root)
+    assert [s["offset"] for s in searches] == [0, 20]
+    assert searches[0]["metadata"]["workspace_dir"] == key
+    assert second.next_cursor == "40"
+
+
+async def test_close_stops_a_running_turn_and_delete_removes_the_thread(
+    monkeypatch, tmp_path, config
+):
+    hold = asyncio.Event()
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[{"type": "text", "content": "working"}]], hold=hold)
+    )
+    editor = FakeEditor()
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+    turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
+    async with asyncio.timeout(5):
+        while not editor.updates:
+            await asyncio.sleep(0)
+
+    await agent.delete_session(session_id=sid)
+    # Shielded: a timeout must not cancel the turn itself.
+    response = await asyncio.wait_for(asyncio.shield(turn), 5)
+    await agent.close_session(session_id="unknown")
+
+    assert response.stop_reason == "cancelled"
+    assert gateway.cancelled == [sid]
+    assert ("delete_thread", sid) in gateway.thread_store.calls
+    with pytest.raises(RequestError):
+        await agent.prompt(session_id=sid, prompt=_text("gone"))
