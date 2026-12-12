@@ -113,7 +113,11 @@ def _tool_path(uri: str, work_dir: Path) -> str:
     parsed = urlparse(uri)
     if parsed.scheme != "file":
         return uri
-    path = normalize_path(url2pathname(parsed.path))
+    # A host other than this machine is a UNC share (file://server/share/...).
+    host = parsed.netloc if parsed.netloc not in ("", "localhost") else ""
+    path = normalize_path(
+        url2pathname(f"//{host}{parsed.path}" if host else parsed.path)
+    )
     if not path.is_relative_to(work_dir):
         return uri
     return "/" + path.relative_to(work_dir).as_posix()
@@ -562,7 +566,12 @@ class EvoScientistAgent:
 
     async def cancel(self, session_id: str, **kwargs: Any) -> None:
         session = self._sessions.get(session_id)
-        if session is None or session.turn is None or session.cancelled:
+        if (
+            session is None
+            or session.turn is None
+            or session.cancelled
+            or session.phase == "ending"
+        ):
             return
         session.cancelled = True
         session.turn.cancel()
@@ -597,13 +606,17 @@ class EvoScientistAgent:
             await self._stop(session)
             return PromptResponse(stop_reason="cancelled")
         finally:
-            # The turn stays taken until its last update is sent.
+            # The turn stays taken until its last update is sent; a cancel
+            # that arrives now has nothing left to stop.
+            session.phase = "ending"
             translator, session.translator = session.translator, None
-            if translator is not None:
-                with contextlib.suppress(ConnectionError):
-                    for update in translator.close_open_calls():
-                        await self._send(session_id, update)
-            session.turn = None
+            try:
+                if translator is not None:
+                    with contextlib.suppress(ConnectionError):
+                        for update in translator.close_open_calls():
+                            await self._send(session_id, update)
+            finally:
+                session.turn = None
 
     async def _stop(self, session: _Session) -> None:
         from ..backends import close_stopped_pause, stop_thread_runs
