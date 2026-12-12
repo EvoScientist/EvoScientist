@@ -140,3 +140,27 @@ def test_form_keeps_a_supplied_choice_named_other():
         "answers": ["Other"],
         "status": "answered",
     }
+
+
+def test_diff_hunks_split_only_at_newlines():
+    diff = "--- /a\n+++ /a\n@@ -1 +1 @@\n-a\u2028b\n+a\u2028c\n"
+    assert [(h.old_text, h.new_text) for h in diff_hunks("/w/a", diff)] == [
+        ("a\u2028b\n", "a\u2028c\n")
+    ]
+
+
+def test_file_change_keeps_the_tool_output_with_the_diff():
+    translator = Translator(WORK)
+    diff = "--- /a\n+++ /a\n@@ -1 +1 @@\n-x\n+y\n"
+    translator.translate(
+        {"type": "tool_call", "name": "edit_file", "args": {}, "id": "t"}
+    )
+    translator.translate(
+        {"type": "tool_result", "name": "edit_file", "content": "Updated /a", "id": "t"}
+    )
+    (update,) = translator.translate(
+        {"type": "file_change", "id": "t", "file_change": {"path": "/a", "diff": diff}}
+    )
+
+    assert [item.type for item in update.content] == ["content", "diff"]
+    assert update.content[0].content.text == "Updated /a"

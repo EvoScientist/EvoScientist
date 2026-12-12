@@ -180,7 +180,7 @@ async def test_prompt_streams_the_turn_as_updates(monkeypatch, tmp_path, config)
         "edit",
         str(Workspace(tmp_path).root / "a.txt"),
     )
-    edit = editor.updates[4].content[0]
+    edit = next(c for c in editor.updates[4].content if c.type == "diff")
     assert (edit.path, edit.old_text, edit.new_text) == (
         str(Workspace(tmp_path).root / "a.txt"),
         "old\n",
@@ -636,3 +636,32 @@ async def test_cancelled_session_new_does_not_cancel_the_server_start(
     response = await asyncio.wait_for(agent.new_session(cwd=str(tmp_path)), 5)
 
     assert response.session_id
+
+
+async def test_cancel_while_a_turn_ends_leaves_the_session_usable(
+    monkeypatch, tmp_path, config
+):
+    """A stop pressed while the turn sends its last updates has nothing left
+    to stop: the prompt answers normally and the next one runs."""
+    call = {"type": "tool_call", "name": "execute", "args": {}, "id": "c1"}
+    gateway = FakeGraphGateway(stream=scripted_stream([[call, DONE], [DONE]]))
+    editor = FakeEditor()
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+    ending, release = asyncio.Event(), asyncio.Event()
+    record = editor.session_update
+
+    async def slow_last_update(session_id, update, **kw):
+        if getattr(update, "status", None) == "failed":  # the open call closed
+            ending.set()
+            await release.wait()
+        await record(session_id, update, **kw)
+
+    editor.session_update = slow_last_update
+    turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("one")))
+    await asyncio.wait_for(ending.wait(), 5)
+    await agent.cancel(session_id=sid)
+    release.set()
+    first = await asyncio.wait_for(turn, 5)
+    second = await agent.prompt(session_id=sid, prompt=_text("two"))
+
+    assert (first.stop_reason, second.stop_reason) == ("end_turn", "end_turn")
