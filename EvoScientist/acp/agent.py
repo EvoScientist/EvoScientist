@@ -16,6 +16,7 @@ from typing import Any
 
 from acp import (
     PROTOCOL_VERSION,
+    AuthenticateResponse,
     InitializeResponse,
     LoadSessionResponse,
     NewSessionResponse,
@@ -42,6 +43,7 @@ from acp.schema import (
     SessionDeleteCapabilities,
     SessionListCapabilities,
     SessionResumeCapabilities,
+    TerminalAuthMethod,
     ToolCallUpdate,
 )
 
@@ -67,6 +69,7 @@ _NOT_FOUND = -32002
 # Sessions per ``session/list`` page.
 _PAGE = 20
 
+_AUTH_METHOD = "evoscientist-onboard"
 _ALLOW = "allow"
 _ALLOW_SESSION = "allow-session"
 _REJECT = "reject"
@@ -93,7 +96,8 @@ class _Session:
     model: tuple[str, str]
     context_size: int | None
     settings: Any
-    mcp_notice: bool = False
+    # Said once, at the first prompt.
+    notices: list[str] = field(default_factory=list)
     grants: set[str] = field(default_factory=set)
     turn: asyncio.Task | None = None
     cancelled: bool = False
@@ -164,6 +168,8 @@ class EvoScientistAgent:
         self._register_lock = asyncio.Lock()
         # Whether the editor shows forms (``elicitation.form``).
         self._forms = False
+        # What the server start found that the user should know.
+        self._server_notices: list[str] = []
 
     def on_connect(self, conn: Client) -> None:
         self._conn = conn
@@ -177,11 +183,18 @@ class EvoScientistAgent:
             asyncio.to_thread(serve_project, self._config, None)
         )
 
+    def start_when_ready(self) -> None:
+        """Start the server now when the model can run; otherwise sign-in
+        starts it, so it launches with the new credentials."""
+        if provider_ready(self._config, self._config.provider):
+            self.start_server()
+
     async def _ready_gateway(self) -> Any:
         if self._gateway is not None:
             return self._gateway
         if self._server is None:
-            self.start_server()
+            # Never before sign-in: the server reads credentials only at launch.
+            self._require_credentials()
         try:
             result = await self._server
         except Exception as exc:
@@ -189,6 +202,7 @@ class EvoScientistAgent:
             raise RequestError(
                 _INTERNAL, f"The EvoScientist server could not start: {exc}"
             ) from exc
+        self._note_drift(result)
         if not result.served:
             self._server = None
             raise RequestError(
@@ -209,6 +223,13 @@ class EvoScientistAgent:
         ).graph_gateway
         return self._gateway
 
+    def _note_drift(self, result: Any) -> None:
+        """A server running older settings is mentioned to each new session."""
+        from ..langgraph_dev.manager import CONFIG_DRIFT_MESSAGE
+
+        if result.drift and CONFIG_DRIFT_MESSAGE not in self._server_notices:
+            self._server_notices.append(CONFIG_DRIFT_MESSAGE)
+
     def _session(self, session_id: str) -> _Session:
         session = self._sessions.get(session_id)
         if session is None:
@@ -228,6 +249,18 @@ class EvoScientistAgent:
 
         elicitation = getattr(client_capabilities, "elicitation", None)
         self._forms = getattr(elicitation, "form", None) is not None
+        auth = getattr(client_capabilities, "auth", None)
+        auth_methods = []
+        if getattr(auth, "terminal", None):
+            auth_methods.append(
+                TerminalAuthMethod(
+                    type="terminal",
+                    id=_AUTH_METHOD,
+                    name="Set up EvoScientist",
+                    description="Choose a model provider and sign in or enter its key.",
+                    args=["--onboard"],
+                )
+            )
         return InitializeResponse(
             protocol_version=PROTOCOL_VERSION,
             agent_capabilities=AgentCapabilities(
@@ -240,7 +273,7 @@ class EvoScientistAgent:
                     delete=SessionDeleteCapabilities(),
                 ),
             ),
-            auth_methods=[],
+            auth_methods=auth_methods,
             agent_info=Implementation(
                 name="evoscientist",
                 title="EvoScientist",
@@ -248,14 +281,30 @@ class EvoScientistAgent:
             ),
         )
 
+    def _credentials_ready(self) -> bool:
+        """Whether the configured model can run; re-reads config.yaml when
+        not, since onboarding may have run since."""
+        if provider_ready(self._config, self._config.provider):
+            return True
+        self._config = current_config()
+        return provider_ready(self._config, self._config.provider)
+
     def _require_credentials(self) -> None:
-        config = self._config
-        if not provider_ready(config, config.provider):
+        if not self._credentials_ready():
             raise RequestError(
                 _AUTH_REQUIRED,
-                f"EvoScientist has no credentials for {config.provider}. "
-                "Run `EvoSci onboard` in a terminal to set them up.",
+                f"EvoScientist has no credentials for {self._config.provider}. "
+                "Sign in from the editor, or run `EvoSci onboard` in a terminal.",
             )
+        if self._server is None and self._gateway is None:
+            self.start_server()
+
+    async def authenticate(self, method_id: str, **kwargs: Any) -> AuthenticateResponse:
+        """After the editor ran ``EvoSci acp --onboard``: take the new config."""
+        if method_id != _AUTH_METHOD:
+            raise RequestError(_INVALID_PARAMS, f"Unknown auth method {method_id}")
+        self._require_credentials()
+        return AuthenticateResponse()
 
     def _open(self, session_id: str, dirs: Any, *, mcp_servers: Any) -> _Session:
         """Hold a session for *session_id*, with the config's mode and model."""
@@ -272,7 +321,7 @@ class EvoScientistAgent:
             model=model,
             context_size=_context_size(model[0]),
             settings=_ask_settings(config),
-            mcp_notice=bool(mcp_servers),
+            notices=[_MCP_GAP] * bool(mcp_servers) + self._server_notices,
         )
         self._sessions[session_id] = session
         return session
@@ -491,6 +540,7 @@ class EvoScientistAgent:
                 result = await asyncio.to_thread(register)
             except ServerUnusableError as exc:
                 raise RequestError(_INTERNAL, str(exc)) from exc
+        self._note_drift(result)
         if not result.served:
             raise RequestError(
                 _INTERNAL,
@@ -627,9 +677,9 @@ class EvoScientistAgent:
 
         gateway = await self._ready_gateway()
         sid = session.session_id
-        if session.mcp_notice:
-            session.mcp_notice = False
-            await self._send(sid, agent_message(f"_{_MCP_GAP}_\n\n"))
+        for notice in session.notices:
+            await self._send(sid, agent_message(f"_{notice}_\n\n"))
+        session.notices.clear()
         # A resume carries the mode of the run that paused.
         extra = {
             HITL_SUPPRESSED_KEY: session.mode == MODE_AUTO,
@@ -876,6 +926,17 @@ class EvoScientistAgent:
                 sid,
                 exc_info=True,
             )
+
+
+def current_config() -> Any:
+    """config.yaml and the environment as they are now, applied as at startup."""
+    from ..config import apply_config_to_env, get_effective_config
+    from ..EvoScientist import _ensure_config
+
+    config = get_effective_config()
+    apply_config_to_env(config)
+    _ensure_config(config)
+    return config
 
 
 def _title(messages: list[Any]) -> str | None:

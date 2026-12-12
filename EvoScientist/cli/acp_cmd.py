@@ -6,25 +6,35 @@ import asyncio
 import os
 import sys
 
+import typer  # type: ignore[import-untyped]
+
 from ._app import app
 
 
 @app.command("acp")
-def acp_command() -> None:
+def acp_command(
+    ctx: typer.Context,
+    onboard: bool = typer.Option(
+        False,
+        "--onboard",
+        help="Run the setup wizard; editors run this in a terminal to sign in",
+    ),
+) -> None:
     """Run EvoScientist as an ACP agent for editors (Zed, T3 Code, ...).
 
     The editor starts this command and talks JSON-RPC over stdin and stdout.
     """
-    from ..config import apply_config_to_env, get_effective_config
+    if onboard:
+        from .commands import _get_cli_async_runtime, _run_onboard_cli
+
+        saved = _run_onboard_cli(runtime=_get_cli_async_runtime(ctx))
+        raise typer.Exit(code=0 if saved else 1)
     from ..stream.json_sink import redirect_console_to_stderr
 
     redirect_console_to_stderr()
-    config = get_effective_config()
-    apply_config_to_env(config)
-    from ..EvoScientist import _ensure_config
+    from ..acp.agent import current_config
 
-    _ensure_config(config)
-    asyncio.run(_serve(config))
+    asyncio.run(_serve(current_config()))
 
 
 async def _serve(config: object) -> None:
@@ -38,7 +48,7 @@ async def _serve(config: object) -> None:
     if sys.platform == "win32":
         # The SDK's Windows writer looks ``sys.stdout`` up on every write,
         # so stdout stays the protocol's there.
-        agent.start_server()
+        agent.start_when_ready()
         await run_agent(agent)
         return
     # Bind the protocol to a copy of stdout, then point stdout at stderr so a
@@ -52,6 +62,6 @@ async def _serve(config: object) -> None:
     sys.stdout.flush()
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     sys.stdout = sys.stderr
-    agent.start_server()
+    agent.start_when_ready()
     # ``run_agent`` takes the writer first (the SDK's own call does the same).
     await run_agent(agent, writer, reader)

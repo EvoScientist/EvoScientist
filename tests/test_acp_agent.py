@@ -109,7 +109,7 @@ async def _session(
 ):
     monkeypatch.setattr(
         "EvoScientist.langgraph_dev.manager.serve_project",
-        lambda _config, _folder: SimpleNamespace(served=True, error=None),
+        lambda _config, _folder: SimpleNamespace(served=True, error=None, drift=False),
     )
     monkeypatch.setattr(
         "EvoScientist.gateway.runtime.create_runtime_gateways",
@@ -558,7 +558,7 @@ async def test_model_option_lists_only_providers_that_can_run(
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-env")
     monkeypatch.setattr(
         "EvoScientist.langgraph_dev.manager.serve_project",
-        lambda _config, _folder: SimpleNamespace(served=True, error=None),
+        lambda _config, _folder: SimpleNamespace(served=True, error=None, drift=False),
     )
     monkeypatch.setattr(
         "EvoScientist.gateway.runtime.create_runtime_gateways",
@@ -624,7 +624,7 @@ def _stored(tmp_path, **store_kwargs) -> FakeGraphGateway:
 async def _agent(monkeypatch, config, gateway, editor) -> EvoScientistAgent:
     monkeypatch.setattr(
         "EvoScientist.langgraph_dev.manager.serve_project",
-        lambda _config, _folder: SimpleNamespace(served=True, error=None),
+        lambda _config, _folder: SimpleNamespace(served=True, error=None, drift=False),
     )
     monkeypatch.setattr(
         "EvoScientist.gateway.runtime.create_runtime_gateways",
@@ -741,3 +741,111 @@ async def test_close_stops_a_running_turn_and_delete_removes_the_thread(
     assert ("delete_thread", sid) in gateway.thread_store.calls
     with pytest.raises(RequestError):
         await agent.prompt(session_id=sid, prompt=_text("gone"))
+
+
+# --- signing in -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+async def test_initialize_offers_terminal_sign_in_only_to_editors_with_terminals(
+    config, terminal
+):
+    from acp.schema import AuthCapabilities
+
+    agent = EvoScientistAgent(config)
+    response = await agent.initialize(
+        protocol_version=1,
+        client_capabilities=ClientCapabilities(
+            auth=AuthCapabilities(terminal=terminal)
+        ),
+    )
+
+    args = [m.args for m in response.auth_methods]
+    assert args == ([["--onboard"]] if terminal else [])
+
+
+async def test_sign_in_takes_the_new_config_and_then_starts_the_server(
+    monkeypatch, tmp_path
+):
+    import EvoScientist.acp.agent as agent_mod
+
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    unconfigured = EvoScientistConfig(
+        provider="openrouter", model="x", openrouter_api_key=""
+    )
+    configured = EvoScientistConfig(
+        provider="anthropic", model="claude-sonnet-4-5", anthropic_api_key="sk-test"
+    )
+    on_disk = [unconfigured]
+    monkeypatch.setattr(agent_mod, "current_config", lambda: on_disk[0])
+    starts: list[Any] = []
+
+    def serve(config, folder):
+        starts.append((config.provider, folder))
+        return SimpleNamespace(served=True, error=None, drift=False)
+
+    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
+    gateway = FakeGraphGateway()
+    monkeypatch.setattr(
+        "EvoScientist.gateway.runtime.create_runtime_gateways",
+        lambda **_kw: SimpleNamespace(graph_gateway=gateway),
+    )
+    agent = EvoScientistAgent(unconfigured)
+    agent.on_connect(FakeEditor())
+
+    agent.start_when_ready()
+    with pytest.raises(RequestError) as before:
+        await agent.authenticate(method_id="evoscientist-onboard")
+    with pytest.raises(RequestError):  # an editor listing past sessions first
+        await agent.list_sessions(cwd=str(tmp_path))
+    on_disk[0] = configured  # the wizard saved config.yaml
+    await agent.authenticate(method_id="evoscientist-onboard")
+    await agent.new_session(cwd=str(tmp_path))
+
+    assert before.value.code == -32000
+    # The server first starts after sign-in, with the new credentials; then
+    # the session's folder is registered.
+    assert starts == [("anthropic", None), ("anthropic", tmp_path)]
+
+
+async def test_server_with_older_settings_is_mentioned_once(
+    monkeypatch, tmp_path, config
+):
+    from EvoScientist.langgraph_dev.manager import CONFIG_DRIFT_MESSAGE
+
+    gateway = FakeGraphGateway(stream=scripted_stream([[DONE], [DONE]]))
+    editor = FakeEditor()
+    agent = await _agent(monkeypatch, config, gateway, editor)
+    # Only registering the folder finds the server's settings out of date.
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.serve_project",
+        lambda _config, folder: SimpleNamespace(
+            served=True, error=None, drift=folder is not None
+        ),
+    )
+    sid = (await agent.new_session(cwd=str(tmp_path))).session_id
+
+    await agent.prompt(session_id=sid, prompt=_text("one"))
+    await agent.prompt(session_id=sid, prompt=_text("two"))
+
+    assert editor.messages().count(CONFIG_DRIFT_MESSAGE) == 1
+
+
+@pytest.mark.parametrize(("saved", "code"), [(True, 0), (False, 1)])
+def test_acp_onboard_runs_the_wizard_and_exits(monkeypatch, saved, code):
+    from typer.testing import CliRunner
+
+    import EvoScientist.cli.commands as commands
+    from EvoScientist.cli._app import app
+
+    ran: list[bool] = []
+
+    def wizard(**_kwargs):
+        ran.append(True)
+        return saved
+
+    monkeypatch.setattr(commands, "_run_onboard_cli", wizard)
+    result = CliRunner().invoke(app, ["acp", "--onboard"])
+
+    assert ran == [True]
+    assert result.exit_code == code
