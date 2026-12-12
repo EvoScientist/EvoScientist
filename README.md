@@ -237,6 +237,7 @@ EvoSci -p "Analyze results.csv"               # single-shot mode (or --prompt-fi
 EvoSci --workdir /path/to/project             # open in a specific project folder
 EvoSci -m run                                 # isolated per-session workspace
 EvoSci serve                                  # headless mode for messaging channels
+EvoSci acp                                    # agent for editors such as Zed (docs/guides/acp.md)
 EvoSci deploy                                 # standalone LangGraph server (add --json for programmatic apps)
 EvoSci -p "query" --output-format stream-json # JSONL event stream on stdout (docs/guides/stream-json.md)
 EvoSci -p "query" --rubric @criteria.md       # auto-grade work against a checklist (docs/guides/rubric.md)

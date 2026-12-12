@@ -1,0 +1,480 @@
+"""``EvoSci acp``: sessions, turns, approvals and cancel, through the ACP
+methods an editor calls, against a fake gateway."""
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from acp import RequestError
+from acp.schema import (
+    AllowedOutcome,
+    DeniedOutcome,
+    EmbeddedResourceContentBlock,
+    ImageContentBlock,
+    RequestPermissionResponse,
+    ResourceContentBlock,
+    TextContentBlock,
+    TextResourceContents,
+)
+
+from EvoScientist.acp.agent import EvoScientistAgent
+from EvoScientist.backends import HITL_SUPPRESSED_KEY, REJECT_WAIT_SECONDS
+from EvoScientist.config.settings import EvoScientistConfig
+from EvoScientist.paths import Workspace
+from tests.fakes.common import FakeGraphGateway, close_result, no_config_rule
+from tests.fakes.tui import DONE, parked_agent, scripted_stream
+
+
+def _approval(name: str = "execute", args: dict | None = None, n: int = 1) -> dict:
+    return {
+        "type": "interrupt",
+        "interrupt_id": f"approval-{n}",
+        "action_requests": [
+            {
+                "name": name,
+                "args": args or {"command": f"echo {n}"},
+                "tool_call_id": f"call-{n}",
+            }
+        ],
+    }
+
+
+class FakeEditor:
+    """The client side: records updates, answers permission requests."""
+
+    def __init__(self, *answers: str | None) -> None:
+        self.updates: list[Any] = []
+        self.asked: list[Any] = []
+        self._answers = list(answers)
+        self.on_ask: asyncio.Event = asyncio.Event()
+
+    async def session_update(self, session_id: str, update: Any, **_kw: Any) -> None:
+        self.updates.append(update)
+
+    async def request_permission(
+        self, session_id: str, tool_call: Any, options: list[Any], **_kw: Any
+    ) -> RequestPermissionResponse:
+        self.asked.append(SimpleNamespace(tool_call=tool_call, options=options))
+        self.on_ask.set()
+        answer = self._answers.pop(0)
+        if answer == "hold":
+            await asyncio.Event().wait()
+        if answer is None:
+            return RequestPermissionResponse(outcome=DeniedOutcome(outcome="cancelled"))
+        return RequestPermissionResponse(
+            outcome=AllowedOutcome(outcome="selected", option_id=answer)
+        )
+
+    def messages(self) -> str:
+        return "".join(
+            u.content.text
+            for u in self.updates
+            if getattr(u, "session_update", None) == "agent_message_chunk"
+        )
+
+    def kinds(self) -> list[str]:
+        return [u.session_update for u in self.updates]
+
+
+@pytest.fixture
+def config():
+    return EvoScientistConfig(
+        provider="anthropic", model="claude-sonnet-4-5", anthropic_api_key="sk-test"
+    )
+
+
+async def _session(monkeypatch, tmp_path, config, gateway, editor, **new_kwargs):
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.serve_project",
+        lambda _config, _folder: SimpleNamespace(served=True, error=None),
+    )
+    monkeypatch.setattr(
+        "EvoScientist.gateway.runtime.create_runtime_gateways",
+        lambda **_kw: SimpleNamespace(graph_gateway=gateway),
+    )
+    agent = EvoScientistAgent(config)
+    agent.on_connect(editor)
+    response = await agent.new_session(cwd=str(tmp_path), **new_kwargs)
+    return agent, response.session_id
+
+
+def _text(content: str) -> list[TextContentBlock]:
+    return [TextContentBlock(type="text", text=content)]
+
+
+async def test_prompt_streams_the_turn_as_updates(monkeypatch, tmp_path, config):
+    diff = "--- /a.txt\n+++ /a.txt\n@@ -1 +1 @@\n-old\n+new\n"
+    script = [
+        [
+            {"type": "thinking", "content": "hmm", "id": 0},
+            {"type": "text", "content": "hello"},
+            {
+                "type": "tool_call",
+                "name": "edit_file",
+                "args": {"file_path": "/a.txt"},
+                "id": "t1",
+            },
+            {
+                "type": "tool_result",
+                "name": "edit_file",
+                "content": "ok",
+                "success": True,
+                "id": "t1",
+            },
+            {
+                "type": "file_change",
+                "id": "t1",
+                "file_change": {"path": "/a.txt", "diff": diff},
+            },
+            {"type": "tool_selection", "tools": []},
+            DONE,
+        ]
+    ]
+    gateway = FakeGraphGateway(stream=scripted_stream(script))
+    editor = FakeEditor()
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+
+    response = await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    assert response.stop_reason == "end_turn"
+    assert editor.kinds() == [
+        "agent_thought_chunk",
+        "agent_message_chunk",
+        "tool_call",
+        "tool_call_update",
+        "tool_call_update",
+    ]
+    start = editor.updates[2]
+    assert (start.kind, start.locations[0].path) == (
+        "edit",
+        str(Workspace(tmp_path).root / "a.txt"),
+    )
+    edit = editor.updates[4].content[0]
+    assert (edit.path, edit.old_text, edit.new_text) == (
+        str(Workspace(tmp_path).root / "a.txt"),
+        "old\n",
+        "new\n",
+    )
+    run = gateway.requests[0]
+    assert run.message == "go"
+    assert run.configurable_extra[HITL_SUPPRESSED_KEY] is False
+    assert run.configurable_extra["model"] == "claude-sonnet-4-5"
+
+
+async def test_approved_call_resumes_and_session_grant_covers_that_tool(
+    monkeypatch, tmp_path, config
+):
+    no_config_rule(monkeypatch)
+    script = [
+        [_approval(n=1), DONE],
+        [DONE],
+        [_approval(n=2), DONE],
+        [DONE],
+    ]
+    gateway = FakeGraphGateway(stream=scripted_stream(script))
+    editor = FakeEditor("allow-session")
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+
+    await agent.prompt(session_id=sid, prompt=_text("first"))
+    response = await agent.prompt(session_id=sid, prompt=_text("second"))
+
+    assert response.stop_reason == "end_turn"
+    assert len(editor.asked) == 1
+    assert editor.asked[0].tool_call.tool_call_id == "call-1"
+    resumes = [
+        r.message.resume for r in gateway.requests if not isinstance(r.message, str)
+    ]
+    assert resumes == [
+        {"approval-1": {"decisions": [{"type": "approve"}]}},
+        {"approval-2": {"decisions": [{"type": "approve"}]}},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tool", "grantable"),
+    [("execute", True), ("delete", False), ("schedule_task", False)],
+)
+async def test_permission_offers_a_session_grant_except_for_always_ask_tools(
+    monkeypatch, tmp_path, config, tool, grantable
+):
+    no_config_rule(monkeypatch)
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[_approval(tool, {"paths": ["/x"]}), DONE], [DONE]])
+    )
+    editor = FakeEditor("allow")
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    kinds = {option.kind for option in editor.asked[0].options}
+    assert ("allow_always" in kinds) is grantable
+
+
+async def test_mode_switch_clears_grants_and_auto_mode_skips_approval(
+    monkeypatch, tmp_path, config
+):
+    no_config_rule(monkeypatch)
+    script = [[_approval(n=1), DONE], [DONE], [DONE], [_approval(n=2), DONE], [DONE]]
+    gateway = FakeGraphGateway(stream=scripted_stream(script))
+    editor = FakeEditor("allow-session", "allow")
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+
+    await agent.prompt(session_id=sid, prompt=_text("granted"))
+    await agent.set_config_option(
+        config_id="mode", session_id=sid, value="auto-approve"
+    )
+    await agent.prompt(session_id=sid, prompt=_text("auto"))
+    await agent.set_session_mode(session_id=sid, mode_id="ask")
+    await agent.prompt(session_id=sid, prompt=_text("asks again"))
+
+    assert len(editor.asked) == 2
+    suppressed = [
+        r.configurable_extra[HITL_SUPPRESSED_KEY]
+        for r in gateway.requests
+        if isinstance(r.message, str)
+    ]
+    assert suppressed == [False, True, False]
+    # Both ways of switching tell the editor the current mode.
+    assert [
+        u.current_mode_id
+        for u in editor.updates
+        if u.session_update == "current_mode_update"
+    ] == ["auto-approve", "ask"]
+
+
+async def test_reject_closes_the_pause_without_resuming(monkeypatch, tmp_path, config):
+    no_config_rule(monkeypatch)
+    agent_state = parked_agent()
+    call = {"type": "tool_call", "name": "execute", "args": {}, "id": "call-1"}
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[call, _approval(), DONE]]), checkpoint=agent_state
+    )
+    editor = FakeEditor("reject")
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+
+    response = await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    assert response.stop_reason == "end_turn"
+    assert len(gateway.requests) == 1
+    assert gateway.idle_waits[-1][1] == REJECT_WAIT_SECONDS
+    written = [
+        m.content
+        for values, _ in agent_state.updates
+        if isinstance(values, dict)
+        for m in values["messages"]
+    ]
+    assert [close_result(text) for text in written] == [("asked", "rejected", True)]
+    # The editor does not keep showing the rejected call as running.
+    assert editor.updates[-1].tool_call_id == "call-1"
+    assert editor.updates[-1].status == "failed"
+
+
+async def test_answers_before_a_reject_still_run(monkeypatch, tmp_path, config):
+    """Two pauses: the first allowed runs, then the turn ends and the rejected
+    one is closed."""
+    no_config_rule(monkeypatch)
+    agent_state = parked_agent()
+    script = [
+        [_approval(n=1), _approval(n=2), DONE],
+        [{"type": "text", "content": "ran 1"}, _approval(n=2), DONE],
+    ]
+    gateway = FakeGraphGateway(stream=scripted_stream(script), checkpoint=agent_state)
+    editor = FakeEditor("allow", "reject")
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+
+    response = await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    assert response.stop_reason == "end_turn"
+    assert len(editor.asked) == 2
+    assert [r.message.resume for r in gateway.requests[1:]] == [
+        {"approval-1": {"decisions": [{"type": "approve"}]}}
+    ]
+    written = [
+        m.content
+        for values, _ in agent_state.updates
+        if isinstance(values, dict)
+        for m in values["messages"]
+    ]
+    assert [close_result(text)[1] for text in written] == ["rejected"]
+
+
+async def test_questions_end_the_turn_as_a_message(monkeypatch, tmp_path, config):
+    agent_state = parked_agent(name="ask_user")
+    ask = {
+        "type": "ask_user",
+        "interrupt_id": "q-1",
+        "questions": [{"question": "Which dataset?", "choices": ["A", "B"]}],
+    }
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[ask, DONE]]), checkpoint=agent_state
+    )
+    editor = FakeEditor()
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+
+    response = await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    assert response.stop_reason == "end_turn"
+    assert "Which dataset?" in editor.messages()
+    written = [
+        m.content
+        for values, _ in agent_state.updates
+        if isinstance(values, dict)
+        for m in values["messages"]
+    ]
+    assert [close_result(text)[1] for text in written] == ["unanswered"]
+
+
+async def test_cancel_while_running_stops_the_thread(monkeypatch, tmp_path, config):
+    hold = asyncio.Event()
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[{"type": "text", "content": "working"}]], hold=hold)
+    )
+    editor = FakeEditor()
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+
+    turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
+    async with asyncio.timeout(5):
+        while not editor.updates:
+            await asyncio.sleep(0)
+    await agent.cancel(session_id=sid)
+    response = await asyncio.wait_for(turn, 5)
+
+    assert response.stop_reason == "cancelled"
+    assert gateway.cancelled == [sid]
+
+
+async def test_editor_gone_while_streaming_stops_the_thread(
+    monkeypatch, tmp_path, config
+):
+    """After stdin closes, the SDK fails every update sent to the editor."""
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[{"type": "text", "content": "working"}, DONE]])
+    )
+    editor = FakeEditor()
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+
+    async def gone(*_args, **_kwargs):
+        raise ConnectionError("Connection closed")
+
+    editor.session_update = gone
+    with pytest.raises(ConnectionError):
+        await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    assert gateway.cancelled == [sid]
+
+
+async def test_editor_leaving_mid_turn_stops_the_thread(monkeypatch, tmp_path, config):
+    hold = asyncio.Event()
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[{"type": "text", "content": "working"}]], hold=hold)
+    )
+    editor = FakeEditor()
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+
+    turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
+    async with asyncio.timeout(5):
+        while not editor.updates:
+            await asyncio.sleep(0)
+    turn.cancel()  # what the SDK does when the connection closes
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+
+    assert gateway.cancelled == [sid]
+
+
+@pytest.mark.parametrize("answer", ["hold", None])
+async def test_cancel_at_a_permission_closes_the_pause(
+    monkeypatch, tmp_path, config, answer
+):
+    """A ``session/cancel`` during the request, or the editor answering it
+    as cancelled, stop the turn at the approval."""
+    no_config_rule(monkeypatch)
+    agent_state = parked_agent()
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[_approval(), DONE]]), checkpoint=agent_state
+    )
+    editor = FakeEditor(answer)
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+
+    turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
+    await asyncio.wait_for(editor.on_ask.wait(), 5)
+    await agent.cancel(session_id=sid)
+    response = await asyncio.wait_for(turn, 5)
+
+    assert response.stop_reason == "cancelled"
+    assert len(gateway.requests) == 1
+    written = [
+        m.content
+        for values, _ in agent_state.updates
+        if isinstance(values, dict)
+        for m in values["messages"]
+    ]
+    assert [close_result(text)[1] for text in written] == ["rejected"]
+
+
+async def test_new_session_without_credentials_requires_auth(monkeypatch, tmp_path):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    config = EvoScientistConfig(provider="openrouter", model="x", openrouter_api_key="")
+    gateway = FakeGraphGateway()
+    with pytest.raises(RequestError) as caught:
+        await _session(monkeypatch, tmp_path, config, gateway, FakeEditor())
+    assert caught.value.code == -32000
+    assert gateway.requests == []
+
+
+async def test_model_option_lists_only_providers_that_can_run(
+    monkeypatch, tmp_path, config
+):
+    for name in ("OPENAI_API_KEY", "OPENROUTER_API_KEY", "GOOGLE_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-env")
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.serve_project",
+        lambda _config, _folder: SimpleNamespace(served=True, error=None),
+    )
+    monkeypatch.setattr(
+        "EvoScientist.gateway.runtime.create_runtime_gateways",
+        lambda **_kw: SimpleNamespace(graph_gateway=FakeGraphGateway()),
+    )
+    agent = EvoScientistAgent(config)
+    agent.on_connect(FakeEditor())
+    response = await agent.new_session(cwd=str(tmp_path))
+
+    model = next(o for o in response.config_options if o.id == "model")
+    assert {group.group for group in model.options} == {"anthropic", "deepseek"}
+    assert model.current_value == "anthropic:claude-sonnet-4-5"
+
+
+async def test_prompt_content_blocks_become_the_message(monkeypatch, tmp_path, config):
+    gateway = FakeGraphGateway(stream=scripted_stream([[DONE]]))
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, FakeEditor())
+
+    await agent.prompt(
+        session_id=sid,
+        prompt=[
+            TextContentBlock(type="text", text="look at"),
+            ResourceContentBlock(
+                type="resource_link",
+                name="a",
+                uri=(Workspace(tmp_path).root / "src" / "a.py").as_uri(),
+            ),
+            EmbeddedResourceContentBlock(
+                type="resource",
+                resource=TextResourceContents(
+                    uri=(Workspace(tmp_path).root / "notes.md").as_uri(), text="body"
+                ),
+            ),
+        ],
+    )
+    with pytest.raises(RequestError):
+        await agent.prompt(
+            session_id=sid,
+            prompt=[ImageContentBlock(type="image", data="", mime_type="image/png")],
+        )
+
+    message = gateway.requests[0].message
+    assert message.split("\n\n")[:2] == ["look at", "/src/a.py"]
+    assert message.split("\n\n")[2] == "/notes.md\n```\nbody\n```"

@@ -1,0 +1,29 @@
+# Editors (ACP)
+
+`EvoSci acp` runs EvoScientist as an [Agent Client Protocol](https://agentclientprotocol.com) agent, so editors that embed agents (Zed, T3 Code, Neovim and Emacs plugins) can use it. The editor starts the command and talks to it over stdin and stdout.
+
+## Set up
+
+1. Install and configure EvoScientist once in a terminal (`EvoSci onboard`).
+2. In the editor, add a custom ACP agent whose command is `EvoSci` with the argument `acp`. See your editor's documentation for where agent servers are configured.
+
+Each editor session is an EvoScientist conversation in the folder the editor opens. Turns run on the shared background server (`EvoSci server status`), which starts on the first session if it is not running.
+
+## Modes and models
+
+| Option | Values |
+|---|---|
+| Mode | **Ask**: the editor asks before shell commands, background processes, deletions and scheduled tasks. **Auto-approve**: they run without asking. |
+| Model | The models of every provider EvoScientist has credentials for. |
+
+A session starts in Auto-approve only when `auto_approve` or `auto_mode` is set in your config; otherwise it starts in Ask. Commands on your `shell_allow_list` run without asking in either mode.
+
+When the editor asks, **Allow for this session** covers later calls of the same tool in that session. It is not offered for deletions and scheduled tasks, and switching the mode withdraws it.
+
+## Current limits
+
+- Questions the agent asks (`ask_user`) end the turn as a message; answer them in your next prompt.
+- The editor's own MCP servers are not connected; the session uses the servers in EvoScientist's `mcp.yaml`.
+- Sessions cannot be listed, reopened or deleted from the editor yet.
+- Images and audio in prompts are not accepted.
+- When a background process or an async sub-agent finishes, the agent is not told until you mention it.
