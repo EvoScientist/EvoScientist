@@ -3,10 +3,10 @@
 import asyncio
 import logging
 import os
+import re
 import sys
 import textwrap
 import threading
-from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -146,6 +146,16 @@ class TestLoadMcpConfig:
         messages = [r.getMessage() for r in caplog.records]
         assert any("newsrv" in m and field in m for m in messages)
         assert list(skipped_mcp_servers()) == ["newsrv"]
+
+    def test_websocket_entry_skipped_and_reported(self, mcp_config_file):
+        from EvoScientist.mcp.client import skipped_mcp_servers
+
+        mcp_config_file.write_text(
+            "good:\n  transport: stdio\n  command: echo\n"
+            "ws:\n  transport: websocket\n  url: ws://localhost:8765\n"
+        )
+        assert list(load_mcp_config()) == ["good"]
+        assert list(skipped_mcp_servers()) == ["ws"]
 
     @pytest.mark.parametrize("field", ["tools", "env", "headers", "description"])
     def test_null_optional_field_keeps_server(self, mcp_config_file, field):
@@ -652,16 +662,6 @@ class TestBuildConnections:
         assert conns["sse-srv"]["transport"] == "sse"
         assert conns["sse-srv"]["url"] == "http://localhost:9090/sse"
 
-    def test_websocket_connection(self):
-        config = {
-            "ws": {
-                "transport": "websocket",
-                "url": "ws://localhost:8765",
-            }
-        }
-        conns = _build_connections(config)
-        assert conns["ws"]["transport"] == "websocket"
-
     def test_mixed_transports(self):
         config = {
             "a": {"transport": "stdio", "command": "cmd", "args": []},
@@ -672,7 +672,7 @@ class TestBuildConnections:
         assert set(conns.keys()) == {"a", "b"}
 
 
-# ---- stdio errlog safety patch (issue #418) ----
+# ---- stdio server stderr (issue #418) ----
 
 
 class _FakeTextualStderr:
@@ -697,8 +697,8 @@ class _FakeTextualStderr:
         return True
 
 
-class TestStdioErrlogSafetyPatch:
-    """The stdio errlog guard (issue #418) keeps stdio MCP subprocesses alive
+class TestStdioLogFile:
+    """A stdio MCP server gets a stderr with a real fd (issue #418), even
     when the parent's ``sys.stderr`` is a redirected stream with no fileno."""
 
     def test_bad_fileno_rejected(self):
@@ -752,247 +752,41 @@ class TestStdioErrlogSafetyPatch:
             pytest.skip("no console stderr in this host")
         assert _stdio_errlog_is_usable(sys.__stderr__) is True
 
-    def test_safe_errlog_returns_usable_stream(self):
-
-        from EvoScientist.mcp.client import _safe_stdio_errlog, _stdio_errlog_is_usable
-
-        stream, opened_by_us = _safe_stdio_errlog()
-        try:
-            assert _stdio_errlog_is_usable(stream) is True
-            # sys.__stderr__ path is not owned; devnull path is.
-            assert opened_by_us is (stream is not sys.__stderr__)
-        finally:
-            if opened_by_us:
-                stream.close()
-
-    def test_wrapped_stdio_client_swaps_bad_errlog(self, monkeypatch):
-        """The wrapped ``stdio_client`` substitutes a usable errlog when the
-        caller's default has no fileno (the issue #418 condition), and closes
-        the wrapper-created fallback after the session exits."""
-        import asyncio
-
-        from EvoScientist.mcp import client as mcp_client
-
-        captured = {}
-        sentinel_server = object()
-
-        @asynccontextmanager
-        async def fake_original(server, errlog, *args, **kwargs):
-            captured["server"] = server
-            captured["errlog"] = errlog
-            yield ("read", "write")
-
-        import mcp.client.stdio as stdio_mod
-
-        monkeypatch.setattr(stdio_mod, "stdio_client", fake_original)
-        # Re-run the patch logic against the fake.
-        mcp_client._patch_mcp_stdio_errlog_safe()
-        try:
-            cm = stdio_mod.stdio_client(sentinel_server)
-
-            async def _run():
-                async with cm as streams:
-                    assert streams == ("read", "write")
-                    # Inside the context the fallback errlog is usable.
-                    assert mcp_client._stdio_errlog_is_usable(captured["errlog"])
-                    fallback = captured["errlog"]
-                # After exit, a wrapper-owned devnull fallback is closed.
-                return fallback
-
-            fallback = asyncio.run(_run())
-            assert captured["server"] is sentinel_server
-            import sys
-
-            if fallback is not sys.__stderr__:
-                # closed stream is no longer usable
-                assert mcp_client._stdio_errlog_is_usable(fallback) is False
-        finally:
-            monkeypatch.setattr(stdio_mod, "stdio_client", fake_original)
-
-    def test_wrapped_stdio_client_keeps_good_errlog(self, monkeypatch):
-        """An explicitly-passed usable errlog is forwarded unchanged and is NOT
-        closed by the wrapper (it's caller-owned)."""
-        import asyncio
-
-        from EvoScientist.mcp import client as mcp_client
-
-        if getattr(sys, "__stderr__", None) is None:
+    def test_log_file_is_the_console_stderr_when_usable(self):
+        if not mcp_client._stdio_errlog_is_usable(getattr(sys, "__stderr__", None)):
             pytest.skip("no console stderr in this host")
+        assert mcp_client._stdio_log_file() is sys.__stderr__
 
-        captured = {}
+    def test_log_file_without_console_is_one_devnull_handle(self, monkeypatch):
+        """Under a GUI host even ``sys.__stderr__`` has no fd: the server's
+        stderr goes to a devnull handle, opened once rather than per spawn."""
+        monkeypatch.setattr(sys, "__stderr__", _FakeTextualStderr())
+        monkeypatch.setattr(mcp_client, "_DEVNULL", None)
 
-        @asynccontextmanager
-        async def fake_original(server, errlog, *args, **kwargs):
-            captured["errlog"] = errlog
-            yield ("read", "write")
-
-        import mcp.client.stdio as stdio_mod
-
-        monkeypatch.setattr(stdio_mod, "stdio_client", fake_original)
-        mcp_client._patch_mcp_stdio_errlog_safe()
+        first = mcp_client._stdio_log_file()
         try:
-
-            async def _run():
-                async with stdio_mod.stdio_client(object(), errlog=sys.__stderr__):
-                    pass
-
-            asyncio.run(_run())
-            assert captured["errlog"] is sys.__stderr__
-            # Caller-owned errlog must remain usable (not closed by wrapper).
-            assert mcp_client._stdio_errlog_is_usable(sys.__stderr__) is True
+            assert mcp_client._stdio_errlog_is_usable(first)
+            assert mcp_client._stdio_log_file() is first
         finally:
-            monkeypatch.setattr(stdio_mod, "stdio_client", fake_original)
+            first.close()
 
-    def test_wrapped_stdio_client_swaps_explicit_bad_errlog(self, monkeypatch):
-        """Cover the ``not _stdio_errlog_is_usable(errlog)`` branch: when the
-        caller explicitly passes an errlog whose fileno is unusable (e.g. a
-        redirected stream like Textual's _PrintCapture), the wrapper substitutes
-        a usable fallback rather than forwarding the broken stream."""
-        import asyncio
+    def test_stdio_client_gets_the_log_file_cwd_and_no_keep_alive(self, tmp_path):
+        client = mcp_client._fastmcp_client(
+            {
+                "transport": "stdio",
+                "command": sys.executable,
+                "args": ["-V"],
+                "cwd": str(tmp_path),
+            }
+        )
 
-        from EvoScientist.mcp import client as mcp_client
-
-        captured = {}
-
-        @asynccontextmanager
-        async def fake_original(server, *args, **kwargs):
-            captured["errlog"] = kwargs["errlog"]
-            yield ("read", "write")
-
-        import mcp.client.stdio as stdio_mod
-
-        monkeypatch.setattr(stdio_mod, "stdio_client", fake_original)
-        mcp_client._patch_mcp_stdio_errlog_safe()
-        try:
-            # Explicitly pass the unusable redirected stream (NOT relying on
-            # the `errlog is ...` default sentinel).
-            bad_errlog = _FakeTextualStderr()
-
-            async def _run():
-                async with stdio_mod.stdio_client(object(), errlog=bad_errlog):
-                    pass
-
-            asyncio.run(_run())
-            # The wrapper must have swapped in a usable fallback, not forwarded
-            # the broken _FakeTextualStderr.
-            assert captured["errlog"] is not bad_errlog
-            assert mcp_client._stdio_errlog_is_usable(captured["errlog"]) is True
-        finally:
-            monkeypatch.setattr(stdio_mod, "stdio_client", fake_original)
-
-    def test_fallback_devnull_closed_after_session(self, monkeypatch):
-        """Forcing the devnull fallback path closes the handle once the stdio
-        session exits — no fd leak across MCP reloads."""
-        import asyncio
-
-        from EvoScientist.mcp import client as mcp_client
-
-        # Force the devnull fallback by making sys.__stderr__ unusable.
-        monkeypatch.setattr("sys.__stderr__", None, raising=False)
-
-        opened = {}
-
-        real_open = open
-
-        def tracking_open(path, *args, **kwargs):
-            f = real_open(path, *args, **kwargs)
-            if str(path) == os.devnull:
-                opened["stream"] = f
-            return f
-
-        monkeypatch.setattr("builtins.open", tracking_open)
-
-        @asynccontextmanager
-        async def fake_original(server, errlog, *args, **kwargs):
-            yield ("read", "write")
-
-        import mcp.client.stdio as stdio_mod
-
-        monkeypatch.setattr(stdio_mod, "stdio_client", fake_original)
-        mcp_client._patch_mcp_stdio_errlog_safe()
-        try:
-            cm = stdio_mod.stdio_client(object())
-
-            async def _run():
-                async with cm:
-                    assert "stream" in opened, "fallback devnull was opened"
-                    fd = opened["stream"].fileno()
-                    assert fd >= 0
-
-            asyncio.run(_run())
-            # After the session exits the devnull stream must be closed.
-            assert opened["stream"].closed is True
-        finally:
-            monkeypatch.setattr(stdio_mod, "stdio_client", fake_original)
-
-    def test_fallback_closed_when_construction_fails(self, monkeypatch):
-        """If the SDK's ``stdio_client`` raises during construction, the
-        wrapper-owned fallback stream is still closed — no fd leak on the
-        construction-failure path."""
-        import asyncio
-
-        from EvoScientist.mcp import client as mcp_client
-
-        # Force the devnull fallback by making sys.__stderr__ unusable.
-        monkeypatch.setattr("sys.__stderr__", None, raising=False)
-
-        opened = {}
-        real_open = open
-
-        def tracking_open(path, *args, **kwargs):
-            f = real_open(path, *args, **kwargs)
-            if str(path) == os.devnull:
-                opened["stream"] = f
-            return f
-
-        monkeypatch.setattr("builtins.open", tracking_open)
-
-        @asynccontextmanager
-        async def fake_original(server, *args, **kwargs):
-            # Construction itself fails (e.g. bad command / SDK error).
-            raise RuntimeError("construction failed")
-            yield  # pragma: no cover - unreachable
-
-        import mcp.client.stdio as stdio_mod
-
-        monkeypatch.setattr(stdio_mod, "stdio_client", fake_original)
-        mcp_client._patch_mcp_stdio_errlog_safe()
-        try:
-            cm = stdio_mod.stdio_client(object())
-
-            async def _run():
-                with pytest.raises(RuntimeError, match="construction failed"):
-                    async with cm:
-                        pass
-
-            asyncio.run(_run())
-            # The fallback stream must be closed despite the construction error.
-            assert "stream" in opened, "fallback devnull was opened"
-            assert opened["stream"].closed is True
-        finally:
-            monkeypatch.setattr(stdio_mod, "stdio_client", fake_original)
-
-    def test_adapter_binds_patched_stdio_client(self):
-        """``langchain-mcp-adapters`` binds ``stdio_client`` via a ``from``
-        import at its module load, so it could capture the unwrapped function
-        if imported before the patch. The patch re-binds the adapter's
-        reference too, so either import order reaches the wrapped function.
-
-        Verifies the binding rather than spawning a real server, which keeps
-        the test deterministic and free of handshake deadlocks.
-        """
-        import mcp.client.stdio as stdio_mod
-        from langchain_mcp_adapters import sessions as adapter_sessions
-
-        import EvoScientist.mcp.client  # noqa: F401 — applies the patch
-
-        # Both the SDK module and the adapter must resolve to the same wrapped
-        # object, regardless of which was imported first.
-        assert adapter_sessions.stdio_client is stdio_mod.stdio_client
-        assert getattr(adapter_sessions.stdio_client, "_evosci_errlog_safe", False)
+        transport = client.transport
+        assert transport.log_file is mcp_client._stdio_log_file()
+        assert transport.keep_alive is False
+        assert transport.cwd == str(tmp_path)
 
 
-# ---- stdio kill-on-cancel patch ----
+# ---- cut-off stdio discovery ----
 
 # Answers tools/list after a delay, then keeps running after its stdin closes,
 # so the SDK's 2s "wait for exit" never ends on its own.
@@ -1029,133 +823,9 @@ _STUBBORN_STDIO_SERVER = textwrap.dedent(
 )
 
 
-class TestStdioKillOnCancelPatch:
-    """A deadline that lands while the SDK waits for a stdio server to exit
-    must still kill the server (#580)."""
-
-    @staticmethod
-    def _patch_with(monkeypatch, process, on_terminate=None):
-        import mcp.client.stdio as stdio_mod
-
-        from EvoScientist.mcp import client as mcp_client
-
-        terminated: list = []
-
-        async def fake_create(*args, **kwargs):
-            return process
-
-        async def fake_terminate(proc, *args, **kwargs):
-            terminated.append(proc)
-            if on_terminate is not None:
-                await on_terminate(proc)
-
-        monkeypatch.setattr(
-            stdio_mod, "_create_platform_compatible_process", fake_create
-        )
-        monkeypatch.setattr(stdio_mod, "_terminate_process_tree", fake_terminate)
-        mcp_client._patch_mcp_stdio_kill_on_cancel()
-        return stdio_mod, terminated
-
-    async def test_cancelled_wait_kills_the_process_tree(self, monkeypatch):
-        import anyio
-
-        class _NeverExits:
-            async def wait(self):
-                await anyio.sleep_forever()
-
-        process = _NeverExits()
-        stdio_mod, terminated = self._patch_with(monkeypatch, process)
-
-        created = await stdio_mod._create_platform_compatible_process("demo", [])
-        with anyio.move_on_after(0.05):
-            await created.wait()
-
-        assert terminated == [process]
-
-    async def test_wait_that_finishes_does_not_kill(self, monkeypatch):
-        class _Exits:
-            async def wait(self):
-                return 0
-
-        stdio_mod, terminated = self._patch_with(monkeypatch, _Exits())
-
-        created = await stdio_mod._create_platform_compatible_process("demo", [])
-
-        assert await created.wait() == 0
-        assert terminated == []
-
-    async def test_sdk_kill_after_its_own_timeout_is_skipped(self, monkeypatch):
-        """The SDK's 2s limit cancels ``wait`` and then kills the tree itself.
-        The wrapper has already killed it by then, so the SDK's kill must do
-        nothing rather than run a second time."""
-        import anyio
-
-        class _NeverExits:
-            async def wait(self):
-                await anyio.sleep_forever()
-
-        process = _NeverExits()
-        stdio_mod, terminated = self._patch_with(monkeypatch, process)
-
-        created = await stdio_mod._create_platform_compatible_process("demo", [])
-        # Same order as the SDK: a timed out wait, then its own kill.
-        with anyio.move_on_after(0.05):
-            await created.wait()
-        await stdio_mod._terminate_process_tree(created)
-
-        assert terminated == [process]
-
-    async def test_kill_that_waits_again_does_not_kill_again(self, monkeypatch):
-        """The SDK's POSIX kill fallback calls ``wait`` with its own time
-        limit. That cancelled wait must not start another kill, or a server
-        that ignores SIGTERM keeps the two re-entering each other."""
-        import anyio
-
-        class _NeverExits:
-            async def wait(self):
-                await anyio.sleep_forever()
-
-        calls: list = []
-
-        async def wait_like_the_fallback(proc):
-            calls.append(proc)
-            if len(calls) < 3:  # Bound the recursion if it comes back.
-                with anyio.move_on_after(0.05):
-                    await proc.wait()
-
-        process = _NeverExits()
-        stdio_mod, terminated = self._patch_with(
-            monkeypatch, process, on_terminate=wait_like_the_fallback
-        )
-
-        created = await stdio_mod._create_platform_compatible_process("demo", [])
-        with anyio.move_on_after(0.05):
-            await created.wait()
-
-        assert terminated == [process]
-
-    def test_skipped_on_mcp_2(self, monkeypatch):
-        """mcp 2.x shields its shutdown and never calls ``wait`` there."""
-        import mcp.client.stdio as stdio_mod
-
-        from EvoScientist.mcp import client as mcp_client
-
-        async def fake_create(*args, **kwargs):
-            return None
-
-        async def fake_terminate(proc, *args, **kwargs):
-            return None
-
-        monkeypatch.setattr(
-            stdio_mod, "_create_platform_compatible_process", fake_create
-        )
-        monkeypatch.setattr(stdio_mod, "_terminate_process_tree", fake_terminate)
-        monkeypatch.setattr(mcp_client, "_mcp_major_version", lambda: 2)
-
-        mcp_client._patch_mcp_stdio_kill_on_cancel()
-
-        assert stdio_mod._create_platform_compatible_process is fake_create
-        assert stdio_mod._terminate_process_tree is fake_terminate
+class TestCutOffStdioDiscoveryKillsServer:
+    """A stdio server whose discovery is cut short, or that ignores its stdin
+    closing, is killed rather than left running (#580)."""
 
     async def test_deadline_during_shutdown_does_not_hang(self, tmp_path):
         """End to end with a real subprocess: the server answers at 0.5s, so
@@ -1464,9 +1134,10 @@ class TestAddMcpServer:
         entry = add_mcp_server("sse-srv", "sse", url="http://localhost:9090/sse")
         assert entry["transport"] == "sse"
 
-    def test_add_websocket_server(self, user_mcp_dir):
-        entry = add_mcp_server("ws", "websocket", url="ws://localhost:8765")
-        assert entry["transport"] == "websocket"
+    def test_add_websocket_server_raises(self, user_mcp_dir):
+        with pytest.raises(ValueError, match=re.escape(mcp_client._WEBSOCKET_GONE)):
+            add_mcp_server("ws", "websocket", url="ws://localhost:8765")
+        assert not user_mcp_dir.exists()
 
     def test_add_with_tools_and_expose_to(self, user_mcp_dir):
         entry = add_mcp_server(
@@ -1562,9 +1233,10 @@ class TestParseMcpAddArgs:
         assert r["transport"] == "http"
         assert r["url"] == "https://example.com/mcp"
 
-    def test_ws_auto_detected(self):
-        r = parse_mcp_add_args(["ws", "ws://localhost:9090"])
-        assert r["transport"] == "websocket"
+    def test_ws_target_refused_when_added(self, user_mcp_dir):
+        with pytest.raises(ValueError, match=re.escape(mcp_client._WEBSOCKET_GONE)):
+            add_mcp_server(**parse_mcp_add_args(["ws", "ws://localhost:9090"]))
+        assert not user_mcp_dir.exists()
 
     def test_explicit_transport_override(self):
         r = parse_mcp_add_args(["srv", "https://example.com/sse", "--transport", "sse"])
@@ -1572,8 +1244,8 @@ class TestParseMcpAddArgs:
         assert r["url"] == "https://example.com/sse"
 
     def test_explicit_transport_short_flag(self):
-        r = parse_mcp_add_args(["srv", "https://x", "-T", "websocket"])
-        assert r["transport"] == "websocket"
+        r = parse_mcp_add_args(["srv", "https://x", "-T", "sse"])
+        assert r["transport"] == "sse"
 
     def test_tools_flag(self):
         r = parse_mcp_add_args(["srv", "http://x", "--tools", "a,b"])
@@ -1742,31 +1414,25 @@ class TestLoadToolsProgressCallback:
     """Verify per-server ``on_progress`` events fire in the expected order."""
 
     @staticmethod
-    def _patch_client(monkeypatch, behavior):
-        """Install a fake MultiServerMCPClient whose ``get_tools`` delegates
-        to *behavior* — a ``dict[server_name, list | Exception]``.  Each
-        success value is returned; Exception values are raised.
+    def _patch_discovery(monkeypatch, behavior):
+        """Make each server's discovery follow *behavior* — a
+        ``dict[server_name, list | Exception]``.  Each success value is
+        returned; Exception values are raised.
         """
 
-        class _FakeClient:
-            def __init__(self, connections):
-                self.connections = connections
+        async def discover(name, connection):
+            outcome = behavior[name]
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
 
-            async def get_tools(self, server_name):
-                outcome = behavior[server_name]
-                if isinstance(outcome, Exception):
-                    raise outcome
-                return outcome
-
-        import langchain_mcp_adapters.client as lc_client
-
-        monkeypatch.setattr(lc_client, "MultiServerMCPClient", _FakeClient)
+        monkeypatch.setattr(mcp_client, "_list_server_tools", discover)
 
     async def test_success_emits_start_then_success_with_tool_count(self, monkeypatch):
         from EvoScientist.mcp.client import _load_tools
 
         events: list[tuple[str, str, str]] = []
-        self._patch_client(
+        self._patch_discovery(
             monkeypatch,
             {"srv": ["tool1", "tool2", "tool3"]},
         )
@@ -1788,7 +1454,7 @@ class TestLoadToolsProgressCallback:
         from EvoScientist.mcp.client import _load_tools
 
         events: list[tuple[str, str, str]] = []
-        self._patch_client(
+        self._patch_discovery(
             monkeypatch, {"srv": ConnectionError("refused"), "ok_srv": ["a"]}
         )
 
@@ -1817,17 +1483,13 @@ class TestLoadToolsProgressCallback:
         """An ``npx`` not on PATH would be taken from the current directory."""
         from EvoScientist.mcp import client as mcp_client
 
-        seen: dict[str, dict] = {}
-        self._patch_client(monkeypatch, {"srv": ["tool1"]})
-        import langchain_mcp_adapters.client as lc_client
+        seen: list[str] = []
 
-        fake = lc_client.MultiServerMCPClient
+        async def discover(name, connection):
+            seen.append(name)
+            return ["tool1"]
 
-        def client(connections):
-            seen.update(connections)
-            return fake(connections)
-
-        monkeypatch.setattr(lc_client, "MultiServerMCPClient", client)
+        monkeypatch.setattr(mcp_client, "_list_server_tools", discover)
         monkeypatch.setattr(mcp_client, "_ensure_node_for_stdio", lambda _c: None)
         monkeypatch.setattr(
             mcp_client.sys, "executable", str(tmp_path / "nowhere" / "python")
@@ -1845,7 +1507,7 @@ class TestLoadToolsProgressCallback:
             config, on_progress=lambda *e: events.append(e)
         )
 
-        assert list(seen) == ["srv"]
+        assert seen == ["srv"]
         assert result == {"fs": [], "srv": ["tool1"]}
         assert events[:2] == [
             ("start", "fs", ""),
@@ -1921,7 +1583,7 @@ class TestLoadToolsProgressCallback:
     async def test_callback_errors_do_not_break_the_load(self, monkeypatch):
         from EvoScientist.mcp.client import _load_tools
 
-        self._patch_client(monkeypatch, {"srv": ["tool1"]})
+        self._patch_discovery(monkeypatch, {"srv": ["tool1"]})
 
         config = {"srv": {"transport": "stdio", "command": "demo"}}
 
@@ -1931,6 +1593,26 @@ class TestLoadToolsProgressCallback:
         result = await _load_tools(config, on_progress=bad_callback)
         assert result == {"srv": ["tool1"]}
 
+    async def test_each_server_is_discovered_with_its_own_connection(self, monkeypatch):
+        """One discovery per server, so one server failing to start leaves
+        the others' tools and names untouched."""
+        calls: list[tuple[str, str]] = []
+
+        async def discover(name, connection):
+            calls.append((name, connection["url"]))
+            return [f"tool-of-{name}"]
+
+        monkeypatch.setattr(mcp_client, "_list_server_tools", discover)
+        config = {
+            "a": {"transport": "http", "url": "http://a.test/mcp"},
+            "b": {"transport": "sse", "url": "http://b.test/sse"},
+        }
+
+        result = await mcp_client._load_tools(config)
+
+        assert sorted(calls) == [("a", "http://a.test/mcp"), ("b", "http://b.test/sse")]
+        assert result == {"a": ["tool-of-a"], "b": ["tool-of-b"]}
+
     async def test_semaphore_caps_concurrent_connections(self, monkeypatch):
         """Many configured servers must not all spawn at once."""
         import asyncio
@@ -1939,21 +1621,15 @@ class TestLoadToolsProgressCallback:
 
         inflight = {"count": 0, "peak": 0}
 
-        class _TrackingClient:
-            def __init__(self, connections):
-                self.connections = connections
+        async def discover(name, connection):
+            inflight["count"] += 1
+            inflight["peak"] = max(inflight["peak"], inflight["count"])
+            # Yield so sibling tasks can try to enter concurrently.
+            await asyncio.sleep(0)
+            inflight["count"] -= 1
+            return [f"tool-of-{name}"]
 
-            async def get_tools(self, server_name):
-                inflight["count"] += 1
-                inflight["peak"] = max(inflight["peak"], inflight["count"])
-                # Yield so sibling tasks can try to enter concurrently.
-                await asyncio.sleep(0)
-                inflight["count"] -= 1
-                return [f"tool-of-{server_name}"]
-
-        import langchain_mcp_adapters.client as lc_client
-
-        monkeypatch.setattr(lc_client, "MultiServerMCPClient", _TrackingClient)
+        monkeypatch.setattr(mcp_client, "_list_server_tools", discover)
         # Force a small cap so the test doesn't depend on the default.
         monkeypatch.setattr(mcp_client, "_MAX_CONCURRENT_CONNECTIONS", 3)
 
@@ -1974,25 +1650,19 @@ class TestLoadToolsProgressCallback:
 
         cancelled = asyncio.Event()
 
-        class _HangingClient:
-            def __init__(self, connections):
-                self.connections = connections
+        async def discover(name, connection):
+            if name == "slow_srv":
+                # Cancellation is what makes the discovery shut a stdio
+                # subprocess down, so check it happens, not just that the
+                # load returns.
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+            return ["a"]
 
-            async def get_tools(self, server_name):
-                if server_name == "slow_srv":
-                    # Cancellation is what makes the MCP SDK shut a stdio
-                    # subprocess down, so check it happens, not just that the
-                    # load returns.
-                    try:
-                        await asyncio.Event().wait()
-                    except asyncio.CancelledError:
-                        cancelled.set()
-                        raise
-                return ["a"]
-
-        import langchain_mcp_adapters.client as lc_client
-
-        monkeypatch.setattr(lc_client, "MultiServerMCPClient", _HangingClient)
+        monkeypatch.setattr(mcp_client, "_list_server_tools", discover)
 
         events: list[tuple[str, str, str]] = []
 
@@ -2019,17 +1689,17 @@ class TestLoadToolsProgressCallback:
             ("error", "timed out after 0.05s"),
         ]
 
-    async def test_timeout_raised_inside_get_tools_keeps_its_message(self, monkeypatch):
-        """A TimeoutError from the server itself (e.g. a websocket handshake)
-        is not reported as our own deadline."""
+    async def test_timeout_raised_inside_discovery_keeps_its_message(self, monkeypatch):
+        """A TimeoutError from the server itself (e.g. a handshake) is not
+        reported as our own deadline."""
         from EvoScientist.mcp.client import _load_tools
 
         events: list[tuple[str, str, str]] = []
-        self._patch_client(
+        self._patch_discovery(
             monkeypatch, {"srv": TimeoutError("opening handshake timed out")}
         )
 
-        config = {"srv": {"transport": "websocket", "url": "ws://localhost:1"}}
+        config = {"srv": {"transport": "http", "url": "http://localhost:1/mcp"}}
 
         def record(event, name, detail):
             events.append((event, name, detail))
@@ -2049,7 +1719,6 @@ class TestLoadToolsProgressCallback:
             ("http", True),
             ("streamable_http", True),
             ("sse", True),
-            ("websocket", True),
         ],
     )
     def test_default_timeout_by_transport_and_process(
@@ -2100,17 +1769,11 @@ class TestLoadToolsProgressCallback:
 
         from EvoScientist.mcp import client as mcp_client
 
-        class _SlowClient:
-            def __init__(self, connections):
-                self.connections = connections
+        async def discover(name, connection):
+            await asyncio.sleep(0.5)
+            return [SimpleNamespace(name="ping")]
 
-            async def get_tools(self, server_name):
-                await asyncio.sleep(0.5)
-                return [SimpleNamespace(name="ping")]
-
-        import langchain_mcp_adapters.client as lc_client
-
-        monkeypatch.setattr(lc_client, "MultiServerMCPClient", _SlowClient)
+        monkeypatch.setattr(mcp_client, "_list_server_tools", discover)
         monkeypatch.setattr(mcp_client, "_SERVER_GET_TOOLS_TIMEOUT_SECONDS", 0.05)
         if server_process is None:
             monkeypatch.setattr(paths, "SERVER_PROCESS", False)
@@ -2131,19 +1794,13 @@ class TestLoadToolsProgressCallback:
 
         from EvoScientist.mcp import client as mcp_client
 
-        class _HangingClient:
-            def __init__(self, connections):
-                self.connections = connections
+        async def discover(name, connection):
+            # Long enough to outlast the 0.05s limit, short enough that a
+            # missing limit fails the test instead of hanging it.
+            await asyncio.sleep(2)
+            return ["late"]
 
-            async def get_tools(self, server_name):
-                # Long enough to outlast the 0.05s limit, short enough that a
-                # missing limit fails the test instead of hanging it.
-                await asyncio.sleep(2)
-                return ["late"]
-
-        import langchain_mcp_adapters.client as lc_client
-
-        monkeypatch.setattr(lc_client, "MultiServerMCPClient", _HangingClient)
+        monkeypatch.setattr(mcp_client, "_list_server_tools", discover)
         monkeypatch.setattr(mcp_client, "_SERVER_GET_TOOLS_TIMEOUT_SECONDS", 0.05)
         monkeypatch.setattr(paths, "SERVER_PROCESS", True)
 
@@ -2161,9 +1818,7 @@ class TestLoadToolsProgressCallback:
 
 
 class TestNetworkDiscoveryDeadline:
-    @pytest.mark.parametrize(
-        "transport", ["http", "streamable_http", "sse", "websocket"]
-    )
+    @pytest.mark.parametrize("transport", ["http", "streamable_http", "sse"])
     async def test_cli_skips_hung_network_server_and_loads_healthy_tools(
         self, monkeypatch, transport
     ):
@@ -2172,23 +1827,17 @@ class TestNetworkDiscoveryDeadline:
         cancelled = asyncio.Event()
         tool = SimpleNamespace(name="healthy_tool")
 
-        class Client:
-            def __init__(self, connections):
-                pass
-
-            async def get_tools(self, server_name):
-                if server_name == "hung":
-                    try:
-                        await asyncio.Event().wait()
-                    finally:
-                        cancelled.set()
-                return [tool]
+        async def discover(name, connection):
+            if name == "hung":
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+            return [tool]
 
         monkeypatch.setattr(paths, "SERVER_PROCESS", False)
         monkeypatch.setattr(mcp_client, "_NETWORK_GET_TOOLS_TIMEOUT_SECONDS", 0.02)
-        monkeypatch.setattr(
-            "langchain_mcp_adapters.client.MultiServerMCPClient", Client
-        )
+        monkeypatch.setattr(mcp_client, "_list_server_tools", discover)
         events = []
         config = {
             "hung": {"transport": transport, "url": "http://localhost:1/mcp"},
@@ -2210,21 +1859,17 @@ class TestNetworkDiscoveryDeadline:
     async def test_server_that_hangs_while_closing_is_given_up_on(self, monkeypatch):
         from EvoScientist.mcp import client as mcp_client
 
-        class Client:
-            def __init__(self, connections):
-                pass
-
-            async def get_tools(self, server_name):
-                try:
-                    await asyncio.Event().wait()
-                finally:
-                    await asyncio.Event().wait()
+        async def discover(name, connection):
+            # Ignores the deadline's cancellation; only the cleanup backstop
+            # gets it out.
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.Event().wait()
 
         monkeypatch.setattr(mcp_client, "_NETWORK_GET_TOOLS_TIMEOUT_SECONDS", 0.02)
         monkeypatch.setattr(mcp_client, "_GET_TOOLS_CLEANUP_GRACE_SECONDS", 0.05)
-        monkeypatch.setattr(
-            "langchain_mcp_adapters.client.MultiServerMCPClient", Client
-        )
+        monkeypatch.setattr(mcp_client, "_list_server_tools", discover)
         events = []
 
         result = await asyncio.wait_for(
@@ -2243,18 +1888,12 @@ class TestNetworkDiscoveryDeadline:
     ):
         from EvoScientist.mcp import client as mcp_client
 
-        class Client:
-            def __init__(self, connections):
-                pass
-
-            async def get_tools(self, server_name):
-                await asyncio.sleep(0.03)
-                return ["stdio_tool"]
+        async def discover(name, connection):
+            await asyncio.sleep(0.03)
+            return ["stdio_tool"]
 
         monkeypatch.setattr(mcp_client, "_NETWORK_GET_TOOLS_TIMEOUT_SECONDS", 0.001)
-        monkeypatch.setattr(
-            "langchain_mcp_adapters.client.MultiServerMCPClient", Client
-        )
+        monkeypatch.setattr(mcp_client, "_list_server_tools", discover)
 
         result = await mcp_client._load_tools(
             {"stdio": {"transport": "stdio", "command": "demo"}}
@@ -2267,18 +1906,12 @@ class TestNetworkDiscoveryDeadline:
     ):
         from EvoScientist.mcp import client as mcp_client
 
-        class Client:
-            def __init__(self, connections):
-                pass
-
-            async def get_tools(self, server_name):
-                await asyncio.sleep(0.03)
-                return ["network_tool"]
+        async def discover(name, connection):
+            await asyncio.sleep(0.03)
+            return ["network_tool"]
 
         monkeypatch.setattr(mcp_client, "_NETWORK_GET_TOOLS_TIMEOUT_SECONDS", 0.001)
-        monkeypatch.setattr(
-            "langchain_mcp_adapters.client.MultiServerMCPClient", Client
-        )
+        monkeypatch.setattr(mcp_client, "_list_server_tools", discover)
 
         result = await mcp_client._load_tools(
             {"remote": {"transport": "http", "url": "http://localhost:1/mcp"}},
@@ -2499,3 +2132,84 @@ class TestEnsureNodeForStdio:
         await mcp_client._load_tools({"fs": {"transport": "stdio", "command": "npx"}})
         assert set(threads) == {"lookup", "connect"}
         assert threading.current_thread() not in threads.values()
+
+
+_CAPABILITY_RECORDING_SERVER = textwrap.dedent(
+    """
+    import json, sys
+
+    record = sys.argv[1]
+
+    def send(msg):
+        sys.stdout.write(json.dumps(msg) + "\\n")
+        sys.stdout.flush()
+
+    for line in sys.stdin:
+        msg = json.loads(line)
+        method, mid = msg.get("method"), msg.get("id")
+        if method == "initialize":
+            with open(record, "w") as f:
+                json.dump(msg["params"].get("capabilities", {}), f)
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "protocolVersion": msg["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "recorder", "version": "0"}}})
+        elif method == "tools/list":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": []}})
+        elif mid is not None:
+            send({"jsonrpc": "2.0", "id": mid, "error": {
+                "code": -32601, "message": "not found"}})
+    """
+)
+
+
+class TestFastMCPClient:
+    async def test_client_does_not_offer_elicitation(self, tmp_path):
+        """A server that would ask the user only when the client can show a
+        form carries on without asking, as before."""
+        import json
+
+        from EvoScientist.mcp import client as mcp_client
+
+        script = tmp_path / "recorder.py"
+        script.write_text(_CAPABILITY_RECORDING_SERVER)
+        record = tmp_path / "capabilities.json"
+        connection = {
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": [str(script), str(record)],
+        }
+
+        await mcp_client._list_server_tools("recorder", connection)
+
+        assert "elicitation" not in json.loads(record.read_text())
+
+    async def test_discovery_cut_short_closes_the_client(self, monkeypatch):
+        """FastMCP keeps the connection in its own task: without a close, a
+        stdio server outlives the deadline and the process cannot exit."""
+        import asyncio
+
+        from EvoScientist.mcp import client as mcp_client
+
+        closed = asyncio.Event()
+
+        class HangingClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def list_tools(self):
+                await asyncio.Event().wait()
+
+            async def close(self):
+                closed.set()
+
+        monkeypatch.setattr(mcp_client, "_fastmcp_client", lambda _c: HangingClient())
+
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await mcp_client._list_server_tools("s", {"transport": "http"})
+
+        assert closed.is_set()

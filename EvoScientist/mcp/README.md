@@ -39,7 +39,7 @@ Every `EvoSci mcp ...` command also works interactively as `/mcp ...`. Inside a 
 
 | Flag | Short (CLI) | What it does |
 |---|---|---|
-| `--transport` | `-T` | `stdio`, `http`, `streamable_http`, `sse`, or `websocket` (auto-detected: `ws(s)://` → `websocket`, `http(s)://` → `http`, otherwise `stdio`) |
+| `--transport` | `-T` | `stdio`, `http`, `streamable_http`, or `sse` (auto-detected: `http(s)://` → `http`, otherwise `stdio`; a `ws(s)://` URL is refused, since WebSocket servers are not supported) |
 | `--tools` | `-t` | Comma-separated tool allowlist with glob wildcards (omit for all tools) |
 | `--expose-to` | `-e` | Comma-separated target agents (default: `main`) |
 | `--header` | `-H` | HTTP header `Key:Value` (repeatable) |
@@ -111,7 +111,7 @@ brave-search:
   expose_to: [research-agent]
 ```
 
-Supported YAML fields: `transport` *(required)*, `command`/`args`/`env` (`stdio`), `url` (`http`, `streamable_http`, `sse`, `websocket`), `headers` (`http`, `streamable_http`, `sse` only; a `websocket` server with `headers` fails to load), `tools`, and `expose_to`.
+Supported YAML fields: `transport` *(required)*, `command`/`args`/`env` (`stdio`), `url` and `headers` (`http`, `streamable_http`, `sse`); an entry with `transport: websocket` is skipped with a message (use the server's HTTP endpoint), `tools`, and `expose_to`.
 
 ## How It Loads
 

@@ -2851,9 +2851,7 @@ def mcp_edit(
     command: Annotated[
         str | None, typer.Option("--command", help="New command (stdio)")
     ] = None,
-    url: Annotated[
-        str | None, typer.Option("--url", help="New URL (http/sse/websocket)")
-    ] = None,
+    url: Annotated[str | None, typer.Option("--url", help="New URL (http/sse)")] = None,
     tools: Annotated[
         str | None,
         typer.Option(
