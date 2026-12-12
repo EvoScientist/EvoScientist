@@ -66,6 +66,8 @@ _INTERNAL = -32603
 _NOT_FOUND = -32002
 # Sessions per ``session/list`` page.
 _PAGE = 20
+# How long ``session/close`` waits for a stopped turn to finish.
+_CLOSE_WAIT_SECONDS = 10.0
 
 _ALLOW = "allow"
 _ALLOW_SESSION = "allow-session"
@@ -342,6 +344,13 @@ class EvoScientistAgent:
         """A stored conversation as a session, in the folder it belongs to."""
         from ..paths import SessionDirs, normalize_path
 
+        open_session = self._sessions.get(session_id)
+        if open_session is not None and open_session.turn is not None:
+            # Replacing it would leave its running turn out of reach.
+            raise RequestError(
+                _INVALID_PARAMS,
+                f"Session {session_id} is running a prompt; reopen it once that ends",
+            )
         self._require_credentials()
         gateway = await self._ready_gateway()
         metadata = await gateway.get_thread_metadata(session_id) or {}
@@ -469,10 +478,15 @@ class EvoScientistAgent:
     async def close_session(
         self, session_id: str, **kwargs: Any
     ) -> CloseSessionResponse:
-        session = self._sessions.pop(session_id, None)
-        if session is not None and session.turn is not None and not session.cancelled:
-            session.cancelled = True
-            session.turn.cancel()
+        session = self._sessions.get(session_id)
+        turn = session.turn if session is not None else None
+        if session is not None and turn is not None:
+            if not session.cancelled and session.phase != "ending":
+                session.cancelled = True
+                turn.cancel()
+            # The turn's last updates go out before close answers.
+            await asyncio.wait({turn}, timeout=_CLOSE_WAIT_SECONDS)
+        self._sessions.pop(session_id, None)
         return CloseSessionResponse()
 
     async def delete_session(

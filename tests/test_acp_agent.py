@@ -685,21 +685,23 @@ async def test_load_refuses_unknown_sessions_and_other_folders(
 
 
 async def test_list_pages_the_folders_threads(monkeypatch, tmp_path, config):
-    key = Workspace(tmp_path).key
-    searches: list[dict] = []
+    from EvoScientist.gateway.types import DEFAULT_GRAPH_ID
 
-    async def search(**kwargs):
-        searches.append(kwargs)
+    key = Workspace(tmp_path).key
+    mine = {"graph_id": DEFAULT_GRAPH_ID, "workspace_dir": key}
+    stored = (
+        [{"thread_id": f"t-{i:02}", "metadata": mine} for i in range(25)]
+        + [{"thread_id": "other-folder", "metadata": {**mine, "workspace_dir": "/x"}}]
+        + [{"thread_id": "other-graph", "metadata": {**mine, "graph_id": "other"}}]
+    )
+
+    async def search(*, metadata, limit, offset, **_kw):
         rows = [
-            {
-                "thread_id": f"t-{i}",
-                "metadata": {"workspace_dir": key},
-                "updated_at": "2026-12-12T00:00:00Z",
-            }
-            for i in range(20)
+            {**row, "updated_at": "2026-12-12T00:00:00Z"}
+            for row in stored
+            if all(row["metadata"].get(k) == v for k, v in metadata.items())
         ]
-        rows[3]["metadata"] = {}  # no folder: not a session
-        return rows
+        return rows[offset : offset + limit]
 
     gateway = _stored(tmp_path)
     gateway.thread_store.client = SimpleNamespace(
@@ -710,12 +712,61 @@ async def test_list_pages_the_folders_threads(monkeypatch, tmp_path, config):
     first = await agent.list_sessions(cwd=str(tmp_path))
     second = await agent.list_sessions(cwd=str(tmp_path), cursor=first.next_cursor)
 
-    assert len(first.sessions) == 19
+    assert [s.session_id for s in first.sessions] == [f"t-{i:02}" for i in range(20)]
+    assert [s.session_id for s in second.sessions] == [
+        f"t-{i:02}" for i in range(20, 25)
+    ]
+    assert second.next_cursor is None
     assert first.sessions[0].title == "hi there"
     assert first.sessions[0].cwd == str(Workspace(tmp_path).root)
-    assert [s["offset"] for s in searches] == [0, 20]
-    assert searches[0]["metadata"]["workspace_dir"] == key
-    assert second.next_cursor == "40"
+
+
+async def test_list_without_a_folder_skips_threads_that_have_none(
+    monkeypatch, tmp_path, config
+):
+    async def search(**_kw):
+        return [
+            {
+                "thread_id": "t-1",
+                "metadata": {"workspace_dir": Workspace(tmp_path).key},
+            },
+            {"thread_id": "t-2", "metadata": {}},
+        ]
+
+    gateway = _stored(tmp_path)
+    gateway.thread_store.client = SimpleNamespace(
+        threads=SimpleNamespace(search=search)
+    )
+    agent = await _agent(monkeypatch, config, gateway, FakeEditor())
+
+    listed = await agent.list_sessions()
+
+    assert [s.session_id for s in listed.sessions] == ["t-1"]
+
+
+async def test_reopening_a_session_with_a_running_turn_is_refused(
+    monkeypatch, tmp_path, config
+):
+    hold = asyncio.Event()
+    gateway = _stored(tmp_path)
+    gateway.stream = scripted_stream(
+        [[{"type": "text", "content": "working"}]], hold=hold
+    )
+    editor = FakeEditor()
+    agent = await _agent(monkeypatch, config, gateway, editor)
+    await agent.load_session(cwd=str(tmp_path), session_id="t-1")
+    turn = asyncio.create_task(agent.prompt(session_id="t-1", prompt=_text("go")))
+    async with asyncio.timeout(5):
+        while not any(
+            u.session_update == "agent_message_chunk" and u.content.text == "working"
+            for u in editor.updates
+        ):
+            await asyncio.sleep(0)
+
+    with pytest.raises(RequestError):
+        await agent.resume_session(cwd=str(tmp_path), session_id="t-1")
+    await agent.cancel(session_id="t-1")
+    await asyncio.wait_for(turn, 5)
 
 
 async def test_close_stops_a_running_turn_and_delete_removes_the_thread(
@@ -733,8 +784,9 @@ async def test_close_stops_a_running_turn_and_delete_removes_the_thread(
             await asyncio.sleep(0)
 
     await agent.delete_session(session_id=sid)
-    # Shielded: a timeout must not cancel the turn itself.
-    response = await asyncio.wait_for(asyncio.shield(turn), 5)
+    # Close waits for the stopped turn: it has already answered.
+    assert turn.done()
+    response = turn.result()
     await agent.close_session(session_id="unknown")
 
     assert response.stop_reason == "cancelled"
