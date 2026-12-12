@@ -57,7 +57,13 @@ from .options import (
     parse_model_value,
     provider_ready,
 )
-from .translate import Translator, agent_message, tool_kind, tool_title
+from .translate import (
+    ChildSessions,
+    Translator,
+    agent_message,
+    tool_kind,
+    tool_title,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +110,8 @@ class _Session:
     # What the turn waits on, which decides how a cancel stops it.
     phase: str = "run"
     translator: Translator | None = None
+    # Sub-agents as child sessions, when the editor shows them.
+    children: ChildSessions | None = None
 
 
 def _tool_path(uri: str, work_dir: Path) -> str:
@@ -168,6 +176,8 @@ class EvoScientistAgent:
         self._register_lock = asyncio.Lock()
         # Whether the editor shows forms (``elicitation.form``).
         self._forms = False
+        # Whether the editor shows sub-agents as child sessions.
+        self._subagents = False
         # What the server start found that the user should know.
         self._server_notices: list[str] = []
 
@@ -249,6 +259,7 @@ class EvoScientistAgent:
 
         elicitation = getattr(client_capabilities, "elicitation", None)
         self._forms = getattr(elicitation, "form", None) is not None
+        self._subagents = getattr(client_capabilities, "subagents", None) is not None
         auth = getattr(client_capabilities, "auth", None)
         auth_methods = []
         if getattr(auth, "terminal", None):
@@ -322,6 +333,9 @@ class EvoScientistAgent:
             context_size=_context_size(model[0]),
             settings=_ask_settings(config),
             notices=[_MCP_GAP] * bool(mcp_servers) + self._server_notices,
+            children=ChildSessions(session_id, dirs.work_dir)
+            if self._subagents
+            else None,
         )
         self._sessions[session_id] = session
         return session
@@ -385,6 +399,7 @@ class EvoScientistAgent:
         """A stored conversation as a session, in the folder it belongs to."""
         from ..paths import SessionDirs, normalize_path
 
+        self._refuse_child(session_id)
         self._require_credentials()
         gateway = await self._ready_gateway()
         metadata = await gateway.get_thread_metadata(session_id) or {}
@@ -509,9 +524,18 @@ class EvoScientistAgent:
             next_cursor=str(offset + _PAGE) if len(threads) == _PAGE else None,
         )
 
+    def _refuse_child(self, session_id: str) -> None:
+        """Requests that name a child session are the parent's to make."""
+        for session in self._sessions.values():
+            if session.children and session_id in session.children.ids:
+                raise RequestError(
+                    _INVALID_PARAMS, f"{session_id} is a sub-agent's session"
+                )
+
     async def close_session(
         self, session_id: str, **kwargs: Any
     ) -> CloseSessionResponse:
+        self._refuse_child(session_id)
         session = self._sessions.pop(session_id, None)
         if session is not None and session.turn is not None and not session.cancelled:
             session.cancelled = True
@@ -646,11 +670,15 @@ class EvoScientistAgent:
             return PromptResponse(stop_reason="cancelled")
         finally:
             session.turn = None
-            if session.translator is not None:
-                with contextlib.suppress(ConnectionError):
+            with contextlib.suppress(ConnectionError):
+                if session.translator is not None:
                     for update in session.translator.close_open_calls():
                         await self._send(session_id, update)
-                session.translator = None
+                if session.children is not None:
+                    reason = "cancelled" if session.cancelled else "end_turn"
+                    for to, update in session.children.finish(reason):
+                        await self._send(to, update)
+            session.translator = None
 
     async def _stop(self, session: _Session) -> None:
         from ..backends import close_stopped_pause, stop_thread_runs
@@ -706,6 +734,10 @@ class EvoScientistAgent:
                 async for event in gateway.stream_events(request):
                     if event.get("type") in ("interrupt", "ask_user"):
                         pauses[str(event.get("interrupt_id"))] = event
+                        continue
+                    if session.children and session.children.handles(event):
+                        for to, update in session.children.translate(event):
+                            await self._send(to, update)
                         continue
                     for update in translator.translate(event):
                         await self._send(sid, update)
@@ -764,14 +796,24 @@ class EvoScientistAgent:
         assert self._conn is not None
         questions = [q for q in event.get("questions") or [] if isinstance(q, Mapping)]
         count = len(questions)
+        child = (
+            session.children.child_for(event.get("instance_id"))
+            if session.children
+            else None
+        )
         response = await self._conn.create_elicitation(
             message="EvoScientist has a question"
             if count == 1
             else f"EvoScientist has {count} questions",
             mode=ElicitationFormSessionMode(
-                session_id=session.session_id,
-                # A sub-agent's call is shown on its ``task``, as approvals are.
-                tool_call_id=translator.task_call_for(event.get("instance_id"))
+                session_id=child or session.session_id,
+                # Without child sessions, a sub-agent's call is shown on its
+                # ``task``, as approvals are.
+                tool_call_id=(
+                    None
+                    if child
+                    else translator.task_call_for(event.get("instance_id"))
+                )
                 or event.get("tool_call_id")
                 or None,
                 requested_schema=form_schema(questions),
@@ -843,9 +885,15 @@ class EvoScientistAgent:
         name = str(request.get("name") or "")
         args = request.get("args") if isinstance(request.get("args"), Mapping) else {}
         title = tool_title(name, args)
-        # Without child sessions, a sub-agent's call is shown on its ``task``;
-        # only the title changes, so the task card keeps its kind and input.
-        call_id = translator.task_call_for(event.get("instance_id"))
+        # A sub-agent's call is asked in its child session, which showed it;
+        # without child sessions it is shown on its ``task``, and only the
+        # title changes, so the task card keeps its kind and input.
+        child = (
+            session.children.child_for(event.get("instance_id"))
+            if session.children
+            else None
+        )
+        call_id = None if child else translator.task_call_for(event.get("instance_id"))
         if call_id is not None:
             tool_call = ToolCallUpdate(
                 tool_call_id=call_id,
@@ -872,11 +920,17 @@ class EvoScientistAgent:
         options.append(
             PermissionOption(option_id=_REJECT, name="Reject", kind="reject_once")
         )
+        if child and session.children:
+            await self._send(
+                *session.children.state(child, {"state": "requires_action"})
+            )
         response = await self._conn.request_permission(
-            session_id=session.session_id,
+            session_id=child or session.session_id,
             tool_call=tool_call,
             options=options,
         )
+        if child and session.children:
+            await self._send(*session.children.state(child, {"state": "running"}))
         outcome = response.outcome
         if not isinstance(outcome, AllowedOutcome):
             session.cancelled = True

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from EvoScientist.acp.questions import form_answers
-from EvoScientist.acp.translate import Translator, diff_hunks, host_path
+from EvoScientist.acp.translate import ChildSessions, Translator, diff_hunks, host_path
 
 WORK = Path("/work/project")
 
@@ -118,3 +118,22 @@ _CHOICE = {"question": "Pick", "type": "multiple_choice", "choices": [{"value": 
 )
 def test_form_answers_read_other_and_required(question, content, resume):
     assert form_answers([question], content) == resume
+
+
+def test_a_resumed_subagent_continues_its_child_session():
+    children = ChildSessions("p", WORK)
+    start = {
+        "type": "subagent_start",
+        "name": "r",
+        "instance_id": "i1",
+        "tool_call_id": "t",
+    }
+    children.translate(start)
+    children.translate({"type": "subagent_end", "instance_id": "i1", "paused": True})
+    again = children.translate(start)
+
+    # A state change only: the child is not announced again.
+    assert [(to, u.session_id, u.title, u.state.state) for to, u in again] == [
+        ("p", "p/i1", None, "running")
+    ]
+    assert children.ids == {"p/i1"}

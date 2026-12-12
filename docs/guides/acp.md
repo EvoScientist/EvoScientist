@@ -24,6 +24,10 @@ When the editor asks, **Allow for this session** covers later calls of the same 
 
 When the agent asks you something (`ask_user`), editors that support forms show one: pick a choice, or pick **Other** and type your answer. Declining the form tells the agent you chose not to answer, and it carries on. Editors without forms get the questions as a message that ends the turn; answer them in your next prompt.
 
+## Sub-agents
+
+In editors that show sub-agents, each sub-agent the agent starts gets its own session: its task, its messages, its tool calls and its approvals appear there, and the main session shows it running, waiting for you, or done. Other editors show a sub-agent's tool calls on its `task` call.
+
 ## Past sessions
 
 Editors can list the conversations in a folder, reopen one with its history, and delete one. The list includes conversations started in the TUI, the WebUI or a channel in that folder, as long as they ran on the background server. A reopened conversation replays what it stores: after a context compaction, that is the summary and the messages since, and a sub-agent's work shows only as its final result. If another app left the conversation waiting at an approval or a question, your next message closes it as unanswered.
