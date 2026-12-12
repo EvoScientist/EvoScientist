@@ -941,8 +941,34 @@ async def test_subagent_work_goes_to_its_child_session(monkeypatch, tmp_path, co
         "tool_call_update",
     ]
     assert _child_states(editor, sid) == [(child, "running"), (child, "idle")]
+    # The task is sent in the parent (editors draw the sub-agent's card there),
+    # after the announce, and received in the child; each view links the other.
+    parent_kinds = [u.session_update for to, u in editor.sent if to == sid]
+    assert parent_kinds.index("subagent_update") < parent_kinds.index("session_message")
+    sent = next(
+        u
+        for to, u in editor.sent
+        if to == sid and u.session_update == "session_message"
+    )
+    received = next(
+        u
+        for to, u in editor.sent
+        if to == child and u.session_update == "session_message"
+    )
+    assert sent.recipient_session_id == child
+    assert received.sender_session_id == sid
+    assert (sent.recipient_message_id, received.sender_message_id) == (
+        received.message_id,
+        sent.message_id,
+    )
     # The parent's ``task`` card no longer carries the sub-agent's calls.
-    assert not [u for to, u in editor.sent if to == sid and getattr(u, "content", None)]
+    assert not [
+        u
+        for to, u in editor.sent
+        if to == sid
+        and u.session_update != "session_message"
+        and getattr(u, "content", None)
+    ]
 
 
 async def test_subagent_approval_is_asked_in_its_child_session(

@@ -128,7 +128,7 @@ def test_a_resumed_subagent_continues_its_child_session():
         "instance_id": "i1",
         "tool_call_id": "t",
     }
-    children.translate(start)
+    first = children.translate(start)
     children.translate({"type": "subagent_end", "instance_id": "i1", "paused": True})
     again = children.translate(start)
 
@@ -137,3 +137,6 @@ def test_a_resumed_subagent_continues_its_child_session():
         ("p", "p/i1", None, "running")
     ]
     assert children.ids == {"p/i1"}
+    # Without a description the card still gets a message: the sub-agent's name.
+    sent = [u for to, u in first if to == "p" and u.session_update == "session_message"]
+    assert [m.content[0].text for m in sent] == ["r"]
