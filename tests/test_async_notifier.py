@@ -412,10 +412,35 @@ async def test_consume_notifications_no_op_when_queue_empty():
     assert called is False
 
 
-def _queue_exit(tid: str) -> None:
+def _queue_exits(tid: str, *, with_agent: bool) -> None:
     async_notifier.enqueue_bg_process_notification(
         task_id="p1", agent_name="demo", status="success", origin_cli_thread_id=tid
     )
+    if with_agent:
+        # The original task finished while queued, then was revised and finished again.
+        for run_id in ("original", "revision"):
+            async_notifier.enqueue_task_notification(
+                async_notifier.AsyncTaskNotification(
+                    "child",
+                    "writer",
+                    "success",
+                    "",
+                    origin_cli_thread_id=tid,
+                    run_id=run_id,
+                )
+            )
+
+
+def _notification_state(status):
+    return {
+        "bg_processes": {"p1": {"status": status}},
+        "async_tasks": {"child": {"run_id": "revision", "status": "running"}},
+    }
+
+
+def _assert_only_revision_delivered(request):
+    assert request.notified_async_runs == {"revision": "child"}
+    assert request.message.count('"task_id": "child"') == 1
 
 
 @pytest.mark.parametrize(
@@ -428,11 +453,9 @@ def test_serve_drops_or_marks_a_queued_exit(monkeypatch, status):
     from EvoScientist.runtime import AsyncRuntime
     from tests.fakes.serve import runtime_state
 
-    gateway = FakeGraphGateway(
-        state_values={"bg_processes": {"p1": {"status": status}}}
-    )
+    gateway = FakeGraphGateway(state_values=_notification_state(status))
     monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
-    _queue_exit("tid")
+    _queue_exits("tid", with_agent=status == "running")
     with AsyncRuntime(thread_name="test-notifier-dedup") as runtime:
         state = runtime_state(
             runtime_gateways=RuntimeGateways(
@@ -445,6 +468,8 @@ def test_serve_drops_or_marks_a_queued_exit(monkeypatch, status):
 
     if status in {"running", "untracked"}:
         assert gateway.requests[0].bg_processes == {"p1": {"status": "success"}}
+        if status == "running":
+            _assert_only_revision_delivered(gateway.requests[0])
     else:
         assert gateway.requests == []
     assert gateway.updated_states == []
@@ -486,13 +511,48 @@ def test_serve_keeps_notifications_while_the_thread_is_busy(monkeypatch, refused
     )
     gateway.idle = refused
     monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
-    _queue_exit("tid")
+    _queue_exits("tid", with_agent=False)
 
     _serve_drain(gateway)
 
     assert len(gateway.requests) == (1 if refused else 0)
     assert async_notifier.has_pending_notifications("tid")
     drain_notifications()
+
+
+async def test_serve_idle_reader_retries_a_failed_notification_stream_only_once(
+    monkeypatch,
+):
+    import asyncio
+
+    async def fail_stream(request):
+        raise ConnectionError("notification stream disconnected")
+        yield  # pragma: no cover
+
+    gateway = FakeGraphGateway(
+        stream=fail_stream,
+        state_values=_running_registry(),
+        run_statuses={"run-1": "success"},
+    )
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    poll = async_notifier.enqueue_completions_from_state_throttled
+    target = GraphTarget()
+    await poll(gateway, target, "tid", min_interval_s=0)
+    await asyncio.to_thread(_serve_drain, gateway)
+
+    assert [req.notified_async_runs for req in gateway.requests] == [
+        {"run-1": "task-1"}
+    ]
+    assert not async_notifier.has_pending_notifications("tid")
+    await poll(gateway, target, "tid", min_interval_s=0)
+    assert async_notifier.has_pending_notifications("tid")
+    await asyncio.to_thread(_serve_drain, gateway)
+    # Serve reads the checkpoint without throttling immediately after a drain.
+    await async_notifier.enqueue_completions_from_state(gateway, target, "tid")
+    assert [req.notified_async_runs for req in gateway.requests] == [
+        {"run-1": "task-1"}
+    ] * 2
+    assert not async_notifier.has_pending_notifications("tid")
 
 
 @pytest.mark.parametrize("record_status", ["running", "untracked", None, "offline"])
@@ -522,8 +582,31 @@ async def test_consumer_carries_only_terminal_process_marks(
     assert runner.await_args.args == (format_batch_message(sent), sent)
     marked = known and status != "untracked"
     expected = {"proc-1": {**record, "status": status}} if marked else None
-    assert runner.await_args.kwargs == {"bg_processes": expected}
+    assert runner.await_args.kwargs == {
+        "bg_processes": expected,
+        "notified_async_runs": None,
+    }
     assert record["status"] == record_status  # No write before the turn.
+
+
+@pytest.mark.parametrize("receipt", [{}, {"run-1": "task-1"}], ids=["unsent", "sent"])
+async def test_consumer_skips_a_notice_another_client_delivered(monkeypatch, receipt):
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    target = GraphTarget()
+    gateway = FakeGraphGateway(
+        state_values=_running_registry(), run_statuses={"run-1": "success"}
+    )
+    await async_notifier.enqueue_completions_from_state(gateway, target, "tid")
+    assert async_notifier.has_pending_notifications("tid")
+    # Another client can commit the receipt while our notice is still queued.
+    gateway.state_values["notified_async_runs"] = receipt
+    runner = AsyncMock()
+    await async_notifier.consume_notifications(
+        runner,
+        lambda: async_notifier.read_async_tasks_from_gateway(gateway, target, "tid"),
+        current_thread_id="tid",
+    )
+    assert runner.await_count == (0 if receipt else 1)
 
 
 @pytest.mark.parametrize("delivery", ["commit", "fail", "checked"])
@@ -615,19 +698,18 @@ async def test_tui_notification_turn_carries_the_mark(monkeypatch, workspace, st
 
     monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
     app = await capture_app(monkeypatch, workspace)
-    gateway = FakeGraphGateway(
-        state_values={"bg_processes": {"p1": {"status": status}}}
-    )
+    gateway = FakeGraphGateway(state_values=_notification_state(status))
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
         prepare_app(app, workspace, gateway)
-        _queue_exit(app._conversation_tid)
+        _queue_exits(app._conversation_tid, with_agent=status == "running")
         await app._consume_notifications_tui()
         if status == "running":
             await app._run_task
     if status == "running":
         [request] = gateway.requests
         assert request.bg_processes == {"p1": {"status": "success"}}
+        _assert_only_revision_delivered(request)
     else:
         assert gateway.requests == []
     assert gateway.updated_states == []
@@ -643,7 +725,7 @@ def test_rich_notification_turn_carries_the_mark(monkeypatch, workspace):
     from EvoScientist.paths import SessionDirs
 
     gateway = FakeGraphGateway(
-        state_values={"bg_processes": {"p1": {"status": "running"}}},
+        state_values=_notification_state("running"),
         generated_thread_ids=["tid"],
     )
 
@@ -680,11 +762,12 @@ def test_rich_notification_turn_carries_the_mark(monkeypatch, workspace):
         lambda: SimpleNamespace(model_name="test"),
     )
     monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
-    _queue_exit("tid")
+    _queue_exits("tid", with_agent=True)
     interactive.cmd_interactive(
         dirs=SessionDirs(workspace), config=EvoScientistConfig()
     )
     assert gateway.requests[0].bg_processes == {"p1": {"status": "success"}}
+    _assert_only_revision_delivered(gateway.requests[0])
 
 
 # ============================================================================
@@ -715,6 +798,7 @@ def _drain_all(an_mod):
 def _reset_notifier_state(an_mod):
     _drain_all(an_mod)
     an_mod._reader_enqueued_task_ids.clear()
+    an_mod._reader_released_task_ids.clear()
     an_mod._idle_reader_last_poll.clear()
     an_mod._idle_reader_active_seen.clear()
     an_mod._reader_enqueued_process_ids.clear()
@@ -2107,7 +2191,7 @@ def test_rich_keeps_notifications_while_the_thread_is_busy(
         lambda: SimpleNamespace(model_name="test"),
     )
     monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
-    _queue_exit("tid")
+    _queue_exits("tid", with_agent=False)
     interactive.cmd_interactive(
         dirs=SessionDirs(workspace), config=EvoScientistConfig()
     )

@@ -60,16 +60,18 @@ then called without ``runtime`` and raises ``TypeError``.
 
 import asyncio
 import logging
+import operator
 import threading
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, NotRequired
+from typing import Annotated, Any, NotRequired
 
 from deepagents.middleware.async_subagents import (
     ASYNC_TASK_TOOL_DESCRIPTION,
     AsyncSubAgent,
     AsyncSubAgentMiddleware,
+    AsyncSubAgentState,
     AsyncTask,
     StartAsyncTaskSchema,
     _build_cancel_tool,
@@ -470,6 +472,13 @@ def _build_expert_start_tool(
     )
 
 
+class EvoAsyncSubAgentState(AsyncSubAgentState):
+    # A notice and its receipt enter the parent checkpoint in the same input.
+    # Keeping receipts separate from async_tasks lets a later revision of the
+    # task keep its own status and receive its own completion notice.
+    notified_async_runs: Annotated[NotRequired[dict[str, str]], operator.or_]
+
+
 class EvoAsyncSubAgentMiddleware(AsyncSubAgentMiddleware):
     """AsyncSubAgentMiddleware with skill-name-injecting ``start_async_task``.
 
@@ -484,6 +493,8 @@ class EvoAsyncSubAgentMiddleware(AsyncSubAgentMiddleware):
     ``scheduler``) work unchanged — they are declared without ``is_expert``
     and reach ``runs.create`` with the upstream single-key shape.
     """
+
+    state_schema = EvoAsyncSubAgentState
 
     # cli/async_notifier reports finished tasks; upstream's in-run status pull
     # would report them a second time, as a user-role message.

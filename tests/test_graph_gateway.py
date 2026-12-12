@@ -66,6 +66,7 @@ async def test_local_gateway_streams_from_injected_streamer():
                 "metadata": kwargs.get("metadata"),
                 "media": kwargs.get("media"),
                 "bg_processes": kwargs.get("bg_processes"),
+                "notified_async_runs": kwargs.get("notified_async_runs"),
             }
         )
         yield {"type": "text", "content": "hi"}
@@ -81,6 +82,7 @@ async def test_local_gateway_streams_from_injected_streamer():
             metadata={"workspace_dir": "/tmp/ws"},
             media=["plot.png"],
             bg_processes={"p1": {"status": "success"}},
+            notified_async_runs={"run-1": "task-1"},
             target=GraphTarget(local_graph=agent, workspace_dir="/tmp/ws"),
         )
         return [event async for event in gateway.stream_events(request)]
@@ -99,6 +101,7 @@ async def test_local_gateway_streams_from_injected_streamer():
         "metadata": {"workspace_dir": "/tmp/ws"},
         "media": ["plot.png"],
         "bg_processes": {"p1": {"status": "success"}},
+        "notified_async_runs": {"run-1": "task-1"},
     }
 
 
@@ -4016,6 +4019,7 @@ async def test_langgraph_server_gateway_marks_a_graded_run():
                 thread_id="abc12345",
                 rubric="- a",
                 bg_processes={"p1": {"status": "success"}},
+                notified_async_runs={"run-1": "task-1"},
             )
         ):
             pass
@@ -4023,6 +4027,7 @@ async def test_langgraph_server_gateway_marks_a_graded_run():
     start = stream.run.starts[0]
     assert start["input"]["rubric"] == "- a"
     assert start["input"]["bg_processes"] == {"p1": {"status": "success"}}
+    assert start["input"]["notified_async_runs"] == {"run-1": "task-1"}
     assert start["config"]["configurable"]["rubric_run"] == {"mode": "input"}
 
 
