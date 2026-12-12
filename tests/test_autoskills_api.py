@@ -1616,17 +1616,34 @@ def test_revert_route_refusals(server, served, secret, quiet_skill_index):
     _decide(server, "paper-review", "approve", secret)
     _draft(served, "focused-validation")
     _decide(server, "focused-validation", "approve", secret)
+    _draft(served, "missing-path")
+    _decide(server, "missing-path", "approve", secret)
+    manifest_path = (
+        autoskill_proposals_dir(paths.MEMORIES_DIR) / "missing-path" / "manifest.json"
+    )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    del manifest["approved_skill_path"]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     skill_md = served.skills_dir / "focused-validation" / "SKILL.md"
     skill_md.write_text(skill_md.read_text(encoding="utf-8") + "Mine.\n", "utf-8")
 
     update = _decide(server, "paper-review", "revert", secret)
     changed = _decide(server, "focused-validation", "revert", secret)
+    missing_path = _decide(server, "missing-path", "revert", secret)
 
     assert update.status_code == 409
     assert update.json() == {"error": "revert_unavailable"}
     assert changed.status_code == 409
     assert changed.json() == {"error": "skill_changed"}
     assert skill_md.is_file()
+    assert missing_path.status_code == 409
+    assert missing_path.json() == {"error": "skill_changed"}
+    drafts = {
+        draft["proposal_id"]: draft
+        for draft in server.get("/api/autoskills/proposals").json()["proposals"]
+    }
+    assert drafts["missing-path"]["status"] == "approved"
+    assert (served.skills_dir / "missing-path" / "SKILL.md").is_file()
 
 
 def test_revert_route_reports_a_failed_removal(server, served, secret, monkeypatch):

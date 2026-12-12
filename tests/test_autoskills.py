@@ -2158,6 +2158,8 @@ def test_revert_refuses_a_twin_folder_in_the_same_tier(tmp_path):
     [
         {"workspace_dir": None},
         {"approved_skill_path": ["not", "a", "path"]},
+        {"approved_skill_path": None},
+        {"approved_skill_path": ""},
     ],
 )
 def test_revert_refuses_a_manifest_it_cannot_check(tmp_path, changes):
@@ -2190,20 +2192,6 @@ def test_revert_refuses_an_installed_path_that_is_a_file(tmp_path):
 
     assert result["error"] == "skill_changed"
     assert installed.is_file()
-
-
-def test_revert_of_an_approval_with_no_recorded_path(tmp_path):
-    memory_dir, _skills_dir, installed = _approved_create_with_script(tmp_path)
-    path = autoskill_proposals_dir(memory_dir) / "focused-validation" / "manifest.json"
-    manifest = json.loads(path.read_text(encoding="utf-8"))
-    del manifest["approved_skill_path"]
-    path.write_text(json.dumps(manifest), encoding="utf-8")
-
-    with patch("EvoScientist.memory.autoskills.proposals._notify_approved_skill"):
-        result = revert_skill_proposal(memory_dir, "focused-validation")
-
-    assert result["reverted"] is True
-    assert (installed / "SKILL.md").is_file()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges")
