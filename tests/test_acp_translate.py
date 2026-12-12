@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from EvoScientist.acp.questions import form_answers
+from EvoScientist.acp.questions import OTHER, form_answers
 from EvoScientist.acp.translate import Translator, diff_hunks, host_path
 
 WORK = Path("/work/project")
@@ -109,12 +109,34 @@ _CHOICE = {"question": "Pick", "type": "multiple_choice", "choices": [{"value": 
         (_CHOICE, {"q1": "A"}, {"answers": ["A"], "status": "answered"}),
         (
             _CHOICE,
-            {"q1": "Other", "q1_other": " mine "},
+            {"q1": OTHER, "q1_other": " mine "},
             {"answers": ["mine"], "status": "answered"},
         ),
-        (_CHOICE, {"q1": "Other"}, {"status": "cancelled"}),
+        (_CHOICE, {"q1": OTHER}, {"status": "cancelled"}),
         ({**_CHOICE, "required": False}, {}, {"answers": [""], "status": "answered"}),
     ],
 )
 def test_form_answers_read_other_and_required(question, content, resume):
     assert form_answers([question], content) == resume
+
+
+def test_diff_hunks_keep_a_missing_final_newline():
+    diff = (
+        "--- /a\n+++ /a\n@@ -1,2 +1,2 @@\n a\n-b\n"
+        "\\ No newline at end of file\n+c\n\\ No newline at end of file\n"
+    )
+    assert [(h.old_text, h.new_text) for h in diff_hunks("/w/a", diff)] == [
+        ("a\nb", "a\nc")
+    ]
+
+
+def test_form_keeps_a_supplied_choice_named_other():
+    question = {
+        "question": "Pick",
+        "type": "multiple_choice",
+        "choices": [{"value": "A"}, {"value": "Other"}],
+    }
+    assert form_answers([question], {"q1": "Other"}) == {
+        "answers": ["Other"],
+        "status": "answered",
+    }

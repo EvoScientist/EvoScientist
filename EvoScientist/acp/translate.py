@@ -125,6 +125,8 @@ def diff_hunks(path: str, diff: str) -> list[FileEditToolCallContent]:
     hunks: list[FileEditToolCallContent] = []
     old: list[str] | None = None
     new: list[str] = []
+    # The sides the last diff line went to.
+    last: tuple[list[str], ...] = ()
     created = False
 
     def flush() -> None:
@@ -148,16 +150,22 @@ def diff_hunks(path: str, diff: str) -> list[FileEditToolCallContent]:
             created = line.startswith("@@ -0,0 ")
             old, new = [], []
             continue
-        if old is None or line.startswith("\\"):
+        if old is None:
+            continue
+        if line.startswith("\\"):
+            # "No newline at end of file": the line before it had none.
+            for side in last:
+                side[-1] = side[-1].removesuffix("\n")
             continue
         body = line[1:]
         if line.startswith("-"):
-            old.append(body)
+            last = (old,)
         elif line.startswith("+"):
-            new.append(body)
+            last = (new,)
         else:
-            old.append(body)
-            new.append(body)
+            last = (old, new)
+        for side in last:
+            side.append(body)
     flush()
     return hunks
 
