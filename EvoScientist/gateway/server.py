@@ -1261,6 +1261,7 @@ class LangGraphServerGateway:
             rubric=request.rubric,
             goal_request=request.goal_request,
             bg_processes=request.bg_processes,
+            notified_async_runs=request.notified_async_runs,
         )
         # Posted directly: ``run.start`` in the SDK sends no multitask
         # strategy, and the server's default queues a new message behind a

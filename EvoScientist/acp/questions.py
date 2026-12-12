@@ -7,7 +7,8 @@ from typing import Any
 
 from acp.schema import ElicitationSchema, ElicitationStringPropertySchema
 
-OTHER = "Other"
+# The free-text choice; worded so no supplied choice can be it.
+OTHER = "Other (type below)"
 CANCELLED: dict[str, Any] = {"status": "cancelled"}
 
 
@@ -47,7 +48,7 @@ def form_schema(questions: list[Mapping[str, Any]]) -> ElicitationSchema:
             )
             properties[_other_key(i)] = ElicitationStringPropertySchema(
                 type="string",
-                title=f'Your answer, if you picked "{OTHER}"',
+                title="Your answer, if you picked Other",
             )
         else:
             properties[_key(i)] = ElicitationStringPropertySchema(

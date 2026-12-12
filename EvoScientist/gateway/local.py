@@ -174,6 +174,7 @@ class LocalGraphGateway:
             rubric=request.rubric,
             goal_request=request.goal_request,
             bg_processes=request.bg_processes,
+            notified_async_runs=request.notified_async_runs,
         )
         try:
             async for event in inner:
