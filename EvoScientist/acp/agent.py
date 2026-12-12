@@ -170,7 +170,9 @@ class EvoScientistAgent:
         if self._server is None:
             self.start_server()
         try:
-            result = await self._server
+            # Shielded: a cancelled ``session/new`` must not cancel the start
+            # every session shares.
+            result = await asyncio.shield(self._server)
         except Exception as exc:
             self._server = None  # the next session tries again
             raise RequestError(
@@ -391,12 +393,13 @@ class EvoScientistAgent:
             await self._stop(session)
             return PromptResponse(stop_reason="cancelled")
         finally:
-            session.turn = None
-            if session.translator is not None:
+            # The turn stays taken until its last update is sent.
+            translator, session.translator = session.translator, None
+            if translator is not None:
                 with contextlib.suppress(ConnectionError):
-                    for update in session.translator.close_open_calls():
+                    for update in translator.close_open_calls():
                         await self._send(session_id, update)
-                session.translator = None
+            session.turn = None
 
     async def _stop(self, session: _Session) -> None:
         from ..backends import close_stopped_pause, stop_thread_runs
