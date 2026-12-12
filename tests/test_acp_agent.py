@@ -26,6 +26,7 @@ from acp.schema import (
 )
 
 from EvoScientist.acp.agent import EvoScientistAgent
+from EvoScientist.acp.questions import OTHER
 from EvoScientist.backends import HITL_SUPPRESSED_KEY, REJECT_WAIT_SECONDS
 from EvoScientist.config.settings import EvoScientistConfig
 from EvoScientist.paths import Workspace
@@ -390,7 +391,7 @@ _FORM_QUESTION = {
     ("answer", "resume"),
     [
         (
-            {"q1": "Ada", "q2": "Other", "q2_other": "C"},
+            {"q1": "Ada", "q2": OTHER, "q2_other": "C"},
             {"answers": ["Ada", "C"], "status": "answered"},
         ),
         (None, {"status": "cancelled"}),
@@ -412,7 +413,7 @@ async def test_questions_in_a_form_resume_the_agent(
     assert response.stop_reason == "end_turn"
     form = editor.forms[0]
     assert form.tool_call_id == "ask-1"
-    assert form.requested_schema.properties["q2"].enum == ["A", "B", "Other"]
+    assert form.requested_schema.properties["q2"].enum == ["A", "B", OTHER]
     assert form.requested_schema.required == ["q1", "q2"]
     assert gateway.requests[1].message.resume == {"q-1": resume}
 
@@ -1182,3 +1183,35 @@ async def test_sign_in_restarts_an_out_of_date_server_only_when_idle(
 
     assert len(starts) == (2 if idle else 1)
     assert (CONFIG_DRIFT_MESSAGE in editor.messages()) is not idle
+
+
+async def test_cancelled_session_new_does_not_cancel_the_server_start(
+    monkeypatch, tmp_path, config
+):
+    """The start is shared: one editor request giving up must not end it."""
+    import threading
+
+    release = threading.Event()
+
+    def serve(_config, _folder):
+        release.wait(5)
+        return SimpleNamespace(served=True, error=None, drift=False)
+
+    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
+    gateway = FakeGraphGateway()
+    monkeypatch.setattr(
+        "EvoScientist.gateway.runtime.create_runtime_gateways",
+        lambda **_kw: SimpleNamespace(graph_gateway=gateway),
+    )
+    agent = EvoScientistAgent(config)
+    agent.on_connect(FakeEditor())
+
+    first = asyncio.create_task(agent.new_session(cwd=str(tmp_path)))
+    await asyncio.sleep(0.05)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    release.set()
+    response = await asyncio.wait_for(agent.new_session(cwd=str(tmp_path)), 5)
+
+    assert response.session_id
