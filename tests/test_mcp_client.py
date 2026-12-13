@@ -2348,8 +2348,12 @@ class TestLoadedTools:
         with contextlib.suppress(psutil.NoSuchProcess):
             psutil.Process(pid).wait(timeout=5)
 
-    async def test_http_result_over_one_mib(self):
+    async def test_http_result_over_one_mib(self, monkeypatch):
         from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        # No system proxy (registry, macOS settings) for the local server: a
+        # non-empty proxy environment keeps urllib from reading them.
+        monkeypatch.setenv("no_proxy", "*")
 
         size = 1024 * 1024 + 1
 
@@ -2429,7 +2433,7 @@ class TestLoadedTools:
         result = subprocess.run(
             [sys.executable, "-c", script, json.dumps(old_server)],
             cwd=tmp_path,
-            env={**env, "PYTHONPATH": root},
+            env={**env, "PYTHONPATH": root, "EVOSCIENTIST_SERVER_PROCESS": "1"},
             capture_output=True,
             text=True,
             timeout=50,
