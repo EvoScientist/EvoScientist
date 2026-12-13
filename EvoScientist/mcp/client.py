@@ -14,6 +14,7 @@ import re
 import shutil
 import sys
 from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -32,38 +33,84 @@ logger = logging.getLogger(__name__)
 # One FastMCP client per server: a server that fails to start leaves the others
 # working, tool names stay the server's own, and ``fastmcp-slim``'s client is
 # enough (a multi-server config needs FastMCP's server half). Each tool call
-# opens its own connection (``keep_alive=False``), as before, so no session is
-# tied to the event loop that discovered the tools.
+# opens its own connection (``_server_tool``).
 
 
-def _quiet_import_langchain_mcp() -> Any:
-    """``langchain.mcp.as_langchain_tool``, imported without its beta warning,
-    with FastMCP's log handlers handed back to the application's logging."""
-    import warnings
+@cache
+def _quiet_import_langchain_mcp() -> None:
+    """Import ``langchain.mcp`` without its beta warning, its log handlers and
+    the settings FastMCP would read from the current folder.
 
-    from langchain_core._api import LangChainBetaWarning
+    Reads files: call it off the event loop, which refuses that in the server.
+    """
+    from langchain_core._api import suppress_langchain_beta_warning
 
+    no_env_file = "FASTMCP_ENV_FILE" not in os.environ
+    if no_env_file:
+        os.environ["FASTMCP_ENV_FILE"] = os.devnull
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", LangChainBetaWarning)
-            from langchain.mcp import as_langchain_tool
+        # The SDK imports jsonschema only to check a first tool result.
+        import jsonschema  # noqa: F401
+
+        with suppress_langchain_beta_warning():
+            import langchain.mcp  # noqa: F401
     except ImportError as exc:
-        missing = (
-            "fastmcp-slim[client]"
-            if exc.name and "fastmcp" in exc.name
-            else "langchain>=1.6"
-        )
         raise ImportError(
-            f"MCP servers are configured but {missing} is not installed. "
-            f"Reinstall EvoScientist (EvoSci update), or: pip install '{missing}'"
-        ) from None
+            f"MCP servers are configured but the MCP client cannot be imported "
+            f"({exc}). Reinstall EvoScientist, or: "
+            f"pip install 'langchain>=1.6' 'fastmcp-slim[client]'"
+        ) from exc
+    finally:
+        if no_env_file:
+            os.environ.pop("FASTMCP_ENV_FILE", None)
     fastmcp_logger = logging.getLogger("fastmcp")
     fastmcp_logger.handlers.clear()
     fastmcp_logger.propagate = True
     # As quiet as MCP was before: a server's info-level log notifications
     # stay out of the application's logs.
     fastmcp_logger.setLevel(logging.WARNING)
-    return as_langchain_tool
+    _stop_stdio_servers_with_the_loop()
+
+
+def _stop_stdio_servers_with_the_loop() -> None:
+    """Stop the stdio servers that still run when their event loop closes.
+
+    The SDK shields a server's shutdown from its own cancel scopes only. A
+    closing loop cancels the tasks themselves, and the server would live on, or
+    hold up the exit until it is done.
+    """
+    from mcp.client import stdio
+
+    create = getattr(stdio, "_create_platform_compatible_process", None)
+    kill = getattr(stdio, "_terminate_process_tree", None)
+    stop = getattr(stdio, "_stop_server_process", None)
+    if create is None or kill is None or stop is None:
+        logger.debug("MCP SDK layout changed: stdio servers may outlive their loop")
+        return
+
+    guards: set[asyncio.Task] = set()
+
+    async def guard(process: Any, connection: asyncio.Task) -> None:
+        try:
+            await asyncio.wait([connection])
+        finally:
+            # Private SDK helpers: a later SDK may change them, and this runs
+            # as a background task nobody awaits.
+            try:
+                if process.returncode is None:
+                    await kill(process)
+                await stop(process)  # closes its pipes, which a child may still hold
+            except Exception:
+                logger.debug("Could not stop an MCP stdio server", exc_info=True)
+
+    async def create_guarded(*args: Any, **kwargs: Any) -> Any:
+        process = await create(*args, **kwargs)
+        task = asyncio.create_task(guard(process, asyncio.current_task()))
+        guards.add(task)
+        task.add_done_callback(guards.discard)
+        return process
+
+    stdio._create_platform_compatible_process = create_guarded
 
 
 def _stdio_errlog_is_usable(errlog: object) -> bool:
@@ -91,24 +138,18 @@ def _stdio_errlog_is_usable(errlog: object) -> bool:
     return True
 
 
-_DEVNULL: Any = None
-
-
 def _stdio_log_file() -> Any:
     """Where a stdio server's stderr goes: the console, or nowhere.
 
     Under the Textual TUI (and in GUI hosts) ``sys.stderr`` has no file
     descriptor, and a child started with it fails with ``[Errno 9]``.
     ``sys.__stderr__`` is the process's original console handle, which Textual
-    leaves alone; without one, a ``devnull`` handle opened once per process.
+    leaves alone; without one, ``devnull``.
     """
-    global _DEVNULL
     dunder = getattr(sys, "__stderr__", None)
     if dunder is not None and _stdio_errlog_is_usable(dunder):
         return dunder
-    if _DEVNULL is None:
-        _DEVNULL = open(os.devnull, "w", encoding="utf-8", errors="replace")
-    return _DEVNULL
+    return Path(os.devnull)
 
 
 def _fastmcp_client(connection: dict[str, Any]) -> Any:
@@ -119,6 +160,13 @@ def _fastmcp_client(connection: dict[str, Any]) -> Any:
         StdioTransport,
         StreamableHttpTransport,
     )
+
+    class ServerClient(Client):
+        async def list_tools_mcp(self, **kwargs: Any) -> Any:
+            page = await super().list_tools_mcp(**kwargs)
+            # Some servers end the list with an empty cursor.
+            page.next_cursor = page.next_cursor or None
+            return page
 
     transport = connection["transport"]
     if transport == "stdio":
@@ -133,13 +181,45 @@ def _fastmcp_client(connection: dict[str, Any]) -> Any:
     elif transport == "sse":
         target = SSETransport(connection["url"], headers=connection.get("headers"))
     else:
+        # No size limit on a result: the default refuses events over 1 MiB.
         target = StreamableHttpTransport(
-            connection["url"], headers=connection.get("headers")
+            connection["url"],
+            headers=connection.get("headers"),
+            max_sse_event_size=None,
         )
     # No time limit on a call: a tool may legitimately run long, as before.
     # No elicitation handler: the client does not offer elicitation, so a
     # server does not ask the user for input, as before.
-    return Client(target, timeout=None)
+    # ``legacy`` starts with ``initialize``, as before: ``auto`` first sends a
+    # probe that older servers log, leave unanswered or exit on.
+    return ServerClient(target, timeout=None, mode="legacy")
+
+
+async def _server_tool(mcp_tool: Any, client: Any, connection: dict[str, Any]) -> Any:
+    """The LangChain tool for *mcp_tool*, with its own connection for each call.
+
+    Overlapping calls on one FastMCP client share its session, and so a stdio
+    server's process and the event loop of the first call.
+    """
+    from langchain.mcp import as_langchain_tool
+    from mcp import MCPError
+
+    tool = await as_langchain_tool(mcp_tool, client)
+    describe_error = tool.handle_tool_error
+
+    async def call(**arguments: Any) -> Any:
+        own = await as_langchain_tool(mcp_tool, _fastmcp_client(connection))
+        return await own.coroutine(**arguments)
+
+    def with_server_message(error: Any) -> Any:
+        content = describe_error(error)
+        if isinstance(error.__cause__, MCPError):
+            content[0]["text"] += f" {error.__cause__.message[:1000]}"
+        return content
+
+    tool.coroutine = call
+    tool.handle_tool_error = with_server_message
+    return tool
 
 
 async def _list_server_tools(name: str, connection: dict[str, Any]) -> list:
@@ -149,12 +229,11 @@ async def _list_server_tools(name: str, connection: dict[str, Any]) -> list:
     keeps the connection in its own task, which a cancelled call does not stop,
     so a stdio server would otherwise keep running.
     """
-    as_langchain_tool = _quiet_import_langchain_mcp()
     client = _fastmcp_client(connection)
     try:
         async with client:
             return [
-                await as_langchain_tool(tool, client)
+                await _server_tool(tool, client, connection)
                 for tool in await client.list_tools()
             ]
     except BaseException:
@@ -1094,9 +1173,9 @@ async def _load_tools(
             the CLI/TUI, or use the server health budget in ``langgraph dev``.
 
     Raises:
-        ImportError: if FastMCP's client is not installed.
+        ImportError: if the MCP client cannot be imported.
     """
-    _quiet_import_langchain_mcp()
+    await asyncio.to_thread(_quiet_import_langchain_mcp)
 
     # May download Node (in the CLI process only); off the event loop so the
     # running session stays responsive.

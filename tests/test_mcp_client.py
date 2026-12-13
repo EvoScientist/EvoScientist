@@ -1,12 +1,14 @@
 """Tests for EvoScientist.mcp module."""
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
 import sys
 import textwrap
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -757,18 +759,10 @@ class TestStdioLogFile:
             pytest.skip("no console stderr in this host")
         assert mcp_client._stdio_log_file() is sys.__stderr__
 
-    def test_log_file_without_console_is_one_devnull_handle(self, monkeypatch):
-        """Under a GUI host even ``sys.__stderr__`` has no fd: the server's
-        stderr goes to a devnull handle, opened once rather than per spawn."""
+    def test_log_file_without_console_is_devnull(self, monkeypatch):
+        """Under a GUI host even ``sys.__stderr__`` has no fd."""
         monkeypatch.setattr(sys, "__stderr__", _FakeTextualStderr())
-        monkeypatch.setattr(mcp_client, "_DEVNULL", None)
-
-        first = mcp_client._stdio_log_file()
-        try:
-            assert mcp_client._stdio_errlog_is_usable(first)
-            assert mcp_client._stdio_log_file() is first
-        finally:
-            first.close()
+        assert mcp_client._stdio_log_file() == Path(os.devnull)
 
     def test_stdio_client_gets_the_log_file_cwd_and_no_keep_alive(self, tmp_path):
         client = mcp_client._fastmcp_client(
@@ -776,14 +770,33 @@ class TestStdioLogFile:
                 "transport": "stdio",
                 "command": sys.executable,
                 "args": ["-V"],
+                "env": {"KEY": "value"},
                 "cwd": str(tmp_path),
             }
         )
 
         transport = client.transport
-        assert transport.log_file is mcp_client._stdio_log_file()
+        assert transport.log_file == mcp_client._stdio_log_file()
         assert transport.keep_alive is False
+        assert transport.env == {"KEY": "value"}
         assert transport.cwd == str(tmp_path)
+
+    @pytest.mark.parametrize(
+        ("transport", "kind"),
+        [
+            ("http", "StreamableHttpTransport"),
+            ("streamable_http", "StreamableHttpTransport"),
+            ("sse", "SSETransport"),
+        ],
+    )
+    def test_url_client_keeps_its_transport_and_headers(self, transport, kind):
+        headers = {"Authorization": "Bearer token"}
+        connection = {"url": "http://localhost:1/mcp", "headers": headers}
+        target = mcp_client._fastmcp_client(
+            {"transport": transport, **connection}
+        ).transport
+        assert type(target).__name__ == kind
+        assert {"url": target.url, "headers": target.headers} == connection
 
 
 # ---- cut-off stdio discovery ----
@@ -2213,3 +2226,213 @@ class TestFastMCPClient:
                 await mcp_client._list_server_tools("s", {"transport": "http"})
 
         assert closed.is_set()
+
+
+# An SDK 1 era server: it exits unless ``initialize`` comes first, and ends its
+# tool list, here of two pages, with an empty cursor.
+_OLD_SERVER = textwrap.dedent(
+    """
+    import json, os, signal, sys, time
+
+    def send(mid, **body):
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, **body}), flush=True)
+
+    def mark(step):
+        with open(os.path.join(sys.argv[1], step), "w") as f:
+            f.write(str(os.getpid()))
+
+    started = False
+    for line in sys.stdin:
+        msg = json.loads(line)
+        method, mid, params = msg["method"], msg.get("id"), msg.get("params") or {}
+        if method == "initialize":
+            started = True
+            send(mid, result={
+                "protocolVersion": params["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "old", "version": "0"}})
+        elif not started:
+            sys.exit(1)
+        elif method == "tools/list":
+            if not params.get("cursor"):
+                send(mid, result={"nextCursor": "2", "tools": [
+                    {"name": "pid", "inputSchema": {"type": "object"},
+                     "outputSchema": {"type": "object"}},
+                    {"name": "refuse", "inputSchema": {"type": "object"}}]})
+            else:
+                send(mid, result={"nextCursor": "", "tools": [
+                    {"name": "work", "inputSchema": {"type": "object"}}]})
+        elif method == "tools/call" and params["name"] == "refuse":
+            send(mid, error={"code": -32602, "message": "query is too short"})
+        elif method == "tools/call" and params["name"] == "work":
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            mark("called")
+            sys.stdin.read()
+            os.close(1)
+            mark("stopping")
+            time.sleep(30)
+        elif method == "tools/call":
+            send(mid, result={
+                "content": [{"type": "text", "text": str(os.getpid())}],
+                "structuredContent": {"pid": os.getpid()}})
+    """
+)
+
+
+@pytest.fixture
+def old_server(tmp_path):
+    script = tmp_path / "old_server.py"
+    script.write_text(_OLD_SERVER)
+    return {
+        "old": {
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": [str(script), str(tmp_path)],
+        }
+    }
+
+
+async def _call(tool):
+    """*tool*'s ToolMessage, as the agent's tool node gets it."""
+    return await tool.ainvoke(
+        {"type": "tool_call", "id": "1", "name": tool.name, "args": {}}
+    )
+
+
+def _text(message) -> str:
+    return "\n".join(block["text"] for block in message.content)
+
+
+class TestLoadedTools:
+    """The tools a server's discovery returns, called for real."""
+
+    async def test_server_that_wants_initialize_first_loads(self, old_server):
+        tools = (await mcp_client.aload_mcp_tools(old_server))["main"]
+        assert [tool.name for tool in tools] == ["pid", "refuse", "work"]
+
+    async def test_overlapping_calls_do_not_share_a_server(self, old_server):
+        pid_tool, *_ = (await mcp_client.aload_mcp_tools(old_server))["main"]
+        one, two = await asyncio.gather(_call(pid_tool), _call(pid_tool))
+        assert one.status == two.status == "success"
+        assert _text(one) != _text(two)
+
+    async def test_agent_reads_why_the_server_refused_a_call(self, old_server):
+        _, refuse, _ = (await mcp_client.aload_mcp_tools(old_server))["main"]
+        message = await _call(refuse)
+        assert message.status == "error"
+        assert _text(message).endswith("-32602. query is too short")
+
+    def test_exit_after_a_cancelled_call_stops_the_server(self, old_server, tmp_path):
+        """``asyncio.run`` cancels the shutdown that the cancelled call began."""
+        import psutil
+
+        *_, work = mcp_client.load_mcp_tools(old_server)["main"]
+
+        async def cancel_and_exit():
+            call = asyncio.create_task(_call(work))
+
+            async def server_is(step):
+                file = tmp_path / step
+                while not file.exists() or not file.read_text():
+                    assert not call.done()
+                    await asyncio.sleep(0.02)
+                return int(file.read_text())
+
+            await server_is("called")
+            call.cancel()
+            return await server_is("stopping")
+
+        started = time.monotonic()
+        pid = asyncio.run(cancel_and_exit())
+        assert time.monotonic() - started < 15
+        with contextlib.suppress(psutil.NoSuchProcess):
+            psutil.Process(pid).wait(timeout=5)
+
+    async def test_http_result_over_one_mib(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        size = 1024 * 1024 + 1
+
+        class Server(BaseHTTPRequestHandler):
+            def do_POST(self):
+                import json
+
+                length = int(self.headers["Content-Length"])
+                request = json.loads(self.rfile.read(length))
+                result = {
+                    "initialize": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "big", "version": "0"},
+                    },
+                    "tools/list": {
+                        "tools": [{"name": "big", "inputSchema": {"type": "object"}}]
+                    },
+                    "tools/call": {"content": [{"type": "text", "text": "x" * size}]},
+                }.get(request["method"])
+                if result is None:
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                reply = {"jsonrpc": "2.0", "id": request["id"], "result": result}
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(f"data: {json.dumps(reply)}\n\n".encode())
+
+            def do_GET(self):
+                self.send_error(405)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Server)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/mcp"
+            config = {"big": {"transport": "http", "url": url}}
+            (tool,) = (await mcp_client.aload_mcp_tools(config))["main"]
+            message = await _call(tool)
+        finally:
+            await asyncio.to_thread(server.shutdown)
+            server.server_close()
+            thread.join()
+        assert message.status == "success"
+        assert len(_text(message)) == size
+
+    def test_first_load_and_call_in_a_server_process(self, old_server, tmp_path):
+        """A fresh process, as the SDK's and FastMCP's imports happen once: the
+        background server refuses file reads on the event loop, and the
+        folder's ``.env`` is the user's, not FastMCP's."""
+        import json
+        import subprocess
+
+        (tmp_path / ".env").write_text("FASTMCP_LOG_LEVEL=verbose\n")
+        script = textwrap.dedent(
+            """
+            import asyncio, json, os, sys
+            from langgraph_runtime_inmem.queue import _enable_blockbuster
+            from EvoScientist.mcp.client import load_mcp_tools
+
+            _enable_blockbuster()
+            pid_tool, *_ = load_mcp_tools(json.loads(sys.argv[1]))["main"]
+            call = {"type": "tool_call", "id": "1", "name": "pid", "args": {}}
+            print(asyncio.run(pid_tool.ainvoke(call)).status)
+            print("FASTMCP_ENV_FILE" in os.environ)
+            """
+        )
+        root = str(Path(mcp_client.__file__).parents[2])
+        env = {
+            k: v for k, v in os.environ.items() if not k.upper().startswith("FASTMCP_")
+        }
+        result = subprocess.run(
+            [sys.executable, "-c", script, json.dumps(old_server)],
+            cwd=tmp_path,
+            env={**env, "PYTHONPATH": root},
+            capture_output=True,
+            text=True,
+            timeout=50,
+        )
+        assert result.returncode == 0, result.stderr[-2000:]
+        assert result.stdout.split() == ["success", "False"]

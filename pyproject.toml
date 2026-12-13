@@ -50,8 +50,8 @@ dependencies = [
     "markdownify>=1.2",
     "tzlocal>=5.0",
     # The client half of FastMCP: what langchain.mcp imports. One client per
-    # server (slim refuses a multi-server config); match langchain's `mcp`
-    # extra floor when bumping langchain.
+    # server (slim refuses a multi-server config); keep it at or above the
+    # floor of langchain's `mcp` extra.
     "fastmcp-slim[client]>=4.2.9",
     # <8.2.7: 8.2.7 Kitty "report-all-keys" breaks CJK input on iTerm2
     "textual>=8.0,<8.2.7",
