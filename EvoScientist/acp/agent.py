@@ -177,6 +177,8 @@ class EvoScientistAgent:
         self._forms = False
         # What the server start found that the user should know.
         self._server_notices: list[str] = []
+        # The start result whose drift was noted: later passes reuse it.
+        self._noted_start: Any = None
 
     def on_connect(self, conn: Client) -> None:
         self._conn = conn
@@ -209,7 +211,9 @@ class EvoScientistAgent:
             raise RequestError(
                 _INTERNAL, f"The EvoScientist server could not start: {exc}"
             ) from exc
-        self._note_drift(result)
+        if result is not self._noted_start:
+            self._noted_start = result
+            self._note_drift(result)
         if not result.served:
             self._server = None
             raise RequestError(
@@ -236,15 +240,25 @@ class EvoScientistAgent:
 
     def _note_drift(self, result: Any) -> None:
         """A server found running older settings is mentioned once to every
-        session, open or new."""
+        session, open or new; one found current again withdraws it."""
         from ..langgraph_dev.manager import CONFIG_DRIFT_MESSAGE
 
-        if not result.drift or CONFIG_DRIFT_MESSAGE in self._server_notices:
-            return
-        self._server_notices.append(CONFIG_DRIFT_MESSAGE)
+        known = CONFIG_DRIFT_MESSAGE in self._server_notices
+        if result.drift and not known:
+            self._server_notices.append(CONFIG_DRIFT_MESSAGE)
+            for session in self._sessions.values():
+                if CONFIG_DRIFT_MESSAGE not in session.notices:
+                    session.notices.append(CONFIG_DRIFT_MESSAGE)
+        elif not result.drift and known and result.served:
+            self._forget_drift()
+
+    def _forget_drift(self) -> None:
+        from ..langgraph_dev.manager import CONFIG_DRIFT_MESSAGE
+
+        self._server_notices.remove(CONFIG_DRIFT_MESSAGE)
         for session in self._sessions.values():
-            if CONFIG_DRIFT_MESSAGE not in session.notices:
-                session.notices.append(CONFIG_DRIFT_MESSAGE)
+            if CONFIG_DRIFT_MESSAGE in session.notices:
+                session.notices.remove(CONFIG_DRIFT_MESSAGE)
 
     def _session(self, session_id: str) -> _Session:
         session = self._sessions.get(session_id)
@@ -341,10 +355,7 @@ class EvoScientistAgent:
             return
         if not await asyncio.to_thread(_stop_idle_server):
             return
-        self._server_notices.remove(CONFIG_DRIFT_MESSAGE)
-        for session in self._sessions.values():
-            if CONFIG_DRIFT_MESSAGE in session.notices:
-                session.notices.remove(CONFIG_DRIFT_MESSAGE)
+        self._forget_drift()
         self._server = self._gateway = None
         self._gateway_url = ""
         self.start_server()

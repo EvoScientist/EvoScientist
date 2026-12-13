@@ -1289,16 +1289,22 @@ async def test_sign_in_restarts_an_out_of_date_server_only_when_idle(
     )
     monkeypatch.setattr(agent_mod, "current_config", lambda: configured)
     starts: list[bool] = []
+    # The server another run left runs old settings until it is restarted.
+    restarted: list[bool] = []
 
     def serve(_config, folder):
-        # The first start finds the server another run left with old settings.
-        drift = folder is None and not starts
+        drift = not restarted
         if folder is None:
             starts.append(drift)
         return SimpleNamespace(served=True, error=None, drift=drift)
 
+    def stop_idle_server():
+        if idle:
+            restarted.append(True)
+        return idle
+
     monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
-    monkeypatch.setattr(agent_mod, "_stop_idle_server", lambda: idle)
+    monkeypatch.setattr(agent_mod, "_stop_idle_server", stop_idle_server)
     gateway = FakeGraphGateway(stream=scripted_stream([[DONE]]))
     monkeypatch.setattr(
         "EvoScientist.gateway.runtime.create_runtime_gateways",
@@ -1577,3 +1583,39 @@ async def test_drift_found_while_busy_reaches_open_sessions_once(
     await agent.prompt(session_id=sid, prompt=_text("again"))
 
     assert editor.messages().count(CONFIG_DRIFT_MESSAGE) == 1
+
+
+async def test_drift_notice_goes_once_the_server_is_current(
+    monkeypatch, tmp_path, config
+):
+    """The user stops an out-of-date server by hand; the next prompt starts a
+    current one, and no session is told to restart it any more."""
+    from EvoScientist.langgraph_dev.manager import CONFIG_DRIFT_MESSAGE
+
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[DONE]] * 3), generated_thread_ids=["s-1", "s-2"]
+    )
+    editor = FakeEditor()
+    agent = await _agent(monkeypatch, config, gateway, editor)
+    current: list[bool] = []
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.serve_project",
+        lambda _config, _folder: SimpleNamespace(
+            served=True, error=None, drift=not current
+        ),
+    )
+    agent.start_server()
+    first = (await agent.new_session(cwd=str(tmp_path))).session_id
+    # Stopped by hand: the next prompt finds it gone and starts a current one.
+    current.append(True)
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.ask", lambda _url: "refused"
+    )
+    await agent.prompt(session_id=first, prompt=_text("hi"))
+    second = (await agent.new_session(cwd=str(tmp_path))).session_id
+    await agent.prompt(session_id=second, prompt=_text("hi"))
+    # The current server answers: nothing compares it again.
+    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.ask", lambda _url: "own")
+    await agent.prompt(session_id=first, prompt=_text("again"))
+
+    assert CONFIG_DRIFT_MESSAGE not in editor.messages()
