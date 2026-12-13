@@ -649,6 +649,11 @@ class EvoScientistAgent:
         # A busy server answers late; only a stopped one refuses.
         if await asyncio.to_thread(ask, configured_langgraph_dev_url()) == "refused":
             await self._register(folder)
+            # The new server has no session's editor MCP servers yet.
+            url = configured_langgraph_dev_url()
+            for session in self._sessions.values():
+                if session.mcp is not None:
+                    session.mcp.reattach(url)
 
     async def _register(self, folder: Path) -> None:
         """Register *folder* with the server, which makes its assistant."""

@@ -1511,7 +1511,11 @@ class _FakeMCP:
         self.attached = asyncio.Event()
         self.attached.set()
         self.closed = False
+        self.reattached: list[str] = []
         _FakeMCP.made.append(self)
+
+    def reattach(self, url):
+        self.reattached.append(url)
 
     def failures(self):
         return [
@@ -1590,6 +1594,62 @@ def test_editor_url_servers_become_loader_entries(server, expected):
     from EvoScientist.acp.mcp import editor_servers
 
     assert editor_servers([server]) == [expected]
+
+
+async def test_server_started_again_gets_the_editor_mcp_servers_at_once(
+    monkeypatch, tmp_path, config
+):
+    """A prompt that finds the server stopped starts it, perhaps at another
+    address, and the session attaches its editor servers there before the run."""
+    from acp.schema import McpServerStdio
+
+    monkeypatch.setattr("EvoScientist.acp.mcp.SessionMCP", _FakeMCP)
+    _FakeMCP.made = []
+    address = ["http://old"]
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.sdk.configured_langgraph_dev_url",
+        lambda: address[0],
+    )
+    gateway = FakeGraphGateway(stream=scripted_stream([[DONE]]))
+    server = McpServerStdio(name="good", command="node", args=[], env=[])
+    agent, sid = await _session(
+        monkeypatch, tmp_path, config, gateway, FakeEditor(), mcp_servers=[server]
+    )
+
+    def serve_project(_config, _folder):
+        address[0] = "http://new"
+        return SimpleNamespace(served=True, error=None, drift=False)
+
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.ask", lambda _url: "refused"
+    )
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.serve_project", serve_project
+    )
+    await agent.prompt(session_id=sid, prompt=_text("hi"))
+
+    assert _FakeMCP.made[0].reattached == ["http://new"]
+
+
+async def test_reattach_holds_at_the_new_address_at_once(monkeypatch):
+    import EvoScientist.acp.mcp as acp_mcp
+
+    asked: list[str] = []
+
+    def refuse(url):
+        asked.append(url)
+        raise RuntimeError("not there")
+
+    monkeypatch.setattr(acp_mcp, "_secret_headers", refuse)
+    held = acp_mcp.SessionMCP("http://127.0.0.1:1", "t-1", [], "/w")
+    try:
+        await asyncio.wait_for(held.attached.wait(), 5)
+        held.reattach("http://127.0.0.1:2/")
+        assert not held.attached.is_set()  # a prompt waits for the new attach
+        await asyncio.wait_for(held.attached.wait(), 5)
+        assert asked == ["http://127.0.0.1:1", "http://127.0.0.1:2"]
+    finally:
+        held.stop()
 
 
 async def test_attaching_that_keeps_failing_is_reported(monkeypatch):

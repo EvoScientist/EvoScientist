@@ -142,6 +142,16 @@ class SessionMCP:
         """Stop holding; the server closes the set after its grace period."""
         self._task.cancel()
 
+    def reattach(self, url: str) -> None:
+        """Attach again now: the server restarted, perhaps at another address,
+        and has no set for this thread. A prompt waits on ``attached``."""
+        self._task.cancel()
+        self.url = url.rstrip("/")
+        self._boot = None
+        self.statuses = {}
+        self.attached.clear()
+        self._task = asyncio.create_task(self._hold(), name=f"acp-mcp-{self.thread_id}")
+
     async def close(self) -> None:
         """Close the set now (``session/close``)."""
         import httpx
