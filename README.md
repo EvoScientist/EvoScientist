@@ -321,6 +321,7 @@ Browse the full documentation index in **[docs/README.md](docs/README.md)**:
 - **[Subscription Sign-In](docs/recipes/subscription-oauth.md)** — Claude Pro/Max (`ccproxy`) and ChatGPT Plus/Pro without API keys
 - **[Goals (`/goal`)](docs/guides/goal.md)** & **[Rubrics (`--rubric` / `/rubric`)](docs/guides/rubric.md)** — Self-checking acceptance criteria
 - **[Model Retries](docs/guides/model-retry.md)** — Transient failure budgets and fallback chains
+- **[Editors (ACP)](docs/guides/acp.md)** — EvoScientist inside Zed and other editors that embed agents
 - **[`stream-json` Protocol](docs/guides/stream-json.md)** — Headless JSONL integration for SDKs and scripts
 - **[24/7 macOS Deployment](docs/recipes/deployment-macos-24h.md)** & **[Literature Survey Example](docs/examples/survey-literature/README.md)**
 - **[Security Policy](SECURITY.md)** — Trust model and vulnerability reporting

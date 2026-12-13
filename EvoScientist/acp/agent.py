@@ -9,10 +9,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from acp import (
     PROTOCOL_VERSION,
@@ -46,6 +47,7 @@ from acp.schema import (
 )
 
 from .options import (
+    MODE_ASK,
     MODE_AUTO,
     MODE_IDS,
     config_options,
@@ -56,6 +58,9 @@ from .options import (
     provider_ready,
 )
 from .translate import Translator, agent_message, tool_kind, tool_title
+
+if TYPE_CHECKING:
+    from ..backends import ParkedCloseReason
 
 logger = logging.getLogger(__name__)
 
@@ -72,12 +77,14 @@ _CLOSE_WAIT_SECONDS = 10.0
 _ALLOW = "allow"
 _ALLOW_SESSION = "allow-session"
 _REJECT = "reject"
-# Tools the config rules always ask about; no grant covers them.
-_ALWAYS_ASK = frozenset({"delete", "schedule_task"})
 
 _MCP_GAP = (
     "EvoScientist does not connect the editor's MCP servers yet; this session "
     "uses the MCP servers in EvoScientist's own mcp.yaml."
+)
+_ASK_LATER = (
+    "Ask applies from your next prompt: this turn started in Auto-approve and "
+    "keeps running without asking. Stop it to be asked now."
 )
 
 
@@ -93,12 +100,12 @@ class _Session:
     dirs: Any
     mode: str
     model: tuple[str, str]
-    context_size: int | None
-    settings: Any
+    models: list[tuple[str, str]]
     mcp_notice: bool = False
     grants: set[str] = field(default_factory=set)
     turn: asyncio.Task | None = None
     cancelled: bool = False
+    unasked: bool = False
     # What the turn waits on, which decides how a cancel stops it.
     phase: str = "run"
     translator: Translator | None = None
@@ -106,28 +113,33 @@ class _Session:
     closing: bool = False
 
 
-def _tool_path(uri: str, work_dir: Path) -> str:
-    """A file URI inside the session's folder as the path file tools use;
-    any other URI as it is."""
-    from urllib.parse import urlparse
-    from urllib.request import url2pathname
+def _tool_path(uri: str, work_dir: Path, *, dangerous: bool) -> str:
+    """A file URI as the path file tools use, with the lines it points at;
+    a URI they do not reach as it is."""
+    from urllib.parse import unquote, urlparse
 
-    from ..paths import normalize_path
+    from ..paths import file_tool_path, host_file_tool_path, normalize_path
 
     parsed = urlparse(uri)
-    if parsed.scheme != "file":
-        return uri
-    # A host other than this machine is a UNC share (file://server/share/...).
+    # A host other than this machine is a UNC share (file://server/share/...),
+    # which only Windows opens as a path.
     host = parsed.netloc if parsed.netloc not in ("", "localhost") else ""
-    path = normalize_path(
-        url2pathname(f"//{host}{parsed.path}" if host else parsed.path)
-    )
-    if not path.is_relative_to(work_dir):
+    if parsed.scheme != "file" or (host and os.name != "nt"):
         return uri
-    return "/" + path.relative_to(work_dir).as_posix()
+    location = unquote(parsed.path)
+    path = normalize_path(
+        host_file_tool_path(f"//{host}{location}" if host else location)
+    )
+    if dangerous:
+        tool_path = file_tool_path(path)
+    elif path.is_relative_to(work_dir):
+        tool_path = "/" + path.relative_to(work_dir).as_posix()
+    else:
+        return uri
+    return f"{tool_path} ({parsed.fragment})" if parsed.fragment else tool_path
 
 
-def _prompt_text(blocks: list[Any], work_dir: Path) -> str:
+def _prompt_text(blocks: list[Any], work_dir: Path, *, dangerous: bool) -> str:
     """The message a prompt's content blocks make."""
     parts: list[str] = []
     for block in blocks:
@@ -135,29 +147,15 @@ def _prompt_text(blocks: list[Any], work_dir: Path) -> str:
         if kind == "text":
             parts.append(block.text)
         elif kind == "resource_link":
-            parts.append(_tool_path(block.uri, work_dir))
+            parts.append(_tool_path(block.uri, work_dir, dangerous=dangerous))
         elif kind == "resource" and hasattr(block.resource, "text"):
-            heading = _tool_path(block.resource.uri, work_dir)
+            heading = _tool_path(block.resource.uri, work_dir, dangerous=dangerous)
             parts.append(f"{heading}\n```\n{block.resource.text}\n```")
         else:
             raise RequestError(
                 _INVALID_PARAMS, f"EvoScientist cannot take {kind} content in a prompt"
             )
     return "\n\n".join(parts)
-
-
-def _questions_text(event: Mapping[str, Any]) -> str:
-    lines = ["The agent has questions. Answer them in your next message:", ""]
-    for i, question in enumerate(event.get("questions") or [], 1):
-        line = f"{i}. {question.get('question', '')}"
-        choices = [
-            str(c.get("value", c) if isinstance(c, Mapping) else c)
-            for c in question.get("choices") or []
-        ]
-        if choices:
-            line += f" ({' / '.join(choices)})"
-        lines.append(line)
-    return "\n".join(lines)
 
 
 class EvoScientistAgent:
@@ -169,6 +167,7 @@ class EvoScientistAgent:
         self._sessions: dict[str, _Session] = {}
         self._server: asyncio.Task | None = None
         self._gateway: Any = None
+        self._gateway_url = ""
         self._register_lock = asyncio.Lock()
         # Whether the editor shows forms (``elicitation.form``).
         self._forms = False
@@ -186,8 +185,6 @@ class EvoScientistAgent:
         )
 
     async def _ready_gateway(self) -> Any:
-        if self._gateway is not None:
-            return self._gateway
         if self._server is None:
             self.start_server()
         try:
@@ -212,11 +209,15 @@ class EvoScientistAgent:
             langgraph_dev_headers,
         )
 
-        self._gateway = create_runtime_gateways(
-            backend="langgraph_server",
-            base_url=configured_langgraph_dev_url(),
-            headers=langgraph_dev_headers(),
-        ).graph_gateway
+        # A server started again may answer at another address.
+        url = configured_langgraph_dev_url()
+        if url != self._gateway_url:
+            self._gateway = create_runtime_gateways(
+                backend="langgraph_server",
+                base_url=url,
+                headers=langgraph_dev_headers(),
+            ).graph_gateway
+            self._gateway_url = url
         return self._gateway
 
     def _session(self, session_id: str) -> _Session:
@@ -267,21 +268,19 @@ class EvoScientistAgent:
                 "Run `EvoSci onboard` in a terminal to set them up.",
             )
 
-    def _open(self, session_id: str, dirs: Any, *, mcp_servers: Any) -> _Session:
+    async def _open(self, session_id: str, dirs: Any, *, mcp_servers: Any) -> _Session:
         """Hold a session for *session_id*, with the config's mode and model."""
         from ..gateway.types import GraphTarget
 
         config = self._config
-        model = (config.model, config.provider)
         session = _Session(
             session_id=session_id,
             work_dir=dirs.work_dir,
             target=GraphTarget(**dirs.metadata()),
             dirs=dirs,
             mode=initial_mode(config),
-            model=model,
-            context_size=_context_size(model[0]),
-            settings=_ask_settings(config),
+            model=(config.model, config.provider),
+            models=await model_entries(config),
             mcp_notice=bool(mcp_servers),
         )
         self._sessions[session_id] = session
@@ -294,8 +293,9 @@ class EvoScientistAgent:
         folder = Path(cwd)
         if not folder.is_absolute():
             raise RequestError(_INVALID_PARAMS, f"cwd must be an absolute path: {cwd}")
-        gateway = await self._ready_gateway()
+        await self._ready_gateway()
         await self._register(folder)
+        gateway = await self._ready_gateway()
 
         from ..cli._constants import build_metadata
         from ..gateway.types import GraphTarget
@@ -306,11 +306,11 @@ class EvoScientistAgent:
             GraphTarget(**dirs.metadata()),
             metadata=build_metadata(dirs, self._config.model),
         )
-        session = self._open(thread_id, dirs, mcp_servers=mcp_servers)
+        session = await self._open(thread_id, dirs, mcp_servers=mcp_servers)
         return NewSessionResponse(
             session_id=thread_id,
             modes=mode_state(session.mode),
-            config_options=await self._options(session),
+            config_options=_options(session),
         )
 
     async def load_session(
@@ -324,7 +324,7 @@ class EvoScientistAgent:
         await self._replay(session)
         await self._tell_left_paused(session)
         return LoadSessionResponse(
-            modes=mode_state(session.mode), config_options=await self._options(session)
+            modes=mode_state(session.mode), config_options=_options(session)
         )
 
     async def resume_session(
@@ -337,7 +337,7 @@ class EvoScientistAgent:
         session = await self._reopen(cwd, session_id, mcp_servers)
         await self._tell_left_paused(session)
         return ResumeSessionResponse(
-            modes=mode_state(session.mode), config_options=await self._options(session)
+            modes=mode_state(session.mode), config_options=_options(session)
         )
 
     async def _reopen(
@@ -371,7 +371,7 @@ class EvoScientistAgent:
                 _INVALID_PARAMS, f"Session {session_id} belongs to {root}, not {cwd}"
             )
         await self._register(root)
-        return self._open(session_id, dirs, mcp_servers=mcp_servers)
+        return await self._open(session_id, dirs, mcp_servers=mcp_servers)
 
     async def _replay(self, session: _Session) -> None:
         """Send the stored conversation as the updates a live turn sends."""
@@ -382,7 +382,7 @@ class EvoScientistAgent:
 
         gateway = await self._ready_gateway()
         messages = await gateway.get_thread_messages(session.session_id)
-        translator = Translator(session.work_dir)
+        translator = Translator(session.work_dir, dangerous=self._config.dangerous_mode)
         for event in history_events(messages):
             kind = event.get("type")
             if kind == "user_message":
@@ -506,6 +506,15 @@ class EvoScientistAgent:
         await gateway.delete_thread(session_id)
         return DeleteSessionResponse()
 
+    async def _ensure_server(self, folder: Path) -> None:
+        """Start the server again when it stopped since the session opened."""
+        from ..langgraph_dev.manager import ask
+        from ..langgraph_dev.sdk import configured_langgraph_dev_url
+
+        # A busy server answers late; only a stopped one refuses.
+        if await asyncio.to_thread(ask, configured_langgraph_dev_url()) == "refused":
+            await self._register(folder)
+
     async def _register(self, folder: Path) -> None:
         """Register *folder* with the server, which makes its assistant."""
         from ..langgraph_dev.manager import ServerUnusableError, serve_project
@@ -530,18 +539,12 @@ class EvoScientistAgent:
         self, session_id: str, mode_id: str, **kwargs: Any
     ) -> SetSessionModeResponse:
         session = self._session(session_id)
-        self._set_mode(session, mode_id)
-        await self._send(
-            session_id,
-            CurrentModeUpdate(
-                session_update="current_mode_update", current_mode_id=mode_id
-            ),
-        )
+        await self._set_mode(session, mode_id)
         await self._send(
             session_id,
             ConfigOptionUpdate(
                 session_update="config_option_update",
-                config_options=await self._options(session),
+                config_options=_options(session),
             ),
         )
         return SetSessionModeResponse()
@@ -551,41 +554,35 @@ class EvoScientistAgent:
     ) -> SetSessionConfigOptionResponse:
         session = self._session(session_id)
         if config_id == "mode" and isinstance(value, str):
-            self._set_mode(session, value)
-            await self._send(
-                session_id,
-                CurrentModeUpdate(
-                    session_update="current_mode_update", current_mode_id=value
-                ),
-            )
+            await self._set_mode(session, value)
         elif config_id == "model" and isinstance(value, str):
             try:
                 model = parse_model_value(value)
             except ValueError as exc:
                 raise RequestError(_INVALID_PARAMS, str(exc)) from exc
-            if model != session.model and model not in await model_entries(
-                self._config
-            ):
+            if model not in session.models:
                 raise RequestError(_INVALID_PARAMS, f"Unknown model option {value}")
             session.model = model
-            session.context_size = _context_size(model[0])
         else:
             raise RequestError(_INVALID_PARAMS, f"Unknown config option {config_id}")
-        return SetSessionConfigOptionResponse(
-            config_options=await self._options(session)
-        )
+        return SetSessionConfigOptionResponse(config_options=_options(session))
 
-    def _set_mode(self, session: _Session, mode: str) -> None:
+    async def _set_mode(self, session: _Session, mode: str) -> None:
         if mode not in MODE_IDS:
             raise RequestError(_INVALID_PARAMS, f"Unknown mode {mode}")
         session.mode = mode
         # Picking a mode means it: grants from before do not carry over.
         session.grants.clear()
-
-    async def _options(self, session: _Session) -> list[Any]:
-        return config_options(
-            session.mode, session.model, await model_entries(self._config)
+        await self._send(
+            session.session_id,
+            CurrentModeUpdate(
+                session_update="current_mode_update", current_mode_id=mode
+            ),
         )
+        if mode == MODE_ASK and session.unasked:
+            await self._send(
+                session.session_id, agent_message(f"\n\n_{_ASK_LATER}_\n\n")
+            )
 
     async def cancel(self, session_id: str, **kwargs: Any) -> None:
         session = self._sessions.get(session_id)
@@ -609,10 +606,12 @@ class EvoScientistAgent:
             raise RequestError(
                 _INVALID_PARAMS, "A prompt is already running in this session"
             )
-        message = _prompt_text(prompt, session.work_dir)
+        message = _prompt_text(
+            prompt, session.work_dir, dangerous=self._config.dangerous_mode
+        )
         task = asyncio.current_task()
         assert task is not None
-        session.turn, session.cancelled, session.phase = task, False, "run"
+        session.turn, session.cancelled, session.phase = task, False, "start"
         try:
             return PromptResponse(stop_reason=await self._turn(session, message))
         except ConnectionError:
@@ -641,13 +640,29 @@ class EvoScientistAgent:
                         for update in translator.close_open_calls():
                             await self._send(session_id, update)
             finally:
-                session.turn = None
+                session.turn, session.unasked = None, False
 
     async def _stop(self, session: _Session) -> None:
+        """Stop what runs for *session*. When the editor goes away the SDK
+        cancels this handler right after its open request fails, so a cancel
+        does not cut the stop short."""
+        stop = asyncio.ensure_future(self._stop_thread(session))
+        cancelled = False
+        while not stop.done():
+            try:
+                await asyncio.wait({stop})
+            except asyncio.CancelledError:
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
+
+    async def _stop_thread(self, session: _Session) -> None:
         from ..backends import close_stopped_pause, stop_thread_runs
 
-        gateway = await self._ready_gateway()
+        if session.phase == "start":
+            return  # what runs on the thread is another client's
         try:
+            gateway = await self._ready_gateway()
             if session.phase == "permission":
                 await close_stopped_pause(gateway, session.target, session.session_id)
             else:
@@ -666,18 +681,25 @@ class EvoScientistAgent:
         from ..cli._constants import build_metadata
         from ..gateway.types import PauseNotClosedError, RunRequest, ThreadBusyError
 
-        gateway = await self._ready_gateway()
+        # A model picked from here on is the next prompt's.
+        model, provider = session.model
+        await self._ensure_server(session.dirs.workspace.root)
         sid = session.session_id
         if session.mcp_notice:
             session.mcp_notice = False
             await self._send(sid, agent_message(f"_{_MCP_GAP}_\n\n"))
         # A resume carries the mode of the run that paused.
+        session.unasked = session.mode == MODE_AUTO
         extra = {
-            HITL_SUPPRESSED_KEY: session.mode == MODE_AUTO,
-            "model": session.model[0],
-            "model_provider": session.model[1],
+            HITL_SUPPRESSED_KEY: session.unasked,
+            "model": model,
+            "model_provider": provider,
         }
-        translator = Translator(session.work_dir, context_size=session.context_size)
+        translator = Translator(
+            session.work_dir,
+            context_size=await asyncio.to_thread(_context_size, model, provider),
+            dangerous=self._config.dangerous_mode,
+        )
         session.translator = translator
         run_input: Any = message
         # A reject after other answers: those run first, then the turn ends
@@ -685,11 +707,12 @@ class EvoScientistAgent:
         declined: list[str] | None = None
         while True:
             pauses: dict[str, Mapping[str, Any]] = {}
+            gateway = await self._ready_gateway()
             request = RunRequest(
                 message=run_input,
                 thread_id=sid,
                 target=session.target,
-                metadata=build_metadata(session.dirs, session.model[0]),
+                metadata=build_metadata(session.dirs, model),
                 configurable_extra=dict(extra),
             )
             session.phase = "run"
@@ -708,17 +731,15 @@ class EvoScientistAgent:
                 logger.exception("Turn on thread %s failed", sid)
                 raise RequestError(_INTERNAL, f"The turn failed: {exc}") from exc
             if declined is not None:
-                await self._close_declined(session, list(pauses) or declined)
+                await self._close_pauses(session, list(pauses) or declined, "rejected")
                 return "end_turn"
             if not pauses:
-                return "end_turn"
-            questions = [e for e in pauses.values() if e.get("type") == "ask_user"]
-            if questions and not self._forms:
-                await self._end_at_questions(session, questions)
                 return "end_turn"
             answers: dict[str, Any] = {}
             for interrupt_id, event in pauses.items():
                 if event.get("type") == "ask_user":
+                    if not self._forms:
+                        continue
                     session.phase = "question"
                     try:
                         answers[interrupt_id] = await self._ask_form(
@@ -729,17 +750,20 @@ class EvoScientistAgent:
                         # in messages from now on.
                         logger.warning("The editor refused a form", exc_info=True)
                         self._forms = False
-                        await self._end_at_questions(session, questions)
-                        return "end_turn"
                     continue
                 session.phase = "permission"
                 decisions = await self._decide(session, translator, event)
                 if decisions is None:
                     declined = [i for i in pauses if i not in answers]
+                    await self._send_questions(session, [pauses[i] for i in declined])
                     break
                 answers[interrupt_id] = {"decisions": decisions}
             if not answers:
-                await self._close_declined(session, list(pauses))
+                if declined is None:
+                    await self._send_questions(session, list(pauses.values()))
+                    await self._close_pauses(session, list(pauses), "unanswered")
+                else:
+                    await self._close_pauses(session, declined, "rejected")
                 return "end_turn"
             run_input = build_combined_resume(answers)
 
@@ -772,56 +796,50 @@ class EvoScientistAgent:
             return form_answers(questions, response.content)
         return dict(CANCELLED)
 
-    async def _end_at_questions(
-        self, session: _Session, questions: list[Mapping[str, Any]]
+    async def _send_questions(
+        self, session: _Session, pauses: list[Mapping[str, Any]]
     ) -> None:
-        """Without forms, the questions end the turn and the next prompt
-        answers them."""
-        from ..backends import close_parked_checkpoint
+        """Send the questions no form showed; the next prompt answers them."""
+        from .questions import questions_text
 
-        for event in questions:
-            await self._send(session.session_id, agent_message(_questions_text(event)))
-        try:
-            await close_parked_checkpoint(
-                await self._ready_gateway(),
-                session.target,
-                session.session_id,
-                reason="unanswered",
-            )
-        except Exception:
-            logger.warning(
-                "Could not close the questions on thread %s; the next message "
-                "closes them",
-                session.session_id,
-                exc_info=True,
-            )
+        for event in pauses:
+            if event.get("type") == "ask_user":
+                await self._send(
+                    session.session_id, agent_message(questions_text(event))
+                )
 
     async def _decide(
         self, session: _Session, translator: Translator, event: Mapping[str, Any]
     ) -> list[dict[str, Any]] | None:
         """One decision per action of an approval; ``None`` when the user
-        rejected one."""
+        allowed none of the calls they were asked about."""
         from ..channels.interaction import config_policy_snapshot
 
         decisions: list[dict[str, Any]] = []
+        answers: list[str] = []
         for request in event.get("action_requests") or []:
-            decided, _ = config_policy_snapshot([request], session.settings)
+            # Read for each call: the mode can change while the editor asks.
+            settings = _approval_settings(self._config, session.mode)
+            decided, _ = config_policy_snapshot([request], settings)
             name = str(request.get("name") or "")
             if decided:
                 # Allowed or refused by the config rules; a refusal keeps its
                 # reason for the agent.
-                decisions.append(decided[0])
-                continue
-            if name in session.grants:
-                decisions.append({"type": "approve"})
-                continue
-            choice = await self._ask(session, translator, event, request)
-            if choice == _REJECT:
-                return None
-            if choice == _ALLOW_SESSION:
-                session.grants.add(name)
-            decisions.append({"type": "approve"})
-        return decisions
+                decision = decided[0]
+            elif session.mode == MODE_AUTO or name in session.grants:
+                decision = {"type": "approve"}
+            else:
+                choice = await self._ask(session, translator, event, request)
+                if choice == _ALLOW_SESSION:
+                    session.grants.add(name)
+                decision = {"type": "reject" if choice == _REJECT else "approve"}
+                answers.append(decision["type"])
+            decisions.append(decision)
+            # A sub-agent's calls are lines on its ``task``, which goes on.
+            if decision["type"] == "reject" and not event.get("instance_id"):
+                for update in translator.fail_calls([request.get("tool_call_id")]):
+                    await self._send(session.session_id, update)
+        return None if answers and "approve" not in answers else decisions
 
     async def _ask(
         self,
@@ -830,6 +848,8 @@ class EvoScientistAgent:
         event: Mapping[str, Any],
         request: Mapping[str, Any],
     ) -> str:
+        from ..config.settings import HITL_ALWAYS_PROMPT_TOOLS
+
         assert self._conn is not None
         name = str(request.get("name") or "")
         args = request.get("args") if isinstance(request.get("args"), Mapping) else {}
@@ -852,7 +872,7 @@ class EvoScientistAgent:
                 raw_input=dict(args),
             )
         options = [PermissionOption(option_id=_ALLOW, name="Allow", kind="allow_once")]
-        if name not in _ALWAYS_ASK:
+        if name not in HITL_ALWAYS_PROMPT_TOOLS:
             options.append(
                 PermissionOption(
                     option_id=_ALLOW_SESSION,
@@ -872,12 +892,15 @@ class EvoScientistAgent:
         if not isinstance(outcome, AllowedOutcome):
             session.cancelled = True
             raise _Stopped
-        return outcome.option_id
+        # An id this request did not offer is no approval.
+        offered = {option.option_id for option in options}
+        return outcome.option_id if outcome.option_id in offered else _REJECT
 
-    async def _close_declined(
-        self, session: _Session, interrupt_ids: list[str]
+    async def _close_pauses(
+        self, session: _Session, interrupt_ids: list[str], reason: ParkedCloseReason
     ) -> None:
-        """Close the declined pause once the run's other tasks finish."""
+        """Close the pauses the turn ends at once the run's other tasks
+        finish."""
         from ..backends import (
             REJECT_WAIT_GAVE_UP_NOTICE,
             REJECT_WAIT_NOTICE,
@@ -892,13 +915,13 @@ class EvoScientistAgent:
         async def notify() -> None:
             await self._send(sid, agent_message(f"\n\n_{REJECT_WAIT_NOTICE}_\n\n"))
 
-        session.phase = "reject-wait"
+        session.phase = "closing"
         try:
             await close_parked_checkpoint(
                 await self._ready_gateway(),
                 session.target,
                 sid,
-                reason="rejected",
+                reason=reason,
                 wait_seconds=REJECT_WAIT_SECONDS,
                 on_busy=notify,
                 # Without real ids nothing tells the pauses apart: close any.
@@ -910,10 +933,12 @@ class EvoScientistAgent:
             await self._send(
                 sid, agent_message(f"\n\n_{REJECT_WAIT_GAVE_UP_NOTICE}_\n\n")
             )
+        except ConnectionError:
+            raise
         except Exception:
             logger.warning(
-                "Could not close the rejected approval on thread %s; the next "
-                "message closes it",
+                "Could not close the %s pause on thread %s; the next message closes it",
+                reason,
                 sid,
                 exc_info=True,
             )
@@ -926,16 +951,34 @@ def _title(messages: list[Any]) -> str | None:
     return _thread_preview(messages) or None
 
 
-def _ask_settings(config: Any) -> Any:
-    """The config rules for Ask mode: the allow list, never blanket approval."""
+def _approval_settings(config: Any, mode: str) -> Any:
+    """The config rules for *mode*: in Ask the allow list, never blanket
+    approval."""
     from ..channels.interaction import ApprovalSettings
 
-    return replace(ApprovalSettings.from_config(config), auto_approve=False)
+    settings = ApprovalSettings.from_config(config)
+    if mode == MODE_AUTO:
+        return replace(settings, auto_approve=True)
+    return replace(settings, auto_approve=False, dangerous_mode=False)
 
 
-def _context_size(model: str) -> int | None:
-    from types import SimpleNamespace
+def _options(session: _Session) -> list[Any]:
+    return config_options(session.mode, session.model, session.models)
 
+
+_CONTEXT_SIZES: dict[tuple[str, str], int] = {}
+
+
+def _context_size(name: str, provider: str) -> int | None:
+    """Read from the built model: its profile and the smaller window of a
+    ChatGPT sign-in are not in the name table. A failed build is tried
+    again, since a key may be added later."""
     from ..llm.context_window import get_context_window
+    from ..llm.models import get_chat_model
 
-    return get_context_window(SimpleNamespace(model_name=model, model=model))
+    if (name, provider) not in _CONTEXT_SIZES:
+        with contextlib.suppress(Exception):
+            size = get_context_window(get_chat_model(name, provider))
+            if size:
+                _CONTEXT_SIZES[name, provider] = size
+    return _CONTEXT_SIZES.get((name, provider))
