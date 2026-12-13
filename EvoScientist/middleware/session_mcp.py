@@ -43,6 +43,11 @@ class SessionMCPMiddleware(AgentMiddleware):
             request = request.override(tools=[*request.tools, *tools])
         return await handler(request)
 
+    def wrap_tool_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
+        # Overriding one tool hook puts this middleware in both chains, and
+        # the base sync hook raises: synchronous runs have no editor tools.
+        return handler(request)
+
     async def awrap_tool_call(
         self, request: Any, handler: Callable[[Any], Awaitable[Any]]
     ) -> Any:

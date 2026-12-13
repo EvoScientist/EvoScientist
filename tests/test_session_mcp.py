@@ -324,3 +324,34 @@ def test_put_attaches_and_hold_needs_a_set(routes):
     assert calls == [("t-1", body["servers"], "/w")]
     assert missing.status_code == 404
     assert invalid.status_code == 400
+
+
+def test_middleware_lets_a_synchronous_run_call_its_tools():
+    """A synchronous run (``agent.invoke`` / ``.stream``) has no editor tools,
+    and its own tools still run."""
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import (
+        FakeMessagesListChatModel,
+    )
+    from langchain_core.messages import AIMessage
+    from langchain_core.tools import tool
+
+    from EvoScientist.middleware.session_mcp import SessionMCPMiddleware
+
+    class Scripted(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    @tool
+    def echo(text: str) -> str:
+        """Echo *text*."""
+        return text
+
+    call = {"name": "echo", "args": {"text": "hi"}, "id": "c1", "type": "tool_call"}
+    model = Scripted(responses=[AIMessage("", tool_calls=[call]), AIMessage("done")])
+    agent = create_agent(model, tools=[echo], middleware=[SessionMCPMiddleware()])
+
+    result = agent.invoke({"messages": [("user", "go")]})
+
+    (answer,) = [m for m in result["messages"] if isinstance(m, ToolMessage)]
+    assert (answer.content, answer.status) == ("hi", "success")
