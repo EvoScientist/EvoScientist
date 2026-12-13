@@ -855,3 +855,30 @@ async def test_cancel_while_a_turn_ends_leaves_the_session_usable(
     second = await agent.prompt(session_id=sid, prompt=_text("two"))
 
     assert (first.stop_reason, second.stop_reason) == ("end_turn", "end_turn")
+
+
+async def test_a_cancelled_close_leaves_the_session_usable(
+    monkeypatch, tmp_path, config
+):
+    hold = asyncio.Event()
+    gateway = FakeGraphGateway(
+        stream=scripted_stream(
+            [[{"type": "text", "content": "working"}], [DONE]], hold=hold
+        )
+    )
+    editor = FakeEditor()
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+    turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
+    async with asyncio.timeout(5):
+        while not editor.updates:
+            await asyncio.sleep(0)
+
+    closing = asyncio.create_task(agent.close_session(session_id=sid))
+    await asyncio.sleep(0)
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    await asyncio.wait_for(turn, 5)
+    response = await agent.prompt(session_id=sid, prompt=_text("again"))
+
+    assert response.stop_reason == "end_turn"

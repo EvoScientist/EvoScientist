@@ -489,7 +489,12 @@ class EvoScientistAgent:
                 session.cancelled = True
                 turn.cancel()
             # The turn's last updates go out before close answers.
-            await asyncio.wait({turn}, timeout=_CLOSE_WAIT_SECONDS)
+            try:
+                await asyncio.wait({turn}, timeout=_CLOSE_WAIT_SECONDS)
+            except asyncio.CancelledError:
+                # The editor gave up on closing: the session stays usable.
+                session.closing = False
+                raise
         self._sessions.pop(session_id, None)
         return CloseSessionResponse()
 
