@@ -50,12 +50,10 @@ def provider_ready(config: Any, provider: str) -> bool:
         spec = provider_spec(provider)
     except KeyError:
         return False
-    if provider == "ollama":
-        return bool(config.ollama_base_url or os.environ.get("OLLAMA_BASE_URL"))
     if spec.needs_base_url and not configured_base_url(spec, config):
         return False
     if spec.needs_base_url or spec.key_field is None:
-        # A custom endpoint may need no key.
+        # A custom endpoint may need no key; Ollama has none.
         return True
     return bool(
         getattr(config, spec.key_field, None) or os.environ.get(spec.key_env or "")
@@ -75,7 +73,8 @@ def parse_model_value(value: str) -> tuple[str, str]:
 
 
 async def model_entries(config: Any) -> list[tuple[str, str]]:
-    """``(name, provider)`` for every model whose provider can run."""
+    """``(name, provider)`` for the configured model and every listed model
+    whose provider can run."""
     from ..llm.registry import list_model_picker_entries
 
     entries = await list_model_picker_entries(
@@ -91,7 +90,8 @@ async def model_entries(config: Any) -> list[tuple[str, str]]:
             ready[provider] = provider_ready(config, provider)
         if ready[provider] or provider == config.provider:
             result.append((name, provider))
-    return result
+    configured = (config.model, config.provider)
+    return result if configured in result else [*result, configured]
 
 
 def mode_state(mode: str) -> SessionModeState:
@@ -104,8 +104,6 @@ def config_options(
     """The session's ``mode`` and ``model`` options, models grouped by provider."""
     from ..config.provider_keys import PROVIDERS
 
-    if model not in entries:
-        entries = [*entries, model]
     groups: dict[str, list[SessionConfigSelectOption]] = {}
     for name, provider in entries:
         groups.setdefault(provider, []).append(
