@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 from collections.abc import Callable
 from functools import cache
 from pathlib import Path
@@ -229,6 +230,10 @@ async def _list_server_tools(name: str, connection: dict[str, Any]) -> list:
     keeps the connection in its own task, which a cancelled call does not stop,
     so a stdio server would otherwise keep running.
     """
+    if connection["transport"] == "stdio":
+        # On Windows, older asyncio versions start a process through
+        # ``tempfile``, which first looks for the temp folder: a blocking call.
+        await asyncio.to_thread(tempfile.gettempdir)
     client = _fastmcp_client(connection)
     try:
         async with client:
