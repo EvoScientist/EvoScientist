@@ -7,23 +7,36 @@ from pathlib import Path
 import pytest
 
 from EvoScientist.acp.questions import OTHER, form_answers
-from EvoScientist.acp.translate import Translator, diff_hunks, host_path
-
-WORK = Path("/work/project")
+from EvoScientist.acp.translate import (
+    Translator,
+    diff_hunks,
+    host_path,
+    tool_title,
+)
 
 
 @pytest.mark.parametrize(
-    ("path", "expected"),
+    ("path", "dangerous", "expected"),
     [
-        ("/notes.md", WORK / "notes.md"),
-        ("src/a.py", WORK / "src" / "a.py"),
-        ("/skills/x/SKILL.md", None),
-        ("/memories/profile.md", None),
-        ("C:\\work\\a.py", Path("C:\\work\\a.py")),
+        ("/notes.md", False, "{work}/notes.md"),
+        ("src/a.py", False, "{work}/src/a.py"),
+        ("{work}/src/a.py", False, "{work}/src/a.py"),
+        ("{work}/src/a.py", True, "{work}/src/a.py"),
+        ("{other}/a.py", True, "{other}/a.py"),
+        ("/skills", False, None),
+        ("skills/x/SKILL.md", False, None),
+        ("/memories/profile.md", False, None),
     ],
 )
-def test_host_path_maps_sandbox_paths_to_the_folder(path, expected):
-    assert host_path(path, WORK) == expected
+def test_host_path_is_the_file_the_sandbox_reaches(tmp_path, path, dangerous, expected):
+    folders = {"work": tmp_path / "project", "other": tmp_path / "other"}
+    real = host_path(path.format(**folders), folders["work"], dangerous=dangerous)
+    assert real == (expected and Path(expected.format(**folders)))
+
+
+def test_host_path_in_a_folder_that_cannot_be_opened_is_none(tmp_path):
+    (tmp_path / "file").touch()
+    assert host_path("/a.py", tmp_path / "file" / "project") is None
 
 
 def test_diff_hunks_one_item_per_hunk_with_context():
@@ -44,8 +57,8 @@ def test_diff_hunks_of_a_new_file_have_no_old_text():
     assert [(h.old_text, h.new_text) for h in hunks] == [(None, "hi\n")]
 
 
-def test_todos_become_a_plan_once_the_call_succeeds():
-    translator = Translator(WORK)
+def test_todos_become_a_plan_once_the_call_succeeds(tmp_path):
+    translator = Translator(tmp_path)
     todos = [
         {"content": "read", "status": "completed"},
         {"content": "write", "status": "doing"},
@@ -70,31 +83,74 @@ def test_todos_become_a_plan_once_the_call_succeeds():
     ]
 
 
-def test_subagent_calls_fold_into_their_task_call():
-    translator = Translator(WORK)
+def test_subagent_calls_fold_into_their_task_call(tmp_path):
+    translator = Translator(tmp_path)
     translator.translate(
         {"type": "subagent_start", "instance_id": "i1", "tool_call_id": "task-1"}
     )
-    updates = translator.translate(
-        {
-            "type": "subagent_tool_call",
-            "subagent": "research",
-            "name": "execute",
-            "args": {"command": "ls"},
-            "id": "inner",
-            "instance_id": "i1",
-        }
-    )
+    call = {
+        "type": "subagent_tool_call",
+        "subagent": "research",
+        "name": "execute",
+        "args": {"command": "ls"},
+        "id": "inner",
+        "instance_id": "i1",
+    }
+    translator.translate(call)
+    translator.translate({**call, "args": {"command": "pwd"}, "id": "inner-2"})
+    updates = translator.translate(call)  # sent again once it is approved
 
     assert [(u.tool_call_id, u.content[0].content.text) for u in updates] == [
-        ("task-1", "research: ls")
+        ("task-1", "research: ls\nresearch: pwd")
     ]
     assert translator.task_call_for("i1") == "task-1"
 
 
+@pytest.mark.parametrize(
+    ("kind", "said"),
+    [("model_output_discarded", "answering again"), ("model_retry", "overloaded")],
+)
+def test_discarded_output_ends_its_calls_and_says_so(tmp_path, kind, said):
+    """The next attempt answers again, so the first one's calls never run."""
+    translator = Translator(tmp_path)
+    call = {"type": "tool_call", "name": "execute", "args": {}, "id": "t"}
+    translator.translate(call)
+    event = {
+        "type": kind,
+        "reason": "overloaded",
+        "discarded": {"text_chars": 12, "tool_call_ids": ["t", "never-shown"]},
+    }
+
+    # A sub-agent may use the same id for a call of its own.
+    subagent = translator.translate({**event, "instance_id": "i1"})
+    ended, notice = translator.translate(event)
+
+    assert [u.session_update for u in subagent] == (
+        ["agent_message_chunk"] if kind == "model_retry" else []
+    )
+    assert (ended.tool_call_id, ended.status) == ("t", "failed")
+    assert said in notice.content.text
+    # The next attempt may use the same id again.
+    assert translator.translate(call)[0].status == "in_progress"
+
+
+@pytest.mark.parametrize(
+    ("name", "args", "title"),
+    [
+        ("execute", {"command": "ls -l"}, "ls -l"),
+        ("read_file", {"file_path": "/a.py"}, "read_file /a.py"),
+        ("grep", {"pattern": "TODO", "path": "/src"}, "grep(TODO, /src)"),
+        ("tavily_search", {"query": "protein"}, "tavily_search(protein)"),
+        ("tavily_search", {}, "tavily_search"),
+    ],
+)
+def test_tool_title_names_what_the_call_is_about(name, args, title):
+    assert tool_title(name, args) == title
+
+
 @pytest.mark.parametrize(("size", "sent"), [(200_000, True), (None, False)])
-def test_usage_is_sent_only_with_a_known_context_size(size, sent):
-    updates = Translator(WORK, context_size=size).translate(
+def test_usage_is_sent_only_with_a_known_context_size(tmp_path, size, sent):
+    updates = Translator(tmp_path, context_size=size).translate(
         {"type": "usage_stats", "input_tokens": 1200, "output_tokens": 30}
     )
     assert [(u.used, u.size) for u in updates] == ([(1200, size)] if sent else [])
@@ -149,8 +205,8 @@ def test_diff_hunks_split_only_at_newlines():
     ]
 
 
-def test_file_change_keeps_the_tool_output_with_the_diff():
-    translator = Translator(WORK)
+def test_file_change_keeps_the_tool_output_with_the_diff(tmp_path):
+    translator = Translator(tmp_path)
     diff = "--- /a\n+++ /a\n@@ -1 +1 @@\n-x\n+y\n"
     translator.translate(
         {"type": "tool_call", "name": "edit_file", "args": {}, "id": "t"}
