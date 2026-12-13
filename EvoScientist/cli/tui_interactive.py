@@ -1472,6 +1472,9 @@ def run_textual_interactive(
             # `await _run_turn` from inside a nested call_later chain don't
             # get viewport-follow during streaming (only after completion).
             effective_tid = target_thread_id or self._conversation_tid
+            reply = _ch_mod.NotificationReply(
+                effective_tid, notifs, self._graph_gateway(), self._dirs
+            )
             from ..stream.display import is_stream_cancel_requested
 
             sent = False
@@ -1499,6 +1502,7 @@ def run_textual_interactive(
                     on_request_refused=mark_refused,
                     bg_processes=bg_processes,
                     notified_async_runs=notified_async_runs,
+                    async_media_runs=reply.runs,
                 )
                 # Read here, not in the done-callback: a turn started from the
                 # queue clears the stop flag before that callback runs.
@@ -1506,7 +1510,7 @@ def run_textual_interactive(
                 if refused:
                     # Retried with the requeued batch; the answer comes then.
                     return
-                if _ch_mod.publish_to_channel_origin(effective_tid, response or ""):
+                if await reply.publish(response or ""):
                     # Mirror a normal channel turn's closing "Replied to" line
                     # so the forwarded notification reads as terminated.
                     _origin = _ch_mod.get_channel_origin(effective_tid)
@@ -1822,6 +1826,7 @@ def run_textual_interactive(
             goal_request: dict[str, Any] | None = None,
             bg_processes: dict[str, dict] | None = None,
             notified_async_runs: dict[str, str] | None = None,
+            async_media_runs: dict[str, str] | None = None,
             on_request_sent: Callable[[], None] | None = None,
             on_request_refused: Callable[[], None] | None = None,
         ) -> str:
@@ -1852,6 +1857,7 @@ def run_textual_interactive(
             from ..EvoScientist import file_tool_routes
             from ..gateway.runtime import sandbox_dangerous_mode
             from ..stream.display import (
+                forward_async_writes,
                 forward_media_result,
                 is_stream_cancel_requested,
                 iter_with_stream_cancel,
@@ -1920,6 +1926,8 @@ def run_textual_interactive(
             _thinking_sent = False
             _todo_sent = False
             _media_sent: set[str] = set()
+            if on_media_cb and async_media_runs is None:
+                async_media_runs = {}
             # Media paths resolve as the sandbox resolves them.
             _media_dangerous = on_media_cb is not None and sandbox_dangerous_mode(
                 self._runtime_gateways.graph_gateway, config
@@ -2308,6 +2316,7 @@ def run_textual_interactive(
                                 goal_request=goal_request,
                                 bg_processes=bg_processes,
                                 notified_async_runs=notified_async_runs,
+                                async_media_runs=async_media_runs,
                             )
                         ),
                         cancel_scope,
@@ -2395,6 +2404,16 @@ def run_textual_interactive(
                                 routes=_media_routes,
                                 received_files=received_files,
                             )
+                            if event_type == "done" and async_media_runs:
+                                await forward_async_writes(
+                                    graph_gateway,
+                                    async_media_runs,
+                                    _media_sent,
+                                    on_media_cb,
+                                    self._dirs.work_dir,
+                                    media_dir=self._dirs.sandbox_media_dir,
+                                    routes=_media_routes,
+                                )
 
                         # -- Remove loading spinner on first content event --
                         if not loading_removed and event_type in (
@@ -3387,6 +3406,7 @@ def run_textual_interactive(
             goal_request: dict[str, Any] | None = None,
             bg_processes: dict[str, dict] | None = None,
             notified_async_runs: dict[str, str] | None = None,
+            async_media_runs: dict[str, str] | None = None,
             on_request_sent: Callable[[], None] | None = None,
             on_request_refused: Callable[[], None] | None = None,
         ) -> str:
@@ -3462,6 +3482,7 @@ def run_textual_interactive(
                     goal_request=goal_request,
                     bg_processes=bg_processes,
                     notified_async_runs=notified_async_runs,
+                    async_media_runs=async_media_runs,
                     on_request_sent=on_request_sent,
                     on_request_refused=on_request_refused,
                 )

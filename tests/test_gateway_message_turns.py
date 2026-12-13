@@ -2172,6 +2172,31 @@ def _two_runs_state(later: bool) -> dict[str, Any]:
     return {"values": {"messages": messages}}
 
 
+async def test_recovered_reply_keeps_only_newly_completed_async_media(quiet_poll):
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID, events=_TEXT_RUN, live_limit=0, read_back_limit=0
+    )
+    tasks = {
+        "plot": {"run_id": "a", "status": "running"},
+        "report": {"run_id": "b", "status": "running"},
+        "old": {"run_id": "c", "status": "success"},
+        "seen": {"run_id": "d", "status": "running"},
+    }
+    before = {**_EARLIER_STATE, "async_tasks": tasks}
+    gateway, threads = _gateway(stream, values=before)
+    after = {key: {**task, "status": "success"} for key, task in tasks.items()}
+    after["plot"] = {"run_id": "revision", "status": "running"}
+    values = {**_NEW_STATE, "async_tasks": after, "notified_async_runs": {"d": "seen"}}
+    _state_after_start(stream, threads, {"values": values})
+    runs = {"plot": "a"}
+    request = RunRequest(message="hi", thread_id=THREAD_ID, async_media_runs=runs)
+
+    events = [event async for event in gateway.stream_events(request)]
+
+    assert events[-1]["response"] == "Hello world"
+    assert runs == {"report": "b"}
+
+
 async def test_state_completion_uses_the_runs_own_checkpoint(quiet_poll):
     """Another run may already have answered on the thread: the turn shows
     only what this run wrote."""

@@ -59,6 +59,7 @@ CASES = [
 
 # Files written in one step -> the files sent, in order.
 ONE_STEP_CASES = [
+    pytest.param([("/fig.png", True), ("fig.png", True)], ["fig.png"], id="path-alias"),
     pytest.param(
         [("/a.png", True), ("/b.png", True)], ["a.png", "b.png"], id="two-media"
     ),
@@ -258,6 +259,99 @@ class TestRichLoop:
             _state=display_mod.StreamState(),
         )
         assert sent == [b"<svg>updated</svg>"]
+
+    @pytest.mark.parametrize("tool", ["check_async_task", "list_async_tasks"])
+    def test_channel_observes_child_before_the_notifier(
+        self, monkeypatch, workspace, tool
+    ):
+        """A check suppresses the later completion notice. Send the revision now."""
+        from langchain.agents import create_agent
+        from langchain_core.messages import AIMessage, ToolMessage
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        from EvoScientist.gateway import LocalGraphGateway
+        from EvoScientist.middleware.expert_async_subagent import (
+            EvoAsyncSubAgentMiddleware,
+        )
+        from tests.fakes.common import FakeLangGraphClient, FakeLangGraphThreadsClient
+        from tests.fakes.goal import Scripted, tool_call
+
+        def writes(name, path, status="success"):
+            return [
+                AIMessage(
+                    "",
+                    id=name,
+                    tool_calls=[tool_call("write_file", name, file_path=path)],
+                ),
+                ToolMessage(
+                    "result",
+                    id=name + "-result",
+                    name="write_file",
+                    tool_call_id=name,
+                    status=status,
+                ),
+            ]
+
+        _make_files(workspace.root)
+        old = writes("before", "/a.png")
+        current = old + writes("failed", "/b.png", "error") + writes("plot", "/fig.png")
+        threads = FakeLangGraphThreadsClient(states={"child": {}})
+        threads.input_states["child", "revision"] = {"values": {"messages": old}}
+        threads.run_states["child", "revision"] = {"values": {"messages": current}}
+        client = FakeLangGraphClient(threads)
+        client.runs.get = AsyncMock(
+            return_value={"run_id": "revision", "status": "success"}
+        )
+        client.threads.search = AsyncMock(
+            return_value=[{"status": "idle", "extracted": {}}]
+        )
+        monkeypatch.setattr(
+            LocalGraphGateway, "_dev_server_client", lambda self: client
+        )
+        monkeypatch.setattr(
+            "deepagents.middleware.async_subagents._ClientCache.get_async",
+            lambda *_: client,
+        )
+        spec = {"name": "writer", "description": "Write a report", "graph_id": "writer"}
+        task = {
+            "task_id": "child",
+            "thread_id": "child",
+            "agent_name": "writer",
+            "run_id": "revision",
+            "status": "running",
+            "last_updated_at": "before",
+        }
+        args = {"task_id": "child"} if tool == "check_async_task" else {}
+        agent = create_agent(
+            model=Scripted(
+                replies=[
+                    "started",
+                    AIMessage("", tool_calls=[tool_call(tool, **args)]),
+                    "done",
+                ]
+            ),
+            middleware=[
+                EvoAsyncSubAgentMiddleware(workspace=workspace, async_subagents=[spec])
+            ],
+            checkpointer=InMemorySaver(),
+        )
+        agent.invoke(
+            {"messages": [], "async_tasks": {"child": task}},
+            {"configurable": {"thread_id": "parent"}},
+        )
+        sent = []
+        for message in ("ready?", "thanks"):
+            display_mod._run_streaming(
+                agent=agent,
+                message=message,
+                thread_id="parent",
+                show_thinking=False,
+                interactive=False,
+                on_file_write=sent.append,
+                work_dir=workspace.root,
+                gateway=LocalGraphGateway(),
+            )
+        assert sent == [str((workspace.root / "fig.png").resolve())]
 
 
 class TestTui:

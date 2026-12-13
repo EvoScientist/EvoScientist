@@ -1331,6 +1331,9 @@ def cmd_interactive(
                 from EvoScientist.cli.async_notifier import format_notification_lines
 
                 _notif_tid = target_thread_id or state["thread_id"]
+                reply = _ch_mod.NotificationReply(
+                    _notif_tid, notifs, runtime_gateways.graph_gateway, state["dirs"]
+                )
 
                 def _requeue() -> None:
                     for notification in notifs:
@@ -1355,6 +1358,7 @@ def cmd_interactive(
                         message=text,
                         bg_processes=bg_processes,
                         notified_async_runs=notified_async_runs,
+                        async_media_runs=reply.runs,
                         # Falls back to live state["thread_id"] if no override is
                         # passed (legacy / direct-call paths). Dedup reader has no
                         # fallback and returns {} for a falsey id; the asymmetry
@@ -1376,7 +1380,7 @@ def cmd_interactive(
                     # The thread turned busy after the check.
                     _requeue()
                     return
-                if _ch_mod.publish_to_channel_origin(_notif_tid, response):
+                if await reply.publish(response):
                     # Forwarded to a channel — print the same closing
                     # "Replied to" line a normal channel turn shows, so the
                     # forwarded block reads as terminated on screen.
