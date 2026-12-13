@@ -1277,12 +1277,17 @@ def test_acp_onboard_runs_the_wizard_and_exits(monkeypatch, saved, code):
     assert result.exit_code == code
 
 
-@pytest.mark.parametrize("idle", [True, False])
+@pytest.mark.parametrize("state", ["idle", "unknown", "active"])
 async def test_sign_in_restarts_an_out_of_date_server_only_when_idle(
-    monkeypatch, tmp_path, idle
+    monkeypatch, tmp_path, state
 ):
+    """Only a server confirmed idle is restarted; one that may be busy keeps
+    running, and sessions are told to restart it."""
     import EvoScientist.acp.agent as agent_mod
+    from EvoScientist.langgraph_dev import manager
     from EvoScientist.langgraph_dev.manager import CONFIG_DRIFT_MESSAGE
+
+    idle = state == "idle"
 
     configured = EvoScientistConfig(
         provider="anthropic", model="claude-sonnet-4-5", anthropic_api_key="sk-test"
@@ -1298,13 +1303,18 @@ async def test_sign_in_restarts_an_out_of_date_server_only_when_idle(
             starts.append(drift)
         return SimpleNamespace(served=True, error=None, drift=drift)
 
-    def stop_idle_server():
-        if idle:
-            restarted.append(True)
-        return idle
+    def stop_server(**_kw):
+        restarted.append(True)
+        return 1234
 
     monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
-    monkeypatch.setattr(agent_mod, "_stop_idle_server", stop_idle_server)
+    record = SimpleNamespace(url="http://127.0.0.1:16174")
+    monkeypatch.setattr(manager, "read_record", lambda **_kw: record)
+    monkeypatch.setattr(manager, "owned_by_its_starter", lambda _r: False)
+    monkeypatch.setattr(manager, "stop_server", stop_server)
+    monkeypatch.setattr(
+        "EvoScientist.deploy.busy._probe_active_state", lambda _url: state
+    )
     gateway = FakeGraphGateway(stream=scripted_stream([[DONE]]))
     monkeypatch.setattr(
         "EvoScientist.gateway.runtime.create_runtime_gateways",
@@ -1441,30 +1451,6 @@ def test_a_reread_config_takes_a_saved_oauth_mode(monkeypatch):
 
     assert config.anthropic_auth_mode == "oauth"
     assert config.model_fallbacks == "gpt-5:openai"
-
-
-@pytest.mark.parametrize(
-    ("state", "stopped"), [("idle", True), ("unknown", False), ("active", False)]
-)
-def test_restart_after_sign_in_needs_a_server_confirmed_idle(
-    monkeypatch, state, stopped
-):
-    import EvoScientist.acp.agent as agent_mod
-    from EvoScientist.langgraph_dev import manager
-
-    stops: list[object] = []
-    record = SimpleNamespace(url="http://127.0.0.1:16174")
-    monkeypatch.setattr(manager, "read_record", lambda **_kw: record)
-    monkeypatch.setattr(manager, "owned_by_its_starter", lambda _r: False)
-    monkeypatch.setattr(
-        manager, "stop_server", lambda **kw: stops.append(kw["record"]) or 1234
-    )
-    monkeypatch.setattr(
-        "EvoScientist.deploy.busy._probe_active_state", lambda _url: state
-    )
-
-    assert agent_mod._stop_idle_server() is stopped
-    assert stops == ([record] if stopped else [])
 
 
 async def test_signing_in_again_takes_the_new_provider_and_clears_old_notices(
