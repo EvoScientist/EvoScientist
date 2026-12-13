@@ -1719,20 +1719,20 @@ class TestInboundConsumer:
                 generated_thread_ids=["thread-a", "thread-b"]
             ),
         )
-        tid1 = await consumer._get_thread_id("user_a")
-        tid2 = await consumer._get_thread_id("user_b")
+        tid1 = await consumer._get_thread_id("stub:c1")
+        tid2 = await consumer._get_thread_id("other:c1")
         assert tid1 != tid2
 
-    async def test_get_thread_id_returns_same_for_same_sender(self, tmp_path):
+    async def test_get_thread_id_returns_same_for_same_chat(self, tmp_path):
         consumer = self._make_consumer(
             tmp_path, graph_gateway=FakeGraphGateway(generated_thread_ids=["thread-a"])
         )
-        tid1 = await consumer._get_thread_id("user_a")
-        tid2 = await consumer._get_thread_id("user_a")
+        tid1 = await consumer._get_thread_id("stub:c1")
+        tid2 = await consumer._get_thread_id("stub:c1")
         assert tid1 == tid2
 
     async def test_shared_thread_id_bug(self, tmp_path):
-        """[B-20] If thread_id is non-empty, senders get unique thread IDs with shared prefix."""
+        """[B-20] A non-empty thread_id gives chats unique IDs with a shared prefix."""
         bus = MessageBus()
         mgr = ChannelManager(bus, media_dir=tmp_path)
         mgr.register(StubChannel())
@@ -1744,12 +1744,62 @@ class TestInboundConsumer:
             workspace=Workspace("/tmp/channel-project"),
             graph_gateway=FakeGraphGateway(),
         )
-        tid1 = await consumer._get_thread_id("alice")
-        tid2 = await consumer._get_thread_id("bob")
-        # Fixed: Each sender gets a unique thread_id using thread_id as prefix
+        tid1 = await consumer._get_thread_id("stub:group-1")
+        tid2 = await consumer._get_thread_id("stub:dm-1")
         assert tid1 != tid2
-        assert tid1 == "shared_thread:alice"
-        assert tid2 == "shared_thread:bob"
+        assert tid1 == "shared_thread:stub:group-1"
+        assert tid2 == "shared_thread:stub:dm-1"
+
+    @pytest.mark.parametrize("prefix", ["", "shared_thread"])
+    async def test_chat_threads_isolate_chats_and_share_group(self, tmp_path, prefix):
+        group_started = asyncio.Event()
+        release_group = asyncio.Event()
+
+        async def stream(request):
+            if request.message == "group first":
+                group_started.set()
+                await release_group.wait()
+            yield {"type": "done", "content": request.message}
+
+        gateway = FakeGraphGateway(
+            stream=stream, generated_thread_ids=["thread-group", "thread-dm"]
+        )
+        consumer = self._make_consumer(tmp_path, graph_gateway=gateway)
+        consumer.thread_id = prefix
+        task = asyncio.create_task(consumer.run())
+
+        async def send(sender, chat, content):
+            await consumer.bus.publish_inbound(
+                BusInbound(
+                    channel="stub", sender_id=sender, chat_id=chat, content=content
+                )
+            )
+
+        async def reply():
+            return await asyncio.wait_for(consumer.bus.consume_outbound(), timeout=5.0)
+
+        try:
+            await send("u1", "group-1", "group first")
+            await asyncio.wait_for(group_started.wait(), timeout=5.0)
+            await send("u1", "dm-1", "dm first")
+            assert (await reply()).content == "dm first"
+            release_group.set()
+            assert (await reply()).content == "group first"
+            await send("u2", "group-1", "group again")
+            assert (await reply()).content == "group again"
+            await send("u1", "dm-1", "dm again")
+            assert (await reply()).content == "dm again"
+        finally:
+            release_group.set()
+            await consumer.stop()
+            await task
+
+        group, dm = (
+            ("shared_thread:stub:group-1", "shared_thread:stub:dm-1")
+            if prefix
+            else ("thread-group", "thread-dm")
+        )
+        assert [r.thread_id for r in gateway.requests] == [group, dm, group, dm]
 
     @staticmethod
     def _busy_gateway(refusals: int) -> FakeGraphGateway:
@@ -1831,30 +1881,34 @@ class TestInboundConsumer:
         assert [r.message for r in gateway.requests] == ["hi"] * requests
         assert typing_during_wait == []
 
-    async def test_message_whose_pause_cannot_be_closed_gets_refusal(self, tmp_path):
-        """A chat has no /new: no wait, and the sender's next message starts
-        a new conversation."""
+    async def test_pause_refusal_drops_only_that_chat_thread(self, tmp_path):
+        """The refused chat starts fresh; the sender's other chat keeps its thread."""
         from EvoScientist.channels.consumer import PAUSE_NOT_CLOSED_NOTICE
         from EvoScientist.gateway import PauseNotClosedError
 
         def stream(request):
             async def events():
-                if len(gateway.requests) == 1:
+                if request.message == "first":
                     raise PauseNotClosedError("not closed")
                 yield {"type": "done", "content": "ok", "response": "ok"}
 
             return events()
 
         gateway = FakeGraphGateway(
-            stream=stream, generated_thread_ids=["paused", "fresh"]
+            stream=stream, generated_thread_ids=["dm", "paused", "fresh"]
         )
         consumer = self._make_consumer(tmp_path, graph_gateway=gateway)
         task = asyncio.create_task(consumer.run())
         replies = []
-        for content in ("first", "again"):
+        for chat, content in (
+            ("dm-1", "dm first"),
+            ("group-1", "first"),
+            ("dm-1", "dm again"),
+            ("group-1", "again"),
+        ):
             await consumer.bus.publish_inbound(
                 BusInbound(
-                    channel="stub", sender_id="u1", chat_id="c1", content=content
+                    channel="stub", sender_id="u1", chat_id=chat, content=content
                 )
             )
             reply = await asyncio.wait_for(consumer.bus.consume_outbound(), timeout=5.0)
@@ -1862,9 +1916,14 @@ class TestInboundConsumer:
         await consumer.stop()
         await task
 
-        assert replies == [PAUSE_NOT_CLOSED_NOTICE, "ok"]
+        assert replies == ["ok", PAUSE_NOT_CLOSED_NOTICE, "ok", "ok"]
         assert gateway.idle_waits == []
-        assert [r.thread_id for r in gateway.requests] == ["paused", "fresh"]
+        assert [r.thread_id for r in gateway.requests] == [
+            "dm",
+            "paused",
+            "dm",
+            "fresh",
+        ]
 
     async def test_message_sent_during_refused_turn_gets_fresh_thread(self, tmp_path):
         """The second message looks its thread up only once the refused turn
@@ -1951,20 +2010,20 @@ class TestInboundConsumer:
         assert request.target.workspace_dir == Workspace(tmp_path).key
 
     async def test_session_eviction_is_lru(self, tmp_path):
-        """Sessions use LRU eviction: recently accessed senders are kept."""
+        """Sessions use LRU eviction: recently accessed chats are kept."""
         consumer = self._make_consumer(tmp_path)
         consumer._sessions.clear()
 
         # Fill up to limit
         for i in range(10):
-            consumer._sessions[f"user_{i}"] = f"thread_{i}"
+            consumer._sessions[f"stub:chat_{i}"] = f"thread_{i}"
 
-        # Access "user_0" via _get_thread_id (triggers LRU move_to_end)
-        await consumer._get_thread_id("user_0")
+        # Access "stub:chat_0" via _get_thread_id (triggers LRU move_to_end)
+        await consumer._get_thread_id("stub:chat_0")
 
-        # "user_0" should now be at the end (most recently used)
+        # "stub:chat_0" should now be at the end (most recently used)
         oldest = next(iter(consumer._sessions))
-        assert oldest == "user_1"  # user_1 is now the least recently used
+        assert oldest == "stub:chat_1"  # chat_1 is now the least recently used
 
     async def test_stop_graceful(self, tmp_path):
         consumer = self._make_consumer(tmp_path)
