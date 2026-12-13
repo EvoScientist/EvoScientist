@@ -102,6 +102,8 @@ class _Session:
     # What the turn waits on, which decides how a cancel stops it.
     phase: str = "run"
     translator: Translator | None = None
+    # ``session/close`` has started: no new turn may begin.
+    closing: bool = False
 
 
 def _tool_path(uri: str, work_dir: Path) -> str:
@@ -479,6 +481,8 @@ class EvoScientistAgent:
         self, session_id: str, **kwargs: Any
     ) -> CloseSessionResponse:
         session = self._sessions.get(session_id)
+        if session is not None:
+            session.closing = True
         turn = session.turn if session is not None else None
         if session is not None and turn is not None:
             if not session.cancelled and session.phase != "ending":
@@ -594,6 +598,8 @@ class EvoScientistAgent:
         self, session_id: str, prompt: list[Any], **kwargs: Any
     ) -> PromptResponse:
         session = self._session(session_id)
+        if session.closing:
+            raise RequestError(_INVALID_PARAMS, f"Session {session_id} is closing")
         if session.turn is not None:
             raise RequestError(
                 _INVALID_PARAMS, "A prompt is already running in this session"
