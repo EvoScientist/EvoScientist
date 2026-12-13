@@ -234,14 +234,13 @@ class EvoScientistAgent:
         return self._gateway
 
     def _note_drift(self, result: Any) -> None:
-        """A server running older settings is mentioned to every session,
-        open or new."""
+        """A server found running older settings is mentioned once to every
+        session, open or new."""
         from ..langgraph_dev.manager import CONFIG_DRIFT_MESSAGE
 
-        if not result.drift:
+        if not result.drift or CONFIG_DRIFT_MESSAGE in self._server_notices:
             return
-        if CONFIG_DRIFT_MESSAGE not in self._server_notices:
-            self._server_notices.append(CONFIG_DRIFT_MESSAGE)
+        self._server_notices.append(CONFIG_DRIFT_MESSAGE)
         for session in self._sessions.values():
             if CONFIG_DRIFT_MESSAGE not in session.notices:
                 session.notices.append(CONFIG_DRIFT_MESSAGE)

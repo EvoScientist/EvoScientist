@@ -1183,7 +1183,7 @@ async def test_sign_in_checks_a_server_started_before_any_session(
     assert stops == [True]
 
 
-async def test_drift_found_while_busy_reaches_open_sessions(
+async def test_drift_found_while_busy_reaches_open_sessions_once(
     monkeypatch, tmp_path, config
 ):
     import EvoScientist.acp.agent as agent_mod
@@ -1191,7 +1191,9 @@ async def test_drift_found_while_busy_reaches_open_sessions(
 
     monkeypatch.setattr(agent_mod, "current_config", lambda: config)
     monkeypatch.setattr(agent_mod, "_stop_idle_server", lambda: False)  # busy
-    gateway = FakeGraphGateway(stream=scripted_stream([[DONE]]))
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[DONE], [DONE]]), generated_thread_ids=["s-1", "s-2"]
+    )
     editor = FakeEditor()
     agent = await _agent(monkeypatch, config, gateway, editor)
     sid = (await agent.new_session(cwd=str(tmp_path))).session_id
@@ -1202,5 +1204,8 @@ async def test_drift_found_while_busy_reaches_open_sessions(
 
     await agent.authenticate(method_id="evoscientist-onboard")
     await agent.prompt(session_id=sid, prompt=_text("hi"))
+    # Another session meets the same out-of-date server.
+    await agent.new_session(cwd=str(tmp_path))
+    await agent.prompt(session_id=sid, prompt=_text("again"))
 
-    assert CONFIG_DRIFT_MESSAGE in editor.messages()
+    assert editor.messages().count(CONFIG_DRIFT_MESSAGE) == 1
