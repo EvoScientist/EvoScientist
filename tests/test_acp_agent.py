@@ -859,7 +859,11 @@ async def test_sign_in_takes_the_new_config_and_then_starts_the_server(
     assert before.value.code == -32000
     # The server first starts after sign-in, with the new credentials; then
     # the session's folder is registered.
-    assert starts == [("anthropic", None), ("anthropic", tmp_path)]
+    # Every start and check after sign-in uses the new credentials; the
+    # session's folder is registered last.
+    assert {provider for provider, _ in starts} == {"anthropic"}
+    assert starts[0] == ("anthropic", None)
+    assert starts[-1] == ("anthropic", tmp_path)
 
 
 async def test_server_with_older_settings_is_mentioned_once(
@@ -944,7 +948,8 @@ async def test_sign_in_restarts_an_out_of_date_server_only_when_idle(
     sid = (await agent.new_session(cwd=str(tmp_path))).session_id
     await agent.prompt(session_id=sid, prompt=_text("hi"))
 
-    assert len(starts) == (2 if idle else 1)
+    # The start, sign-in's comparison, and (idle only) the restart.
+    assert len(starts) == (3 if idle else 2)
     assert (CONFIG_DRIFT_MESSAGE in editor.messages()) is not idle
 
 
@@ -1148,3 +1153,54 @@ def test_a_reread_config_drops_the_old_claude_sign_in_route(monkeypatch):
 
     assert "ANTHROPIC_BASE_URL" not in os.environ
     assert os.environ["ANTHROPIC_API_KEY"] == "sk-real"
+
+
+async def test_sign_in_checks_a_server_started_before_any_session(
+    monkeypatch, tmp_path, config
+):
+    """The agent started the server with the old config; signing in before
+    any session still finds it out of date and restarts it."""
+    import EvoScientist.acp.agent as agent_mod
+
+    monkeypatch.setattr(agent_mod, "current_config", lambda: config)
+    stops: list[bool] = []
+    monkeypatch.setattr(
+        agent_mod, "_stop_idle_server", lambda: stops.append(True) or True
+    )
+    gateway = FakeGraphGateway()
+    agent = await _agent(monkeypatch, config, gateway, FakeEditor())
+    drift = [False, True]  # the start, then the check after sign-in
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.serve_project",
+        lambda _config, _folder: SimpleNamespace(
+            served=True, error=None, drift=bool(drift) and drift.pop(0)
+        ),
+    )
+    agent.start_when_ready()
+
+    await agent.authenticate(method_id="evoscientist-onboard")
+
+    assert stops == [True]
+
+
+async def test_drift_found_while_busy_reaches_open_sessions(
+    monkeypatch, tmp_path, config
+):
+    import EvoScientist.acp.agent as agent_mod
+    from EvoScientist.langgraph_dev.manager import CONFIG_DRIFT_MESSAGE
+
+    monkeypatch.setattr(agent_mod, "current_config", lambda: config)
+    monkeypatch.setattr(agent_mod, "_stop_idle_server", lambda: False)  # busy
+    gateway = FakeGraphGateway(stream=scripted_stream([[DONE]]))
+    editor = FakeEditor()
+    agent = await _agent(monkeypatch, config, gateway, editor)
+    sid = (await agent.new_session(cwd=str(tmp_path))).session_id
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.serve_project",
+        lambda _config, _folder: SimpleNamespace(served=True, error=None, drift=True),
+    )
+
+    await agent.authenticate(method_id="evoscientist-onboard")
+    await agent.prompt(session_id=sid, prompt=_text("hi"))
+
+    assert CONFIG_DRIFT_MESSAGE in editor.messages()

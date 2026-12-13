@@ -234,11 +234,17 @@ class EvoScientistAgent:
         return self._gateway
 
     def _note_drift(self, result: Any) -> None:
-        """A server running older settings is mentioned to each new session."""
+        """A server running older settings is mentioned to every session,
+        open or new."""
         from ..langgraph_dev.manager import CONFIG_DRIFT_MESSAGE
 
-        if result.drift and CONFIG_DRIFT_MESSAGE not in self._server_notices:
+        if not result.drift:
+            return
+        if CONFIG_DRIFT_MESSAGE not in self._server_notices:
             self._server_notices.append(CONFIG_DRIFT_MESSAGE)
+        for session in self._sessions.values():
+            if CONFIG_DRIFT_MESSAGE not in session.notices:
+                session.notices.append(CONFIG_DRIFT_MESSAGE)
 
     def _session(self, session_id: str) -> _Session:
         session = self._sessions.get(session_id)
@@ -317,12 +323,11 @@ class EvoScientistAgent:
         # config could already run: always take the new one.
         self._config = current_config()
         self._require_credentials()
-        if self._gateway is not None:
-            # Running already: compare it with the new config.
-            from ..langgraph_dev.manager import serve_project
-
-            self._note_drift(await asyncio.to_thread(serve_project, self._config, None))
         await self._ready_gateway()
+        # Compare the running server with the new config, whenever it started.
+        from ..langgraph_dev.manager import serve_project
+
+        self._note_drift(await asyncio.to_thread(serve_project, self._config, None))
         await self._restart_for_sign_in()
         return AuthenticateResponse()
 
