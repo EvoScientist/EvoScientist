@@ -39,6 +39,7 @@ The most common bug in this repo is fixing one entry point and forgetting the ot
 
 - **Interactive TUI** (`EvoScientist/cli/tui_*.py`, `cli/widgets/`)
 - **Classic CLI & single-shot** (`EvoScientist/cli/interactive.py`, `-p`, `--prompt-file`, `--output-format stream-json`)
+- **Editors** (`EvoScientist/acp/`, `EvoScientist/cli/acp_cmd.py`)
 - **WebUI & Desktop backend** (`EvoScientist/deploy/`, `EvoScientist/langgraph_dev/`, `EvoSci deploy --json`)
 - **Messaging channels & `EvoSci serve`** (`EvoScientist/channels/`)
 - **Slash commands & CLI subcommands** (`EvoScientist/commands/`, `EvoScientist/cli/commands.py`, `EvoScientist/cli/*_cmd.py`)
@@ -142,6 +143,7 @@ Keep docs human-readable, accurate, and durable.
 | `EvoScientist/channels/` | Unified message bus, middleware pipeline, and messaging platform adapters |
 | `EvoScientist/mcp/` | `mcp.yaml` config, client lifecycle, wildcard tool filtering, and per-agent tool routing |
 | `EvoScientist/cron/`, `proactive/` | Cron scheduled tasks and proactive channel follow-ups |
+| `EvoScientist/acp/` | `EvoSci acp`: the ACP agent for editors (sessions, turns, approvals, event translation) |
 | `EvoScientist/stream/` | Native event emitter, tracker, and `stream-json` JSONL serialization |
 | `EvoScientist/setup/`, `updater.py`, `uv_tool.py` | One-line installer helpers, `EvoSci setup`, and `EvoSci update` |
 | `EvoScientist/tools/` | Built-in tools (web search, `think_tool`, skill manager, etc.) |
