@@ -294,3 +294,43 @@ def test_child_session_locations_follow_dangerous_mode(tmp_path, dangerous):
         str(loc.path) for to, u in sent if to == "p/i1" for loc in u.locations or []
     ]
     assert (real in locations) is dangerous
+
+
+@pytest.mark.parametrize("kind", ["model_retry", "model_output_discarded"])
+def test_subagent_retry_ends_its_calls_in_the_child_session(kind):
+    """A sub-agent's retry ends the calls it discarded where they show: in its
+    child session, not the parent's."""
+    children = ChildSessions("p", WORK)
+    children.translate(
+        {
+            "type": "subagent_start",
+            "name": "r",
+            "instance_id": "i1",
+            "tool_call_id": "t",
+        }
+    )
+    children.translate(
+        {
+            "type": "subagent_tool_call",
+            "instance_id": "i1",
+            "name": "execute",
+            "args": {},
+            "id": "c1",
+        }
+    )
+    retry = {
+        "type": kind,
+        "instance_id": "i1",
+        "reason": "overloaded",
+        "discarded": {"text_chars": 0, "tool_call_ids": ["c1"]},
+    }
+
+    assert children.handles(retry)
+    ended = [
+        (to, u.tool_call_id, u.status)
+        for to, u in children.translate(retry)
+        if u.session_update == "tool_call_update"
+    ]
+    assert ended == [("p/i1", "c1", "failed")]
+    # Folded, or for an instance with no child, the parent keeps it.
+    assert not children.handles({**retry, "instance_id": "i2"})

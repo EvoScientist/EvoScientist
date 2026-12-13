@@ -460,6 +460,9 @@ class ChildSessions:
 
     def handles(self, event: Mapping[str, Any]) -> bool:
         kind = str(event.get("type") or "")
+        if kind in ("model_retry", "model_output_discarded"):
+            # A sub-agent's retry, when its child session shows it.
+            return self.child_for(event.get("instance_id")) is not None
         return kind.startswith("subagent_") or (
             kind == "file_change" and bool(event.get("instance_id"))
         )
@@ -491,6 +494,8 @@ class ChildSessions:
             "subagent_tool_call": "tool_call",
             "subagent_tool_result": "tool_result",
             "file_change": "file_change",
+            "model_retry": "model_retry",
+            "model_output_discarded": "model_output_discarded",
         }.get(str(kind))
         if plain is None:
             return []
