@@ -313,7 +313,15 @@ class EvoScientistAgent:
         """After the editor ran ``EvoSci acp --onboard``: take the new config."""
         if method_id != _AUTH_METHOD:
             raise RequestError(_INVALID_PARAMS, f"Unknown auth method {method_id}")
+        # The wizard may have changed the provider or model even when the old
+        # config could already run: always take the new one.
+        self._config = current_config()
         self._require_credentials()
+        if self._gateway is not None:
+            # Running already: compare it with the new config.
+            from ..langgraph_dev.manager import serve_project
+
+            self._note_drift(await asyncio.to_thread(serve_project, self._config, None))
         await self._ready_gateway()
         await self._restart_for_sign_in()
         return AuthenticateResponse()
@@ -329,6 +337,9 @@ class EvoScientistAgent:
         if not await asyncio.to_thread(_stop_idle_server):
             return
         self._server_notices.remove(CONFIG_DRIFT_MESSAGE)
+        for session in self._sessions.values():
+            if CONFIG_DRIFT_MESSAGE in session.notices:
+                session.notices.remove(CONFIG_DRIFT_MESSAGE)
         self._server = self._gateway = None
         self.start_server()
         await self._ready_gateway()
@@ -989,13 +1000,14 @@ class EvoScientistAgent:
 def _stop_idle_server() -> bool:
     """Stop this data folder's server when nothing runs on it; whether it
     stopped. A server ``EvoSci deploy`` or the desktop app owns is left."""
-    from ..deploy.busy import backend_has_active_runs
+    from ..deploy.busy import _probe_active_state
     from ..langgraph_dev import manager
 
     record = manager.read_record(older=True)
     if record is None or manager.owned_by_its_starter(record):
         return False
-    if backend_has_active_runs(record.url):
+    # Only a server confirmed idle: a probe that fails keeps it running.
+    if _probe_active_state(record.url) != "idle":
         return False
     try:
         return manager.stop_server(keep_owned=True, record=record) is not None
@@ -1006,9 +1018,19 @@ def _stop_idle_server() -> bool:
 
 def current_config() -> Any:
     """config.yaml and the environment as they are now, applied as at startup."""
+    import os
+
     from ..config import apply_config_to_env, get_effective_config
+    from ..config.settings import env_origins
     from ..EvoScientist import _ensure_config
 
+    # What this process exported from an earlier config (keys, auth modes,
+    # the ccproxy route for Claude sign-in) would override the file as if the
+    # user had set it; ``serve_project`` exports ccproxy's again when the new
+    # config still signs in to Claude. Variables the user set stay.
+    for env_key, origin in env_origins().items():
+        if origin.get("source") in ("file", "default", "ccproxy"):
+            os.environ.pop(env_key, None)
     config = get_effective_config()
     apply_config_to_env(config)
     _ensure_config(config)

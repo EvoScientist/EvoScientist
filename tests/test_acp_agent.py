@@ -4,6 +4,7 @@ methods an editor calls, against a fake gateway."""
 from __future__ import annotations
 
 import asyncio
+import os
 from types import SimpleNamespace
 from typing import Any
 
@@ -1033,3 +1034,117 @@ async def test_a_cancelled_close_leaves_the_session_usable(
     response = await agent.prompt(session_id=sid, prompt=_text("again"))
 
     assert response.stop_reason == "end_turn"
+
+
+def test_a_reread_config_takes_a_saved_oauth_mode(monkeypatch):
+    """What this process exported from the first config must not override the
+    file the sign-in wizard saved; a variable the user set still does."""
+    from EvoScientist.acp.agent import current_config
+    from EvoScientist.config import settings
+    from EvoScientist.config.settings import get_config_path
+
+    monkeypatch.setattr(settings, "_ENV_ORIGINS", {})
+    for name in (
+        "EVOSCIENTIST_ANTHROPIC_AUTH_MODE",
+        "EVOSCIENTIST_OPENAI_AUTH_MODE",
+        "EVOSCIENTIST_MODEL_FALLBACKS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    # Set before the process reads its config, as a user does.
+    monkeypatch.setenv("EVOSCIENTIST_MODEL_FALLBACKS", "gpt-5:openai")
+    path = get_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("provider: anthropic\nanthropic_auth_mode: api_key\n")
+    assert current_config().anthropic_auth_mode == "api_key"
+
+    path.write_text("provider: anthropic\nanthropic_auth_mode: oauth\n")
+    config = current_config()
+
+    assert config.anthropic_auth_mode == "oauth"
+    assert config.model_fallbacks == "gpt-5:openai"
+
+
+@pytest.mark.parametrize(
+    ("state", "stopped"), [("idle", True), ("unknown", False), ("active", False)]
+)
+def test_restart_after_sign_in_needs_a_server_confirmed_idle(
+    monkeypatch, state, stopped
+):
+    import EvoScientist.acp.agent as agent_mod
+    from EvoScientist.langgraph_dev import manager
+
+    stops: list[object] = []
+    record = SimpleNamespace(url="http://127.0.0.1:16174")
+    monkeypatch.setattr(manager, "read_record", lambda **_kw: record)
+    monkeypatch.setattr(manager, "owned_by_its_starter", lambda _r: False)
+    monkeypatch.setattr(
+        manager, "stop_server", lambda **kw: stops.append(kw["record"]) or 1234
+    )
+    monkeypatch.setattr(
+        "EvoScientist.deploy.busy._probe_active_state", lambda _url: state
+    )
+
+    assert agent_mod._stop_idle_server() is stopped
+    assert stops == ([record] if stopped else [])
+
+
+async def test_signing_in_again_takes_the_new_provider_and_clears_old_notices(
+    monkeypatch, tmp_path, config
+):
+    """Signing in with working credentials can still switch provider; an
+    idle out-of-date server restarts and open sessions drop its notice."""
+    import EvoScientist.acp.agent as agent_mod
+    from EvoScientist.langgraph_dev.manager import CONFIG_DRIFT_MESSAGE
+
+    switched = EvoScientistConfig(
+        provider="deepseek", model="deepseek-chat", deepseek_api_key="k"
+    )
+    monkeypatch.setattr(agent_mod, "current_config", lambda: switched)
+    monkeypatch.setattr(agent_mod, "_stop_idle_server", lambda: True)
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[DONE]]), generated_thread_ids=["s-1", "s-2"]
+    )
+    editor = FakeEditor()
+    agent = await _agent(monkeypatch, config, gateway, editor)
+    # The server is already out of date when the session opens, so the
+    # session holds the notice before signing in.
+    drift: list[bool] = [True]
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.serve_project",
+        lambda _config, _folder: SimpleNamespace(
+            served=True, error=None, drift=bool(drift) and drift.pop()
+        ),
+    )
+    sid = (await agent.new_session(cwd=str(tmp_path))).session_id
+    drift.append(True)  # the wizard changed what the running server serves
+
+    await agent.authenticate(method_id="evoscientist-onboard")
+    fresh = await agent.new_session(cwd=str(tmp_path))
+    await agent.prompt(session_id=sid, prompt=_text("hi"))
+
+    model = next(o for o in fresh.config_options if o.id == "model")
+    assert model.current_value == "deepseek:deepseek-chat"
+    assert CONFIG_DRIFT_MESSAGE not in editor.messages()
+
+
+def test_a_reread_config_drops_the_old_claude_sign_in_route(monkeypatch):
+    """Switching from Claude sign-in to an API key: the ccproxy route this
+    process exported earlier must not outlive it."""
+    from EvoScientist.acp.agent import current_config
+    from EvoScientist.config import settings
+    from EvoScientist.config.settings import get_config_path, record_env_origin
+
+    monkeypatch.setattr(settings, "_ENV_ORIGINS", {})
+    monkeypatch.delenv("EVOSCIENTIST_ANTHROPIC_AUTH_MODE", raising=False)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:18000/claude")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "ccproxy-oauth")
+    record_env_origin("ANTHROPIC_BASE_URL", "ccproxy")
+    record_env_origin("ANTHROPIC_API_KEY", "ccproxy")
+    path = get_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("provider: anthropic\nanthropic_api_key: sk-real\n")
+
+    current_config()
+
+    assert "ANTHROPIC_BASE_URL" not in os.environ
+    assert os.environ["ANTHROPIC_API_KEY"] == "sk-real"
