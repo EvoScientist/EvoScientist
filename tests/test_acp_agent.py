@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 from acp import RequestError
@@ -30,8 +33,8 @@ from EvoScientist.acp.agent import EvoScientistAgent
 from EvoScientist.acp.questions import OTHER
 from EvoScientist.backends import HITL_SUPPRESSED_KEY, REJECT_WAIT_SECONDS
 from EvoScientist.config.settings import EvoScientistConfig
-from EvoScientist.paths import Workspace
-from tests.fakes.common import FakeGraphGateway, close_result, no_config_rule
+from EvoScientist.paths import Workspace, file_tool_path
+from tests.fakes.common import FakeGraphGateway, close_result
 from tests.fakes.tui import DONE, parked_agent, scripted_stream
 
 
@@ -106,6 +109,9 @@ def config():
     )
 
 
+_SIZES = {"gpt-6-astra": 272_000}
+
+
 async def _session(
     monkeypatch, tmp_path, config, gateway, editor, *, forms=False, **new_kwargs
 ):
@@ -114,8 +120,19 @@ async def _session(
         lambda _config, _folder: SimpleNamespace(served=True, error=None, drift=False),
     )
     monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.ask",
+        lambda _url: "own",
+    )
+    monkeypatch.setattr(
         "EvoScientist.gateway.runtime.create_runtime_gateways",
         lambda **_kw: SimpleNamespace(graph_gateway=gateway),
+    )
+    # Building a real model takes seconds the first time.
+    monkeypatch.setattr(
+        "EvoScientist.llm.models.get_chat_model",
+        lambda name, _provider: SimpleNamespace(
+            profile={"max_input_tokens": _SIZES.get(name)}
+        ),
     )
     agent = EvoScientistAgent(config)
     agent.on_connect(editor)
@@ -176,6 +193,8 @@ async def test_prompt_streams_the_turn_as_updates(monkeypatch, tmp_path, config)
         "tool_call_update",
         "tool_call_update",
     ]
+    result = editor.updates[3]
+    assert (result.status, result.content[0].content.text) == ("completed", "ok")
     start = editor.updates[2]
     assert (start.kind, start.locations[0].path) == (
         "edit",
@@ -196,30 +215,48 @@ async def test_prompt_streams_the_turn_as_updates(monkeypatch, tmp_path, config)
 async def test_approved_call_resumes_and_session_grant_covers_that_tool(
     monkeypatch, tmp_path, config
 ):
-    no_config_rule(monkeypatch)
     script = [
         [_approval(n=1), DONE],
         [DONE],
         [_approval(n=2), DONE],
+        [_approval("run_in_background", n=3), DONE],
         [DONE],
     ]
     gateway = FakeGraphGateway(stream=scripted_stream(script))
-    editor = FakeEditor("allow-session")
+    editor = FakeEditor("allow-session", "allow")
     agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
 
     await agent.prompt(session_id=sid, prompt=_text("first"))
     response = await agent.prompt(session_id=sid, prompt=_text("second"))
 
     assert response.stop_reason == "end_turn"
-    assert len(editor.asked) == 1
-    assert editor.asked[0].tool_call.tool_call_id == "call-1"
+    assert [a.tool_call.tool_call_id for a in editor.asked] == ["call-1", "call-3"]
     resumes = [
         r.message.resume for r in gateway.requests if not isinstance(r.message, str)
     ]
     assert resumes == [
-        {"approval-1": {"decisions": [{"type": "approve"}]}},
-        {"approval-2": {"decisions": [{"type": "approve"}]}},
+        {f"approval-{n}": {"decisions": [{"type": "approve"}]}} for n in (1, 2, 3)
     ]
+
+
+@pytest.mark.parametrize(
+    ("setting", "asked"),
+    [({"shell_allow_list": "echo"}, 0), ({"dangerous_mode": True}, 1)],
+)
+async def test_ask_mode_follows_the_allow_list_and_no_blanket_approval(
+    monkeypatch, tmp_path, config, setting, asked
+):
+    gateway = FakeGraphGateway(stream=scripted_stream([[_approval(), DONE], [DONE]]))
+    editor = FakeEditor("allow")
+    agent, sid = await _session(
+        monkeypatch, tmp_path, replace(config, **setting), gateway, editor
+    )
+    await agent.set_session_mode(session_id=sid, mode_id="ask")
+
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    assert len(editor.asked) == asked
+    assert len(gateway.requests) == 2
 
 
 @pytest.mark.parametrize(
@@ -229,7 +266,6 @@ async def test_approved_call_resumes_and_session_grant_covers_that_tool(
 async def test_permission_offers_a_session_grant_except_for_always_ask_tools(
     monkeypatch, tmp_path, config, tool, grantable
 ):
-    no_config_rule(monkeypatch)
     gateway = FakeGraphGateway(
         stream=scripted_stream([[_approval(tool, {"paths": ["/x"]}), DONE], [DONE]])
     )
@@ -245,7 +281,6 @@ async def test_permission_offers_a_session_grant_except_for_always_ask_tools(
 async def test_mode_switch_clears_grants_and_auto_mode_skips_approval(
     monkeypatch, tmp_path, config
 ):
-    no_config_rule(monkeypatch)
     script = [[_approval(n=1), DONE], [DONE], [DONE], [_approval(n=2), DONE], [DONE]]
     gateway = FakeGraphGateway(stream=scripted_stream(script))
     editor = FakeEditor("allow-session", "allow")
@@ -274,14 +309,81 @@ async def test_mode_switch_clears_grants_and_auto_mode_skips_approval(
     ] == ["auto-approve", "ask"]
 
 
-async def test_reject_closes_the_pause_without_resuming(monkeypatch, tmp_path, config):
-    no_config_rule(monkeypatch)
+async def test_auto_approve_picked_at_a_permission_covers_the_rest_of_the_turn(
+    monkeypatch, tmp_path, config
+):
+    """With the command rules of that mode: a dangerous command is refused, and
+    its card ends before the others run."""
+    batch = _approval()
+    for n, name, args in [
+        (2, "delete", {"paths": ["/x"]}),
+        (3, "execute", {"command": "echo true | bash"}),
+    ]:
+        batch["action_requests"] += _approval(name, args, n=n)["action_requests"]
+    call = {"type": "tool_call", "name": "execute", "args": {}, "id": "call-3"}
+    ran = {"type": "text", "content": "ran"}
+    script = [[call, batch, DONE], [ran, DONE]]
+    gateway = FakeGraphGateway(stream=scripted_stream(script))
+    editor = FakeEditor("allow")
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+    answer = editor.request_permission
+
+    async def switch_then_answer(**kwargs):
+        await agent.set_session_mode(session_id=sid, mode_id="auto-approve")
+        return await answer(**kwargs)
+
+    editor.request_permission = switch_then_answer
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    assert len(editor.asked) == 1
+    *allowed, refused = gateway.requests[1].message.resume["approval-1"]["decisions"]
+    assert allowed == [{"type": "approve"}] * 2
+    assert (refused["type"], bool(refused["message"])) == ("reject", True)
+    card, text = editor.updates[-2:]
+    assert (card.tool_call_id, card.status) == ("call-3", "failed")
+    assert text.content.text == "ran"
+
+
+@pytest.mark.parametrize(("started", "told"), [("auto-approve", True), ("ask", False)])
+async def test_ask_picked_in_an_auto_approve_turn_says_it_applies_later(
+    monkeypatch, tmp_path, config, started, told
+):
+    hold = asyncio.Event()
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[{"type": "text", "content": "working"}]], hold=hold)
+    )
+    editor = FakeEditor()
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+    await agent.set_session_mode(session_id=sid, mode_id=started)
+
+    turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
+    async with asyncio.timeout(5):
+        while not editor.messages():
+            await asyncio.sleep(0)
+    await agent.set_session_mode(session_id=sid, mode_id="ask")
+    during = editor.messages()
+    hold.set()
+    await asyncio.wait_for(turn, 5)
+    await agent.set_session_mode(session_id=sid, mode_id="ask")  # no turn to wait for
+
+    assert ("next prompt" in during) is told
+    assert editor.messages() == during
+
+
+@pytest.mark.parametrize(
+    ("tool", "answer"),
+    [("execute", "reject"), ("execute", "unknown"), ("delete", "allow-session")],
+)
+async def test_reject_closes_the_pause_without_resuming(
+    monkeypatch, tmp_path, config, tool, answer
+):
+    """Any id but the allowing ones this request offered is a reject."""
     agent_state = parked_agent()
     call = {"type": "tool_call", "name": "execute", "args": {}, "id": "call-1"}
     gateway = FakeGraphGateway(
-        stream=scripted_stream([[call, _approval(), DONE]]), checkpoint=agent_state
+        stream=scripted_stream([[call, _approval(tool), DONE]]), checkpoint=agent_state
     )
-    editor = FakeEditor("reject")
+    editor = FakeEditor(answer)
     agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
 
     response = await agent.prompt(session_id=sid, prompt=_text("go"))
@@ -301,10 +403,39 @@ async def test_reject_closes_the_pause_without_resuming(monkeypatch, tmp_path, c
     assert editor.updates[-1].status == "failed"
 
 
+@pytest.mark.parametrize("answers", [("allow", "reject"), ("reject", "allow")])
+async def test_an_allowed_call_runs_beside_a_rejected_one(
+    monkeypatch, tmp_path, config, answers
+):
+    """One pause with two calls: the turn carries on with both answers."""
+    calls = [
+        {"type": "tool_call", "name": "execute", "args": {}, "id": f"call-{n}"}
+        for n in (1, 2)
+    ]
+    batch = _approval(n=1)
+    batch["action_requests"] += _approval(n=2)["action_requests"]
+    ran, rejected = (f"call-{answers.index(a) + 1}" for a in ("allow", "reject"))
+    result = {"type": "tool_result", "name": "execute", "content": "ran", "id": ran}
+    script = [[*calls, batch, DONE], [result, DONE]]
+    gateway = FakeGraphGateway(stream=scripted_stream(script))
+    editor = FakeEditor(*answers)
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+
+    response = await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    assert response.stop_reason == "end_turn"
+    kinds = {"allow": "approve", "reject": "reject"}
+    assert gateway.requests[1].message.resume == {
+        "approval-1": {"decisions": [{"type": kinds[a]} for a in answers]}
+    }
+    # The rejected call stops showing as running before the other one ends.
+    ended = [(u.tool_call_id, u.status) for u in editor.updates[2:]]
+    assert ended == [(rejected, "failed"), (ran, "completed")]
+
+
 async def test_answers_before_a_reject_still_run(monkeypatch, tmp_path, config):
     """Two pauses: the first allowed runs, then the turn ends and the rejected
     one is closed."""
-    no_config_rule(monkeypatch)
     agent_state = parked_agent()
     script = [
         [_approval(n=1), _approval(n=2), DONE],
@@ -346,7 +477,8 @@ async def test_questions_end_the_turn_as_a_message(monkeypatch, tmp_path, config
     response = await agent.prompt(session_id=sid, prompt=_text("go"))
 
     assert response.stop_reason == "end_turn"
-    assert "Which dataset?" in editor.messages()
+    assert "Which dataset? (A / B)" in editor.messages()
+    assert gateway.idle_waits[-1][1] == REJECT_WAIT_SECONDS
     written = [
         m.content
         for values, _ in agent_state.updates
@@ -419,6 +551,51 @@ async def test_refused_form_falls_back_to_a_message(monkeypatch, tmp_path, confi
     assert len(gateway.requests) == 1
 
 
+@pytest.mark.parametrize(
+    ("forms", "pauses"),
+    [
+        (False, [_FORM_QUESTION, _approval()]),
+        (True, [_FORM_QUESTION, _approval()]),
+        (True, [_approval(), _FORM_QUESTION]),
+    ],
+)
+async def test_approval_beside_unformed_questions_runs_first(
+    monkeypatch, tmp_path, config, forms, pauses
+):
+    """Without forms, or when the editor refuses one, the approval is still
+    asked and its call runs; then the questions end the turn."""
+    agent_state = parked_agent(name="ask_user")
+    script = [[*pauses, DONE], [_FORM_QUESTION, DONE]]
+    gateway = FakeGraphGateway(stream=scripted_stream(script), checkpoint=agent_state)
+    refused = RequestError(-32601, "Method not found")
+    answers = [refused if p is _FORM_QUESTION else "allow" for p in pauses]
+    editor = FakeEditor(*(answers if forms else ["allow"]))
+    agent, sid = await _session(
+        monkeypatch, tmp_path, config, gateway, editor, forms=forms
+    )
+
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    assert [r.message.resume for r in gateway.requests[1:]] == [
+        {"approval-1": {"decisions": [{"type": "approve"}]}}
+    ]
+    assert editor.messages().count("Which dataset?") == 1
+
+
+async def test_reject_still_shows_the_question_beside_it(monkeypatch, tmp_path, config):
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[_FORM_QUESTION, _approval(), DONE]]),
+        checkpoint=parked_agent(name="ask_user"),
+    )
+    editor = FakeEditor("reject")
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    assert "Which dataset?" in editor.messages()
+    assert len(gateway.requests) == 1
+
+
 async def test_subagent_form_is_shown_on_its_task_call(monkeypatch, tmp_path, config):
     start = {"type": "subagent_start", "instance_id": "i1", "tool_call_id": "task-1"}
     question = {**_FORM_QUESTION, "tool_call_id": "inner-ask", "instance_id": "i1"}
@@ -454,6 +631,31 @@ async def test_cancel_while_a_form_is_open_stops_the_thread(
     assert gateway.cancelled == [sid]
 
 
+async def test_cancel_before_the_run_leaves_the_thread_alone(
+    monkeypatch, tmp_path, config
+):
+    """What runs on the thread then was started by another client."""
+    gateway = FakeGraphGateway()
+    editor = FakeEditor()
+    agent, sid = await _session(
+        monkeypatch, tmp_path, config, gateway, editor, mcp_servers=[object()]
+    )
+    sending = asyncio.Event()
+
+    async def hold(*_args, **_kwargs):
+        sending.set()
+        await asyncio.Event().wait()
+
+    editor.session_update = hold
+    turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
+    await asyncio.wait_for(sending.wait(), 5)
+    await agent.cancel(session_id=sid)
+    response = await asyncio.wait_for(turn, 5)
+
+    assert response.stop_reason == "cancelled"
+    assert (gateway.requests, gateway.cancelled) == ([], [])
+
+
 async def test_cancel_while_running_stops_the_thread(monkeypatch, tmp_path, config):
     hold = asyncio.Event()
     gateway = FakeGraphGateway(
@@ -473,20 +675,27 @@ async def test_cancel_while_running_stops_the_thread(monkeypatch, tmp_path, conf
     assert gateway.cancelled == [sid]
 
 
+@pytest.mark.parametrize("at", ["working", "Waiting for the other tasks"])
 async def test_editor_gone_while_streaming_stops_the_thread(
-    monkeypatch, tmp_path, config
+    monkeypatch, tmp_path, config, at
 ):
     """After stdin closes, the SDK fails every update sent to the editor."""
+    script = [[{"type": "text", "content": "working"}, _FORM_QUESTION, DONE]]
     gateway = FakeGraphGateway(
-        stream=scripted_stream([[{"type": "text", "content": "working"}, DONE]])
+        stream=scripted_stream(script), checkpoint=parked_agent(name="ask_user")
     )
     editor = FakeEditor()
     agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
 
-    async def gone(*_args, **_kwargs):
-        raise ConnectionError("Connection closed")
+    async def gone(session_id, update, **_kwargs):
+        if at in update.content.text:
+            raise ConnectionError("Connection closed")
+
+    async def busy(*_args, timeout, **_kwargs):
+        return timeout != 0
 
     editor.session_update = gone
+    gateway.wait_until_idle = busy
     with pytest.raises(ConnectionError):
         await agent.prompt(session_id=sid, prompt=_text("go"))
 
@@ -512,13 +721,50 @@ async def test_editor_leaving_mid_turn_stops_the_thread(monkeypatch, tmp_path, c
     assert gateway.cancelled == [sid]
 
 
+async def test_editor_gone_at_a_permission_closes_the_pause(
+    monkeypatch, tmp_path, config
+):
+    """The SDK fails the open request, then cancels the handler while it
+    stops the thread."""
+    agent_state = parked_agent()
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[_approval(), DONE]]), checkpoint=agent_state
+    )
+    editor = FakeEditor()
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+
+    cancelled = asyncio.Event()
+
+    async def gone(**_kwargs):
+        loop = asyncio.get_running_loop()
+        loop.call_soon(lambda: (turn.cancel(), cancelled.set()))
+        raise ConnectionError("Connection closed")
+
+    async def slow_idle(*_args, **_kwargs):
+        await cancelled.wait()
+        return True
+
+    editor.request_permission = gone
+    gateway.wait_until_idle = slow_idle
+    turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(turn, 5)
+
+    written = [
+        m.content
+        for values, _ in agent_state.updates
+        if isinstance(values, dict)
+        for m in values["messages"]
+    ]
+    assert [close_result(text)[1] for text in written] == ["rejected"]
+
+
 @pytest.mark.parametrize("answer", ["hold", None])
 async def test_cancel_at_a_permission_closes_the_pause(
     monkeypatch, tmp_path, config, answer
 ):
     """A ``session/cancel`` during the request, or the editor answering it
     as cancelled, stop the turn at the approval."""
-    no_config_rule(monkeypatch)
     agent_state = parked_agent()
     gateway = FakeGraphGateway(
         stream=scripted_stream([[_approval(), DONE]]), checkpoint=agent_state
@@ -575,23 +821,126 @@ async def test_model_option_lists_only_providers_that_can_run(
     assert model.current_value == "anthropic:claude-sonnet-4-5"
 
 
-async def test_prompt_content_blocks_become_the_message(monkeypatch, tmp_path, config):
+async def test_picked_model_runs_and_the_configured_one_stays_listed(
+    monkeypatch, tmp_path, config
+):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    config = replace(config, model="claude-unlisted")
     gateway = FakeGraphGateway(stream=scripted_stream([[DONE]]))
     agent, sid = await _session(monkeypatch, tmp_path, config, gateway, FakeEditor())
+    monkeypatch.delenv("DEEPSEEK_API_KEY")  # the session keeps its list
+
+    async def pick(value: str) -> set[str]:
+        response = await agent.set_config_option(
+            config_id="model", session_id=sid, value=value
+        )
+        model = next(o for o in response.config_options if o.id == "model")
+        assert model.current_value == value
+        return {option.value for group in model.options for option in group.options}
+
+    assert "anthropic:claude-unlisted" in await pick("deepseek:deepseek-flash")
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+    await pick("anthropic:claude-unlisted")
+    with pytest.raises(RequestError):
+        await pick("openai:no-such-model")
+
+    run = gateway.requests[0]
+    assert run.configurable_extra["model"] == "deepseek-flash"
+    assert run.configurable_extra["model_provider"] == "deepseek"
+
+
+async def test_context_size_is_the_picked_models_own(monkeypatch, tmp_path, config):
+    """Read from the built model, which knows more than its name."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    usage = {"type": "usage_stats", "input_tokens": 10, "output_tokens": 1}
+    gateway = FakeGraphGateway(stream=scripted_stream([[usage, DONE]]))
+    editor = FakeEditor()
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+
+    await agent.set_config_option(
+        config_id="model", session_id=sid, value="openai:gpt-6-astra"
+    )
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    assert [u.size for u in editor.updates] == [_SIZES["gpt-6-astra"]]
+
+
+async def test_ollama_needs_no_base_url(monkeypatch, tmp_path):
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    config = EvoScientistConfig(provider="ollama", model="qwen3")
+    _agent, sid = await _session(
+        monkeypatch, tmp_path, config, FakeGraphGateway(), FakeEditor()
+    )
+    assert sid
+
+
+async def test_prompt_starts_a_server_that_stopped(monkeypatch, tmp_path, config):
+    """A busy one is left alone; after a start, turns run where it answers."""
+    sdk = "EvoScientist.langgraph_dev.sdk.configured_langgraph_dev_url"
+    monkeypatch.setattr(sdk, lambda: "http://old")
+    gateway, restarted = (
+        FakeGraphGateway(stream=scripted_stream([[DONE]] * 2)) for _ in range(2)
+    )
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, FakeEditor())
+    gateways = {"http://old": gateway, "http://new": restarted}
+    monkeypatch.setattr(
+        "EvoScientist.gateway.runtime.create_runtime_gateways",
+        lambda base_url, **_kw: SimpleNamespace(graph_gateway=gateways[base_url]),
+    )
+    served = []
+
+    def serve_project(_config, folder):
+        served.append(folder)
+        monkeypatch.setattr(sdk, lambda: "http://new")
+        return SimpleNamespace(served=True, error=None, drift=False)
+
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.serve_project", serve_project
+    )
+
+    for answer in ("own", "silent", "refused"):
+        monkeypatch.setattr(
+            "EvoScientist.langgraph_dev.manager.ask", lambda _url, a=answer: a
+        )
+        await agent.prompt(session_id=sid, prompt=_text(answer))
+
+    assert served == [Workspace(tmp_path).root]
+    assert [[r.message for r in g.requests] for g in (gateway, restarted)] == [
+        ["own", "silent"],
+        ["refused"],
+    ]
+
+
+@pytest.mark.parametrize("dangerous", [False, True])
+async def test_prompt_content_blocks_become_the_message(
+    monkeypatch, tmp_path, config, dangerous
+):
+    """In dangerous mode the file tools take real paths, and so do the links."""
+    config = replace(config, dangerous_mode=dangerous)
+    root = Workspace(tmp_path).root
+    outside = root.parent / "outside.md"
+    read = {"name": "read_file", "args": {"file_path": file_tool_path(outside)}}
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[{"type": "tool_call", "id": "t", **read}, DONE]])
+    )
+    editor = FakeEditor()
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+
+    def uri(path) -> str:
+        # VS Code's spelling: a Windows drive's colon is encoded too.
+        return "file:///" + quote(path.as_posix().lstrip("/"))
 
     await agent.prompt(
         session_id=sid,
         prompt=[
             TextContentBlock(type="text", text="look at"),
             ResourceContentBlock(
-                type="resource_link",
-                name="a",
-                uri=(Workspace(tmp_path).root / "src" / "a.py").as_uri(),
+                type="resource_link", name="a", uri=uri(root / "src" / "a b.py")
             ),
             EmbeddedResourceContentBlock(
                 type="resource",
                 resource=TextResourceContents(
-                    uri=(Workspace(tmp_path).root / "notes.md").as_uri(), text="body"
+                    uri=uri(root / "notes.md") + "#L10:20", text="body"
                 ),
             ),
         ],
@@ -602,9 +951,28 @@ async def test_prompt_content_blocks_become_the_message(monkeypatch, tmp_path, c
             prompt=[ImageContentBlock(type="image", data="", mime_type="image/png")],
         )
 
-    message = gateway.requests[0].message
-    assert message.split("\n\n")[:2] == ["look at", "/src/a.py"]
-    assert message.split("\n\n")[2] == "/notes.md\n```\nbody\n```"
+    folder = file_tool_path(root) if dangerous else ""
+    assert gateway.requests[0].message.split("\n\n") == [
+        "look at",
+        f"{folder}/src/a b.py",
+        f"{folder}/notes.md (L10:20)\n```\nbody\n```",
+    ]
+    start = next(u for u in editor.updates if u.session_update == "tool_call")
+    paths = [location.path for location in start.locations or []]
+    assert (str(outside) in paths) is dangerous
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a UNC path on Windows")
+async def test_link_to_another_host_stays_a_link(monkeypatch, tmp_path, config):
+    config = replace(config, dangerous_mode=True)
+    gateway = FakeGraphGateway(stream=scripted_stream([[DONE]]))
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, FakeEditor())
+    uri = "file://server/share/a.py"
+    link = ResourceContentBlock(type="resource_link", name="a", uri=uri)
+
+    await agent.prompt(session_id=sid, prompt=[link])
+
+    assert gateway.requests[0].message == uri
 
 
 # --- reopening, listing and removing sessions -------------------------------

@@ -22,7 +22,7 @@ def _other_key(index: int) -> str:
 
 def _choices(question: Mapping[str, Any]) -> list[str]:
     return [
-        str(c.get("value", "") if isinstance(c, Mapping) else c)
+        str(c.get("value", c) if isinstance(c, Mapping) else c)
         for c in question.get("choices") or []
     ]
 
@@ -33,6 +33,17 @@ def _required(question: Mapping[str, Any]) -> bool:
 
 def _multiple_choice(question: Mapping[str, Any]) -> bool:
     return question.get("type", "text") == "multiple_choice"
+
+
+def questions_text(event: Mapping[str, Any]) -> str:
+    """The questions as a message, for an editor without forms."""
+    lines = ["The agent has questions. Answer them in your next message:", ""]
+    for i, question in enumerate(event.get("questions") or [], 1):
+        line = f"{i}. {question.get('question', '')}"
+        if choices := _choices(question):
+            line += f" ({' / '.join(choices)})"
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def form_schema(questions: list[Mapping[str, Any]]) -> ElicitationSchema:

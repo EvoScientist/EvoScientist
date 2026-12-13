@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
 import sys
 
 import typer  # type: ignore[import-untyped]
@@ -63,5 +64,9 @@ async def _serve(config: object) -> None:
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     sys.stdout = sys.stderr
     agent.start_when_ready()
+    # A signal ends the agent as a closed stdin does, and may follow one.
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        loop.add_signal_handler(sig, reader.feed_eof)
     # ``run_agent`` takes the writer first (the SDK's own call does the same).
     await run_agent(agent, writer, reader)

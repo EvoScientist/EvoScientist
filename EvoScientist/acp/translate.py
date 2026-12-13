@@ -2,15 +2,15 @@
 
 :class:`Translator` holds one turn's state (which tool calls the editor has
 seen, the pending todo list, which ``task`` call a sub-agent runs under) and
-turns each event into zero or more updates. It does no I/O.
+turns each event into zero or more updates.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from collections.abc import Iterable, Mapping
+from pathlib import Path
 from typing import Any
 
 from acp.schema import (
@@ -55,7 +55,6 @@ _PATH_ARGS = ("file_path", "path")
 # Sandbox mounts that are not files in the session's folder.
 _MOUNTS = ("/skills/", "/memories/")
 _PLAN_STATUS = {"pending", "in_progress", "completed"}
-_HUNK = re.compile(r"^@@ ")
 
 
 def text(content: str) -> TextContentBlock:
@@ -78,6 +77,10 @@ def tool_title(name: str, args: Mapping[str, Any]) -> str:
         return str(args["command"])
     if name == "task" and args.get("subagent_type"):
         return f"task: {args['subagent_type']}"
+    if args and tool_kind(name) in ("search", "fetch"):
+        from ..stream.utils import format_tool_compact
+
+        return format_tool_compact(name, dict(args))
     for key in _PATH_ARGS:
         if args.get(key):
             return f"{name} {args[key]}"
@@ -86,29 +89,23 @@ def tool_title(name: str, args: Mapping[str, Any]) -> str:
     return name
 
 
-def host_path(path: str, work_dir: Path) -> Path | None:
-    """The real path behind a file tool's *path*; ``None`` for a mount.
+def host_path(path: str, work_dir: Path, *, dangerous: bool = False) -> Path | None:
+    """The file a file tool's *path* reaches; ``None`` for a mount or a path
+    the sandbox refuses."""
+    from deepagents.backends.utils import validate_path
 
-    File tools see the session's folder as ``/``, so ``/notes.md`` is
-    ``<work_dir>/notes.md``. A Windows drive path is already real.
-    """
-    if not path or path.startswith(_MOUNTS):
+    from ..backends import sandbox_file_path
+    from ..paths import PATH_ERRORS, file_tool_path
+
+    if not path:
         return None
-    if PureWindowsPath(path).drive:
-        return Path(path)
-    posix = PurePosixPath(path)
-    return work_dir.joinpath(*posix.parts[1:] if posix.is_absolute() else posix.parts)
-
-
-def _locations(
-    args: Mapping[str, Any], work_dir: Path
-) -> list[ToolCallLocation] | None:
-    for key in _PATH_ARGS:
-        value = args.get(key)
-        if isinstance(value, str):
-            real = host_path(value, work_dir)
-            return [ToolCallLocation(path=str(real))] if real is not None else None
-    return None
+    try:
+        path = validate_path(file_tool_path(path))
+        if f"{path}/".startswith(_MOUNTS):
+            return None
+        return sandbox_file_path(path, work_dir, dangerous=dangerous)
+    except PATH_ERRORS:
+        return None
 
 
 def _output(content: Any) -> str:
@@ -142,11 +139,7 @@ def diff_hunks(path: str, diff: str) -> list[FileEditToolCallContent]:
 
     # Split at "\n" only: other line separators belong to the line's text.
     for line in re.findall(r"[^\n]*\n|[^\n]+$", diff):
-        if line.startswith("--- ") and old is None:
-            continue
-        if line.startswith("+++ ") and old is None:
-            continue
-        if _HUNK.match(line):
+        if line.startswith("@@ "):
             flush()
             created = line.startswith("@@ -0,0 ")
             old, new = [], []
@@ -172,17 +165,22 @@ def diff_hunks(path: str, diff: str) -> list[FileEditToolCallContent]:
 
 
 def file_change_content(
-    change: Mapping[str, Any], work_dir: Path
+    change: Mapping[str, Any], path: str
 ) -> list[ContentToolCallContent | FileEditToolCallContent]:
-    """What a file tool changed, as diff items or a line of text."""
-    sandbox_path = str(change.get("path") or "")
-    real = host_path(sandbox_path, work_dir)
-    path = str(real) if real is not None else sandbox_path
+    """What a file tool changed in *path*, as diff items or a line of text."""
     if change.get("deleted"):
         return [ContentToolCallContent(type="content", content=text(f"Deleted {path}"))]
     diff = change.get("diff")
     if isinstance(diff, str) and diff:
         return list(diff_hunks(path, diff))
+    if not change.get("truncated"):
+        # An empty diff: an empty new file, or a write that changed nothing.
+        said = (
+            f"Created empty file {path}"
+            if change.get("created")
+            else f"No change to {path}"
+        )
+        return [ContentToolCallContent(type="content", content=text(said))]
     added, removed = change.get("added"), change.get("removed")
     summary = f"{path}: too large to show"
     if added is not None and removed is not None:
@@ -193,9 +191,16 @@ def file_change_content(
 class Translator:
     """Turns one turn's gateway events into ACP updates."""
 
-    def __init__(self, work_dir: Path, *, context_size: int | None = None) -> None:
+    def __init__(
+        self,
+        work_dir: Path,
+        *,
+        context_size: int | None = None,
+        dangerous: bool = False,
+    ) -> None:
         self.work_dir = work_dir
         self.context_size = context_size
+        self.dangerous = dangerous
         self._seen: set[str] = set()
         # Calls the editor shows as running: id -> tool name.
         self._open: dict[str, str] = {}
@@ -203,13 +208,25 @@ class Translator:
         # replaces the card's.
         self._outputs: dict[str, list[ContentToolCallContent]] = {}
         self._todos: dict[str, list[dict[str, Any]]] = {}
-        # Sub-agent instance -> the ``task`` call it runs under, and its lines.
+        # Sub-agent instance -> the ``task`` call it runs under, and that
+        # call's lines by inner call: a resumed run sends an inner call again.
         self._task_calls: dict[str, str] = {}
-        self._task_lines: dict[str, list[str]] = {}
+        self._task_lines: dict[str, dict[str, str]] = {}
 
     def task_call_for(self, instance_id: str | None) -> str | None:
         """The ``task`` tool call a sub-agent's work is shown on."""
         return self._task_calls.get(instance_id or "")
+
+    def _host_path(self, path: str) -> Path | None:
+        return host_path(path, self.work_dir, dangerous=self.dangerous)
+
+    def _locations(self, args: Mapping[str, Any]) -> list[ToolCallLocation] | None:
+        for key in _PATH_ARGS:
+            value = args.get(key)
+            if isinstance(value, str):
+                real = self._host_path(value)
+                return [ToolCallLocation(path=str(real))] if real is not None else None
+        return None
 
     def translate(self, event: Mapping[str, Any]) -> list[SessionUpdate]:
         handler = getattr(self, f"_on_{event.get('type')}", None)
@@ -242,16 +259,16 @@ class Translator:
             "title": tool_title(name, args),
             "kind": tool_kind(name),
             "raw_input": dict(args),
-            "locations": _locations(args, self.work_dir),
+            "locations": self._locations(args),
+            "status": "in_progress",
         }
         self._open[call_id] = name
         if call_id in self._seen:
-            # A resumed run sends the call again, and a streamed call grows.
+            # A resumed run sends the call again, a streamed call grows, and a
+            # new model attempt may use the ids of the one that failed.
             return [ToolCallProgress(session_update="tool_call_update", **fields)]
         self._seen.add(call_id)
-        return [
-            ToolCallStart(session_update="tool_call", status="in_progress", **fields)
-        ]
+        return [ToolCallStart(session_update="tool_call", **fields)]
 
     def _on_tool_result(self, event: Mapping[str, Any]) -> list[SessionUpdate]:
         call_id = str(event.get("id") or "")
@@ -298,13 +315,15 @@ class Translator:
         call_id = str(event.get("id") or "")
         if not call_id or not isinstance(change, Mapping) or event.get("instance_id"):
             return []
+        sandbox_path = str(change.get("path") or "")
+        path = str(self._host_path(sandbox_path) or sandbox_path)
         return [
             ToolCallProgress(
                 session_update="tool_call_update",
                 tool_call_id=call_id,
                 content=[
                     *self._outputs.pop(call_id, []),
-                    *file_change_content(change, self.work_dir),
+                    *file_change_content(change, path),
                 ],
             )
         ]
@@ -327,7 +346,7 @@ class Translator:
         instance_id, call_id = event.get("instance_id"), event.get("tool_call_id")
         if instance_id and call_id:
             self._task_calls[str(instance_id)] = str(call_id)
-            self._task_lines.setdefault(str(call_id), [])
+            self._task_lines.setdefault(str(call_id), {})
         return []
 
     def _on_subagent_tool_call(self, event: Mapping[str, Any]) -> list[SessionUpdate]:
@@ -337,7 +356,7 @@ class Translator:
         name = str(event.get("name") or "")
         args = event.get("args") if isinstance(event.get("args"), Mapping) else {}
         lines = self._task_lines[call_id]
-        lines.append(
+        lines[str(event.get("id"))] = (
             f"{event.get('subagent') or 'sub-agent'}: {tool_title(name, args)}"
         )
         return [
@@ -346,7 +365,7 @@ class Translator:
                 tool_call_id=call_id,
                 content=[
                     ContentToolCallContent(
-                        type="content", content=text("\n".join(lines))
+                        type="content", content=text("\n".join(lines.values()))
                     )
                 ],
             )
@@ -359,16 +378,37 @@ class Translator:
             )
         ]
 
-    def _on_model_retry(self, event: Mapping[str, Any]) -> list[SessionUpdate]:
-        discarded = event.get("discarded")
-        ids = discarded.get("tool_call_ids") if isinstance(discarded, Mapping) else None
-        updates: list[SessionUpdate] = [
+    def _fail_discarded(self, event: Mapping[str, Any]) -> list[SessionUpdate]:
+        """End the calls a failed model attempt had announced; a sub-agent's are
+        lines on its ``task``."""
+        if event.get("instance_id"):
+            return []
+        return self.fail_calls(
+            (event.get("discarded") or {}).get("tool_call_ids") or ()
+        )
+
+    def fail_calls(self, call_ids: Iterable[Any]) -> list[SessionUpdate]:
+        """End calls that get no result."""
+        return [
             ToolCallProgress(
-                session_update="tool_call_update", tool_call_id=str(i), status="failed"
+                session_update="tool_call_update", tool_call_id=i, status="failed"
             )
-            for i in ids or []
-            if str(i) in self._seen
+            for i in map(str, call_ids)
+            if self._open.pop(i, None) is not None
         ]
+
+    def _on_model_output_discarded(
+        self, event: Mapping[str, Any]
+    ) -> list[SessionUpdate]:
+        updates = self._fail_discarded(event)
+        if not event.get("instance_id") and event["discarded"].get("text_chars"):
+            updates.append(
+                agent_message("\n\n_The reply was cut off; answering again._\n\n")
+            )
+        return updates
+
+    def _on_model_retry(self, event: Mapping[str, Any]) -> list[SessionUpdate]:
+        updates = self._fail_discarded(event)
         wait = event.get("wait_seconds")
         reason = event.get("reason") or "the model call failed"
         notice = f"\n\n_Retrying: {reason}"
