@@ -173,6 +173,14 @@ def file_change_content(
     diff = change.get("diff")
     if isinstance(diff, str) and diff:
         return list(diff_hunks(path, diff))
+    if not change.get("truncated"):
+        # An empty diff: an empty new file, or a write that changed nothing.
+        said = (
+            f"Created empty file {path}"
+            if change.get("created")
+            else f"No change to {path}"
+        )
+        return [ContentToolCallContent(type="content", content=text(said))]
     added, removed = change.get("added"), change.get("removed")
     summary = f"{path}: too large to show"
     if added is not None and removed is not None:

@@ -220,3 +220,20 @@ def test_file_change_keeps_the_tool_output_with_the_diff(tmp_path):
 
     assert [item.type for item in update.content] == ["content", "diff"]
     assert update.content[0].content.text == "Updated /a"
+
+
+@pytest.mark.parametrize("created", [True, False])
+def test_file_change_with_an_empty_diff_is_not_called_too_large(created):
+    """An empty new file, or a write that changed nothing, has an empty diff;
+    only a truncated change is too large to show."""
+    from EvoScientist.acp.translate import file_change_content
+
+    counts = {"path": "/a", "added": 0, "removed": 0, "created": created}
+    empty = {**counts, "diff": ""}
+    truncated = {**counts, "truncated": True}
+
+    (shown,) = file_change_content(empty, "/a")
+    (too_large,) = file_change_content(truncated, "/a")
+
+    assert shown.content.text != too_large.content.text
+    assert "/a" in shown.content.text
