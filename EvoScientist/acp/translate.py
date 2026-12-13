@@ -140,7 +140,8 @@ def diff_hunks(path: str, diff: str) -> list[FileEditToolCallContent]:
                 )
             )
 
-    for line in diff.splitlines(keepends=True):
+    # Split at "\n" only: other line separators belong to the line's text.
+    for line in re.findall(r"[^\n]*\n|[^\n]+$", diff):
         if line.startswith("--- ") and old is None:
             continue
         if line.startswith("+++ ") and old is None:
@@ -198,6 +199,9 @@ class Translator:
         self._seen: set[str] = set()
         # Calls the editor shows as running: id -> tool name.
         self._open: dict[str, str] = {}
+        # Each call's output, kept to send with its diff: an update's content
+        # replaces the card's.
+        self._outputs: dict[str, list[ContentToolCallContent]] = {}
         self._todos: dict[str, list[dict[str, Any]]] = {}
         # Sub-agent instance -> the ``task`` call it runs under, and its lines.
         self._task_calls: dict[str, str] = {}
@@ -256,14 +260,18 @@ class Translator:
         self._open.pop(call_id, None)
         success = bool(event.get("success", True))
         output = _output(event.get("content"))
+        content = (
+            [ContentToolCallContent(type="content", content=text(output))]
+            if output
+            else []
+        )
+        self._outputs[call_id] = content
         updates: list[SessionUpdate] = [
             ToolCallProgress(
                 session_update="tool_call_update",
                 tool_call_id=call_id,
                 status="completed" if success else "failed",
-                content=[ContentToolCallContent(type="content", content=text(output))]
-                if output
-                else None,
+                content=content or None,
             )
         ]
         todos = self._todos.pop(call_id, None)
@@ -294,7 +302,10 @@ class Translator:
             ToolCallProgress(
                 session_update="tool_call_update",
                 tool_call_id=call_id,
-                content=file_change_content(change, self.work_dir),
+                content=[
+                    *self._outputs.pop(call_id, []),
+                    *file_change_content(change, self.work_dir),
+                ],
             )
         ]
 

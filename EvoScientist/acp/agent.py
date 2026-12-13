@@ -68,6 +68,8 @@ _INTERNAL = -32603
 _NOT_FOUND = -32002
 # Sessions per ``session/list`` page.
 _PAGE = 20
+# How long ``session/close`` waits for a stopped turn to finish.
+_CLOSE_WAIT_SECONDS = 10.0
 
 _AUTH_METHOD = "evoscientist-onboard"
 _ALLOW = "allow"
@@ -104,6 +106,8 @@ class _Session:
     # What the turn waits on, which decides how a cancel stops it.
     phase: str = "run"
     translator: Translator | None = None
+    # ``session/close`` has started: no new turn may begin.
+    closing: bool = False
 
 
 def _tool_path(uri: str, work_dir: Path) -> str:
@@ -117,7 +121,11 @@ def _tool_path(uri: str, work_dir: Path) -> str:
     parsed = urlparse(uri)
     if parsed.scheme != "file":
         return uri
-    path = normalize_path(url2pathname(parsed.path))
+    # A host other than this machine is a UNC share (file://server/share/...).
+    host = parsed.netloc if parsed.netloc not in ("", "localhost") else ""
+    path = normalize_path(
+        url2pathname(f"//{host}{parsed.path}" if host else parsed.path)
+    )
     if not path.is_relative_to(work_dir):
         return uri
     return "/" + path.relative_to(work_dir).as_posix()
@@ -404,6 +412,13 @@ class EvoScientistAgent:
         """A stored conversation as a session, in the folder it belongs to."""
         from ..paths import SessionDirs, normalize_path
 
+        open_session = self._sessions.get(session_id)
+        if open_session is not None and open_session.turn is not None:
+            # Replacing it would leave its running turn out of reach.
+            raise RequestError(
+                _INVALID_PARAMS,
+                f"Session {session_id} is running a prompt; reopen it once that ends",
+            )
         self._require_credentials()
         gateway = await self._ready_gateway()
         metadata = await gateway.get_thread_metadata(session_id) or {}
@@ -531,10 +546,22 @@ class EvoScientistAgent:
     async def close_session(
         self, session_id: str, **kwargs: Any
     ) -> CloseSessionResponse:
-        session = self._sessions.pop(session_id, None)
-        if session is not None and session.turn is not None and not session.cancelled:
-            session.cancelled = True
-            session.turn.cancel()
+        session = self._sessions.get(session_id)
+        if session is not None:
+            session.closing = True
+        turn = session.turn if session is not None else None
+        if session is not None and turn is not None:
+            if not session.cancelled and session.phase != "ending":
+                session.cancelled = True
+                turn.cancel()
+            # The turn's last updates go out before close answers.
+            try:
+                await asyncio.wait({turn}, timeout=_CLOSE_WAIT_SECONDS)
+            except asyncio.CancelledError:
+                # The editor gave up on closing: the session stays usable.
+                session.closing = False
+                raise
+        self._sessions.pop(session_id, None)
         return CloseSessionResponse()
 
     async def delete_session(
@@ -629,7 +656,12 @@ class EvoScientistAgent:
 
     async def cancel(self, session_id: str, **kwargs: Any) -> None:
         session = self._sessions.get(session_id)
-        if session is None or session.turn is None or session.cancelled:
+        if (
+            session is None
+            or session.turn is None
+            or session.cancelled
+            or session.phase == "ending"
+        ):
             return
         session.cancelled = True
         session.turn.cancel()
@@ -638,6 +670,8 @@ class EvoScientistAgent:
         self, session_id: str, prompt: list[Any], **kwargs: Any
     ) -> PromptResponse:
         session = self._session(session_id)
+        if session.closing:
+            raise RequestError(_INVALID_PARAMS, f"Session {session_id} is closing")
         if session.turn is not None:
             raise RequestError(
                 _INVALID_PARAMS, "A prompt is already running in this session"
@@ -664,13 +698,17 @@ class EvoScientistAgent:
             await self._stop(session)
             return PromptResponse(stop_reason="cancelled")
         finally:
-            # The turn stays taken until its last update is sent.
+            # The turn stays taken until its last update is sent; a cancel
+            # that arrives now has nothing left to stop.
+            session.phase = "ending"
             translator, session.translator = session.translator, None
-            if translator is not None:
-                with contextlib.suppress(ConnectionError):
-                    for update in translator.close_open_calls():
-                        await self._send(session_id, update)
-            session.turn = None
+            try:
+                if translator is not None:
+                    with contextlib.suppress(ConnectionError):
+                        for update in translator.close_open_calls():
+                            await self._send(session_id, update)
+            finally:
+                session.turn = None
 
     async def _stop(self, session: _Session) -> None:
         from ..backends import close_stopped_pause, stop_thread_runs
