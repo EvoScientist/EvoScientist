@@ -555,6 +555,15 @@ class ChildSessions:
         ]
         return updates
 
+    def fail_calls(
+        self, child_id: str, call_ids: Iterable[Any]
+    ) -> list[tuple[str, Any]]:
+        """End calls in *child_id* that get no result, such as a rejected one."""
+        return [
+            (child_id, update)
+            for update in self._translators[child_id].fail_calls(call_ids)
+        ]
+
     def finish(self, stop_reason: str) -> list[tuple[str, Any]]:
         """Every child still open goes idle when the parent's turn ends."""
         updates: list[tuple[str, Any]] = []

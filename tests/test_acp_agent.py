@@ -1430,6 +1430,43 @@ async def test_subagent_approval_is_asked_in_its_child_session(
     ]
 
 
+async def test_rejected_subagent_call_ends_in_its_child_session(
+    monkeypatch, tmp_path, config
+):
+    """One sub-agent pause with two calls, one allowed: the rejected call's
+    card in the child session ends at once."""
+    calls = [
+        {
+            "type": "subagent_tool_call",
+            "instance_id": "i1",
+            "name": "execute",
+            "args": {},
+            "id": f"call-{n}",
+        }
+        for n in (1, 2)
+    ]
+    batch = {**_approval(n=1), "instance_id": "i1", "subagent": "research"}
+    batch["action_requests"] += _approval(n=2)["action_requests"]
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[_START, *calls, batch, DONE], [DONE]])
+    )
+    editor = FakeEditor("allow", "reject")
+    agent, sid = await _session(
+        monkeypatch, tmp_path, config, gateway, editor, subagents=True
+    )
+
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    child = f"{sid}/i1"
+    ended = [
+        (u.tool_call_id, u.status)
+        for to, u in editor.sent
+        if to == child and u.session_update == "tool_call_update"
+    ]
+    # Failed before the resumed run; the allowed call ends with the turn.
+    assert ended[0] == ("call-2", "failed")
+
+
 async def test_requests_naming_a_child_session_are_refused(
     monkeypatch, tmp_path, config
 ):

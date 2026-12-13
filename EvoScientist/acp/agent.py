@@ -973,11 +973,30 @@ class EvoScientistAgent:
                 decision = {"type": "reject" if choice == _REJECT else "approve"}
                 answers.append(decision["type"])
             decisions.append(decision)
-            # A sub-agent's calls are lines on its ``task``, which goes on.
-            if decision["type"] == "reject" and not event.get("instance_id"):
-                for update in translator.fail_calls([request.get("tool_call_id")]):
-                    await self._send(session.session_id, update)
+            if decision["type"] == "reject":
+                await self._fail_rejected(
+                    session, translator, event, request.get("tool_call_id")
+                )
         return None if answers and "approve" not in answers else decisions
+
+    async def _fail_rejected(
+        self,
+        session: _Session,
+        translator: Translator,
+        event: Mapping[str, Any],
+        call_id: Any,
+    ) -> None:
+        """A rejected call gets no result: end its card now. A sub-agent's
+        call is on its child session; folded, it is a line on its ``task``,
+        which goes on."""
+        children = session.children
+        child = children.child_for(event.get("instance_id")) if children else None
+        if child is not None:
+            for to, update in children.fail_calls(child, [call_id]):
+                await self._send(to, update)
+        elif not event.get("instance_id"):
+            for update in translator.fail_calls([call_id]):
+                await self._send(session.session_id, update)
 
     async def _ask(
         self,
