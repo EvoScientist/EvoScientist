@@ -46,6 +46,8 @@ def _fresh(monkeypatch, tmp_path):
     launcher_mod.pick.cache_clear()
     sandbox._session_sandbox.cache_clear()
     monkeypatch.setattr(sandbox, "_started_groups", set())
+    # The developer's own TMPDIR would hold the folder otherwise.
+    monkeypatch.delenv("TMPDIR", raising=False)
     root = tmp_path / "tmproot"
     root.mkdir()
     monkeypatch.setattr(sandbox, "TMP_ROOT", str(root))
@@ -275,6 +277,49 @@ def test_a_tmpdir_that_cannot_be_created_names_the_cause(monkeypatch, error, fix
 
     assert reason.code is Code.TMPDIR_UNAVAILABLE
     assert fix in reason.text
+
+
+@pytest.mark.parametrize(
+    "inherited", ["short", "too long", "the root itself", "missing", "unusable"]
+)
+def test_the_tmpdir_folder_goes_into_a_short_inherited_tmpdir(
+    monkeypatch, tmp_path, caplog, inherited
+):
+    site = tmp_path / "site"
+    site.mkdir()
+    value = {
+        "short": site,
+        "too long": site,
+        "the root itself": sandbox.TMP_ROOT,
+        "missing": tmp_path / "gone",
+        "unusable": site,
+    }[inherited]
+    monkeypatch.setenv("TMPDIR", str(value))
+    # tmp_path is longer than any real limit; the limit is the variable here.
+    limit = 0 if inherited == "too long" else len(str(value))
+    monkeypatch.setattr(sandbox, "_MAX_SITE_ROOT", limit)
+    if inherited == "unusable":
+        real_mkdtemp = sandbox.tempfile.mkdtemp
+
+        def mkdtemp(prefix, dir):
+            if Path(dir) == site:
+                raise PermissionError(errno.EACCES, "denied")
+            return real_mkdtemp(prefix=prefix, dir=dir)
+
+        monkeypatch.setattr(sandbox.tempfile, "mkdtemp", mkdtemp)
+    _use(monkeypatch, InPlace())
+
+    with caplog.at_level("WARNING", logger="EvoScientist.sandbox"):
+        state = sandbox.for_session(tmp_path, None, None, dangerous=False).state
+
+    assert state.on
+    expected = site if inherited == "short" else Path(sandbox.TMP_ROOT)
+    assert sandbox._tmpdir.parent == expected
+    # Only a folder that should have worked is worth a warning.
+    assert ("using" in caplog.text) is (inherited == "unusable")
+    assert (
+        stat.S_IMODE(sandbox._tmpdir.stat().st_mode) == 0o700 or sys.platform == "win32"
+    )
 
 
 def test_the_launchers_session_check_gives_the_states_notes(monkeypatch, tmp_path):

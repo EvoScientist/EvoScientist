@@ -69,6 +69,11 @@ OPT_IN = "EVOSCIENTIST_SANDBOX"
 # A short folder: a Unix socket path is limited to about 100 bytes, and a
 # TMPDIR inside a deep workspace breaks multiprocessing managers on Python 3.12.
 TMP_ROOT = "/tmp"
+# An inherited TMPDIR up to this long holds the folder instead (clusters give
+# each job a large one while /tmp is small). Measured on Python 3.12: a
+# multiprocessing manager works under a root of up to 62 characters and fails
+# from 64; the rest is room for other sockets, such as tmux's.
+_MAX_SITE_ROOT = 46
 _GIT_TIMEOUT = 10
 
 
@@ -89,12 +94,38 @@ _tmpdir: Path | None = None
 _tmpdir_lock = threading.Lock()
 
 
+def _site_root() -> str | None:
+    """The inherited ``TMPDIR`` when it can hold the folder: an existing
+    absolute folder other than /tmp, short enough for socket names."""
+    value = os.environ.get("TMPDIR", "").strip()
+    if not value or not os.path.isabs(value) or len(value) > _MAX_SITE_ROOT:
+        return None
+    if not os.path.isdir(value) or resolved(value) == resolved(TMP_ROOT):
+        return None
+    return value
+
+
 def _process_tmpdir() -> Path:
-    """Create this process's ``TMPDIR`` folder on first use (mode 0700)."""
+    """Create this process's ``TMPDIR`` folder on first use (mode 0700), in
+    the inherited ``TMPDIR`` when it is short enough, else in /tmp.
+
+    Raises ``OSError`` from the /tmp attempt when both fail.
+    """
     global _tmpdir
     with _tmpdir_lock:
         if _tmpdir is None:
-            path = Path(tempfile.mkdtemp(prefix="evo-", dir=TMP_ROOT))
+            path = None
+            site = _site_root()
+            if site is not None:
+                try:
+                    path = Path(tempfile.mkdtemp(prefix="evo-", dir=site))
+                except OSError as exc:
+                    logger.warning(
+                        f"Could not create the commands' temporary folder in "
+                        f"{site} ({exc}); using {TMP_ROOT}."
+                    )
+            if path is None:
+                path = Path(tempfile.mkdtemp(prefix="evo-", dir=TMP_ROOT))
             os.chmod(path, 0o700)
             atexit.register(_remove_tmpdir, path)
             _tmpdir = path
@@ -136,15 +167,19 @@ def _remove_tmpdir(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
-def _tmp_fix(exc: OSError) -> str:
-    """What the user can do about a folder that could not be made in /tmp."""
+def _tmp_fix(exc: OSError, root: str | Path | None = None) -> str:
+    """What the user can do about a folder that could not be made in ``root``
+    (/tmp by default)."""
+    root = TMP_ROOT if root is None else root
     if exc.errno == errno.ENOSPC:
-        return f"Free space in {TMP_ROOT}"
+        return f"Free space in {root}"
     if exc.errno == errno.EROFS:
-        return f"{TMP_ROOT} is read-only: mount a writable {TMP_ROOT} (a tmpfs)"
+        return f"{root} is read-only: mount a writable {root} (a tmpfs)"
     if exc.errno in (errno.EACCES, errno.EPERM):
-        return f"This user cannot create folders in {TMP_ROOT}: make it writable (mode 1777)"
-    return f"Make sure {TMP_ROOT} exists and this user can write it"
+        return (
+            f"This user cannot create folders in {root}: make it writable (mode 1777)"
+        )
+    return f"Make sure {root} exists and this user can write it"
 
 
 def _ready_tmpdir(path: Path) -> None:
@@ -162,7 +197,7 @@ def _ready_tmpdir(path: Path) -> None:
             raise SandboxRefused(
                 f"The command did not run: the commands' temporary folder {path} "
                 f"was removed and could not be created again ({exc}). "
-                f"{_tmp_fix(exc)}, or restart EvoScientist."
+                f"{_tmp_fix(exc, path.parent)}, or restart EvoScientist."
             ) from None
         info = os.lstat(path)
     getuid = getattr(os, "getuid", None)
