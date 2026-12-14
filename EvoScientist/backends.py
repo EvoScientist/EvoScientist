@@ -2526,8 +2526,10 @@ _DRIVE_PATH_RE = re.compile(r"[A-Za-z]:([\\/]|$)")
 _CMD_SWITCHES_RE = re.compile(r"(?:/-?[A-Za-z0-9?]{1,2}(?::[^/\s]*)?)+")
 # cmd.exe commands whose switches are left as written. Mapped to `./s`, cmd
 # reads `.` plus `/s`, so `rd ./s ./q x` empties the current folder (#836).
+# They count wherever they appear (`if "%x%"=="1" rd`, `start cmd /c rd`); `dir`,
+# which changes nothing and is a common word, only as the command itself.
 _CMD_SWITCH_COMMANDS = frozenset(
-    {"rd", "rmdir", "del", "erase", "dir", "copy", "move", "xcopy", "cmd"}
+    {"rd", "rmdir", "del", "erase", "copy", "move", "xcopy", "cmd"}
 )
 
 
@@ -2644,9 +2646,12 @@ def _convert_command_paths(
     media_dirs: tuple[Path, ...] = (),
     workspace_root: str | None = None,
     after_cd: bool = False,
+    nested: bool = False,
 ) -> tuple[str, bool]:
     """:func:`convert_virtual_paths_in_command`, plus whether the result uses
-    the workspace's ``tmp/``; *after_cd* marks a substitution that runs after one."""
+    the workspace's ``tmp/``; *after_cd* marks a substitution that runs after one,
+    and *nested* the script of ``sh -c`` or a quoted substitution, which a POSIX
+    shell runs, so cmd.exe switches don't apply."""
     words = shell_syntax.parse(command)
     cd_starts = [
         int(token["start"])
@@ -2661,14 +2666,15 @@ def _convert_command_paths(
     }
     scripts = shell_syntax.shell_script_words(words.tokens)
     switch_words: set[int] = set()
-    if _runs_in_cmd():
-        # From one of these commands to the next operator, wherever it sits:
-        # `if exist x rd /s /q x`, `@rd`, `call rd`, `cmd /c rd`.
+    if not nested and _runs_in_cmd():
+        # From one of these commands to the next operator; `dir` as a plain
+        # argument (`python x.py dir /x`) is not one, so its words are paths.
         in_switch_command = False
-        for token in words.tokens:
+        for token, is_command_name in zip(words.tokens, words.name_flags, strict=True):
+            word = str(token["value"]).lstrip("@").lower().removesuffix(".exe")
             if token["type"] != "word":
                 in_switch_command = False
-            elif str(token["value"]).lstrip("@").lower() in _CMD_SWITCH_COMMANDS:
+            elif word in _CMD_SWITCH_COMMANDS or (is_command_name and word == "dir"):
                 in_switch_command = True
             elif in_switch_command:
                 switch_words.add(int(token["start"]))
@@ -2696,7 +2702,9 @@ def _convert_command_paths(
             and raw[0] not in script.replace('\\"', "")
         ):
             # The script of `sh -c` runs as a command line of its own.
-            converted, tmp = _convert_command_paths(script, **rules, after_cd=absolute)
+            converted, tmp = _convert_command_paths(
+                script, **rules, after_cd=absolute, nested=True
+            )
             uses_tmp = uses_tmp or tmp
             replacement = (
                 raw
@@ -2709,7 +2717,7 @@ def _convert_command_paths(
             replacement, tmp = shell_syntax.rewrite_substitutions(
                 raw,
                 lambda inner, absolute=absolute: _convert_command_paths(
-                    inner, **rules, after_cd=absolute
+                    inner, **rules, after_cd=absolute, nested=True
                 ),
             )
             uses_tmp = uses_tmp or tmp
@@ -2756,7 +2764,7 @@ def _convert_command_paths(
             replacement, tmp = shell_syntax.rewrite_substitutions(
                 replacement,
                 lambda inner, absolute=absolute: _convert_command_paths(
-                    inner, **rules, after_cd=absolute
+                    inner, **rules, after_cd=absolute, nested=True
                 ),
             )
             uses_tmp = uses_tmp or tmp
@@ -2803,7 +2811,9 @@ def _convert_command_paths(
         body = command[body_start:body_end]
         converted, tmp = shell_syntax.rewrite_substitutions(
             body,
-            lambda inner: _convert_command_paths(inner, **rules, after_cd=after_cd),
+            lambda inner: _convert_command_paths(
+                inner, **rules, after_cd=after_cd, nested=True
+            ),
             heredoc=True,
         )
         if converted != body:

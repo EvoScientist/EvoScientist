@@ -2021,9 +2021,9 @@ class TestSandboxCommandChecks:
             ("rd /s /q skills", "rd /s /q skills", "rd ./s ./q skills"),
             ("@RD /S/Q out", "@RD /S/Q out", "@RD ./S/Q out"),
             (
-                "if exist b rd /s /q b",
-                "if exist b rd /s /q b",
-                "if exist b rd ./s ./q b",
+                'if "%x%"=="1" rd /s /q b',
+                'if "%x%"=="1" rd /s /q b',
+                'if "%x%"=="1" rd ./s ./q b',
             ),
             ("dir /a:d /o:-d /?", "dir /a:d /o:-d /?", "dir ./a:d ./o:-d ./?"),
             ("cd x && rd /s y", "cd x && rd /s y", "cd x && rd C:/W/s y"),
@@ -2032,13 +2032,16 @@ class TestSandboxCommandChecks:
                 "dir /b ./tmp/a ./data/raw",
                 "dir ./b ./tmp/a ./data/raw",
             ),
-            # Words of other commands still map under cmd.exe.
+            # Words of other commands still map under cmd.exe: a later command,
+            # a plain argument named like a command, a POSIX shell's script.
             ("cat /x && del /q y", "cat ./x && del /q y", "cat ./x && del ./q y"),
+            ("python x.py dir /x", "python x.py dir ./x", "python x.py dir ./x"),
+            ('sh -c "rd /s x"', 'sh -c "rd ./s x"', 'sh -c "rd ./s x"'),
         ],
     )
     @pytest.mark.parametrize("bash", [False, True])
     def test_cmd_switches_are_not_mapped_as_paths(
-        self, monkeypatch, bash, command, in_cmd, in_bash
+        self, monkeypatch, tmp_path, bash, command, in_cmd, in_bash
     ):
         # As `./s`, cmd.exe reads `.` plus `/s`: `rd ./s ./q y` empties the
         # folder, and after a cd `rd C:\W/s` the workspace (#836).
@@ -2048,8 +2051,10 @@ class TestSandboxCommandChecks:
         monkeypatch.setattr(
             agent_shell, "agent_bash", lambda: object() if bash else None
         )
+        # Mapping `/tmp` creates <cwd>/tmp, so that case runs in tmp_path.
+        cwd = str(tmp_path) if "/tmp" in command else r"C:\W"
         expected = in_bash if bash else in_cmd
-        assert prepare_sandbox_command(command, r"C:\W") == (expected, None)
+        assert prepare_sandbox_command(command, cwd) == (expected, None)
 
     def test_protected_folders_inside_the_workspace_keep_their_host_path(
         self, tmp_workspace
