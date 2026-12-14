@@ -18,6 +18,7 @@ from langchain_core.messages import ToolMessage
 from ..mcp import session_sets
 from .memory import _current_thread_id
 from .proactive_mode import _read_proactive_mode
+from .utils import _tool_name
 
 
 class SessionMCPMiddleware(AgentMiddleware):
@@ -38,9 +39,15 @@ class SessionMCPMiddleware(AgentMiddleware):
     async def awrap_model_call(
         self, request: Any, handler: Callable[[Any], Awaitable[Any]]
     ) -> Any:
-        tools = self._tools()
-        if tools:
-            request = request.override(tools=[*request.tools, *tools])
+        tools = list(request.tools)
+        taken = {_tool_name(tool) for tool in tools}
+        for tool in self._tools():
+            # Providers refuse a request that names two tools alike.
+            if tool.name not in taken:
+                taken.add(tool.name)
+                tools.append(tool)
+        if len(tools) > len(request.tools):
+            request = request.override(tools=tools)
         return await handler(request)
 
     def wrap_tool_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:

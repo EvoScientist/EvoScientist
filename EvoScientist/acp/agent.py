@@ -89,6 +89,8 @@ _CLOSE_WAIT_SECONDS = 10.0
 _BUSY_WAIT_SECONDS = 5.0
 # How long the end of a turn waits for the results its stream did not carry.
 _LATE_RESULTS_SECONDS = 10.0
+# How long a prompt waits for the editor's MCP servers before it says so.
+_MCP_QUIET_SECONDS = 2.0
 
 _AUTH_METHOD = "evoscientist-onboard"
 _ALLOW = "allow"
@@ -245,9 +247,6 @@ class EvoScientistAgent:
             finally:
                 self._register_lock.release()
             self._note_drift(result)
-            if result.started:
-                # Here, not in the request: a cancelled request's start goes on.
-                self._reattach_mcp()
             return result
 
         await self._register_lock.acquire()
@@ -307,16 +306,6 @@ class EvoScientistAgent:
                 self._server = None
             gateway = await self._ready_gateway()
         return gateway
-
-    def _reattach_mcp(self) -> None:
-        """Attach every session's editor MCP servers to a server this process
-        started: the new one has none of them yet, perhaps at another address."""
-        from ..langgraph_dev.sdk import configured_langgraph_dev_url
-
-        url = configured_langgraph_dev_url()
-        for session in self._sessions.values():
-            if session.mcp is not None:
-                session.mcp.reattach(url)
 
     async def _server_error(self, message: str) -> RequestError:
         """Why there is no server. A Claude sign-in that is missing or expired
@@ -454,11 +443,9 @@ class EvoScientistAgent:
             notices=[self._drift_notice] * bool(self._drift_notice),
         )
         if mcp_servers:
-            from ..langgraph_dev.sdk import configured_langgraph_dev_url
             from .mcp import SessionMCP, editor_servers
 
             session.mcp = SessionMCP(
-                configured_langgraph_dev_url(),
                 session_id,
                 editor_servers(mcp_servers),
                 str(dirs.work_dir),
@@ -1080,16 +1067,21 @@ class EvoScientistAgent:
 
     async def _wait_for_mcp(self, session: _Session) -> None:
         """Let the editor's MCP servers attach before a run starts, and note the
-        ones that could not be connected once."""
+        ones that are not connected."""
         if session.mcp is None:
             return
-        await session.mcp.attached.wait()
-        if failures := session.mcp.failures():
-            session.notices.append(
-                "These MCP servers could not be connected and are left out: "
-                + "; ".join(failures)
+        ready = asyncio.ensure_future(session.mcp.ready())
+        if not (await asyncio.wait({ready}, timeout=_MCP_QUIET_SECONDS))[0]:
+            await self._send(
+                session.session_id,
+                agent_message("\n\n_Connecting the editor's MCP servers…_\n\n"),
             )
-            session.mcp.statuses = {}
+        await ready
+        if failures := session.mcp.new_failures():
+            session.notices.append(
+                "These MCP servers are not connected, so their tools are missing "
+                "for now: " + "; ".join(failures)
+            )
 
     async def _show(
         self, session: _Session, translator: Translator, event: Mapping[str, Any]

@@ -4,16 +4,25 @@ the routes that manage them and the middleware that gives them to the model."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import re
 import sys
+import time
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
+from anyio import BrokenResourceError
 from langchain_core.messages import ToolMessage
+from langchain_core.tools import ToolException
 
 from EvoScientist.mcp import session_sets
 
 _SERVER = str(Path(__file__).parent / "fakes" / "mcp_counter_server.py")
+_TOOLS = ("count", "where", "stall", "crash")
 
 
 @pytest.fixture(autouse=True)
@@ -40,6 +49,11 @@ def _text(result) -> str:
     return str(result)
 
 
+def _silent(name: str) -> dict:
+    """A server that starts and never answers."""
+    return {**_counter(name), "args": ["-c", "import time; time.sleep(600)"]}
+
+
 def _tool(thread_id: str, name: str):
     return next(t for t in session_sets.tools_for(thread_id) if t.name == name)
 
@@ -51,29 +65,217 @@ async def test_a_stdio_server_is_one_process_in_the_sessions_folder(tmp_path):
     second = await _tool("t-1", "counter_count").ainvoke({})
     where = await _tool("t-1", "counter_where").ainvoke({})
 
-    assert statuses == {"counter": {"status": "connected", "tools": 2}}
+    assert statuses == {"counter": {"status": "connected", "tools": len(_TOOLS)}}
     (n1, pid1), (n2, pid2) = (_text(first).split(), _text(second).split())
     assert (n1, n2) == ("1", "2")
     assert pid1 == pid2  # the same live process
     assert Path(_text(where)).resolve() == tmp_path.resolve()
 
 
-async def test_a_failing_server_is_reported_and_left_out(tmp_path):
-    bad = {
-        "name": "broken",
-        "transport": "stdio",
-        "command": sys.executable,
-        "args": ["-c", "raise SystemExit(3)"],
+async def test_tools_have_names_that_providers_accept(tmp_path):
+    """An editor's server name is free text, and the model sees it in the names
+    of the server's tools. Similar ones stay apart."""
+    similar = ["My Notes.v1", "My.Notes v1", "1st", "long" * 20]
+
+    await session_sets.attach("t-1", [_counter(n) for n in similar], str(tmp_path))
+
+    names = [tool.name for tool in session_sets.tools_for("t-1")]
+    assert {f"My_Notes_v1_{tool}" for tool in _TOOLS} < set(names)
+    assert len(set(names)) == len(similar) * len(_TOOLS)
+    assert all(re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_-]{,63}", name) for name in names)
+    pids = {
+        _text(await _tool("t-1", name).ainvoke({})).split()[1]
+        for name in names
+        if "count" in name
     }
+    assert len(pids) == len(similar)
+
+
+async def test_a_failing_server_is_reported_with_its_reason(tmp_path):
+    bad = {**_counter("broken"), "args": ["-c", "raise SystemExit(3)"]}
 
     statuses = await session_sets.attach("t-1", [bad, _counter()], str(tmp_path))
 
-    assert statuses["broken"]["status"] == "failed"
+    assert statuses["broken"] == {"status": "failed", "error": "Connection closed"}
     assert statuses["counter"]["status"] == "connected"
     assert {t.name for t in session_sets.tools_for("t-1")} == {
-        "counter_count",
-        "counter_where",
+        f"counter_{tool}" for tool in _TOOLS
     }
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (httpx.ConnectError("All connection attempts failed"), None),
+        (FileNotFoundError(2, "No such file or directory", "npx"), None),
+        (
+            httpx.LocalProtocolError("Illegal header value b's3cret'"),
+            "LocalProtocolError",
+        ),
+        (RuntimeError("Invalid API key: s3cret"), "RuntimeError"),
+        (BrokenResourceError(), "Connection closed"),
+        (
+            httpx.HTTPStatusError(
+                "Client error '401 Unauthorized' for url 'https://x/mcp?key=s3cret'",
+                request=httpx.Request("POST", "https://x/mcp?key=s3cret"),
+                response=httpx.Response(401),
+            ),
+            "HTTP 401",
+        ),
+    ],
+)
+async def test_the_reason_has_no_credentials(monkeypatch, error, reason):
+    @contextlib.asynccontextmanager
+    async def create_session(_connection):
+        raise ExceptionGroup("unhandled errors in a TaskGroup", [error])
+        yield
+
+    monkeypatch.setattr(
+        "langchain_mcp_adapters.sessions.create_session", create_session
+    )
+    server = {"name": "s", "transport": "streamable_http", "url": "https://x/mcp"}
+
+    statuses = await session_sets.attach("t-1", [server], None)
+
+    assert statuses["s"] == {"status": "failed", "error": reason or str(error)}
+
+
+async def test_a_node_server_without_node_says_how_to_install_it(monkeypatch, tmp_path):
+    monkeypatch.setattr("EvoScientist.paths.SERVER_PROCESS", True)  # no download
+    monkeypatch.setenv("PATH", str(tmp_path))
+
+    statuses = await session_sets.attach(
+        "t-1", [{"name": "n", "transport": "stdio", "command": "npx"}], str(tmp_path)
+    )
+
+    assert "Run 'EvoSci setup' to install Node.js" in statuses["n"]["error"]
+
+
+async def test_slow_servers_are_waited_for_together(monkeypatch, tmp_path):
+    started = []
+
+    def timeout(_transport):
+        started.append(time.monotonic())
+        return 0.5
+
+    monkeypatch.setattr("EvoScientist.mcp.client._get_tools_timeout", timeout)
+
+    statuses = await session_sets.attach(
+        "t-1", [_silent(name) for name in "abcd"], str(tmp_path)
+    )
+
+    assert len(started) == 4
+    assert started[-1] - started[0] < 0.5
+    assert statuses["d"] == {"status": "failed", "error": "no answer within 0.5 s"}
+
+
+async def test_a_lost_connection_fails_its_call_and_is_opened_again(tmp_path):
+    await session_sets.attach("t-1", [_counter()], str(tmp_path))
+    before = _text(await _tool("t-1", "counter_count").ainvoke({}))
+
+    with pytest.raises(ToolException, match="was lost"):
+        await asyncio.wait_for(_tool("t-1", "counter_crash").ainvoke({}), 20)
+    async with asyncio.timeout(20):
+        while True:
+            try:
+                after = _text(await _tool("t-1", "counter_count").ainvoke({}))
+                break
+            except ToolException:  # not connected again yet
+                await asyncio.sleep(0.02)
+
+    (n1, pid1), (n2, pid2) = before.split(), after.split()
+    assert (n1, n2) == ("1", "1")
+    assert pid1 != pid2
+
+
+async def test_an_error_of_the_call_itself_keeps_the_connection(monkeypatch, tmp_path):
+    from mcp import ClientSession, McpError
+    from mcp.types import ErrorData
+
+    await session_sets.attach("t-1", [_counter()], str(tmp_path))
+    before = _text(await _tool("t-1", "counter_count").ainvoke({}))
+    refused = McpError(ErrorData(code=-32000, message="quota used up"))
+    with monkeypatch.context() as patch:
+        patch.setattr(ClientSession, "call_tool", AsyncMock(side_effect=refused))
+        with pytest.raises(McpError, match="quota used up"):
+            await _tool("t-1", "counter_count").ainvoke({})
+
+    after = _text(await _tool("t-1", "counter_count").ainvoke({}))
+
+    assert (before.split()[1], after.split()[0]) == (after.split()[1], "2")
+
+
+async def test_a_tool_keeps_its_name_when_another_server_connects(tmp_path):
+    """The model was shown one server's tool: its call must not reach another."""
+    late = tmp_path / "late.py"
+    first = {**_counter("s" * 70 + "1"), "args": [str(late)]}
+    await session_sets.attach("t-1", [first, _counter("s" * 70 + "2")], str(tmp_path))
+    [name] = [t.name for t in session_sets.tools_for("t-1") if "count" in t.name]
+    before = _text(await _tool("t-1", name).ainvoke({}))
+
+    late.write_text(Path(_SERVER).read_text(encoding="utf-8"), encoding="utf-8")
+    async with asyncio.timeout(30):
+        while session_sets.renew("t-1")[first["name"]]["status"] != "connected":
+            await asyncio.sleep(0.05)
+    after = _text(await _tool("t-1", name).ainvoke({}))
+
+    assert (after.split()[0], after.split()[1]) == ("2", before.split()[1])
+
+
+async def test_a_new_set_replaces_the_one_before(tmp_path):
+    """Also when another one comes while the first still closes: the last one
+    stays, and no server of the others is left running."""
+    import psutil
+
+    def running():
+        return [
+            child.pid
+            for child in psutil.Process().children(recursive=True)
+            if _SERVER in child.cmdline()
+        ]
+
+    attach = partial(session_sets.attach, "t-1", cwd=str(tmp_path))
+    await attach([_counter()])
+    before = running()
+
+    second = asyncio.create_task(attach([_counter("second")]))
+    async with asyncio.timeout(10):
+        while "t-1" in session_sets._SETS:
+            await asyncio.sleep(0)
+    third = asyncio.create_task(attach([_counter("third")]))
+    await asyncio.wait_for(asyncio.gather(second, third), 30)
+
+    names = [tool.name for tool in session_sets.tools_for("t-1")]
+    assert names == [f"third_{tool}" for tool in _TOOLS]
+    assert len(running()) == len(before)
+    assert not set(running()) & set(before)
+
+
+async def test_closing_a_set_ends_a_call_that_runs(tmp_path):
+    """A background sub-agent can be in one when the editor closes the
+    session."""
+    await session_sets.attach("t-1", [_counter()], str(tmp_path))
+    call = asyncio.create_task(_tool("t-1", "counter_stall").ainvoke({}))
+    await _tool("t-1", "counter_count").ainvoke({})  # it has reached the server
+
+    await session_sets.detach("t-1")
+
+    with pytest.raises(ToolException, match="has ended"):
+        await asyncio.wait_for(call, 5)
+
+
+async def test_closing_does_not_wait_for_a_server_that_still_connects(tmp_path):
+    attaching = asyncio.create_task(
+        session_sets.attach("t-1", [_silent("a")], str(tmp_path))
+    )
+    async with asyncio.timeout(20):
+        while "t-1" not in session_sets._SETS:
+            await asyncio.sleep(0.02)
+
+    await asyncio.wait_for(session_sets.detach("t-1"), 8)
+
+    statuses = await asyncio.wait_for(attaching, 1)
+    assert statuses["a"]["status"] == "failed"
 
 
 async def _gone(thread_id: str) -> None:
@@ -82,33 +284,21 @@ async def _gone(thread_id: str) -> None:
             await asyncio.sleep(0.02)
 
 
-async def test_a_dropped_hold_closes_the_set_after_the_grace_period(monkeypatch):
-    monkeypatch.setattr(session_sets, "GRACE_SECONDS", 0.05)
+async def test_a_set_closes_once_it_is_no_longer_renewed(monkeypatch):
+    monkeypatch.setattr(session_sets, "LEASE_SECONDS", 0.5)
     await session_sets.attach("t-1", [], None)
 
-    first = session_sets.hold("t-1")
-    session_sets.release("t-1", first)
-    again = session_sets.hold("t-1")  # a quick reconnect keeps it
-    await asyncio.sleep(0.1)
-    assert "t-1" in session_sets._SETS
-    session_sets.release("t-1", again)
-    await _gone("t-1")
-    assert session_sets.hold("t-1") is None
-
-
-async def test_a_set_nobody_holds_closes_after_the_grace_period(monkeypatch):
-    """The adapter can go away before its first hold."""
-    monkeypatch.setattr(session_sets, "GRACE_SECONDS", 0.05)
-    await session_sets.attach("t-1", [], None)
-
+    for _ in range(14):  # over the lease
+        await asyncio.sleep(0.05)
+        assert session_sets.renew("t-1") == {}
     await _gone("t-1")
 
+    assert session_sets.renew("t-1") is None
 
-async def test_a_server_slower_than_the_grace_period_still_connects(
-    monkeypatch, tmp_path
-):
-    """A first ``npx`` download can take longer than the grace period."""
-    monkeypatch.setattr(session_sets, "GRACE_SECONDS", 0.05)
+
+async def test_a_server_slower_than_the_lease_still_connects(monkeypatch, tmp_path):
+    """A first ``npx`` download can take longer than the lease."""
+    monkeypatch.setattr(session_sets, "LEASE_SECONDS", 0.05)
     slow = _counter()
     slow["args"] = [
         "-c",
@@ -121,42 +311,7 @@ async def test_a_server_slower_than_the_grace_period_still_connects(
 
     assert statuses["counter"]["status"] == "connected"
     assert session_sets.tools_for("t-1")  # not closed during the start
-    await _gone("t-1")  # then unheld, it closes after the grace period
-
-
-async def test_a_stale_hold_does_not_close_the_set_that_replaced_its_own(monkeypatch):
-    monkeypatch.setattr(session_sets, "GRACE_SECONDS", 0.05)
-    await session_sets.attach("t-1", [], None)
-    stale = session_sets.hold("t-1")
-    await session_sets.attach("t-1", [], None)  # another window, same thread
-    fresh = session_sets.hold("t-1")
-
-    session_sets.release("t-1", stale)
-    await asyncio.sleep(0.15)
-
-    assert not session_sets.current("t-1", stale)
-    assert session_sets.current("t-1", fresh)
-
-
-@pytest.mark.parametrize("replaced", [False, True])
-async def test_a_hold_streams_a_few_lines_and_ends(monkeypatch, replaced):
-    """A server that stops waits for open responses: a hold must end."""
-    import EvoScientist.langgraph_dev.http as http
-
-    monkeypatch.setattr(http, "require_local_secret", lambda request: None)
-    monkeypatch.setattr(http, "_HOLD_INTERVAL_SECONDS", 0)
-    await session_sets.attach("t-1", [], None)
-    request = SimpleNamespace(path_params={"thread_id": "t-1"})
-
-    response = await http.hold_thread_mcp(request)
-    lines = []
-    async with asyncio.timeout(5):
-        async for line in response.body_iterator:
-            lines.append(line)
-            if replaced:
-                await session_sets.attach("t-1", [], None)
-
-    assert len(lines) == (1 if replaced else http._HOLD_LINES)
+    await _gone("t-1")  # then nobody renews it
 
 
 # --- the middleware -----------------------------------------------------------
@@ -180,12 +335,14 @@ async def test_middleware_adds_the_threads_tools_and_runs_them(monkeypatch, tmp_
     middleware = mod.SessionMCPMiddleware()
 
     async def model(request):
-        return [getattr(t, "name", t) for t in request.tools]
+        return [t.name for t in request.tools if not isinstance(t, dict)]
 
     async def run(request):
         return await request.tool.ainvoke({})
 
-    seen = await middleware.awrap_model_call(_model_request(["read_file"]), model)
+    # The agent has a tool of that name already: two would be refused.
+    own = [SimpleNamespace(name="read_file"), {"name": "counter_count"}]
+    seen = await middleware.awrap_model_call(_model_request(own), model)
     call = SimpleNamespace(
         tool=None,
         tool_call={"name": "counter_count", "id": "c1"},
@@ -196,9 +353,14 @@ async def test_middleware_adds_the_threads_tools_and_runs_them(monkeypatch, tmp_
     stripped = await middleware.awrap_model_call(_model_request([]), model)
 
     # An async sub-agent uses the session that launched it.
-    assert seen == ["read_file", "counter_count", "counter_where"]
+    assert seen == ["read_file", "counter_where", "counter_stall", "counter_crash"]
     assert _text(ran).startswith("1 ")
     assert stripped == []
+
+    # A call of the agent's own tool stays its own.
+    call.tool = SimpleNamespace(ainvoke=AsyncMock(return_value="own"))
+    proactive[0] = False
+    assert await middleware.awrap_tool_call(call, run) == "own"
 
 
 async def test_tools_of_a_closed_set_fail_with_a_clear_message(monkeypatch, tmp_path):
@@ -227,7 +389,7 @@ async def test_tools_of_a_closed_set_fail_with_a_clear_message(monkeypatch, tmp_
 
 
 async def test_async_subagent_launch_links_to_the_launching_session():
-    from unittest.mock import AsyncMock, MagicMock, patch
+    from unittest.mock import MagicMock, patch
 
     from EvoScientist.middleware.expert_async_subagent import EvoAsyncSubAgentMiddleware
     from EvoScientist.paths import Workspace
@@ -252,78 +414,270 @@ async def test_async_subagent_launch_links_to_the_launching_session():
     assert session_sets.owner("child") == "parent"
 
 
-# --- the routes ---------------------------------------------------------------
+def test_every_agent_has_the_editors_tools(monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+
+    from EvoScientist.EvoScientist import (
+        _get_default_middleware,
+        _inject_subagent_middleware,
+    )
+    from EvoScientist.paths import Workspace
+
+    model = MagicMock(profile={"max_input_tokens": 200_000})
+    monkeypatch.setattr("EvoScientist.EvoScientist._ensure_chat_model", lambda: model)
+    workspace = Workspace(tmp_path)
+    subagent = {"name": "helper"}
+    _inject_subagent_middleware([subagent], workspace=workspace)
+
+    for stack in (
+        _get_default_middleware(workspace=workspace),
+        _get_default_middleware(workspace=workspace, for_async_subagent=True),
+        subagent["middleware"],
+    ):
+        assert [m.name for m in stack].count("session_mcp") == 1
+
+
+# --- the routes and the adapter ------------------------------------------------
 
 
 @pytest.fixture
-def routes(monkeypatch):
-    from starlette.applications import Starlette
-    from starlette.routing import Route
+def routes(monkeypatch, no_workspace_setup):
+    """The server's own app, with its lifespan and secret."""
     from starlette.testclient import TestClient
 
-    import EvoScientist.langgraph_dev.http as http
+    from EvoScientist import local_secret
+    from EvoScientist.langgraph_dev.http import app
 
-    calls = []
+    monkeypatch.setattr(local_secret, "_value", None)
+    with TestClient(
+        app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)
+    ) as client:
+        yield client, {local_secret.HEADER: local_secret.ensure_local_secret()}
 
-    async def attach(thread_id, servers, cwd):
-        calls.append((thread_id, servers, cwd))
-        return {s["name"]: {"status": "connected", "tools": 0} for s in servers}
 
-    monkeypatch.setattr(session_sets, "attach", attach)
-    secret = {"X-EvoScientist-Local-Secret": "s3cret"}
+@pytest.mark.parametrize(
+    ("method", "path"), [("PUT", "mcp"), ("DELETE", "mcp"), ("POST", "mcp/renew")]
+)
+def test_routes_need_the_local_secret(routes, method, path):
+    client, _secret = routes
+
+    response = client.request(method, f"/api/threads/t-1/{path}", json={"servers": []})
+
+    assert response.status_code == 403
+
+
+def test_routes_attach_renew_and_close(routes):
+    client, secret = routes
+    url = "/api/threads/t-1/mcp"
+
+    missing = client.post(f"{url}/renew", headers=secret)
+    invalid = client.put(url, json={"servers": [{}]}, headers=secret)
+    put = client.put(
+        url, json={"servers": [{"name": "s", "transport": "x"}]}, headers=secret
+    )
+    renewed = client.post(f"{url}/renew", headers=secret)
+    client.delete(url, headers=secret)
+    closed = client.post(f"{url}/renew", headers=secret)
+
+    assert (missing.status_code, invalid.status_code) == (404, 400)
+    failed = {"s": {"status": "failed", "error": "unknown transport"}}
+    assert put.json() == renewed.json() == {"servers": failed}
+    assert (renewed.status_code, closed.status_code) == (200, 404)
+
+
+def test_the_server_closes_every_set_when_it_stops(routes):
+    client, secret = routes
+    client.put("/api/threads/t-1/mcp", json={"servers": []}, headers=secret)
+
+    client.__exit__(None, None, None)
+
+    assert session_sets._SETS == {}
+
+
+@pytest.fixture
+def adapter(monkeypatch, tmp_path):
+    """An adapter's session, talking to the server's app without a socket."""
+    import EvoScientist.acp.mcp as acp_mcp
+    from EvoScientist import local_secret
+    from EvoScientist.langgraph_dev import registration
+    from EvoScientist.langgraph_dev.http import app
+
+    value = local_secret.ensure_local_secret()
+    monkeypatch.setattr(local_secret, "_value", value)
     monkeypatch.setattr(
-        http,
-        "require_local_secret",
-        lambda request: (
-            None
-            if request.headers.get("X-EvoScientist-Local-Secret") == "s3cret"
-            else http.JSONResponse({"error": "local_secret_required"}, status_code=403)
-        ),
+        registration, "secret_headers", lambda _url: {local_secret.HEADER: value}
     )
-    app = Starlette(
-        routes=[
-            Route("/api/threads/{thread_id}/mcp", http.put_thread_mcp, methods=["PUT"]),
-            Route(
-                "/api/threads/{thread_id}/mcp",
-                http.delete_thread_mcp,
-                methods=["DELETE"],
-            ),
-            Route(
-                "/api/threads/{thread_id}/mcp/hold",
-                http.hold_thread_mcp,
-                methods=["GET"],
-            ),
-        ]
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        partial(httpx.AsyncClient, transport=httpx.ASGITransport(app)),
     )
-    return TestClient(app), secret, calls
+    monkeypatch.setattr(acp_mcp, "_RENEW_SECONDS", 0.05)
+    monkeypatch.setattr(session_sets, "LEASE_SECONDS", 0.5)
+    return lambda servers=None: acp_mcp.SessionMCP(
+        "t-1", servers or [_counter()], str(tmp_path)
+    )
 
 
-def test_routes_need_the_local_secret(routes):
-    client, _secret, calls = routes
+async def test_the_adapter_keeps_the_set_and_closes_it(adapter):
+    session = adapter()
+    await asyncio.wait_for(session.ready(), 20)
+    assert session.new_failures() == []
+    tools = session_sets.tools_for("t-1")
 
-    assert client.put("/api/threads/t-1/mcp", json={"servers": []}).status_code == 403
-    assert client.get("/api/threads/t-1/mcp/hold").status_code == 403
-    assert calls == []
+    await asyncio.sleep(1.2)  # more than two leases
+    assert session_sets.tools_for("t-1") == tools  # the same connection
+
+    await session.close()
+    assert session_sets.tools_for("t-1") == []
 
 
-def test_put_attaches_and_hold_needs_a_set(routes):
-    client, secret, calls = routes
-    body = {
-        "servers": [{"name": "s", "transport": "stdio", "command": "x"}],
-        "cwd": "/w",
-    }
+async def test_a_prompt_gets_the_servers_back_after_a_restart(adapter, monkeypatch):
+    """Whoever started the server again, at whatever address, and before the
+    next renewal."""
+    from EvoScientist.langgraph_dev import registration
 
-    put = client.put("/api/threads/t-1/mcp", json=body, headers=secret)
-    missing = client.get("/api/threads/t-2/mcp/hold", headers=secret)
-    invalid = client.put("/api/threads/t-1/mcp", json={"servers": [{}]}, headers=secret)
+    monkeypatch.setattr("EvoScientist.acp.mcp._RENEW_SECONDS", 600)
+    session = adapter()
+    await asyncio.wait_for(session.ready(), 20)
+    await session_sets.close_all()  # what a restart loses
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.sdk.configured_langgraph_dev_url",
+        lambda: "http://127.0.0.1:2",
+    )
+    secret = registration.secret_headers("")
+    monkeypatch.setattr(
+        registration, "secret_headers", lambda url: secret if url.endswith(":2") else {}
+    )
 
-    assert put.json() == {
-        "servers": {"s": {"status": "connected", "tools": 0}},
-        "boot": session_sets.BOOT_TOKEN,
-    }
-    assert calls == [("t-1", body["servers"], "/w")]
-    assert missing.status_code == 404
-    assert invalid.status_code == 400
+    await asyncio.wait_for(session.ready(), 20)
+
+    assert len(session_sets.tools_for("t-1")) == len(_TOOLS)
+    session.stop()
+    await _gone("t-1")
+
+
+async def test_a_server_at_a_new_address_that_cannot_attach_is_reported(
+    adapter, monkeypatch
+):
+    """It never had the set, so the statuses of the one before say nothing."""
+    from EvoScientist.langgraph_dev import registration
+
+    monkeypatch.setattr("EvoScientist.acp.mcp._RENEW_SECONDS", 600)
+    session = adapter()
+    await asyncio.wait_for(session.ready(), 20)
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.sdk.configured_langgraph_dev_url",
+        lambda: "http://127.0.0.1:2",
+    )
+    monkeypatch.setattr(
+        registration, "secret_headers", Mock(side_effect=RuntimeError("starting"))
+    )
+
+    await asyncio.wait_for(session.ready(), 5)
+
+    assert session.new_failures() == [
+        "the editor's MCP servers: could not attach them (starting)"
+    ]
+    session.stop()
+
+
+async def test_a_cancelled_prompt_leaves_the_attach_running(adapter, monkeypatch):
+    attached = []
+    attach = session_sets.attach
+
+    async def counted(*args):
+        attached.append(args)
+        return await attach(*args)
+
+    monkeypatch.setattr(session_sets, "attach", counted)
+    monkeypatch.setattr("EvoScientist.acp.mcp._RENEW_SECONDS", 600)
+    session = adapter()
+    await asyncio.wait_for(session.ready(), 20)
+    await session_sets.close_all()  # the prompt is the first to notice
+    waiting = asyncio.create_task(session.ready())
+    async with asyncio.timeout(10):
+        while len(attached) < 2:
+            await asyncio.sleep(0)
+    waiting.cancel()
+
+    await asyncio.wait_for(session.ready(), 20)
+
+    assert len(session_sets.tools_for("t-1")) == len(_TOOLS)
+    assert len(attached) == 2
+    await session.close()
+
+
+async def test_a_failure_to_attach_is_reported_once(adapter, monkeypatch):
+    from EvoScientist.langgraph_dev import registration
+
+    def refuse(_url):
+        raise RuntimeError("the server is older than this EvoScientist")
+
+    monkeypatch.setattr(registration, "secret_headers", refuse)
+    session = adapter()
+    await asyncio.wait_for(session.ready(), 5)
+
+    assert session.new_failures() == [
+        "the editor's MCP servers: could not attach them (the server is older "
+        "than this EvoScientist)"
+    ]
+    await asyncio.wait_for(session.ready(), 5)
+    assert session.new_failures() == []
+    session.stop()
+
+
+async def test_a_server_is_reported_as_it_is_now(adapter, monkeypatch, tmp_path):
+    """Not as it was when the session opened: the prompt may come later."""
+    late = tmp_path / "late.py"
+    session = adapter([{**_counter("late"), "args": [str(late)]}])
+    await asyncio.wait_for(session.ready(), 20)
+    assert session.new_failures() == ["late: Connection closed"]
+
+    late.write_text(Path(_SERVER).read_text(encoding="utf-8"), encoding="utf-8")
+    async with asyncio.timeout(30):
+        while not session_sets.tools_for("t-1"):
+            await asyncio.sleep(0.05)
+    await asyncio.wait_for(session.ready(), 5)
+
+    # It fails again, starts and never answers: that is a new failure.
+    late.write_text("import time; time.sleep(600)", encoding="utf-8")
+    with contextlib.suppress(ToolException):
+        await _tool("t-1", "late_crash").ainvoke({})
+    async with asyncio.timeout(10):
+        while session_sets.renew("t-1")["late"]["status"] == "connected":
+            await asyncio.sleep(0.05)
+    await asyncio.wait_for(session.ready(), 5)
+    assert session.new_failures() == ["late: connection lost"]
+    await session.close()
+
+
+async def test_a_restart_during_a_renewal_is_noticed(adapter, monkeypatch):
+    """The prompt that finds the server restarted does not settle for the
+    renewal that the old server left hanging."""
+    monkeypatch.setattr("EvoScientist.acp.mcp._RENEW_SECONDS", 600)
+    session = adapter()
+    await asyncio.wait_for(session.ready(), 20)
+    stuck = asyncio.Event()
+    send = session._send
+
+    async def dying(*_args, **_kwargs):
+        monkeypatch.setattr(session, "_send", send)
+        await stuck.wait()
+        raise httpx.ReadError("")
+
+    monkeypatch.setattr(session, "_send", dying)
+    renewal = asyncio.create_task(session.ready())
+    await asyncio.sleep(0)
+    await session_sets.close_all()
+    prompt = asyncio.create_task(session.ready())
+    await asyncio.sleep(0)
+    stuck.set()
+
+    await asyncio.wait_for(asyncio.gather(renewal, prompt), 20)
+
+    assert len(session_sets.tools_for("t-1")) == len(_TOOLS)
+    await session.close()
 
 
 def test_middleware_lets_a_synchronous_run_call_its_tools():

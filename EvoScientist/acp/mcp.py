@@ -1,24 +1,21 @@
 """The editor's MCP servers, attached to a session on the background server.
 
-The adapter sends each session's servers to the server (``PUT``), and holds a
-streaming request open while the session lives; the server closes the set
-shortly after that request drops, so no exit path leaves processes behind.
-The first line of the held stream is the server's boot token: a new one means
-the server restarted and lost the set, which is then sent again.
+The adapter sends each session's servers to the server (``PUT``) and renews
+them while the session lives; the server closes a set that is no longer
+renewed, so no exit path leaves processes behind. A renewal that finds no set,
+as after a restart, sends it again.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# How long to wait before trying again after a hold failed; doubles on each
-# failure in a row.
-_RETRY_SECONDS = 1.0
+# A third of the server's lease (``session_sets.LEASE_SECONDS``).
+_RENEW_SECONDS = 10.0
 
 
 def editor_servers(servers: list[Any]) -> list[dict[str, Any]]:
@@ -45,122 +42,131 @@ def editor_servers(servers: list[Any]) -> list[dict[str, Any]]:
     return result
 
 
-def _secret_headers(url: str) -> dict[str, str]:
-    """Headers that prove this process is the server's own user."""
-    from ..langgraph_dev.registration import secret_headers
+def _address() -> str:
+    """Asked for each request: a server started again may have another one."""
+    from ..langgraph_dev.sdk import configured_langgraph_dev_url
 
-    return secret_headers(url)
+    return configured_langgraph_dev_url().rstrip("/")
 
 
 class SessionMCP:
     """One session's editor MCP servers on the server, kept attached."""
 
-    def __init__(self, url: str, thread_id: str, servers: list[dict], cwd: str) -> None:
-        self.url = url.rstrip("/")
+    def __init__(self, thread_id: str, servers: list[dict], cwd: str) -> None:
         self.thread_id = thread_id
         self.servers = servers
         self.cwd = cwd
-        self.statuses: dict[str, Any] = {}
-        self.attached = asyncio.Event()
-        self._boot: str | None = None
-        self._task = asyncio.create_task(self._hold(), name=f"acp-mcp-{thread_id}")
+        # Each server's status at the last answer.
+        self._statuses: dict[str, Any] = {}
+        # The failed ones a prompt has shown.
+        self._told: set[str] = set()
+        # The address of the server that has the set.
+        self._attached = ""
+        # The headers for it, from when it was last verified.
+        self._headers: dict[str, str] = {}
+        self._lock = asyncio.Lock()
+        self._renewals: set[asyncio.Task] = set()
+        self._task = asyncio.create_task(self._keep(), name=f"acp-mcp-{thread_id}")
 
-    def _path(self, suffix: str = "") -> str:
-        return f"{self.url}/api/threads/{self.thread_id}/mcp{suffix}"
-
-    async def _attach(self, client: Any, headers: dict[str, str]) -> None:
-        response = await client.put(
-            self._path(),
-            json={"servers": self.servers, "cwd": self.cwd},
-            headers=headers,
-            timeout=None,
-        )
-        response.raise_for_status()
-        body = response.json()
-        self.statuses = body.get("servers", {})
-        self._boot = body.get("boot")
-        self.attached.set()
-
-    async def _hold(self) -> None:
-        import httpx
-
-        failures = 0
-        headers: dict[str, str] | None = None
+    async def _keep(self) -> None:
         while True:
+            await self.ready()
+            await asyncio.sleep(_RENEW_SECONDS)
+
+    async def ready(self) -> None:
+        """Renew the set, attaching it when the server has none. A prompt waits
+        here; one that is cancelled leaves the attach running."""
+        renewal = asyncio.create_task(self._renew())
+        self._renewals.add(renewal)
+        renewal.add_done_callback(self._renewals.discard)
+        await asyncio.shield(renewal)
+
+    async def _renew(self) -> None:
+        # One at a time. One that waited still asks: the server may have
+        # restarted under the one before it.
+        async with self._lock:
+            url = _address()
             try:
-                if headers is None:
-                    headers = await asyncio.to_thread(_secret_headers, self.url)
-                async with httpx.AsyncClient(trust_env=False) as client:
-                    if self._boot is None:
-                        await self._attach(client, headers)
-                    async with client.stream(
-                        "GET", self._path("/hold"), headers=headers, timeout=None
-                    ) as response:
-                        if response.status_code == 404:
-                            # The server lost the set (it restarted): send it again.
-                            self._boot = None
-                            continue
+                if self._attached == url:
+                    response = await self._send(url, "POST", "/renew", timeout=10)
+                    if response.status_code != 404:
                         response.raise_for_status()
-                        async for line in response.aiter_lines():
-                            if not line.startswith("{"):
-                                continue
-                            if json.loads(line).get("boot") != self._boot:
-                                self._boot = None
-                                break
-                # A hold ends after a few seconds: hold again at once.
-                failures = 0
-                continue
-            except asyncio.CancelledError:
-                raise
+                        self._note(response.json()["servers"])
+                        return
+                    self._attached = ""
+                # Each server has its own limit there.
+                response = await self._send(
+                    url,
+                    "PUT",
+                    json={"servers": self.servers, "cwd": self.cwd},
+                    timeout=None,
+                )
+                response.raise_for_status()
+                self._note(response.json()["servers"])
+                self._attached = url
             except Exception as exc:
-                failures += 1
-                headers = None
-                if not self.attached.is_set():
-                    self.statuses = {
-                        "the editor's MCP servers": {
-                            "status": "failed",
-                            "error": f"could not attach them ({exc})",
-                        }
-                    }
-                    self.attached.set()  # a prompt must not wait forever
-                logger.log(
-                    logging.WARNING if failures == 1 else logging.DEBUG,
-                    "Lost the hold on thread %s's MCP servers; holding again",
+                self._headers = {}
+                error = f"could not attach them ({exc})"
+                statuses = {
+                    "the editor's MCP servers": {"status": "failed", "error": error}
+                }
+                if self._attached == url or statuses == self._statuses:
+                    logger.debug(
+                        "Renewing %s's MCP servers", self.thread_id, exc_info=True
+                    )
+                    return
+                self._note(statuses)
+                logger.warning(
+                    "Could not attach thread %s's MCP servers",
                     self.thread_id,
                     exc_info=True,
                 )
-                await asyncio.sleep(min(_RETRY_SECONDS * 2 ** (failures - 1), 30.0))
 
-    def failures(self) -> list[str]:
-        return [
-            f"{name}: {status.get('error')}"
-            for name, status in self.statuses.items()
-            if status.get("status") != "connected"
-        ]
+    async def _send(
+        self, url: str, method: str, suffix: str = "", **kwargs: Any
+    ) -> Any:
+        import httpx
+
+        from ..langgraph_dev.registration import secret_headers
+
+        # Only a renewal trusts the server it talked to seconds ago.
+        if method != "POST" or not self._headers:
+            self._headers = await asyncio.to_thread(secret_headers, url)
+        async with httpx.AsyncClient(trust_env=False) as client:
+            return await client.request(
+                method,
+                f"{url}/api/threads/{self.thread_id}/mcp{suffix}",
+                headers=self._headers,
+                **kwargs,
+            )
+
+    def _note(self, statuses: dict[str, Any]) -> None:
+        self._statuses = statuses
+        self._told &= self._failed().keys()  # one that came back can fail again
+
+    def _failed(self) -> dict[str, str]:
+        return {
+            name: status["error"]
+            for name, status in self._statuses.items()
+            if status["status"] != "connected"
+        }
+
+    def new_failures(self) -> list[str]:
+        """What is not connected and was not returned here before."""
+        failed = self._failed()
+        told, self._told = self._told, set(failed)
+        return [f"{name}: {failed[name]}" for name in failed if name not in told]
 
     def stop(self) -> None:
-        """Stop holding; the server closes the set after its grace period."""
-        self._task.cancel()
-
-    def reattach(self, url: str) -> None:
-        """Attach again now: the server restarted, perhaps at another address,
-        and has no set for this thread. A prompt waits on ``attached``."""
-        self._task.cancel()
-        self.url = url.rstrip("/")
-        self._boot = None
-        self.statuses = {}
-        self.attached.clear()
-        self._task = asyncio.create_task(self._hold(), name=f"acp-mcp-{self.thread_id}")
+        """Stop renewing; the server closes the set when its lease is over."""
+        for task in (self._task, *self._renewals):
+            task.cancel()
 
     async def close(self) -> None:
         """Close the set now (``session/close``)."""
-        import httpx
-
         self.stop()
         try:
-            headers = await asyncio.to_thread(_secret_headers, self.url)
-            async with httpx.AsyncClient(trust_env=False) as client:
-                await client.delete(self._path(), headers=headers, timeout=10)
+            (await self._send(_address(), "DELETE", timeout=10)).raise_for_status()
         except Exception:
             logger.warning(
                 "Could not close thread %s's MCP servers; the server closes them "

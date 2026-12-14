@@ -4,32 +4,83 @@ An ACP editor sends its MCP servers with each session. They are never
 persisted: the adapter ``PUT``s them per thread, the server connects to each
 and keeps one live connection per server (a stdio server is one process for
 the life of the set), and the session middleware hands the tools to the
-model. A set closes on ``DELETE``, when the adapter's held request has been
-gone for :data:`GRACE_SECONDS`, or at server shutdown. The table is lost when
-the server restarts; :data:`BOOT_TOKEN` tells the adapter to send it again.
+model. A set closes on ``DELETE``, at server shutdown, or once the adapter has
+not renewed it for :data:`LEASE_SECONDS`. The table is lost when the server
+restarts: a renewal then finds no set, and the adapter sends it again.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
-import uuid
+import re
+import weakref
+from collections.abc import Iterable
+from functools import partial
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
-BOOT_TOKEN = uuid.uuid4().hex
-# How long a set outlives its adapter's held request: a quick reconnect keeps
-# its processes.
-GRACE_SECONDS = 30.0
-# A connection that dies is reopened this many times in a row before the
-# server is given up on.
+# A set nobody renewed for this long closes. The adapter renews it more often.
+LEASE_SECONDS = 30.0
+# A server that cannot be reached is tried again this many times in a row.
 _RECONNECTS = 3
+# The longest tool name every provider takes.
+_NAME_LENGTH = 64
 ENDED_MESSAGE = (
     "The editor session that provided this tool has ended, so the tool is no "
     "longer available."
 )
+_LOST_MESSAGE = (
+    "The connection to this tool's MCP server was lost and is being opened "
+    "again. If the call changes something, check whether it ran before repeating "
+    "it."
+)
+
+
+def _clean(name: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]", "_", name)
+
+
+def _prefixes(servers: Iterable[str]) -> dict[str, str]:
+    """What each server's tool names start with: an editor's server name is free
+    text, and providers refuse most characters. Similar names get a number."""
+    prefixes: dict[str, str] = {}
+    for server in servers:
+        base = _clean(server)
+        if not base[:1].isalpha():
+            base = f"_{base}"
+        prefix, n = base, 1
+        while prefix in prefixes.values():
+            n += 1
+            prefix = f"{base}_{n}"
+        prefixes[server] = prefix
+    return prefixes
+
+
+def _reason(exc: BaseException) -> str:
+    """Why a connection failed. Other errors can quote the URL or a header, and
+    with them a credential: only their type is named."""
+    import httpx
+
+    while isinstance(exc, BaseExceptionGroup):  # the transports' task groups
+        exc = exc.exceptions[0]
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    if _is_lost(exc):
+        return "Connection closed"
+    known = isinstance(exc, (OSError, httpx.ConnectError))
+    return (known and str(exc)) or type(exc).__name__
+
+
+def _is_lost(exc: BaseException) -> bool:
+    """Whether a request failed because its connection is gone."""
+    from anyio import BrokenResourceError, ClosedResourceError
+    from mcp.shared.exceptions import McpError
+
+    if isinstance(exc, McpError):
+        return str(exc) in ("Connection closed", "Session terminated")
+    return isinstance(exc, (ClosedResourceError, BrokenResourceError))
 
 
 class _Server:
@@ -39,13 +90,24 @@ class _Server:
     a session from another task.
     """
 
-    def __init__(self, name: str, connection: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        name: str,
+        prefix: str,
+        connection: dict[str, Any],
+        names: dict[str, tuple[str, str]],
+    ) -> None:
         self.name = name
+        self.prefix = prefix
         self.connection = connection
+        self._names = names
         self.tools: list[Any] = []
         self.error: str | None = None
         self.ready = asyncio.Event()
-        self._closing = asyncio.Event()
+        self._closing = False
+        self._connected = False
+        # Set once the current connection is gone or has to go.
+        self._left = asyncio.Event()
         self._task = asyncio.create_task(self._own(), name=f"mcp-session-{name}")
 
     async def _own(self) -> None:
@@ -53,42 +115,102 @@ class _Server:
         from langchain_mcp_adapters.tools import load_mcp_tools
 
         failures = 0
-        while not self._closing.is_set():
+        while not self._closing:
+            left = self._left = asyncio.Event()
             try:
                 async with create_session(self.connection) as session:
                     await session.initialize()
-                    self.tools = await load_mcp_tools(
-                        session, server_name=self.name, tool_name_prefix=True
+                    tools = await load_mcp_tools(
+                        session,
+                        server_name=self.name,
+                        tool_interceptors=[partial(self._call, left)],
                     )
+                    self.tools = [tool for tool in tools if self._take_name(tool)]
                     self.error = None
                     failures = 0
+                    self._connected = True
                     self.ready.set()
-                    await self._closing.wait()
-            except Exception as exc:  # the server failed or its connection died
-                self.tools = []
-                self.error = str(exc) or type(exc).__name__
+                    try:
+                        await left.wait()
+                    finally:
+                        self._connected = False
+                        self.error = "connection lost"  # until it is back
+            except Exception as exc:
+                self.error = _reason(exc)
                 failures += 1
                 logger.warning("Editor MCP server %r: %s", self.name, self.error)
                 self.ready.set()
+                left.set()
                 if failures > _RECONNECTS:
+                    self.tools = []
                     return
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self._closing.wait(), 2.0**failures)
+                await asyncio.sleep(2.0**failures)
+
+    def _take_name(self, tool: Any) -> bool:
+        """Name *tool* for the model, unless another tool has that name."""
+        own = (self.name, tool.name)
+        name = _clean(tool.name)[:50]
+        tool.name = f"{self.prefix[: _NAME_LENGTH - len(name) - 1]}_{name}"
+        return self._names.setdefault(tool.name, own) == own
+
+    async def _call(self, left: asyncio.Event, request: Any, handler: Any) -> Any:
+        """Run one tool call. The MCP client lets a call wait forever once its
+        session has closed, and does not say when the connection has died."""
+        from langchain_core.tools import ToolException
+
+        call = asyncio.ensure_future(handler(request))
+        gone = asyncio.ensure_future(left.wait())
+        try:
+            await asyncio.wait({call, gone}, return_when=asyncio.FIRST_COMPLETED)
+            if call.done():
+                return call.result()
+        except Exception as exc:
+            if not _is_lost(exc):
+                raise
+            left.set()
+        finally:
+            call.cancel()
+            gone.cancel()
+        raise ToolException(ENDED_MESSAGE if self._closing else _LOST_MESSAGE)
+
+    def status(self) -> dict[str, Any]:
+        if self.error:
+            return {"status": "failed", "error": self.error}
+        return {"status": "connected", "tools": len(self.tools)}
 
     async def close(self) -> None:
-        self._closing.set()
-        try:
-            await asyncio.wait_for(self._task, 10)
-        except Exception:
+        self._closing = True
+        self._left.set()
+        if not self._connected:  # there is no session to leave cleanly
+            self.error = "closed before it connected"
+            self.ready.set()
+            self._task.cancel()
+        _, running = await asyncio.wait({self._task}, timeout=10)
+        if running:
             logger.warning("Editor MCP server %r did not close cleanly", self.name)
             self._task.cancel()
 
 
 class _Set:
-    def __init__(self, servers: dict[str, _Server]) -> None:
-        self.servers = servers
-        self.holds = 0
+    def __init__(
+        self, connections: dict[str, dict[str, Any]], failed: dict[str, str]
+    ) -> None:
+        prefixes = _prefixes(connections)
+        # Tool name -> its server and tool. Kept while the set lives: a call must
+        # reach the tool the model was shown, whichever server connects later.
+        names: dict[str, tuple[str, str]] = {}
+        self.servers = {
+            n: _Server(n, prefixes[n], c, names) for n, c in connections.items()
+        }
+        self.failed = failed
+        self.renewed = True
         self.expiry: asyncio.Task | None = None
+
+    def statuses(self) -> dict[str, Any]:
+        return {name: s.status() for name, s in self.servers.items()} | {
+            name: {"status": "failed", "error": error}
+            for name, error in self.failed.items()
+        }
 
     def tools(self) -> list[Any]:
         return [tool for server in self.servers.values() for tool in server.tools]
@@ -100,23 +222,43 @@ class _Set:
 
 
 _SETS: dict[str, _Set] = {}
+# One replacement of a thread's set at a time, in the order they came.
+_LOCKS: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 # Async sub-agent thread -> the thread whose set it uses.
 _PARENTS: dict[str, str] = {}
-# Thread id -> the servers of its closed set, so calls to their tools fail
-# with a clear message.
+# Thread id -> the tools of its closed set, so calls to them fail with a clear
+# message.
 _ENDED: dict[str, set[str]] = {}
 
 
-def _connections(servers: list[dict[str, Any]], cwd: str | None) -> dict[str, dict]:
-    """Loader connections for the editor's servers; stdio ones start in *cwd*."""
-    from .client import _build_connections
+def _connections(
+    servers: list[dict[str, Any]], cwd: str | None
+) -> tuple[dict[str, dict], dict[str, str]]:
+    """Loader connections for the editor's servers, and why the others have
+    none; stdio servers start in *cwd*."""
+    from .client import (
+        _build_connections,
+        _ensure_node_for_stdio,
+        _unresolved_node_servers,
+    )
 
     config = {server["name"]: server for server in servers}
-    connections = _build_connections(config)
+    _ensure_node_for_stdio(config)
+    failed = {
+        name: f"{config[name]['command']} was not found on PATH. Run 'EvoSci "
+        "setup' to install Node.js, then open the session again"
+        for name in _unresolved_node_servers(config)
+    }
+    connections = _build_connections(
+        {name: server for name, server in config.items() if name not in failed}
+    )
+    for name in config:
+        if name not in connections:
+            failed.setdefault(name, "unknown transport")
     for connection in connections.values():
         if connection["transport"] == "stdio" and cwd:
             connection["cwd"] = cwd
-    return connections
+    return connections, failed
 
 
 async def attach(
@@ -129,76 +271,52 @@ async def attach(
     """
     from .client import _get_tools_timeout
 
-    await detach(thread_id)
-    connections = await asyncio.to_thread(_connections, servers, cwd)
-    started = {name: _Server(name, conn) for name, conn in connections.items()}
-    held = _SETS[thread_id] = _Set(started)
-    _ENDED.pop(thread_id, None)
-    statuses: dict[str, Any] = {}
-    for name, server in started.items():
+    async with _LOCKS.setdefault(thread_id, asyncio.Lock()):
+        connections, failed = await asyncio.to_thread(_connections, servers, cwd)
+        await detach(thread_id)
+        held = _SETS[thread_id] = _Set(connections, failed)
+        _ENDED.pop(thread_id, None)
+
+    async def answer(server: _Server) -> None:
         timeout = _get_tools_timeout(server.connection["transport"])
         try:
             await asyncio.wait_for(server.ready.wait(), timeout)
         except TimeoutError:
             server.error = f"no answer within {timeout:g} s"
-        statuses[name] = (
-            {"status": "failed", "error": server.error}
-            if server.error
-            else {"status": "connected", "tools": len(server.tools)}
-        )
-    for server in servers:
-        if server["name"] not in started:
-            statuses[server["name"]] = {
-                "status": "failed",
-                "error": "unknown transport",
-            }
-    # From the answer on, the set closes after the grace period unless the
-    # adapter holds it: it may have gone away during a slow start.
-    if current(thread_id, held) and held.holds <= 0 and held.expiry is None:
-        held.expiry = asyncio.create_task(_expire(thread_id, held))
-    return statuses
+
+    try:
+        await asyncio.gather(*(answer(s) for s in held.servers.values()))
+    finally:
+        # Only now: a slow start must not use up the first lease.
+        if _SETS.get(thread_id) is held:
+            held.expiry = asyncio.create_task(_expire(thread_id, held))
+    return held.statuses()
 
 
 async def detach(thread_id: str) -> None:
     """Close *thread_id*'s set now."""
     held = _SETS.pop(thread_id, None)
     if held is not None:
-        _ENDED[thread_id] = set(held.servers)
+        _ENDED[thread_id] = {tool.name for tool in held.tools()}
         await held.close()
 
 
-def hold(thread_id: str) -> _Set | None:
-    """The adapter holds *thread_id*'s set open; ``None`` when it has none.
-
-    Pass the result to :func:`release` and :func:`current`: a hold belongs to
-    one set, and a set replaced by a new ``PUT`` is not the one it holds.
-    """
+def renew(thread_id: str) -> dict[str, Any] | None:
+    """Keep *thread_id*'s set for another lease. Returns each server's status
+    now, or ``None`` when the thread has no set."""
     held = _SETS.get(thread_id)
     if held is None:
         return None
-    held.holds += 1
-    if held.expiry is not None:
-        held.expiry.cancel()
-        held.expiry = None
-    return held
-
-
-def current(thread_id: str, held: _Set) -> bool:
-    """Whether *held* is still *thread_id*'s set."""
-    return _SETS.get(thread_id) is held
-
-
-def release(thread_id: str, held: _Set) -> None:
-    """A hold on *held* ended: close it after the grace period unless it is
-    held again."""
-    held.holds -= 1
-    if held.holds <= 0 and held.expiry is None:
-        held.expiry = asyncio.create_task(_expire(thread_id, held))
+    held.renewed = True
+    return held.statuses()
 
 
 async def _expire(thread_id: str, held: _Set) -> None:
-    await asyncio.sleep(GRACE_SECONDS)
-    if _SETS.get(thread_id) is held and held.holds <= 0:
+    """Close the set after a whole lease without a renewal."""
+    while held.renewed:
+        held.renewed = False
+        await asyncio.sleep(LEASE_SECONDS)
+    if _SETS.get(thread_id) is held:
         held.expiry = None
         await detach(thread_id)
 
@@ -219,14 +337,10 @@ def tools_for(thread_id: str) -> list[Any]:
 
 
 def ended(thread_id: str, tool_name: str) -> bool:
-    """Whether *tool_name* was one of *thread_id*'s editor tools, now gone.
-
-    Tool names carry their server's name as a prefix."""
-    servers = _ENDED.get(owner(thread_id), ())
-    return any(tool_name.startswith(f"{server}_") for server in servers)
+    """Whether *tool_name* was one of *thread_id*'s editor tools, now gone."""
+    return tool_name in _ENDED.get(owner(thread_id), ())
 
 
 async def close_all() -> None:
     """Server shutdown: close every set."""
-    for thread_id in list(_SETS):
-        await detach(thread_id)
+    await asyncio.gather(*(detach(thread_id) for thread_id in list(_SETS)))

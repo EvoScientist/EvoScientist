@@ -680,8 +680,8 @@ async def put_thread_mcp(request: Request) -> JSONResponse:
 
     The body is ``{"servers": [<mcp.yaml-style entries with a name>], "cwd":
     <folder for stdio servers>}``. Answers once each server connected or
-    failed, with ``{"servers": {name: status}, "boot": <token>}``. Held in
-    memory only (``mcp.session_sets``). Needs the local secret.
+    failed, with ``{"servers": {name: status}}``. Held in memory only
+    (``mcp.session_sets``). Needs the local secret.
     """
     from EvoScientist.mcp import session_sets
 
@@ -698,7 +698,7 @@ async def put_thread_mcp(request: Request) -> JSONResponse:
         return JSONResponse({"error": "invalid_servers"}, status_code=400)
     cwd = body.get("cwd") if isinstance(body.get("cwd"), str) else None
     statuses = await session_sets.attach(request.path_params["thread_id"], servers, cwd)
-    return JSONResponse({"servers": statuses, "boot": session_sets.BOOT_TOKEN})
+    return JSONResponse({"servers": statuses})
 
 
 async def delete_thread_mcp(request: Request) -> JSONResponse:
@@ -711,45 +711,21 @@ async def delete_thread_mcp(request: Request) -> JSONResponse:
     return JSONResponse({"closed": True})
 
 
-# How often the held stream writes a line: the write is what notices a client
-# that is gone.
-_HOLD_INTERVAL_SECONDS = 1.5
-# Lines per hold. A hold ends after a few seconds and the adapter holds again:
-# a server stopping waits for open responses, and must not wait forever.
-_HOLD_LINES = 3
+async def renew_thread_mcp(request: Request) -> JSONResponse:
+    """Keep the thread's editor MCP servers for another lease.
 
-
-async def hold_thread_mcp(request: Request) -> Response:
-    """Keep the thread's editor MCP servers while this request is open.
-
-    Streams a few ``{"boot": <token>}`` lines, then ends; the adapter holds
-    again. The stream also ends when another ``PUT`` replaced the set. Once
-    nobody holds the set it closes after ``session_sets.GRACE_SECONDS``;
-    ``404`` when the thread has none (the server restarted, or it expired).
-    Needs the local secret.
+    Answers like the ``PUT``, with each server's status now. ``404`` when the
+    thread has none: the server restarted, or the lease was over. Needs the
+    local secret.
     """
-    from starlette.responses import StreamingResponse
-
     from EvoScientist.mcp import session_sets
 
     if (denied := require_local_secret(request)) is not None:
         return denied
-    thread_id = request.path_params["thread_id"]
-    held = session_sets.hold(thread_id)
-    if held is None:
+    statuses = session_sets.renew(request.path_params["thread_id"])
+    if statuses is None:
         return JSONResponse({"error": "no_mcp_servers"}, status_code=404)
-
-    async def lines():
-        try:
-            for _ in range(_HOLD_LINES):
-                if not session_sets.current(thread_id, held):
-                    return
-                yield json.dumps({"boot": session_sets.BOOT_TOKEN}) + "\n"
-                await asyncio.sleep(_HOLD_INTERVAL_SECONDS)
-        finally:
-            session_sets.release(thread_id, held)
-
-    return StreamingResponse(lines(), media_type="application/x-ndjson")
+    return JSONResponse({"servers": statuses})
 
 
 @contextlib.asynccontextmanager
@@ -839,7 +815,7 @@ def _build_app() -> Starlette:
                 "/api/threads/{thread_id}/mcp", delete_thread_mcp, methods=["DELETE"]
             ),
             Route(
-                "/api/threads/{thread_id}/mcp/hold", hold_thread_mcp, methods=["GET"]
+                "/api/threads/{thread_id}/mcp/renew", renew_thread_mcp, methods=["POST"]
             ),
             Route("/api/settings", patch_settings, methods=["PATCH"]),
             Route("/api/settings/test-key", post_settings_test_key, methods=["POST"]),
