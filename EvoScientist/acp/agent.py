@@ -300,10 +300,23 @@ class EvoScientistAgent:
         started = self._server
         # A busy server answers late; only a stopped one refuses.
         if await asyncio.to_thread(ask, self._gateway_url) == "refused":
-            if self._server is started:
+            restarting = self._server is started
+            if restarting:
                 self._server = None
             gateway = await self._ready_gateway()
+            if restarting:
+                self._reattach_mcp()
         return gateway
+
+    def _reattach_mcp(self) -> None:
+        """Attach every session's editor MCP servers to a server started
+        again: the new one has none of them yet."""
+        from ..langgraph_dev.sdk import configured_langgraph_dev_url
+
+        url = configured_langgraph_dev_url()
+        for session in self._sessions.values():
+            if session.mcp is not None:
+                session.mcp.reattach(url)
 
     async def _server_error(self, message: str) -> RequestError:
         """Why there is no server. A Claude sign-in that is missing or expired
@@ -778,11 +791,7 @@ class EvoScientistAgent:
         if await asyncio.to_thread(ask, configured_langgraph_dev_url()) == "refused":
             await self._take_config()
             await self._register(folder)
-            # The new server has no session's editor MCP servers yet.
-            url = configured_langgraph_dev_url()
-            for session in self._sessions.values():
-                if session.mcp is not None:
-                    session.mcp.reattach(url)
+            self._reattach_mcp()
 
     async def _register(self, folder: Path) -> None:
         """Register *folder* with the server, which makes its assistant."""

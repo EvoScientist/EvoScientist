@@ -2277,11 +2277,12 @@ def test_editor_url_servers_become_loader_entries(server, expected):
     assert editor_servers([server]) == [expected]
 
 
+@pytest.mark.parametrize("by", ["prompt", "list_sessions"])
 async def test_server_started_again_gets_the_editor_mcp_servers_at_once(
-    monkeypatch, tmp_path, config
+    monkeypatch, tmp_path, config, by
 ):
-    """A prompt that finds the server stopped starts it, perhaps at another
-    address, and the session attaches its editor servers there before the run."""
+    """A request that finds the server stopped starts it, perhaps at another
+    address, and open sessions attach their editor servers there."""
     from acp.schema import McpServerStdio
 
     monkeypatch.setattr("EvoScientist.acp.mcp.SessionMCP", _FakeMCP)
@@ -2292,6 +2293,9 @@ async def test_server_started_again_gets_the_editor_mcp_servers_at_once(
         lambda: address[0],
     )
     gateway = FakeGraphGateway(stream=scripted_stream([[DONE]]))
+    gateway.thread_store.client = SimpleNamespace(
+        threads=SimpleNamespace(search=AsyncMock(return_value=[]))
+    )
     server = McpServerStdio(name="good", command="node", args=[], env=[])
     agent, sid = await _session(
         monkeypatch, tmp_path, config, gateway, FakeEditor(), mcp_servers=[server]
@@ -2307,7 +2311,10 @@ async def test_server_started_again_gets_the_editor_mcp_servers_at_once(
     monkeypatch.setattr(
         "EvoScientist.langgraph_dev.manager.serve_project", serve_project
     )
-    await agent.prompt(session_id=sid, prompt=_text("hi"))
+    if by == "prompt":
+        await agent.prompt(session_id=sid, prompt=_text("hi"))
+    else:
+        await agent.list_sessions(cwd=str(tmp_path))
 
     assert _FakeMCP.made[0].reattached == ["http://new"]
 
