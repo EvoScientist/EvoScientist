@@ -30,8 +30,9 @@ class Wrapped:
     """What a launcher turns a command into.
 
     ``argv`` runs the command confined. ``pass_fds`` stay open in the child
-    (bubblewrap's ``--info-fd``); once ``Popen`` has returned or failed the
-    caller closes its own copies, so a launcher must not close them itself.
+    (the pipe bubblewrap's shell reports its pid on); once ``Popen`` has
+    returned or failed the caller closes its own copies, so a launcher must
+    not close them itself.
 
     ``shell_pid`` gives the shell's pid once the process started, when
     ``Popen.pid`` is the launcher's own; None means the launcher execs the
@@ -79,8 +80,15 @@ class Launcher(Protocol):
         :class:`SandboxRefused` when the command cannot be confined."""
 
 
-# Launcher factories per ``sys.platform``, in the order they are tried.
-LAUNCHERS: dict[str, list[Callable[[], Launcher]]] = {}
+def _bubblewrap() -> Launcher:
+    from .bubblewrap import Bubblewrap
+
+    return Bubblewrap()
+
+
+# Launcher factories per ``sys.platform``, in the order they are tried. A
+# factory imports its module, so other platforms never load it.
+LAUNCHERS: dict[str, list[Callable[[], Launcher]]] = {"linux": [_bubblewrap]}
 
 
 @functools.cache

@@ -1,0 +1,132 @@
+"""Shared pieces of the sandbox tests: fresh per-process state, a backend,
+waits for files and processes, and the folders a write scope is built from."""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from EvoScientist import background as bg
+from EvoScientist import sandbox
+from EvoScientist.sandbox import launcher as launcher_mod
+from EvoScientist.sandbox.scope import SessionFolders, WriteScope, build_scope
+
+POSIX = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="runs a POSIX shell under the launcher; native Windows has no launcher",
+)
+
+STUB_RUNTIME = type(
+    "Runtime",
+    (),
+    {"tool_call_id": "call-test", "config": {"configurable": {"thread_id": "T"}}},
+)()
+
+
+def fresh_sandbox(monkeypatch, tmp_path: Path) -> Iterator[None]:
+    """Per-process caches start empty, no launcher is listed, and the TMPDIR
+    folder goes under ``tmp_path``. Use it as an autouse fixture."""
+    sandbox._opted_in.cache_clear()
+    launcher_mod.pick.cache_clear()
+    sandbox._session_sandbox.cache_clear()
+    monkeypatch.setattr(sandbox, "_started_groups", set())
+    # The developer's own TMPDIR would hold the folder otherwise.
+    monkeypatch.delenv("TMPDIR", raising=False)
+    root = tmp_path / "tmproot"
+    root.mkdir()
+    monkeypatch.setattr(sandbox, "TMP_ROOT", str(root))
+    monkeypatch.setattr(sandbox, "_tmpdir", None)
+    monkeypatch.setattr(launcher_mod, "LAUNCHERS", {})
+    monkeypatch.setattr("EvoScientist.setup.research_env.agent_python", lambda: None)
+    bg._PROCESSES.clear()
+    yield
+    for proc in list(bg._PROCESSES.values()):
+        try:
+            bg._kill_process_tree(proc.popen, forceful=True)
+        except Exception:
+            pass
+    bg._PROCESSES.clear()
+    sandbox._opted_in.cache_clear()
+    launcher_mod.pick.cache_clear()
+    sandbox._session_sandbox.cache_clear()
+
+
+def use_launcher(monkeypatch, launcher):
+    """Turn the sandbox on with ``launcher`` as this platform's only one."""
+    monkeypatch.setenv(sandbox.OPT_IN, "1")
+    monkeypatch.setattr(launcher_mod, "LAUNCHERS", {sys.platform: [lambda: launcher]})
+    return launcher
+
+
+def make_backend(work: Path, **kwargs):
+    from EvoScientist.backends import CustomSandboxBackend
+
+    return CustomSandboxBackend(root_dir=str(work), virtual_mode=True, **kwargs)
+
+
+def wait_for(path: Path, timeout: float = 10.0) -> str:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists() and path.read_text().strip():
+            return path.read_text().strip()
+        time.sleep(0.05)
+    raise AssertionError(f"{path} was not written")
+
+
+def children_running(marker: str) -> list:
+    import psutil
+
+    found = []
+    for child in psutil.Process().children(recursive=True):
+        try:
+            if child.status() != psutil.STATUS_ZOMBIE and marker in " ".join(
+                child.cmdline()
+            ):
+                found.append(child)
+        except psutil.Error:
+            pass
+    return found
+
+
+def gone(running, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while running():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def evo_folders(tmp_path: Path) -> dict[str, Path]:
+    """EvoScientist's own folders for a scope, under ``tmp_path``."""
+    home = Path(os.path.expanduser("~"))
+    data = tmp_path / "data"
+    return {
+        "home": home,
+        "config_dir": tmp_path / "config",
+        "data_dir": data,
+        "memories_dir": data / "memories",
+        "research_env": data / "envs" / "default",
+        "tmpdir": tmp_path / "evo-tmp",
+    }
+
+
+def scope_of(
+    evo: dict[str, Path], folders: SessionFolders, writable_paths: str = "", **kwargs
+) -> WriteScope:
+    kwargs = {"git_dir": None, "agent_env": None, **kwargs}
+    return build_scope(
+        folders,
+        writable_paths,
+        tmpdir=evo["tmpdir"],
+        config_dir=evo["config_dir"],
+        data_dir=evo["data_dir"],
+        memories_dir=evo["memories_dir"],
+        research_env=evo["research_env"],
+        **kwargs,
+    )
