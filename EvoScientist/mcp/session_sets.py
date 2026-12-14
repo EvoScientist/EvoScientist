@@ -152,7 +152,7 @@ class _Server:
                     # remote server may be started later.
                     if self.connection["transport"] == "stdio":
                         return
-                await asyncio.sleep(min(2.0**failures, 60.0))
+                await asyncio.sleep(min(2.0 ** min(failures, 6), 60.0))
 
     def _take_name(self, tool: Any) -> bool:
         """Name *tool* for the model, unless another tool has that name."""
