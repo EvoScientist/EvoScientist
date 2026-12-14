@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from acp import (
     PROTOCOL_VERSION,
@@ -75,6 +76,8 @@ _NOT_FOUND = -32002
 _PAGE = 20
 # How long ``session/close`` waits for a stopped turn to finish.
 _CLOSE_WAIT_SECONDS = 10.0
+# How long a prompt waits for another client's run on its thread.
+_BUSY_WAIT_SECONDS = 5.0
 
 _AUTH_METHOD = "evoscientist-onboard"
 _ALLOW = "allow"
@@ -88,6 +91,10 @@ _MCP_GAP = (
 _ASK_LATER = (
     "Ask applies from your next prompt: this turn started in Auto-approve and "
     "keeps running without asking. Stop it to be asked now."
+)
+_RUNNING_ELSEWHERE = (
+    "\n\n_Another app is running a turn in this conversation. Reopen it once that "
+    "turn ends to see the rest; your next message can be sent then._\n\n"
 )
 
 
@@ -238,6 +245,19 @@ class EvoScientistAgent:
             self._gateway_url = url
         return self._gateway
 
+    async def _live_gateway(self) -> Any:
+        """The gateway, after starting a server that stopped since."""
+        from ..langgraph_dev.manager import ask
+
+        gateway = await self._ready_gateway()
+        started = self._server
+        # A busy server answers late; only a stopped one refuses.
+        if await asyncio.to_thread(ask, self._gateway_url) == "refused":
+            if self._server is started:
+                self._server = None
+            gateway = await self._ready_gateway()
+        return gateway
+
     def _note_drift(self, result: Any) -> None:
         """A server found running older settings is mentioned once to every
         session, open or new; one found current again withdraws it."""
@@ -263,7 +283,9 @@ class EvoScientistAgent:
     def _session(self, session_id: str) -> _Session:
         session = self._sessions.get(session_id)
         if session is None:
-            raise RequestError(_INVALID_PARAMS, f"Unknown session {session_id}")
+            raise RequestError(
+                _NOT_FOUND, f"Unknown session {session_id}", {"sessionId": session_id}
+            )
         return session
 
     async def _send(self, session_id: str, update: Any) -> None:
@@ -326,7 +348,7 @@ class EvoScientistAgent:
                 f"EvoScientist has no credentials for {self._config.provider}. "
                 "Sign in from the editor, or run `EvoSci onboard` in a terminal.",
             )
-        if self._server is None and self._gateway is None:
+        if self._server is None:
             self.start_server()
 
     async def authenticate(self, method_id: str, **kwargs: Any) -> AuthenticateResponse:
@@ -414,8 +436,11 @@ class EvoScientistAgent:
         **kwargs: Any,
     ) -> LoadSessionResponse:
         session = await self._reopen(cwd, session_id, mcp_servers)
-        await self._replay(session)
-        await self._tell_left_paused(session)
+        # Asked before the messages are read: a call without a result then may
+        # still be running.
+        running = await self._running_elsewhere(session)
+        await self._replay(session, running=running)
+        await self._tell_left_open(session, running=running)
         return LoadSessionResponse(
             modes=mode_state(session.mode), config_options=_options(session)
         )
@@ -428,7 +453,8 @@ class EvoScientistAgent:
         **kwargs: Any,
     ) -> ResumeSessionResponse:
         session = await self._reopen(cwd, session_id, mcp_servers)
-        await self._tell_left_paused(session)
+        running = await self._running_elsewhere(session)
+        await self._tell_left_open(session, running=running)
         return ResumeSessionResponse(
             modes=mode_state(session.mode), config_options=_options(session)
         )
@@ -447,7 +473,7 @@ class EvoScientistAgent:
                 f"Session {session_id} is running a prompt; reopen it once that ends",
             )
         self._require_credentials()
-        gateway = await self._ready_gateway()
+        gateway = await self._live_gateway()
         metadata = await gateway.get_thread_metadata(session_id) or {}
         dirs = await asyncio.to_thread(
             SessionDirs.from_stored,
@@ -466,7 +492,14 @@ class EvoScientistAgent:
         await self._register(root)
         return await self._open(session_id, dirs, mcp_servers=mcp_servers)
 
-    async def _replay(self, session: _Session) -> None:
+    async def _running_elsewhere(self, session: _Session) -> bool:
+        """Whether another app is running a turn on the thread."""
+        gateway = await self._ready_gateway()
+        return not await gateway.wait_until_idle(
+            session.target, session.session_id, timeout=0
+        )
+
+    async def _replay(self, session: _Session, *, running: bool) -> None:
         """Send the stored conversation as the updates a live turn sends."""
         from acp.schema import UserMessageChunk
 
@@ -479,12 +512,17 @@ class EvoScientistAgent:
         for event in history_events(messages):
             kind = event.get("type")
             if kind == "user_message":
-                if event.get("content"):
-                    update: Any = UserMessageChunk(
+                # Without an id, an editor joins two messages in a row.
+                update: Any = (
+                    UserMessageChunk(
                         session_update="user_message_chunk",
+                        message_id=str(uuid4()),
                         content=text(event["content"]),
                     )
-                    await self._send(session.session_id, update)
+                    if event.get("content")
+                    else agent_message(f"\n\n_{event.get('label')}_\n\n")
+                )
+                await self._send(session.session_id, update)
             elif kind == "summarization":
                 summary = event.get("content") or ""
                 await self._send(
@@ -496,13 +534,17 @@ class EvoScientistAgent:
             else:
                 for update in translator.translate(event):
                     await self._send(session.session_id, update)
-        for update in translator.close_open_calls():
-            await self._send(session.session_id, update)
+        if not running:
+            for update in translator.close_open_calls():
+                await self._send(session.session_id, update)
 
-    async def _tell_left_paused(self, session: _Session) -> None:
-        """A pause another app left open is closed by the next message."""
+    async def _tell_left_open(self, session: _Session, *, running: bool) -> None:
+        """Say that another app is running a turn here, or left one paused."""
         from ..stream.events import _snapshot_interrupt_ids
 
+        if running:
+            await self._send(session.session_id, agent_message(_RUNNING_ELSEWHERE))
+            return
         gateway = await self._ready_gateway()
         try:
             snapshot = await gateway.get_state_snapshot(
@@ -528,24 +570,31 @@ class EvoScientistAgent:
         self, cwd: str | None = None, cursor: str | None = None, **kwargs: Any
     ) -> ListSessionsResponse:
         from acp.schema import SessionInfo
+        from langchain_core.messages import convert_to_messages
 
-        from ..gateway.types import DEFAULT_GRAPH_ID
+        from ..gateway.types import DEFAULT_GRAPH_ID, GraphTarget
         from ..paths import Workspace
 
-        gateway = await self._ready_gateway()
+        gateway = await self._live_gateway()
         try:
             offset = int(cursor or 0)
         except ValueError as exc:
             raise RequestError(_INVALID_PARAMS, f"Invalid cursor {cursor}") from exc
         metadata: dict[str, Any] = {"graph_id": DEFAULT_GRAPH_ID}
         if cwd:
-            metadata["workspace_dir"] = Workspace(Path(cwd)).key
+            workspace = Workspace(Path(cwd))
+            metadata["workspace_dir"] = workspace.key
+            if not offset:
+                await self._restore_threads(workspace)
+                gateway = await self._ready_gateway()
         threads = await gateway.thread_store.client.threads.search(
             metadata=metadata,
             limit=_PAGE,
             offset=offset,
             sort_by="updated_at",
             sort_order="desc",
+            # The rest of a row is the whole conversation.
+            select=["thread_id", "metadata", "updated_at"],
         )
         sessions = []
         for thread in threads:
@@ -553,13 +602,27 @@ class EvoScientistAgent:
             workspace_dir = thread_metadata.get("workspace_dir")
             if not workspace_dir:
                 continue
-            messages = await gateway.get_thread_messages(thread["thread_id"])
+            title = None
+            # The whole state: after a compaction, ``get_thread_messages`` starts
+            # with the summary.
+            try:
+                values = await gateway.get_state_values(
+                    GraphTarget(workspace_dir=workspace_dir), thread["thread_id"]
+                )
+                messages = convert_to_messages(values.get("messages") or [])
+                if not messages:
+                    continue  # opened, never used
+                title = _title(messages)
+            except Exception:
+                logger.warning(
+                    "Could not read thread %s", thread["thread_id"], exc_info=True
+                )
             updated = thread.get("updated_at")
             sessions.append(
                 SessionInfo(
                     session_id=thread["thread_id"],
                     cwd=str(Workspace.as_stored(workspace_dir).root),
-                    title=_title(messages),
+                    title=title,
                     updated_at=updated.isoformat()
                     if hasattr(updated, "isoformat")
                     else updated,
@@ -595,9 +658,32 @@ class EvoScientistAgent:
         self, session_id: str, **kwargs: Any
     ) -> DeleteSessionResponse:
         await self.close_session(session_id)
-        gateway = await self._ready_gateway()
+        gateway = await self._live_gateway()
         await gateway.delete_thread(session_id)
         return DeleteSessionResponse()
+
+    async def _restore_threads(self, workspace: Any) -> None:
+        """Register a registered folder again, which adds the conversations the
+        TUI and CLI held in it since."""
+        from ..langgraph_dev.registration import (
+            RegistrationError,
+            ServerUnusableError,
+            served_projects,
+        )
+
+        try:
+            projects = await asyncio.to_thread(served_projects, self._gateway_url)
+            if any(
+                project["workspace_dir"] == workspace.key and not project.get("missing")
+                for project in projects
+            ):
+                await self._register(workspace.root)
+        except (RegistrationError, ServerUnusableError, RequestError):
+            logger.warning(
+                "Could not register %s; its list may miss conversations",
+                workspace.root,
+                exc_info=True,
+            )
 
     async def _ensure_server(self, folder: Path) -> None:
         """Start the server again when it stopped since the session opened."""
@@ -795,6 +881,17 @@ class EvoScientistAgent:
             dangerous=self._config.dangerous_mode,
         )
         session.translator = translator
+        # Waited for here, before the phase changes: a stop during the gateway's
+        # own wait would end the other client's run.
+        gateway = await self._ready_gateway()
+        if not await gateway.wait_until_idle(
+            session.target, sid, timeout=_BUSY_WAIT_SECONDS
+        ):
+            raise RequestError(
+                _INTERNAL,
+                "A turn is still running in this conversation. Your message was "
+                "not sent: send it again once that turn ends.",
+            )
         run_input: Any = message
         # A reject after other answers: those run first, then the turn ends
         # and the pauses left are closed as rejected.
@@ -1079,10 +1176,10 @@ def current_config() -> Any:
 
 
 def _title(messages: list[Any]) -> str | None:
-    """The newest thing the user said, as the CLI's session list shows it."""
-    from ..gateway.server import _thread_preview
+    """The first thing the user said."""
+    from ..sessions import _extract_preview
 
-    return _thread_preview(messages) or None
+    return " ".join(_extract_preview(messages, max_len=120).split()) or None
 
 
 def _approval_settings(config: Any, mode: str) -> Any:

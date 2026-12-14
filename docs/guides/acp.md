@@ -39,7 +39,7 @@ When the agent asks you something (`ask_user`), editors that support forms show 
 
 ## Past sessions
 
-Editors can list the conversations in a folder, reopen one with its history, and delete one. The list includes conversations started in the TUI, the WebUI or a channel in that folder, as long as they ran on the background server. A reopened conversation replays what it stores: after a context compaction, that is the summary and the messages since, and a sub-agent's work shows only as its final result. If another app left the conversation waiting at an approval or a question, your next message closes it as unanswered.
+Editors can list the conversations in a folder, reopen one with its history, and delete one. The list includes conversations started in the TUI, the WebUI or a channel in that folder. A reopened conversation replays what it stores: after a context compaction, that is the summary and the messages since, and a sub-agent's work shows only as its final result. It starts with the model and mode from your config, whatever it used before. If another app left the conversation waiting at an approval or a question, your next message closes it as unanswered; while another app is running a turn in it, wait for that turn to end.
 
 ## Current limits
 
