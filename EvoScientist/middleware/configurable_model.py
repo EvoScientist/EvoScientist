@@ -94,8 +94,9 @@ def _format_resolution_error(
     return (
         f"Failed to initialize requested model {target!r}{reason}. "
         "The background server reads its own environment, not this shell's: "
-        "save the setting in config.yaml (`EvoSci config set …` or `EvoSci onboard`), "
-        "or run `EvoSci server stop` and start it again from a shell that has it set."
+        "save the setting in config.yaml (`EvoSci config set …` or `EvoSci onboard`) "
+        "and restart the background server, or restart it from a shell with the "
+        "required environment variable set. Use `EvoSci server stop` before restarting."
     )
 
 
