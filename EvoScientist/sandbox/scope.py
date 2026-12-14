@@ -46,7 +46,9 @@ class Role(StrEnum):
     MEMORIES = "memories"
     WS_SKILLS = "ws_skills"
     WS_MEDIA = "ws_media"
+    GIT_CONTROL = "git_control"
     AUTOSKILL = "autoskill"
+    PRIVATE_NODE = "private_node"
     EXTRA = "extra"
 
 
@@ -315,9 +317,15 @@ def build_scope(
         writable.append(Entry(resolved(git_dir), Kind.DIR, Role.GIT))
     writable.extend(effective_writable(writable_paths))
 
+    xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip() or home / ".config"
     protected = [
         Entry(resolved(home / ".netrc"), Kind.FILE, Role.CREDENTIALS),
         Entry(resolved(home / ".gitconfig"), Kind.FILE, Role.CREDENTIALS),
+        # git's other global config, and its credential store.
+        Entry(
+            resolved(Path(xdg_config) / "git" / "config"), Kind.FILE, Role.CREDENTIALS
+        ),
+        Entry(resolved(home / ".git-credentials"), Kind.FILE, Role.CREDENTIALS),
         Entry(resolved(home / ".ssh"), Kind.DIR, Role.CREDENTIALS),
         Entry(resolved(config_dir), Kind.DIR, Role.EVO_CONFIG),
         Entry(resolved(data_dir), Kind.DIR, Role.EVO_DATA),
@@ -327,11 +335,25 @@ def build_scope(
         protected.append(Entry(resolved(folders.skills_dir), Kind.DIR, Role.WS_SKILLS))
     if folders.media_dir is not None:
         protected.append(Entry(resolved(folders.media_dir), Kind.DIR, Role.WS_MEDIA))
+    if git_dir is not None:
+        # git runs hooks and config commands (core.fsmonitor, core.hooksPath)
+        # outside the sandbox, the next time the user runs git there.
+        git = resolved(git_dir)
+        protected.append(Entry(git / "hooks", Kind.DIR, Role.GIT_CONTROL))
+        protected.append(Entry(git / "config", Kind.FILE, Role.GIT_CONTROL))
 
     reopened = [
         Entry(resolved(home / ".ssh" / "known_hosts"), Kind.FILE, Role.HOME_FILE),
         Entry(research, Kind.DIR, Role.RESEARCH_ENV),
     ]
+    # The Node `EvoSci setup` installs is npm's global prefix, so `npm install
+    # -g` writes there. Only the Node folders: the rest of tools/ holds the
+    # agent's git config and EvoScientist's own records.
+    reopened.extend(
+        Entry(resolved(node), Kind.DIR, Role.PRIVATE_NODE)
+        for node in sorted(Path(data_dir).glob("tools/node-v*"))
+        if node.is_dir()
+    )
     if folders.autoskill:
         reopened.append(Entry(work, Kind.DIR, Role.AUTOSKILL))
 

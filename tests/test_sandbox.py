@@ -512,6 +512,10 @@ def test_the_three_layers(tmp_path, evo, case):
         folders = SessionFolders(proposals, ws / "skills", None, autoskill=True)
     else:
         folders = SessionFolders(ws, ws / "skills", ws / "media")
+    tools = evo["data_dir"] / "tools"
+    (tools / "node-v22.1.0").mkdir(parents=True)
+    (tools / "webui").mkdir()
+    (tools / "git-agent.gitconfig").write_text("")
 
     scope = _scope(evo, folders)
 
@@ -529,6 +533,8 @@ def test_the_three_layers(tmp_path, evo, case):
     assert {e.path: e.kind for e in scope.protected if e.role is Role.CREDENTIALS} == {
         resolved(home / ".netrc"): Kind.FILE,
         resolved(home / ".gitconfig"): Kind.FILE,
+        resolved(home / ".config" / "git" / "config"): Kind.FILE,
+        resolved(home / ".git-credentials"): Kind.FILE,
         resolved(home / ".ssh"): Kind.DIR,
     }
     assert _paths(scope.protected, Role.EVO_CONFIG) == {resolved(evo["config_dir"])}
@@ -539,6 +545,33 @@ def test_the_three_layers(tmp_path, evo, case):
         resolved(home / ".ssh" / "known_hosts")
     }
     assert _paths(scope.reopened, Role.RESEARCH_ENV) == {resolved(evo["research_env"])}
+    # The private Node only: the rest of tools/ is EvoScientist's own.
+    assert _paths(scope.reopened, Role.PRIVATE_NODE) == {
+        resolved(tools / "node-v22.1.0")
+    }
+    assert len(scope.reopened) == 3 + (case == "autoskills")
+
+
+def test_the_git_folders_hooks_and_config_are_not_writable(tmp_path, evo):
+    git = tmp_path / "repo" / ".git"
+
+    scope = _scope(evo, SessionFolders(tmp_path / "repo", None, None), git_dir=git)
+
+    assert _paths(scope.writable, Role.GIT) == {resolved(git)}
+    assert {e.path: e.kind for e in scope.protected if e.role is Role.GIT_CONTROL} == {
+        resolved(git / "hooks"): Kind.DIR,
+        resolved(git / "config"): Kind.FILE,
+    }
+
+
+def test_git_follows_xdg_config_home(monkeypatch, tmp_path, evo):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+
+    scope = _scope(evo, SessionFolders(tmp_path / "ws", None, None))
+
+    assert resolved(tmp_path / "xdg" / "git" / "config") in _paths(
+        scope.protected, Role.CREDENTIALS
+    )
 
 
 def test_found_folders_are_writable_and_a_drop_does_not_remove_them(tmp_path, evo):
