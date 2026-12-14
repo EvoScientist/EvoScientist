@@ -337,6 +337,14 @@ def test_a_tmpdir_that_is_no_longer_private_refuses_the_command(monkeypatch, tmp
     assert backend.execute("true").exit_code == 0
     assert stat.S_IMODE(sandbox._tmpdir.stat().st_mode) == 0o700
 
+    # A link in its place is refused, even to a private folder.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+    sandbox._tmpdir.rmdir()
+    sandbox._tmpdir.symlink_to(elsewhere)
+    result = backend.execute("true")
+    assert (result.exit_code, "mode 0700" in result.output) == (1, True)
+
 
 @pytest.mark.parametrize(
     ("launcher", "reason"),
@@ -416,6 +424,8 @@ def test_run_in_background_shares_executes_sandbox(monkeypatch, tmp_path):
     tool.func("echo $$ > pid.txt", runtime=_STUB_RUNTIME)
 
     assert len(stand_in.calls) == 2
+    # One object, so the git folder and the environment are looked up once.
+    assert backend._sandbox is sandbox.for_session(work, None, None, dangerous=False)
     (proc,) = bg._PROCESSES.values()
     # In place: the reported pid is the shell's own.
     assert int(_wait_for(work / "pid.txt")) == proc.pid == proc.popen.pid
@@ -591,14 +601,22 @@ def test_a_cache_variable_moves_its_built_in_folder(tmp_path):
     assert resolved("~/.npm") not in paths
 
 
-def test_condas_package_cache_follows_its_base_environment(tmp_path):
+@pytest.mark.parametrize("pkgs_dirs", [False, True])
+def test_condas_package_cache(tmp_path, pkgs_dirs):
     conda = tmp_path / "miniconda3" / "bin" / "conda"
+    environ = {"CONDA_EXE": str(conda)}
+    if pkgs_dirs:
+        environ["CONDA_PKGS_DIRS"] = f"{tmp_path / 'a'},{tmp_path / 'b'}"
 
-    entries = effective_writable(
-        "", platform="linux", environ={"CONDA_EXE": str(conda)}
-    )
+    paths = {e.path for e in effective_writable("", platform="linux", environ=environ)}
 
-    assert resolved(tmp_path / "miniconda3" / "pkgs") in {e.path for e in entries}
+    # CONDA_PKGS_DIRS, a comma-separated list, wins over the base's pkgs/.
+    expected = {tmp_path / "a", tmp_path / "b"} if pkgs_dirs else set()
+    unexpected = set() if pkgs_dirs else {tmp_path / "a", tmp_path / "b"}
+    base = resolved(tmp_path / "miniconda3" / "pkgs")
+    assert {resolved(p) for p in expected} <= paths
+    assert not {resolved(p) for p in unexpected} & paths
+    assert (base in paths) is not pkgs_dirs
 
 
 def test_native_windows_has_no_built_in_folders():
@@ -681,7 +699,9 @@ def test_config_get_shows_the_built_in_folders_with_the_changes(
     assert str(resolved("~/.npm")) not in text
 
 
-@pytest.mark.parametrize("channel", ["config.yaml", "environment", ".env"])
+@pytest.mark.parametrize(
+    "channel", ["config.yaml", "config.yaml list", "environment", ".env"]
+)
 def test_only_config_yaml_sets_the_writable_paths(
     monkeypatch, tmp_path, config_file, channel
 ):
@@ -696,6 +716,11 @@ def test_only_config_yaml_sets_the_writable_paths(
         config_file.write_text(
             f'sandbox_writable_paths: "{added.as_posix()}"\n', encoding="utf-8"
         )
+    elif channel == "config.yaml list":
+        config_file.write_text(
+            f'sandbox_writable_paths: ["{added.as_posix()}", "-~/.npm"]\n',
+            encoding="utf-8",
+        )
     elif channel == "environment":
         monkeypatch.setenv("EVOSCIENTIST_SANDBOX_WRITABLE_PATHS", str(added))
         monkeypatch.setenv("SANDBOX_WRITABLE_PATHS", str(added))
@@ -708,8 +733,45 @@ def test_only_config_yaml_sets_the_writable_paths(
     scope = sandbox.for_session(project, None, None, dangerous=False).state.scope
 
     assert (resolved(added) in _paths(scope.writable, Role.USER_ADDED)) is (
-        channel == "config.yaml"
+        channel.startswith("config.yaml")
     )
+
+
+@pytest.mark.parametrize("builder", ["workspace", "run folder", "autoskills"])
+def test_each_backend_builder_hands_its_folders_to_the_sandbox(
+    monkeypatch, tmp_path, builder
+):
+    from EvoScientist.backends import build_autoskill_agent_backend
+
+    _use(monkeypatch, InPlace())
+    ws = tmp_path / "ws"
+    run = ws / "runs" / "r1"
+    proposals = tmp_path / "memories" / "autoskills" / "proposals"
+    for folder in (run, proposals):
+        folder.mkdir(parents=True)
+    if builder == "workspace":
+        backend = _backend(ws, skills_dir=ws / "skills")
+    elif builder == "run folder":
+        backend = _backend(run, skills_dir=ws / "skills", media_dir=ws / "media")
+    else:
+        backend = build_autoskill_agent_backend(
+            memory_dir=tmp_path / "memories",
+            proposals_dir=proposals,
+            skills_dir=ws / "skills",
+        ).default
+
+    scope = backend._sandbox.state.scope
+
+    assert _paths(scope.protected, Role.WS_SKILLS) == {resolved(ws / "skills")}
+    if builder == "autoskills":
+        assert _paths(scope.writable, Role.WORKSPACE) == set()
+        assert _paths(scope.reopened, Role.AUTOSKILL) == {resolved(proposals)}
+        assert _paths(scope.protected, Role.WS_MEDIA) == set()
+        return
+    work = run if builder == "run folder" else ws
+    assert _paths(scope.writable, Role.WORKSPACE) == {resolved(work)}
+    # The workspace's media/, also from a run folder.
+    assert _paths(scope.protected, Role.WS_MEDIA) == {resolved(ws / "media")}
 
 
 # --------------------------------------------------------------------------- #
