@@ -2760,17 +2760,37 @@ async def test_drift_found_by_one_session_reaches_open_ones_once(
     assert editor.messages().count(_DRIFT) == 1
 
 
+@pytest.mark.parametrize("editor_mcp", [False, True])
 async def test_an_approval_resumes_after_the_server_was_stopped_meanwhile(
-    monkeypatch, tmp_path, config
+    monkeypatch, tmp_path, config, editor_mcp
 ):
     """``EvoSci server stop`` or signing in again: a server that only waits for
-    an approval counts as idle."""
+    an approval counts as idle. The server started again gets the editor's MCP
+    servers before the resumed run, and one it could not connect is said."""
+    from acp.schema import McpServerStdio
+
     server = "own"
-    streamed_on: list[str] = []
+    streamed_on: list[tuple[str, bool]] = []
     scripted = scripted_stream([[_approval(), DONE], [DONE]])
 
+    class _SlowMCP(_FakeMCP):
+        def reattach(self, url):
+            super().reattach(url)
+            self.attached.clear()
+
+            async def attach():
+                await asyncio.sleep(0.05)
+                self.statuses = {"bad": {"status": "failed", "error": "boom"}}
+                self.attached.set()
+
+            self.attaching = asyncio.ensure_future(attach())
+
+    monkeypatch.setattr("EvoScientist.acp.mcp.SessionMCP", _SlowMCP)
+    _FakeMCP.made = []
+
     async def stream(request):
-        streamed_on.append(server)
+        made = _FakeMCP.made
+        streamed_on.append((server, not made or made[0].attached.is_set()))
         async for event in scripted(request):
             yield event
 
@@ -2779,8 +2799,11 @@ async def test_an_approval_resumes_after_the_server_was_stopped_meanwhile(
 
     def serve(_config, _folder):
         nonlocal server
+        restarted = server == "refused"
         server = "own"
-        return _UP
+        return ServerResult(
+            available=True, served=True, proc=object() if restarted else None
+        )
 
     answer = editor.request_permission
 
@@ -2791,12 +2814,19 @@ async def test_an_approval_resumes_after_the_server_was_stopped_meanwhile(
 
     monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
     monkeypatch.setattr("EvoScientist.langgraph_dev.manager.ask", lambda _url: server)
-    sid = (await agent.new_session(cwd=str(tmp_path))).session_id
+    servers = [McpServerStdio(name="good", command="node", args=[], env=[])]
+    sid = (
+        await agent.new_session(
+            cwd=str(tmp_path), mcp_servers=servers if editor_mcp else None
+        )
+    ).session_id
     editor.request_permission = stop_then_answer
 
     await agent.prompt(session_id=sid, prompt=_text("go"))
 
-    assert streamed_on == ["own", "own"]
+    assert streamed_on == [("own", True), ("own", True)]
+    said = editor.messages().count("could not be connected")
+    assert said == (2 if editor_mcp else 0)
 
 
 async def test_after_a_failed_registration_the_next_request_finds_the_server_again(

@@ -969,14 +969,7 @@ class EvoScientistAgent:
         model, provider = session.model
         await self._ensure_server(session.dirs.workspace.root)
         sid = session.session_id
-        if session.mcp is not None:
-            await session.mcp.attached.wait()
-            if failures := session.mcp.failures():
-                session.notices.append(
-                    "These MCP servers could not be connected and are left out: "
-                    + "; ".join(failures)
-                )
-                session.mcp.statuses = {}
+        await self._wait_for_mcp(session)
         await self._send_notices(session)
         _turn_notices.set(session.notices)
         # A resume carries the mode of the run that paused.
@@ -1075,6 +1068,8 @@ class EvoScientistAgent:
                 return "end_turn"
             # It may have been stopped while the editor asked.
             await self._ensure_server(session.dirs.workspace.root)
+            # Its notices go out with the resumed run's first event.
+            await self._wait_for_mcp(session)
             if (children := session.children) is not None:
                 # Resumed runs can wait for a sibling before they report it.
                 for interrupt_id in answers:
@@ -1082,6 +1077,19 @@ class EvoScientistAgent:
                     if child:
                         await self._send(*children.state(child, {"state": "running"}))
             run_input = build_combined_resume(answers)
+
+    async def _wait_for_mcp(self, session: _Session) -> None:
+        """Let the editor's MCP servers attach before a run starts, and note the
+        ones that could not be connected once."""
+        if session.mcp is None:
+            return
+        await session.mcp.attached.wait()
+        if failures := session.mcp.failures():
+            session.notices.append(
+                "These MCP servers could not be connected and are left out: "
+                + "; ".join(failures)
+            )
+            session.mcp.statuses = {}
 
     async def _show(
         self, session: _Session, translator: Translator, event: Mapping[str, Any]
