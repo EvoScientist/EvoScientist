@@ -11,6 +11,7 @@ import contextlib
 import logging
 import os
 from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -49,6 +50,7 @@ from acp.schema import (
     ToolCallUpdate,
 )
 
+from ..middleware.events import NoOpSink
 from .options import (
     MODE_ASK,
     MODE_AUTO,
@@ -111,7 +113,7 @@ class _Session:
     mode: str
     model: tuple[str, str]
     models: list[tuple[str, str]]
-    # Said once, at the first prompt.
+    # Said once: at the next prompt, or with a running turn's next event.
     notices: list[str] = field(default_factory=list)
     grants: set[str] = field(default_factory=set)
     turn: asyncio.Task | None = None
@@ -122,6 +124,24 @@ class _Session:
     translator: Translator | None = None
     # ``session/close`` has started: no new turn may begin.
     closing: bool = False
+
+
+# The notices of the session whose turn this is.
+_turn_notices: ContextVar[list[str] | None] = ContextVar("turn_notices", default=None)
+
+
+class _Notices(NoOpSink):
+    """Hands what the gateway and the middleware say about a turn (a model
+    fallback, lost live events) to the session it runs in."""
+
+    __slots__ = ()
+
+    def emit_notice(self, text: str, style: str = "yellow") -> None:
+        notices = _turn_notices.get()
+        if notices is not None:
+            notices.append(text.strip())
+
+    emit_fallback_notice = emit_notice
 
 
 def _tool_path(uri: str, work_dir: Path, *, dangerous: bool) -> str:
@@ -182,10 +202,8 @@ class EvoScientistAgent:
         self._register_lock = asyncio.Lock()
         # Whether the editor shows forms (``elicitation.form``).
         self._forms = False
-        # What the server start found that the user should know.
-        self._server_notices: list[str] = []
-        # The start result whose drift was noted: later passes reuse it.
-        self._noted_start: Any = None
+        # Said to every session while the server runs older settings.
+        self._drift_notice = ""
 
     def on_connect(self, conn: Client) -> None:
         self._conn = conn
@@ -193,11 +211,29 @@ class EvoScientistAgent:
     def start_server(self) -> None:
         """Start the background server, or find the running one, without
         delaying ``initialize``."""
-        from ..langgraph_dev.manager import serve_project
+        self._server = asyncio.ensure_future(self._serve(None))
 
-        self._server = asyncio.ensure_future(
-            asyncio.to_thread(serve_project, self._config, None)
-        )
+    async def _serve(self, folder: Path | None) -> Any:
+        """Start or find the server, and register *folder* with it. A request
+        cancelled during the call leaves it running: a config read still waits."""
+        from ..langgraph_dev.manager import serve_project
+        from ..langgraph_dev.registration import prepare_workdir
+
+        def serve() -> Any:
+            if folder is not None:
+                prepare_workdir(folder)
+            return serve_project(self._config, folder)
+
+        async def call() -> Any:
+            try:
+                result = await asyncio.to_thread(serve)
+            finally:
+                self._register_lock.release()
+            self._note_drift(result)
+            return result
+
+        await self._register_lock.acquire()
+        return await asyncio.shield(call())
 
     def start_when_ready(self) -> None:
         """Start the server now when the model can run; otherwise sign-in
@@ -208,7 +244,7 @@ class EvoScientistAgent:
     async def _ready_gateway(self) -> Any:
         if self._server is None:
             # Never before sign-in: the server reads credentials only at launch.
-            self._require_credentials()
+            await self._take_config()
         try:
             # Shielded: a cancelled ``session/new`` must not cancel the start
             # every session shares.
@@ -218,15 +254,10 @@ class EvoScientistAgent:
             raise RequestError(
                 _INTERNAL, f"The EvoScientist server could not start: {exc}"
             ) from exc
-        if result is not self._noted_start:
-            self._noted_start = result
-            self._note_drift(result)
         if not result.served:
-            self._server = None
-            raise RequestError(
-                _INTERNAL,
+            raise await self._server_error(
                 f"The EvoScientist server is not available: {result.error}. "
-                "Run `EvoSci server start` in a terminal to see why.",
+                "Run `EvoSci server start` in a terminal to see why."
             )
         from ..gateway.runtime import create_runtime_gateways
         from ..langgraph_dev.sdk import (
@@ -241,6 +272,7 @@ class EvoScientistAgent:
                 backend="langgraph_server",
                 base_url=url,
                 headers=langgraph_dev_headers(),
+                events=_Notices(),
             ).graph_gateway
             self._gateway_url = url
         return self._gateway
@@ -258,27 +290,37 @@ class EvoScientistAgent:
             gateway = await self._ready_gateway()
         return gateway
 
+    async def _server_error(self, message: str) -> RequestError:
+        """Why there is no server. A Claude sign-in that is missing or expired
+        is for the editor to offer again."""
+        self._server = None  # the next request looks for it again
+        problem = await asyncio.to_thread(claude_sign_in_problem, self._config)
+        if problem:
+            return RequestError(_AUTH_REQUIRED, problem)
+        return RequestError(_INTERNAL, message)
+
     def _note_drift(self, result: Any) -> None:
         """A server found running older settings is mentioned once to every
         session, open or new; one found current again withdraws it."""
-        from ..langgraph_dev.manager import CONFIG_DRIFT_MESSAGE
+        from ..langgraph_dev.manager import owned_by_its_starter
+        from ..langgraph_dev.server_record import restart_hint
 
-        known = CONFIG_DRIFT_MESSAGE in self._server_notices
-        if result.drift and not known:
-            self._server_notices.append(CONFIG_DRIFT_MESSAGE)
-            for session in self._sessions.values():
-                if CONFIG_DRIFT_MESSAGE not in session.notices:
-                    session.notices.append(CONFIG_DRIFT_MESSAGE)
-        elif not result.drift and known and result.served:
-            self._forget_drift()
-
-    def _forget_drift(self) -> None:
-        from ..langgraph_dev.manager import CONFIG_DRIFT_MESSAGE
-
-        self._server_notices.remove(CONFIG_DRIFT_MESSAGE)
+        notice = ""
+        if result.drift:
+            # ``EvoSci server stop`` leaves a server with an owner running.
+            owned = owned_by_its_starter(result.record)
+            notice = (
+                "The EvoScientist server still runs older settings. To apply "
+                f"the new ones, {restart_hint(not owned)}."
+            )
+        if not result.served or notice == self._drift_notice:
+            return
         for session in self._sessions.values():
-            if CONFIG_DRIFT_MESSAGE in session.notices:
-                session.notices.remove(CONFIG_DRIFT_MESSAGE)
+            if self._drift_notice in session.notices:
+                session.notices.remove(self._drift_notice)
+            if notice:
+                session.notices.append(notice)
+        self._drift_notice = notice
 
     def _session(self, session_id: str) -> _Session:
         session = self._sessions.get(session_id)
@@ -291,6 +333,11 @@ class EvoScientistAgent:
     async def _send(self, session_id: str, update: Any) -> None:
         assert self._conn is not None
         await self._conn.session_update(session_id=session_id, update=update)
+
+    async def _send_notices(self, session: _Session) -> None:
+        while session.notices:
+            notice = session.notices.pop(0)
+            await self._send(session.session_id, agent_message(f"\n\n_{notice}_\n\n"))
 
     # --- requests -----------------------------------------------------------
 
@@ -333,55 +380,32 @@ class EvoScientistAgent:
             ),
         )
 
-    def _credentials_ready(self) -> bool:
-        """Whether the configured model can run; re-reads config.yaml when
-        not, since onboarding may have run since."""
-        if provider_ready(self._config, self._config.provider):
-            return True
-        self._config = current_config()
-        return provider_ready(self._config, self._config.provider)
-
-    def _require_credentials(self) -> None:
-        if not self._credentials_ready():
-            raise RequestError(
-                _AUTH_REQUIRED,
-                f"EvoScientist has no credentials for {self._config.provider}. "
-                "Sign in from the editor, or run `EvoSci onboard` in a terminal.",
-            )
+    async def _take_config(self) -> None:
+        """Read the config again: a sign-in, which reaches this process only as
+        a new session, or ``EvoSci config set`` may have changed it. Require
+        credentials for its model and start the server if none was."""
+        # A server start reads the variables this replaces.
+        async with self._register_lock:
+            config = current_config()
+            if not provider_ready(config, config.provider):
+                raise RequestError(
+                    _AUTH_REQUIRED,
+                    f"EvoScientist has no credentials for {config.provider}. "
+                    "Sign in from the editor, or run `EvoSci onboard` in a terminal.",
+                )
+            if config != self._config:
+                _CONTEXT_SIZES.clear()
+            self._config = config
         if self._server is None:
             self.start_server()
 
     async def authenticate(self, method_id: str, **kwargs: Any) -> AuthenticateResponse:
-        """After the editor ran ``EvoSci acp --onboard``: take the new config."""
+        """Editors do not send this for a terminal method: they open a session
+        again once ``EvoSci acp --onboard`` exits."""
         if method_id != _AUTH_METHOD:
             raise RequestError(_INVALID_PARAMS, f"Unknown auth method {method_id}")
-        # The wizard may have changed the provider or model even when the old
-        # config could already run: always take the new one.
-        self._config = current_config()
-        self._require_credentials()
-        await self._ready_gateway()
-        # Compare the running server with the new config, whenever it started.
-        from ..langgraph_dev.manager import serve_project
-
-        self._note_drift(await asyncio.to_thread(serve_project, self._config, None))
-        await self._restart_for_sign_in()
+        await self._take_config()
         return AuthenticateResponse()
-
-    async def _restart_for_sign_in(self) -> None:
-        """A server started before sign-in runs without the new credentials:
-        restart it when it is idle. A busy one keeps running, and sessions get
-        the notice to restart it."""
-        from ..langgraph_dev.manager import CONFIG_DRIFT_MESSAGE
-
-        if CONFIG_DRIFT_MESSAGE not in self._server_notices:
-            return
-        if not await asyncio.to_thread(_stop_idle_server):
-            return
-        self._forget_drift()
-        self._server = self._gateway = None
-        self._gateway_url = ""
-        self.start_server()
-        await self._ready_gateway()
 
     async def _open(self, session_id: str, dirs: Any, *, mcp_servers: Any) -> _Session:
         """Hold a session for *session_id*, with the config's mode and model."""
@@ -396,7 +420,8 @@ class EvoScientistAgent:
             mode=initial_mode(config),
             model=(config.model, config.provider),
             models=await model_entries(config),
-            notices=[_MCP_GAP] * bool(mcp_servers) + self._server_notices,
+            notices=[_MCP_GAP] * bool(mcp_servers)
+            + [self._drift_notice] * bool(self._drift_notice),
         )
         self._sessions[session_id] = session
         return session
@@ -404,7 +429,7 @@ class EvoScientistAgent:
     async def new_session(
         self, cwd: str, mcp_servers: list[Any] | None = None, **kwargs: Any
     ) -> NewSessionResponse:
-        self._require_credentials()
+        await self._take_config()
         folder = Path(cwd)
         if not folder.is_absolute():
             raise RequestError(_INVALID_PARAMS, f"cwd must be an absolute path: {cwd}")
@@ -472,7 +497,7 @@ class EvoScientistAgent:
                 _INVALID_PARAMS,
                 f"Session {session_id} is running a prompt; reopen it once that ends",
             )
-        self._require_credentials()
+        await self._take_config()
         gateway = await self._live_gateway()
         metadata = await gateway.get_thread_metadata(session_id) or {}
         dirs = await asyncio.to_thread(
@@ -692,27 +717,20 @@ class EvoScientistAgent:
 
         # A busy server answers late; only a stopped one refuses.
         if await asyncio.to_thread(ask, configured_langgraph_dev_url()) == "refused":
+            await self._take_config()
             await self._register(folder)
 
     async def _register(self, folder: Path) -> None:
         """Register *folder* with the server, which makes its assistant."""
-        from ..langgraph_dev.manager import ServerUnusableError, serve_project
-        from ..langgraph_dev.registration import prepare_workdir
+        from ..langgraph_dev.manager import ServerUnusableError
 
-        def register() -> Any:
-            prepare_workdir(folder)
-            return serve_project(self._config, folder)
-
-        async with self._register_lock:
-            try:
-                result = await asyncio.to_thread(register)
-            except ServerUnusableError as exc:
-                raise RequestError(_INTERNAL, str(exc)) from exc
-        self._note_drift(result)
+        try:
+            result = await self._serve(folder)
+        except ServerUnusableError as exc:
+            raise await self._server_error(str(exc)) from exc
         if not result.served:
-            raise RequestError(
-                _INTERNAL,
-                f"The EvoScientist server cannot serve {folder}: {result.error}",
+            raise await self._server_error(
+                f"The EvoScientist server cannot serve {folder}: {result.error}"
             )
 
     async def set_session_mode(
@@ -815,8 +833,9 @@ class EvoScientistAgent:
             session.phase = "ending"
             translator, session.translator = session.translator, None
             try:
-                if translator is not None:
-                    with contextlib.suppress(ConnectionError):
+                with contextlib.suppress(ConnectionError):
+                    await self._send_notices(session)
+                    if translator is not None:
                         for update in translator.close_open_calls():
                             await self._send(session_id, update)
             finally:
@@ -865,9 +884,8 @@ class EvoScientistAgent:
         model, provider = session.model
         await self._ensure_server(session.dirs.workspace.root)
         sid = session.session_id
-        for notice in session.notices:
-            await self._send(sid, agent_message(f"_{notice}_\n\n"))
-        session.notices.clear()
+        await self._send_notices(session)
+        _turn_notices.set(session.notices)
         # A resume carries the mode of the run that paused.
         session.unasked = session.mode == MODE_AUTO
         extra = {
@@ -907,8 +925,13 @@ class EvoScientistAgent:
                 configurable_extra=dict(extra),
             )
             session.phase = "run"
+            in_text = False
             try:
                 async for event in gateway.stream_events(request):
+                    # A notice inside the reply could split a word or a code block.
+                    was_text, in_text = in_text, event.get("type") == "text"
+                    if not (was_text and in_text):
+                        await self._send_notices(session)
                     if event.get("type") in ("interrupt", "ask_user"):
                         pauses[str(event.get("interrupt_id"))] = event
                         continue
@@ -956,6 +979,8 @@ class EvoScientistAgent:
                 else:
                     await self._close_pauses(session, declined, "rejected")
                 return "end_turn"
+            # It may have been stopped while the editor asked.
+            await self._ensure_server(session.dirs.workspace.root)
             run_input = build_combined_resume(answers)
 
     async def _ask_form(
@@ -1135,40 +1160,29 @@ class EvoScientistAgent:
             )
 
 
-def _stop_idle_server() -> bool:
-    """Stop this data folder's server when nothing runs on it; whether it
-    stopped. A server ``EvoSci deploy`` or the desktop app owns is left."""
-    from ..deploy.busy import _probe_active_state
-    from ..langgraph_dev import manager
+def claude_sign_in_problem(config: Any) -> str:
+    """Why *config*'s models cannot use its Claude sign-in; empty when they can
+    or use none."""
+    from ..ccproxy_manager import check_ccproxy_ready, uses_oauth
+    from ..config.settings import providers_in_use
 
-    record = manager.read_record(older=True)
-    if record is None or manager.owned_by_its_starter(record):
-        return False
-    # Only a server confirmed idle: a probe that fails keeps it running.
-    if _probe_active_state(record.url) != "idle":
-        return False
-    try:
-        return manager.stop_server(keep_owned=True, record=record) is not None
-    except manager.ServerKeptError:
-        logger.warning("Could not restart the server after sign-in", exc_info=True)
-        return False
+    if uses_oauth(config) and "anthropic" in providers_in_use(config):
+        try:
+            check_ccproxy_ready()
+        except RuntimeError as exc:
+            return str(exc)
+    return ""
 
 
 def current_config() -> Any:
     """config.yaml and the environment as they are now, applied as at startup."""
-    import os
-
     from ..config import apply_config_to_env, get_effective_config
-    from ..config.settings import env_origins
+    from ..config.settings import undo_config_exports
     from ..EvoScientist import _ensure_config
 
-    # What this process exported from an earlier config (keys, auth modes,
-    # the ccproxy route for Claude sign-in) would override the file as if the
-    # user had set it; ``serve_project`` exports ccproxy's again when the new
-    # config still signs in to Claude. Variables the user set stay.
-    for env_key, origin in env_origins().items():
-        if origin.get("source") in ("file", "default", "ccproxy"):
-            os.environ.pop(env_key, None)
+    # ``serve_project`` exports ccproxy's route again when the new config still
+    # signs in to Claude.
+    undo_config_exports()
     config = get_effective_config()
     apply_config_to_env(config)
     _ensure_config(config)

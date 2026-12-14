@@ -4,7 +4,7 @@
 
 ## Set up
 
-1. In the editor, add a custom ACP agent whose command is `EvoSci` with the argument `acp`. In Zed, add this to your settings; other editors take the same command and argument:
+1. [Install EvoScientist](install.md), then add a custom ACP agent in the editor whose command is `EvoSci` with the argument `acp`. In Zed, add this to your settings; other editors take the same command and argument:
 
 ```json
 {
@@ -16,9 +16,9 @@
 
 If the editor cannot find `EvoSci`, use the full path that `which EvoSci` prints (`where.exe EvoSci` on Windows).
 
-2. If EvoScientist has no model credentials yet, editors that support it offer **Set up EvoScientist**: it runs the setup wizard (`EvoSci acp --onboard`) in a terminal. In other editors, run `EvoSci onboard` in a terminal, then start a new session.
+2. If EvoScientist has no model credentials yet, editors that support it offer **Set up EvoScientist**: it asks for a model provider, a sign-in or key, and a model in a terminal (`EvoSci acp --onboard`). In other editors, run `EvoSci onboard` in a terminal. Then start a new session. `EvoSci onboard` also sets up everything else (skills, MCP servers, channels).
 
-Each editor session is an EvoScientist conversation in the folder the editor opens. Turns run on the shared background server (`EvoSci server status`). It starts with the agent if it is not running (after sign-in, when EvoScientist has no credentials yet), and keeps running after the editor closes; `EvoSci server stop` stops it. The server reads your settings when it starts. After you sign in from the editor, a server that was started with older settings is restarted if nothing runs on it; otherwise, and whenever you change settings while it runs, the session says so, and `EvoSci server stop` followed by restarting the agent in your editor applies them (the server's background jobs end).
+Each editor session is an EvoScientist conversation in the folder the editor opens. Turns run on the shared background server (`EvoSci server status`). It starts with the agent if it is not running (after sign-in, when EvoScientist has no credentials yet), and keeps running after the editor closes; `EvoSci server stop` stops it. The server reads your settings when it starts. After you sign in from the editor, a server that was started with older settings is restarted if nothing runs on it. Otherwise, and after any other change to a setting the server uses, the next session you open says so: run `EvoSci server stop` (the server's background jobs end), and your next prompt starts it with the new settings. A server that the desktop app or `EvoSci deploy` runs is never stopped from here: restart that app instead. A session that was already open keeps its model and model list.
 
 ## Modes and models
 
