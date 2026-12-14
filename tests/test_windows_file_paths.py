@@ -647,30 +647,20 @@ def test_middleware_does_nothing_off_windows(monkeypatch):
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
-    ("earlier_tool", "earlier_path", "edited", "refused"),
+    ("earlier_tool", "earlier_path", "edited_path", "refused"),
     [
-        ("write_file", r"C:\Users\me\ws\a.md", {}, True),
-        ("delete", "/C:/Users/me/ws/a.md", {}, True),
-        ("write_file", r"C:\Users\me\ws\b.md", {}, False),
-        ("read_file", r"C:\Users\me\ws\a.md", {}, False),
-        # A reviewer's edit is the call that runs.
-        (
-            "write_file",
-            r"C:\Users\me\ws\b.md",
-            {"call-1": r"C:\Users\me\ws\b.md"},
-            True,
-        ),
-        (
-            "write_file",
-            r"C:\Users\me\ws\a.md",
-            {"call-1": r"C:\Users\me\ws\c.md"},
-            False,
-        ),
-        ("write_file", r"C:\Users\me\ws\b.md", {"call-0": "C:/Users/me/ws/a.md"}, True),
+        ("write_file", r"C:\Users\me\ws\a.md", None, True),
+        ("delete", "/C:/Users/me/ws/a.md", None, True),
+        ("write_file", r"C:\Users\me\ws\b.md", None, False),
+        ("read_file", r"C:\Users\me\ws\a.md", None, False),
+        # A reviewer's edit of the later call is the path that runs.
+        ("write_file", r"C:\Users\me\ws\b.md", r"C:\Users\me\ws\b.md", True),
+        ("write_file", r"C:\Users\me\ws\a.md", r"C:\Users\me\ws\c.md", False),
     ],
+    ids=["write", "delete", "other-path", "read", "edited-onto", "edited-off"],
 )
 def test_middleware_refuses_a_parallel_mutation_of_the_same_drive_path(
-    monkeypatch, asynchronous, earlier_tool, earlier_path, edited, refused
+    monkeypatch, asynchronous, earlier_tool, earlier_path, edited_path, refused
 ):
     monkeypatch.setattr(windows_paths, "os", SimpleNamespace(name="nt"))
     earlier = {
@@ -688,14 +678,14 @@ def test_middleware_refuses_a_parallel_mutation_of_the_same_drive_path(
         "id": "call-1",
     }
     state = {"messages": [AIMessage("", tool_calls=[earlier, later])]}
-    calls = {c["id"]: c for c in (earlier, later)}
-    state["hitl_edited_tool_calls"] = {
-        call_id: {
-            "name": calls[call_id]["name"],
-            "args": {**calls[call_id]["args"], "file_path": path},
+    if edited_path is not None:
+        edit = {
+            "name": "edit_file",
+            "args": {**later["args"], "file_path": edited_path},
         }
-        for call_id, path in edited.items()
-    }
+        state["hitl_edited_tool_calls"] = {"call-1": edit}
+    # As in the agent: the approval outside the path rewrite.
+    approval = ToolCallApprovalMiddleware(interrupt_on={})
     mw = WindowsFilePathMiddleware()
 
     def run(call):
@@ -705,56 +695,27 @@ def test_middleware_refuses_a_parallel_mutation_of_the_same_drive_path(
             async def ahandler(req):
                 return "done"
 
-            return asyncio.run(mw.awrap_tool_call(request, ahandler))
-        return mw.wrap_tool_call(request, lambda req: "done")
+            return asyncio.run(
+                approval.awrap_tool_call(
+                    request, lambda req: mw.awrap_tool_call(req, ahandler)
+                )
+            )
+        return approval.wrap_tool_call(
+            request, lambda req: mw.wrap_tool_call(req, lambda r: "done")
+        )
 
     assert run(earlier) == "done"
     result = run(later)
     if refused:
+        error = "Error: parallel file mutations to the same path are not allowed."
         assert result.status == "error"
         assert result.name == "edit_file"
         assert result.tool_call_id == "call-1"
-        assert result.content == (
-            "Error: parallel file mutations to the same path are not allowed."
-        )
+        assert result.content.endswith(error)
+        # A refused edit still tells the model a reviewer replaced the call.
+        assert (result.content != error) == (edited_path is not None)
     else:
         assert result == "done"
-
-
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_middleware_rewrites_the_path_of_a_reviewer_edited_call(
-    monkeypatch, asynchronous
-):
-    monkeypatch.setattr(windows_paths, "os", SimpleNamespace(name="nt"))
-    call = {"name": "write_file", "args": {"file_path": "/artifacts/a.md"}, "id": "c1"}
-    edit = {"name": "write_file", "args": {"file_path": r"C:\Users\me\ws\b.md"}}
-    state = {"messages": [], "hitl_edited_tool_calls": {"c1": edit}}
-    request = ToolCallRequest(tool_call=call, tool=None, state=state, runtime=None)
-    approval = ToolCallApprovalMiddleware(interrupt_on={"write_file": True})
-    mw = WindowsFilePathMiddleware()
-    ran = []
-
-    def tool(req):
-        ran.append(req.tool_call)
-        return ToolMessage("done", tool_call_id="c1")
-
-    async def atool(req):
-        return tool(req)
-
-    if asynchronous:
-        asyncio.run(
-            mw.awrap_tool_call(
-                request, lambda req: approval.awrap_tool_call(req, atool)
-            )
-        )
-    else:
-        mw.wrap_tool_call(request, lambda req: approval.wrap_tool_call(req, tool))
-
-    assert ran[0]["args"] == {"file_path": "/C:/Users/me/ws/b.md"}
-    assert state["hitl_edited_tool_calls"]["c1"] == {
-        "name": "write_file",
-        "args": {"file_path": r"C:\Users\me\ws\b.md"},
-    }
 
 
 class _ScriptedToolModel(BaseChatModel):

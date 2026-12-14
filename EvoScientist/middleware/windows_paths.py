@@ -39,9 +39,6 @@ _PATH_ARGS = {
 # deepagents refuses a second call of these on one path within one reply.
 _MUTATIONS = frozenset({"write_file", "edit_file", "delete"})
 
-# Where the approval middleware keeps a reviewer's edits, by tool call id.
-_EDITS = "hitl_edited_tool_calls"
-
 
 class WindowsFilePathMiddleware(AgentMiddleware):
     """Spell a drive path in a file-tool call as the ``/C:/...`` alias."""
@@ -70,43 +67,22 @@ class WindowsFilePathMiddleware(AgentMiddleware):
 def _with_file_tool_path(request: ToolCallRequest) -> ToolCallRequest:
     if os.name != "nt":
         return request
-    overrides: dict[str, Any] = {}
-    if (call := _aliased(request.tool_call)) is not None:
-        overrides["tool_call"] = call
-    # The approval middleware runs inside this one and swaps in a reviewer's
-    # edit from the state, so alias the edited call there too.
-    edits = _edits(request)
-    call_id = request.tool_call.get("id")
-    if call_id in edits and (edit := _aliased(edits[call_id])) is not None:
-        overrides["state"] = {**request.state, _EDITS: {**edits, call_id: edit}}
-    return request.override(**overrides) if overrides else request
-
-
-def _aliased(call: Mapping[str, Any]) -> dict[str, Any] | None:
-    """*call* with its drive path spelled as the alias, or None when unchanged."""
+    call = request.tool_call
     arg = _PATH_ARGS.get(call.get("name", ""))
     args = call.get("args") or {}
     value = args.get(arg) if arg is not None else None
     if not isinstance(value, str):
-        return None
+        return request
     alias = paths.file_tool_path(value)
     if alias == value:
-        return None
-    return {**call, "args": {**args, arg: alias}}
-
-
-def _edits(request: ToolCallRequest) -> dict[str, Any]:
-    state = request.state if isinstance(request.state, Mapping) else {}
-    return state.get(_EDITS) or {}
+        return request
+    return request.override(tool_call={**call, "args": {**args, arg: alias}})
 
 
 def _parallel_mutation_error(request: ToolCallRequest) -> ToolMessage | None:
     """deepagents' same-path check runs before this middleware and skips drive
     paths it cannot validate, so repeat it on their aliases."""
-    edits = _edits(request)
     call = request.tool_call
-    call_id = call.get("id")
-    call = {**call, **edits.get(call_id, {})}
     if os.name != "nt" or call.get("name") not in _MUTATIONS:
         return None
     path = _mutation_path(call)
@@ -118,14 +94,13 @@ def _parallel_mutation_error(request: ToolCallRequest) -> ToolMessage | None:
         None,
     )
     for earlier in reply.tool_calls if reply else []:
-        if earlier["id"] == call_id:
+        if earlier["id"] == call["id"]:
             return None
-        earlier = {**earlier, **edits.get(earlier["id"], {})}
         if earlier["name"] in _MUTATIONS and _mutation_path(earlier) == path:
             return ToolMessage(
                 "Error: parallel file mutations to the same path are not allowed.",
                 name=call["name"],
-                tool_call_id=call_id,
+                tool_call_id=call["id"],
                 status="error",
             )
     return None
