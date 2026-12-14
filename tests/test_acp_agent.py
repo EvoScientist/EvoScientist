@@ -358,7 +358,7 @@ async def test_ask_picked_in_an_auto_approve_turn_says_it_applies_later(
     turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
     async with asyncio.timeout(5):
         while not editor.messages():
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
     await agent.set_session_mode(session_id=sid, mode_id="ask")
     during = editor.messages()
     hold.set()
@@ -666,7 +666,7 @@ async def test_cancel_while_running_stops_the_thread(monkeypatch, tmp_path, conf
     turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
     async with asyncio.timeout(5):
         while not editor.updates:
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
     await agent.cancel(session_id=sid)
     response = await asyncio.wait_for(turn, 5)
 
@@ -712,7 +712,7 @@ async def test_editor_leaving_mid_turn_stops_the_thread(monkeypatch, tmp_path, c
     turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
     async with asyncio.timeout(5):
         while not editor.updates:
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
     turn.cancel()  # what the SDK does when the connection closes
     with pytest.raises(asyncio.CancelledError):
         await turn
@@ -1126,6 +1126,8 @@ async def test_load_replays_a_long_conversation(monkeypatch, tmp_path, config, p
         *([("c2", "failed")] if all(probes[:2]) else []),
     ]
     assert ("is running a turn" in editor.messages()) is not probes[2]
+    finished = "finished a turn" in editor.messages()
+    assert finished is (not all(probes[:2]) and probes[2])
 
 
 async def test_reopened_run_mode_session_keeps_its_run_folder(
@@ -1337,7 +1339,7 @@ async def test_reopening_a_session_with_a_running_turn_is_refused(
             u.session_update == "agent_message_chunk" and u.content.text == "working"
             for u in editor.updates
         ):
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
 
     with pytest.raises(RequestError):
         await agent.resume_session(cwd=str(tmp_path), session_id="t-1")
@@ -1357,7 +1359,7 @@ async def test_close_stops_a_running_turn_and_delete_removes_the_thread(
     turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
     async with asyncio.timeout(5):
         while not editor.updates:
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
 
     await agent.delete_session(session_id=sid)
     # Close waits for the stopped turn: it has already answered.
@@ -1476,7 +1478,7 @@ async def test_a_cancelled_close_leaves_the_session_usable(
     turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
     async with asyncio.timeout(5):
         while not editor.updates:
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
 
     closing = asyncio.create_task(agent.close_session(session_id=sid))
     await asyncio.sleep(0)
