@@ -45,6 +45,7 @@ def _fresh(monkeypatch, tmp_path):
     sandbox._opted_in.cache_clear()
     launcher_mod.pick.cache_clear()
     sandbox._session_sandbox.cache_clear()
+    monkeypatch.setattr(sandbox, "_started_groups", set())
     root = tmp_path / "tmproot"
     root.mkdir()
     monkeypatch.setattr(sandbox, "TMP_ROOT", str(root))
@@ -507,17 +508,26 @@ def test_a_cancel_ends_a_launcher_that_never_reports_the_pid(monkeypatch, tmp_pa
     assert _gone(lambda: _children_running("sleep 39"))
 
 
-@pytest.mark.parametrize("job_running", [False, True])
-def test_the_tmpdir_is_removed_at_exit_unless_a_job_still_runs(
-    monkeypatch, tmp_path, job_running
-):
-    folder = tmp_path / "evo-x"
-    folder.mkdir()
-    monkeypatch.setattr(bg, "running_records", lambda: [{}] if job_running else [])
+@POSIX
+def test_the_tmpdir_is_kept_at_exit_while_a_detached_worker_runs(monkeypatch, tmp_path):
+    import signal
+
+    _use(monkeypatch, InPlace())
+    work = tmp_path / "ws"
+    work.mkdir()
+    backend = _backend(work)
+    # A worker left behind by its shell, as `nohup job &` does.
+    assert backend.execute("sleep 41 > /dev/null 2>&1 &").exit_code == 0
+    folder = sandbox._tmpdir
 
     sandbox._remove_tmpdir(folder)
+    assert folder.exists()
 
-    assert folder.exists() is job_running
+    for group in list(sandbox._started_groups):
+        os.killpg(group, signal.SIGKILL)
+    assert _gone(lambda: _children_running("sleep 41"))
+    sandbox._remove_tmpdir(folder)
+    assert not folder.exists()
 
 
 # --------------------------------------------------------------------------- #
@@ -691,9 +701,10 @@ def test_a_cache_variable_moves_its_built_in_folder(tmp_path):
 @pytest.mark.parametrize("pkgs_dirs", [False, True])
 def test_condas_package_cache(tmp_path, pkgs_dirs):
     conda = tmp_path / "miniconda3" / "bin" / "conda"
-    environ = {"CONDA_EXE": str(conda)}
+    environ = {"CONDA_EXE": str(conda), "BASE": str(tmp_path)}
     if pkgs_dirs:
-        environ["CONDA_PKGS_DIRS"] = f"{tmp_path / 'a'},{tmp_path / 'b'}"
+        # conda expands variables in it.
+        environ["CONDA_PKGS_DIRS"] = "$BASE/a,${BASE}/b"
 
     paths = {e.path for e in effective_writable("", platform="linux", environ=environ)}
 
@@ -905,6 +916,28 @@ def _git(cwd, *args):
          "-c", "protocol.file.allow=always", *args],
         cwd=cwd, check=True, capture_output=True,
     )  # fmt: skip
+
+
+@POSIX
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_a_repository_made_during_the_session_gets_its_hooks_protected(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(resolved(tmp_path)))
+    stand_in = _use(monkeypatch, InPlace())
+    work = tmp_path / "ws"
+    work.mkdir()
+    backend = _backend(work)
+    assert backend.execute("git init -q").exit_code == 0
+
+    backend.execute("true")
+
+    first, last = stand_in.calls[0][1], stand_in.calls[-1][1]
+    assert _paths(first.protected, Role.GIT_CONTROL) == set()
+    assert _paths(last.protected, Role.GIT_CONTROL) == {
+        resolved(work / ".git" / "hooks"),
+        resolved(work / ".git" / "config"),
+    }
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")

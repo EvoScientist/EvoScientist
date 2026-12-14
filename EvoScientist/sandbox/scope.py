@@ -13,6 +13,7 @@ from __future__ import annotations
 import functools
 import logging
 import os
+import re
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -97,6 +98,7 @@ class _Row:
     role: Role
     kind: Kind = Kind.DIR
     many: bool = False  # the variable holds a comma-separated list
+    expand: bool = False  # the tool expands $VAR in it (conda does)
 
 
 # The tool caches whose default lies inside the platform's cache folder are
@@ -107,7 +109,7 @@ _TOOL_CACHES = (
     _Row("HF_HOME", None, Role.CACHE),
     _Row("TORCH_HOME", None, Role.CACHE),
     _Row("npm_config_cache", "~/.npm", Role.CACHE),
-    _Row("CONDA_PKGS_DIRS", "~/.conda/pkgs", Role.CACHE, many=True),
+    _Row("CONDA_PKGS_DIRS", "~/.conda/pkgs", Role.CACHE, many=True, expand=True),
 )
 _HOME_ENTRIES = (
     _Row(None, "~/.local/share/jupyter", Role.HOME_FILE),
@@ -155,6 +157,8 @@ def builtin_writable(
             raw = [row.default]
         else:
             continue
+        if row.expand:
+            raw = [_expand_vars(p, environ) for p in raw]
         entries.extend(Entry(resolved(p.strip()), row.kind, row.role) for p in raw)
     if key == "darwin":
         entries.extend(_darwin_user_dirs())
@@ -165,6 +169,14 @@ def builtin_writable(
             Entry(resolved(Path(conda).parent.parent / "pkgs"), Kind.DIR, Role.CACHE)
         )
     return _unique(entries)
+
+
+_VAR = re.compile(r"\$(\w+)|\$\{(\w+)\}")
+
+
+def _expand_vars(value: str, environ: Mapping[str, str]) -> str:
+    """``$VAR`` and ``${VAR}`` from ``environ``; an unknown one stays as written."""
+    return _VAR.sub(lambda m: environ.get(m.group(1) or m.group(2), m.group(0)), value)
 
 
 def _darwin_user_dirs() -> list[Entry]:

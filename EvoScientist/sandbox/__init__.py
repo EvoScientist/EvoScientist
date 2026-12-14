@@ -101,13 +101,38 @@ def _process_tmpdir() -> Path:
         return _tmpdir
 
 
-def _remove_tmpdir(path: Path) -> None:
-    """Remove the folder at exit, unless a background job may still use it;
-    then it is left for the system's /tmp cleanup."""
-    from .. import background
+# Process groups of the sandboxed commands this process started (each starts
+# its own); a detached worker (`nohup job &`) stays in its command's group.
+_started_groups: set[int] = set()
+_groups_lock = threading.Lock()
 
-    if background.running_records():
-        return
+
+def _group_alive(pgid: int) -> bool:
+    if not hasattr(os, "killpg"):  # native Windows runs no launcher
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # it exists, but is not ours to signal
+    return True
+
+
+def _record_group(pgid: int) -> None:
+    """Remember a command's process group, forgetting the ones that ended."""
+    with _groups_lock:
+        for ended in [g for g in _started_groups if not _group_alive(g)]:
+            _started_groups.discard(ended)
+        _started_groups.add(pgid)
+
+
+def _remove_tmpdir(path: Path) -> None:
+    """Remove the folder at exit, unless a process a command started may
+    still use it; then it is left for the system's /tmp cleanup."""
+    with _groups_lock:
+        if any(_group_alive(g) for g in _started_groups):
+            return
     shutil.rmtree(path, ignore_errors=True)
 
 
@@ -299,6 +324,10 @@ class Sandbox:
 
         session = self._session
         assert session is not None
+        if session.git_dir is None:
+            # Looked up again until found, so a `git init` during the session
+            # gets its hooks and config protected from the next command on.
+            session.git_dir = git_common_dir(self.folders.work_dir)
         return build_scope(
             self.folders,
             session.writable_paths,
@@ -348,7 +377,7 @@ class Sandbox:
             args=list(wrapped.argv),
             env=env,
             pass_fds=wrapped.pass_fds,
-            shell_pid=_refusing_pid(name, wrapped.shell_pid),
+            shell_pid=_tracked_pid(name, wrapped.shell_pid),
             release=wrapped.release,
         )
 
@@ -360,15 +389,21 @@ def _launcher_failed(name: str, exc: Exception) -> SandboxRefused:
     )
 
 
-def _refusing_pid(
+def _tracked_pid(
     name: str, shell_pid: Callable[[subprocess.Popen], int] | None
-) -> Callable[[subprocess.Popen], int] | None:
-    """``shell_pid`` with any failure reported as :class:`SandboxRefused`; the
-    caller then stops the process, which did not start as it should."""
-    if shell_pid is None:
-        return None
+) -> Callable[[subprocess.Popen], int]:
+    """The shell's pid for a sandboxed command, which also records the
+    command's process group (``Popen.pid``, see :data:`_started_groups`).
+
+    A failure of the launcher's ``shell_pid`` is reported as
+    :class:`SandboxRefused`; the caller then stops the process, which did not
+    start as it should.
+    """
 
     def pid(process: subprocess.Popen) -> int:
+        _record_group(process.pid)
+        if shell_pid is None:
+            return process.pid
         try:
             return shell_pid(process)
         except SandboxRefused:
