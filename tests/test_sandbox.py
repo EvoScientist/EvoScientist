@@ -74,6 +74,9 @@ class InPlace:
     def probe(self):
         return None
 
+    def check(self, scope):
+        return ()
+
     def wrap(self, argv, scope, cwd):
         self.calls.append((argv, scope, cwd))
         code = "import os, sys; os.execvp(sys.argv[1], sys.argv[1:])"
@@ -88,6 +91,9 @@ class Parent:
 
     def probe(self):
         return None
+
+    def check(self, scope):
+        return ()
 
     def wrap(self, argv, scope, cwd):
         read, write = os.pipe()
@@ -116,6 +122,9 @@ class Refusing:
 
     def probe(self):
         return None
+
+    def check(self, scope):
+        return ()
 
     def wrap(self, argv, scope, cwd):
         raise sandbox.SandboxRefused("the profile did not load")
@@ -157,6 +166,19 @@ class _Probe:
         raise AssertionError("an unavailable launcher was used")
 
 
+class Checked(InPlace):
+    """Runs on this machine; its per-session check gives ``result``."""
+
+    def __init__(self, result):
+        super().__init__()
+        self.result = result
+        self.scopes = []
+
+    def check(self, scope):
+        self.scopes.append(scope)
+        return self.result
+
+
 @pytest.mark.parametrize(
     ("opt_in", "dangerous", "launchers", "tmp_ok", "code"),
     [
@@ -166,6 +188,7 @@ class _Probe:
         ("1", False, "none", True, Code.NO_LAUNCHER),
         ("1", False, "unavailable", True, Code.USERNS_BLOCKED),
         ("1", False, "in-place", False, Code.TMPDIR_UNAVAILABLE),
+        ("1", False, "session refused", True, Code.WORKSPACE_HOLDS_HOME),
     ],
 )
 def test_state_is_off_with_its_reason_and_the_launch_is_unchanged(
@@ -180,6 +203,9 @@ def test_state_is_off_with_its_reason_and_the_launch_is_unchanged(
         "unavailable": [
             lambda: _Probe("a", sandbox.Reason(Code.BWRAP_MISSING, "no bwrap")),
             lambda: _Probe("b", sandbox.Reason(Code.USERNS_BLOCKED, "blocked")),
+        ],
+        "session refused": [
+            lambda: Checked(sandbox.Reason(Code.WORKSPACE_HOLDS_HOME, "home"))
         ],
     }[launchers]
     monkeypatch.setattr(launcher_mod, "LAUNCHERS", {sys.platform: table})
@@ -200,6 +226,18 @@ def test_state_is_off_with_its_reason_and_the_launch_is_unchanged(
     result = _backend(work, dangerous=dangerous).execute("echo ran")
     assert result.exit_code == 0
     assert "ran" in result.output
+
+
+def test_the_launchers_session_check_gives_the_states_notes(monkeypatch, tmp_path):
+    stand_in = _use(monkeypatch, Checked(("skills/ stays writable",)))
+    work = tmp_path / "ws"
+    work.mkdir()
+
+    state = sandbox.for_session(work, None, None, dangerous=False).state
+
+    assert state.on
+    assert state.notes == ("skills/ stays writable",)
+    assert stand_in.scopes == [state.scope]
 
 
 def test_a_project_env_file_cannot_turn_the_sandbox_on(monkeypatch, tmp_path):

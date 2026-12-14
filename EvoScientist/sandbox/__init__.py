@@ -268,12 +268,17 @@ class Sandbox:
             # config.yaml only; a change applies after a restart.
             writable_paths=load_config().sandbox_writable_paths,
         )
+        scope = self._scope()
+        checked = launcher.check(scope)
+        if isinstance(checked, Reason):
+            return self._off(checked.code, checked.text)
         return SandboxState(
             launcher=launcher.name,
             reason=None,
-            scope=self._scope(),
+            scope=scope,
             agent_python=agent_env,
             agent_python_note=note,
+            notes=tuple(checked),
         )
 
     def _scope(self, extra: Sequence[str] = ()) -> WriteScope:

@@ -47,6 +47,13 @@ class Launcher(Protocol):
         """None when this machine can run the launcher, else why not.
         Called once per process."""
 
+    def check(self, scope: WriteScope) -> Reason | tuple[str, ...]:
+        """Whether the launcher can confine this session's scope: a reason
+        turns the sandbox off for the session (a workspace that holds the
+        home folder, a filesystem it cannot confine), otherwise the notes
+        the state carries (paths it cannot protect, a kernel gap). Called
+        once per session, with the scope at its start."""
+
     def wrap(self, argv: list[str], scope: WriteScope, cwd: Path) -> Wrapped:
         """Confine ``argv`` to ``scope``. Applies ``scope.writable``,
         ``scope.protected``, ``scope.reopened``, then ``scope.extra``, then
