@@ -56,6 +56,17 @@ def _signed_in() -> bool:
     if problem := claude_sign_in_problem(config):
         console.print(f"[red]{escape(problem)}[/red]")
         return False
+    from ..llm.models import get_chat_model
+
+    # Built as each run builds it: a name the provider's list lacks fails here,
+    # and so does a provider whose client looks the model up and cannot.
+    try:
+        get_chat_model(config.model, config.provider)
+    except Exception as exc:
+        console.print(
+            f"[red]Cannot use {escape(config.model)}: {escape(str(exc))}[/red]"
+        )
+        return False
     _restart_older_server(config)
     return True
 
@@ -74,7 +85,8 @@ def _restart_older_server(config: object) -> None:
     answer = manager.ask(record.url)
     if answer not in ("own", "silent"):
         return
-    # Only a server confirmed idle: a probe that fails keeps it running.
+    # Only a server that answered and reports no work in flight; a busy or
+    # unclear one keeps running.
     if answer == "own" and _probe_active_state(record.url) == "idle":
         try:
             manager.stop_server(keep_owned=True, record=record)
