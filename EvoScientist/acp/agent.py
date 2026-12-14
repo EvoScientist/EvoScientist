@@ -343,10 +343,11 @@ class EvoScientistAgent:
         **kwargs: Any,
     ) -> LoadSessionResponse:
         session = await self._reopen(cwd, session_id, mcp_servers)
-        # Asked before the messages are read: a call without a result then may
-        # still be running.
+        # Asked before the messages are read, and again after: a call without a
+        # result may belong to a run that is under way at either point.
+        await self._replay(session, running=await self._running_elsewhere(session))
+        # Asked again for the notice: the run may have paused during the replay.
         running = await self._running_elsewhere(session)
-        await self._replay(session, running=running)
         await self._tell_left_open(session, running=running)
         return LoadSessionResponse(
             modes=mode_state(session.mode), config_options=_options(session)
@@ -415,6 +416,7 @@ class EvoScientistAgent:
 
         gateway = await self._ready_gateway()
         messages = await gateway.get_thread_messages(session.session_id)
+        running = running or await self._running_elsewhere(session)
         translator = Translator(session.work_dir, dangerous=self._config.dangerous_mode)
         for event in history_events(messages):
             kind = event.get("type")

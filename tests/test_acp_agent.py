@@ -1056,8 +1056,20 @@ async def test_reopened_session_replays_on_load_and_tells_what_was_left(
     assert gateway.requests[0].thread_id == "t-1"
 
 
-@pytest.mark.parametrize("idle", [True, False])
-async def test_load_replays_a_long_conversation(monkeypatch, tmp_path, config, idle):
+@pytest.mark.parametrize(
+    "probes",
+    [
+        (True, True, True),
+        (False, False, False),
+        # Another app starts its run before the messages are read.
+        (True, False, False),
+        # Another app's run ends during the replay; still running at the read,
+        # so the read is not asked about.
+        (False, True, True),
+    ],
+    ids=["idle", "running", "starts-before-the-read", "ends-during-the-replay"],
+)
+async def test_load_replays_a_long_conversation(monkeypatch, tmp_path, config, probes):
     """Its summary, messages that do not run together, and its calls; a call
     without a result failed, unless another app still runs it."""
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -1074,7 +1086,12 @@ async def test_load_replays_a_long_conversation(monkeypatch, tmp_path, config, i
         )
 
     gateway = _stored(tmp_path)
-    gateway.idle = idle
+    answers = iter(probes)
+
+    async def wait_until_idle(*_args, timeout, **_kw):
+        return next(answers)
+
+    gateway.wait_until_idle = wait_until_idle
     gateway.thread_store.messages = [
         harness("<summary>we fixed the build</summary>", "summarization"),
         HumanMessage(content="write it"),
@@ -1106,8 +1123,9 @@ async def test_load_replays_a_long_conversation(monkeypatch, tmp_path, config, i
         ("c1", "in_progress"),
         ("c1", "completed"),
         ("c2", "in_progress"),
-        *([("c2", "failed")] if idle else []),
+        *([("c2", "failed")] if all(probes[:2]) else []),
     ]
+    assert ("is running a turn" in editor.messages()) is not probes[2]
 
 
 async def test_reopened_run_mode_session_keeps_its_run_folder(
