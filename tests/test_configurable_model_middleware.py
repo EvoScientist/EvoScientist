@@ -15,6 +15,7 @@ import pytest
 
 from EvoScientist.middleware.configurable_model import (
     ConfigurableModelMiddleware,
+    ModelResolutionError,
     _read_model_override,
 )
 
@@ -267,6 +268,7 @@ class TestCache:
 class TestResolveFailure:
     """When an explicit model override cannot be built, fail with an actionable error."""
 
+    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
     @pytest.mark.parametrize(
         ("configurable", "expected_target"),
         [
@@ -277,53 +279,52 @@ class TestResolveFailure:
             ({"model": "doesnotexist"}, "doesnotexist"),
         ],
     )
-    def test_sync_raises_actionable_error_when_resolve_fails(
-        self, configurable, expected_target
+    async def test_raises_model_resolution_error_when_resolve_fails(
+        self, is_async, configurable, expected_target
     ):
         mw = ConfigurableModelMiddleware()
         req = _make_request()
-        handler = MagicMock(return_value="ok")
-        cause = ValueError("The 'requesty' provider requires an API key.")
+        handler = (
+            AsyncMock(return_value="ok") if is_async else MagicMock(return_value="ok")
+        )
+        cause = ValueError("boom")
+
+        async def _call():
+            if is_async:
+                return await mw.awrap_model_call(req, handler)
+            return mw.wrap_model_call(req, handler)
 
         with (
             _patched_config(configurable),
             patch("EvoScientist.llm.get_chat_model", side_effect=cause),
-            pytest.raises(RuntimeError) as exc_info,
+            pytest.raises(ModelResolutionError) as exc_info,
         ):
-            mw.wrap_model_call(req, handler)
+            await _call()
 
         msg = str(exc_info.value)
         assert expected_target in msg
-        assert "requires an API key" in msg
-        assert "EvoSci onboard" in msg
-        assert "EvoSci server stop" in msg
+        assert "boom" in msg
         assert exc_info.value.__cause__ is cause
         handler.assert_not_called()
         req.override.assert_not_called()
 
-    async def test_async_raises_actionable_error_when_resolve_fails(self):
+    def test_redacts_api_keys_in_cause_text(self, monkeypatch):
+        secret = "sk-test-secret-value-1234567890"
+        monkeypatch.setenv("OPENAI_API_KEY", secret)
         mw = ConfigurableModelMiddleware()
         req = _make_request()
-        handler = AsyncMock(return_value="ok")
-        cause = ValueError("The 'requesty' provider requires an API key.")
+        handler = MagicMock(return_value="ok")
+        cause = ValueError(f"invalid kwargs: api_key={secret}")
 
         with (
-            _patched_config(
-                {"model": "claude-sonnet-5.5", "model_provider": "requesty"}
-            ),
+            _patched_config({"model": "gpt-5", "model_provider": "openai"}),
             patch("EvoScientist.llm.get_chat_model", side_effect=cause),
-            pytest.raises(RuntimeError) as exc_info,
+            pytest.raises(ModelResolutionError) as exc_info,
         ):
-            await mw.awrap_model_call(req, handler)
+            mw.wrap_model_call(req, handler)
 
-        msg = str(exc_info.value)
-        assert "requesty:claude-sonnet-5.5" in msg
-        assert "requires an API key" in msg
-        assert "EvoSci onboard" in msg
-        assert "EvoSci server stop" in msg
-        assert exc_info.value.__cause__ is cause
-        handler.assert_not_called()
-        req.override.assert_not_called()
+        assert secret not in str(exc_info.value)
+        assert "<redacted>" in str(exc_info.value)
 
     def test_sync_raises_for_a_model_the_router_cannot_address(self):
         """A removed router short name fails the call instead of silently

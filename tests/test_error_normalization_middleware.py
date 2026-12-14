@@ -394,6 +394,28 @@ class TestMiddleware:
             self._run_awrap(mw, req, handler)
         assert excinfo.value is raised
 
+    @pytest.mark.parametrize("kind", ["resolution", "unknown"])
+    def test_awrap_passes_through_model_resolution_errors(self, kind):
+        """Model resolution failures happen before override, so wrapping would
+        tag them with the compile-time model's provider."""
+        from EvoScientist.llm.registry import UnknownModelError
+        from EvoScientist.middleware.configurable_model import ModelResolutionError
+
+        raised: Exception = (
+            ModelResolutionError("Failed to initialize requested model 'requesty:x'")
+            if kind == "resolution"
+            else UnknownModelError("Model 'x' is not in EvoScientist's openrouter list")
+        )
+
+        async def handler(_r):
+            raise raised
+
+        mw = ErrorNormalizationMiddleware()
+        req = _request(_openai_model())
+        with pytest.raises(type(raised)) as excinfo:
+            self._run_awrap(mw, req, handler)
+        assert excinfo.value is raised
+
     def test_awrap_wraps_any_exception_from_recognized_model(self):
         """Any exception raised inside a call to a provider-recognized
         model gets wrapped — including builtins like ``RuntimeError``.

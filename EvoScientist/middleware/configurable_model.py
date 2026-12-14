@@ -76,20 +76,26 @@ def _read_model_override() -> tuple[str | None, str | None]:
     )
 
 
+class ModelResolutionError(RuntimeError):
+    """An explicit per-run model override could not be initialized."""
+
+
 def _format_resolution_error(
     model_name: str,
     provider: str | None,
     exc: Exception,
 ) -> str:
     """Build an actionable error when an explicit per-run model cannot be built."""
+    from ..llm.errors import _redact_api_keys
+
     target = f"{provider}:{model_name}" if provider else model_name
-    detail = str(exc).strip().rstrip(".")
+    detail = _redact_api_keys(str(exc)).strip().rstrip(".")
     reason = f": {detail}" if detail else ""
     return (
         f"Failed to initialize requested model {target!r}{reason}. "
-        "Save the provider key with `EvoSci onboard`, or run "
-        "`EvoSci server stop` and start it again from the shell that has "
-        "the provider's environment variables set."
+        "The background server reads its own environment, not this shell's: "
+        "save the setting in config.yaml (`EvoSci config set …` or `EvoSci onboard`), "
+        "or run `EvoSci server stop` and start it again from a shell that has it set."
     )
 
 
@@ -177,13 +183,7 @@ class ConfigurableModelMiddleware(AgentMiddleware):
         except UnknownModelError:
             raise
         except Exception as exc:
-            logger.warning(
-                "ConfigurableModelMiddleware failed to resolve model=%r provider=%r",
-                model_name,
-                provider,
-                exc_info=True,
-            )
-            raise RuntimeError(
+            raise ModelResolutionError(
                 _format_resolution_error(model_name, provider, exc)
             ) from exc
         self._log_override(model_name, provider)
@@ -208,13 +208,7 @@ class ConfigurableModelMiddleware(AgentMiddleware):
         except UnknownModelError:
             raise
         except Exception as exc:
-            logger.warning(
-                "ConfigurableModelMiddleware failed to resolve model=%r provider=%r",
-                model_name,
-                provider,
-                exc_info=True,
-            )
-            raise RuntimeError(
+            raise ModelResolutionError(
                 _format_resolution_error(model_name, provider, exc)
             ) from exc
         self._log_override(model_name, provider)
