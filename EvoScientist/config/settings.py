@@ -1464,6 +1464,10 @@ def _same_value(field: str, a: Any, b: Any) -> bool:
         a, b = (
             os.path.realpath(os.path.expanduser(str(v))) if v else "" for v in (a, b)
         )
+    field_type = _config_field_type(field, None)
+    if get_origin(field_type) is Literal:
+        # The file's spelling as loading normalizes it (``OAuth`` is ``oauth``).
+        a, b = (_match_literal(v, get_args(field_type)) or v for v in (a, b))
     return str(_plain_config_value(a)) == str(_plain_config_value(b))
 
 

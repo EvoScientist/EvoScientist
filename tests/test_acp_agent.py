@@ -1588,6 +1588,25 @@ async def test_a_claude_sign_in_that_expired_asks_to_sign_in_again(
     assert refused.value.code == code
 
 
+class _WatchedLock(asyncio.Lock):
+    """The agent's register lock, saying when a request has tried to take it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.attempts = 0
+        self._tried = asyncio.Event()
+
+    async def acquire(self) -> bool:
+        self.attempts += 1
+        self._tried.set()
+        return await super().acquire()
+
+    async def tried(self, attempts: int) -> None:
+        while self.attempts < attempts:
+            self._tried.clear()
+            await asyncio.wait_for(self._tried.wait(), 5)
+
+
 async def test_a_cancelled_session_keeps_the_config_until_its_server_call_ends(
     monkeypatch, tmp_path, config
 ):
@@ -1598,6 +1617,7 @@ async def test_a_cancelled_session_keeps_the_config_until_its_server_call_ends(
     other = tmp_path / "other"
     other.mkdir()
     agent = await _agent(monkeypatch, config, FakeGraphGateway(), FakeEditor())
+    agent._register_lock = lock = _WatchedLock()
     started, release = threading.Event(), threading.Event()
     running: list[str] = []
     served: list[Any] = []
@@ -1621,14 +1641,18 @@ async def test_a_cancelled_session_keeps_the_config_until_its_server_call_ends(
         asyncio.create_task(agent.new_session(cwd=str(folder)))
         for folder in (tmp_path, other)
     ]
-    assert await asyncio.to_thread(started.wait, 5)
-    for task in given_up:
-        task.cancel()
-    await asyncio.wait(given_up)
-    assert all(task.cancelled() for task in given_up)
-    second = asyncio.create_task(agent.new_session(cwd=str(tmp_path)))
-    await asyncio.sleep(0.05)
-    release.set()
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        for task in given_up:
+            task.cancel()
+        await asyncio.wait(given_up)
+        assert all(task.cancelled() for task in given_up)
+        tried = lock.attempts
+        second = asyncio.create_task(agent.new_session(cwd=str(tmp_path)))
+        await lock.tried(tried + 1)
+        assert lock.locked()
+    finally:
+        release.set()
 
     assert (await asyncio.wait_for(second, 5)).session_id
     assert other not in served
@@ -1699,7 +1723,7 @@ def _run_onboard(monkeypatch, saved: str, *, finished: bool = True) -> Any:
     from EvoScientist.cli._app import app
     from EvoScientist.config.settings import get_config_path
 
-    for name in ("ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY"):
+    for name in ("ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "OPENROUTER_API_KEY"):
         monkeypatch.delenv(name, raising=False)
 
     def wizard(*, only_sections, **_kwargs):
@@ -2180,6 +2204,18 @@ async def test_requests_naming_a_child_session_are_refused(
         ("provider: deepseek\ndeepseek_api_key: sk\n", True, True, None),
         # Closed at the model question: the old provider's model is still set.
         ("provider: deepseek\ndeepseek_api_key: sk\n", False, True, ""),
+        (
+            "provider: openrouter\nopenrouter_api_key: sk\nmodel: not-a-model\n",
+            True,
+            True,
+            "'not-a-model'",
+        ),
+        (
+            "provider: openrouter\nopenrouter_api_key: sk\nmodel: openai/gpt-5\n",
+            True,
+            True,
+            None,
+        ),
         ("provider: deepseek\n", True, True, "No credentials for deepseek"),
         ("provider: anthropic\nanthropic_auth_mode: oauth\n", True, True, None),
         ("provider: anthropic\nanthropic_auth_mode: oauth\n", True, False, "expired"),
@@ -2614,6 +2650,7 @@ async def test_the_config_is_not_read_while_a_server_starts(
     import threading
 
     agent = await _agent(monkeypatch, config, FakeGraphGateway(), FakeEditor())
+    agent._register_lock = lock = _WatchedLock()
     starting, release = threading.Event(), threading.Event()
     reads_during_start: list[bool] = []
 
@@ -2631,10 +2668,13 @@ async def test_the_config_is_not_read_while_a_server_starts(
     monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
     monkeypatch.setattr("EvoScientist.acp.agent.current_config", read)
     agent.start_when_ready()
-    await asyncio.to_thread(starting.wait, 5)
-    opening = asyncio.create_task(agent.new_session(cwd=str(tmp_path)))
-    await asyncio.sleep(0.05)
-    release.set()
-    await opening
+    try:
+        assert await asyncio.to_thread(starting.wait, 5)
+        opening = asyncio.create_task(agent.new_session(cwd=str(tmp_path)))
+        # The start holds the lock; the session's config read waits for it.
+        await lock.tried(2)
+    finally:
+        release.set()
+    await asyncio.wait_for(opening, 5)
 
     assert reads_during_start == [False]
