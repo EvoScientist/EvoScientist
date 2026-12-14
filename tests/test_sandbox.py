@@ -89,6 +89,10 @@ class Parent:
 
     name = "stand-in-parent"
 
+    def __init__(self, report=True):
+        # False: the launcher dies before it reports the pid.
+        self.report = report
+
     def probe(self):
         return None
 
@@ -97,16 +101,17 @@ class Parent:
 
     def wrap(self, argv, scope, cwd):
         read, write = os.pipe()
+        report = "os.write(fd, str(p.pid).encode())" if self.report else "pass"
         code = (
             "import os, subprocess, sys\n"
             "fd = int(sys.argv[1])\n"
             "p = subprocess.Popen(sys.argv[2:])\n"
-            "os.write(fd, str(p.pid).encode()); os.close(fd)\n"
+            f"{report}; os.close(fd)\n"
             "sys.exit(p.wait())"
         )
 
+        # The caller closes ``write`` once Popen returned.
         def shell_pid(popen):
-            os.close(write)
             with os.fdopen(read, "rb") as fh:
                 return int(fh.read())
 
@@ -120,6 +125,9 @@ class Parent:
 class Refusing:
     name = "stand-in-refusing"
 
+    def __init__(self, error=None):
+        self.error = error or sandbox.SandboxRefused("the profile did not load")
+
     def probe(self):
         return None
 
@@ -127,7 +135,7 @@ class Refusing:
         return ()
 
     def wrap(self, argv, scope, cwd):
-        raise sandbox.SandboxRefused("the profile did not load")
+        raise self.error
 
 
 def _use(monkeypatch, launcher):
@@ -307,23 +315,68 @@ def test_a_tmpdir_that_is_no_longer_private_refuses_the_command(monkeypatch, tmp
     assert stat.S_IMODE(sandbox._tmpdir.stat().st_mode) == 0o700
 
 
-def test_a_launcher_refusal_stops_both_command_paths(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("launcher", "reason"),
+    [
+        pytest.param(Refusing, "the profile did not load", id="refused"),
+        pytest.param(
+            lambda: Refusing(RuntimeError("boom")),
+            "The command did not run: the stand-in-refusing sandbox failed "
+            "(RuntimeError: boom)",
+            id="launcher raised",
+        ),
+        pytest.param(
+            lambda: Parent(report=False),
+            "The command did not run: the stand-in-parent sandbox failed (ValueError",
+            id="pid not reported",
+            marks=POSIX,
+        ),
+    ],
+)
+def test_a_launcher_refusal_stops_both_command_paths(
+    monkeypatch, tmp_path, launcher, reason
+):
     from EvoScientist.middleware.background import _make_run_in_background
 
-    _use(monkeypatch, Refusing())
+    _use(monkeypatch, launcher())
     work = tmp_path / "ws"
     work.mkdir()
+    command = "sleep 37 && echo ran > ran.txt"
 
-    result = _backend(work).execute("echo ran > ran.txt")
+    result = _backend(work).execute(command)
     out = _make_run_in_background(
         work_dir=work, skills_dir=None, dangerous=False
-    ).invoke({"command": "echo ran > ran.txt"})
+    ).invoke({"command": command})
 
-    assert result.exit_code == 1
-    assert result.output == "the profile did not load"
-    assert out == "the profile did not load"
-    assert not (work / "ran.txt").exists()
+    assert (result.exit_code, result.output[: len(reason)]) == (1, reason)
+    assert out.startswith(reason)
     assert bg._PROCESSES == {}
+    # A command that had already started is stopped.
+    assert _gone(lambda: _children_running("sleep 37"))
+
+
+def _children_running(marker: str) -> list:
+    import psutil
+
+    found = []
+    for child in psutil.Process().children(recursive=True):
+        try:
+            if child.status() != psutil.STATUS_ZOMBIE and marker in " ".join(
+                child.cmdline()
+            ):
+                found.append(child)
+        except psutil.Error:
+            pass
+    return found
+
+
+def _gone(running, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while running():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
 
 
 @POSIX
@@ -351,6 +404,8 @@ def test_a_launcher_that_stays_the_parent_reports_the_shells_pid(monkeypatch, tm
     work = tmp_path / "ws"
     work.mkdir()
     box = sandbox.for_session(work, None, None, dangerous=False)
+    backend = _backend(work)
+    open_fds = len(os.listdir("/dev/fd"))
 
     bg.launch("echo $$ > pid.txt; sleep 5", str(work), sandbox=box)
 
@@ -358,8 +413,11 @@ def test_a_launcher_that_stays_the_parent_reports_the_shells_pid(monkeypatch, tm
     assert int(_wait_for(work / "pid.txt")) == proc.pid
     assert proc.pid != proc.popen.pid
     # execute passes the launcher's descriptors too.
-    result = _backend(work).execute("echo ran")
-    assert (result.exit_code, result.output.strip()) == (0, "ran")
+    for _ in range(5):
+        result = backend.execute("echo ran")
+        assert (result.exit_code, result.output.strip()) == (0, "ran")
+    # Neither path keeps the launcher's pipe open in this process.
+    assert len(os.listdir("/dev/fd")) == open_fds
 
 
 @pytest.mark.parametrize("job_running", [False, True])

@@ -291,18 +291,21 @@ def launch(
         platform_options: dict[str, Any] = {}
         if launch.creationflags:
             platform_options["creationflags"] = launch.creationflags
-        popen = subprocess.Popen(
-            launch.args,
-            shell=launch.shell,
-            cwd=cwd,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-            env=launch.env,
-            pass_fds=launch.pass_fds,
-            **platform_options,
-        )
+        try:
+            popen = subprocess.Popen(
+                launch.args,
+                shell=launch.shell,
+                cwd=cwd,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+                env=launch.env,
+                pass_fds=launch.pass_fds,
+                **platform_options,
+            )
+        finally:
+            launch.close_pass_fds()
         launch.started(popen)
         pid = launch.pid(popen)
     except BaseException:

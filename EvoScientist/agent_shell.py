@@ -336,8 +336,18 @@ class ShellLaunch:
 
     def pid(self, process: subprocess.Popen) -> int:
         """The shell's pid: ``process``'s own unless a launcher runs the
-        shell as its child."""
+        shell as its child. Call it once per process."""
         return self.shell_pid(process) if self.shell_pid else process.pid
+
+    def close_pass_fds(self) -> None:
+        """Close this process's copies of :attr:`pass_fds` once ``Popen`` has
+        returned or failed; the child keeps its own. Safe to call again."""
+        fds, self.pass_fds = self.pass_fds, ()
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     @property
     def creationflags(self) -> int:

@@ -24,7 +24,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -320,9 +320,15 @@ class Sandbox:
             if isinstance(launch.args, list)
             else ["/bin/sh", "-c", launch.args]
         )
-        wrapped = session.launcher.wrap(
-            argv, self._scope(extra_write_paths), resolved(self.folders.work_dir)
-        )
+        name = session.launcher.name
+        try:
+            wrapped = session.launcher.wrap(
+                argv, self._scope(extra_write_paths), resolved(self.folders.work_dir)
+            )
+        except SandboxRefused:
+            raise
+        except Exception as exc:
+            raise _launcher_failed(name, exc) from exc
         env = dict(os.environ if launch.env is None else launch.env)
         env["TMPDIR"] = str(session.tmpdir)
         return dataclasses.replace(
@@ -330,8 +336,34 @@ class Sandbox:
             args=list(wrapped.argv),
             env=env,
             pass_fds=wrapped.pass_fds,
-            shell_pid=wrapped.shell_pid,
+            shell_pid=_refusing_pid(name, wrapped.shell_pid),
         )
+
+
+def _launcher_failed(name: str, exc: Exception) -> SandboxRefused:
+    return SandboxRefused(
+        f"The command did not run: the {name} sandbox failed "
+        f"({type(exc).__name__}: {exc})."
+    )
+
+
+def _refusing_pid(
+    name: str, shell_pid: Callable[[subprocess.Popen], int] | None
+) -> Callable[[subprocess.Popen], int] | None:
+    """``shell_pid`` with any failure reported as :class:`SandboxRefused`; the
+    caller then stops the process, which did not start as it should."""
+    if shell_pid is None:
+        return None
+
+    def pid(process: subprocess.Popen) -> int:
+        try:
+            return shell_pid(process)
+        except SandboxRefused:
+            raise
+        except Exception as exc:
+            raise _launcher_failed(name, exc) from exc
+
+    return pid
 
 
 @functools.lru_cache(maxsize=128)

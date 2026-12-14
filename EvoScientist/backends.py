@@ -3916,20 +3916,26 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
             else:
                 process_options["start_new_session"] = True
 
-            process = subprocess.Popen(
-                launch.args,
-                shell=launch.shell,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,
-                text=True,
-                env=launch.env,
-                cwd=str(self.cwd),
-                pass_fds=launch.pass_fds,
-                **launch.text_options,
-                **process_options,
-            )
+            try:
+                process = subprocess.Popen(
+                    launch.args,
+                    shell=launch.shell,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    stdin=subprocess.DEVNULL,
+                    text=True,
+                    env=launch.env,
+                    cwd=str(self.cwd),
+                    pass_fds=launch.pass_fds,
+                    **launch.text_options,
+                    **process_options,
+                )
+            finally:
+                launch.close_pass_fds()
             launch.started(process)
+            # Unused here, but lets a launcher that reports the pid release
+            # what it reads it from, and refuse when the start went wrong.
+            launch.pid(process)
             _register_shell_process(cancel_event, process)
             deadline = time.monotonic() + effective_timeout
             drain_deadline: float | None = None
@@ -4021,6 +4027,8 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
                     truncated=truncated,
                 )
         except (agent_shell.BashMissingError, SandboxRefused) as exc:
+            if process is not None:
+                _terminate_process_tree(process)
             response = ExecuteResponse(output=str(exc), exit_code=1, truncated=False)
         except Exception as exc:
             if process is not None:
