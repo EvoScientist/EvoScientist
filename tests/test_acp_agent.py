@@ -9,6 +9,7 @@ import sys
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 from urllib.parse import quote
 
 import pytest
@@ -33,6 +34,11 @@ from EvoScientist.acp.agent import EvoScientistAgent
 from EvoScientist.acp.questions import OTHER
 from EvoScientist.backends import HITL_SUPPRESSED_KEY, REJECT_WAIT_SECONDS
 from EvoScientist.config.settings import EvoScientistConfig
+from EvoScientist.langgraph_dev.manager import (
+    ServerRecord,
+    ServerResult,
+    serve_project,
+)
 from EvoScientist.paths import Workspace, file_tool_path
 from tests.fakes.common import FakeGraphGateway, close_result
 from tests.fakes.tui import DONE, parked_agent, scripted_stream
@@ -146,6 +152,7 @@ async def _session(
             profile={"max_input_tokens": _SIZES.get(name)}
         ),
     )
+    monkeypatch.setattr("EvoScientist.acp.agent.current_config", lambda: config)
     agent = EvoScientistAgent(config)
     agent.on_connect(editor)
     if forms or subagents:
@@ -376,7 +383,7 @@ async def test_ask_picked_in_an_auto_approve_turn_says_it_applies_later(
     turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
     async with asyncio.timeout(5):
         while not editor.messages():
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
     await agent.set_session_mode(session_id=sid, mode_id="ask")
     during = editor.messages()
     hold.set()
@@ -684,7 +691,7 @@ async def test_cancel_while_running_stops_the_thread(monkeypatch, tmp_path, conf
     turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
     async with asyncio.timeout(5):
         while not editor.updates:
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
     await agent.cancel(session_id=sid)
     response = await asyncio.wait_for(turn, 5)
 
@@ -730,7 +737,7 @@ async def test_editor_leaving_mid_turn_stops_the_thread(monkeypatch, tmp_path, c
     turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
     async with asyncio.timeout(5):
         while not editor.updates:
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
     turn.cancel()  # what the SDK does when the connection closes
     with pytest.raises(asyncio.CancelledError):
         await turn
@@ -752,17 +759,17 @@ async def test_editor_gone_at_a_permission_closes_the_pause(
 
     cancelled = asyncio.Event()
 
-    async def gone(**_kwargs):
-        loop = asyncio.get_running_loop()
-        loop.call_soon(lambda: (turn.cancel(), cancelled.set()))
-        raise ConnectionError("Connection closed")
-
     async def slow_idle(*_args, **_kwargs):
         await cancelled.wait()
         return True
 
+    async def gone(**_kwargs):
+        gateway.wait_until_idle = slow_idle
+        loop = asyncio.get_running_loop()
+        loop.call_soon(lambda: (turn.cancel(), cancelled.set()))
+        raise ConnectionError("Connection closed")
+
     editor.request_permission = gone
-    gateway.wait_until_idle = slow_idle
     turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(turn, 5)
@@ -829,6 +836,7 @@ async def test_model_option_lists_only_providers_that_can_run(
         "EvoScientist.gateway.runtime.create_runtime_gateways",
         lambda **_kw: SimpleNamespace(graph_gateway=FakeGraphGateway()),
     )
+    monkeypatch.setattr("EvoScientist.acp.agent.current_config", lambda: config)
     agent = EvoScientistAgent(config)
     agent.on_connect(FakeEditor())
     response = await agent.new_session(cwd=str(tmp_path))
@@ -870,7 +878,9 @@ async def test_context_size_is_the_picked_models_own(monkeypatch, tmp_path, conf
     """Read from the built model, which knows more than its name."""
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     usage = {"type": "usage_stats", "input_tokens": 10, "output_tokens": 1}
-    gateway = FakeGraphGateway(stream=scripted_stream([[usage, DONE]]))
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[usage, DONE]] * 2), generated_thread_ids=["s-1", "s-2"]
+    )
     editor = FakeEditor()
     agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
 
@@ -878,8 +888,14 @@ async def test_context_size_is_the_picked_models_own(monkeypatch, tmp_path, conf
         config_id="model", session_id=sid, value="openai:gpt-6-astra"
     )
     await agent.prompt(session_id=sid, prompt=_text("go"))
+    # Signing in to ChatGPT gives the same model a smaller window.
+    monkeypatch.setitem(_SIZES, "gpt-6-astra", 128_000)
+    signed_in = replace(config, openai_auth_mode="oauth")
+    monkeypatch.setattr("EvoScientist.acp.agent.current_config", lambda: signed_in)
+    await agent.new_session(cwd=str(tmp_path))
+    await agent.prompt(session_id=sid, prompt=_text("go"))
 
-    assert [u.size for u in editor.updates] == [_SIZES["gpt-6-astra"]]
+    assert [u.size for u in editor.updates] == [272_000, 128_000]
 
 
 async def test_ollama_needs_no_base_url(monkeypatch, tmp_path):
@@ -1000,12 +1016,17 @@ def _stored(tmp_path, **store_kwargs) -> FakeGraphGateway:
 
     from tests.fakes.common import FakeThreadStore
 
+    messages = [HumanMessage(content="hi there"), AIMessage(content="hello")]
     store = FakeThreadStore(
         metadata={"workspace_dir": Workspace(tmp_path).key},
-        messages=[HumanMessage(content="hi there"), AIMessage(content="hello")],
+        messages=messages,
         **store_kwargs,
     )
-    return FakeGraphGateway(thread_store=store)
+    return FakeGraphGateway(thread_store=store, state_values={"messages": messages})
+
+
+_UP = ServerResult(available=True, served=True)
+_DRIFT = "still runs older settings"
 
 
 async def _agent(monkeypatch, config, gateway, editor) -> EvoScientistAgent:
@@ -1013,24 +1034,44 @@ async def _agent(monkeypatch, config, gateway, editor) -> EvoScientistAgent:
         "EvoScientist.langgraph_dev.manager.serve_project",
         lambda _config, _folder: SimpleNamespace(served=True, error=None, drift=False),
     )
+    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.ask", lambda _url: "own")
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.registration.served_projects", lambda _url: []
+    )
     monkeypatch.setattr(
         "EvoScientist.gateway.runtime.create_runtime_gateways",
         lambda **_kw: SimpleNamespace(graph_gateway=gateway),
     )
+    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.ask", lambda _url: "own")
+    monkeypatch.setattr("EvoScientist.acp.agent.current_config", lambda: config)
     agent = EvoScientistAgent(config)
     agent.on_connect(editor)
     return agent
 
 
+async def test_initialize_offers_past_sessions(config):
+    response = await EvoScientistAgent(config).initialize(protocol_version=1)
+
+    offered = response.agent_capabilities
+    assert offered.load_session
+    assert set(offered.session_capabilities.model_dump(exclude_none=True)) == {
+        "list",
+        "resume",
+        "close",
+        "delete",
+    }
+
+
 @pytest.mark.parametrize(
     ("method", "replayed"), [("load_session", True), ("resume_session", False)]
 )
-@pytest.mark.parametrize("left_paused", [True, False])
-async def test_reopened_session_replays_on_load_and_tells_of_a_left_pause(
-    monkeypatch, tmp_path, config, method, replayed, left_paused
+@pytest.mark.parametrize("left", ["approval", "running", None])
+async def test_reopened_session_replays_on_load_and_tells_what_was_left(
+    monkeypatch, tmp_path, config, method, replayed, left
 ):
     gateway = _stored(tmp_path)
-    if left_paused:
+    gateway.idle = left != "running"
+    if left == "approval":
         gateway.checkpoint = parked_agent()
         gateway.checkpoint.interrupts = ({"id": "i-1"},)
     editor = FakeEditor()
@@ -1046,11 +1087,102 @@ async def test_reopened_session_replays_on_load_and_tells_of_a_left_pause(
     ]
     assert users == (["hi there"] if replayed else [])
     assert ("hello" in editor.messages()) is replayed
-    assert ("another app" in editor.messages()) is left_paused
+    assert ("stopped at an approval" in editor.messages()) is (left == "approval")
+    assert ("is running a turn" in editor.messages()) is (left == "running")
     # The reopened session takes prompts.
+    gateway.idle = True
     gateway.stream = scripted_stream([[DONE]])
     await agent.prompt(session_id="t-1", prompt=_text("again"))
     assert gateway.requests[0].thread_id == "t-1"
+
+
+@pytest.mark.parametrize(
+    "probes",
+    [
+        (True, True, True),
+        (False, False, False),
+        # Another app starts its run before the messages are read.
+        (True, False, False),
+        # Another app's run ends during the replay; still running at the read,
+        # so the read is not asked about.
+        (False, True, True),
+    ],
+    ids=["idle", "running", "starts-before-the-read", "ends-during-the-replay"],
+)
+async def test_load_replays_a_long_conversation(monkeypatch, tmp_path, config, probes):
+    """Its summary, messages that do not run together, and its calls; a call
+    without a result failed, unless another app still runs it."""
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    from EvoScientist.message_meta import RUBRIC_GRADER_SOURCE
+
+    def harness(content, source):
+        return HumanMessage(content=content, additional_kwargs={"lc_source": source})
+
+    def call(call_id):
+        return AIMessage(
+            content="",
+            tool_calls=[{"name": "execute", "args": {"command": "ls"}, "id": call_id}],
+        )
+
+    gateway = _stored(tmp_path)
+    answers = iter(probes)
+
+    async def wait_until_idle(*_args, timeout, **_kw):
+        return next(answers)
+
+    gateway.wait_until_idle = wait_until_idle
+    gateway.thread_store.messages = [
+        harness("<summary>we fixed the build</summary>", "summarization"),
+        HumanMessage(content="write it"),
+        HumanMessage(content="in English"),
+        call("c1"),
+        ToolMessage(content="a.txt", tool_call_id="c1"),
+        AIMessage(content="The draft."),
+        harness("too long", RUBRIC_GRADER_SOURCE),
+        AIMessage(content="A shorter draft."),
+        call("c2"),
+    ]
+    editor = FakeEditor()
+    agent = await _agent(monkeypatch, config, gateway, editor)
+
+    await agent.load_session(cwd=str(tmp_path), session_id="t-1")
+
+    users = [u for u in editor.updates if u.session_update == "user_message_chunk"]
+    assert [u.content.text for u in users] == ["write it", "in English"]
+    assert len({u.message_id for u in users} - {None}) == 2
+    assert "we fixed the build" in editor.messages()
+    assert "revision requested" in editor.messages()
+    assert "The draft.A shorter" not in editor.messages()
+    calls = [
+        (u.tool_call_id, u.status)
+        for u in editor.updates
+        if u.session_update in ("tool_call", "tool_call_update")
+    ]
+    assert calls == [
+        ("c1", "in_progress"),
+        ("c1", "completed"),
+        ("c2", "in_progress"),
+        *([("c2", "failed")] if all(probes[:2]) else []),
+    ]
+    assert ("is running a turn" in editor.messages()) is not probes[2]
+    finished = "finished a turn" in editor.messages()
+    assert finished is (not all(probes[:2]) and probes[2])
+
+
+async def test_reopened_run_mode_session_keeps_its_run_folder(
+    monkeypatch, tmp_path, config
+):
+    run_dir = Workspace(tmp_path).runs_dir / "exp1"
+    gateway = _stored(tmp_path)
+    gateway.thread_store.metadata["run_dir"] = run_dir.as_posix()
+    gateway.stream = scripted_stream([[DONE]])
+    agent = await _agent(monkeypatch, config, gateway, FakeEditor())
+
+    await agent.load_session(cwd=str(tmp_path), session_id="t-1")
+    await agent.prompt(session_id="t-1", prompt=_text("go on"))
+
+    assert gateway.requests[0].target.run_dir == run_dir.as_posix()
 
 
 @pytest.mark.parametrize(
@@ -1081,12 +1213,16 @@ async def test_list_pages_the_folders_threads(monkeypatch, tmp_path, config):
         + [{"thread_id": "other-graph", "metadata": {**mine, "graph_id": "other"}}]
     )
 
-    async def search(*, metadata, limit, offset, **_kw):
+    for minute, row in enumerate(stored):
+        row["updated_at"] = f"2026-12-12T00:{minute:02}:00Z"
+
+    async def search(*, metadata, limit, offset, sort_by, sort_order, **_kw):
         rows = [
-            {**row, "updated_at": "2026-12-12T00:00:00Z"}
+            row
             for row in stored
             if all(row["metadata"].get(k) == v for k, v in metadata.items())
         ]
+        rows.sort(key=lambda row: row[sort_by], reverse=sort_order == "desc")
         return rows[offset : offset + limit]
 
     gateway = _stored(tmp_path)
@@ -1098,36 +1234,148 @@ async def test_list_pages_the_folders_threads(monkeypatch, tmp_path, config):
     first = await agent.list_sessions(cwd=str(tmp_path))
     second = await agent.list_sessions(cwd=str(tmp_path), cursor=first.next_cursor)
 
-    assert [s.session_id for s in first.sessions] == [f"t-{i:02}" for i in range(20)]
-    assert [s.session_id for s in second.sessions] == [
-        f"t-{i:02}" for i in range(20, 25)
+    assert [s.session_id for s in [*first.sessions, *second.sessions]] == [
+        f"t-{i:02}" for i in reversed(range(25))
     ]
+    assert len(first.sessions) == 20
     assert second.next_cursor is None
-    assert first.sessions[0].title == "hi there"
     assert first.sessions[0].cwd == str(Workspace(tmp_path).root)
+    assert first.sessions[0].updated_at == "2026-12-12T00:24:00Z"
 
 
-async def test_list_without_a_folder_skips_threads_that_have_none(
+async def test_list_titles_sessions_and_skips_those_never_used(
     monkeypatch, tmp_path, config
 ):
+    folder = {"workspace_dir": Workspace(tmp_path).key}
+
+    def said(content):
+        return {"type": "human", "content": content}
+
+    stored = {
+        "used": [said("Reproduce\nthe table"), said("yes")],
+        "unused": [],
+        "no-folder": [said("hi")],
+        "unreadable": RuntimeError("graph failed to build"),
+        "malformed": [said([{"type": "text", "text": None}])],
+    }
+
     async def search(**_kw):
         return [
-            {
-                "thread_id": "t-1",
-                "metadata": {"workspace_dir": Workspace(tmp_path).key},
-            },
-            {"thread_id": "t-2", "metadata": {}},
+            {"thread_id": tid, "metadata": {} if tid == "no-folder" else folder}
+            for tid in stored
         ]
+
+    async def state_values(_target, thread_id):
+        if isinstance(stored[thread_id], Exception):
+            raise stored[thread_id]
+        return {"messages": stored[thread_id]}
+
+    gateway = _stored(tmp_path)
+    gateway.thread_store.client = SimpleNamespace(
+        threads=SimpleNamespace(search=search)
+    )
+    gateway.get_state_values = state_values
+    agent = await _agent(monkeypatch, config, gateway, FakeEditor())
+
+    listed = await agent.list_sessions()
+
+    assert {s.session_id: s.title for s in listed.sessions} == {
+        "used": "Reproduce the table",
+        "unreadable": None,
+        "malformed": None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("project", "served", "listed"),
+    [
+        ({}, True, ["t-1", "t-tui"]),
+        ({}, False, ["t-1"]),
+        ({"missing": True}, True, ["t-1"]),
+        ({"workspace_dir": "/other"}, True, ["t-1"]),
+    ],
+    ids=["registered", "refused", "folder gone", "not registered"],
+)
+async def test_list_registers_a_registered_folder_again(
+    monkeypatch, tmp_path, config, project, served, listed
+):
+    """A registration is what tells the server of the TUI's conversations."""
+    folder = Workspace(tmp_path)
+    threads = ["t-1"]
+
+    def serve(_config, root):
+        if root is not None and served:
+            threads.append("t-tui")
+        return SimpleNamespace(
+            served=root is None or served, error="refused", drift=False
+        )
+
+    async def search(**_kw):
+        metadata = {"workspace_dir": folder.key}
+        return [{"thread_id": tid, "metadata": metadata} for tid in threads]
 
     gateway = _stored(tmp_path)
     gateway.thread_store.client = SimpleNamespace(
         threads=SimpleNamespace(search=search)
     )
     agent = await _agent(monkeypatch, config, gateway, FakeEditor())
+    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.registration.served_projects",
+        lambda _url: [{"workspace_dir": folder.key, **project}],
+    )
 
-    listed = await agent.list_sessions()
+    response = await agent.list_sessions(cwd=str(tmp_path))
 
-    assert [s.session_id for s in listed.sessions] == ["t-1"]
+    assert [s.session_id for s in response.sessions] == listed
+
+
+@pytest.mark.parametrize("signed_in", [True, False])
+@pytest.mark.parametrize("request_", ["list", "load", "delete"])
+async def test_past_sessions_start_a_stopped_server_again(
+    monkeypatch, tmp_path, config, request_, signed_in
+):
+    async def search(**_kw):
+        return []
+
+    gateway = _stored(tmp_path)
+    gateway.thread_store.client = SimpleNamespace(
+        threads=SimpleNamespace(search=search)
+    )
+    agent = await _agent(monkeypatch, config, gateway, FakeEditor())
+    await agent.list_sessions()
+    starts = []
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.serve_project",
+        lambda started_with, folder: (
+            starts.append((started_with, folder))
+            or SimpleNamespace(served=True, error=None, drift=False)
+        ),
+    )
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.ask", lambda _url: "refused"
+    )
+    # The server is started with the config as it is now.
+    saved = replace(config, anthropic_api_key="sk-new" if signed_in else "")
+    monkeypatch.setattr("EvoScientist.acp.agent.current_config", lambda: saved)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    async def run() -> None:
+        if request_ == "list":
+            await agent.list_sessions()
+        elif request_ == "load":
+            await agent.load_session(cwd=str(tmp_path), session_id="t-1")
+        else:
+            await agent.delete_session(session_id="t-1")
+
+    if signed_in:
+        await run()
+        assert starts[0] == (saved, None)
+    else:
+        with pytest.raises(RequestError) as error:
+            await run()
+        assert error.value.code == -32000
+        assert starts == []
 
 
 async def test_reopening_a_session_with_a_running_turn_is_refused(
@@ -1147,7 +1395,7 @@ async def test_reopening_a_session_with_a_running_turn_is_refused(
             u.session_update == "agent_message_chunk" and u.content.text == "working"
             for u in editor.updates
         ):
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
 
     with pytest.raises(RequestError):
         await agent.resume_session(cwd=str(tmp_path), session_id="t-1")
@@ -1167,7 +1415,7 @@ async def test_close_stops_a_running_turn_and_delete_removes_the_thread(
     turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
     async with asyncio.timeout(5):
         while not editor.updates:
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
 
     await agent.delete_session(session_id=sid)
     # Close waits for the stopped turn: it has already answered.
@@ -1178,8 +1426,37 @@ async def test_close_stops_a_running_turn_and_delete_removes_the_thread(
     assert response.stop_reason == "cancelled"
     assert gateway.cancelled == [sid]
     assert ("delete_thread", sid) in gateway.thread_store.calls
-    with pytest.raises(RequestError):
+    with pytest.raises(RequestError) as caught:
         await agent.prompt(session_id=sid, prompt=_text("gone"))
+    assert (caught.value.code, caught.value.data) == (-32002, {"sessionId": sid})
+
+
+@pytest.mark.parametrize("stop", ["cancel", "close_session", None])
+async def test_prompt_waits_for_another_apps_run_and_leaves_it_alone(
+    monkeypatch, tmp_path, config, stop
+):
+    waiting, ended = asyncio.Event(), asyncio.Event()
+    gateway = FakeGraphGateway(stream=scripted_stream([[DONE]]))
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, FakeEditor())
+
+    async def wait_until_idle(*_args, **_kw):
+        waiting.set()
+        await ended.wait()
+        return False  # still running when the wait is over
+
+    gateway.wait_until_idle = wait_until_idle
+    turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
+    await asyncio.wait_for(waiting.wait(), 5)
+
+    if stop is None:
+        ended.set()
+        with pytest.raises(RequestError, match="not sent"):
+            await asyncio.wait_for(turn, 5)
+    else:
+        await getattr(agent, stop)(session_id=sid)
+        response = await asyncio.wait_for(turn, 5)
+        assert response.stop_reason == "cancelled"
+    assert (gateway.cancelled, gateway.requests) == ([], [])
 
 
 # --- signing in -------------------------------------------------------------
@@ -1199,15 +1476,16 @@ async def test_initialize_offers_terminal_sign_in_only_to_editors_with_terminals
         ),
     )
 
-    args = [m.args for m in response.auth_methods]
-    assert args == ([["--onboard"]] if terminal else [])
+    offered = [(m.id, m.args) for m in response.auth_methods]
+    assert offered == ([("evoscientist-onboard", ["--onboard"])] if terminal else [])
 
 
+@pytest.mark.parametrize("first", ["session/new", "session/list", "authenticate"])
 async def test_sign_in_takes_the_new_config_and_then_starts_the_server(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, first
 ):
-    import EvoScientist.acp.agent as agent_mod
-
+    """Editors open or list sessions once the wizard exits; ``authenticate``
+    is not sent for a terminal method, and works all the same."""
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     unconfigured = EvoScientistConfig(
         provider="openrouter", model="x", openrouter_api_key=""
@@ -1215,55 +1493,165 @@ async def test_sign_in_takes_the_new_config_and_then_starts_the_server(
     configured = EvoScientistConfig(
         provider="anthropic", model="claude-sonnet-4-5", anthropic_api_key="sk-test"
     )
-    on_disk = [unconfigured]
-    monkeypatch.setattr(agent_mod, "current_config", lambda: on_disk[0])
+    gateway = FakeGraphGateway()
+    gateway.thread_store.client = SimpleNamespace(
+        threads=SimpleNamespace(search=AsyncMock(return_value=[]))
+    )
+    agent = await _agent(monkeypatch, unconfigured, gateway, FakeEditor())
     starts: list[Any] = []
 
     def serve(config, folder):
         starts.append((config.provider, folder))
-        return SimpleNamespace(served=True, error=None, drift=False)
+        return ServerResult(served=True)
 
     monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
-    gateway = FakeGraphGateway()
-    monkeypatch.setattr(
-        "EvoScientist.gateway.runtime.create_runtime_gateways",
-        lambda **_kw: SimpleNamespace(graph_gateway=gateway),
-    )
-    agent = EvoScientistAgent(unconfigured)
-    agent.on_connect(FakeEditor())
+
+    async def send(method: str) -> Any:
+        if method == "session/new":
+            return await agent.new_session(cwd=str(tmp_path))
+        if method == "session/list":
+            return await agent.list_sessions(cwd=str(tmp_path))
+        return await agent.authenticate(method_id="evoscientist-onboard")
 
     agent.start_when_ready()
     with pytest.raises(RequestError) as before:
-        await agent.authenticate(method_id="evoscientist-onboard")
-    with pytest.raises(RequestError):  # an editor listing past sessions first
-        await agent.list_sessions(cwd=str(tmp_path))
-    on_disk[0] = configured  # the wizard saved config.yaml
-    await agent.authenticate(method_id="evoscientist-onboard")
+        await send(first)
+    # The wizard saved config.yaml.
+    monkeypatch.setattr("EvoScientist.acp.agent.current_config", lambda: configured)
+    await send(first)
     await agent.new_session(cwd=str(tmp_path))
 
     assert before.value.code == -32000
-    # The server first starts after sign-in, with the new credentials; then
-    # the session's folder is registered.
-    # Every start and check after sign-in uses the new credentials; the
-    # session's folder is registered last.
+    # The server first starts after sign-in, with the new credentials.
     assert {provider for provider, _ in starts} == {"anthropic"}
     assert starts[0] == ("anthropic", None)
     assert starts[-1] == ("anthropic", tmp_path)
 
 
-async def test_server_with_older_settings_is_mentioned_once(
+@pytest.mark.parametrize("fails_at", ["the start", "registering the folder"])
+@pytest.mark.parametrize(
+    ("signed_in", "code", "says"),
+    [(False, -32000, "run ccproxy auth"), (True, -32603, "port 8000 is taken")],
+)
+async def test_a_claude_sign_in_that_expired_asks_to_sign_in_again(
+    monkeypatch, tmp_path, fails_at, signed_in, code, says
+):
+    from EvoScientist.langgraph_dev import manager
+
+    def check() -> None:
+        if not signed_in:
+            raise RuntimeError("run ccproxy auth")
+
+    failed = ServerResult(problem="ccproxy_failed", error="port 8000 is taken")
+    results = iter([failed] if fails_at == "the start" else [_UP, failed])
+    claude = EvoScientistConfig(anthropic_auth_mode="oauth")
+    agent = await _agent(monkeypatch, claude, FakeGraphGateway(), FakeEditor())
+    monkeypatch.setattr("EvoScientist.ccproxy_manager.check_ccproxy_ready", check)
+    # The real ``serve_project``: it returns a failed start and raises for a folder.
+    monkeypatch.setattr(manager, "serve_project", serve_project)
+    monkeypatch.setattr("EvoScientist.ccproxy_manager.use_server_ccproxy", str)
+    monkeypatch.setattr(manager, "_ccproxy_missing", lambda *_: None)
+    monkeypatch.setattr(manager, "_find_or_start", lambda *_, **_kw: next(results))
+
+    with pytest.raises(RequestError, match=says) as refused:
+        await agent.new_session(cwd=str(tmp_path))
+
+    assert refused.value.code == code
+
+
+async def test_a_cancelled_session_keeps_the_config_until_its_server_call_ends(
     monkeypatch, tmp_path, config
 ):
-    from EvoScientist.langgraph_dev.manager import CONFIG_DRIFT_MESSAGE
+    """The call reads the variables that reading the config again replaces. A
+    session cancelled before its turn to register leaves its folder alone."""
+    import threading
 
+    other = tmp_path / "other"
+    other.mkdir()
+    agent = await _agent(monkeypatch, config, FakeGraphGateway(), FakeEditor())
+    started, release = threading.Event(), threading.Event()
+    running: list[str] = []
+    served: list[Any] = []
+
+    def serve(_config, folder):
+        served.append(folder)
+        if folder is not None:
+            running.append("call")
+            started.set()
+            release.wait(5)
+            running.remove("call")
+        return _UP
+
+    def reread() -> Any:
+        assert not running
+        return config
+
+    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
+    monkeypatch.setattr("EvoScientist.acp.agent.current_config", reread)
+    given_up = [
+        asyncio.create_task(agent.new_session(cwd=str(folder)))
+        for folder in (tmp_path, other)
+    ]
+    assert await asyncio.to_thread(started.wait, 5)
+    for task in given_up:
+        task.cancel()
+    await asyncio.wait(given_up)
+    assert all(task.cancelled() for task in given_up)
+    second = asyncio.create_task(agent.new_session(cwd=str(tmp_path)))
+    await asyncio.sleep(0.05)
+    release.set()
+
+    assert (await asyncio.wait_for(second, 5)).session_id
+    assert other not in served
+
+
+async def test_a_config_without_credentials_does_not_replace_the_one_in_use(
+    monkeypatch, tmp_path, config
+):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    agent = await _agent(monkeypatch, config, FakeGraphGateway(), FakeEditor())
+    half_done = EvoScientistConfig(provider="openrouter", openrouter_api_key="")
+    registering, release = asyncio.Event(), asyncio.Event()
+    serve = agent._serve
+
+    async def slow(folder):
+        if folder is not None:
+            registering.set()
+            await release.wait()
+        return await serve(folder)
+
+    monkeypatch.setattr(agent, "_serve", slow)
+    opening = asyncio.create_task(agent.new_session(cwd=str(tmp_path)))
+    await asyncio.wait_for(registering.wait(), 5)
+    monkeypatch.setattr("EvoScientist.acp.agent.current_config", lambda: half_done)
+    with pytest.raises(RequestError, match="no credentials for openrouter"):
+        await agent.new_session(cwd=str(tmp_path))
+    release.set()
+    opened = await asyncio.wait_for(opening, 5)
+
+    model = next(o for o in opened.config_options if o.id == "model")
+    assert model.current_value == f"{config.provider}:{config.model}"
+
+
+@pytest.mark.parametrize(
+    ("lasting", "says"),
+    [(True, "EvoSci server stop"), (False, "restart the EvoSci deploy")],
+)
+async def test_server_with_older_settings_is_mentioned_once(
+    monkeypatch, tmp_path, config, lasting, says
+):
+    record = ServerRecord(pid=1, port=16174, host="127.0.0.1", lasting=lasting)
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.owner_running", lambda _record: True
+    )
     gateway = FakeGraphGateway(stream=scripted_stream([[DONE], [DONE]]))
     editor = FakeEditor()
     agent = await _agent(monkeypatch, config, gateway, editor)
     # Only registering the folder finds the server's settings out of date.
     monkeypatch.setattr(
         "EvoScientist.langgraph_dev.manager.serve_project",
-        lambda _config, folder: SimpleNamespace(
-            served=True, error=None, drift=folder is not None
+        lambda _config, folder: ServerResult(
+            served=True, record=record, drift=folder is not None
         ),
     )
     sid = (await agent.new_session(cwd=str(tmp_path))).session_id
@@ -1271,27 +1659,29 @@ async def test_server_with_older_settings_is_mentioned_once(
     await agent.prompt(session_id=sid, prompt=_text("one"))
     await agent.prompt(session_id=sid, prompt=_text("two"))
 
-    assert editor.messages().count(CONFIG_DRIFT_MESSAGE) == 1
+    assert editor.messages().count(says) == 1
 
 
-@pytest.mark.parametrize(("saved", "code"), [(True, 0), (False, 1)])
-def test_acp_onboard_runs_the_wizard_and_exits(monkeypatch, saved, code):
+def _run_onboard(monkeypatch, saved: str, *, finished: bool = True) -> Any:
+    """``EvoSci acp --onboard`` with a wizard that leaves *saved* in config.yaml,
+    also when it is closed before its last question."""
     from typer.testing import CliRunner
 
-    import EvoScientist.cli.commands as commands
     from EvoScientist.cli._app import app
+    from EvoScientist.config.settings import get_config_path
 
-    ran: list[bool] = []
+    for name in ("ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
 
-    def wizard(**_kwargs):
-        ran.append(True)
-        return saved
+    def wizard(*, only_sections, **_kwargs):
+        assert only_sections == {"provider", "model"}
+        path = get_config_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(saved)
+        return finished
 
-    monkeypatch.setattr(commands, "_run_onboard_cli", wizard)
-    result = CliRunner().invoke(app, ["acp", "--onboard"])
-
-    assert ran == [True]
-    assert result.exit_code == code
+    monkeypatch.setattr("EvoScientist.config.run_onboard", wizard)
+    return CliRunner().invoke(app, ["acp", "--onboard"])
 
 
 # --- sub-agents as child sessions --------------------------------------------
@@ -1489,64 +1879,92 @@ async def test_requests_naming_a_child_session_are_refused(
     await agent.cancel(session_id=child)  # a notification: ignored
 
 
-@pytest.mark.parametrize("state", ["idle", "unknown", "active"])
-async def test_sign_in_restarts_an_out_of_date_server_only_when_idle(
-    monkeypatch, tmp_path, state
+@pytest.mark.parametrize(
+    ("saved", "finished", "claude", "says"),
+    [
+        ("provider: deepseek\ndeepseek_api_key: sk\n", True, True, None),
+        # Closed at the model question: the old provider's model is still set.
+        ("provider: deepseek\ndeepseek_api_key: sk\n", False, True, ""),
+        ("provider: deepseek\n", True, True, "No credentials for deepseek"),
+        ("provider: anthropic\nanthropic_auth_mode: oauth\n", True, True, None),
+        ("provider: anthropic\nanthropic_auth_mode: oauth\n", True, False, "expired"),
+        (
+            "provider: deepseek\ndeepseek_api_key: sk\nanthropic_auth_mode: oauth\n",
+            True,
+            False,
+            None,
+        ),
+    ],
+)
+def test_acp_onboard_exits_with_whether_the_model_can_run(
+    monkeypatch, saved, finished, claude, says
 ):
-    """Only a server confirmed idle is restarted; one that may be busy keeps
-    running, and sessions are told to restart it."""
-    import EvoScientist.acp.agent as agent_mod
+    """*says* is why the model cannot run; None when it can."""
+
+    def check() -> None:
+        if not claude:
+            raise RuntimeError("expired")
+
+    monkeypatch.setattr("EvoScientist.ccproxy_manager.check_ccproxy_ready", check)
+
+    result = _run_onboard(monkeypatch, saved, finished=finished)
+
+    assert isinstance(result.exception, SystemExit | None)
+    assert result.exit_code == (0 if says is None else 1)
+    assert (says or "") in result.output
+
+
+@pytest.mark.parametrize(
+    ("server", "stopped", "says"),
+    [
+        ("idle", True, ""),
+        ("active", False, "EvoSci server stop"),
+        ("unknown", False, "EvoSci server stop"),
+        ("owned by the desktop app", False, "restart the EvoSci deploy"),
+        ("current", False, ""),
+        ("gone", False, ""),
+        ("other", False, ""),
+        ("silent", False, "EvoSci server stop"),
+    ],
+)
+def test_acp_onboard_stops_an_older_server_only_when_idle(
+    monkeypatch, server, stopped, says
+):
     from EvoScientist.langgraph_dev import manager
-    from EvoScientist.langgraph_dev.manager import CONFIG_DRIFT_MESSAGE
 
-    idle = state == "idle"
-
-    configured = EvoScientistConfig(
-        provider="anthropic", model="claude-sonnet-4-5", anthropic_api_key="sk-test"
+    record = ServerRecord(
+        pid=1,
+        port=16174,
+        host="127.0.0.1",
+        lasting="owned" not in server,
+        fields={"config_fingerprint": "new" if server == "current" else "old"},
     )
-    monkeypatch.setattr(agent_mod, "current_config", lambda: configured)
-    starts: list[bool] = []
-    # The server another run left runs old settings until it is restarted.
-    restarted: list[bool] = []
-
-    def serve(_config, folder):
-        drift = not restarted
-        if folder is None:
-            starts.append(drift)
-        return SimpleNamespace(served=True, error=None, drift=drift)
-
-    def stop_server(**_kw):
-        restarted.append(True)
-        return 1234
-
-    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
-    record = SimpleNamespace(url="http://127.0.0.1:16174")
+    stops: list[Any] = []
     monkeypatch.setattr(manager, "read_record", lambda **_kw: record)
-    monkeypatch.setattr(manager, "owned_by_its_starter", lambda _r: False)
-    monkeypatch.setattr(manager, "stop_server", stop_server)
-    monkeypatch.setattr(
-        "EvoScientist.deploy.busy._probe_active_state", lambda _url: state
-    )
-    gateway = FakeGraphGateway(stream=scripted_stream([[DONE]]))
-    monkeypatch.setattr(
-        "EvoScientist.gateway.runtime.create_runtime_gateways",
-        lambda **_kw: SimpleNamespace(graph_gateway=gateway),
-    )
-    unconfigured = EvoScientistConfig(
-        provider="openrouter", model="x", openrouter_api_key=""
-    )
-    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    editor = FakeEditor()
-    agent = EvoScientistAgent(unconfigured)
-    agent.on_connect(editor)
+    monkeypatch.setattr(manager, "owner_running", lambda _record: True)
+    monkeypatch.setattr(manager, "_server_config_fingerprint", lambda _config: "new")
+    answers = {"gone": "refused", "other": "other", "silent": "silent"}
+    monkeypatch.setattr(manager, "ask", lambda _url: answers.get(server, "own"))
 
-    await agent.authenticate(method_id="evoscientist-onboard")
-    sid = (await agent.new_session(cwd=str(tmp_path))).session_id
-    await agent.prompt(session_id=sid, prompt=_text("hi"))
+    def stop(*, keep_owned, record):
+        if keep_owned and not record.lasting:
+            raise manager.ServerKeptError("An EvoSci deploy owns it.")
+        stops.append(record)
 
-    # The start, sign-in's comparison, and (idle only) the restart.
-    assert len(starts) == (3 if idle else 2)
-    assert (CONFIG_DRIFT_MESSAGE in editor.messages()) is not idle
+    monkeypatch.setattr(manager, "stop_server", stop)
+    monkeypatch.setattr(
+        "EvoScientist.deploy.busy._probe_active_state",
+        lambda _url: server if server in ("active", "unknown") else "idle",
+    )
+
+    result = _run_onboard(monkeypatch, "provider: deepseek\ndeepseek_api_key: sk\n")
+
+    assert result.exit_code == 0
+    assert stops == ([record] if stopped else [])
+    output = " ".join(result.output.split())
+    assert ("previous settings" in output) is bool(says)
+    assert says in output
+    assert ("An EvoSci deploy owns it." in output) is server.startswith("owned")
 
 
 async def test_cancelled_session_new_does_not_cancel_the_server_start(
@@ -1567,6 +1985,7 @@ async def test_cancelled_session_new_does_not_cancel_the_server_start(
         "EvoScientist.gateway.runtime.create_runtime_gateways",
         lambda **_kw: SimpleNamespace(graph_gateway=gateway),
     )
+    monkeypatch.setattr("EvoScientist.acp.agent.current_config", lambda: config)
     agent = EvoScientistAgent(config)
     agent.on_connect(FakeEditor())
 
@@ -1624,7 +2043,7 @@ async def test_a_cancelled_close_leaves_the_session_usable(
     turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
     async with asyncio.timeout(5):
         while not editor.updates:
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
 
     closing = asyncio.create_task(agent.close_session(session_id=sid))
     await asyncio.sleep(0)
@@ -1637,183 +2056,290 @@ async def test_a_cancelled_close_leaves_the_session_usable(
     assert response.stop_reason == "end_turn"
 
 
-def test_a_reread_config_takes_a_saved_oauth_mode(monkeypatch):
+async def test_what_the_gateway_says_about_a_turn_reaches_its_session(
+    monkeypatch, tmp_path, config
+):
+    """A fallback answers from another model than the session's option shows;
+    two sessions share the gateway, so each turn gets its own lines."""
+    gateways: dict[str, Any] = {}
+
+    async def stream(request):
+        yield {"type": "thinking", "content": "hmm", "id": 0}
+        gateways["events"].emit_fallback_notice(f"  -> fallback for {request.message}")
+        await asyncio.sleep(0)
+        yield {"type": "text", "content": "ans"}
+        gateways["events"].emit_notice(f"reconnected {request.message}")
+        yield {"type": "text", "content": "wer"}
+        yield DONE
+        gateways["events"].emit_notice(f"end of {request.message}")
+
+    gateway = FakeGraphGateway(stream=stream, generated_thread_ids=["s-1", "s-2"])
+    seen: dict[str, str] = {"s-1": "", "s-2": ""}
+    editor = FakeEditor()
+    agent = await _agent(monkeypatch, config, gateway, editor)
+
+    def create(*, events=None, **_kw):
+        gateways["events"] = events
+        return SimpleNamespace(graph_gateway=gateway)
+
+    async def record(session_id, update, **_kw):
+        if update.session_update == "agent_message_chunk":
+            seen[session_id] += update.content.text
+
+    monkeypatch.setattr("EvoScientist.gateway.runtime.create_runtime_gateways", create)
+    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.ask", lambda _url: "own")
+    monkeypatch.setattr(editor, "session_update", record)
+    sids = [(await agent.new_session(cwd=str(tmp_path))).session_id for _ in range(2)]
+
+    await asyncio.gather(
+        *(agent.prompt(session_id=sid, prompt=_text(sid)) for sid in sids)
+    )
+
+    assert {sid: " ".join(said.split()) for sid, said in seen.items()} == {
+        sid: f"_-> fallback for {sid}_ answer _reconnected {sid}_ _end of {sid}_"
+        for sid in sids
+    }
+
+
+def _save_config(text: str) -> None:
+    from EvoScientist.config.settings import get_config_path
+
+    path = get_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("provider: anthropic\n" + text)
+
+
+@pytest.mark.parametrize("before", ["", "anthropic_auth_mode: api_key\n"])
+def test_a_reread_config_takes_a_saved_oauth_mode(monkeypatch, before):
     """What this process exported from the first config must not override the
     file the sign-in wizard saved; a variable the user set still does."""
     from EvoScientist.acp.agent import current_config
-    from EvoScientist.config import settings
-    from EvoScientist.config.settings import get_config_path
 
-    monkeypatch.setattr(settings, "_ENV_ORIGINS", {})
-    for name in (
-        "EVOSCIENTIST_ANTHROPIC_AUTH_MODE",
-        "EVOSCIENTIST_OPENAI_AUTH_MODE",
-        "EVOSCIENTIST_MODEL_FALLBACKS",
-    ):
-        monkeypatch.delenv(name, raising=False)
     # Set before the process reads its config, as a user does.
     monkeypatch.setenv("EVOSCIENTIST_MODEL_FALLBACKS", "gpt-5:openai")
-    path = get_config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("provider: anthropic\nanthropic_auth_mode: api_key\n")
+    monkeypatch.setenv("EVOSCIENTIST_DANGEROUS_MODE", "false")
+    _save_config(before)
     assert current_config().anthropic_auth_mode == "api_key"
 
-    path.write_text("provider: anthropic\nanthropic_auth_mode: oauth\n")
+    _save_config("anthropic_auth_mode: oauth\ndangerous_mode: true\n")
     config = current_config()
 
     assert config.anthropic_auth_mode == "oauth"
+    assert config.dangerous_mode is False
     assert config.model_fallbacks == "gpt-5:openai"
 
 
-async def test_signing_in_again_takes_the_new_provider_and_clears_old_notices(
-    monkeypatch, tmp_path, config
+@pytest.mark.parametrize(
+    ("exported", "saved", "key"),
+    [(None, "anthropic_api_key: sk-real\n", "sk-real"), ("sk-user", "", "sk-user")],
+)
+def test_a_reread_config_drops_the_old_claude_sign_in_route(
+    monkeypatch, exported, saved, key
 ):
-    """Signing in with working credentials can still switch provider; an
-    idle out-of-date server restarts and open sessions drop its notice."""
-    import EvoScientist.acp.agent as agent_mod
-    from EvoScientist.langgraph_dev.manager import CONFIG_DRIFT_MESSAGE
+    """Switching from Claude sign-in to an API key: the ccproxy route this
+    process exported does not outlive it, and the user's own key is back."""
+    from EvoScientist.acp.agent import current_config
+    from EvoScientist.ccproxy_manager import setup_ccproxy_env
+    from EvoScientist.config.settings import env_origin
 
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    if exported:
+        monkeypatch.setenv("ANTHROPIC_API_KEY", exported)
+    _save_config("anthropic_auth_mode: oauth\n")
+    signed_in = current_config()
+    setup_ccproxy_env(18000)
+
+    assert current_config() == signed_in
+    setup_ccproxy_env(18000)
+    _save_config(saved)
+
+    assert current_config().anthropic_api_key == key
+    assert os.environ["ANTHROPIC_API_KEY"] == key
+    assert "ANTHROPIC_BASE_URL" not in os.environ
+    assert (env_origin("ANTHROPIC_API_KEY") is None) is bool(exported)
+
+
+@pytest.mark.parametrize("method", ["new_session", "resume_session"])
+async def test_the_next_session_takes_the_new_provider_and_clears_old_notices(
+    monkeypatch, tmp_path, config, method
+):
+    """Signing in again with credentials that still worked: the next session
+    runs the new provider, and one opened before drops the old notice."""
+    gateway = _stored(tmp_path)
+    gateway.stream = scripted_stream([[DONE]])
+    stored = {"session_id": "t-1"} if method == "resume_session" else {}
+    editor = FakeEditor()
+    agent = await _agent(monkeypatch, config, gateway, editor)
+    # The server runs DeepSeek settings before this process knows of them.
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.serve_project",
+        lambda config, _folder: ServerResult(
+            served=True, drift=config.provider != "deepseek"
+        ),
+    )
+    sid = (await agent.new_session(cwd=str(tmp_path))).session_id
     switched = EvoScientistConfig(
         provider="deepseek", model="deepseek-chat", deepseek_api_key="k"
     )
-    monkeypatch.setattr(agent_mod, "current_config", lambda: switched)
-    monkeypatch.setattr(agent_mod, "_stop_idle_server", lambda: True)
-    gateway = FakeGraphGateway(
-        stream=scripted_stream([[DONE]]), generated_thread_ids=["s-1", "s-2"]
-    )
-    editor = FakeEditor()
-    agent = await _agent(monkeypatch, config, gateway, editor)
-    # The server is already out of date when the session opens, so the
-    # session holds the notice before signing in.
-    drift: list[bool] = [True]
-    monkeypatch.setattr(
-        "EvoScientist.langgraph_dev.manager.serve_project",
-        lambda _config, _folder: SimpleNamespace(
-            served=True, error=None, drift=bool(drift) and drift.pop()
-        ),
-    )
-    sid = (await agent.new_session(cwd=str(tmp_path))).session_id
-    drift.append(True)  # the wizard changed what the running server serves
+    monkeypatch.setattr("EvoScientist.acp.agent.current_config", lambda: switched)
 
-    await agent.authenticate(method_id="evoscientist-onboard")
-    fresh = await agent.new_session(cwd=str(tmp_path))
+    opened = await getattr(agent, method)(cwd=str(tmp_path), **stored)
     await agent.prompt(session_id=sid, prompt=_text("hi"))
 
-    model = next(o for o in fresh.config_options if o.id == "model")
+    model = next(o for o in opened.config_options if o.id == "model")
     assert model.current_value == "deepseek:deepseek-chat"
-    assert CONFIG_DRIFT_MESSAGE not in editor.messages()
+    assert _DRIFT not in editor.messages()
 
 
-def test_a_reread_config_drops_the_old_claude_sign_in_route(monkeypatch):
-    """Switching from Claude sign-in to an API key: the ccproxy route this
-    process exported earlier must not outlive it."""
-    from EvoScientist.acp.agent import current_config
-    from EvoScientist.config import settings
-    from EvoScientist.config.settings import get_config_path, record_env_origin
-
-    monkeypatch.setattr(settings, "_ENV_ORIGINS", {})
-    monkeypatch.delenv("EVOSCIENTIST_ANTHROPIC_AUTH_MODE", raising=False)
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:18000/claude")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "ccproxy-oauth")
-    record_env_origin("ANTHROPIC_BASE_URL", "ccproxy")
-    record_env_origin("ANTHROPIC_API_KEY", "ccproxy")
-    path = get_config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("provider: anthropic\nanthropic_api_key: sk-real\n")
-
-    current_config()
-
-    assert "ANTHROPIC_BASE_URL" not in os.environ
-    assert os.environ["ANTHROPIC_API_KEY"] == "sk-real"
-
-
-async def test_sign_in_checks_a_server_started_before_any_session(
+async def test_drift_found_by_one_session_reaches_open_ones_once(
     monkeypatch, tmp_path, config
 ):
-    """The agent started the server with the old config; signing in before
-    any session still finds it out of date and restarts it."""
-    import EvoScientist.acp.agent as agent_mod
-
-    monkeypatch.setattr(agent_mod, "current_config", lambda: config)
-    stops: list[bool] = []
-    monkeypatch.setattr(
-        agent_mod, "_stop_idle_server", lambda: stops.append(True) or True
-    )
-    gateway = FakeGraphGateway()
-    agent = await _agent(monkeypatch, config, gateway, FakeEditor())
-    drift = [False, True]  # the start, then the check after sign-in
-    monkeypatch.setattr(
-        "EvoScientist.langgraph_dev.manager.serve_project",
-        lambda _config, _folder: SimpleNamespace(
-            served=True, error=None, drift=bool(drift) and drift.pop(0)
-        ),
-    )
-    agent.start_when_ready()
-
-    await agent.authenticate(method_id="evoscientist-onboard")
-
-    assert stops == [True]
-
-
-async def test_drift_found_while_busy_reaches_open_sessions_once(
-    monkeypatch, tmp_path, config
-):
-    import EvoScientist.acp.agent as agent_mod
-    from EvoScientist.langgraph_dev.manager import CONFIG_DRIFT_MESSAGE
-
-    monkeypatch.setattr(agent_mod, "current_config", lambda: config)
-    monkeypatch.setattr(agent_mod, "_stop_idle_server", lambda: False)  # busy
     gateway = FakeGraphGateway(
-        stream=scripted_stream([[DONE], [DONE]]), generated_thread_ids=["s-1", "s-2"]
+        stream=scripted_stream([[DONE], [DONE]]),
+        generated_thread_ids=["s-1", "s-2", "s-3"],
     )
     editor = FakeEditor()
     agent = await _agent(monkeypatch, config, gateway, editor)
     sid = (await agent.new_session(cwd=str(tmp_path))).session_id
     monkeypatch.setattr(
         "EvoScientist.langgraph_dev.manager.serve_project",
-        lambda _config, _folder: SimpleNamespace(served=True, error=None, drift=True),
+        lambda _config, _folder: ServerResult(served=True, drift=True),
     )
 
-    await agent.authenticate(method_id="evoscientist-onboard")
+    await agent.new_session(cwd=str(tmp_path))
     await agent.prompt(session_id=sid, prompt=_text("hi"))
     # Another session meets the same out-of-date server.
     await agent.new_session(cwd=str(tmp_path))
     await agent.prompt(session_id=sid, prompt=_text("again"))
 
-    assert editor.messages().count(CONFIG_DRIFT_MESSAGE) == 1
+    assert editor.messages().count(_DRIFT) == 1
 
 
-async def test_drift_notice_goes_once_the_server_is_current(
+async def test_an_approval_resumes_after_the_server_was_stopped_meanwhile(
     monkeypatch, tmp_path, config
 ):
-    """The user stops an out-of-date server by hand; the next prompt starts a
-    current one, and no session is told to restart it any more."""
-    from EvoScientist.langgraph_dev.manager import CONFIG_DRIFT_MESSAGE
+    """``EvoSci server stop`` or signing in again: a server that only waits for
+    an approval counts as idle."""
+    server = "own"
+    streamed_on: list[str] = []
+    scripted = scripted_stream([[_approval(), DONE], [DONE]])
 
+    async def stream(request):
+        streamed_on.append(server)
+        async for event in scripted(request):
+            yield event
+
+    editor = FakeEditor("allow")
+    agent = await _agent(monkeypatch, config, FakeGraphGateway(stream=stream), editor)
+
+    def serve(_config, _folder):
+        nonlocal server
+        server = "own"
+        return _UP
+
+    answer = editor.request_permission
+
+    async def stop_then_answer(**kwargs):
+        nonlocal server
+        server = "refused"
+        return await answer(**kwargs)
+
+    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
+    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.ask", lambda _url: server)
+    sid = (await agent.new_session(cwd=str(tmp_path))).session_id
+    editor.request_permission = stop_then_answer
+
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    assert streamed_on == ["own", "own"]
+
+
+async def test_after_a_failed_registration_the_next_request_finds_the_server_again(
+    monkeypatch, tmp_path, config
+):
+    """The one it finds runs the current settings, so the old notice goes."""
+    gateway = FakeGraphGateway(stream=scripted_stream([[DONE]]))
+    editor = FakeEditor()
+    agent = await _agent(monkeypatch, config, gateway, editor)
+    found = ServerResult(served=True, drift=True)
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.serve_project", lambda *_: found
+    )
+    sid = (await agent.new_session(cwd=str(tmp_path))).session_id
+    found = ServerResult(problem="start_failed", error="it stopped")
+    with pytest.raises(RequestError, match="it stopped"):
+        await agent.new_session(cwd=str(tmp_path))
+    found = _UP
+
+    await agent.delete_session(session_id="s-9")
+    await agent.prompt(session_id=sid, prompt=_text("hi"))
+
+    assert _DRIFT not in editor.messages()
+
+
+async def test_a_server_stopped_by_hand_starts_with_the_settings_saved_since(
+    monkeypatch, tmp_path, config
+):
+    """The user follows the notice: ``EvoSci server stop``, then a prompt in
+    the same session. No session is told to restart the server any more."""
     gateway = FakeGraphGateway(
         stream=scripted_stream([[DONE]] * 3), generated_thread_ids=["s-1", "s-2"]
     )
     editor = FakeEditor()
     agent = await _agent(monkeypatch, config, gateway, editor)
-    current: list[bool] = []
-    monkeypatch.setattr(
-        "EvoScientist.langgraph_dev.manager.serve_project",
-        lambda _config, _folder: SimpleNamespace(
-            served=True, error=None, drift=not current
-        ),
-    )
-    agent.start_server()
+    saved = replace(config, anthropic_api_key="sk-new")
+    started: list[Any] = [None]
+
+    def serve(asked, _folder):
+        if started[-1] == "stopped":
+            started.append(asked)
+        return ServerResult(served=True, drift=started[-1] != saved)
+
+    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
     first = (await agent.new_session(cwd=str(tmp_path))).session_id
-    # Stopped by hand: the next prompt finds it gone and starts a current one.
-    current.append(True)
+    monkeypatch.setattr("EvoScientist.acp.agent.current_config", lambda: saved)
+    started.append("stopped")
     monkeypatch.setattr(
         "EvoScientist.langgraph_dev.manager.ask", lambda _url: "refused"
     )
     await agent.prompt(session_id=first, prompt=_text("hi"))
     second = (await agent.new_session(cwd=str(tmp_path))).session_id
     await agent.prompt(session_id=second, prompt=_text("hi"))
-    # The current server answers: nothing compares it again.
-    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.ask", lambda _url: "own")
-    await agent.prompt(session_id=first, prompt=_text("again"))
 
-    assert CONFIG_DRIFT_MESSAGE not in editor.messages()
+    assert started[-1] == saved
+    assert _DRIFT not in editor.messages()
+
+
+async def test_the_config_is_not_read_while_a_server_starts(
+    monkeypatch, tmp_path, config
+):
+    """Reading it takes this process's exported keys away for a moment; a
+    server launched in it would run without them."""
+    import threading
+
+    agent = await _agent(monkeypatch, config, FakeGraphGateway(), FakeEditor())
+    starting, release = threading.Event(), threading.Event()
+    reads_during_start: list[bool] = []
+
+    def serve(_config, folder):
+        if folder is None:
+            starting.set()
+            release.wait(5)
+            starting.clear()
+        return ServerResult(served=True)
+
+    def read() -> Any:
+        reads_during_start.append(starting.is_set())
+        return config
+
+    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
+    monkeypatch.setattr("EvoScientist.acp.agent.current_config", read)
+    agent.start_when_ready()
+    await asyncio.to_thread(starting.wait, 5)
+    opening = asyncio.create_task(agent.new_session(cwd=str(tmp_path)))
+    await asyncio.sleep(0.05)
+    release.set()
+    await opening
+
+    assert reads_during_start == [False]
