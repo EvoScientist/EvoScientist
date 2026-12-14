@@ -134,8 +134,9 @@ def test_the_mounts_follow_the_layers(tmp_path, home, case):
 
     # Layer 1, then 2, then 3: a later mount covers an earlier one.
     layers = mounts[: at("--bind", home)] if extra else mounts
+    # Layer 2 also binds the folders above a not-writable path onto themselves.
     kinds = [
-        "protected" if o.startswith("--ro-bind") else
+        "protected" if o.startswith("--ro-bind") or o == "--bind" else
         "writable" if p in {str(e.path) for e in scope.writable} else "reopened"
         for o, p in layers
     ]  # fmt: skip
@@ -152,6 +153,11 @@ def test_the_mounts_follow_the_layers(tmp_path, home, case):
     elif case == "home":
         for path in (".netrc", ".gitconfig", ".ssh", "skills"):
             assert options(home / path) == ["--ro-bind"]
+        # A folder above a not-writable path is a mount point before it is
+        # protected, so it cannot be moved away.
+        git_config = home / ".config" / "git" / "config"
+        assert at("--bind", home / ".config") < at("--bind", home / ".config" / "git")
+        assert at("--bind", home / ".config" / "git") < at("--ro-bind", git_config)
     elif case == "autoskills":
         assert options(evo["memories_dir"]) == ["--ro-bind-try"]
         assert at("--ro-bind-try", evo["memories_dir"]) < at("--bind-try", proposals)
@@ -484,6 +490,22 @@ def test_git_commits_in_its_common_folder(tmp_path, work, layout):
     )
 
     assert result.exit_code == 0, result.output
+
+
+def test_a_folder_above_a_protected_path_cannot_be_moved(home, work):
+    # The workspace is the home folder, so ~/.config is inside a writable mount.
+    result = _run(
+        home,
+        "mv .config .config-moved; mv .config/git .config/git-moved\n"
+        "mkdir -p .config/git && echo x > .config/git/config\n"
+        "touch .config/other && echo OTHER WRITTEN\n",
+    )
+
+    assert result.output.count("Device or resource busy") == 2, result.output
+    assert (home / ".config" / "git" / "config").read_text() == ""
+    assert not (home / ".config-moved").exists()
+    # The rest of the folder stays writable.
+    assert "OTHER WRITTEN" in result.output
 
 
 def test_writes_through_another_processs_proc_are_refused(tmp_path, work):
