@@ -98,6 +98,10 @@ _RUNNING_ELSEWHERE = (
     "\n\n_Another app is running a turn in this conversation. Reopen it once that "
     "turn ends to see the rest; your next message can be sent then._\n\n"
 )
+_ENDED_ELSEWHERE = (
+    "\n\n_Another app finished a turn in this conversation while it opened. "
+    "Reopen it to see the rest._\n\n"
+)
 
 
 class _Stopped(Exception):
@@ -463,10 +467,13 @@ class EvoScientistAgent:
         session = await self._reopen(cwd, session_id, mcp_servers)
         # Asked before the messages are read, and again after: a call without a
         # result may belong to a run that is under way at either point.
-        await self._replay(session, running=await self._running_elsewhere(session))
-        # Asked again for the notice: the run may have paused during the replay.
+        kept_open = await self._replay(
+            session, running=await self._running_elsewhere(session)
+        )
+        # Asked again for the notice: the run may have paused or ended during the
+        # replay.
         running = await self._running_elsewhere(session)
-        await self._tell_left_open(session, running=running)
+        await self._tell_left_open(session, running=running, kept_open=kept_open)
         return LoadSessionResponse(
             modes=mode_state(session.mode), config_options=_options(session)
         )
@@ -525,8 +532,12 @@ class EvoScientistAgent:
             session.target, session.session_id, timeout=0
         )
 
-    async def _replay(self, session: _Session, *, running: bool) -> None:
-        """Send the stored conversation as the updates a live turn sends."""
+    async def _replay(self, session: _Session, *, running: bool) -> bool:
+        """Send the stored conversation as the updates a live turn sends.
+
+        Returns whether calls without a result were left open for a run that
+        another app had under way.
+        """
         from acp.schema import UserMessageChunk
 
         from ..stream.replay import history_events
@@ -564,27 +575,34 @@ class EvoScientistAgent:
         if not running:
             for update in translator.close_open_calls():
                 await self._send(session.session_id, update)
+        return running
 
-    async def _tell_left_open(self, session: _Session, *, running: bool) -> None:
-        """Say that another app is running a turn here, or left one paused."""
+    async def _tell_left_open(
+        self, session: _Session, *, running: bool, kept_open: bool = False
+    ) -> None:
+        """Say that another app is running a turn here, or left one paused, or
+        ended one whose calls the replay left open."""
         from ..stream.events import _snapshot_interrupt_ids
 
         if running:
             await self._send(session.session_id, agent_message(_RUNNING_ELSEWHERE))
             return
         gateway = await self._ready_gateway()
+        paused = False
         try:
             snapshot = await gateway.get_state_snapshot(
                 session.target, session.session_id
             )
+            paused = bool(_snapshot_interrupt_ids(snapshot))
         except Exception:
             logger.warning(
                 "Could not read the state of thread %s",
                 session.session_id,
                 exc_info=True,
             )
-            return
-        if _snapshot_interrupt_ids(snapshot):
+        if kept_open and not paused:
+            await self._send(session.session_id, agent_message(_ENDED_ELSEWHERE))
+        elif paused:
             await self._send(
                 session.session_id,
                 agent_message(
