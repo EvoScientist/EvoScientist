@@ -179,23 +179,30 @@ def test_form_answers_read_other_and_required(question, content, resume):
     assert form_answers([question], content) == resume
 
 
+_START = {
+    "type": "subagent_start",
+    "name": "r",
+    "instance_id": "i1",
+    "tool_call_id": "t",
+}
+
+
+def _children() -> ChildSessions:
+    parent = Translator(WORK)
+    parent.translate({"type": "tool_call", "name": "task", "id": "t"})
+    return ChildSessions("p", parent)
+
+
 def test_a_resumed_subagent_continues_its_child_session():
-    children = ChildSessions("p", WORK)
-    start = {
-        "type": "subagent_start",
-        "name": "r",
-        "instance_id": "i1",
-        "tool_call_id": "t",
-    }
-    first = children.translate(start)
+    children = _children()
+    first = children.translate(_START)
     children.translate({"type": "subagent_end", "instance_id": "i1", "paused": True})
-    again = children.translate(start)
+    again = children.translate(_START)
 
     # A state change only: the child is not announced again.
     assert [(to, u.session_id, u.title, u.state.state) for to, u in again] == [
         ("p", "p/i1", None, "running")
     ]
-    assert children.ids == {"p/i1"}
     # Without a description the card still gets a message: the sub-agent's name.
     sent = [u for to, u in first if to == "p" and u.session_update == "session_message"]
     assert [m.content[0].text for m in sent] == ["r"]
@@ -264,51 +271,12 @@ def test_file_change_with_an_empty_diff_is_not_called_too_large(created):
     assert "/a" in shown.content.text
 
 
-@pytest.mark.parametrize("dangerous", [False, True])
-def test_child_session_locations_follow_dangerous_mode(tmp_path, dangerous):
-    """With ``dangerous_mode`` the file tools take real paths, in a sub-agent's
-    child session as in the main one."""
-    work, other = tmp_path / "project", tmp_path / "other"
-    children = ChildSessions("p", work, dangerous=dangerous)
-    children.translate(
-        {
-            "type": "subagent_start",
-            "name": "r",
-            "instance_id": "i1",
-            "tool_call_id": "t",
-        }
-    )
-    real = str(other / "a.py")
-
-    sent = children.translate(
-        {
-            "type": "subagent_tool_call",
-            "instance_id": "i1",
-            "name": "read_file",
-            "args": {"file_path": real},
-            "id": "c1",
-        }
-    )
-
-    locations = [
-        str(loc.path) for to, u in sent if to == "p/i1" for loc in u.locations or []
-    ]
-    assert (real in locations) is dangerous
-
-
 @pytest.mark.parametrize("kind", ["model_retry", "model_output_discarded"])
 def test_subagent_retry_ends_its_calls_in_the_child_session(kind):
     """A sub-agent's retry ends the calls it discarded where they show: in its
     child session, not the parent's."""
-    children = ChildSessions("p", WORK)
-    children.translate(
-        {
-            "type": "subagent_start",
-            "name": "r",
-            "instance_id": "i1",
-            "tool_call_id": "t",
-        }
-    )
+    children = _children()
+    children.translate(_START)
     children.translate(
         {
             "type": "subagent_tool_call",

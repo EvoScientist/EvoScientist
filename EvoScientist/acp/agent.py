@@ -86,6 +86,8 @@ _PAGE = 20
 _CLOSE_WAIT_SECONDS = 10.0
 # How long a prompt waits for another client's run on its thread.
 _BUSY_WAIT_SECONDS = 5.0
+# How long the end of a turn waits for the results its stream did not carry.
+_LATE_RESULTS_SECONDS = 10.0
 
 _AUTH_METHOD = "evoscientist-onboard"
 _ALLOW = "allow"
@@ -132,7 +134,7 @@ class _Session:
     # What the turn waits on, which decides how a cancel stops it.
     phase: str = "run"
     translator: Translator | None = None
-    # Sub-agents as child sessions, when the editor shows them.
+    # The turn's sub-agents as child sessions, when the editor shows them.
     children: ChildSessions | None = None
     # ``session/close`` has started: no new turn may begin.
     closing: bool = False
@@ -337,9 +339,9 @@ class EvoScientistAgent:
         self._drift_notice = notice
 
     def _session(self, session_id: str) -> _Session:
+        self._refuse_child(session_id)
         session = self._sessions.get(session_id)
         if session is None:
-            self._refuse_child(session_id)
             raise RequestError(
                 _NOT_FOUND, f"Unknown session {session_id}", {"sessionId": session_id}
             )
@@ -438,11 +440,6 @@ class EvoScientistAgent:
             models=await model_entries(config),
             notices=[_MCP_GAP] * bool(mcp_servers)
             + [self._drift_notice] * bool(self._drift_notice),
-            children=ChildSessions(
-                session_id, dirs.work_dir, dangerous=config.dangerous_mode
-            )
-            if self._subagents
-            else None,
         )
         self._sessions[session_id] = session
         return session
@@ -697,12 +694,12 @@ class EvoScientistAgent:
         )
 
     def _refuse_child(self, session_id: str) -> None:
-        """Requests that name a child session are the parent's to make."""
-        for session in self._sessions.values():
-            if session.children and session_id in session.children.ids:
-                raise RequestError(
-                    _INVALID_PARAMS, f"{session_id} is a sub-agent's session"
-                )
+        """Requests that name a child session (``<parent>/<instance>``) are the
+        parent's to make."""
+        if "/" in session_id:
+            raise RequestError(
+                _INVALID_PARAMS, f"{session_id} is a sub-agent's session"
+            )
 
     async def close_session(
         self, session_id: str, **kwargs: Any
@@ -857,13 +854,22 @@ class EvoScientistAgent:
         task = asyncio.current_task()
         assert task is not None
         session.turn, session.cancelled, session.phase = task, False, "start"
+        # How the children end that have no result of their own.
+        reason, error = "error", "The turn failed"
         try:
-            return PromptResponse(stop_reason=await self._turn(session, message))
+            stop_reason = await self._turn(session, message)
+            await self._show_late_results(session)
+            reason = "unknown"
+            return PromptResponse(stop_reason=stop_reason)
+        except RequestError as exc:
+            error = str(exc)
+            raise
         except ConnectionError:
             # The editor went away: the SDK fails what we send it.
             await self._stop(session)
             raise
         except (asyncio.CancelledError, _Stopped):
+            reason = "cancelled"
             if not session.cancelled:
                 # The editor went away mid-turn: stop what runs for it.
                 await self._stop(session)
@@ -879,15 +885,15 @@ class EvoScientistAgent:
             # that arrives now has nothing left to stop.
             session.phase = "ending"
             translator, session.translator = session.translator, None
+            children, session.children = session.children, None
             try:
                 with contextlib.suppress(ConnectionError):
                     await self._send_notices(session)
                     if translator is not None:
                         for update in translator.close_open_calls():
                             await self._send(session_id, update)
-                    if session.children is not None:
-                        reason = "cancelled" if session.cancelled else "end_turn"
-                        for to, update in session.children.finish(reason):
+                    if children is not None:
+                        for to, update in children.finish(reason, error):
                             await self._send(to, update)
             finally:
                 session.turn, session.unasked = None, False
@@ -909,7 +915,7 @@ class EvoScientistAgent:
     async def _stop_thread(self, session: _Session) -> None:
         from ..backends import close_stopped_pause, stop_thread_runs
 
-        if session.phase == "start":
+        if session.phase in ("start", "ending"):
             return  # what runs on the thread is another client's
         try:
             gateway = await self._ready_gateway()
@@ -961,6 +967,8 @@ class EvoScientistAgent:
                 "A turn is still running in this conversation. Your message was "
                 "not sent: send it again once that turn ends.",
             )
+        if self._subagents:
+            session.children = ChildSessions(sid, translator)
         run_input: Any = message
         # A reject after other answers: those run first, then the turn ends
         # and the pauses left are closed as rejected.
@@ -986,12 +994,7 @@ class EvoScientistAgent:
                     if event.get("type") in ("interrupt", "ask_user"):
                         pauses[str(event.get("interrupt_id"))] = event
                         continue
-                    if session.children and session.children.handles(event):
-                        for to, update in session.children.translate(event):
-                            await self._send(to, update)
-                        continue
-                    for update in translator.translate(event):
-                        await self._send(sid, update)
+                    await self._show(session, translator, event)
             except (ThreadBusyError, PauseNotClosedError) as exc:
                 raise RequestError(_INTERNAL, str(exc)) from exc
             except (RequestError, ConnectionError):
@@ -1036,7 +1039,61 @@ class EvoScientistAgent:
                 return "end_turn"
             # It may have been stopped while the editor asked.
             await self._ensure_server(session.dirs.workspace.root)
+            if (children := session.children) is not None:
+                # Resumed runs can wait for a sibling before they report it.
+                for interrupt_id in answers:
+                    child = children.child_for(pauses[interrupt_id].get("instance_id"))
+                    if child:
+                        await self._send(*children.state(child, {"state": "running"}))
             run_input = build_combined_resume(answers)
+
+    async def _show(
+        self, session: _Session, translator: Translator, event: Mapping[str, Any]
+    ) -> None:
+        """Send what *event* changes, in a sub-agent's child session if it has
+        one."""
+        children = session.children
+        if children is None or not children.handles(event):
+            for update in translator.translate(event):
+                await self._send(session.session_id, update)
+        if children is not None:
+            for to, update in children.translate(event):
+                await self._send(to, update)
+
+    async def _show_late_results(self, session: _Session) -> None:
+        """Show the results of calls that ended while another one waited for
+        the user: the stream had stopped there, so only the thread has them."""
+        from ..stream.replay import history_events
+
+        translator = session.translator
+        assert translator is not None
+        # An ``ask_user`` call without an answer is closed as done.
+        late = {i for i, name in translator.running.items() if name != "ask_user"}
+        if not late:
+            return
+        session.phase = "ending"
+        try:
+            async with asyncio.timeout(_LATE_RESULTS_SECONDS):
+                gateway = await self._ready_gateway()
+                values = await gateway.get_state_values(
+                    session.target, session.session_id
+                )
+        except Exception:
+            logger.warning(
+                "Could not read the results of thread %s",
+                session.session_id,
+                exc_info=True,
+            )
+            return
+        results: list[Mapping[str, Any]] = []
+        for event in history_events(values.get("messages") or []):
+            if event["type"] == "user_message" and not event.get("label"):
+                results = []  # an earlier turn's, which may have the same call ids
+            elif event["type"] in ("tool_result", "file_change"):
+                results.append(event)
+        for event in results:
+            if event.get("id") in late:
+                await self._show(session, translator, event)
 
     async def _ask_form(
         self, session: _Session, translator: Translator, event: Mapping[str, Any]
@@ -1182,24 +1239,19 @@ class EvoScientistAgent:
             options.append(
                 PermissionOption(
                     option_id=_ALLOW_SESSION,
-                    name=f"Allow {name} for this session",
+                    # The grant covers the sub-agents too.
+                    name=f"Allow {name} for this conversation",
                     kind="allow_always",
                 )
             )
         options.append(
             PermissionOption(option_id=_REJECT, name="Reject", kind="reject_once")
         )
-        if child and session.children:
-            await self._send(
-                *session.children.state(child, {"state": "requires_action"})
-            )
         response = await self._conn.request_permission(
             session_id=child or session.session_id,
             tool_call=tool_call,
             options=options,
         )
-        if child and session.children:
-            await self._send(*session.children.state(child, {"state": "running"}))
         outcome = response.outcome
         if not isinstance(outcome, AllowedOutcome):
             session.cancelled = True

@@ -29,7 +29,7 @@ Each editor session is an EvoScientist conversation in the folder the editor ope
 
 A session starts in Auto-approve only when `auto_approve`, `auto_mode` or `dangerous_mode` is set in your config; otherwise it starts in Ask. Commands on your `shell_allow_list` run without asking in either mode. A turn that started in Auto-approve keeps running without asking: switching to Ask applies from your next prompt.
 
-When the editor asks, **Allow for this session** covers later calls of the same tool in that session; for `execute` that is every shell command. It is not offered for deletions and scheduled tasks, and switching the mode withdraws it.
+When the editor asks, **Allow … for this conversation** covers later calls of the same tool in that session, also those of its sub-agents; for `execute` that is every shell command. It is not offered for deletions and scheduled tasks, and switching the mode withdraws it.
 
 **Reject** ends the turn, so your next prompt can say what to do instead. When the agent asked for several calls in one step and you allowed some of them, those run, the others are refused, and the turn carries on. A sub-agent's calls count on their own: rejecting all of them ends the turn.
 
@@ -39,7 +39,7 @@ When the agent asks you something (`ask_user`), editors that support forms show 
 
 ## Sub-agents
 
-In editors that show sub-agents, each sub-agent the agent starts gets its own session: its task, its messages, its tool calls and its approvals appear there, and the main session shows it running, waiting for you, or done. Other editors show a sub-agent's tool calls on its `task` call.
+In editors that show sub-agents, each sub-agent the agent starts with `task` gets its own session: its task, its messages, its tool calls and its approvals appear there, and the main session shows it running, waiting for you, or done. Other editors show a sub-agent's tool calls on its `task` call. Sub-agents started from a `code_interpreter` script show on that call in every editor, and background sub-agents (by default writing and data analysis) show only the calls that start and check them.
 
 ## Past sessions
 
