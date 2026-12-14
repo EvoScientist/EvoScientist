@@ -843,6 +843,15 @@ class TestV3ProtocolStreaming:
         results = [e for e in events if e.get("type") == "tool_result"]
         assert [r["success"] for r in results] == [True, False]
 
+    async def test_a_sub_agents_answer_may_name_an_error(self):
+        answer = ToolMessage(
+            "Fixed. It was a ValueError: bad shape", name="task", tool_call_id="tc1"
+        )
+        agent = FakeV3Agent([tool_started("task", {}), tool_finished(answer)])
+        events = await collect_events(agent)
+        results = [e for e in events if e.get("type") == "tool_result"]
+        assert [r["success"] for r in results] == [True]
+
     async def test_an_interpreter_result_is_judged_by_its_closing_tag(self):
         """The interpreter's error or result follows any stdout it printed."""
         failed = ToolMessage(

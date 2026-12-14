@@ -298,14 +298,19 @@ class Translator:
             updates.append(self._plan(todos))
         return updates
 
-    def close_open_calls(self) -> list[SessionUpdate]:
+    @property
+    def running(self) -> Mapping[str, str]:
+        """The calls without a result: id -> tool name."""
+        return self._open
+
+    def close_open_calls(self, status: str = "failed") -> list[SessionUpdate]:
         """End the calls left running when a turn ends: rejected, stopped or
         cut off. An ``ask_user`` call is done: its questions were sent."""
         updates: list[SessionUpdate] = [
             ToolCallProgress(
                 session_update="tool_call_update",
                 tool_call_id=call_id,
-                status="completed" if name == "ask_user" else "failed",
+                status="completed" if name == "ask_user" else status,
             )
             for call_id, name in self._open.items()
         ]
@@ -432,39 +437,37 @@ class Translator:
 
 
 class ChildSessions:
-    """Sub-agents as child sessions, for editors that show them.
+    """One turn's sub-agents as child sessions, for editors that show them.
 
-    Each sub-agent instance is one child session, announced on the parent
-    with ``subagent_update``; its text, tool calls and file changes go to the
-    child with its own :class:`Translator`. A paused sub-agent's child stays
-    open, and the same instance resuming continues it.
+    Each sub-agent a ``task`` call starts is one child session, announced on
+    the parent with ``subagent_update``; its text, tool calls and file changes
+    go to the child with its own :class:`Translator`. A paused sub-agent's
+    child stays open, and the same instance resuming continues it.
     """
 
-    def __init__(
-        self, parent_id: str, work_dir: Path, *, dangerous: bool = False
-    ) -> None:
+    def __init__(self, parent_id: str, parent: Translator) -> None:
         self.parent_id = parent_id
-        self.work_dir = work_dir
-        self.dangerous = dangerous
+        self._parent = parent
         self._ids: dict[str, str] = {}
         self._translators: dict[str, Translator] = {}
+        # ``task`` call -> the child it started.
+        self._tasks: dict[str, str] = {}
         # Children announced and not yet idle.
         self._open: set[str] = set()
-
-    @property
-    def ids(self) -> frozenset[str]:
-        return frozenset(self._ids.values())
 
     def child_for(self, instance_id: Any) -> str | None:
         return self._ids.get(str(instance_id or ""))
 
     def handles(self, event: Mapping[str, Any]) -> bool:
-        kind = str(event.get("type") or "")
-        if kind in ("model_retry", "model_output_discarded"):
-            # A sub-agent's retry, when its child session shows it.
-            return self.child_for(event.get("instance_id")) is not None
-        return kind.startswith("subagent_") or (
-            kind == "file_change" and bool(event.get("instance_id"))
+        """Whether *event* is shown in a child session, not in the parent."""
+        if self.child_for(event.get("instance_id")) is not None:
+            return True
+        # The sub-agents of one ``code_interpreter`` call all come under the
+        # first one's id, so they stay on that call's card.
+        return (
+            event.get("type") == "subagent_start"
+            and bool(event.get("instance_id"))
+            and self._parent.running.get(str(event.get("tool_call_id"))) == "task"
         )
 
     def state(self, child_id: str, state: Any) -> tuple[str, SubagentUpdate]:
@@ -474,21 +477,23 @@ class ChildSessions:
         )
 
     def translate(self, event: Mapping[str, Any]) -> list[tuple[str, Any]]:
-        """``(session id, update)`` pairs for a sub-agent event."""
+        """``(session id, update)`` pairs for an event of the turn."""
         kind = event.get("type")
+        if kind == "tool_result":
+            child_id = self._tasks.get(str(event.get("id")))
+            return self._finish_task(child_id, event) if child_id in self._open else []
+        if not self.handles(event):
+            return []
         if kind == "subagent_start":
             return self._start(event)
-        child_id = self.child_for(event.get("instance_id"))
-        if child_id is None:
-            return []
-        translator = self._translators[child_id]
+        child_id = self._ids[str(event["instance_id"])]
         if kind == "subagent_end":
             if event.get("paused"):
                 return [self.state(child_id, {"state": "requires_action"})]
-            self._open.discard(child_id)
-            return [(child_id, update) for update in translator.close_open_calls()] + [
-                self.state(child_id, {"state": "idle", "stop_reason": "end_turn"})
-            ]
+            # Without a result of its ``task`` it still works: the stream
+            # stopped at another call's pause.
+            lost = child_id in self._open
+            return [self.state(child_id, {"state": "unknown"})] if lost else []
         plain = {
             "subagent_text": "text",
             "subagent_tool_call": "tool_call",
@@ -500,12 +505,31 @@ class ChildSessions:
         if plain is None:
             return []
         inner = {k: v for k, v in event.items() if k not in ("instance_id", "subagent")}
-        return [(child_id, u) for u in translator.translate({**inner, "type": plain})]
+        updates = self._translators[child_id].translate({**inner, "type": plain})
+        return [(child_id, update) for update in updates]
+
+    def _finish_task(
+        self, child_id: str, result: Mapping[str, Any]
+    ) -> list[tuple[str, Any]]:
+        """The child ends as its ``task`` call did."""
+        if result.get("success"):
+            return self._end(child_id, "end_turn", calls="completed")
+        if result.get("ended"):
+            return self._end(child_id, "cancelled")
+        return self._end(child_id, "error", str(result.get("content") or ""))
+
+    def _end(
+        self, child_id: str, stop_reason: str, error: str = "", calls: str = "failed"
+    ) -> list[tuple[str, Any]]:
+        self._open.discard(child_id)
+        state: dict[str, Any] = {"state": "idle", "stop_reason": stop_reason}
+        if stop_reason == "error":
+            state["error"] = {"code": -32603, "message": error}
+        updates = self._translators[child_id].close_open_calls(calls)
+        return [(child_id, u) for u in updates] + [self.state(child_id, state)]
 
     def _start(self, event: Mapping[str, Any]) -> list[tuple[str, Any]]:
-        instance_id = str(event.get("instance_id") or "")
-        if not instance_id:
-            return []
+        instance_id = str(event["instance_id"])
         child_id = self._ids.get(instance_id)
         if child_id is not None:
             self._open.add(child_id)
@@ -513,8 +537,9 @@ class ChildSessions:
         child_id = f"{self.parent_id}/{instance_id}"
         self._ids[instance_id] = child_id
         self._translators[child_id] = Translator(
-            self.work_dir, dangerous=self.dangerous
+            self._parent.work_dir, dangerous=self._parent.dangerous
         )
+        self._tasks[str(event["tool_call_id"])] = child_id
         self._open.add(child_id)
         description = str(event.get("description") or "")
         updates: list[tuple[str, Any]] = [
@@ -525,15 +550,15 @@ class ChildSessions:
                     session_id=child_id,
                     title=str(event.get("name") or "sub-agent"),
                     description=description or None,
-                    cwd=str(self.work_dir),
+                    cwd=str(self._parent.work_dir),
                     state={"state": "running"},
                 ),
             )
         ]
         # The task, as each side's transcript holds it: sent in the parent
         # (where editors draw the sub-agent's card) and received in the child,
-        # each pointing at the other. A sub-agent first seen on a resume has
-        # no description: its name stands in, so it still gets a card.
+        # each pointing at the other. Without a description, its name stands
+        # in, so it still gets a card.
         task = description or str(event.get("name") or "sub-agent")
         sent, received = f"{child_id}/task-sent", f"{child_id}/task"
         updates += [
@@ -569,15 +594,16 @@ class ChildSessions:
             for update in self._translators[child_id].fail_calls(call_ids)
         ]
 
-    def finish(self, stop_reason: str) -> list[tuple[str, Any]]:
-        """Every child still open goes idle when the parent's turn ends."""
-        updates: list[tuple[str, Any]] = []
-        for child_id in sorted(self._open):
-            updates += [
-                (child_id, u) for u in self._translators[child_id].close_open_calls()
+    def finish(self, stop_reason: str, error: str = "") -> list[tuple[str, Any]]:
+        """End the children still open when the parent's turn ends; without a
+        result after a completed turn, how they ended stays ``unknown``."""
+        if stop_reason == "unknown":
+            return [
+                self.state(child_id, {"state": "unknown"})
+                for child_id in sorted(self._open)
             ]
-            updates.append(
-                self.state(child_id, {"state": "idle", "stop_reason": stop_reason})
-            )
-        self._open.clear()
-        return updates
+        return [
+            update
+            for child_id in sorted(self._open)
+            for update in self._end(child_id, stop_reason, error)
+        ]

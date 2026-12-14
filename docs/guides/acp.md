@@ -4,7 +4,7 @@
 
 ## Set up
 
-1. In the editor, add a custom ACP agent whose command is `EvoSci` with the argument `acp`. In Zed, add this to your settings; other editors take the same command and argument:
+1. [Install EvoScientist](install.md), then add a custom ACP agent in the editor whose command is `EvoSci` with the argument `acp`. In Zed, add this to your settings; other editors take the same command and argument:
 
 ```json
 {
@@ -16,9 +16,9 @@
 
 If the editor cannot find `EvoSci`, use the full path that `which EvoSci` prints (`where.exe EvoSci` on Windows).
 
-2. If EvoScientist has no model credentials yet, editors that support it offer **Set up EvoScientist**: it runs the setup wizard (`EvoSci acp --onboard`) in a terminal. In other editors, run `EvoSci onboard` in a terminal, then start a new session.
+2. If EvoScientist has no model credentials yet, editors that support it offer **Set up EvoScientist**: it asks for a model provider, a sign-in or key, and a model in a terminal (`EvoSci acp --onboard`). In other editors, run `EvoSci onboard` in a terminal. Then start a new session. `EvoSci onboard` also sets up everything else (skills, MCP servers, channels).
 
-Each editor session is an EvoScientist conversation in the folder the editor opens. Turns run on the shared background server (`EvoSci server status`). It starts with the agent if it is not running (after sign-in, when EvoScientist has no credentials yet), and keeps running after the editor closes; `EvoSci server stop` stops it. The server reads your settings when it starts. After you sign in from the editor, a server that was started with older settings is restarted if nothing runs on it; otherwise, and whenever you change settings while it runs, the session says so, and `EvoSci server stop` followed by restarting the agent in your editor applies them (the server's background jobs end).
+Each editor session is an EvoScientist conversation in the folder the editor opens. Turns run on the shared background server (`EvoSci server status`). It starts with the agent if it is not running (after sign-in, when EvoScientist has no credentials yet), and keeps running after the editor closes; `EvoSci server stop` stops it. The server reads your settings when it starts. After you sign in from the editor, a server that was started with older settings is restarted if nothing runs on it. Otherwise, and after any other change to a setting the server uses, the next session you open says so: run `EvoSci server stop` (the server's background jobs end), and your next prompt starts it with the new settings. A server that the desktop app or `EvoSci deploy` runs is never stopped from here: restart that app instead. A session that was already open keeps its model and model list.
 
 ## Modes and models
 
@@ -29,7 +29,7 @@ Each editor session is an EvoScientist conversation in the folder the editor ope
 
 A session starts in Auto-approve only when `auto_approve`, `auto_mode` or `dangerous_mode` is set in your config; otherwise it starts in Ask. Commands on your `shell_allow_list` run without asking in either mode. A turn that started in Auto-approve keeps running without asking: switching to Ask applies from your next prompt.
 
-When the editor asks, **Allow for this session** covers later calls of the same tool in that session; for `execute` that is every shell command. It is not offered for deletions and scheduled tasks, and switching the mode withdraws it.
+When the editor asks, **Allow … for this conversation** covers later calls of the same tool in that session, also those of its sub-agents; for `execute` that is every shell command. It is not offered for deletions and scheduled tasks, and switching the mode withdraws it.
 
 **Reject** ends the turn, so your next prompt can say what to do instead. When the agent asked for several calls in one step and you allowed some of them, those run, the others are refused, and the turn carries on. A sub-agent's calls count on their own: rejecting all of them ends the turn.
 
@@ -43,11 +43,11 @@ MCP servers configured in the editor (stdio, HTTP or SSE) are available to that 
 
 ## Sub-agents
 
-In editors that show sub-agents, each sub-agent the agent starts gets its own session: its task, its messages, its tool calls and its approvals appear there, and the main session shows it running, waiting for you, or done. Other editors show a sub-agent's tool calls on its `task` call.
+In editors that show sub-agents, each sub-agent the agent starts with `task` gets its own session: its task, its messages, its tool calls and its approvals appear there, and the main session shows it running, waiting for you, or done. Other editors show a sub-agent's tool calls on its `task` call. Sub-agents started from a `code_interpreter` script show on that call in every editor, and background sub-agents (by default writing and data analysis) show only the calls that start and check them.
 
 ## Past sessions
 
-Editors can list the conversations in a folder, reopen one with its history, and delete one. The list includes conversations started in the TUI, the WebUI or a channel in that folder, as long as they ran on the background server. A reopened conversation replays what it stores: after a context compaction, that is the summary and the messages since, and a sub-agent's work shows only as its final result. If another app left the conversation waiting at an approval or a question, your next message closes it as unanswered.
+Editors can list the conversations in a folder, reopen one with its history, and delete one. The list includes conversations started in the TUI, the WebUI or a channel in that folder. A reopened conversation replays what it stores: after a context compaction, that is the summary and the messages since, and a sub-agent's work shows only as its final result. It starts with the model and mode from your config, whatever it used before. If another app left the conversation waiting at an approval or a question, your next message closes it as unanswered; while another app is running a turn in it, wait for that turn to end.
 
 ## Current limits
 
