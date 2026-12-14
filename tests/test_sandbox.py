@@ -1008,9 +1008,14 @@ def _python_in(prefix: Path, *, windows_conda: bool = False) -> str:
         ("conda base", False),
         ("system", False),
         ("own venv", False),
+        pytest.param("installation", True, marks=POSIX),
+        pytest.param("installation, through a link", True, marks=POSIX),
+        pytest.param("installation of another user", False, marks=POSIX),
+        pytest.param("installation, externally managed", False, marks=POSIX),
+        pytest.param("user site folder", False, marks=POSIX),
     ],
 )
-def test_the_agents_environment(tmp_path, layout, added):
+def test_the_agents_environment(monkeypatch, tmp_path, layout, added):
     prefix = tmp_path / "env"
     python = _python_in(prefix, windows_conda="Windows" in layout)
     if "venv" in layout:
@@ -1019,6 +1024,22 @@ def test_the_agents_environment(tmp_path, layout, added):
         (prefix / "conda-meta").mkdir()
     if layout == "conda base":
         (prefix / "condabin").mkdir()
+    lib = prefix / "lib" / "python3.12"
+    if layout.startswith("installation"):
+        # pyenv's layout: the standard library in the prefix
+        lib.mkdir(parents=True)
+        (lib / "os.py").write_text("")
+    if layout == "user site folder":
+        (lib / "site-packages").mkdir(parents=True)
+    if layout == "installation, through a link":
+        link = tmp_path / "local" / "bin" / "python3"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(python)
+        python = str(link)
+    if layout == "installation of another user":
+        monkeypatch.setattr(os, "getuid", lambda: os.stat(prefix).st_uid + 1)
+    if layout == "installation, externally managed":
+        (lib / "EXTERNALLY-MANAGED").write_text("[externally-managed]\n")
     own = str(prefix) if layout == "own venv" else str(tmp_path / "evoscientist")
 
     env, note = sandbox.agent_environment(python, own)

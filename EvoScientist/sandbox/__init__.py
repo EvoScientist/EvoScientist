@@ -246,10 +246,11 @@ def git_common_dir(work_dir: str | Path) -> Path | None:
 def agent_environment(python: str | None, own_prefix: str) -> tuple[Path | None, str]:
     """The agent's Python environment when it may be written, and why or why not.
 
-    A venv or a conda environment is added; conda's base, a Python outside
-    any environment, and the environment EvoScientist runs from (``own_prefix``)
-    are not. The interpreter is not resolved: a venv's ``python`` links to
-    its base interpreter.
+    A venv, a conda environment, or a Python installation this user owns
+    (pyenv's) is added; conda's base, a Python installed by the system or
+    marked externally managed, and the environment EvoScientist runs from
+    (``own_prefix``) are not. A venv's ``python`` is not resolved, since it
+    links to its base interpreter.
     """
     if python is None:
         return None, "the agent's shell has no python"
@@ -262,13 +263,43 @@ def agent_environment(python: str | None, own_prefix: str) -> tuple[Path | None,
             kind = "conda environment"
             break
     else:
-        return None, f"{python} is not in a venv or a conda environment"
+        prefix = _owned_installation(exe)
+        if prefix is None:
+            return None, (
+                f"{python} is not in a venv, a conda environment or a Python "
+                "installation this user owns"
+            )
+        kind = "Python installation"
     env = resolved(prefix)
     if kind == "conda environment" and (prefix / "condabin").is_dir():
         return None, f"{env} is conda's base environment"
     if env == resolved(own_prefix):
         return None, f"{env} is the environment EvoScientist runs from"
     return env, f"{env} is the agent's {kind}"
+
+
+def _owned_installation(exe: Path) -> Path | None:
+    """The prefix of a Python installation this user owns that ``exe`` runs
+    (``~/.pyenv/versions/3.12.x``), or None.
+
+    The executable is resolved, so a link such as ``~/.local/bin/python3``
+    names the installation it leads to, not ``~/.local``. The prefix must
+    hold the standard library (``lib/python3.*/os.py``), so a user site
+    folder does not count, and must not be marked externally managed (uv's
+    interpreters, which pip refuses anyway).
+    """
+    getuid = getattr(os, "getuid", None)
+    if getuid is None:  # native Windows runs no launcher
+        return None
+    prefix = resolved(exe).parent.parent
+    stdlib = [p.parent for p in prefix.glob("lib/python3*/os.py")]
+    if not stdlib or any((lib / "EXTERNALLY-MANAGED").exists() for lib in stdlib):
+        return None
+    try:
+        owner = prefix.stat().st_uid
+    except OSError:
+        return None
+    return prefix if owner == getuid() else None
 
 
 # --------------------------------------------------------------------------- #
