@@ -349,8 +349,10 @@ def test_ubuntus_apparmor_restriction_turns_the_sandbox_off(monkeypatch, tmp_pat
             "bubblewrap could not set up the sandbox (exit 1)",
         ),
         ("exec sleep 43", "bubblewrap did not start it within"),
+        # As when a cancel stops the group while the report is awaited.
+        ("kill -9 $$", "it was stopped (signal 9) before bubblewrap started it"),
     ],
-    ids=["setup fails", "never starts"],
+    ids=["setup fails", "never starts", "stopped"],
 )
 def test_a_command_bubblewrap_does_not_start_is_refused(
     monkeypatch, tmp_path, home, body, reason
@@ -359,7 +361,7 @@ def test_a_command_bubblewrap_does_not_start_is_refused(
 
     # The start probe passes; a command does not.
     bwrap = _fake_bwrap(
-        tmp_path, f'case "$*" in *" -- /bin/true") exit 0;; esac\n{body}'
+        tmp_path, f'case "$*" in *" -- /bin/sh -c :") exit 0;; esac\n{body}'
     )
     monkeypatch.setattr(bw, "BWRAP_PATHS", (str(bwrap),))
     monkeypatch.setattr(bw, "_PID_TIMEOUT", 0.5)

@@ -209,17 +209,18 @@ def _inside(path: Path, roots: Iterable[Path]) -> bool:
 
 
 def _try_start(bwrap: str) -> str | None:
-    """None when ``/bin/true`` runs under the flags a command gets, else what
-    happened, for the reason's text."""
+    """None when ``/bin/sh`` runs under the flags a command gets, else what
+    happened, for the reason's text. Every command needs ``/bin/sh``, which
+    systems without ``/bin/true`` (NixOS) still have."""
     try:
         result = subprocess.run(
-            [bwrap, *_BASE, *_PRIVILEGE, "--", "/bin/true"],
+            [bwrap, *_BASE, *_PRIVILEGE, "--", "/bin/sh", "-c", ":"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=_PROBE_TIMEOUT,
         )
     except subprocess.TimeoutExpired:
-        return f"it did not start /bin/true within {_PROBE_TIMEOUT:g} s"
+        return f"it did not start /bin/sh within {_PROBE_TIMEOUT:g} s"
     except OSError as exc:
         return f"it could not be run: {exc}"
     if result.returncode == 0:
@@ -359,9 +360,16 @@ def _read_pid(fd: int, popen: subprocess.Popen) -> int:
     if line.isdigit():
         return int(line)
     try:
-        code = f" (exit {popen.wait(timeout=1)})"
+        code = popen.wait(timeout=1)
     except subprocess.TimeoutExpired:
-        code = ""
+        code = None
+    if code is not None and code < 0:
+        # Stopped from outside (a cancel stops the group), not a failed setup.
+        raise SandboxRefused(
+            f"The command did not run: it was stopped (signal {-code}) before "
+            "bubblewrap started it."
+        )
+    exit_code = "" if code is None else f" (exit {code})"
     raise SandboxRefused(
-        f"The command did not run: bubblewrap could not set up the sandbox{code}."
+        f"The command did not run: bubblewrap could not set up the sandbox{exit_code}."
     )
