@@ -80,7 +80,8 @@ def _fake_bwrap(tmp_path: Path, body: str) -> Path:
 # The arguments
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize(
-    "case", ["workspace", "run folder", "home", "autoskills", "extra home"]
+    "case",
+    ["workspace", "run folder", "home", "autoskills", "extra home", "extra in config"],
 )
 def test_the_mounts_follow_the_layers(tmp_path, home, case):
     # EvoScientist's folders under the home folder, as by default.
@@ -93,7 +94,8 @@ def test_the_mounts_follow_the_layers(tmp_path, home, case):
         folders = SessionFolders(proposals, ws / "skills", None, autoskill=True)
     else:
         folders = SessionFolders(ws, ws / "skills", ws / "media")
-    extra = [str(home)] if case == "extra home" else []
+    extra = {"extra home": [home], "extra in config": [evo["config_dir"] / "sub"]}
+    extra = [str(p) for p in extra.get(case, [])]
     scope = scope_of(evo, folders, extra=extra)
 
     args = bw.arguments(["/bin/sh", "-c", "true"], scope, ["/dev/nvidia0"])
@@ -133,7 +135,7 @@ def test_the_mounts_follow_the_layers(tmp_path, home, case):
         return [o for o, p in mounts if p == str(resolved(path))]
 
     # Layer 1, then 2, then 3: a later mount covers an earlier one.
-    layers = mounts[: at("--bind", home)] if extra else mounts
+    layers = mounts[: at("--bind", extra[0])] if extra else mounts
     # Layer 2 also binds the folders above a not-writable path onto themselves.
     kinds = [
         "protected" if o.startswith("--ro-bind") or o == "--bind" else
@@ -161,6 +163,11 @@ def test_the_mounts_follow_the_layers(tmp_path, home, case):
     elif case == "autoskills":
         assert options(evo["memories_dir"]) == ["--ro-bind-try"]
         assert at("--ro-bind-try", evo["memories_dir"]) < at("--bind-try", proposals)
+    elif case == "extra in config":
+        # An EvoScientist folder that only holds the extra path covers it again.
+        config = str(resolved(evo["config_dir"]))
+        after = [o for o, p in mounts[at("--bind", extra[0]) :] if p == config]
+        assert after == ["--ro-bind-try"]
     else:
         # After an extra path, EvoScientist's folders are read-only again and
         # the research environment inside them writable again.

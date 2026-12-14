@@ -143,17 +143,10 @@ def arguments(
     if scope.extra:
         for entry in scope.extra:
             args += _bind("--bind", entry)
-        evo = [e.path for e in scope.protected if e.role in _EVO_ROLES]
-        args += _protect(
-            [
-                e
-                for e in scope.protected
-                if e.role in _EVO_ROLES and _inside(e.path, mounts)
-            ],
-            mounts,
-        )
+        evo = [e for e in scope.protected if e.role in _EVO_ROLES]
+        args += _protect(evo, mounts)
         for entry in scope.reopened:
-            if _inside(entry.path, evo):
+            if _inside(entry.path, [e.path for e in evo]):
                 args += _bind("--bind-try", entry)
     return [*args, *_PRIVILEGE, "--", *argv]
 
