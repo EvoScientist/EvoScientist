@@ -751,7 +751,10 @@ def test_middleware_rewrites_the_path_of_a_reviewer_edited_call(
         mw.wrap_tool_call(request, lambda req: approval.wrap_tool_call(req, tool))
 
     assert ran[0]["args"] == {"file_path": "/C:/Users/me/ws/b.md"}
-    assert state["hitl_edited_tool_calls"]["c1"] == edit
+    assert state["hitl_edited_tool_calls"]["c1"] == {
+        "name": "write_file",
+        "args": {"file_path": r"C:\Users\me\ws\b.md"},
+    }
 
 
 class _ScriptedToolModel(BaseChatModel):
