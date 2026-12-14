@@ -2646,7 +2646,10 @@ def _print_sandbox_writable_paths(value: str) -> None:
         console.print("No sandbox on this platform, so no folders apply.")
         return
     entries = effective_writable(value)
-    console.print("Writable besides the workspace, with your changes applied:")
+    console.print(
+        "Built-in folders with your changes applied (the never-writable paths "
+        "below still win over them):"
+    )
     for entry in entries:
         console.print(f"  {escape(str(entry.path))}  [dim]({entry.role})[/dim]")
     console.print(

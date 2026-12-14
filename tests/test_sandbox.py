@@ -296,10 +296,16 @@ def test_a_project_env_file_cannot_turn_the_sandbox_on(monkeypatch, tmp_path):
     monkeypatch.delenv(sandbox.OPT_IN)
     project = tmp_path / "project"
     project.mkdir()
-    (project / ".env").write_text(f"{sandbox.OPT_IN}=1\n", encoding="utf-8")
+    dotenv = project / ".env"
+    dotenv.write_text(f"{sandbox.OPT_IN}=1\n", encoding="utf-8")
     monkeypatch.chdir(project)
+    # Undo conftest's stand-in, so the merge really reads this file.
+    monkeypatch.setattr(
+        "EvoScientist.config.settings.find_dotenv", lambda *a, **k: str(dotenv)
+    )
     get_effective_config()
 
+    assert sandbox.OPT_IN not in os.environ
     state = sandbox.for_session(project, None, None, dangerous=False).state
     assert state.reason.code is Code.NOT_ENABLED
 
@@ -676,9 +682,11 @@ def test_an_added_home_or_gitconfig_leaves_the_not_writable_paths_refused(
 def test_an_add_and_a_built_in_drop_take_effect(tmp_path):
     added = tmp_path / "datasets"
 
-    # "relative/data" and "-.cache" come from a config.yaml edited by hand.
+    # The last three come from a config.yaml edited by hand.
     entries = effective_writable(
-        f"{added}, -~/.npm, relative/data, -.cache", platform="linux", environ={}
+        f"{added}, -~/.npm, relative/data, -.cache, /bad\0path",
+        platform="linux",
+        environ={},
     )
 
     paths = {e.path for e in entries}
@@ -734,13 +742,18 @@ def test_native_windows_has_no_built_in_folders():
                 sys.platform == "win32", reason="Windows expands any ~user"
             ),
         ),
+        ("/missing\0/x", "NUL byte", None),
         ("~/not-there-yet", None, "does not exist yet"),
         ("-/somewhere/else", None, "has no effect"),
         ("-~/.npm", None, None),
     ],
 )
-def test_the_setting_is_validated(value, error, warning):
+def test_the_setting_is_validated(monkeypatch, value, error, warning):
     from EvoScientist.config.settings import validate_setting
+
+    # The built-in folders at their defaults, whatever the developer set.
+    monkeypatch.delenv("npm_config_cache", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
 
     if error:
         with pytest.raises(ValueError, match=error):
@@ -778,6 +791,9 @@ def test_config_get_shows_the_built_in_folders_with_the_changes(
     from EvoScientist.sandbox import scope
 
     monkeypatch.setattr(scope, "sys", SimpleNamespace(platform=platform))
+    # The built-in folders at their defaults, whatever the developer set.
+    monkeypatch.delenv("npm_config_cache", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
     added = tmp_path / "datasets"
     config_file.write_text(
         f'sandbox_writable_paths: "{added.as_posix()}, -~/.npm"\n', encoding="utf-8"
@@ -790,11 +806,26 @@ def test_config_get_shows_the_built_in_folders_with_the_changes(
     if platform == "win32":
         # An add does not make a sandbox: nothing is listed.
         assert "No sandbox on this platform" in text
-        assert "Writable besides the workspace" not in text
+        assert "Built-in folders" not in text
         return
+    assert "never-writable paths below still win" in text
     assert str(resolved(added)) in text
     assert str(resolved("~/.cache")) in text
     assert str(resolved("~/.npm")) not in text
+
+
+def test_config_get_with_a_value_of_the_wrong_type(config_file):
+    from unittest.mock import patch
+
+    from typer.testing import CliRunner
+
+    from EvoScientist.cli.commands import config_app
+
+    config_file.write_text("sandbox_writable_paths: false\n", encoding="utf-8")
+    with patch("EvoScientist.cli.commands.console.print"):
+        result = CliRunner().invoke(config_app, ["get", "sandbox_writable_paths"])
+
+    assert result.exit_code == 0, result.output
 
 
 @pytest.mark.parametrize(
@@ -823,11 +854,21 @@ def test_only_config_yaml_sets_the_writable_paths(
         monkeypatch.setenv("EVOSCIENTIST_SANDBOX_WRITABLE_PATHS", str(added))
         monkeypatch.setenv("SANDBOX_WRITABLE_PATHS", str(added))
     else:
-        (project / ".env").write_text(
-            f"EVOSCIENTIST_SANDBOX_WRITABLE_PATHS={added}\n", encoding="utf-8"
+        dotenv = project / ".env"
+        dotenv.write_text(
+            f"EVOSCIENTIST_SANDBOX_WRITABLE_PATHS={added}\n"
+            f"SANDBOX_WRITABLE_PATHS={added}\n",
+            encoding="utf-8",
         )
-    get_effective_config()
+        # Undo conftest's stand-in, so the merge really reads this file.
+        monkeypatch.setattr(
+            "EvoScientist.config.settings.find_dotenv", lambda *a, **k: str(dotenv)
+        )
+    merged = get_effective_config()
 
+    assert (merged.sandbox_writable_paths == "") is not channel.startswith(
+        "config.yaml"
+    )
     scope = sandbox.for_session(project, None, None, dangerous=False).state.scope
 
     assert (resolved(added) in _paths(scope.writable, Role.USER_ADDED)) is (

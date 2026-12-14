@@ -656,6 +656,13 @@ class EvoScientistConfig:
             self.sandbox_writable_paths = ",".join(
                 str(s) for s in self.sandbox_writable_paths
             )
+        elif not isinstance(self.sandbox_writable_paths, str):
+            logging.getLogger(__name__).warning(
+                "Ignoring sandbox_writable_paths %r in config.yaml: expected "
+                "comma-separated paths or a list of paths.",
+                self.sandbox_writable_paths,
+            )
+            self.sandbox_writable_paths = ""
 
         # auto_mode and dangerous_mode both imply auto_approve regardless of
         # source (CLI, env, config file, direct construction) — done here so the

@@ -231,7 +231,9 @@ def check_writable_paths(value: str) -> tuple[str, str | None]:
     """
     adds, drops = parse_writable_paths(value)
     for path in adds + drops:
-        if not _absolute(path):
+        if "\0" in path:
+            raise ValueError(f"a path cannot contain a NUL byte: {path!r}")
+        if not _usable(path):
             raise ValueError(
                 f"expected an absolute path, or one under your home folder "
                 f"(~/...): {path}"
@@ -262,30 +264,31 @@ def effective_writable(
 ) -> tuple[Entry, ...]:
     """The built-in folders minus the setting's drops, plus its adds.
 
-    A path that is not absolute (``config.yaml`` edited by hand, or an
-    unknown ``~user``) is skipped with a warning, as ``config set`` would
-    refuse it.
+    A path ``config set`` would refuse (not absolute, an unknown ``~user``,
+    a NUL byte), written into ``config.yaml`` by hand, is skipped with a
+    warning.
     """
     adds, drops = parse_writable_paths(value)
-    for path in [p for p in adds + drops if not _absolute(p)]:
+    for path in [p for p in adds + drops if not _usable(p)]:
         _warn_skipped(path)
-    adds = [p for p in adds if _absolute(p)]
-    drops = [p for p in drops if _absolute(p)]
+    adds = [p for p in adds if _usable(p)]
+    drops = [p for p in drops if _usable(p)]
     dropped = {resolved(p) for p in drops}
     kept = [e for e in builtin_writable(platform, environ) if e.path not in dropped]
     added = [Entry(resolved(p), _kind(resolved(p)), Role.USER_ADDED) for p in adds]
     return _unique([*kept, *added])
 
 
-def _absolute(path: str) -> bool:
-    return os.path.isabs(os.path.expanduser(path))
+def _usable(path: str) -> bool:
+    """An absolute path once ``~`` is expanded, with no NUL byte."""
+    return "\0" not in path and os.path.isabs(os.path.expanduser(path))
 
 
 @functools.cache
 def _warn_skipped(path: str) -> None:
     logger.warning(
-        f"Ignoring {path!r} in sandbox_writable_paths: not an absolute path. "
-        "Fix it with `EvoSci config set sandbox_writable_paths ...`."
+        f"Ignoring {path!r} in sandbox_writable_paths: not a usable absolute "
+        "path. Fix it with `EvoSci config set sandbox_writable_paths ...`."
     )
 
 
