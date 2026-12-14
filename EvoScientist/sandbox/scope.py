@@ -10,12 +10,16 @@ win over the setting too.
 
 from __future__ import annotations
 
+import functools
+import logging
 import os
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 
 class Kind(StrEnum):
@@ -206,15 +210,18 @@ def parse_writable_paths(value: str) -> tuple[list[str], list[str]]:
 def check_writable_paths(value: str) -> tuple[str, str | None]:
     """Validate the setting; return ``(value to store, warning)``.
 
-    Raises ``ValueError`` for a path that is neither absolute nor starts with
-    ``~``: it would move with the workspace. Warns, and still stores, for an
-    added path that does not exist yet and for a drop that is not a built-in
-    folder.
+    Raises ``ValueError`` for a path that is not absolute once ``~`` is
+    expanded: it would move with the folder a process runs in. Warns, and
+    still stores, for an added path that does not exist yet and for a drop
+    that is not a built-in folder.
     """
     adds, drops = parse_writable_paths(value)
     for path in adds + drops:
-        if not (path.startswith("~") or os.path.isabs(path)):
-            raise ValueError(f"expected an absolute path or one under ~: {path}")
+        if not _absolute(path):
+            raise ValueError(
+                f"expected an absolute path, or one under your home folder "
+                f"(~/...): {path}"
+            )
     notes = []
     missing = [p for p in adds if not os.path.exists(os.path.expanduser(p))]
     if missing:
@@ -239,12 +246,33 @@ def effective_writable(
     platform: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> tuple[Entry, ...]:
-    """The built-in folders minus the setting's drops, plus its adds."""
+    """The built-in folders minus the setting's drops, plus its adds.
+
+    A path that is not absolute (``config.yaml`` edited by hand, or an
+    unknown ``~user``) is skipped with a warning, as ``config set`` would
+    refuse it.
+    """
     adds, drops = parse_writable_paths(value)
+    for path in [p for p in adds + drops if not _absolute(p)]:
+        _warn_skipped(path)
+    adds = [p for p in adds if _absolute(p)]
+    drops = [p for p in drops if _absolute(p)]
     dropped = {resolved(p) for p in drops}
     kept = [e for e in builtin_writable(platform, environ) if e.path not in dropped]
     added = [Entry(resolved(p), _kind(resolved(p)), Role.USER_ADDED) for p in adds]
     return _unique([*kept, *added])
+
+
+def _absolute(path: str) -> bool:
+    return os.path.isabs(os.path.expanduser(path))
+
+
+@functools.cache
+def _warn_skipped(path: str) -> None:
+    logger.warning(
+        f"Ignoring {path!r} in sandbox_writable_paths: not an absolute path. "
+        "Fix it with `EvoSci config set sandbox_writable_paths ...`."
+    )
 
 
 def _kind(path: Path) -> Kind:

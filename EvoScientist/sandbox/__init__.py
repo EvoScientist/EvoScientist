@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import atexit
 import dataclasses
+import errno
 import functools
 import logging
 import os
@@ -110,6 +111,17 @@ def _remove_tmpdir(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
+def _tmp_fix(exc: OSError) -> str:
+    """What the user can do about a folder that could not be made in /tmp."""
+    if exc.errno == errno.ENOSPC:
+        return f"Free space in {TMP_ROOT}"
+    if exc.errno == errno.EROFS:
+        return f"{TMP_ROOT} is read-only: mount a writable {TMP_ROOT} (a tmpfs)"
+    if exc.errno in (errno.EACCES, errno.EPERM):
+        return f"This user cannot create folders in {TMP_ROOT}: make it writable (mode 1777)"
+    return f"Make sure {TMP_ROOT} exists and this user can write it"
+
+
 def _ready_tmpdir(path: Path) -> None:
     """Check the folder is still this user's private folder before a command;
     create it again at the same path when something removed it."""
@@ -124,8 +136,8 @@ def _ready_tmpdir(path: Path) -> None:
         except OSError as exc:
             raise SandboxRefused(
                 f"The command did not run: the commands' temporary folder {path} "
-                f"was removed and could not be created again ({exc}). Free space "
-                f"in {TMP_ROOT}, or restart EvoScientist."
+                f"was removed and could not be created again ({exc}). "
+                f"{_tmp_fix(exc)}, or restart EvoScientist."
             ) from None
         info = os.lstat(path)
     getuid = getattr(os, "getuid", None)
@@ -254,7 +266,7 @@ class Sandbox:
             return self._off(
                 Code.TMPDIR_UNAVAILABLE,
                 f"Could not create the commands' temporary folder in {TMP_ROOT} "
-                f"({exc}). Free space in {TMP_ROOT}, then restart EvoScientist.",
+                f"({exc}). {_tmp_fix(exc)}, then restart EvoScientist.",
             )
         from ..config.settings import load_config
         from ..setup.research_env import agent_python

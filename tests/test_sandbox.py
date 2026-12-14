@@ -6,6 +6,7 @@ with stand-in launchers plugged into ``launcher.LAUNCHERS``.
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import stat
@@ -234,6 +235,28 @@ def test_state_is_off_with_its_reason_and_the_launch_is_unchanged(
     result = _backend(work, dangerous=dangerous).execute("echo ran")
     assert result.exit_code == 0
     assert "ran" in result.output
+
+
+@pytest.mark.parametrize(
+    ("error", "fix"),
+    [
+        (errno.ENOSPC, "Free space in"),
+        (errno.EROFS, "is read-only"),
+        (errno.EACCES, "cannot create folders in"),
+        (errno.ENOENT, "exists and this user can write it"),
+    ],
+)
+def test_a_tmpdir_that_cannot_be_created_names_the_cause(monkeypatch, error, fix):
+    def mkdtemp(**kwargs):
+        raise OSError(error, os.strerror(error))
+
+    _use(monkeypatch, InPlace())
+    monkeypatch.setattr(sandbox.tempfile, "mkdtemp", mkdtemp)
+
+    reason = sandbox.for_session(Path.cwd(), None, None, dangerous=False).state.reason
+
+    assert reason.code is Code.TMPDIR_UNAVAILABLE
+    assert fix in reason.text
 
 
 def test_the_launchers_session_check_gives_the_states_notes(monkeypatch, tmp_path):
@@ -546,12 +569,16 @@ def test_an_added_home_or_gitconfig_leaves_the_not_writable_paths_refused(
 def test_an_add_and_a_built_in_drop_take_effect(tmp_path):
     added = tmp_path / "datasets"
 
-    entries = effective_writable(f"{added}, -~/.npm", platform="linux", environ={})
+    # "relative/data" and "-.cache" come from a config.yaml edited by hand.
+    entries = effective_writable(
+        f"{added}, -~/.npm, relative/data, -.cache", platform="linux", environ={}
+    )
 
     paths = {e.path for e in entries}
     assert resolved(added) in paths
     assert resolved("~/.npm") not in paths
     assert resolved("~/.cache") in paths
+    assert resolved("relative/data") not in paths
 
 
 def test_a_cache_variable_moves_its_built_in_folder(tmp_path):
@@ -583,6 +610,14 @@ def test_native_windows_has_no_built_in_folders():
     [
         ("data/sets", "absolute path", None),
         ("-npm", "absolute path", None),
+        pytest.param(
+            "~nosuchuser123/data",
+            "absolute path",
+            None,
+            marks=pytest.mark.skipif(
+                sys.platform == "win32", reason="Windows expands any ~user"
+            ),
+        ),
         ("~/not-there-yet", None, "does not exist yet"),
         ("-/somewhere/else", None, "has no effect"),
         ("-~/.npm", None, None),
