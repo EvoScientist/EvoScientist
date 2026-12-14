@@ -245,6 +245,9 @@ class EvoScientistAgent:
             finally:
                 self._register_lock.release()
             self._note_drift(result)
+            if result.started:
+                # Here, not in the request: a cancelled request's start goes on.
+                self._reattach_mcp()
             return result
 
         await self._register_lock.acquire()
@@ -300,17 +303,14 @@ class EvoScientistAgent:
         started = self._server
         # A busy server answers late; only a stopped one refuses.
         if await asyncio.to_thread(ask, self._gateway_url) == "refused":
-            restarting = self._server is started
-            if restarting:
+            if self._server is started:
                 self._server = None
             gateway = await self._ready_gateway()
-            if restarting:
-                self._reattach_mcp()
         return gateway
 
     def _reattach_mcp(self) -> None:
-        """Attach every session's editor MCP servers to a server started
-        again: the new one has none of them yet."""
+        """Attach every session's editor MCP servers to a server this process
+        started: the new one has none of them yet, perhaps at another address."""
         from ..langgraph_dev.sdk import configured_langgraph_dev_url
 
         url = configured_langgraph_dev_url()
@@ -791,7 +791,6 @@ class EvoScientistAgent:
         if await asyncio.to_thread(ask, configured_langgraph_dev_url()) == "refused":
             await self._take_config()
             await self._register(folder)
-            self._reattach_mcp()
 
     async def _register(self, folder: Path) -> None:
         """Register *folder* with the server, which makes its assistant."""
