@@ -58,6 +58,10 @@ class Entry:
     path: Path  # absolute, symlinks resolved
     kind: Kind
     role: Role
+    # A protected entry's path as named (absolute, `~` expanded, links kept)
+    # when it differs from ``path``: a link to the protected file can be
+    # removed or replaced unless the launcher protects the link too.
+    link: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -292,6 +296,14 @@ def _warn_skipped(path: str) -> None:
     )
 
 
+def _protected(path: str | Path, kind: Kind, role: Role) -> Entry:
+    """A not-writable entry: its target, and the path as named when a link
+    is on the way (``~/.gitconfig`` linked into a dotfiles folder)."""
+    named = Path(os.path.abspath(os.path.expanduser(str(path))))
+    target = resolved(named)
+    return Entry(target, kind, role, link=named if named != target else None)
+
+
 def _kind(path: Path) -> Kind:
     return Kind.FILE if path.is_file() else Kind.DIR
 
@@ -334,28 +346,26 @@ def build_scope(
 
     xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip() or home / ".config"
     protected = [
-        Entry(resolved(home / ".netrc"), Kind.FILE, Role.CREDENTIALS),
-        Entry(resolved(home / ".gitconfig"), Kind.FILE, Role.CREDENTIALS),
+        _protected(home / ".netrc", Kind.FILE, Role.CREDENTIALS),
+        _protected(home / ".gitconfig", Kind.FILE, Role.CREDENTIALS),
         # git's other global config, and its credential store.
-        Entry(
-            resolved(Path(xdg_config) / "git" / "config"), Kind.FILE, Role.CREDENTIALS
-        ),
-        Entry(resolved(home / ".git-credentials"), Kind.FILE, Role.CREDENTIALS),
-        Entry(resolved(home / ".ssh"), Kind.DIR, Role.CREDENTIALS),
-        Entry(resolved(config_dir), Kind.DIR, Role.EVO_CONFIG),
-        Entry(resolved(data_dir), Kind.DIR, Role.EVO_DATA),
-        Entry(resolved(memories_dir), Kind.DIR, Role.MEMORIES),
+        _protected(Path(xdg_config) / "git" / "config", Kind.FILE, Role.CREDENTIALS),
+        _protected(home / ".git-credentials", Kind.FILE, Role.CREDENTIALS),
+        _protected(home / ".ssh", Kind.DIR, Role.CREDENTIALS),
+        _protected(config_dir, Kind.DIR, Role.EVO_CONFIG),
+        _protected(data_dir, Kind.DIR, Role.EVO_DATA),
+        _protected(memories_dir, Kind.DIR, Role.MEMORIES),
     ]
     if folders.skills_dir is not None:
-        protected.append(Entry(resolved(folders.skills_dir), Kind.DIR, Role.WS_SKILLS))
+        protected.append(_protected(folders.skills_dir, Kind.DIR, Role.WS_SKILLS))
     if folders.media_dir is not None:
-        protected.append(Entry(resolved(folders.media_dir), Kind.DIR, Role.WS_MEDIA))
+        protected.append(_protected(folders.media_dir, Kind.DIR, Role.WS_MEDIA))
     if git_dir is not None:
         # git runs hooks and config commands (core.fsmonitor, core.hooksPath)
         # outside the sandbox, the next time the user runs git there.
         git = resolved(git_dir)
-        protected.append(Entry(git / "hooks", Kind.DIR, Role.GIT_CONTROL))
-        protected.append(Entry(git / "config", Kind.FILE, Role.GIT_CONTROL))
+        protected.append(_protected(git / "hooks", Kind.DIR, Role.GIT_CONTROL))
+        protected.append(_protected(git / "config", Kind.FILE, Role.GIT_CONTROL))
 
     reopened = [
         Entry(resolved(home / ".ssh" / "known_hosts"), Kind.FILE, Role.HOME_FILE),

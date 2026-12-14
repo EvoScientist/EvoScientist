@@ -644,6 +644,24 @@ def test_git_follows_xdg_config_home(monkeypatch, tmp_path, evo):
     )
 
 
+@POSIX
+def test_a_protected_link_keeps_its_own_path(monkeypatch, tmp_path, evo):
+    home = tmp_path / "home"
+    (home / "dotfiles").mkdir(parents=True)
+    (home / "dotfiles" / "gitconfig").write_text("")
+    (home / ".gitconfig").symlink_to(home / "dotfiles" / "gitconfig")
+    (home / ".netrc").write_text("")
+    monkeypatch.setenv("HOME", str(home))
+
+    scope = _scope(evo, SessionFolders(home, None, None))
+
+    entries = {e.path: e for e in scope.protected if e.role is Role.CREDENTIALS}
+    # A command could replace the link, so the launcher gets both paths.
+    gitconfig = entries[resolved(home / "dotfiles" / "gitconfig")]
+    assert gitconfig.link == home / ".gitconfig"
+    assert entries[resolved(home / ".netrc")].link is None
+
+
 def test_found_folders_are_writable_and_a_drop_does_not_remove_them(tmp_path, evo):
     ws = tmp_path / "ws"
     git, env = tmp_path / "repo.git", tmp_path / "venv"
