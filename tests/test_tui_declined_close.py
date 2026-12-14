@@ -73,6 +73,16 @@ def _close_waits(gateway) -> list[float]:
     return [timeout for _thread_id, timeout in gateway.idle_waits]
 
 
+def _closed_ids(agent: FakeCheckpointAgent) -> list[str]:
+    """The calls the close wrote a result for, in order."""
+    return [
+        message.tool_call_id
+        for values, _node in agent.updates
+        if isinstance(values, dict)
+        for message in values["messages"]
+    ]
+
+
 def _closed(agent: FakeCheckpointAgent) -> list[tuple[str, str, bool]]:
     """What the close wrote, per call, as facts (``close_result``)."""
     return [close_result(text) for text in _written(agent)]
@@ -423,32 +433,102 @@ async def test_a_close_that_fails_ends_the_turn_with_one_short_log_line(
     assert failures[0].exc_info is None
 
 
-async def test_a_stop_while_a_pause_is_unresolved_closes_nothing(
-    monkeypatch, workspace
+@pytest.mark.parametrize("idle", [True, False], ids=["idle", "busy"])
+@pytest.mark.parametrize(
+    ("surface", "before"),
+    [("widget", None), ("channel", None), ("widget", "approval"), ("widget", "box")],
+    ids=["widget", "channel", "widget-after-an-approval", "widget-in-a-sub-agent"],
+)
+async def test_a_stop_at_an_open_question_withdraws_it(
+    monkeypatch, workspace, idle, surface, before
 ):
-    """A stopped turn keeps its pause when nobody had declined."""
-    agent = parked_agent(name="ask_user", next=("tools",))
+    """Ctrl+C on the widget or a chat's /stop: the next message must not find
+    the question open. An idle thread is closed as stopped, a busy one has its
+    runs cancelled. An approval answered before it is withdrawn too, and what
+    still ran, in a paused sub-agent's box too, reads interrupted, not rejected."""
+    approved_first = before == "approval"
+    no_config_rule(monkeypatch)
+    calls = [
+        {"name": "execute", "args": {}, "id": "call-0", "type": "tool_call"},
+        {"name": "ask_user", "args": {}, "id": "call-1", "type": "tool_call"},
+    ][0 if approved_first else 1 :]
+    agent = FakeCheckpointAgent(
+        next=("tools",),
+        values={"messages": [AIMessage(content="", tool_calls=calls)]},
+    )
+    sibling = {"type": "tool_call", "id": "sib", "name": "read_file", "args": {}}
+    # Real interrupt ids, so both answers can be held for one resume.
+    pauses = [
+        *(
+            [{**approval_interrupt(1), "interrupt_id": "1" * 32}]
+            if approved_first
+            else []
+        ),
+        {**ASK, "interrupt_id": "2" * 32},
+    ]
+    box = [
+        {
+            "type": "subagent_start",
+            "name": "research",
+            "instance_id": "a",
+            "tool_call_id": "task-1",
+        },
+        {
+            "type": "subagent_tool_call",
+            "instance_id": "a",
+            "id": "in-box",
+            "name": "read_file",
+            "args": {},
+        },
+        {"type": "subagent_end", "instance_id": "a", "paused": True},
+    ]
+    script = [[*(box if before == "box" else []), sibling, *pauses, DONE], FINISHED]
 
-    async def _stream_then_stop(_request):
-        yield {"type": "ask_user", "interrupt_id": "q-1", "questions": []}
-        display_mod.request_stream_cancel("tui-stop-3")
-        yield DONE
+    def _prepare(app):
+        app._runtime_gateways.graph_gateway.idle = idle
+        if approved_first:
+            widget_answers(monkeypatch, app, APPROVING_ONCE)
 
-    app = await capture_app(monkeypatch, workspace)
-    gateway = FakeGraphGateway(stream=_stream_then_stop, checkpoint=agent)
-    try:
-        async with app.run_test(size=(80, 24)) as pilot:
-            await pilot.pause()
-            app._runtime_gateways = RuntimeGateways(
-                thread_store=gateway.thread_store, graph_gateway=gateway
+    if surface == "widget":
+        turn = await ctrl_c_turn(
+            monkeypatch,
+            workspace,
+            script,
+            agent,
+            hold=None,
+            when=lambda app: app._ask_user_future is not None,
+            prepare=_prepare,
+        )
+    else:
+
+        def _stop(_event):
+            display_mod.request_stream_cancel("tui-stop-question")
+            return None
+
+        try:
+            turn = await _turn(
+                monkeypatch,
+                workspace,
+                script,
+                agent,
+                prepare=_prepare,
+                channel_ask_user_fn=_stop,
+                cancel_scope="tui-stop-question",
             )
-            monkeypatch.setattr(
-                app, "_await_agent_ready", AsyncMock(return_value=MagicMock())
-            )
-            await app._stream_with_widgets("hello", cancel_scope="tui-stop-3")
-    finally:
-        display_mod.discard_stream_cancel("tui-stop-3")
-    assert agent.updates == []
+        finally:
+            display_mod.discard_stream_cancel("tui-stop-question")
+    assert len(turn.gateway.requests) == 1
+    assert _close_waits(turn.gateway) == [0]
+    assert turn.tools["sib"][0] == "interrupted"
+    if before == "box":
+        assert turn.tools["in-box"][0] == "interrupted"
+    if idle:
+        assert _closed_ids(agent) == [call["id"] for call in calls]
+        assert {reason for _what, reason, _ban in _closed(agent)} == {"stopped"}
+        assert turn.gateway.cancelled == []
+    else:
+        assert _written(agent) == []
+        assert len(turn.gateway.cancelled) == 1
 
 
 async def test_an_unresolved_pause_is_not_called_a_round_limit(monkeypatch, workspace):

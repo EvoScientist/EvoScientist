@@ -39,6 +39,7 @@ BEFORE_TOOLS = ("HumanInTheLoopMiddleware.after_model",)
 REJECTED = ("asked", "rejected", True)
 UNANSWERED = ("asked", "unanswered", True)
 ROUND_LIMIT = ("asked", "round_limit", True)
+WITHDRAWN = ("asked", "stopped", True)
 
 
 _REQUESTS = {"action_requests": [{"name": "execute", "args": {"command": "ls"}}]}
@@ -392,20 +393,71 @@ class TestRichLoopClosesAtADecline:
         assert _closed(agent) == [ROUND_LIMIT]
         assert agent.next == ()
 
-    def test_a_stop_at_an_open_question_closes_nothing(self):
-        """Only an approval is refused by a stop; a question keeps its pause."""
-        question = {"name": "ask_user", "args": {}, "id": "q-1", "type": "tool_call"}
+    @pytest.mark.parametrize("idle", [True, False], ids=["idle", "busy"])
+    @pytest.mark.parametrize(
+        ("stop", "approval_open"),
+        [
+            ("streaming", False),
+            ("with the answer", False),
+            ("cutting the prompt", False),
+            ("streaming", True),
+        ],
+        ids=[
+            "streaming",
+            "with-the-answer",
+            "cutting-the-prompt",
+            "beside-an-approval",
+        ],
+    )
+    def test_a_stop_at_an_open_question_withdraws_it(
+        self, monkeypatch, idle, stop, approval_open
+    ):
+        """The next message must not find the question open: an idle thread is
+        closed as stopped, a busy one has its runs cancelled. An approval not
+        yet shown is withdrawn with it, not refused."""
+        calls = [
+            {"name": "execute", "args": {}, "id": "call-1", "type": "tool_call"},
+            {"name": "ask_user", "args": {}, "id": "q-1", "type": "tool_call"},
+        ][0 if approval_open else 1 :]
         agent = FakeCheckpointAgent(
             next=("tools",),
-            values={"messages": [AIMessage(content="", tool_calls=[question])]},
+            values={"messages": [AIMessage(content="", tool_calls=calls)]},
         )
 
         async def _stream(_request):
+            if approval_open:
+                yield interrupt_event(1)
             yield {"type": "ask_user", "interrupt_id": "q-1", "questions": ["?"]}
-            display_mod.request_stream_cancel("scope-stop")
+            if stop == "streaming":
+                display_mod.request_stream_cancel("scope-stop")
 
-        self._stopped_run(agent, _stream)
-        assert agent.updates == []
+        def _stop_then_answer(_pending):
+            display_mod.request_stream_cancel("scope-stop")
+            return {"answers": ["yes"], "status": "answered"}
+
+        def _cut(*_args, **_kwargs):
+            display_mod.request_stream_cancel("scope-stop")
+            raise display_mod._StreamPromptCancelled
+
+        kwargs = {}
+        if stop == "cutting the prompt":
+            monkeypatch.setattr(display_mod, "_resolve_ask_user_prompt", _cut)
+        else:
+            kwargs["ask_user_prompt_fn"] = _stop_then_answer
+        gateway = self._stopped_run(agent, _stream, idle=idle, **kwargs)
+        assert len(gateway.requests) == 1
+        if idle:
+            assert [
+                message.tool_call_id
+                for values, _node in agent.updates
+                if isinstance(values, dict)
+                for message in values["messages"]
+            ] == [call["id"] for call in calls]
+            assert {reason for _what, reason, _ban in _closed(agent)} == {"stopped"}
+            assert gateway.cancelled == []
+        else:
+            assert _written(agent) == []
+            assert gateway.cancelled == ["t1"]
 
     def test_a_close_that_fails_ends_the_turn_with_one_short_log_line(self, caplog):
         agent = _parked_agent(
@@ -1043,20 +1095,21 @@ class TestConsumerClosesAtADecline:
         assert _closed(agent) == [ROUND_LIMIT]
 
     @pytest.mark.parametrize(
-        ("second", "reply", "resumed"),
+        ("second", "reply", "closed"),
         [
-            ("approval", "/stop", False),
-            ("question", "/stop", False),
-            ("question", "cancel", True),
+            ("approval", "/stop", REJECTED),
+            ("question", "/stop", WITHDRAWN),
+            ("question", "cancel", None),
         ],
         ids=["stop-at-approval", "stop-at-question", "cancel-at-question"],
     )
     async def test_a_stop_reply_resumes_no_answer_it_holds(
-        self, tmp_path, second, reply, resumed
+        self, tmp_path, second, reply, closed
     ):
         """#629: of two pauses the first is approved and the second answered.
-        A /stop resumes nothing, the approved one included; ``cancel`` is an
-        answer to a question and goes out with the approval in one resume."""
+        A /stop resumes nothing, the approved one included: at an approval it
+        refuses, at a question it withdraws. ``cancel`` is an answer to a
+        question and goes out with the approval in one resume."""
         import asyncio
 
         agent = _parked_agent()
@@ -1092,11 +1145,13 @@ class TestConsumerClosesAtADecline:
                 asked += 1
                 await self._send(bus, content=next(replies))
         async with asyncio.timeout(10.0):
-            while not (len(gateway.requests) == 2 if resumed else _written(agent)):
+            while not (
+                len(gateway.requests) == 2 if closed is None else _written(agent)
+            ):
                 await asyncio.sleep(0.01)
         await self._stop(consumer, task)
 
-        if resumed:
+        if closed is None:
             assert gateway.requests[1].message.resume == {
                 "1" * 32: {"decisions": [{"type": "approve"}]},
                 "3" * 32: {"status": "cancelled"},
@@ -1104,7 +1159,7 @@ class TestConsumerClosesAtADecline:
             assert _closed(agent) == []
         else:
             assert len(gateway.requests) == 1
-            assert _closed(agent) == [REJECTED]
+            assert _closed(agent) == [closed]
 
     @pytest.mark.parametrize(
         ("granted", "carries"),

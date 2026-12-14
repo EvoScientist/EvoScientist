@@ -2118,14 +2118,16 @@ def _run_streaming(
             if aclose is not None:
                 await aclose()
 
-    def _stopped_at_approval() -> str:
-        """End a stopped turn that leaves an approval open.
+    def _stopped_at_pause(reason: "ParkedCloseReason") -> str:
+        """End a stopped turn that leaves an approval or a question open.
 
-        Such a stop is a refusal, as Ctrl+C on the prompt is: the next message must not land on it.
-        The close does not wait for the paused run: when another task of the step is still
-        running, the thread's runs are cancelled and the pause is closed as stopped.
+        The next message must not land on it: a stop at an approval refuses it (``rejected``),
+        as Ctrl+C on the prompt does, and one at a question withdraws what is open
+        (``stopped``). The close does not wait for the paused run: when another task of the
+        step is still running, the thread's runs are cancelled and the pause is closed as
+        stopped.
         """
-        _close_parked_turn("rejected", stopped=True)
+        _close_parked_turn(reason, stopped=True)
         return _stopped_response()
 
     def _close_parked_turn(
@@ -2192,7 +2194,7 @@ def _run_streaming(
             from ..backends import close_parked_checkpoint, close_stopped_pause
 
             if stopped:
-                await close_stopped_pause(gateway, target, thread_id)
+                await close_stopped_pause(gateway, target, thread_id, reason=reason)
                 return
             await close_parked_checkpoint(
                 gateway,
@@ -2380,7 +2382,7 @@ def _run_streaming(
                     return _close_parked_turn("round_limit")
                 human_rounds += 1  # ask_user always prompts a human
                 if is_stream_cancel_requested(cancel_scope):
-                    return _stopped_response()
+                    return _stopped_at_pause("stopped")
                 if ask_user_prompt_fn is not None:
                     result = ask_user_prompt_fn(state.pending_ask_user)
                 else:
@@ -2396,14 +2398,15 @@ def _run_streaming(
                             ),
                         )
                     except _StreamPromptCancelled:
-                        return _stopped_response()
+                        return _stopped_at_pause("stopped")
+                # Whatever the answer was, a stopped turn does not resume.
+                if is_stream_cancel_requested(cancel_scope):
+                    return _stopped_at_pause("stopped")
                 from ..backends import build_ask_user_resume
 
                 interrupt_id = state.pending_ask_user.get("interrupt_id")
                 state.pending_ask_user = None
                 state.thinking_text = ""  # reset accumulation for fresh round
-                if is_stream_cancel_requested(cancel_scope):
-                    return _stopped_response()
                 message = build_ask_user_resume(interrupt_id, result)
                 approve_all_carry = turn_granted or _session_auto_approve
                 continue
@@ -2411,7 +2414,7 @@ def _run_streaming(
             # HITL: check for pending interrupt and handle approval
             if state.pending_interrupt is not None:
                 if is_stream_cancel_requested(cancel_scope):
-                    return _stopped_at_approval()
+                    return _stopped_at_pause("rejected")
                 try:
                     resolution = _resolve_hitl_approval(
                         state.pending_interrupt,
@@ -2433,14 +2436,14 @@ def _run_streaming(
                         ),
                     )
                 except _StreamPromptCancelled:
-                    return _stopped_at_approval()
+                    return _stopped_at_pause("rejected")
                 if resolution.budget_exhausted:
                     return _close_parked_turn("round_limit")
                 if resolution.human_prompted:
                     human_rounds += 1
                 # Whatever the answer was, a stopped turn does not resume.
                 if is_stream_cancel_requested(cancel_scope):
-                    return _stopped_at_approval()
+                    return _stopped_at_pause("rejected")
                 if resolution.decisions is not None:
                     from ..backends import answer_keeps_grant, build_hitl_resume
 
