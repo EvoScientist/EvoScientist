@@ -1104,49 +1104,35 @@ class TestStdioKillOnCancelPatch:
 
         assert terminated == [process]
 
-    @pytest.mark.skipif(os.name == "nt", reason="POSIX shell and signals")
-    async def test_load_tools_deadline_during_kill_cleans_up_grandchild(self, tmp_path):
-        """The discovery deadline must not interrupt SIGTERM-to-SIGKILL cleanup."""
-        import shlex
+    async def test_native_cancel_during_kill_still_finishes_kill(self, monkeypatch):
+        """A native ``task.cancel()`` (such as ``asyncio.timeout``'s) that lands
+        during the SIGTERM grace must not cut the kill short."""
+        import anyio
 
-        import psutil
+        finished = []
 
-        script = tmp_path / "stubborn_server.py"
-        script.write_text(
-            "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-            + _STUBBORN_STDIO_SERVER,
-            encoding="utf-8",
-        )
-        pidfile = tmp_path / "server.pid"
-        command = shlex.join([sys.executable, str(script), "0", str(pidfile)])
-        config = {
-            "stubborn": {
-                "transport": "stdio",
-                "command": "sh",
-                # Keep sh as the parent even on shells that exec a final command.
-                "args": ["-c", command + "; wait"],
-            }
-        }
+        class _NeverExits:
+            async def wait(self):
+                await anyio.sleep_forever()
 
-        try:
-            result = await asyncio.wait_for(
-                mcp_client._load_tools(config, timeout=3), timeout=9
-            )
+        async def slow_kill(proc):
+            with anyio.move_on_after(0.2):  # the SDK's SIGTERM grace
+                await anyio.sleep_forever()
+            finished.append(proc)  # the SIGKILL step
 
-            assert result == {"stubborn": []}
-            pid = int(pidfile.read_text(encoding="utf-8"))
-            try:
-                await asyncio.to_thread(psutil.Process(pid).wait, timeout=2)
-            except psutil.NoSuchProcess:
-                pass  # Already gone.
-            except psutil.TimeoutExpired:
-                pytest.fail(f"stdio grandchild {pid} is still running after the kill")
-        finally:
-            if pidfile.exists():
-                try:
-                    psutil.Process(int(pidfile.read_text(encoding="utf-8"))).kill()
-                except psutil.NoSuchProcess:
-                    pass  # Already gone.
+        process = _NeverExits()
+        stdio_mod, _ = self._patch_with(monkeypatch, process, slow_kill)
+        created = await stdio_mod._create_platform_compatible_process("demo", [])
+
+        async def wait_under_both_deadlines():
+            async with asyncio.timeout(0.1):
+                with anyio.fail_after(0.05):
+                    await created.wait()
+
+        with pytest.raises(TimeoutError):
+            await wait_under_both_deadlines()
+
+        assert finished == [process]
 
     async def test_wait_that_finishes_does_not_kill(self, monkeypatch):
         class _Exits:

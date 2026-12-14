@@ -353,7 +353,7 @@ def _patch_mcp_stdio_kill_on_cancel() -> None:
         (such as the SDK's ``fail_after``) from re-cancelling the wait on every
         loop pass.
         """
-        kill = asyncio.ensure_future(_kill(process))
+        kill = asyncio.create_task(_kill(process))
         with anyio.CancelScope(shield=True):
             while not kill.done():
                 try:
