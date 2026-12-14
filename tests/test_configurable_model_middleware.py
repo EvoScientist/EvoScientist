@@ -265,47 +265,65 @@ class TestCache:
 
 
 class TestResolveFailure:
-    """If get_chat_model raises, middleware must fall back to original model."""
+    """When an explicit model override cannot be built, fail with an actionable error."""
 
-    def test_sync_falls_back_when_resolve_raises(self):
+    @pytest.mark.parametrize(
+        ("configurable", "expected_target"),
+        [
+            (
+                {"model": "claude-sonnet-5.5", "model_provider": "requesty"},
+                "requesty:claude-sonnet-5.5",
+            ),
+            ({"model": "doesnotexist"}, "doesnotexist"),
+        ],
+    )
+    def test_sync_raises_actionable_error_when_resolve_fails(
+        self, configurable, expected_target
+    ):
         mw = ConfigurableModelMiddleware()
         req = _make_request()
         handler = MagicMock(return_value="ok")
+        cause = ValueError("The 'requesty' provider requires an API key.")
 
         with (
-            _patched_config({"model": "doesnotexist", "model_provider": "openai"}),
-            patch(
-                "EvoScientist.llm.get_chat_model",
-                side_effect=ValueError("unknown model"),
-            ),
+            _patched_config(configurable),
+            patch("EvoScientist.llm.get_chat_model", side_effect=cause),
+            pytest.raises(RuntimeError) as exc_info,
         ):
             mw.wrap_model_call(req, handler)
 
-        # Override never happened — handler called with original request.
-        handler.assert_called_once_with(req)
+        msg = str(exc_info.value)
+        assert expected_target in msg
+        assert "requires an API key" in msg
+        assert "EvoSci onboard" in msg
+        assert "EvoSci server stop" in msg
+        assert exc_info.value.__cause__ is cause
+        handler.assert_not_called()
         req.override.assert_not_called()
 
-    async def test_async_falls_back_when_resolve_raises(self):
+    async def test_async_raises_actionable_error_when_resolve_fails(self):
         mw = ConfigurableModelMiddleware()
         req = _make_request()
-
-        called = []
-
-        async def handler(r):
-            called.append(r)
-            return "ok"
+        handler = AsyncMock(return_value="ok")
+        cause = ValueError("The 'requesty' provider requires an API key.")
 
         with (
-            _patched_config({"model": "doesnotexist", "model_provider": "openai"}),
-            patch(
-                "EvoScientist.llm.get_chat_model",
-                side_effect=ValueError("unknown model"),
+            _patched_config(
+                {"model": "claude-sonnet-5.5", "model_provider": "requesty"}
             ),
+            patch("EvoScientist.llm.get_chat_model", side_effect=cause),
+            pytest.raises(RuntimeError) as exc_info,
         ):
-            result = await mw.awrap_model_call(req, handler)
+            await mw.awrap_model_call(req, handler)
 
-        assert result == "ok"
-        assert called == [req]
+        msg = str(exc_info.value)
+        assert "requesty:claude-sonnet-5.5" in msg
+        assert "requires an API key" in msg
+        assert "EvoSci onboard" in msg
+        assert "EvoSci server stop" in msg
+        assert exc_info.value.__cause__ is cause
+        handler.assert_not_called()
+        req.override.assert_not_called()
 
     def test_sync_raises_for_a_model_the_router_cannot_address(self):
         """A removed router short name fails the call instead of silently

@@ -76,6 +76,23 @@ def _read_model_override() -> tuple[str | None, str | None]:
     )
 
 
+def _format_resolution_error(
+    model_name: str,
+    provider: str | None,
+    exc: Exception,
+) -> str:
+    """Build an actionable error when an explicit per-run model cannot be built."""
+    target = f"{provider}:{model_name}" if provider else model_name
+    detail = str(exc).strip().rstrip(".")
+    reason = f": {detail}" if detail else ""
+    return (
+        f"Failed to initialize requested model {target!r}{reason}. "
+        "Save the provider key with `EvoSci onboard`, or run "
+        "`EvoSci server stop` and start it again from the shell that has "
+        "the provider's environment variables set."
+    )
+
+
 class ConfigurableModelMiddleware(AgentMiddleware):
     """Re-resolve the chat model from RunnableConfig.configurable on every call.
 
@@ -159,15 +176,16 @@ class ConfigurableModelMiddleware(AgentMiddleware):
             new_model = self._resolve(model_name, provider)
         except UnknownModelError:
             raise
-        except Exception:
+        except Exception as exc:
             logger.warning(
-                "ConfigurableModelMiddleware failed to resolve model=%r "
-                "provider=%r; falling back to compile-time model",
+                "ConfigurableModelMiddleware failed to resolve model=%r provider=%r",
                 model_name,
                 provider,
                 exc_info=True,
             )
-            return handler(request)
+            raise RuntimeError(
+                _format_resolution_error(model_name, provider, exc)
+            ) from exc
         self._log_override(model_name, provider)
         return handler(request.override(model=new_model))
 
@@ -189,14 +207,15 @@ class ConfigurableModelMiddleware(AgentMiddleware):
             new_model = await asyncio.to_thread(self._resolve, model_name, provider)
         except UnknownModelError:
             raise
-        except Exception:
+        except Exception as exc:
             logger.warning(
-                "ConfigurableModelMiddleware failed to resolve model=%r "
-                "provider=%r; falling back to compile-time model",
+                "ConfigurableModelMiddleware failed to resolve model=%r provider=%r",
                 model_name,
                 provider,
                 exc_info=True,
             )
-            return await handler(request)
+            raise RuntimeError(
+                _format_resolution_error(model_name, provider, exc)
+            ) from exc
         self._log_override(model_name, provider)
         return await handler(request.override(model=new_model))
