@@ -1,5 +1,6 @@
 """Tests for Feishu channel implementation."""
 
+import asyncio
 import json
 import sys
 from typing import ClassVar
@@ -15,6 +16,7 @@ from EvoScientist.channels.feishu.channel import (
     _parse_inline_elements,
     _parse_inline_text,
 )
+from EvoScientist.channels.retry import RetryConfig
 
 
 class TestFeishuChannel:
@@ -298,6 +300,41 @@ class TestFeishuSendChunk:
         # Should call the reply API endpoint
         first_call_url = channel._http_client.post.call_args_list[0][0][0]
         assert "reply" in first_call_url
+
+
+class TestFeishuSendErrorCodes:
+    """Feishu's error code decides whether and when a failed send is retried."""
+
+    @pytest.mark.parametrize(
+        ("code", "posts", "delays"),
+        [
+            # No permission: one attempt (rich text, then plain text), no retry.
+            (99991401, 2, []),
+            # Rate limited: one retry, after the rate-limit delay.
+            (99991400, 4, [FeishuChannel._rate_limit_delay]),
+        ],
+    )
+    async def test_error_code_decides_the_retry(self, monkeypatch, code, posts, delays):
+        channel = FeishuChannel(
+            FeishuConfig(app_id="test-app", app_secret="test-secret")
+        )
+        channel._access_token = "fake-token"
+        channel._token_expires = 9999999999
+        channel._retry_config = RetryConfig(attempts=2, jitter=0.0)
+        response = MagicMock()
+        response.json.return_value = {"code": code, "msg": "failed"}
+        channel._http_client = MagicMock()
+        channel._http_client.post = AsyncMock(return_value=response)
+        sleep = AsyncMock()
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+
+        sent = await channel.send(
+            OutboundMessage(channel="feishu", chat_id="oc_1", content="hi")
+        )
+
+        assert sent is False
+        assert channel._http_client.post.await_count == posts
+        assert [c.args[0] for c in sleep.await_args_list] == delays
 
 
 class TestFeishuMarkdownConversion:
