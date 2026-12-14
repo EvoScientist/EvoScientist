@@ -90,9 +90,12 @@ class Parent:
 
     name = "stand-in-parent"
 
-    def __init__(self, report=True):
-        # False: the launcher dies before it reports the pid.
+    def __init__(self, report="pid", program=sys.executable):
+        # "pid" reports it; "none" closes the pipe without a report (the
+        # launcher died); "hang" never reports and keeps running.
         self.report = report
+        self.program = program
+        self.released = []
 
     def probe(self):
         return None
@@ -102,24 +105,38 @@ class Parent:
 
     def wrap(self, argv, scope, cwd):
         read, write = os.pipe()
-        report = "os.write(fd, str(p.pid).encode())" if self.report else "pass"
+        report = {
+            "pid": "os.write(fd, str(p.pid).encode()); os.close(fd)",
+            "none": "os.close(fd)",
+            "hang": "import time; time.sleep(60)",
+        }[self.report]
         code = (
             "import os, subprocess, sys\n"
             "fd = int(sys.argv[1])\n"
             "p = subprocess.Popen(sys.argv[2:])\n"
-            f"{report}; os.close(fd)\n"
+            f"{report}\n"
             "sys.exit(p.wait())"
         )
+        released = []
 
-        # The caller closes ``write`` once Popen returned.
+        # The caller closes ``write`` once Popen returned; ``read`` is ours.
         def shell_pid(popen):
-            with os.fdopen(read, "rb") as fh:
-                return int(fh.read())
+            data = b""
+            while chunk := os.read(read, 64):
+                data += chunk
+            return int(data)
+
+        def release():
+            if not released:
+                released.append(True)
+                os.close(read)
+                self.released.append(read)
 
         return sandbox.Wrapped(
-            [sys.executable, "-c", code, str(write), *argv],
+            [self.program, "-c", code, str(write), *argv],
             pass_fds=(write,),
             shell_pid=shell_pid,
+            release=release,
         )
 
 
@@ -357,7 +374,7 @@ def test_a_tmpdir_that_is_no_longer_private_refuses_the_command(monkeypatch, tmp
             id="launcher raised",
         ),
         pytest.param(
-            lambda: Parent(report=False),
+            lambda: Parent(report="none"),
             "The command did not run: the stand-in-parent sandbox failed (ValueError",
             id="pid not reported",
             marks=POSIX,
@@ -433,24 +450,61 @@ def test_run_in_background_shares_executes_sandbox(monkeypatch, tmp_path):
 
 @POSIX
 def test_a_launcher_that_stays_the_parent_reports_the_shells_pid(monkeypatch, tmp_path):
-    _use(monkeypatch, Parent())
+    stand_in = _use(monkeypatch, Parent())
     work = tmp_path / "ws"
     work.mkdir()
     box = sandbox.for_session(work, None, None, dangerous=False)
     backend = _backend(work)
     open_fds = len(os.listdir("/dev/fd"))
 
-    bg.launch("echo $$ > pid.txt; sleep 5", str(work), sandbox=box)
+    bg.launch("echo $$ > pid.txt", str(work), sandbox=box)
 
     (proc,) = bg._PROCESSES.values()
     assert int(_wait_for(work / "pid.txt")) == proc.pid
     assert proc.pid != proc.popen.pid
+    # The job's watcher releases the launcher's pipe once the job ended.
+    assert _gone(lambda: not stand_in.released)
     # execute passes the launcher's descriptors too.
     for _ in range(5):
         result = backend.execute("echo ran")
         assert (result.exit_code, result.output.strip()) == (0, "ran")
+    # A launch that fails to start releases them as well.
+    stand_in.program = str(tmp_path / "no-such-program")
+    assert backend.execute("echo ran").exit_code == 1
+    assert len(stand_in.released) == 7
     # Neither path keeps the launcher's pipe open in this process.
     assert len(os.listdir("/dev/fd")) == open_fds
+
+
+@POSIX
+def test_a_cancel_ends_a_launcher_that_never_reports_the_pid(monkeypatch, tmp_path):
+    import threading
+
+    from EvoScientist.backends import cancel_active_shell_processes
+    from EvoScientist.cancellation import bind_cancel_event
+
+    _use(monkeypatch, Parent(report="hang"))
+    work = tmp_path / "ws"
+    work.mkdir()
+    backend = _backend(work)
+    event = threading.Event()
+    box = {}
+
+    def run():
+        with bind_cancel_event(event):
+            box["result"] = backend.execute("sleep 39")
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    # The command runs while execute still waits for the pid report.
+    assert _gone(lambda: not _children_running("sleep 39"), timeout=10)
+    event.set()
+    cancel_active_shell_processes(event)
+    worker.join(timeout=15)
+
+    assert not worker.is_alive()
+    assert box["result"].exit_code != 0
+    assert _gone(lambda: _children_running("sleep 39"))
 
 
 @pytest.mark.parametrize("job_running", [False, True])

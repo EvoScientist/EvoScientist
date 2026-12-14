@@ -349,6 +349,7 @@ class Sandbox:
             env=env,
             pass_fds=wrapped.pass_fds,
             shell_pid=_refusing_pid(name, wrapped.shell_pid),
+            release=wrapped.release,
         )
 
 

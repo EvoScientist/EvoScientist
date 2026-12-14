@@ -312,11 +312,13 @@ class ShellLaunch:
     :attr:`creationflags` into its flags, decode piped output with
     :attr:`text_options`, call :meth:`started` right after ``Popen`` returns,
     close the launcher's descriptors with :meth:`close_pass_fds`, call
-    :meth:`pid` once (it is the shell's pid to report), and :meth:`cleanup`
-    once the process has ended.
+    :meth:`pid` once the process can be cancelled (it is the shell's pid to
+    report), and :meth:`cleanup` once the process has ended or failed to
+    start.
 
     A sandboxed launch (:mod:`EvoScientist.sandbox`) is an argv list run
-    without a shell; ``pass_fds`` and ``shell_pid`` come from its launcher.
+    without a shell; ``pass_fds``, ``shell_pid`` and ``release`` come from
+    its launcher.
     """
 
     args: str | list[str]
@@ -326,6 +328,7 @@ class ShellLaunch:
     process: subprocess.Popen | None = None
     pass_fds: tuple[int, ...] = ()
     shell_pid: Callable[[subprocess.Popen], int] | None = None
+    release: Callable[[], None] | None = None
 
     @property
     def bash(self) -> bool:
@@ -405,9 +408,12 @@ class ShellLaunch:
                 psutil.Process(process.pid).resume()
 
     def cleanup(self) -> None:
-        """Close the job handle and delete the script file. Safe to call more
-        than once, and from any thread; closing the job leaves anything still
-        in it running."""
+        """Close the job handle, release what a sandbox launcher kept, and
+        delete the script file. Safe to call more than once, and from any
+        thread; closing the job leaves anything still in it running."""
+        release, self.release = self.release, None
+        if release is not None:
+            release()
         with _JOBS_LOCK:
             # Under the lock, so terminate_job() never uses a closed handle
             # whose value Windows may already have given to another job.

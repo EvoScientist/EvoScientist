@@ -3933,10 +3933,11 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
             finally:
                 launch.close_pass_fds()
             launch.started(process)
-            # Unused here, but lets a launcher that reports the pid release
-            # what it reads it from, and refuse when the start went wrong.
-            launch.pid(process)
             _register_shell_process(cancel_event, process)
+            # Unused here, but a launcher that reports the pid refuses the
+            # command when its start went wrong. After the registration, so a
+            # cancel while it waits stops the process and ends the wait.
+            launch.pid(process)
             deadline = time.monotonic() + effective_timeout
             drain_deadline: float | None = None
 
