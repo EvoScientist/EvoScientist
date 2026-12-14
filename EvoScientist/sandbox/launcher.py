@@ -2,7 +2,8 @@
 
 A launcher unit (Seatbelt on macOS, bubblewrap and Landlock on Linux) adds a
 factory to :data:`LAUNCHERS` under its ``sys.platform``. The first launcher
-whose probe passes runs every command of this process.
+whose probe passes is this process's launcher; its per-session ``check`` can
+still turn the sandbox off for one session.
 """
 
 from __future__ import annotations

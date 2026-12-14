@@ -553,8 +553,9 @@ class EvoScientistConfig:
     # Changes to the folders sandboxed commands may write besides the
     # workspace: comma-separated paths to add, and built-in folders to drop
     # written with a leading "-" ("~/datasets, -~/.npm"). Paths must be
-    # absolute or start with ~; a comma always separates two paths.
-    # `EvoSci config get sandbox_writable_paths`
+    # absolute or start with ~/ (`config set` refuses others; one written
+    # into config.yaml by hand is skipped with a warning); a comma always
+    # separates two paths. `EvoSci config get sandbox_writable_paths`
     # shows the resulting list. Read from config.yaml only, after a restart.
     sandbox_writable_paths: str = ""
 

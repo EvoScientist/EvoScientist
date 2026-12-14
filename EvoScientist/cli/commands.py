@@ -2656,8 +2656,10 @@ def _print_sandbox_writable_paths(value: str) -> None:
     )
     console.print(
         "Never writable, even when added: ~/.ssh (apart from known_hosts), "
-        "~/.netrc, ~/.gitconfig, EvoScientist's config and data folders, "
-        "memories, and the workspace's skills/ and media/."
+        "~/.netrc, ~/.gitconfig, EvoScientist's config folder, its data folder "
+        "(apart from the research environment) and memories (apart from "
+        "AutoSkills' proposal folder, for AutoSkills only), and the "
+        "workspace's skills/ and media/."
     )
 
 

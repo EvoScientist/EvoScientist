@@ -45,8 +45,9 @@ class SandboxState:
     """Whether a session's commands run in the sandbox, decided once.
 
     ``reason`` is None exactly when the sandbox is on. ``scope`` is the write
-    scope at the session's first command; each command gets its own, so a
-    folder made later counts from the next command. ``notes`` are a
+    scope when the state was first read, at the latest the session's first
+    command; each command gets its own, so a folder made later counts from
+    the next command. ``notes`` are a
     launcher's caveats (paths it cannot protect, a kernel gap).
     """
 

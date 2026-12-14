@@ -311,8 +311,9 @@ class ShellLaunch:
     Pass ``args``, ``shell``, ``env`` and ``pass_fds`` to ``Popen``, OR
     :attr:`creationflags` into its flags, decode piped output with
     :attr:`text_options`, call :meth:`started` right after ``Popen`` returns,
-    report :meth:`pid` as the command's pid, and :meth:`cleanup` once the
-    process has ended.
+    close the launcher's descriptors with :meth:`close_pass_fds`, call
+    :meth:`pid` once (it is the shell's pid to report), and :meth:`cleanup`
+    once the process has ended.
 
     A sandboxed launch (:mod:`EvoScientist.sandbox`) is an argv list run
     without a shell; ``pass_fds`` and ``shell_pid`` come from its launcher.
