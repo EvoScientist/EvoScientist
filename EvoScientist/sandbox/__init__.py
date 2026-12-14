@@ -1,0 +1,367 @@
+"""Command confinement: agent commands run in an OS sandbox that limits writes.
+
+Every agent shell command (``execute`` and ``run_in_background``) passes
+through :meth:`Sandbox.wrap` between ``agent_shell.prepare`` and ``Popen``.
+Reads and the network stay open; writes are limited to the session's
+:class:`~.scope.WriteScope`. A platform launcher (:mod:`.launcher`) enforces
+the scope; where none can run, the state is off with the reason and commands
+run as before.
+
+Until the sandbox is on by default, it runs only with ``EVOSCIENTIST_SANDBOX=1``
+in the environment EvoScientist (and its background server) started with.
+"""
+
+from __future__ import annotations
+
+import atexit
+import dataclasses
+import functools
+import logging
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+from collections.abc import Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from .launcher import LAUNCHERS, Launcher, SandboxRefused, Wrapped, pick
+from .scope import (
+    Entry,
+    Kind,
+    Role,
+    SessionFolders,
+    WriteScope,
+    build_scope,
+    resolved,
+)
+from .state import Code, Reason, SandboxState
+
+if TYPE_CHECKING:
+    from ..agent_shell import ShellLaunch
+
+__all__ = [
+    "LAUNCHERS",
+    "Code",
+    "Entry",
+    "Kind",
+    "Launcher",
+    "Reason",
+    "Role",
+    "Sandbox",
+    "SandboxRefused",
+    "SandboxState",
+    "SessionFolders",
+    "Wrapped",
+    "WriteScope",
+    "agent_environment",
+    "for_session",
+    "git_common_dir",
+]
+
+logger = logging.getLogger(__name__)
+
+OPT_IN = "EVOSCIENTIST_SANDBOX"
+# A short folder: a Unix socket path is limited to about 100 bytes, and a
+# TMPDIR inside a deep workspace breaks multiprocessing managers on Python 3.12.
+TMP_ROOT = "/tmp"
+_GIT_TIMEOUT = 10
+
+
+@functools.cache
+def _opted_in() -> bool:
+    value = os.environ.get(OPT_IN, "").strip()
+    if value and value != "1":
+        logger.warning(
+            f"{OPT_IN}={value!r} is ignored; set it to 1 to try the sandbox."
+        )
+    return value == "1"
+
+
+# --------------------------------------------------------------------------- #
+# The commands' TMPDIR: one private folder per process
+# --------------------------------------------------------------------------- #
+_tmpdir: Path | None = None
+_tmpdir_lock = threading.Lock()
+
+
+def _process_tmpdir() -> Path:
+    """Create this process's ``TMPDIR`` folder on first use (mode 0700)."""
+    global _tmpdir
+    with _tmpdir_lock:
+        if _tmpdir is None:
+            path = Path(tempfile.mkdtemp(prefix="evo-", dir=TMP_ROOT))
+            os.chmod(path, 0o700)
+            atexit.register(_remove_tmpdir, path)
+            _tmpdir = path
+        return _tmpdir
+
+
+def _remove_tmpdir(path: Path) -> None:
+    """Remove the folder at exit, unless a background job may still use it;
+    then it is left for the system's /tmp cleanup."""
+    from .. import background
+
+    if background.running_records():
+        return
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _ready_tmpdir(path: Path) -> None:
+    """Check the folder is still this user's private folder before a command;
+    create it again at the same path when something removed it."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        try:
+            os.mkdir(path, 0o700)
+            os.chmod(path, 0o700)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise SandboxRefused(
+                f"The command did not run: the commands' temporary folder {path} "
+                f"was removed and could not be created again ({exc}). Free space "
+                f"in {TMP_ROOT}, or restart EvoScientist."
+            ) from None
+        info = os.lstat(path)
+    getuid = getattr(os, "getuid", None)
+    private = stat.S_ISDIR(info.st_mode) and (
+        getuid is None
+        or (info.st_uid == getuid() and stat.S_IMODE(info.st_mode) == 0o700)
+    )
+    if not private:
+        raise SandboxRefused(
+            f"The command did not run: the commands' temporary folder {path} is no "
+            "longer a folder only this user can open (mode 0700). Restart "
+            "EvoScientist to get a new one."
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Per-session lookups
+# --------------------------------------------------------------------------- #
+def git_common_dir(work_dir: str | Path) -> Path | None:
+    """The repository's git folder for ``work_dir`` as git reports it (the
+    main repository's for a worktree, ``.git/modules/...`` for a submodule),
+    or None outside a repository or without git."""
+    git = shutil.which("git")
+    if git is None:
+        return None
+    try:
+        result = subprocess.run(
+            [git, "rev-parse", "--git-common-dir"],
+            cwd=str(work_dir),
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_GIT_TIMEOUT,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.debug(f"git rev-parse --git-common-dir in {work_dir}: {exc}")
+        return None
+    out = result.stdout.strip()
+    if result.returncode != 0 or not out:
+        return None
+    # A relative answer is relative to the folder git ran in.
+    return resolved(Path(work_dir) / out)
+
+
+def agent_environment(python: str | None, own_prefix: str) -> tuple[Path | None, str]:
+    """The agent's Python environment when it may be written, and why or why not.
+
+    A venv or a conda environment is added; conda's base, a Python outside
+    any environment, and the environment EvoScientist runs from (``own_prefix``)
+    are not. The interpreter is not resolved: a venv's ``python`` links to
+    its base interpreter.
+    """
+    if python is None:
+        return None, "the agent's shell has no python"
+    exe = Path(python)
+    for prefix in (exe.parent.parent, exe.parent):  # bin/python, or python.exe
+        if (prefix / "pyvenv.cfg").is_file():
+            kind = "venv"
+            break
+        if (prefix / "conda-meta").is_dir():
+            kind = "conda environment"
+            break
+    else:
+        return None, f"{python} is not in a venv or a conda environment"
+    env = resolved(prefix)
+    if kind == "conda environment" and (prefix / "condabin").is_dir():
+        return None, f"{env} is conda's base environment"
+    if env == resolved(own_prefix):
+        return None, f"{env} is the environment EvoScientist runs from"
+    return env, f"{env} is the agent's {kind}"
+
+
+# --------------------------------------------------------------------------- #
+# The session's sandbox
+# --------------------------------------------------------------------------- #
+@dataclasses.dataclass
+class _Session:
+    launcher: Launcher
+    tmpdir: Path
+    git_dir: Path | None
+    agent_env: Path | None
+    writable_paths: str
+
+
+class Sandbox:
+    """One session's sandbox: its state, and the wrap of each command."""
+
+    def __init__(self, folders: SessionFolders, *, dangerous: bool) -> None:
+        self.folders = folders
+        self._dangerous = dangerous
+        self._session: _Session | None = None
+
+    def _off(self, code: Code, text: str) -> SandboxState:
+        return SandboxState(
+            launcher=None,
+            reason=Reason(code, text),
+            scope=None,
+            agent_python=None,
+            agent_python_note="",
+        )
+
+    @functools.cached_property
+    def state(self) -> SandboxState:
+        """Decided on first read: no git runs and no folder is created
+        before a command needs them."""
+        if not _opted_in():
+            return self._off(
+                Code.NOT_ENABLED,
+                f"The sandbox is not enabled yet. To try it, start EvoScientist with "
+                f"{OPT_IN}=1 (run `EvoSci server stop` first, so the background "
+                "server starts with it too).",
+            )
+        if self._dangerous:
+            return self._off(
+                Code.DANGEROUS_MODE,
+                "dangerous_mode is on, so commands run without the sandbox.",
+            )
+        launcher, reason = pick()
+        if launcher is None:
+            assert reason is not None
+            return self._off(reason.code, reason.text)
+        try:
+            tmpdir = _process_tmpdir()
+        except OSError as exc:
+            return self._off(
+                Code.TMPDIR_UNAVAILABLE,
+                f"Could not create the commands' temporary folder in {TMP_ROOT} "
+                f"({exc}). Free space in {TMP_ROOT}, then restart EvoScientist.",
+            )
+        from ..config.settings import load_config
+        from ..setup.research_env import agent_python
+
+        agent_env, note = agent_environment(agent_python(), sys.prefix)
+        self._session = _Session(
+            launcher=launcher,
+            tmpdir=tmpdir,
+            git_dir=git_common_dir(self.folders.work_dir),
+            agent_env=agent_env,
+            # config.yaml only; a change applies after a restart.
+            writable_paths=load_config().sandbox_writable_paths,
+        )
+        return SandboxState(
+            launcher=launcher.name,
+            reason=None,
+            scope=self._scope(),
+            agent_python=agent_env,
+            agent_python_note=note,
+        )
+
+    def _scope(self, extra: Sequence[str] = ()) -> WriteScope:
+        from .. import paths
+        from ..setup.research_env import env_dir
+
+        session = self._session
+        assert session is not None
+        return build_scope(
+            self.folders,
+            session.writable_paths,
+            tmpdir=session.tmpdir,
+            git_dir=session.git_dir,
+            agent_env=session.agent_env,
+            config_dir=paths.CONFIG_DIR,
+            data_dir=paths.DATA_DIR,
+            memories_dir=paths.MEMORIES_DIR,
+            research_env=env_dir(),
+            extra=extra,
+        )
+
+    def wrap(
+        self, launch: ShellLaunch, *, extra_write_paths: Sequence[str] = ()
+    ) -> ShellLaunch:
+        """The launch to run for one command.
+
+        Off: ``launch`` itself, unchanged. On: the same launch run by the
+        launcher, with ``TMPDIR`` set. Raises :class:`SandboxRefused` when
+        the command cannot be sandboxed; it must not run then.
+        """
+        if not self.state.on:
+            return launch
+        session = self._session
+        assert session is not None
+        _ready_tmpdir(session.tmpdir)
+        # Popen(shell=True) runs a string command the same way.
+        argv = (
+            list(launch.args)
+            if isinstance(launch.args, list)
+            else ["/bin/sh", "-c", launch.args]
+        )
+        wrapped = session.launcher.wrap(
+            argv, self._scope(extra_write_paths), resolved(self.folders.work_dir)
+        )
+        env = dict(os.environ if launch.env is None else launch.env)
+        env["TMPDIR"] = str(session.tmpdir)
+        return dataclasses.replace(
+            launch,
+            args=list(wrapped.argv),
+            env=env,
+            pass_fds=wrapped.pass_fds,
+            shell_pid=wrapped.shell_pid,
+        )
+
+
+@functools.lru_cache(maxsize=128)
+def _session_sandbox(
+    work_dir: Path,
+    skills_dir: Path | None,
+    media_dir: Path | None,
+    dangerous: bool,
+    autoskill: bool,
+) -> Sandbox:
+    return Sandbox(
+        SessionFolders(work_dir, skills_dir, media_dir, autoskill), dangerous=dangerous
+    )
+
+
+def for_session(
+    work_dir: str | Path,
+    skills_dir: str | Path | None,
+    media_dir: str | Path | None,
+    *,
+    dangerous: bool,
+    autoskill: bool = False,
+) -> Sandbox:
+    """The sandbox for a session's folders, one object per set of inputs, so
+    ``execute`` and ``run_in_background`` share it.
+
+    ``media_dir`` is the workspace's ``media/`` when ``work_dir`` is a run
+    folder; None means ``<work_dir>/media``. AutoSkills has none.
+    """
+    # Resolved, so the backend's resolved folder and run_in_background's
+    # configured one give the same object.
+    work = resolved(work_dir)
+    if autoskill:
+        media = None
+    else:
+        media = resolved(media_dir) if media_dir is not None else work / "media"
+    skills = resolved(skills_dir) if skills_dir is not None else None
+    return _session_sandbox(work, skills, media, dangerous, autoskill)

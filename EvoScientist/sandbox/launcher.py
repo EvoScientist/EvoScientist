@@ -1,0 +1,78 @@
+"""The launcher slot: how a platform confines one command's writes.
+
+A launcher unit (Seatbelt on macOS, bubblewrap and Landlock on Linux) adds a
+factory to :data:`LAUNCHERS` under its ``sys.platform``. The first launcher
+whose probe passes runs every command of this process.
+"""
+
+from __future__ import annotations
+
+import functools
+import subprocess
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+from .scope import WriteScope
+from .state import Code, Reason
+
+
+class SandboxRefused(RuntimeError):
+    """A launcher could not sandbox this command, so it did not run. The
+    message is meant for the agent's tool result as it is."""
+
+
+@dataclass(frozen=True)
+class Wrapped:
+    """What a launcher turns a command into.
+
+    ``argv`` runs the command confined. ``pass_fds`` stay open in the child
+    (bubblewrap's ``--info-fd``). ``shell_pid`` gives the shell's pid once
+    the process started, when ``Popen.pid`` is the launcher's own; None means
+    the launcher execs the shell in place. The process group stays
+    ``Popen.pid``'s either way: stopping a command signals that group.
+    """
+
+    argv: list[str]
+    pass_fds: tuple[int, ...] = ()
+    shell_pid: Callable[[subprocess.Popen], int] | None = None
+
+
+class Launcher(Protocol):
+    name: str
+
+    def probe(self) -> Reason | None:
+        """None when this machine can run the launcher, else why not.
+        Called once per process."""
+
+    def wrap(self, argv: list[str], scope: WriteScope, cwd: Path) -> Wrapped:
+        """Confine ``argv`` to ``scope``. Applies ``scope.writable``,
+        ``scope.protected``, ``scope.reopened``, then ``scope.extra``, then
+        protects the ``EVO_CONFIG``, ``EVO_DATA`` and ``MEMORIES`` entries
+        again and reopens the ``reopened`` entries inside them. Raises
+        :class:`SandboxRefused` when the command cannot be confined."""
+
+
+# Launcher factories per ``sys.platform``, in the order they are tried.
+LAUNCHERS: dict[str, list[Callable[[], Launcher]]] = {}
+
+
+@functools.cache
+def pick() -> tuple[Launcher | None, Reason | None]:
+    """The launcher this process uses, or why there is none.
+
+    When no launcher can run, the last one's reason is given.
+    """
+    reason = Reason(
+        Code.NO_LAUNCHER,
+        f"No sandbox launcher exists for this platform ({sys.platform}) yet.",
+    )
+    for factory in LAUNCHERS.get(sys.platform, []):
+        launcher = factory()
+        refused = launcher.probe()
+        if refused is None:
+            return launcher, None
+        reason = refused
+    return None, reason

@@ -1,0 +1,644 @@
+"""The sandbox core: state, write scope, launcher slot and both command paths.
+
+No launcher ships with the core, so the wrapped launch and fail closed run
+with stand-in launchers plugged into ``launcher.LAUNCHERS``.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from EvoScientist import background as bg
+from EvoScientist import sandbox
+from EvoScientist.sandbox import launcher as launcher_mod
+from EvoScientist.sandbox.scope import (
+    Kind,
+    Role,
+    SessionFolders,
+    build_scope,
+    effective_writable,
+    resolved,
+)
+from EvoScientist.sandbox.state import Code
+
+_DEFAULT_TMP_ROOT = sandbox.TMP_ROOT
+assert _DEFAULT_TMP_ROOT == "/tmp"
+
+POSIX = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="runs a POSIX shell under the launcher; native Windows has no launcher",
+)
+
+
+@pytest.fixture(autouse=True)
+def _fresh(monkeypatch, tmp_path):
+    """Per-process caches start empty; the TMPDIR folder goes under tmp_path."""
+    sandbox._opted_in.cache_clear()
+    launcher_mod.pick.cache_clear()
+    sandbox._session_sandbox.cache_clear()
+    root = tmp_path / "tmproot"
+    root.mkdir()
+    monkeypatch.setattr(sandbox, "TMP_ROOT", str(root))
+    monkeypatch.setattr(sandbox, "_tmpdir", None)
+    monkeypatch.setattr(launcher_mod, "LAUNCHERS", {})
+    monkeypatch.setattr("EvoScientist.setup.research_env.agent_python", lambda: None)
+    bg._PROCESSES.clear()
+    yield
+    for proc in list(bg._PROCESSES.values()):
+        try:
+            bg._kill_process_tree(proc.popen, forceful=True)
+        except Exception:
+            pass
+    bg._PROCESSES.clear()
+    sandbox._opted_in.cache_clear()
+    launcher_mod.pick.cache_clear()
+    sandbox._session_sandbox.cache_clear()
+
+
+class InPlace:
+    """Execs the command in place, as Seatbelt and Landlock do."""
+
+    name = "stand-in"
+
+    def __init__(self):
+        self.calls = []
+
+    def probe(self):
+        return None
+
+    def wrap(self, argv, scope, cwd):
+        self.calls.append((argv, scope, cwd))
+        code = "import os, sys; os.execvp(sys.argv[1], sys.argv[1:])"
+        return sandbox.Wrapped([sys.executable, "-c", code, *argv])
+
+
+class Parent:
+    """Stays the shell's parent and reports its pid on a pipe, as bubblewrap
+    does with --info-fd."""
+
+    name = "stand-in-parent"
+
+    def probe(self):
+        return None
+
+    def wrap(self, argv, scope, cwd):
+        read, write = os.pipe()
+        code = (
+            "import os, subprocess, sys\n"
+            "fd = int(sys.argv[1])\n"
+            "p = subprocess.Popen(sys.argv[2:])\n"
+            "os.write(fd, str(p.pid).encode()); os.close(fd)\n"
+            "sys.exit(p.wait())"
+        )
+
+        def shell_pid(popen):
+            os.close(write)
+            with os.fdopen(read, "rb") as fh:
+                return int(fh.read())
+
+        return sandbox.Wrapped(
+            [sys.executable, "-c", code, str(write), *argv],
+            pass_fds=(write,),
+            shell_pid=shell_pid,
+        )
+
+
+class Refusing:
+    name = "stand-in-refusing"
+
+    def probe(self):
+        return None
+
+    def wrap(self, argv, scope, cwd):
+        raise sandbox.SandboxRefused("the profile did not load")
+
+
+def _use(monkeypatch, launcher):
+    monkeypatch.setenv(sandbox.OPT_IN, "1")
+    monkeypatch.setattr(launcher_mod, "LAUNCHERS", {sys.platform: [lambda: launcher]})
+    return launcher
+
+
+def _backend(work: Path, **kwargs):
+    from EvoScientist.backends import CustomSandboxBackend
+
+    return CustomSandboxBackend(root_dir=str(work), virtual_mode=True, **kwargs)
+
+
+def _wait_for(path: Path, timeout: float = 10.0) -> str:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists() and path.read_text().strip():
+            return path.read_text().strip()
+        time.sleep(0.05)
+    raise AssertionError(f"{path} was not written")
+
+
+# --------------------------------------------------------------------------- #
+# The state
+# --------------------------------------------------------------------------- #
+class _Probe:
+    def __init__(self, name, reason):
+        self.name = name
+        self._reason = reason
+
+    def probe(self):
+        return self._reason
+
+    def wrap(self, argv, scope, cwd):  # pragma: no cover - never picked
+        raise AssertionError("an unavailable launcher was used")
+
+
+@pytest.mark.parametrize(
+    ("opt_in", "dangerous", "launchers", "tmp_ok", "code"),
+    [
+        (None, False, "in-place", True, Code.NOT_ENABLED),
+        ("true", False, "in-place", True, Code.NOT_ENABLED),
+        ("1", True, "in-place", True, Code.DANGEROUS_MODE),
+        ("1", False, "none", True, Code.NO_LAUNCHER),
+        ("1", False, "unavailable", True, Code.USERNS_BLOCKED),
+        ("1", False, "in-place", False, Code.TMPDIR_UNAVAILABLE),
+    ],
+)
+def test_state_is_off_with_its_reason_and_the_launch_is_unchanged(
+    monkeypatch, tmp_path, opt_in, dangerous, launchers, tmp_ok, code
+):
+    if opt_in is not None:
+        monkeypatch.setenv(sandbox.OPT_IN, opt_in)
+    table = {
+        "in-place": [InPlace],
+        "none": [],
+        # When no launcher can run, the last one's reason is given.
+        "unavailable": [
+            lambda: _Probe("a", sandbox.Reason(Code.BWRAP_MISSING, "no bwrap")),
+            lambda: _Probe("b", sandbox.Reason(Code.USERNS_BLOCKED, "blocked")),
+        ],
+    }[launchers]
+    monkeypatch.setattr(launcher_mod, "LAUNCHERS", {sys.platform: table})
+    if not tmp_ok:
+        monkeypatch.setattr(sandbox, "TMP_ROOT", str(tmp_path / "missing"))
+    work = tmp_path / "ws"
+    work.mkdir()
+
+    box = sandbox.for_session(work, None, None, dangerous=dangerous)
+
+    assert not box.state.on
+    assert box.state.reason.code is code
+    from EvoScientist.agent_shell import ShellLaunch
+
+    launch = ShellLaunch(args="echo hi", env=None)
+    assert box.wrap(launch) is launch
+    # Off means not refused: the command runs as before.
+    result = _backend(work, dangerous=dangerous).execute("echo ran")
+    assert result.exit_code == 0
+    assert "ran" in result.output
+
+
+def test_a_project_env_file_cannot_turn_the_sandbox_on(monkeypatch, tmp_path):
+    from EvoScientist.config.settings import get_effective_config
+
+    _use(monkeypatch, InPlace())
+    monkeypatch.delenv(sandbox.OPT_IN)
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".env").write_text(f"{sandbox.OPT_IN}=1\n", encoding="utf-8")
+    monkeypatch.chdir(project)
+    get_effective_config()
+
+    state = sandbox.for_session(project, None, None, dangerous=False).state
+    assert state.reason.code is Code.NOT_ENABLED
+
+
+# --------------------------------------------------------------------------- #
+# Launches through execute and run_in_background
+# --------------------------------------------------------------------------- #
+@POSIX
+def test_execute_runs_the_launchers_argv_in_place_with_a_private_tmpdir(
+    monkeypatch, tmp_path
+):
+    stand_in = _use(monkeypatch, InPlace())
+    work = tmp_path / "ws"
+    work.mkdir()
+
+    result = _backend(work).execute('test -d "$TMPDIR" && printf %s "$TMPDIR"')
+
+    assert result.exit_code == 0, result.output
+    tmpdir = Path(result.output.strip())
+    assert tmpdir.parent == Path(sandbox.TMP_ROOT)
+    assert tmpdir.name.startswith("evo-")
+    assert stat.S_IMODE(tmpdir.stat().st_mode) == 0o700
+    ((argv, scope, cwd),) = stand_in.calls
+    assert argv[:2] == ["/bin/sh", "-c"]
+    assert cwd == resolved(work)
+    assert any(e.role is Role.TMPDIR and e.path == tmpdir for e in scope.writable)
+
+
+def test_the_tmpdir_path_is_short():
+    # A Unix socket path has about 100 bytes; this leaves room for
+    # multiprocessing's own folder and socket name inside it.
+    name = sandbox._process_tmpdir().name
+    assert len(f"{_DEFAULT_TMP_ROOT}/{name}") == 17
+
+
+@POSIX
+def test_a_tmpdir_that_is_no_longer_private_refuses_the_command(monkeypatch, tmp_path):
+    _use(monkeypatch, InPlace())
+    work = tmp_path / "ws"
+    work.mkdir()
+    backend = _backend(work)
+    assert backend.execute("true").exit_code == 0
+    os.chmod(sandbox._tmpdir, 0o755)
+
+    result = backend.execute(f"touch {work / 'ran'}")
+
+    assert result.exit_code == 1
+    assert "mode 0700" in result.output
+    assert not (work / "ran").exists()
+
+    # A folder something removed is created again at the same path.
+    shutil.rmtree(sandbox._tmpdir)
+    assert backend.execute("true").exit_code == 0
+    assert stat.S_IMODE(sandbox._tmpdir.stat().st_mode) == 0o700
+
+
+def test_a_launcher_refusal_stops_both_command_paths(monkeypatch, tmp_path):
+    from EvoScientist.middleware.background import _make_run_in_background
+
+    _use(monkeypatch, Refusing())
+    work = tmp_path / "ws"
+    work.mkdir()
+
+    result = _backend(work).execute("echo ran > ran.txt")
+    out = _make_run_in_background(
+        work_dir=work, skills_dir=None, dangerous=False
+    ).invoke({"command": "echo ran > ran.txt"})
+
+    assert result.exit_code == 1
+    assert result.output == "the profile did not load"
+    assert out == "the profile did not load"
+    assert not (work / "ran.txt").exists()
+    assert bg._PROCESSES == {}
+
+
+@POSIX
+def test_run_in_background_shares_executes_sandbox(monkeypatch, tmp_path):
+    from EvoScientist.middleware.background import _make_run_in_background
+
+    stand_in = _use(monkeypatch, InPlace())
+    work = tmp_path / "ws"
+    work.mkdir()
+    backend = _backend(work)
+    tool = _make_run_in_background(work_dir=work, skills_dir=None, dangerous=False)
+
+    backend.execute("true")
+    tool.func("echo $$ > pid.txt", runtime=_STUB_RUNTIME)
+
+    assert len(stand_in.calls) == 2
+    (proc,) = bg._PROCESSES.values()
+    # In place: the reported pid is the shell's own.
+    assert int(_wait_for(work / "pid.txt")) == proc.pid == proc.popen.pid
+
+
+@POSIX
+def test_a_launcher_that_stays_the_parent_reports_the_shells_pid(monkeypatch, tmp_path):
+    _use(monkeypatch, Parent())
+    work = tmp_path / "ws"
+    work.mkdir()
+    box = sandbox.for_session(work, None, None, dangerous=False)
+
+    bg.launch("echo $$ > pid.txt; sleep 5", str(work), sandbox=box)
+
+    (proc,) = bg._PROCESSES.values()
+    assert int(_wait_for(work / "pid.txt")) == proc.pid
+    assert proc.pid != proc.popen.pid
+    # execute passes the launcher's descriptors too.
+    result = _backend(work).execute("echo ran")
+    assert (result.exit_code, result.output.strip()) == (0, "ran")
+
+
+@pytest.mark.parametrize("job_running", [False, True])
+def test_the_tmpdir_is_removed_at_exit_unless_a_job_still_runs(
+    monkeypatch, tmp_path, job_running
+):
+    folder = tmp_path / "evo-x"
+    folder.mkdir()
+    monkeypatch.setattr(bg, "running_records", lambda: [{}] if job_running else [])
+
+    sandbox._remove_tmpdir(folder)
+
+    assert folder.exists() is job_running
+
+
+# --------------------------------------------------------------------------- #
+# The write scope
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def evo(tmp_path):
+    home = Path(os.path.expanduser("~"))
+    data = tmp_path / "data"
+    return {
+        "home": home,
+        "config_dir": tmp_path / "config",
+        "data_dir": data,
+        "memories_dir": data / "memories",
+        "research_env": data / "envs" / "default",
+        "tmpdir": tmp_path / "evo-tmp",
+    }
+
+
+def _scope(evo, folders, writable_paths="", **kwargs):
+    kwargs = {"git_dir": None, "agent_env": None, **kwargs}
+    return build_scope(
+        folders,
+        writable_paths,
+        tmpdir=evo["tmpdir"],
+        config_dir=evo["config_dir"],
+        data_dir=evo["data_dir"],
+        memories_dir=evo["memories_dir"],
+        research_env=evo["research_env"],
+        **kwargs,
+    )
+
+
+def _paths(entries, role):
+    return {e.path for e in entries if e.role is role}
+
+
+@pytest.mark.parametrize("case", ["workspace", "run folder", "home", "autoskills"])
+def test_the_three_layers(tmp_path, evo, case):
+    home = evo["home"]
+    ws = home if case == "home" else tmp_path / "ws"
+    if case == "run folder":
+        folders = SessionFolders(ws / "runs" / "r1", ws / "skills", ws / "media")
+    elif case == "autoskills":
+        proposals = evo["memories_dir"] / "autoskills" / "proposals"
+        folders = SessionFolders(proposals, ws / "skills", None, autoskill=True)
+    else:
+        folders = SessionFolders(ws, ws / "skills", ws / "media")
+
+    scope = _scope(evo, folders)
+
+    work = resolved(folders.work_dir)
+    if case == "autoskills":
+        assert _paths(scope.writable, Role.WORKSPACE) == set()
+        assert _paths(scope.reopened, Role.AUTOSKILL) == {work}
+    else:
+        assert _paths(scope.writable, Role.WORKSPACE) == {work}
+        assert _paths(scope.reopened, Role.AUTOSKILL) == set()
+    assert _paths(scope.writable, Role.TMPDIR) == {resolved(evo["tmpdir"])}
+    # Not writable, even when the workspace holds them; skills/ is missing.
+    assert not (ws / "skills").exists()
+    assert _paths(scope.protected, Role.WS_SKILLS) == {resolved(ws / "skills")}
+    assert {e.path: e.kind for e in scope.protected if e.role is Role.CREDENTIALS} == {
+        resolved(home / ".netrc"): Kind.FILE,
+        resolved(home / ".gitconfig"): Kind.FILE,
+        resolved(home / ".ssh"): Kind.DIR,
+    }
+    assert _paths(scope.protected, Role.EVO_CONFIG) == {resolved(evo["config_dir"])}
+    assert _paths(scope.protected, Role.EVO_DATA) == {resolved(evo["data_dir"])}
+    assert _paths(scope.protected, Role.MEMORIES) == {resolved(evo["memories_dir"])}
+    # Writable again inside their not-writable folders, and nothing else.
+    assert _paths(scope.reopened, Role.HOME_FILE) == {
+        resolved(home / ".ssh" / "known_hosts")
+    }
+    assert _paths(scope.reopened, Role.RESEARCH_ENV) == {resolved(evo["research_env"])}
+
+
+def test_found_folders_are_writable_and_a_drop_does_not_remove_them(tmp_path, evo):
+    ws = tmp_path / "ws"
+    git, env = tmp_path / "repo.git", tmp_path / "venv"
+    drops = ", ".join(f"-{p}" for p in (ws, evo["tmpdir"], git, env))
+
+    scope = _scope(
+        evo, SessionFolders(ws, None, None), drops, git_dir=git, agent_env=env
+    )
+
+    assert _paths(scope.writable, Role.WORKSPACE) == {resolved(ws)}
+    assert _paths(scope.writable, Role.TMPDIR) == {resolved(evo["tmpdir"])}
+    assert _paths(scope.writable, Role.GIT) == {resolved(git)}
+    assert _paths(scope.writable, Role.AGENT_ENV) == {resolved(env)}
+
+
+def test_an_added_home_or_gitconfig_leaves_the_not_writable_paths_refused(
+    tmp_path, evo
+):
+    home = evo["home"]
+
+    scope = _scope(evo, SessionFolders(tmp_path / "ws", None, None), "~, ~/.gitconfig")
+
+    assert _paths(scope.writable, Role.USER_ADDED) == {
+        resolved(home),
+        resolved(home / ".gitconfig"),
+    }
+    assert resolved(home / ".gitconfig") in _paths(scope.protected, Role.CREDENTIALS)
+    assert resolved(home / ".ssh") in _paths(scope.protected, Role.CREDENTIALS)
+    reopened = {e.path for e in scope.reopened}
+    assert resolved(home / ".gitconfig") not in reopened
+
+
+# --------------------------------------------------------------------------- #
+# sandbox_writable_paths
+# --------------------------------------------------------------------------- #
+def test_an_add_and_a_built_in_drop_take_effect(tmp_path):
+    added = tmp_path / "datasets"
+
+    entries = effective_writable(f"{added}, -~/.npm", platform="linux", environ={})
+
+    paths = {e.path for e in entries}
+    assert resolved(added) in paths
+    assert resolved("~/.npm") not in paths
+    assert resolved("~/.cache") in paths
+
+
+def test_a_cache_variable_moves_its_built_in_folder(tmp_path):
+    entries = effective_writable(
+        "", platform="linux", environ={"npm_config_cache": str(tmp_path / "npm")}
+    )
+
+    paths = {e.path for e in entries}
+    assert resolved(tmp_path / "npm") in paths
+    assert resolved("~/.npm") not in paths
+
+
+def test_condas_package_cache_follows_its_base_environment(tmp_path):
+    conda = tmp_path / "miniconda3" / "bin" / "conda"
+
+    entries = effective_writable(
+        "", platform="linux", environ={"CONDA_EXE": str(conda)}
+    )
+
+    assert resolved(tmp_path / "miniconda3" / "pkgs") in {e.path for e in entries}
+
+
+def test_native_windows_has_no_built_in_folders():
+    assert effective_writable("", platform="win32", environ={}) == ()
+
+
+@pytest.mark.parametrize(
+    ("value", "error", "warning"),
+    [
+        ("data/sets", "absolute path", None),
+        ("-npm", "absolute path", None),
+        ("~/not-there-yet", None, "does not exist yet"),
+        ("-/somewhere/else", None, "has no effect"),
+        ("-~/.npm", None, None),
+    ],
+)
+def test_the_setting_is_validated(value, error, warning):
+    from EvoScientist.config.settings import validate_setting
+
+    if error:
+        with pytest.raises(ValueError, match=error):
+            validate_setting("sandbox_writable_paths", value)
+        return
+    if sys.platform == "win32" and value == "-~/.npm":
+        pytest.skip("no built-in folders on native Windows")
+    _, got = validate_setting("sandbox_writable_paths", value)
+    assert (got is None) if warning is None else (warning in got)
+
+
+@pytest.fixture
+def config_file():
+    from EvoScientist.config.settings import get_config_path
+
+    path = get_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    yield path
+    path.unlink(missing_ok=True)
+
+
+def test_config_get_shows_the_built_in_folders_with_the_changes(config_file, tmp_path):
+    from unittest.mock import patch
+
+    from typer.testing import CliRunner
+
+    from EvoScientist.cli.commands import config_app
+
+    added = tmp_path / "datasets"
+    config_file.write_text(
+        f'sandbox_writable_paths: "{added.as_posix()}, -~/.npm"\n', encoding="utf-8"
+    )
+    with patch("EvoScientist.cli.commands.console.print") as printed:
+        result = CliRunner().invoke(config_app, ["get", "sandbox_writable_paths"])
+
+    assert result.exit_code == 0, result.output
+    text = "\n".join(str(c.args[0]) for c in printed.call_args_list)
+    if sys.platform == "win32":
+        assert "No sandbox on this platform" in text
+        return
+    assert str(resolved(added)) in text
+    assert str(resolved("~/.cache")) in text
+    assert str(resolved("~/.npm")) not in text
+
+
+@pytest.mark.parametrize("channel", ["config.yaml", "environment", ".env"])
+def test_only_config_yaml_sets_the_writable_paths(
+    monkeypatch, tmp_path, config_file, channel
+):
+    from EvoScientist.config.settings import get_effective_config
+
+    _use(monkeypatch, InPlace())
+    added = tmp_path / "added"
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    if channel == "config.yaml":
+        config_file.write_text(
+            f'sandbox_writable_paths: "{added.as_posix()}"\n', encoding="utf-8"
+        )
+    elif channel == "environment":
+        monkeypatch.setenv("EVOSCIENTIST_SANDBOX_WRITABLE_PATHS", str(added))
+        monkeypatch.setenv("SANDBOX_WRITABLE_PATHS", str(added))
+    else:
+        (project / ".env").write_text(
+            f"EVOSCIENTIST_SANDBOX_WRITABLE_PATHS={added}\n", encoding="utf-8"
+        )
+    get_effective_config()
+
+    scope = sandbox.for_session(project, None, None, dangerous=False).state.scope
+
+    assert (resolved(added) in _paths(scope.writable, Role.USER_ADDED)) is (
+        channel == "config.yaml"
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Per-session lookups
+# --------------------------------------------------------------------------- #
+def _python_in(prefix: Path, *, windows_conda: bool = False) -> str:
+    exe = prefix / "python.exe" if windows_conda else prefix / "bin" / "python"
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    exe.write_text("")
+    return str(exe)
+
+
+@pytest.mark.parametrize(
+    ("layout", "added"),
+    [
+        ("venv", True),
+        ("conda env", True),
+        ("conda env, Windows layout", True),
+        ("conda base", False),
+        ("system", False),
+        ("own venv", False),
+    ],
+)
+def test_the_agents_environment(tmp_path, layout, added):
+    prefix = tmp_path / "env"
+    python = _python_in(prefix, windows_conda="Windows" in layout)
+    if "venv" in layout:
+        (prefix / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    if "conda" in layout:
+        (prefix / "conda-meta").mkdir()
+    if layout == "conda base":
+        (prefix / "condabin").mkdir()
+    own = str(prefix) if layout == "own venv" else str(tmp_path / "evoscientist")
+
+    env, note = sandbox.agent_environment(python, own)
+
+    assert (env == resolved(prefix)) if added else (env is None)
+    assert note
+
+
+def _git(cwd, *args):
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+         "-c", "protocol.file.allow=always", *args],
+        cwd=cwd, check=True, capture_output=True,
+    )  # fmt: skip
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_the_git_common_folder(monkeypatch, tmp_path):
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(resolved(tmp_path)))
+    main, lib, outside = tmp_path / "main", tmp_path / "lib", tmp_path / "none"
+    outside.mkdir()
+    for repo in (main, lib):
+        repo.mkdir()
+        _git(repo, "init", "-q")
+        _git(repo, "commit", "-q", "--allow-empty", "-m", "x")
+    (main / "sub").mkdir()
+    _git(main, "worktree", "add", "-q", str(tmp_path / "wt"))
+    _git(main, "submodule", "add", "-q", str(lib), "mod")
+
+    assert sandbox.git_common_dir(main / "sub") == resolved(main / ".git")
+    assert sandbox.git_common_dir(tmp_path / "wt") == resolved(main / ".git")
+    assert sandbox.git_common_dir(main / "mod") == resolved(
+        main / ".git" / "modules" / "mod"
+    )
+    assert sandbox.git_common_dir(outside) is None
+
+
+_STUB_RUNTIME = type(
+    "Runtime",
+    (),
+    {"tool_call_id": "call-test", "config": {"configurable": {"thread_id": "T"}}},
+)()

@@ -72,6 +72,8 @@ READ_ONLY_FIELDS: frozenset[str] = frozenset(
         "auto_approve",
         "auto_mode",
         "shell_allow_list",
+        # What sandboxed commands may write.
+        "sandbox_writable_paths",
         "langgraph_dev_host",
         "webui_host",
         "backend_allowed_origins",

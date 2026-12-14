@@ -550,6 +550,13 @@ class EvoScientistConfig:
     # operates on real absolute paths anywhere on disk; the privileged-command
     # blocklist (sudo/chmod/dd/...) still applies. Implies auto_approve.
     dangerous_mode: bool = False
+    # Changes to the folders sandboxed commands may write besides the
+    # workspace: comma-separated paths to add, and built-in folders to drop
+    # written with a leading "-" ("~/datasets, -~/.npm"). Paths must be
+    # absolute or start with ~; a comma always separates two paths.
+    # `EvoSci config get sandbox_writable_paths`
+    # shows the resulting list. Read from config.yaml only, after a restart.
+    sandbox_writable_paths: str = ""
 
     # Agent features
     enable_ask_user: bool = True  # Enable ask_user tool for agent-initiated questions
@@ -643,6 +650,10 @@ class EvoScientistConfig:
         if isinstance(self.backend_allowed_origins, list | tuple):
             self.backend_allowed_origins = ",".join(
                 str(s) for s in self.backend_allowed_origins
+            )
+        if isinstance(self.sandbox_writable_paths, list | tuple):
+            self.sandbox_writable_paths = ",".join(
+                str(s) for s in self.sandbox_writable_paths
             )
 
         # auto_mode and dangerous_mode both imply auto_approve regardless of
@@ -1130,6 +1141,10 @@ def validate_setting(key: str, value: Any) -> tuple[Any, str | None]:
             raise ValueError("is a file, not a folder")
         if not path.exists():
             warning = "the folder does not exist yet; it is created at start"
+    if key == "sandbox_writable_paths":
+        from ..sandbox.scope import check_writable_paths
+
+        value, warning = check_writable_paths(value)
     if key == "reasoning_effort":
         from ..llm.registry import REASONING_LEVELS
 

@@ -28,9 +28,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import psutil
+
+if TYPE_CHECKING:
+    from .sandbox import Sandbox
 
 logger = logging.getLogger(__name__)
 
@@ -241,6 +244,7 @@ def launch(
     name: str | None = None,
     *,
     origin_thread_id: str | None = None,
+    sandbox: Sandbox | None = None,
 ) -> str:
     """Launch ``command`` detached in ``cwd``; return a short ``process_id``.
 
@@ -252,6 +256,11 @@ def launch(
     The caller is responsible for validating ``command`` first.
 
     ``origin_thread_id`` records the launching CLI session so ``list_all`` can scope to it.
+
+    ``sandbox`` is the session's :class:`~EvoScientist.sandbox.Sandbox`, the
+    one its ``execute`` uses; it raises
+    :class:`~EvoScientist.sandbox.SandboxRefused` when the command cannot be
+    sandboxed, and nothing starts.
 
     The child gets the same env overrides as the ``execute`` shell
     (:func:`~EvoScientist.setup.agent_env.agent_shell_overrides`), so a
@@ -277,6 +286,8 @@ def launch(
     popen: subprocess.Popen | None = None
     try:
         launch = agent_shell.prepare(command, env)
+        if sandbox is not None:
+            launch = sandbox.wrap(launch)
         platform_options: dict[str, Any] = {}
         if launch.creationflags:
             platform_options["creationflags"] = launch.creationflags
@@ -289,9 +300,11 @@ def launch(
             stdin=subprocess.DEVNULL,
             start_new_session=True,
             env=launch.env,
+            pass_fds=launch.pass_fds,
             **platform_options,
         )
         launch.started(popen)
+        pid = launch.pid(popen)
     except BaseException:
         if popen is not None:
             # Started but not recorded: stop_process and list_processes could
@@ -310,7 +323,7 @@ def launch(
         name=name or command[:40],
         command=command,
         popen=popen,
-        pid=popen.pid,
+        pid=pid,
         log_path=log_path,
         started_at=_now_iso(),
         started_ts=time.time(),

@@ -29,6 +29,7 @@ import tempfile
 import threading
 import time
 import weakref
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -307,10 +308,14 @@ def _bash_env(env: dict[str, str] | None, info: GitInfo) -> dict[str, str]:
 class ShellLaunch:
     """How to start one agent command with :class:`subprocess.Popen`.
 
-    Pass ``args``, ``shell`` and ``env`` to ``Popen``, OR :attr:`creationflags`
-    into its flags, decode piped output with :attr:`text_options`, call
-    :meth:`started` right after ``Popen`` returns, and :meth:`cleanup` once the
+    Pass ``args``, ``shell``, ``env`` and ``pass_fds`` to ``Popen``, OR
+    :attr:`creationflags` into its flags, decode piped output with
+    :attr:`text_options`, call :meth:`started` right after ``Popen`` returns,
+    report :meth:`pid` as the command's pid, and :meth:`cleanup` once the
     process has ended.
+
+    A sandboxed launch (:mod:`EvoScientist.sandbox`) is an argv list run
+    without a shell; ``pass_fds`` and ``shell_pid`` come from its launcher.
     """
 
     args: str | list[str]
@@ -318,6 +323,8 @@ class ShellLaunch:
     script: Path | None = None
     job: int | None = None
     process: subprocess.Popen | None = None
+    pass_fds: tuple[int, ...] = ()
+    shell_pid: Callable[[subprocess.Popen], int] | None = None
 
     @property
     def bash(self) -> bool:
@@ -325,7 +332,12 @@ class ShellLaunch:
 
     @property
     def shell(self) -> bool:
-        return not self.bash
+        return not self.bash and isinstance(self.args, str)
+
+    def pid(self, process: subprocess.Popen) -> int:
+        """The shell's pid: ``process``'s own unless a launcher runs the
+        shell as its child."""
+        return self.shell_pid(process) if self.shell_pid else process.pid
 
     @property
     def creationflags(self) -> int:

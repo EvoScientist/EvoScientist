@@ -2633,6 +2633,32 @@ def config_get(key: str = typer.Argument(..., help="Configuration key to get")):
     display_value = display_config_value(key, value)
 
     console.print(f"[cyan]{key}[/cyan]: {escape(display_value)}")
+    if key == "sandbox_writable_paths":
+        _print_sandbox_writable_paths(value)
+
+
+def _print_sandbox_writable_paths(value: str) -> None:
+    """The folders sandboxed commands may write: the built-in folders with
+    the setting's changes applied, and what holds whatever it says."""
+    from ..sandbox.scope import effective_writable
+
+    entries = effective_writable(value)
+    if not entries:
+        console.print("No sandbox on this platform, so no folders apply.")
+        return
+    console.print("Writable besides the workspace, with your changes applied:")
+    for entry in entries:
+        console.print(f"  {escape(str(entry.path))}  [dim]({entry.role})[/dim]")
+    console.print(
+        "Always writable, found at launch: the workspace (or run folder), the "
+        "commands' TMPDIR, the research environment, the agent's Python "
+        "environment and the repository's git folder."
+    )
+    console.print(
+        "Never writable, even when added: ~/.ssh (apart from known_hosts), "
+        "~/.netrc, ~/.gitconfig, EvoScientist's config and data folders, "
+        "memories, and the workspace's skills/ and media/."
+    )
 
 
 @config_app.command("set")
