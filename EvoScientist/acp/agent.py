@@ -944,7 +944,7 @@ class EvoScientistAgent:
     async def _stop_thread(self, session: _Session) -> None:
         from ..backends import close_stopped_pause, stop_thread_runs
 
-        if session.phase in ("start", "ending"):
+        if session.phase in ("start", "late", "ending"):
             return  # what runs on the thread is another client's
         try:
             gateway = await self._ready_gateway()
@@ -1108,7 +1108,8 @@ class EvoScientistAgent:
         late = {i for i, name in translator.running.items() if name != "ask_user"}
         if not late:
             return
-        session.phase = "ending"
+        # Its own run is over, so a cancel now stops only the read.
+        session.phase = "late"
         try:
             async with asyncio.timeout(_LATE_RESULTS_SECONDS):
                 gateway = await self._ready_gateway()
