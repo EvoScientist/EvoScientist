@@ -724,6 +724,19 @@ def test_a_cache_variable_moves_its_built_in_folder(tmp_path):
     assert resolved("~/.npm") not in paths
 
 
+@pytest.mark.parametrize("tmpdir", ["site", "/tmp", None])
+def test_linux_adds_an_inherited_tmpdir_other_than_tmp(tmp_path, tmpdir):
+    site = tmp_path / "scratch" / "job-1"
+    environ = (
+        {} if tmpdir is None else {"TMPDIR": str(site) if tmpdir == "site" else tmpdir}
+    )
+
+    entries = effective_writable("", platform="linux", environ=environ)
+
+    temps = {e.path for e in entries if e.role is Role.USER_TEMP}
+    assert temps == ({resolved(site)} if tmpdir == "site" else set())
+
+
 @pytest.mark.parametrize("pkgs_dirs", [False, True])
 def test_condas_package_cache(tmp_path, pkgs_dirs):
     conda = tmp_path / "miniconda3" / "bin" / "conda"

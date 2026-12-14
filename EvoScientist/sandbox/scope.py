@@ -34,7 +34,8 @@ class Role(StrEnum):
     """Why a path is in the scope."""
 
     WORKSPACE = "workspace"
-    TMPDIR = "tmpdir"
+    TMPDIR = "tmpdir"  # the commands' private TMPDIR folder
+    USER_TEMP = "user_temp"  # the per-user temp folder the system gives
     CACHE = "cache"
     RESEARCH_ENV = "research_env"
     AGENT_ENV = "agent_env"
@@ -121,6 +122,9 @@ _HOME_ENTRIES = (
 )
 _BUILTINS: dict[str, tuple[_Row, ...]] = {
     "linux": (
+        # The inherited TMPDIR, as clusters give each job; /tmp itself is
+        # never added.
+        _Row("TMPDIR", None, Role.USER_TEMP),
         _Row("XDG_CACHE_HOME", "~/.cache", Role.CACHE),
         *_TOOL_CACHES,
         *_HOME_ENTRIES,
@@ -163,7 +167,10 @@ def builtin_writable(
             continue
         if row.expand:
             raw = [_expand_vars(p, environ) for p in raw]
-        entries.extend(Entry(resolved(p.strip()), row.kind, row.role) for p in raw)
+        paths = [resolved(p.strip()) for p in raw]
+        if row.role is Role.USER_TEMP:
+            paths = [p for p in paths if p != resolved("/tmp")]
+        entries.extend(Entry(p, row.kind, row.role) for p in paths)
     if key == "darwin":
         entries.extend(_darwin_user_dirs())
     # conda's own package cache sits in its base environment.
@@ -186,13 +193,16 @@ def _expand_vars(value: str, environ: Mapping[str, str]) -> str:
 def _darwin_user_dirs() -> list[Entry]:
     """macOS's per-user temp and cache folders under ``/private/var/folders``."""
     entries = []
-    for name in ("CS_DARWIN_USER_TEMP_DIR", "CS_DARWIN_USER_CACHE_DIR"):
+    for name, role in (
+        ("CS_DARWIN_USER_TEMP_DIR", Role.USER_TEMP),
+        ("CS_DARWIN_USER_CACHE_DIR", Role.CACHE),
+    ):
         try:
             value = os.confstr(name)
         except (ValueError, OSError):
             continue
         if value:
-            entries.append(Entry(resolved(value), Kind.DIR, Role.CACHE))
+            entries.append(Entry(resolved(value), Kind.DIR, role))
     return entries
 
 
