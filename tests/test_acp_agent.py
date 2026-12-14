@@ -1886,9 +1886,9 @@ async def test_subagent_approval_is_asked_in_its_child_session(
     ]
 
 
-@pytest.mark.parametrize("cancelled", [True, False])
+@pytest.mark.parametrize("stop", ["session/cancel", "connection", None])
 async def test_a_turn_waiting_for_late_results_ends_and_stops_no_run(
-    monkeypatch, tmp_path, config, cancelled
+    monkeypatch, tmp_path, config, stop
 ):
     """Its own run is over: what runs on the thread now is another client's."""
     reading = asyncio.Event()
@@ -1898,18 +1898,22 @@ async def test_a_turn_waiting_for_late_results_ends_and_stops_no_run(
             reading.set()
             await asyncio.Event().wait()
 
-    if not cancelled:
+    if stop is None:
         monkeypatch.setattr("EvoScientist.acp.agent._LATE_RESULTS_SECONDS", 0.01)
     gateway = Gateway(stream=scripted_stream([[_TASK, DONE]]))
     agent, sid = await _session(monkeypatch, tmp_path, config, gateway, FakeEditor())
     turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
     await asyncio.wait_for(reading.wait(), 5)
 
-    if cancelled:
+    if stop == "session/cancel":
+        await agent.cancel(session_id=sid)
+    elif stop == "connection":
         turn.cancel()
-    await asyncio.wait_for(asyncio.gather(turn, return_exceptions=True), 5)
+    (ended,) = await asyncio.wait_for(asyncio.gather(turn, return_exceptions=True), 5)
 
     assert gateway.cancelled == []
+    if stop == "session/cancel":
+        assert ended.stop_reason == "cancelled"
 
 
 async def test_rejected_subagent_call_ends_in_its_child_session(
