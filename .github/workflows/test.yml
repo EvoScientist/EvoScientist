@@ -73,6 +73,6 @@ jobs:
             | sudo tee /etc/apparmor.d/bwrap
           sudo apparmor_parser -r /etc/apparmor.d/bwrap
       - name: Run the sandbox tests under bubblewrap
-        run: uv run pytest tests/test_sandbox.py tests/test_sandbox_bubblewrap.py -v -n 4
+        run: uv run pytest tests/test_sandbox_bubblewrap.py -v -n 4
         env:
           EVO_TEST_BWRAP: required

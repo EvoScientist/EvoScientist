@@ -234,6 +234,35 @@ def test_missing_paths_are_made_before_the_launch(tmp_path, home, workspace_is_h
 
 
 @POSIX
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root writes any folder"
+)
+@pytest.mark.parametrize("kind", ["writable", "not writable"])
+def test_a_path_that_cannot_be_made(tmp_path, home, kind):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    locked = home / "locked"
+    locked.mkdir()
+    scope = scope_of(
+        evo_folders(tmp_path), SessionFolders(ws, ws / "skills", None), "~/locked/new"
+    )
+    target = ws if kind == "not writable" else locked
+    target.chmod(0o500)
+    try:
+        if kind == "writable":
+            # Left out for this command, which still runs.
+            wrapped = bw.Bubblewrap().wrap(["true"], scope, ws)
+            wrapped.release()
+            os.close(wrapped.pass_fds[0])
+            assert not (locked / "new").exists()
+        else:
+            with pytest.raises(sandbox.SandboxRefused, match="could not be created"):
+                bw.Bubblewrap().wrap(["true"], scope, ws)
+    finally:
+        target.chmod(0o700)
+
+
+@POSIX
 @pytest.mark.parametrize(
     ("layout", "refused"),
     [
@@ -293,10 +322,10 @@ def test_the_state_says_why_bubblewrap_cannot_run(
 ):
     bwrap = _fake_bwrap(tmp_path, f"exit {0 if code is None else 1}")
     sysctl = tmp_path / "apparmor_restrict_unprivileged_userns"
-    # A container on a restricted host reads the host's sysctl too.
-    sysctl.write_text(
-        "1\n" if machine in ("a container", "AppArmor's restriction") else "0\n"
-    )
+    # A container on a restricted host reads the host's sysctl too. Elsewhere
+    # it is missing, as on WSL2.
+    if machine in ("a container", "AppArmor's restriction"):
+        sysctl.write_text("1\n")
     marker = tmp_path / ".dockerenv"
     if machine == "a container":
         marker.write_text("")
@@ -572,6 +601,10 @@ def test_stop_process_and_the_timeout_stop_the_command_and_its_children(work):
 
 
 def test_devices_privileges_and_sockets(monkeypatch, tmp_path, work):
+    sudo_outside = (
+        shutil.which("sudo") is not None
+        and subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+    )
     outside = tmp_path / "outside"
     outside.mkdir()
     # Relative, so the socket path stays short.
@@ -603,7 +636,11 @@ def test_devices_privileges_and_sockets(monkeypatch, tmp_path, work):
     assert "BLOCK" not in result.output
     assert "MISSING" not in result.output
     assert "CONNECTED" in result.output
-    assert "SUDO WORKS" not in result.output
+    # Only meaningful where sudo works without a password outside, as on CI.
+    if sudo_outside:
+        assert "SUDO WORKS" not in result.output
+    elif os.environ.get("EVO_TEST_BWRAP") == "required":
+        pytest.fail("sudo -n true fails outside the sandbox: nothing to compare")
 
 
 def test_a_setup_that_fails_refuses_the_command(monkeypatch, work):
