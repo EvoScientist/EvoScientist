@@ -140,6 +140,44 @@ async def test_the_reason_has_no_credentials(monkeypatch, error, reason):
     assert statuses["s"] == {"status": "failed", "error": reason or str(error)}
 
 
+@pytest.mark.parametrize("transport", ["streamable_http", "sse"])
+async def test_a_remote_server_started_later_still_connects(monkeypatch, transport):
+    """The user may start an HTTP or SSE server after opening the session."""
+    from langchain_mcp_adapters import sessions
+
+    real_create_session, real_sleep = sessions.create_session, asyncio.sleep
+    attempts = 0
+
+    def create_session(connection):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= session_sets._RECONNECTS + 2:
+            raise httpx.ConnectError("All connection attempts failed")
+        # Up now: the counter stands in for the remote server.
+        return real_create_session(
+            {"transport": "stdio", "command": sys.executable, "args": [_SERVER]}
+        )
+
+    async def no_backoff(delay, *args, **kwargs):
+        # Only the retry's backoff (2 s to 60 s); other waits stay as they are.
+        backoff = 2 <= delay <= 60
+        return await real_sleep(0 if backoff else delay, *args, **kwargs)
+
+    monkeypatch.setattr(sessions, "create_session", create_session)
+    monkeypatch.setattr(asyncio, "sleep", no_backoff)
+    monkeypatch.setattr(session_sets, "LEASE_SECONDS", 600)  # kept meanwhile
+    server = {"name": "web", "transport": transport, "url": "http://x/mcp"}
+
+    statuses = await session_sets.attach("t-1", [server], None)
+    async with asyncio.timeout(20):
+        while not session_sets.tools_for("t-1"):
+            await real_sleep(0.01)
+
+    assert statuses["web"]["status"] == "failed"
+    assert attempts > session_sets._RECONNECTS + 1
+    assert session_sets.renew("t-1")["web"]["status"] == "connected"
+
+
 async def test_a_node_server_without_node_says_how_to_install_it(monkeypatch, tmp_path):
     monkeypatch.setattr("EvoScientist.paths.SERVER_PROCESS", True)  # no download
     monkeypatch.setenv("PATH", str(tmp_path))

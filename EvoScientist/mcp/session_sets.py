@@ -138,13 +138,21 @@ class _Server:
             except Exception as exc:
                 self.error = _reason(exc)
                 failures += 1
-                logger.warning("Editor MCP server %r: %s", self.name, self.error)
+                logger.log(
+                    logging.DEBUG if failures > _RECONNECTS + 1 else logging.WARNING,
+                    "Editor MCP server %r: %s",
+                    self.name,
+                    self.error,
+                )
                 self.ready.set()
                 left.set()
                 if failures > _RECONNECTS:
                     self.tools = []
-                    return
-                await asyncio.sleep(2.0**failures)
+                    # A command that does not start needs a new session; a
+                    # remote server may be started later.
+                    if self.connection["transport"] == "stdio":
+                        return
+                await asyncio.sleep(min(2.0**failures, 60.0))
 
     def _take_name(self, tool: Any) -> bool:
         """Name *tool* for the model, unless another tool has that name."""
