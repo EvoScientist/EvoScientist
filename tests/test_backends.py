@@ -2015,6 +2015,42 @@ class TestSandboxCommandChecks:
             f"cat {ws}/skills/my\\ x.md", ws, skills_dir=skills
         ) == (f"cat {expected}/skills/my\\ x.md", None)
 
+    @pytest.mark.parametrize(
+        ("command", "in_cmd", "in_bash"),
+        [
+            ("rd /s /q skills", "rd /s /q skills", "rd ./s ./q skills"),
+            ("@RD /S/Q out", "@RD /S/Q out", "@RD ./S/Q out"),
+            (
+                "if exist b rd /s /q b",
+                "if exist b rd /s /q b",
+                "if exist b rd ./s ./q b",
+            ),
+            ("dir /a:d /o:-d /?", "dir /a:d /o:-d /?", "dir ./a:d ./o:-d ./?"),
+            ("cd x && rd /s y", "cd x && rd /s y", "cd x && rd C:/W/s y"),
+            (
+                "dir /b /tmp/a /data/raw",
+                "dir /b ./tmp/a ./data/raw",
+                "dir ./b ./tmp/a ./data/raw",
+            ),
+            # Words of other commands still map under cmd.exe.
+            ("cat /x && del /q y", "cat ./x && del /q y", "cat ./x && del ./q y"),
+        ],
+    )
+    @pytest.mark.parametrize("bash", [False, True])
+    def test_cmd_switches_are_not_mapped_as_paths(
+        self, monkeypatch, bash, command, in_cmd, in_bash
+    ):
+        # As `./s`, cmd.exe reads `.` plus `/s`: `rd ./s ./q y` empties the
+        # folder, and after a cd `rd C:\W/s` the workspace (#836).
+        from EvoScientist import agent_shell
+
+        monkeypatch.setattr(backends, "_is_windows", lambda: True)
+        monkeypatch.setattr(
+            agent_shell, "agent_bash", lambda: object() if bash else None
+        )
+        expected = in_bash if bash else in_cmd
+        assert prepare_sandbox_command(command, r"C:\W") == (expected, None)
+
     def test_protected_folders_inside_the_workspace_keep_their_host_path(
         self, tmp_workspace
     ):

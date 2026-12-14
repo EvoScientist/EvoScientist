@@ -1528,13 +1528,18 @@ def _is_home_word(raw: str) -> bool:
     return raw.startswith("~") or bool(_HOME_VARIABLE_RE.match(raw.lstrip('"')))
 
 
-def _bare_cd_goes_home() -> bool:
-    """A bare ``cd`` goes home, except in cmd.exe, where it prints the folder."""
+def _runs_in_cmd() -> bool:
+    """Whether the agent's commands run in cmd.exe (Windows without Git Bash)."""
     if not _is_windows():
-        return True
+        return False
     from . import agent_shell
 
-    return agent_shell.uses_bash()
+    return not agent_shell.uses_bash()
+
+
+def _bare_cd_goes_home() -> bool:
+    """A bare ``cd`` goes home, except in cmd.exe, where it prints the folder."""
+    return not _runs_in_cmd()
 
 
 def _folder_target(
@@ -2516,6 +2521,15 @@ def _is_system_path(path: str) -> bool:
 
 _DRIVE_PATH_RE = re.compile(r"[A-Za-z]:([\\/]|$)")
 
+# cmd.exe switches, alone or run together: /s, /s/q, /-y, /?, /ad, /a:d, /o:-d.
+# Names of one or two characters, so a path like /data/raw still maps.
+_CMD_SWITCHES_RE = re.compile(r"(?:/-?[A-Za-z0-9?]{1,2}(?::[^/\s]*)?)+")
+# cmd.exe commands whose switches are left as written. Mapped to `./s`, cmd
+# reads `.` plus `/s`, so `rd ./s ./q x` empties the current folder (#836).
+_CMD_SWITCH_COMMANDS = frozenset(
+    {"rd", "rmdir", "del", "erase", "dir", "copy", "move", "xcopy", "cmd"}
+)
+
 
 def _windows_workspace_rest(word: str, workspace_root: str | None) -> str | None:
     """The ``/...`` rest of a word that starts with the workspace root, written
@@ -2646,6 +2660,18 @@ def _convert_command_paths(
         "media_dirs": media_dirs,
     }
     scripts = shell_syntax.shell_script_words(words.tokens)
+    switch_words: set[int] = set()
+    if _runs_in_cmd():
+        # From one of these commands to the next operator, wherever it sits:
+        # `if exist x rd /s /q x`, `@rd`, `call rd`, `cmd /c rd`.
+        in_switch_command = False
+        for token in words.tokens:
+            if token["type"] != "word":
+                in_switch_command = False
+            elif str(token["value"]).lstrip("@").lower() in _CMD_SWITCH_COMMANDS:
+                in_switch_command = True
+            elif in_switch_command:
+                switch_words.add(int(token["start"]))
     # A variable can be read after a cd or in another folder, so its value names
     # the workspace path, unless that path needs quoting ($VAR would split).
     anchor_values = (
@@ -2751,6 +2777,8 @@ def _convert_command_paths(
                         rewritten += "/"
                     replacement = prefix + rewritten + path_word[head.end() :]
                     uses_tmp = uses_tmp or tmp
+        elif start in switch_words and _CMD_SWITCHES_RE.fullmatch(raw):
+            continue
         elif (
             raw.startswith("/")
             or _windows_workspace_rest(raw, workspace_root) is not None
