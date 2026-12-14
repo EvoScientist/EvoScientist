@@ -281,8 +281,11 @@ def _refuse_replaceable_links(protected: Sequence[Entry], mounts: list[Path]) ->
 def _create_missing(scope: WriteScope, mounts: list[Path]) -> None:
     """Create what a mount needs before the launch; nothing is removed after.
 
-    A missing writable folder is created, or left out when it cannot be. A
-    missing not-writable path inside a writable folder is created empty and
+    A missing writable folder is created, or left out when it cannot be; a
+    missing ``sandbox_writable_paths`` entry cannot be told from a file, so it
+    is created as a folder too. A missing writable file (``known_hosts``) is
+    not created. A missing not-writable path inside a writable folder is
+    created empty and
     bound read-only, so the command cannot create it; removing it later is
     not safe while another sandboxed command may still run.
     """

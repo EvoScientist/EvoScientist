@@ -1,7 +1,8 @@
 """The Linux launcher (bubblewrap).
 
-The arguments, the paths made before a launch and the availability reasons
-run with a stand-in ``bwrap``. The tests that start the real one run where
+The arguments and the paths made before a launch are checked without
+starting bubblewrap, and the availability reasons and the refusals with a
+stand-in ``bwrap`` script. The tests that start the real one run where
 bubblewrap can start; the ``sandbox-linux`` CI job sets
 ``EVO_TEST_BWRAP=required`` so that they fail there instead of skipping.
 """
