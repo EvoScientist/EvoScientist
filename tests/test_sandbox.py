@@ -595,8 +595,11 @@ def test_the_setting_is_validated(value, error, warning):
         with pytest.raises(ValueError, match=error):
             validate_setting("sandbox_writable_paths", value)
         return
-    if sys.platform == "win32" and value == "-~/.npm":
-        pytest.skip("no built-in folders on native Windows")
+    if sys.platform == "win32":
+        if value == "-~/.npm":
+            pytest.skip("no built-in folders on native Windows")
+        # From Python 3.13, "/x" is not absolute on Windows.
+        value = value.replace("-/", "-C:/")
     _, got = validate_setting("sandbox_writable_paths", value)
     assert (got is None) if warning is None else (warning in got)
 
@@ -611,13 +614,19 @@ def config_file():
     path.unlink(missing_ok=True)
 
 
-def test_config_get_shows_the_built_in_folders_with_the_changes(config_file, tmp_path):
+@pytest.mark.parametrize("platform", [sys.platform, "win32"])
+def test_config_get_shows_the_built_in_folders_with_the_changes(
+    monkeypatch, config_file, tmp_path, platform
+):
+    from types import SimpleNamespace
     from unittest.mock import patch
 
     from typer.testing import CliRunner
 
     from EvoScientist.cli.commands import config_app
+    from EvoScientist.sandbox import scope
 
+    monkeypatch.setattr(scope, "sys", SimpleNamespace(platform=platform))
     added = tmp_path / "datasets"
     config_file.write_text(
         f'sandbox_writable_paths: "{added.as_posix()}, -~/.npm"\n', encoding="utf-8"
@@ -627,8 +636,10 @@ def test_config_get_shows_the_built_in_folders_with_the_changes(config_file, tmp
 
     assert result.exit_code == 0, result.output
     text = "\n".join(str(c.args[0]) for c in printed.call_args_list)
-    if sys.platform == "win32":
+    if platform == "win32":
+        # An add does not make a sandbox: nothing is listed.
         assert "No sandbox on this platform" in text
+        assert "Writable besides the workspace" not in text
         return
     assert str(resolved(added)) in text
     assert str(resolved("~/.cache")) in text

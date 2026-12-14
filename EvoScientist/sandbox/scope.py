@@ -131,13 +131,13 @@ def _platform_key(platform: str) -> str | None:
 
 
 def builtin_writable(
-    platform: str = sys.platform, environ: Mapping[str, str] | None = None
+    platform: str | None = None, environ: Mapping[str, str] | None = None
 ) -> tuple[Entry, ...]:
     """The built-in writable folders on ``platform``, each moved by its
     variable when that is set. Empty on native Windows, which has no sandbox.
     """
     environ = os.environ if environ is None else environ
-    key = _platform_key(platform)
+    key = _platform_key(platform or sys.platform)
     if key is None:
         return ()
     entries: list[Entry] = []
@@ -236,7 +236,7 @@ def check_writable_paths(value: str) -> tuple[str, str | None]:
 
 def effective_writable(
     value: str,
-    platform: str = sys.platform,
+    platform: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> tuple[Entry, ...]:
     """The built-in folders minus the setting's drops, plus its adds."""

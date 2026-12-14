@@ -2640,12 +2640,12 @@ def config_get(key: str = typer.Argument(..., help="Configuration key to get")):
 def _print_sandbox_writable_paths(value: str) -> None:
     """The folders sandboxed commands may write: the built-in folders with
     the setting's changes applied, and what holds whatever it says."""
-    from ..sandbox.scope import effective_writable
+    from ..sandbox.scope import builtin_writable, effective_writable
 
-    entries = effective_writable(value)
-    if not entries:
+    if not builtin_writable():
         console.print("No sandbox on this platform, so no folders apply.")
         return
+    entries = effective_writable(value)
     console.print("Writable besides the workspace, with your changes applied:")
     for entry in entries:
         console.print(f"  {escape(str(entry.path))}  [dim]({entry.role})[/dim]")
