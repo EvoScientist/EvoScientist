@@ -994,13 +994,13 @@ class TestStdioErrlogSafetyPatch:
 
 # ---- stdio kill-on-cancel patch ----
 
-# Answers tools/list after a delay, then keeps running after its stdin closes,
-# so the SDK's 2s "wait for exit" never ends on its own.
+# Answers tools/list, then keeps running after its stdin closes, so the SDK's
+# 2s "wait for exit" never ends on its own.
 _STUBBORN_STDIO_SERVER = textwrap.dedent(
     """
     import json, os, sys, time
 
-    delay, pidfile = float(sys.argv[1]), sys.argv[2]
+    pidfile = sys.argv[1]
     with open(pidfile, "w") as f:
         f.write(str(os.getpid()))
 
@@ -1017,7 +1017,6 @@ _STUBBORN_STDIO_SERVER = textwrap.dedent(
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "stubborn", "version": "0"}}})
         elif method == "tools/list":
-            time.sleep(delay)
             send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
                 {"name": "ping", "inputSchema": {"type": "object"}}]}})
         elif mid is not None:
@@ -1174,7 +1173,7 @@ class TestStdioKillOnCancelPatch:
             "stubborn": {
                 "transport": "stdio",
                 "command": sys.executable,
-                "args": [str(script), "0", str(pidfile)],
+                "args": [str(script), str(pidfile)],
             }
         }
         limit = 60.0
@@ -1192,8 +1191,9 @@ class TestStdioKillOnCancelPatch:
         monkeypatch.setattr("mcp.client.stdio.PROCESS_TERMINATION_TIMEOUT", limit)
         load = asyncio.create_task(mcp_client._load_tools(config, timeout=limit))
         closed = tmp_path / "server.pid.stdin-closed"
-        while not closed.exists() and not load.done():
-            await asyncio.sleep(0.01)
+        async with asyncio.timeout(30):
+            while not closed.exists() and not load.done():
+                await asyncio.sleep(0.01)
         (deadline,) = deadlines
         deadline.reschedule(asyncio.get_running_loop().time())
 
@@ -1228,7 +1228,7 @@ class TestStdioKillOnCancelPatch:
             "stubborn": {
                 "transport": "stdio",
                 "command": sys.executable,
-                "args": [str(script), "0", str(pidfile)],
+                "args": [str(script), str(pidfile)],
             }
         }
         caplog.set_level(logging.WARNING)

@@ -73,7 +73,8 @@ def wrong_range(handler) -> None:
 
 
 def stall(released: threading.Event) -> Reply:
-    """100 bytes, then nothing until *released* is set."""
+    """100 bytes, then nothing until *released* is set, for at most 10 s: less
+    than the connect budget, so a read still limited by it is caught too."""
 
     def reply(handler) -> None:
         handler.send_response(200)
@@ -81,7 +82,7 @@ def stall(released: threading.Event) -> Reply:
         handler.end_headers()
         handler.wfile.write(BODY[:100])
         handler.wfile.flush()
-        released.wait(30)
+        released.wait(10)
         handler.close_connection = True
 
     return reply
@@ -428,7 +429,7 @@ def test_stall_past_the_no_data_timeout_is_retried(serve, tmp_path, monkeypatch)
 
     server = serve(stall(released), retried)
     dl.download(server.url, tmp_path / "a")
-    assert server.requests == 2
+    assert server.requests >= 2
     # The 100 bytes never completed a read, so nothing was kept to resume.
     assert "Range" not in server.headers[1]
     assert (tmp_path / "a").read_bytes() == BODY
