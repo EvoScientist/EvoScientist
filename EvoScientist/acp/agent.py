@@ -38,6 +38,7 @@ from acp.schema import (
     DeleteSessionResponse,
     Implementation,
     ListSessionsResponse,
+    McpCapabilities,
     PermissionOption,
     PromptCapabilities,
     ResumeSessionResponse,
@@ -88,16 +89,14 @@ _CLOSE_WAIT_SECONDS = 10.0
 _BUSY_WAIT_SECONDS = 5.0
 # How long the end of a turn waits for the results its stream did not carry.
 _LATE_RESULTS_SECONDS = 10.0
+# How long a prompt waits for the editor's MCP servers before it says so.
+_MCP_QUIET_SECONDS = 2.0
 
 _AUTH_METHOD = "evoscientist-onboard"
 _ALLOW = "allow"
 _ALLOW_SESSION = "allow-session"
 _REJECT = "reject"
 
-_MCP_GAP = (
-    "EvoScientist does not connect the editor's MCP servers yet; this session "
-    "uses the MCP servers in EvoScientist's own mcp.yaml."
-)
 _ASK_LATER = (
     "Ask applies from your next prompt: this turn started in Auto-approve and "
     "keeps running without asking. Stop it to be asked now."
@@ -136,6 +135,8 @@ class _Session:
     translator: Translator | None = None
     # The turn's sub-agents as child sessions, when the editor shows them.
     children: ChildSessions | None = None
+    # The editor's MCP servers, attached on the server.
+    mcp: Any = None
     # ``session/close`` has started: no new turn may begin.
     closing: bool = False
 
@@ -383,6 +384,7 @@ class EvoScientistAgent:
             agent_capabilities=AgentCapabilities(
                 load_session=True,
                 prompt_capabilities=PromptCapabilities(embedded_context=True),
+                mcp_capabilities=McpCapabilities(http=True, sse=True),
                 session_capabilities=SessionCapabilities(
                     list=SessionListCapabilities(),
                     resume=SessionResumeCapabilities(),
@@ -438,9 +440,20 @@ class EvoScientistAgent:
             mode=initial_mode(config),
             model=(config.model, config.provider),
             models=await model_entries(config),
-            notices=[_MCP_GAP] * bool(mcp_servers)
-            + [self._drift_notice] * bool(self._drift_notice),
+            notices=[self._drift_notice] * bool(self._drift_notice),
         )
+        if mcp_servers:
+            from .mcp import SessionMCP, editor_servers
+
+            session.mcp = SessionMCP(
+                session_id,
+                editor_servers(mcp_servers),
+                str(dirs.work_dir),
+            )
+        previous = self._sessions.get(session_id)
+        if previous is not None and previous.mcp is not None:
+            # Reopened: the new session attaches its servers again.
+            previous.mcp.stop()
         self._sessions[session_id] = session
         return session
 
@@ -721,6 +734,8 @@ class EvoScientistAgent:
                 session.closing = False
                 raise
         self._sessions.pop(session_id, None)
+        if session is not None and session.mcp is not None:
+            await session.mcp.close()
         return CloseSessionResponse()
 
     async def delete_session(
@@ -941,6 +956,7 @@ class EvoScientistAgent:
         model, provider = session.model
         await self._ensure_server(session.dirs.workspace.root)
         sid = session.session_id
+        await self._wait_for_mcp(session)
         await self._send_notices(session)
         _turn_notices.set(session.notices)
         # A resume carries the mode of the run that paused.
@@ -1039,6 +1055,8 @@ class EvoScientistAgent:
                 return "end_turn"
             # It may have been stopped while the editor asked.
             await self._ensure_server(session.dirs.workspace.root)
+            # Its notices go out with the resumed run's first event.
+            await self._wait_for_mcp(session)
             if (children := session.children) is not None:
                 # Resumed runs can wait for a sibling before they report it.
                 for interrupt_id in answers:
@@ -1046,6 +1064,24 @@ class EvoScientistAgent:
                     if child:
                         await self._send(*children.state(child, {"state": "running"}))
             run_input = build_combined_resume(answers)
+
+    async def _wait_for_mcp(self, session: _Session) -> None:
+        """Let the editor's MCP servers attach before a run starts, and note the
+        ones that are not connected."""
+        if session.mcp is None:
+            return
+        ready = asyncio.ensure_future(session.mcp.ready())
+        if not (await asyncio.wait({ready}, timeout=_MCP_QUIET_SECONDS))[0]:
+            await self._send(
+                session.session_id,
+                agent_message("\n\n_Connecting the editor's MCP servers…_\n\n"),
+            )
+        await ready
+        if failures := session.mcp.new_failures():
+            session.notices.append(
+                "These MCP servers are not connected, so their tools are missing "
+                "for now: " + "; ".join(failures)
+            )
 
     async def _show(
         self, session: _Session, translator: Translator, event: Mapping[str, Any]

@@ -8,7 +8,7 @@ import os
 import sys
 from dataclasses import replace
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import AsyncMock
 from urllib.parse import quote
 
@@ -138,7 +138,7 @@ async def _session(
 ):
     monkeypatch.setattr(
         "EvoScientist.langgraph_dev.manager.serve_project",
-        lambda _config, _folder: SimpleNamespace(served=True, error=None, drift=False),
+        lambda _config, _folder: ServerResult(served=True),
     )
     monkeypatch.setattr(
         "EvoScientist.langgraph_dev.manager.ask",
@@ -716,8 +716,15 @@ async def test_cancel_before_the_run_leaves_the_thread_alone(
     """What runs on the thread then was started by another client."""
     gateway = FakeGraphGateway()
     editor = FakeEditor()
-    agent, sid = await _session(
-        monkeypatch, tmp_path, config, gateway, editor, mcp_servers=[object()]
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+    # The server stopped and starts again out of date: the turn says so
+    # before its run starts.
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.ask", lambda _url: "refused"
+    )
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.serve_project",
+        lambda _config, _folder: ServerResult(served=True, drift=True),
     )
     sending = asyncio.Event()
 
@@ -885,7 +892,7 @@ async def test_model_option_lists_only_providers_that_can_run(
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-env")
     monkeypatch.setattr(
         "EvoScientist.langgraph_dev.manager.serve_project",
-        lambda _config, _folder: SimpleNamespace(served=True, error=None, drift=False),
+        lambda _config, _folder: ServerResult(served=True),
     )
     monkeypatch.setattr(
         "EvoScientist.gateway.runtime.create_runtime_gateways",
@@ -980,7 +987,7 @@ async def test_prompt_starts_a_server_that_stopped(monkeypatch, tmp_path, config
     def serve_project(_config, folder):
         served.append(folder)
         monkeypatch.setattr(sdk, lambda: "http://new")
-        return SimpleNamespace(served=True, error=None, drift=False)
+        return ServerResult(served=True)
 
     monkeypatch.setattr(
         "EvoScientist.langgraph_dev.manager.serve_project", serve_project
@@ -1087,7 +1094,7 @@ _DRIFT = "still runs older settings"
 async def _agent(monkeypatch, config, gateway, editor) -> EvoScientistAgent:
     monkeypatch.setattr(
         "EvoScientist.langgraph_dev.manager.serve_project",
-        lambda _config, _folder: SimpleNamespace(served=True, error=None, drift=False),
+        lambda _config, _folder: ServerResult(served=True),
     )
     monkeypatch.setattr("EvoScientist.langgraph_dev.manager.ask", lambda _url: "own")
     monkeypatch.setattr(
@@ -1362,9 +1369,7 @@ async def test_list_registers_a_registered_folder_again(
     def serve(_config, root):
         if root is not None and served:
             threads.append("t-tui")
-        return SimpleNamespace(
-            served=root is None or served, error="refused", drift=False
-        )
+        return ServerResult(served=root is None or served, error="refused")
 
     async def search(**_kw):
         metadata = {"workspace_dir": folder.key}
@@ -1404,8 +1409,7 @@ async def test_past_sessions_start_a_stopped_server_again(
     monkeypatch.setattr(
         "EvoScientist.langgraph_dev.manager.serve_project",
         lambda started_with, folder: (
-            starts.append((started_with, folder))
-            or SimpleNamespace(served=True, error=None, drift=False)
+            starts.append((started_with, folder)) or ServerResult(served=True)
         ),
     )
     monkeypatch.setattr(
@@ -2248,6 +2252,158 @@ async def test_requests_naming_a_child_session_are_refused(
     assert (await asyncio.wait_for(turn, 5)).stop_reason == "end_turn"
 
 
+# --- the editor's MCP servers -------------------------------------------------
+
+
+class _FakeMCP:
+    made: ClassVar[list[_FakeMCP]] = []
+
+    def __init__(self, thread_id, servers, cwd):
+        self.thread_id, self.servers, self.cwd = thread_id, servers, cwd
+        self.failed = ["bad: boom"]
+        self.connected = asyncio.Event()
+        self.connected.set()
+        self.ended: list[str] = []
+        _FakeMCP.made.append(self)
+
+    async def ready(self):
+        await self.connected.wait()
+
+    def new_failures(self):
+        failed, self.failed = self.failed, []
+        return failed
+
+    def stop(self):
+        self.ended.append("stop")
+
+    async def close(self):
+        self.ended.append("close")
+
+
+async def test_editor_mcp_servers_attach_report_failures_once_and_close(
+    monkeypatch, tmp_path, config
+):
+    from acp.schema import EnvVariable, McpServerStdio
+
+    monkeypatch.setattr("EvoScientist.acp.mcp.SessionMCP", _FakeMCP)
+    _FakeMCP.made = []
+    gateway = FakeGraphGateway(stream=scripted_stream([[DONE], [DONE]]))
+    editor = FakeEditor()
+    server = McpServerStdio(
+        name="good",
+        command="node",
+        args=["s.js"],
+        env=[EnvVariable(name="K", value="v")],
+    )
+    agent, sid = await _session(
+        monkeypatch, tmp_path, config, gateway, editor, mcp_servers=[server]
+    )
+
+    await agent.prompt(session_id=sid, prompt=_text("one"))
+    await agent.prompt(session_id=sid, prompt=_text("two"))
+    await agent.close_session(session_id=sid)
+
+    held = _FakeMCP.made[0]
+    assert held.thread_id == sid
+    assert held.cwd == str(Workspace(tmp_path).root)
+    assert held.servers == [
+        {
+            "name": "good",
+            "transport": "stdio",
+            "command": "node",
+            "args": ["s.js"],
+            "env": {"K": "v"},
+        }
+    ]
+    assert editor.messages().count("bad: boom") == 1
+    assert held.ended == ["close"]
+
+
+async def test_initialize_accepts_http_and_sse_servers(config):
+    response = await EvoScientistAgent(config).initialize(protocol_version=1)
+
+    servers = response.agent_capabilities.mcp_capabilities
+    assert (servers.http, servers.sse) == (True, True)
+
+
+async def test_a_prompt_waits_for_the_editor_mcp_servers(monkeypatch, tmp_path, config):
+    """Also after the server was started again, which lost them."""
+    from acp.schema import McpServerStdio
+
+    monkeypatch.setattr("EvoScientist.acp.mcp.SessionMCP", _FakeMCP)
+    monkeypatch.setattr("EvoScientist.acp.agent._MCP_QUIET_SECONDS", 0.01)
+    _FakeMCP.made = []
+    gateway = FakeGraphGateway(stream=scripted_stream([[DONE], [DONE]]))
+    editor = FakeEditor()
+    server = McpServerStdio(name="good", command="node", args=[], env=[])
+    agent, sid = await _session(
+        monkeypatch, tmp_path, config, gateway, editor, mcp_servers=[server]
+    )
+    await agent.prompt(session_id=sid, prompt=_text("one"))
+    held = _FakeMCP.made[0]
+    held.connected.clear()
+
+    turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("two")))
+    async with asyncio.timeout(5):
+        while "Connecting the editor's MCP servers" not in editor.messages():
+            await asyncio.sleep(0.01)
+    assert len(gateway.requests) == 1
+    held.connected.set()
+    await asyncio.wait_for(turn, 5)
+
+    assert len(gateway.requests) == 2
+
+
+@pytest.mark.parametrize("how", ["load_session", "resume_session"])
+async def test_a_reopened_session_attaches_its_mcp_servers_again(
+    monkeypatch, tmp_path, config, how
+):
+    from acp.schema import McpServerStdio
+
+    monkeypatch.setattr("EvoScientist.acp.mcp.SessionMCP", _FakeMCP)
+    _FakeMCP.made = []
+    server = McpServerStdio(name="good", command="node", args=[], env=[])
+    agent = await _agent(monkeypatch, config, _stored(tmp_path), FakeEditor())
+
+    for _ in range(2):
+        await getattr(agent, how)(
+            cwd=str(tmp_path), session_id="t-1", mcp_servers=[server]
+        )
+
+    first, second = _FakeMCP.made
+    assert (first.ended, second.ended) == (["stop"], [])
+    assert first.servers == second.servers
+
+
+@pytest.mark.parametrize(
+    ("server", "expected"),
+    [
+        (
+            {
+                "type": "http",
+                "name": "h",
+                "url": "https://x",
+                "headers": [{"name": "A", "value": "1"}],
+            },
+            {
+                "name": "h",
+                "transport": "streamable_http",
+                "url": "https://x",
+                "headers": {"A": "1"},
+            },
+        ),
+        (
+            {"type": "sse", "name": "s", "url": "https://y", "headers": []},
+            {"name": "s", "transport": "sse", "url": "https://y", "headers": {}},
+        ),
+    ],
+)
+def test_editor_url_servers_become_loader_entries(server, expected):
+    from EvoScientist.acp.mcp import editor_servers
+
+    assert editor_servers([server]) == [expected]
+
+
 @pytest.mark.parametrize(
     ("saved", "finished", "claude", "says"),
     [
@@ -2359,7 +2515,7 @@ async def test_cancelled_session_new_does_not_cancel_the_server_start(
 
     def serve(_config, _folder):
         release.wait(5)
-        return SimpleNamespace(served=True, error=None, drift=False)
+        return ServerResult(served=True)
 
     monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
     gateway = FakeGraphGateway()
@@ -2603,17 +2759,33 @@ async def test_drift_found_by_one_session_reaches_open_ones_once(
     assert editor.messages().count(_DRIFT) == 1
 
 
+@pytest.mark.parametrize("editor_mcp", [False, True])
 async def test_an_approval_resumes_after_the_server_was_stopped_meanwhile(
-    monkeypatch, tmp_path, config
+    monkeypatch, tmp_path, config, editor_mcp
 ):
     """``EvoSci server stop`` or signing in again: a server that only waits for
-    an approval counts as idle."""
+    an approval counts as idle. The server started again gets the editor's MCP
+    servers before the resumed run, and one it could not connect is said."""
+    from acp.schema import McpServerStdio
+
     server = "own"
-    streamed_on: list[str] = []
+    streamed_on: list[tuple[str, bool]] = []
     scripted = scripted_stream([[_approval(), DONE], [DONE]])
 
+    lost: list[str] = []  # what the server started again has to attach
+
+    class _SlowMCP(_FakeMCP):
+        async def ready(self):
+            if lost:
+                await asyncio.sleep(0.05)
+                self.failed = ["good: gone"]
+                lost.clear()
+
+    monkeypatch.setattr("EvoScientist.acp.mcp.SessionMCP", _SlowMCP)
+    _FakeMCP.made = []
+
     async def stream(request):
-        streamed_on.append(server)
+        streamed_on.append((server, not lost))
         async for event in scripted(request):
             yield event
 
@@ -2622,6 +2794,8 @@ async def test_an_approval_resumes_after_the_server_was_stopped_meanwhile(
 
     def serve(_config, _folder):
         nonlocal server
+        if server == "refused" and editor_mcp:
+            lost.append("good")
         server = "own"
         return _UP
 
@@ -2634,12 +2808,19 @@ async def test_an_approval_resumes_after_the_server_was_stopped_meanwhile(
 
     monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
     monkeypatch.setattr("EvoScientist.langgraph_dev.manager.ask", lambda _url: server)
-    sid = (await agent.new_session(cwd=str(tmp_path))).session_id
+    servers = [McpServerStdio(name="good", command="node", args=[], env=[])]
+    sid = (
+        await agent.new_session(
+            cwd=str(tmp_path), mcp_servers=servers if editor_mcp else None
+        )
+    ).session_id
     editor.request_permission = stop_then_answer
 
     await agent.prompt(session_id=sid, prompt=_text("go"))
 
-    assert streamed_on == ["own", "own"]
+    assert streamed_on == [("own", True), ("own", True)]
+    said = [editor.messages().count(text) for text in ("bad: boom", "good: gone")]
+    assert said == ([1, 1] if editor_mcp else [0, 0])
 
 
 async def test_after_a_failed_registration_the_next_request_finds_the_server_again(
