@@ -178,6 +178,34 @@ async def test_a_remote_server_started_later_still_connects(monkeypatch, transpo
     assert session_sets.renew("t-1")["web"]["status"] == "connected"
 
 
+async def test_a_stdio_server_that_cannot_start_is_not_run_again(monkeypatch):
+    """Unlike a remote server: its command needs a new session."""
+    from langchain_mcp_adapters import sessions
+
+    real_sleep = asyncio.sleep
+    attempts = 0
+
+    def create_session(connection):
+        nonlocal attempts
+        attempts += 1
+        raise FileNotFoundError("no-such-command")
+
+    monkeypatch.setattr(sessions, "create_session", create_session)
+    # No backoff; the lease keeps its own wait, so it does not close the set.
+    monkeypatch.setattr(
+        asyncio,
+        "sleep",
+        lambda delay: real_sleep(delay if delay == session_sets.LEASE_SECONDS else 0),
+    )
+
+    await session_sets.attach("t-1", [_counter()], None)
+    for _ in range(session_sets._RECONNECTS * 10):
+        await real_sleep(0)
+
+    assert attempts == session_sets._RECONNECTS + 1
+    assert "t-1" in session_sets._SETS
+
+
 async def test_a_node_server_without_node_says_how_to_install_it(monkeypatch, tmp_path):
     monkeypatch.setattr("EvoScientist.paths.SERVER_PROCESS", True)  # no download
     monkeypatch.setenv("PATH", str(tmp_path))
@@ -401,12 +429,16 @@ async def test_middleware_adds_the_threads_tools_and_runs_them(monkeypatch, tmp_
     assert await middleware.awrap_tool_call(call, run) == "own"
 
 
-async def test_tools_of_a_closed_set_fail_with_a_clear_message(monkeypatch, tmp_path):
+@pytest.mark.parametrize("caller", ["t-1", "its-subagent"])
+async def test_tools_of_a_closed_set_fail_with_a_clear_message(
+    monkeypatch, tmp_path, caller
+):
     import EvoScientist.middleware.session_mcp as mod
 
     await session_sets.attach("t-1", [_counter()], str(tmp_path))
+    session_sets.link("its-subagent", "t-1")
     await session_sets.detach("t-1")
-    monkeypatch.setattr(mod, "_current_thread_id", lambda: "t-1")
+    monkeypatch.setattr(mod, "_current_thread_id", lambda: caller)
     monkeypatch.setattr(mod, "_read_proactive_mode", lambda: False)
 
     async def passed_on(request):
@@ -426,7 +458,8 @@ async def test_tools_of_a_closed_set_fail_with_a_clear_message(monkeypatch, tmp_
     assert other == "unknown tool"
 
 
-async def test_async_subagent_launch_links_to_the_launching_session():
+@pytest.mark.parametrize("sync", [False, True])
+async def test_async_subagent_launch_links_to_the_launching_session(sync):
     from unittest.mock import MagicMock, patch
 
     from EvoScientist.middleware.expert_async_subagent import EvoAsyncSubAgentMiddleware
@@ -438,16 +471,22 @@ async def test_async_subagent_launch_links_to_the_launching_session():
     )
     start = next(t for t in middleware.tools if t.name == "start_async_task")
     client = MagicMock()
-    client.threads.create = AsyncMock(return_value={"thread_id": "child"})
-    client.runs.create = AsyncMock(return_value={"run_id": "r"})
+    mock = Mock if sync else AsyncMock
+    client.threads.create = mock(return_value={"thread_id": "child"})
+    client.runs.create = mock(return_value={"run_id": "r"})
     runtime = SimpleNamespace(
         tool_call_id="tc", config={"configurable": {"thread_id": "parent"}}
     )
+    kwargs = {"description": "go", "subagent_type": "helper", "runtime": runtime}
     with patch(
-        "EvoScientist.middleware.expert_async_subagent._ClientCache.get_async",
+        "EvoScientist.middleware.expert_async_subagent._ClientCache."
+        + ("get_sync" if sync else "get_async"),
         return_value=client,
     ):
-        await start.coroutine(description="go", subagent_type="helper", runtime=runtime)
+        if sync:
+            start.func(**kwargs)
+        else:
+            await start.coroutine(**kwargs)
 
     assert session_sets.owner("child") == "parent"
 
@@ -557,11 +596,14 @@ def adapter(monkeypatch, tmp_path):
     )
 
 
-async def test_the_adapter_keeps_the_set_and_closes_it(adapter):
+async def test_the_adapter_keeps_the_set_and_closes_it(adapter, tmp_path):
     session = adapter()
     await asyncio.wait_for(session.ready(), 20)
     assert session.new_failures() == []
     tools = session_sets.tools_for("t-1")
+    # The session's folder reaches a stdio server through the route too.
+    where = await _tool("t-1", "counter_where").ainvoke({})
+    assert Path(_text(where)).resolve() == tmp_path.resolve()
 
     await asyncio.sleep(1.2)  # more than two leases
     assert session_sets.tools_for("t-1") == tools  # the same connection
