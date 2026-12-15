@@ -2178,8 +2178,16 @@ async def test_child_session_locations_follow_dangerous_mode(
 async def test_requests_naming_a_child_session_are_refused(
     monkeypatch, tmp_path, config
 ):
+    hold = asyncio.Event()
+    stream = scripted_stream([[_TASK, _START, _INNER]], hold=hold)
+    editor = FakeEditor()
     agent, sid = await _session(
-        monkeypatch, tmp_path, config, FakeGraphGateway(), FakeEditor(), subagents=True
+        monkeypatch,
+        tmp_path,
+        config,
+        FakeGraphGateway(stream=stream),
+        editor,
+        subagents=True,
     )
 
     # Also after a reload, when no turn of this process knows the child.
@@ -2195,7 +2203,15 @@ async def test_requests_naming_a_child_session_are_refused(
         with pytest.raises(RequestError, match="is a sub-agent's session") as caught:
             await call
         assert caught.value.code == -32602
-    await agent.cancel(session_id=child)  # a notification: ignored
+    # A cancel is a notification: for a child it is ignored, and its parent's
+    # turn goes on.
+    turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
+    async with asyncio.timeout(5):
+        while not editor.sent_to(child):
+            await asyncio.sleep(0)
+    await agent.cancel(session_id=child)
+    hold.set()
+    assert (await asyncio.wait_for(turn, 5)).stop_reason == "end_turn"
 
 
 @pytest.mark.parametrize(
