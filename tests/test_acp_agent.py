@@ -1496,7 +1496,14 @@ async def test_sign_in_takes_the_new_config_and_then_starts_the_server(
             return await agent.list_sessions(cwd=str(tmp_path))
         return await agent.authenticate(method_id="evoscientist-onboard")
 
-    agent.start_when_ready()
+    # Launched as the editor launches it; the Windows branch leaves stdout alone.
+    from EvoScientist.cli import acp_cmd
+
+    with monkeypatch.context() as launch:
+        launch.setattr(sys, "platform", "win32")
+        launch.setattr("EvoScientist.acp.agent.EvoScientistAgent", lambda _c: agent)
+        launch.setattr("acp.run_agent", AsyncMock())
+        await acp_cmd._serve(unconfigured)
     with pytest.raises(RequestError) as before:
         await send(first)
     # The wizard saved config.yaml.
@@ -1710,6 +1717,7 @@ def _run_onboard(monkeypatch, saved: str, *, finished: bool = True) -> Any:
             None,
         ),
         ("provider: deepseek\n", True, True, "No credentials for deepseek"),
+        ("provider: '[/x]'\n", True, True, "No credentials for [/x]"),
         ("provider: anthropic\nanthropic_auth_mode: oauth\n", True, True, None),
         ("provider: anthropic\nanthropic_auth_mode: oauth\n", True, False, "expired"),
         (
@@ -1933,10 +1941,15 @@ def _save_config(text: str) -> None:
     path.write_text("provider: anthropic\n" + text)
 
 
-@pytest.mark.parametrize("before", ["", "anthropic_auth_mode: api_key\n"])
+@pytest.mark.parametrize(
+    "before",
+    ["", "anthropic_auth_mode: api_key\n", "anthropic_auth_mode: oauht\n"],
+    ids=["unset", "api-key", "rejected-value"],
+)
 def test_a_reread_config_takes_a_saved_oauth_mode(monkeypatch, before):
-    """What this process exported from the first config must not override the
-    file the sign-in wizard saved; a variable the user set still does."""
+    """What this process exported from the first config, also the default it
+    put in place of a value it rejected, must not override the file the
+    sign-in wizard saved; a variable the user set still does."""
     from EvoScientist.acp.agent import current_config
 
     # Set before the process reads its config, as a user does.

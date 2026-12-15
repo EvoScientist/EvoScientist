@@ -51,7 +51,7 @@ def _signed_in() -> bool:
 
     config = current_config()
     if not provider_ready(config, config.provider):
-        console.print(f"[red]No credentials for {config.provider} yet.[/red]")
+        console.print(f"[red]No credentials for {escape(config.provider)} yet.[/red]")
         return False
     if problem := claude_sign_in_problem(config):
         console.print(f"[red]{escape(problem)}[/red]")
