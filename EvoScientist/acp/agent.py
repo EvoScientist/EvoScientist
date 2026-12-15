@@ -930,7 +930,7 @@ class EvoScientistAgent:
     async def _stop_thread(self, session: _Session) -> None:
         from ..backends import close_stopped_pause, stop_thread_runs
 
-        if session.phase in ("start", "late", "ending"):
+        if session.phase in ("start", "late"):
             return  # what runs on the thread is another client's
         try:
             gateway = await self._ready_gateway()

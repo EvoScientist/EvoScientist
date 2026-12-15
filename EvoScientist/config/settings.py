@@ -1491,6 +1491,14 @@ def config_value_origin(
     if mapping is None:
         mapping = _saved_mapping()
     saved = mapping.get(field)
+    field_type = _config_field_type(field, None)
+    if (
+        saved is not None
+        and get_origin(field_type) is Literal
+        and _match_literal(saved, get_args(field_type)) is None
+    ):
+        # Loading replaced a value it does not accept with the default.
+        saved = None
     if saved is not None and saved != "":
         return "file" if _same_value(field, saved, value) else "cli"
     default = next(f.default for f in fields(EvoScientistConfig) if f.name == field)
