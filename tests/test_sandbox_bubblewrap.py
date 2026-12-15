@@ -67,8 +67,12 @@ def home(monkeypatch, tmp_path):
 
 
 def _turn_on(monkeypatch):
+    """bubblewrap as the only launcher, so these tests never run under the
+    Landlock fallback where bubblewrap cannot start."""
     monkeypatch.setenv(sandbox.OPT_IN, "1")
-    monkeypatch.setattr(launcher_mod, "LAUNCHERS", REAL_LAUNCHERS)
+    monkeypatch.setattr(
+        launcher_mod, "LAUNCHERS", {"linux": [launcher_mod._bubblewrap]}
+    )
 
 
 def _fake_bwrap(tmp_path: Path, body: str) -> Path:
@@ -390,13 +394,19 @@ def test_the_state_says_why_bubblewrap_cannot_run(
     os.environ.get("EVO_TEST_BWRAP") != "apparmor",
     reason="the CI step that runs before bubblewrap's AppArmor profile is loaded",
 )
-def test_ubuntus_apparmor_restriction_turns_the_sandbox_off(monkeypatch, tmp_path):
-    _turn_on(monkeypatch)
+def test_ubuntus_apparmor_restriction_hands_over_to_landlock(monkeypatch, tmp_path):
+    monkeypatch.setenv(sandbox.OPT_IN, "1")
+    monkeypatch.setattr(launcher_mod, "LAUNCHERS", REAL_LAUNCHERS)
+    work = tmp_path / "ws"
+    work.mkdir()
 
-    reason = sandbox.for_session(tmp_path, None, None, dangerous=False).state.reason
+    reason = bw.Bubblewrap().probe()
+    state = sandbox.for_session(work, None, None, dangerous=False).state
 
     assert reason.code is Code.USERNS_BLOCKED
     assert "AppArmor" in reason.text
+    assert state.launcher == "landlock"
+    assert "bubblewrap cannot start here (userns_blocked)" in state.notes[0]
 
 
 # --------------------------------------------------------------------------- #

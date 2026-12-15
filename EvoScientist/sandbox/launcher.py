@@ -60,6 +60,8 @@ class Wrapped:
 
 class Launcher(Protocol):
     name: str
+    # Set by pick(): the reasons of the launchers tried before this one.
+    skipped: tuple[Reason, ...]
 
     def probe(self) -> Reason | None:
         """None when this machine can run the launcher, else why not.
@@ -73,10 +75,12 @@ class Launcher(Protocol):
         once per session, with the scope at its start."""
 
     def wrap(self, argv: list[str], scope: WriteScope, cwd: Path) -> Wrapped:
-        """Confine ``argv`` to ``scope``. Applies ``scope.writable``,
-        ``scope.protected``, ``scope.reopened``, then ``scope.extra``, then
-        protects the ``EVO_CONFIG``, ``EVO_DATA`` and ``MEMORIES`` entries
-        again and reopens the ``reopened`` entries inside them. Raises
+        """Confine ``argv`` to ``scope``. A launcher that can layer paths
+        applies ``scope.writable``, ``scope.protected``, ``scope.reopened``,
+        then ``scope.extra``, then protects the ``EVO_CONFIG``, ``EVO_DATA``
+        and ``MEMORIES`` entries again and reopens the ``reopened`` entries
+        inside them; one that can only grant (Landlock) leaves out what it
+        cannot protect, as its ``check`` says. Raises
         :class:`SandboxRefused` when the command cannot be confined."""
 
 
@@ -86,25 +90,38 @@ def _bubblewrap() -> Launcher:
     return Bubblewrap()
 
 
+def _landlock() -> Launcher:
+    from .landlock import Landlock
+
+    return Landlock()
+
+
 # Launcher factories per ``sys.platform``, in the order they are tried. A
 # factory imports its module, so other platforms never load it.
-LAUNCHERS: dict[str, list[Callable[[], Launcher]]] = {"linux": [_bubblewrap]}
+LAUNCHERS: dict[str, list[Callable[[], Launcher]]] = {"linux": [_bubblewrap, _landlock]}
 
 
 @functools.cache
 def pick() -> tuple[Launcher | None, Reason | None]:
     """The launcher this process uses, or why there is none.
 
-    When no launcher can run, the last one's reason is given.
+    When no launcher can run, the last one's code is given, with the
+    distinct texts of every launcher tried: Landlock's reason alone would
+    hide how to get bubblewrap running.
     """
     reason = Reason(
         Code.NO_LAUNCHER,
         f"No sandbox launcher exists for this platform ({sys.platform}) yet.",
     )
+    skipped: list[Reason] = []
     for factory in LAUNCHERS.get(sys.platform, []):
         launcher = factory()
         refused = launcher.probe()
         if refused is None:
+            launcher.skipped = tuple(skipped)
             return launcher, None
-        reason = refused
+        skipped.append(refused)
+    if skipped:
+        texts = list(dict.fromkeys(r.text for r in skipped))
+        reason = Reason(skipped[-1].code, " ".join(texts))
     return None, reason

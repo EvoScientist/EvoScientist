@@ -1,0 +1,701 @@
+"""The Linux fallback launcher (Landlock).
+
+The rules, the session check, the availability reasons and the refusals run
+everywhere, with the kernel's answers stood in. The tests that apply real
+Landlock rules run where the kernel offers Landlock; the ``sandbox-linux`` CI
+job sets ``EVO_TEST_LANDLOCK=required`` so that they fail there instead of
+skipping.
+"""
+
+from __future__ import annotations
+
+import errno
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from EvoScientist import agent_shell, sandbox, uv_tool
+from EvoScientist import background as bg
+from EvoScientist.sandbox import landlock as ll
+from EvoScientist.sandbox import launcher as launcher_mod
+from EvoScientist.sandbox.scope import SessionFolders, resolved
+from EvoScientist.sandbox.state import Code, Reason
+from tests.fakes.sandbox import (
+    POSIX,
+    children_running,
+    evo_folders,
+    fresh_sandbox,
+    gone,
+    make_backend,
+    scope_of,
+    use_launcher,
+    wait_for,
+)
+
+LINUX = pytest.mark.skipif(sys.platform != "linux", reason="Landlock is Linux's")
+# The registered launchers, before the fixture below empties the table.
+REAL_LAUNCHERS = dict(launcher_mod.LAUNCHERS)
+
+
+@pytest.fixture(autouse=True)
+def _fresh(monkeypatch, tmp_path):
+    yield from fresh_sandbox(monkeypatch, tmp_path)
+
+
+@pytest.fixture
+def home(monkeypatch, tmp_path):
+    path = tmp_path / "home"
+    path.mkdir()
+    monkeypatch.setenv("HOME", str(path))
+    monkeypatch.setenv("USERPROFILE", str(path))
+    return path
+
+
+@pytest.fixture
+def stand_in(monkeypatch):
+    """The kernel's answers stood in: ABI 4, and no 9p anywhere."""
+    monkeypatch.setattr(ll, "landlock_abi", lambda: 4)
+    monkeypatch.setattr(ll, "filesystem_type", lambda path: None)
+
+
+def _launcher(abi: int = 4) -> ll.Landlock:
+    launcher = ll.Landlock()
+    launcher.abi = abi
+    return launcher
+
+
+def _granted(launcher: ll.Landlock, scope, work: Path) -> dict[str, int]:
+    """The ``{path: rights}`` a command gets, read from the launcher's argv."""
+    wrapped = launcher.wrap(["true"], scope, work)
+    wrapped.release()
+    for fd in wrapped.pass_fds:
+        os.close(fd)
+    argv = wrapped.argv
+    pairs = argv[argv.index("-c") + 4 : argv.index("--")]
+    return {pairs[i + 1]: int(pairs[i]) for i in range(0, len(pairs), 2)}
+
+
+# --------------------------------------------------------------------------- #
+# The rules
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("abi", [2, 3, 8])
+def test_only_the_write_rights_are_handled(abi):
+    handled = ll.handled_rights(abi)
+
+    # Reads and running programs (bits 0, 2, 3) stay open, as do device
+    # ioctls (bit 15) and everything newer ABIs add.
+    assert handled & 0b1101 == 0
+    assert handled >> 15 == 0
+    assert bool(handled & ll.TRUNCATE) is (abi >= 3)
+    assert ll.file_rights(abi) == ll.WRITE_FILE | (ll.TRUNCATE if abi >= 3 else 0)
+
+
+@POSIX
+@pytest.mark.parametrize("case", ["workspace", "run folder", "autoskills"])
+def test_folders_files_and_devices_get_their_rights(tmp_path, home, stand_in, case):
+    evo = evo_folders(home)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (home / ".ssh").mkdir()
+    (home / ".ssh" / "known_hosts").write_text("")
+    if case == "run folder":
+        folders = SessionFolders(ws / "runs" / "r1", ws / "skills", ws / "media")
+    elif case == "autoskills":
+        proposals = evo["memories_dir"] / "autoskills" / "proposals"
+        folders = SessionFolders(proposals, ws / "skills", None, autoskill=True)
+    else:
+        folders = SessionFolders(ws, ws / "skills", ws / "media")
+    scope = scope_of(evo, folders, "~/new/data")
+
+    granted = _granted(_launcher(), scope, ws)
+
+    folder, single = ll.handled_rights(4), ll.file_rights(4)
+    work = resolved(folders.work_dir)
+    assert granted[str(work)] == folder
+    # Missing writable folders are made first; a file is not.
+    assert granted[str(resolved(home / "new" / "data"))] == folder
+    assert granted[str(resolved(evo["research_env"]))] == folder
+    assert granted[str(resolved(home / ".ssh" / "known_hosts"))] == single
+    assert granted["/dev/null"] == single
+    if os.path.isdir("/proc"):
+        assert granted["/proc"] == single
+    # Nothing above or beside the scope, and no not-writable path.
+    for path in (home, home / ".ssh", evo["data_dir"], evo["config_dir"]):
+        assert str(resolved(path)) not in granted
+
+
+# --------------------------------------------------------------------------- #
+# The session check
+# --------------------------------------------------------------------------- #
+@POSIX
+@pytest.mark.parametrize(
+    ("layout", "code", "words"),
+    [
+        ("the home folder", Code.WORKSPACE_HOLDS_HOME, "project folder"),
+        ("above the home folder", Code.WORKSPACE_HOLDS_HOME, "project folder"),
+        ("holds the data folder", Code.WORKSPACE_HOLDS_EVOSCIENTIST, "evo"),
+        ("inside the config folder", Code.WORKSPACE_HOLDS_EVOSCIENTIST, "config"),
+        ("on 9p", Code.FILESYSTEM_UNCONFINABLE, "Install bubblewrap"),
+    ],
+)
+def test_a_workspace_landlock_cannot_confine_turns_it_off(
+    monkeypatch, tmp_path, stand_in, layout, code, words
+):
+    home = tmp_path / "top" / "home"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    evo = evo_folders(tmp_path / "evo")
+    ws = {
+        "the home folder": home,
+        "above the home folder": tmp_path / "top",
+        "holds the data folder": tmp_path / "evo",
+        "inside the config folder": evo["config_dir"] / "ws",
+        "on 9p": tmp_path / "ws",
+    }[layout]
+    ws.mkdir(parents=True, exist_ok=True)
+    if layout == "on 9p":
+        monkeypatch.setattr(
+            ll, "filesystem_type", lambda p: ll.V9FS_MAGIC if p == resolved(ws) else 0
+        )
+    scope = scope_of(evo, SessionFolders(ws, None, None))
+
+    reason = _launcher().check(scope)
+
+    assert reason.code is code
+    assert words in reason.text
+    with pytest.raises(sandbox.SandboxRefused):
+        _launcher().wrap(["true"], scope, ws)
+
+
+@POSIX
+def test_what_landlock_cannot_protect_is_named_or_left_out(
+    monkeypatch, tmp_path, home, stand_in
+):
+    evo = evo_folders(home)
+    ws = tmp_path / "ws"
+    git = tmp_path / "main" / ".git"
+    nine = tmp_path / "nine"
+    for path in (ws / "xdg", git, nine, home / ".ssh" / "keys"):
+        path.mkdir(parents=True)
+    # Credentials inside the workspace: Landlock stays on and says so.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(ws / "xdg"))
+    monkeypatch.setattr(
+        ll, "filesystem_type", lambda p: ll.V9FS_MAGIC if p == resolved(nine) else 0
+    )
+    # Additions that hold, or lie in, a not-writable path, or sit on 9p.
+    scope = scope_of(
+        evo,
+        SessionFolders(ws, ws / "skills", ws / "media"),
+        f"~, ~/.ssh/keys, {nine}",
+        git_dir=git,
+    )
+    launcher = _launcher()
+
+    notes = "\n".join(launcher.check(scope))
+    granted = _granted(launcher, scope, ws)
+
+    for path in (ws / "skills", ws / "media", ws / "xdg" / "git" / "config"):
+        assert f"{resolved(path)} is writable on this run" in notes
+    for path in (git / "hooks", git / "config"):
+        assert f"{resolved(path)} is writable on this run" in notes
+    assert str(resolved(git)) in granted
+    for path in (home, home / ".ssh" / "keys", nine):
+        assert f"{resolved(path)} is not writable on this run" in notes
+        assert str(resolved(path)) not in granted
+    assert "ABI 4" not in notes
+
+
+@pytest.mark.parametrize("abi", [2, 3])
+def test_the_truncation_gap_and_the_launchers_python_are_named(
+    monkeypatch, tmp_path, home, stand_in, abi
+):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    # EvoScientist's own Python in a folder commands may write.
+    monkeypatch.setattr(sys, "base_prefix", str(ws / "python"))
+    scope = scope_of(evo_folders(home), SessionFolders(ws, None, None))
+    launcher = _launcher(abi)
+    launcher.skipped = (Reason(Code.USERNS_BLOCKED, "blocked"),)
+
+    notes = launcher.check(scope)
+
+    assert "bubblewrap cannot start here (userns_blocked)" in notes[0]
+    assert any("EvoScientist's own Python" in n for n in notes)
+    assert any("truncating a file" in n for n in notes) is (abi == 2)
+
+
+@POSIX
+@pytest.mark.parametrize(
+    ("extra", "refused"),
+    [
+        ("missing", "does not exist"),
+        ("holds the config folder", "overlaps EvoScientist's folder"),
+        ("inside the data folder", "overlaps EvoScientist's folder"),
+        ("inside the research environment", None),
+        ("another folder", None),
+    ],
+)
+def test_extra_write_paths_landlock_cannot_grant_are_refused(
+    tmp_path, home, stand_in, extra, refused
+):
+    evo = evo_folders(home)
+    ws = tmp_path / "ws"
+    path = {
+        "missing": tmp_path / "missing",
+        "holds the config folder": evo["config_dir"].parent,
+        "inside the data folder": evo["data_dir"] / "sub",
+        "inside the research environment": evo["research_env"] / "lib",
+        "another folder": tmp_path / "other",
+    }[extra]
+    for folder in (ws, evo["config_dir"]):
+        folder.mkdir(parents=True, exist_ok=True)
+    if extra != "missing":
+        path.mkdir(parents=True, exist_ok=True)
+    scope = scope_of(evo, SessionFolders(ws, None, None), extra=[str(path)])
+
+    if refused:
+        with pytest.raises(sandbox.SandboxRefused, match=refused):
+            _launcher().wrap(["true"], scope, ws)
+    else:
+        assert str(resolved(path)) in _granted(_launcher(), scope, ws)
+
+
+# --------------------------------------------------------------------------- #
+# Availability
+# --------------------------------------------------------------------------- #
+@POSIX
+@pytest.mark.parametrize(
+    ("kernel", "code", "words"),
+    [
+        (OSError(errno.ENOSYS, "x"), Code.LANDLOCK_UNAVAILABLE, "built without"),
+        (OSError(errno.EOPNOTSUPP, "x"), Code.LANDLOCK_UNAVAILABLE, "turned off"),
+        (OSError(errno.EPERM, "x"), Code.LANDLOCK_UNAVAILABLE, "seccomp"),
+        (1, Code.LANDLOCK_UNAVAILABLE, "ABI 1"),
+        (2, None, None),
+        ("official image", Code.OFFICIAL_IMAGE, "official Docker image"),
+    ],
+)
+def test_the_state_says_why_landlock_cannot_run(
+    monkeypatch, tmp_path, kernel, code, words
+):
+    def abi():
+        if isinstance(kernel, OSError):
+            raise kernel
+        return 4 if kernel == "official image" else kernel
+
+    monkeypatch.setattr(ll, "landlock_abi", abi)
+    monkeypatch.setattr(ll, "filesystem_type", lambda path: None)
+    prefix = tmp_path / "prefix"
+    prefix.mkdir()
+    if kernel == "official image":
+        (prefix / uv_tool.DOCKER_MARKER).write_text("")
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    work = tmp_path / "ws"
+    work.mkdir()
+    use_launcher(monkeypatch, ll.Landlock())
+
+    state = sandbox.for_session(work, None, None, dangerous=False).state
+
+    if code is None:
+        assert (state.launcher, state.reason) == ("landlock", None)
+        return
+    assert state.reason.code is code
+    assert words in state.reason.text
+    launch = agent_shell.prepare("echo ran", None)
+    assert sandbox.for_session(work, None, None, dangerous=False).wrap(launch) is launch
+
+
+@LINUX
+def test_where_bubblewrap_cannot_start_landlock_runs(monkeypatch, tmp_path, stand_in):
+    from EvoScientist.sandbox import bubblewrap as bw
+
+    monkeypatch.setattr(bw, "BWRAP_PATHS", (str(tmp_path / "missing"),))
+    monkeypatch.setenv(sandbox.OPT_IN, "1")
+    monkeypatch.setattr(launcher_mod, "LAUNCHERS", REAL_LAUNCHERS)
+    work = tmp_path / "ws"
+    work.mkdir()
+
+    state = sandbox.for_session(work, None, None, dangerous=False).state
+
+    assert state.launcher == "landlock"
+    assert "bubblewrap cannot start here (bwrap_missing)" in state.notes[0]
+
+
+class _Unavailable:
+    def __init__(self, reason):
+        self.name = "stand-in"
+        self.reason = reason
+
+    def probe(self):
+        return self.reason
+
+
+@POSIX
+@pytest.mark.parametrize("machine", ["no Landlock", "the official image", "Landlock"])
+def test_after_bubblewrap_the_state_names_both_launchers(
+    monkeypatch, tmp_path, machine
+):
+    monkeypatch.setattr(ll, "landlock_abi", lambda: 4 if machine == "Landlock" else 1)
+    monkeypatch.setattr(ll, "filesystem_type", lambda path: None)
+    prefix = tmp_path / "prefix"
+    prefix.mkdir()
+    if machine == "the official image":
+        (prefix / uv_tool.DOCKER_MARKER).write_text("")
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    official_text = (
+        ll.Landlock().probe().text if machine == "the official image" else ""
+    )
+    first = (
+        Reason(Code.OFFICIAL_IMAGE, official_text)
+        if official_text
+        else Reason(Code.BWRAP_MISSING, "bubblewrap is not installed.")
+    )
+    monkeypatch.setenv(sandbox.OPT_IN, "1")
+    monkeypatch.setattr(
+        launcher_mod,
+        "LAUNCHERS",
+        {sys.platform: [lambda: _Unavailable(first), ll.Landlock]},
+    )
+    work = tmp_path / "ws"
+    work.mkdir()
+
+    state = sandbox.for_session(work, None, None, dangerous=False).state
+
+    if machine == "Landlock":
+        assert state.launcher == "landlock"
+        assert "bubblewrap cannot start here (bwrap_missing)" in state.notes[0]
+    elif machine == "the official image":
+        # Both launchers give the same reason: once.
+        assert (state.reason.code, state.reason.text) == (
+            Code.OFFICIAL_IMAGE,
+            official_text,
+        )
+    else:
+        assert state.reason.code is Code.LANDLOCK_UNAVAILABLE
+        assert state.reason.text.startswith("bubblewrap is not installed. Landlock")
+
+
+# --------------------------------------------------------------------------- #
+# Fail closed
+# --------------------------------------------------------------------------- #
+@POSIX
+@pytest.mark.parametrize(
+    ("script", "reason"),
+    [
+        (
+            'os.write(fd, b"cannot grant /x: Invalid argument"); os._exit(125)',
+            "Landlock could not be applied (cannot grant /x: Invalid argument)",
+        ),
+        (
+            'os.write(fd, b"ok\\n[Errno 2] No such file"); os._exit(125)',
+            "Landlock applied, but the shell could not be started",
+        ),
+        ("os.kill(os.getpid(), 9)", "it was stopped (signal 9) before Landlock"),
+        (
+            "os._exit(3)",
+            "the Landlock launcher ended before applying its rules (exit 3)",
+        ),
+        ("import time; time.sleep(43)", "Landlock did not start it within"),
+    ],
+    ids=["rules fail", "exec fails", "stopped", "dies", "never starts"],
+)
+def test_a_command_landlock_does_not_start_is_refused(
+    monkeypatch, tmp_path, home, stand_in, script, reason
+):
+    from EvoScientist.middleware.background import _make_run_in_background
+
+    monkeypatch.setattr(
+        ll,
+        "_script",
+        lambda: f"import os, sys\nfd = int(sys.argv[2])\n{script}\n",
+    )
+    monkeypatch.setattr(ll, "_REPORT_TIMEOUT", 0.5)
+    use_launcher(monkeypatch, ll.Landlock())
+    work = tmp_path / "ws"
+    work.mkdir()
+    command = "echo ran > ran.txt"
+
+    result = make_backend(work).execute(command)
+    out = _make_run_in_background(
+        work_dir=work, skills_dir=None, dangerous=False
+    ).invoke({"command": command})
+
+    assert result.exit_code == 1
+    assert result.output.startswith(f"The command did not run: {reason}")
+    assert out.startswith(f"The command did not run: {reason}")
+    assert bg._PROCESSES == {}
+    assert not (work / "ran.txt").exists()
+    assert gone(lambda: children_running("time.sleep(43)"))
+
+
+# --------------------------------------------------------------------------- #
+# Under real Landlock
+# --------------------------------------------------------------------------- #
+def _kernel_abi() -> int:
+    try:
+        return ll.landlock_abi()
+    except (OSError, AttributeError):
+        return 0
+
+
+@pytest.fixture
+def work(monkeypatch, tmp_path, home):
+    """The sandbox on with the Landlock launcher, or a skip (a failure in the
+    CI job) where the kernel offers no Landlock ABI 2."""
+    if sys.platform != "linux" or _kernel_abi() < 2:
+        if os.environ.get("EVO_TEST_LANDLOCK") == "required":
+            pytest.fail("Landlock ABI 2 or later is not offered here")
+        pytest.skip("needs Landlock ABI 2 or later")
+    use_launcher(monkeypatch, ll.Landlock())
+    path = tmp_path / "ws"
+    path.mkdir()
+    return path
+
+
+def _run(work: Path, body: str, **kwargs):
+    # From a file: execute's checks refuse absolute paths in the command.
+    (work / "probe.sh").write_text(body)
+    return make_backend(work, **kwargs).execute("sh probe.sh")
+
+
+_SHM = (
+    "from multiprocessing import shared_memory as s; "
+    "m = s.SharedMemory(create=True, size=8); m.close(); m.unlink()"
+)
+_PTY = "import os, pty; m, s = pty.openpty(); os.write(s, b'x'); os.open(os.ttyname(s), os.O_RDWR)"
+
+
+@pytest.mark.parametrize(
+    ("setup", "body", "writes"),
+    [
+        (None, "touch inside.txt", True),
+        (None, 'touch "$TMPDIR/t" && mv "$TMPDIR/t" moved.txt', True),
+        (None, "ls /tmp > /dev/null", True),
+        (None, "echo probe > /proc/$$/task/$$/comm", True),
+        (None, f'"{sys.executable}" -c "{_SHM}"', True),
+        (None, f'"{sys.executable}" -c "{_PTY}"', True),
+        (None, "script -qec 'echo x' /dev/null", True),
+        ("venv", 'touch "$AGENT_ENV_DIR/installed"', True),
+        ("conda", 'touch "$AGENT_ENV_DIR/installed"', True),
+        ("added", 'touch "$HOME/data/new/x"', True),
+        ("ssh", 'echo x >> "$HOME/.ssh/known_hosts"', True),
+        (None, 'touch "$RESEARCH_ENV/x"', True),
+        # Landlock cannot keep skills/ read-only; the state names it.
+        (None, "mkdir -p skills && echo x > skills/probe.txt", True),
+        (None, 'touch "$HOME/outside.txt"', False),
+        ("ssh", 'touch "$HOME/.ssh/config"', False),
+        (None, 'touch "$DATA_DIR/x"', False),
+        (None, "touch /tmp/evo-sandbox-probe-$$", False),
+        (None, 'mv inside "$HOME/moved"', False),
+    ],
+)
+def test_writes_land_only_in_the_scope(
+    monkeypatch, tmp_path, home, work, setup, body, writes
+):
+    from EvoScientist import paths
+    from EvoScientist.setup.research_env import env_dir
+
+    if shutil.which("script") is None and body.startswith("script"):
+        pytest.skip("needs script(1)")
+    env = tmp_path / "env"
+    if setup in ("venv", "conda"):
+        (env / "bin").mkdir(parents=True)
+        (env / "bin" / "python").write_text("")
+        if setup == "venv":
+            (env / "pyvenv.cfg").write_text("")
+        else:
+            (env / "conda-meta").mkdir()
+        monkeypatch.setattr(
+            "EvoScientist.setup.research_env.agent_python",
+            lambda: str(env / "bin" / "python"),
+        )
+    if setup == "ssh":
+        (home / ".ssh").mkdir()
+        (home / ".ssh" / "known_hosts").write_text("")
+    if setup == "added":
+        from EvoScientist.config.settings import get_config_path
+
+        config = get_config_path()
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text('sandbox_writable_paths: "~/data/new"\n', encoding="utf-8")
+    (work / "inside").mkdir()
+    monkeypatch.setenv("AGENT_ENV_DIR", str(env))
+    monkeypatch.setenv("RESEARCH_ENV", str(env_dir()))
+    monkeypatch.setenv("DATA_DIR", str(paths.DATA_DIR))
+
+    try:
+        result = _run(work, body, skills_dir=work / "skills")
+    finally:
+        if setup == "added":
+            config.unlink()
+
+    if writes:
+        assert result.exit_code == 0, result.output
+    else:
+        assert result.exit_code != 0
+        assert "Permission denied" in result.output
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("layout", ["worktree", "submodule", "subfolder"])
+def test_git_commits_in_its_common_folder(tmp_path, work, layout):
+    def git(cwd, *args):
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+             "-c", "protocol.file.allow=always", *args],
+            cwd=cwd, check=True, capture_output=True,
+        )  # fmt: skip
+
+    main = tmp_path / "main"
+    main.mkdir()
+    git(main, "init", "-q")
+    git(main, "commit", "-q", "--allow-empty", "-m", "init")
+    if layout == "worktree":
+        git(main, "worktree", "add", "-q", str(tmp_path / "wt"))
+        repo = tmp_path / "wt"
+    elif layout == "submodule":
+        lib = tmp_path / "lib"
+        lib.mkdir()
+        git(lib, "init", "-q")
+        git(lib, "commit", "-q", "--allow-empty", "-m", "lib")
+        git(main, "submodule", "add", "-q", str(lib), "lib")
+        repo = main / "lib"
+    else:
+        repo = main / "sub"
+        repo.mkdir()
+
+    result = _run(
+        repo,
+        "git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m x",
+    )
+
+    assert result.exit_code == 0, result.output
+
+
+def test_ways_around_the_rules_are_refused(tmp_path, work):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("keep")
+    (work / "link").symlink_to(outside / "secret.txt")
+    probes = {
+        "hard link in": f"ln {outside}/secret.txt hard.txt",
+        "rename the workspace": f"mv {work} {work}-moved",
+        "write through a link": "echo x > link",
+        "another process's memory": f"echo x > /proc/{os.getpid()}/mem",
+    }
+    if _kernel_abi() >= 3:
+        by_path = f"import os; os.truncate('{outside}/secret.txt', 0)"
+        probes["truncate outside by path"] = f'"{sys.executable}" -c "{by_path}"'
+
+    result = _run(
+        work,
+        "\n".join(
+            f"{cmd} 2>/dev/null && echo 'GOT: {name}'" for name, cmd in probes.items()
+        ),
+    )
+
+    assert "GOT" not in result.output
+    assert (outside / "secret.txt").read_text() == "keep"
+    assert work.is_dir()
+
+
+def test_on_abi_2_only_truncation_by_path_gets_through(monkeypatch, tmp_path, work):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep")
+    real = ll.Landlock.probe
+
+    def abi_2(self):
+        refused = real(self)
+        self.abi = 2  # the rights an ABI 2 kernel handles, on this kernel
+        return refused
+
+    monkeypatch.setattr(ll.Landlock, "probe", abi_2)
+
+    # truncate(2) by path, without opening the file: what ABI 3 adds.
+    by_path = f"import os; os.truncate('{outside}', 0)"
+    result = _run(
+        work,
+        f'"{sys.executable}" -c "{by_path}" && echo TRUNCATED\n'
+        f"echo x >> {outside} 2>/dev/null && echo APPENDED\n",
+    )
+
+    assert "TRUNCATED" in result.output
+    assert "APPENDED" not in result.output
+    assert outside.read_text() == ""
+
+
+def test_writes_through_another_processs_proc_are_refused(tmp_path, work):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    with open(outside / "held.txt", "w") as held:
+        other = subprocess.Popen(["sleep", "46"], cwd=outside, stdout=held)
+    try:
+        targets = (f"root{outside}/via-root", "cwd/via-cwd", "fd/1")
+        result = _run(
+            work,
+            "\n".join(
+                f"echo x 2>/dev/null > /proc/{other.pid}/{t} && echo WROTE {t}"
+                for t in targets
+            ),
+        )
+    finally:
+        other.kill()
+        other.wait()
+
+    assert "WROTE" not in result.output
+    assert sorted(p.name for p in outside.iterdir()) == ["held.txt"]
+    assert (outside / "held.txt").read_text() == ""
+
+
+def test_commands_see_and_stop_processes_outside(work):
+    box = sandbox.for_session(work, None, None, dangerous=False)
+    bg.launch(
+        "echo $$ > pid.txt; touch ../outside-bg.txt; sleep 47", str(work), sandbox=box
+    )
+    (job,) = bg._PROCESSES.values()
+    # The launcher execs the shell in place: one pid.
+    assert int(wait_for(work / "pid.txt")) == job.pid == job.popen.pid
+
+    result = _run(work, f'ps -e > /dev/null && pgrep -f "sleep 47" && kill {job.pid}')
+
+    assert result.exit_code == 0, result.output
+    assert str(job.pid) in result.output.split()
+    assert gone(lambda: job.popen.poll() is None)
+    assert job.popen.returncode == -15
+    assert not (work.parent / "outside-bg.txt").exists()
+
+
+def test_stop_process_and_the_timeout_stop_the_command_and_its_children(work):
+    box = sandbox.for_session(work, None, None, dangerous=False)
+    bg.launch("sleep 48 & wait", str(work), sandbox=box)
+    (job,) = bg._PROCESSES.values()
+    assert gone(lambda: not children_running("sleep 48"))
+
+    bg.stop(job.process_id)
+
+    assert gone(lambda: children_running("sleep 48"))
+    assert bg.terminal_status(job) == "interrupted"
+    result = make_backend(work).execute("sleep 49 & wait", timeout=1)
+    assert result.exit_code == 124
+    assert gone(lambda: children_running("sleep 49"))
+
+
+def test_privileges_and_the_state(work):
+    sudo_outside = (
+        shutil.which("sudo") is not None
+        and subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+    )
+
+    result = _run(work, 'sudo -n true 2>/dev/null && echo "SUDO WORKS"\n')
+    state = sandbox.for_session(work, None, None, dangerous=False).state
+
+    if sudo_outside:
+        assert "SUDO WORKS" not in result.output
+    elif os.environ.get("EVO_TEST_LANDLOCK") == "required":
+        pytest.fail("sudo -n true fails outside the sandbox: nothing to compare")
+    assert state.launcher == "landlock"
+    assert any(f"{resolved(work / 'media')} is writable" in n for n in state.notes)

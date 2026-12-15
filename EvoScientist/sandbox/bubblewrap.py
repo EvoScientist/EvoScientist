@@ -103,7 +103,8 @@ class Bubblewrap:
         link = _replaceable_link(scope)
         if link is not None:
             raise SandboxRefused(f"The command did not run: {link}")
-        scope = _create_missing(scope)
+        make_missing_folders((*scope.writable, *scope.reopened))
+        scope = _without_missing(scope)
         read, write = os.pipe()
         # The shell runs only once bubblewrap's setup succeeded: it reports
         # its pid, then becomes the command. dash rejects a two-digit fd in a
@@ -291,23 +292,27 @@ def _writable(folder: Path, scope: WriteScope) -> bool:
     return writable
 
 
-def _create_missing(scope: WriteScope) -> WriteScope:
-    """Create the missing writable folders a mount needs before the launch,
-    and return the scope without the writable entries still missing; nothing
-    is removed after.
+def make_missing_folders(entries: Iterable[Entry]) -> None:
+    """Create the missing folders among ``entries`` before the launch, or
+    leave one out when it cannot be (logged at debug level); nothing is
+    removed after.
 
     A missing ``sandbox_writable_paths`` entry cannot be told from a file, so
     it is created as a folder too. A missing writable file (``known_hosts``)
-    is not created. A path still missing is left out: bubblewrap skips a
-    ``--bind-try`` source only when its lookup fails with ``ENOENT``, and one
-    under a file (``ENOTDIR``) would refuse every command.
+    is not created.
     """
-    for entry in (*scope.writable, *scope.reopened):
+    for entry in entries:
         if entry.kind is Kind.DIR and not os.path.lexists(entry.path):
             try:
                 os.makedirs(entry.path, exist_ok=True)
             except OSError as exc:
                 logger.debug(f"Left out {entry.path}: {exc}")
+
+
+def _without_missing(scope: WriteScope) -> WriteScope:
+    """The scope without the writable entries still missing: bubblewrap skips
+    a ``--bind-try`` source only when its lookup fails with ``ENOENT``, and
+    one under a file (``ENOTDIR``) would refuse every command."""
 
     def present(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:
         return tuple(e for e in entries if os.path.exists(e.path))
