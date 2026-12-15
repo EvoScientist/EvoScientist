@@ -534,7 +534,7 @@ async def test_async_subagent_follow_up_restores_the_link(sync, task_id, linked)
         else:
             await update.coroutine(**kwargs)
 
-    assert (session_sets.owner("child") == "parent") is linked
+    assert (session_sets.owner(task_id) == "parent") is linked
 
 
 def test_every_agent_has_the_editors_tools(monkeypatch, tmp_path):
