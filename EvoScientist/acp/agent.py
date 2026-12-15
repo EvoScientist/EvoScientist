@@ -14,10 +14,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from acp import (
     PROTOCOL_VERSION,
     InitializeResponse,
+    LoadSessionResponse,
     NewSessionResponse,
     PromptResponse,
     RequestError,
@@ -28,11 +30,20 @@ from acp.interfaces import Client
 from acp.schema import (
     AgentCapabilities,
     AllowedOutcome,
+    CloseSessionResponse,
     ConfigOptionUpdate,
     CurrentModeUpdate,
+    DeleteSessionResponse,
     Implementation,
+    ListSessionsResponse,
     PermissionOption,
     PromptCapabilities,
+    ResumeSessionResponse,
+    SessionCapabilities,
+    SessionCloseCapabilities,
+    SessionDeleteCapabilities,
+    SessionListCapabilities,
+    SessionResumeCapabilities,
     ToolCallUpdate,
 )
 
@@ -58,6 +69,13 @@ logger = logging.getLogger(__name__)
 _AUTH_REQUIRED = -32000
 _INVALID_PARAMS = -32602
 _INTERNAL = -32603
+_NOT_FOUND = -32002
+# Sessions per ``session/list`` page.
+_PAGE = 20
+# How long ``session/close`` waits for a stopped turn to finish.
+_CLOSE_WAIT_SECONDS = 10.0
+# How long a prompt waits for another client's run on its thread.
+_BUSY_WAIT_SECONDS = 5.0
 
 _ALLOW = "allow"
 _ALLOW_SESSION = "allow-session"
@@ -70,6 +88,14 @@ _MCP_GAP = (
 _ASK_LATER = (
     "Ask applies from your next prompt: this turn started in Auto-approve and "
     "keeps running without asking. Stop it to be asked now."
+)
+_RUNNING_ELSEWHERE = (
+    "\n\n_Another app is running a turn in this conversation. Reopen it once that "
+    "turn ends to see the rest; your next message can be sent then._\n\n"
+)
+_ENDED_ELSEWHERE = (
+    "\n\n_Another app finished a turn in this conversation while it opened. "
+    "Reopen it to see the rest._\n\n"
 )
 
 
@@ -94,6 +120,8 @@ class _Session:
     # What the turn waits on, which decides how a cancel stops it.
     phase: str = "run"
     translator: Translator | None = None
+    # ``session/close`` has started: no new turn may begin.
+    closing: bool = False
 
 
 def _tool_path(uri: str, work_dir: Path, *, dangerous: bool) -> str:
@@ -203,10 +231,25 @@ class EvoScientistAgent:
             self._gateway_url = url
         return self._gateway
 
+    async def _live_gateway(self) -> Any:
+        """The gateway, after starting a server that stopped since."""
+        from ..langgraph_dev.manager import ask
+
+        gateway = await self._ready_gateway()
+        started = self._server
+        # A busy server answers late; only a stopped one refuses.
+        if await asyncio.to_thread(ask, self._gateway_url) == "refused":
+            if self._server is started:
+                self._server = None
+            gateway = await self._ready_gateway()
+        return gateway
+
     def _session(self, session_id: str) -> _Session:
         session = self._sessions.get(session_id)
         if session is None:
-            raise RequestError(_INVALID_PARAMS, f"Unknown session {session_id}")
+            raise RequestError(
+                _NOT_FOUND, f"Unknown session {session_id}", {"sessionId": session_id}
+            )
         return session
 
     async def _send(self, session_id: str, update: Any) -> None:
@@ -225,7 +268,14 @@ class EvoScientistAgent:
         return InitializeResponse(
             protocol_version=PROTOCOL_VERSION,
             agent_capabilities=AgentCapabilities(
-                prompt_capabilities=PromptCapabilities(embedded_context=True)
+                load_session=True,
+                prompt_capabilities=PromptCapabilities(embedded_context=True),
+                session_capabilities=SessionCapabilities(
+                    list=SessionListCapabilities(),
+                    resume=SessionResumeCapabilities(),
+                    close=SessionCloseCapabilities(),
+                    delete=SessionDeleteCapabilities(),
+                ),
             ),
             auth_methods=[],
             agent_info=Implementation(
@@ -235,9 +285,7 @@ class EvoScientistAgent:
             ),
         )
 
-    async def new_session(
-        self, cwd: str, mcp_servers: list[Any] | None = None, **kwargs: Any
-    ) -> NewSessionResponse:
+    def _require_credentials(self) -> None:
         config = self._config
         if not provider_ready(config, config.provider):
             raise RequestError(
@@ -245,6 +293,29 @@ class EvoScientistAgent:
                 f"EvoScientist has no credentials for {config.provider}. "
                 "Run `EvoSci onboard` in a terminal to set them up.",
             )
+
+    async def _open(self, session_id: str, dirs: Any, *, mcp_servers: Any) -> _Session:
+        """Hold a session for *session_id*, with the config's mode and model."""
+        from ..gateway.types import GraphTarget
+
+        config = self._config
+        session = _Session(
+            session_id=session_id,
+            work_dir=dirs.work_dir,
+            target=GraphTarget(**dirs.metadata()),
+            dirs=dirs,
+            mode=initial_mode(config),
+            model=(config.model, config.provider),
+            models=await model_entries(config),
+            mcp_notice=bool(mcp_servers),
+        )
+        self._sessions[session_id] = session
+        return session
+
+    async def new_session(
+        self, cwd: str, mcp_servers: list[Any] | None = None, **kwargs: Any
+    ) -> NewSessionResponse:
+        self._require_credentials()
         folder = Path(cwd)
         if not folder.is_absolute():
             raise RequestError(_INVALID_PARAMS, f"cwd must be an absolute path: {cwd}")
@@ -257,28 +328,289 @@ class EvoScientistAgent:
         from ..paths import SessionDirs, Workspace
 
         dirs = SessionDirs(Workspace(folder))
-        target = GraphTarget(**dirs.metadata())
         thread_id = await gateway.create_thread(
-            target, metadata=build_metadata(dirs, config.model)
+            GraphTarget(**dirs.metadata()),
+            metadata=build_metadata(dirs, self._config.model),
         )
-        mode = initial_mode(config)
-        model = (config.model, config.provider)
-        session = _Session(
-            session_id=thread_id,
-            work_dir=dirs.work_dir,
-            target=target,
-            dirs=dirs,
-            mode=mode,
-            model=model,
-            models=await model_entries(config),
-            mcp_notice=bool(mcp_servers),
-        )
-        self._sessions[thread_id] = session
+        session = await self._open(thread_id, dirs, mcp_servers=mcp_servers)
         return NewSessionResponse(
             session_id=thread_id,
-            modes=mode_state(mode),
+            modes=mode_state(session.mode),
             config_options=_options(session),
         )
+
+    async def load_session(
+        self,
+        cwd: str,
+        session_id: str,
+        mcp_servers: list[Any] | None = None,
+        **kwargs: Any,
+    ) -> LoadSessionResponse:
+        session = await self._reopen(cwd, session_id, mcp_servers)
+        # Asked before the messages are read, and again after: a call without a
+        # result may belong to a run that is under way at either point.
+        kept_open = await self._replay(
+            session, running=await self._running_elsewhere(session)
+        )
+        # Asked again for the notice: the run may have paused or ended during the
+        # replay.
+        running = await self._running_elsewhere(session)
+        await self._tell_left_open(session, running=running, kept_open=kept_open)
+        return LoadSessionResponse(
+            modes=mode_state(session.mode), config_options=_options(session)
+        )
+
+    async def resume_session(
+        self,
+        session_id: str,
+        cwd: str,
+        mcp_servers: list[Any] | None = None,
+        **kwargs: Any,
+    ) -> ResumeSessionResponse:
+        session = await self._reopen(cwd, session_id, mcp_servers)
+        running = await self._running_elsewhere(session)
+        await self._tell_left_open(session, running=running)
+        return ResumeSessionResponse(
+            modes=mode_state(session.mode), config_options=_options(session)
+        )
+
+    async def _reopen(
+        self, cwd: str, session_id: str, mcp_servers: list[Any] | None
+    ) -> _Session:
+        """A stored conversation as a session, in the folder it belongs to."""
+        from ..paths import SessionDirs, normalize_path
+
+        open_session = self._sessions.get(session_id)
+        if open_session is not None and open_session.turn is not None:
+            # Replacing it would leave its running turn out of reach.
+            raise RequestError(
+                _INVALID_PARAMS,
+                f"Session {session_id} is running a prompt; reopen it once that ends",
+            )
+        self._require_credentials()
+        gateway = await self._live_gateway()
+        metadata = await gateway.get_thread_metadata(session_id) or {}
+        dirs = await asyncio.to_thread(
+            SessionDirs.from_stored,
+            metadata.get("workspace_dir"),
+            metadata.get("run_dir"),
+        )
+        if dirs is None:
+            raise RequestError(
+                _NOT_FOUND, f"Unknown session {session_id}", {"sessionId": session_id}
+            )
+        root = dirs.workspace.root
+        if await asyncio.to_thread(normalize_path, cwd) != root:
+            raise RequestError(
+                _INVALID_PARAMS, f"Session {session_id} belongs to {root}, not {cwd}"
+            )
+        await self._register(root)
+        return await self._open(session_id, dirs, mcp_servers=mcp_servers)
+
+    async def _running_elsewhere(self, session: _Session) -> bool:
+        """Whether another app is running a turn on the thread."""
+        gateway = await self._ready_gateway()
+        return not await gateway.wait_until_idle(
+            session.target, session.session_id, timeout=0
+        )
+
+    async def _replay(self, session: _Session, *, running: bool) -> bool:
+        """Send the stored conversation as the updates a live turn sends.
+
+        Returns whether calls without a result were left open for a run that
+        another app had under way.
+        """
+        from acp.schema import UserMessageChunk
+
+        from ..stream.replay import history_events
+        from .translate import text
+
+        gateway = await self._ready_gateway()
+        messages = await gateway.get_thread_messages(session.session_id)
+        running = running or await self._running_elsewhere(session)
+        translator = Translator(session.work_dir, dangerous=self._config.dangerous_mode)
+        for event in history_events(messages):
+            kind = event.get("type")
+            if kind == "user_message":
+                # Without an id, an editor joins two messages in a row.
+                update: Any = (
+                    UserMessageChunk(
+                        session_update="user_message_chunk",
+                        message_id=str(uuid4()),
+                        content=text(event["content"]),
+                    )
+                    if event.get("content")
+                    else agent_message(f"\n\n_{event.get('label')}_\n\n")
+                )
+                await self._send(session.session_id, update)
+            elif kind == "summarization":
+                summary = event.get("content") or ""
+                await self._send(
+                    session.session_id,
+                    agent_message(
+                        f"_Summary of the earlier conversation:_\n\n{summary}\n\n"
+                    ),
+                )
+            else:
+                for update in translator.translate(event):
+                    await self._send(session.session_id, update)
+        if not running:
+            for update in translator.close_open_calls():
+                await self._send(session.session_id, update)
+        return running
+
+    async def _tell_left_open(
+        self, session: _Session, *, running: bool, kept_open: bool = False
+    ) -> None:
+        """Say that another app is running a turn here, or left one paused, or
+        ended one whose calls the replay left open."""
+        from ..stream.events import _snapshot_interrupt_ids
+
+        if running:
+            await self._send(session.session_id, agent_message(_RUNNING_ELSEWHERE))
+            return
+        gateway = await self._ready_gateway()
+        paused = False
+        try:
+            snapshot = await gateway.get_state_snapshot(
+                session.target, session.session_id
+            )
+            paused = bool(_snapshot_interrupt_ids(snapshot))
+        except Exception:
+            logger.warning(
+                "Could not read the state of thread %s",
+                session.session_id,
+                exc_info=True,
+            )
+        if kept_open and not paused:
+            await self._send(session.session_id, agent_message(_ENDED_ELSEWHERE))
+        elif paused:
+            await self._send(
+                session.session_id,
+                agent_message(
+                    "_This conversation stopped at an approval or a question in "
+                    "another app. Your next message closes it as unanswered._\n\n"
+                ),
+            )
+
+    async def list_sessions(
+        self, cwd: str | None = None, cursor: str | None = None, **kwargs: Any
+    ) -> ListSessionsResponse:
+        from acp.schema import SessionInfo
+        from langchain_core.messages import convert_to_messages
+
+        from ..gateway.types import DEFAULT_GRAPH_ID, GraphTarget
+        from ..paths import Workspace
+
+        gateway = await self._live_gateway()
+        try:
+            offset = int(cursor or 0)
+        except ValueError as exc:
+            raise RequestError(_INVALID_PARAMS, f"Invalid cursor {cursor}") from exc
+        metadata: dict[str, Any] = {"graph_id": DEFAULT_GRAPH_ID}
+        if cwd:
+            workspace = Workspace(Path(cwd))
+            metadata["workspace_dir"] = workspace.key
+            if not offset:
+                await self._restore_threads(workspace)
+                gateway = await self._ready_gateway()
+        threads = await gateway.thread_store.client.threads.search(
+            metadata=metadata,
+            limit=_PAGE,
+            offset=offset,
+            sort_by="updated_at",
+            sort_order="desc",
+            # The rest of a row is the whole conversation.
+            select=["thread_id", "metadata", "updated_at"],
+        )
+        sessions = []
+        for thread in threads:
+            thread_metadata = thread.get("metadata") or {}
+            workspace_dir = thread_metadata.get("workspace_dir")
+            if not workspace_dir:
+                continue
+            title = None
+            # The whole state: after a compaction, ``get_thread_messages`` starts
+            # with the summary.
+            try:
+                values = await gateway.get_state_values(
+                    GraphTarget(workspace_dir=workspace_dir), thread["thread_id"]
+                )
+                messages = convert_to_messages(values.get("messages") or [])
+                if not messages:
+                    continue  # opened, never used
+                title = _title(messages)
+            except Exception:
+                logger.warning(
+                    "Could not read thread %s", thread["thread_id"], exc_info=True
+                )
+            updated = thread.get("updated_at")
+            sessions.append(
+                SessionInfo(
+                    session_id=thread["thread_id"],
+                    cwd=str(Workspace.as_stored(workspace_dir).root),
+                    title=title,
+                    updated_at=updated.isoformat()
+                    if hasattr(updated, "isoformat")
+                    else updated,
+                )
+            )
+        return ListSessionsResponse(
+            sessions=sessions,
+            next_cursor=str(offset + _PAGE) if len(threads) == _PAGE else None,
+        )
+
+    async def close_session(
+        self, session_id: str, **kwargs: Any
+    ) -> CloseSessionResponse:
+        session = self._sessions.get(session_id)
+        if session is not None:
+            session.closing = True
+        turn = session.turn if session is not None else None
+        if session is not None and turn is not None:
+            if not session.cancelled and session.phase != "ending":
+                session.cancelled = True
+                turn.cancel()
+            # The turn's last updates go out before close answers.
+            try:
+                await asyncio.wait({turn}, timeout=_CLOSE_WAIT_SECONDS)
+            except asyncio.CancelledError:
+                # The editor gave up on closing: the session stays usable.
+                session.closing = False
+                raise
+        self._sessions.pop(session_id, None)
+        return CloseSessionResponse()
+
+    async def delete_session(
+        self, session_id: str, **kwargs: Any
+    ) -> DeleteSessionResponse:
+        await self.close_session(session_id)
+        gateway = await self._live_gateway()
+        await gateway.delete_thread(session_id)
+        return DeleteSessionResponse()
+
+    async def _restore_threads(self, workspace: Any) -> None:
+        """Register a registered folder again, which adds the conversations the
+        TUI and CLI held in it since."""
+        from ..langgraph_dev.registration import (
+            RegistrationError,
+            ServerUnusableError,
+            served_projects,
+        )
+
+        try:
+            projects = await asyncio.to_thread(served_projects, self._gateway_url)
+            if any(
+                project["workspace_dir"] == workspace.key and not project.get("missing")
+                for project in projects
+            ):
+                await self._register(workspace.root)
+        except (RegistrationError, ServerUnusableError, RequestError):
+            logger.warning(
+                "Could not register %s; its list may miss conversations",
+                workspace.root,
+                exc_info=True,
+            )
 
     async def _ensure_server(self, folder: Path) -> None:
         """Start the server again when it stopped since the session opened."""
@@ -374,6 +706,8 @@ class EvoScientistAgent:
         self, session_id: str, prompt: list[Any], **kwargs: Any
     ) -> PromptResponse:
         session = self._session(session_id)
+        if session.closing:
+            raise RequestError(_INVALID_PARAMS, f"Session {session_id} is closing")
         if session.turn is not None:
             raise RequestError(
                 _INVALID_PARAMS, "A prompt is already running in this session"
@@ -473,6 +807,17 @@ class EvoScientistAgent:
             dangerous=self._config.dangerous_mode,
         )
         session.translator = translator
+        # Waited for here, before the phase changes: a stop during the gateway's
+        # own wait would end the other client's run.
+        gateway = await self._ready_gateway()
+        if not await gateway.wait_until_idle(
+            session.target, sid, timeout=_BUSY_WAIT_SECONDS
+        ):
+            raise RequestError(
+                _INTERNAL,
+                "A turn is still running in this conversation. Your message was "
+                "not sent: send it again once that turn ends.",
+            )
         run_input: Any = message
         # A reject after other answers: those run first, then the turn ends
         # and the pauses left are closed as rejected.
@@ -714,6 +1059,13 @@ class EvoScientistAgent:
                 sid,
                 exc_info=True,
             )
+
+
+def _title(messages: list[Any]) -> str | None:
+    """The first thing the user said."""
+    from ..sessions import _extract_preview
+
+    return " ".join(_extract_preview(messages, max_len=120).split()) or None
 
 
 def _approval_settings(config: Any, mode: str) -> Any:

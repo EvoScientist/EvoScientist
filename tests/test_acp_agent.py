@@ -364,7 +364,7 @@ async def test_ask_picked_in_an_auto_approve_turn_says_it_applies_later(
     turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
     async with asyncio.timeout(5):
         while not editor.messages():
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
     await agent.set_session_mode(session_id=sid, mode_id="ask")
     during = editor.messages()
     hold.set()
@@ -692,7 +692,7 @@ async def test_cancel_while_running_stops_the_thread(monkeypatch, tmp_path, conf
     turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
     async with asyncio.timeout(5):
         while not editor.updates:
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
     await agent.cancel(session_id=sid)
     response = await asyncio.wait_for(turn, 5)
 
@@ -738,7 +738,7 @@ async def test_editor_leaving_mid_turn_stops_the_thread(monkeypatch, tmp_path, c
     turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
     async with asyncio.timeout(5):
         while not editor.updates:
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.01)
     turn.cancel()  # what the SDK does when the connection closes
     with pytest.raises(asyncio.CancelledError):
         await turn
@@ -760,17 +760,17 @@ async def test_editor_gone_at_a_permission_closes_the_pause(
 
     cancelled = asyncio.Event()
 
-    async def gone(**_kwargs):
-        loop = asyncio.get_running_loop()
-        loop.call_soon(lambda: (turn.cancel(), cancelled.set()))
-        raise ConnectionError("Connection closed")
-
     async def slow_idle(*_args, **_kwargs):
         await cancelled.wait()
         return True
 
+    async def gone(**_kwargs):
+        gateway.wait_until_idle = slow_idle
+        loop = asyncio.get_running_loop()
+        loop.call_soon(lambda: (turn.cancel(), cancelled.set()))
+        raise ConnectionError("Connection closed")
+
     editor.request_permission = gone
-    gateway.wait_until_idle = slow_idle
     turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(turn, 5)
@@ -1000,6 +1000,436 @@ async def test_link_to_another_host_stays_a_link(monkeypatch, tmp_path, config):
     assert gateway.requests[0].message == uri
 
 
+# --- reopening, listing and removing sessions -------------------------------
+
+
+def _stored(tmp_path, **store_kwargs) -> FakeGraphGateway:
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from tests.fakes.common import FakeThreadStore
+
+    messages = [HumanMessage(content="hi there"), AIMessage(content="hello")]
+    store = FakeThreadStore(
+        metadata={"workspace_dir": Workspace(tmp_path).key},
+        messages=messages,
+        **store_kwargs,
+    )
+    return FakeGraphGateway(thread_store=store, state_values={"messages": messages})
+
+
+async def _agent(monkeypatch, config, gateway, editor) -> EvoScientistAgent:
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.serve_project",
+        lambda _config, _folder: SimpleNamespace(served=True, error=None),
+    )
+    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.ask", lambda _url: "own")
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.registration.served_projects", lambda _url: []
+    )
+    monkeypatch.setattr(
+        "EvoScientist.gateway.runtime.create_runtime_gateways",
+        lambda **_kw: SimpleNamespace(graph_gateway=gateway),
+    )
+    agent = EvoScientistAgent(config)
+    agent.on_connect(editor)
+    return agent
+
+
+async def test_initialize_offers_past_sessions(config):
+    response = await EvoScientistAgent(config).initialize(protocol_version=1)
+
+    offered = response.agent_capabilities
+    assert offered.load_session
+    assert set(offered.session_capabilities.model_dump(exclude_none=True)) == {
+        "list",
+        "resume",
+        "close",
+        "delete",
+    }
+
+
+@pytest.mark.parametrize(
+    ("method", "replayed"), [("load_session", True), ("resume_session", False)]
+)
+@pytest.mark.parametrize("left", ["approval", "running", None])
+async def test_reopened_session_replays_on_load_and_tells_what_was_left(
+    monkeypatch, tmp_path, config, method, replayed, left
+):
+    gateway = _stored(tmp_path)
+    gateway.idle = left != "running"
+    if left == "approval":
+        gateway.checkpoint = parked_agent()
+        gateway.checkpoint.interrupts = ({"id": "i-1"},)
+    editor = FakeEditor()
+    agent = await _agent(monkeypatch, config, gateway, editor)
+
+    response = await getattr(agent, method)(cwd=str(tmp_path), session_id="t-1")
+
+    assert response.modes.current_mode_id == "ask"
+    users = [
+        u.content.text
+        for u in editor.updates
+        if u.session_update == "user_message_chunk"
+    ]
+    assert users == (["hi there"] if replayed else [])
+    assert ("hello" in editor.messages()) is replayed
+    assert ("stopped at an approval" in editor.messages()) is (left == "approval")
+    assert ("is running a turn" in editor.messages()) is (left == "running")
+    # The reopened session takes prompts.
+    gateway.idle = True
+    gateway.stream = scripted_stream([[DONE]])
+    await agent.prompt(session_id="t-1", prompt=_text("again"))
+    assert gateway.requests[0].thread_id == "t-1"
+
+
+@pytest.mark.parametrize(
+    "probes",
+    [
+        (True, True, True),
+        (False, False, False),
+        # Another app starts its run before the messages are read.
+        (True, False, False),
+        # Another app's run ends during the replay; still running at the read,
+        # so the read is not asked about.
+        (False, True, True),
+    ],
+    ids=["idle", "running", "starts-before-the-read", "ends-during-the-replay"],
+)
+async def test_load_replays_a_long_conversation(monkeypatch, tmp_path, config, probes):
+    """Its summary, messages that do not run together, and its calls; a call
+    without a result failed, unless another app still runs it."""
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    from EvoScientist.message_meta import RUBRIC_GRADER_SOURCE
+
+    def harness(content, source):
+        return HumanMessage(content=content, additional_kwargs={"lc_source": source})
+
+    def call(call_id):
+        return AIMessage(
+            content="",
+            tool_calls=[{"name": "execute", "args": {"command": "ls"}, "id": call_id}],
+        )
+
+    gateway = _stored(tmp_path)
+    answers = iter(probes)
+
+    async def wait_until_idle(*_args, timeout, **_kw):
+        return next(answers)
+
+    gateway.wait_until_idle = wait_until_idle
+    gateway.thread_store.messages = [
+        harness("<summary>we fixed the build</summary>", "summarization"),
+        HumanMessage(content="write it"),
+        HumanMessage(content="in English"),
+        call("c1"),
+        ToolMessage(content="a.txt", tool_call_id="c1"),
+        AIMessage(content="The draft."),
+        harness("too long", RUBRIC_GRADER_SOURCE),
+        AIMessage(content="A shorter draft."),
+        call("c2"),
+    ]
+    editor = FakeEditor()
+    agent = await _agent(monkeypatch, config, gateway, editor)
+
+    await agent.load_session(cwd=str(tmp_path), session_id="t-1")
+
+    users = [u for u in editor.updates if u.session_update == "user_message_chunk"]
+    assert [u.content.text for u in users] == ["write it", "in English"]
+    assert len({u.message_id for u in users} - {None}) == 2
+    assert "we fixed the build" in editor.messages()
+    assert "revision requested" in editor.messages()
+    assert "The draft.A shorter" not in editor.messages()
+    calls = [
+        (u.tool_call_id, u.status)
+        for u in editor.updates
+        if u.session_update in ("tool_call", "tool_call_update")
+    ]
+    assert calls == [
+        ("c1", "in_progress"),
+        ("c1", "completed"),
+        ("c2", "in_progress"),
+        *([("c2", "failed")] if all(probes[:2]) else []),
+    ]
+    assert ("is running a turn" in editor.messages()) is not probes[2]
+    finished = "finished a turn" in editor.messages()
+    assert finished is (not all(probes[:2]) and probes[2])
+
+
+async def test_reopened_run_mode_session_keeps_its_run_folder(
+    monkeypatch, tmp_path, config
+):
+    run_dir = Workspace(tmp_path).runs_dir / "exp1"
+    gateway = _stored(tmp_path)
+    gateway.thread_store.metadata["run_dir"] = run_dir.as_posix()
+    gateway.stream = scripted_stream([[DONE]])
+    agent = await _agent(monkeypatch, config, gateway, FakeEditor())
+
+    await agent.load_session(cwd=str(tmp_path), session_id="t-1")
+    await agent.prompt(session_id="t-1", prompt=_text("go on"))
+
+    assert gateway.requests[0].target.run_dir == run_dir.as_posix()
+
+
+@pytest.mark.parametrize(
+    ("metadata", "code"),
+    [(None, -32002), ({"workspace_dir": "/somewhere/else"}, -32602)],
+)
+async def test_load_refuses_unknown_sessions_and_other_folders(
+    monkeypatch, tmp_path, config, metadata, code
+):
+    gateway = _stored(tmp_path)
+    gateway.thread_store.metadata = metadata
+    agent = await _agent(monkeypatch, config, gateway, FakeEditor())
+
+    with pytest.raises(RequestError) as caught:
+        await agent.load_session(cwd=str(tmp_path), session_id="t-1")
+
+    assert caught.value.code == code
+
+
+async def test_list_pages_the_folders_threads(monkeypatch, tmp_path, config):
+    from EvoScientist.gateway.types import DEFAULT_GRAPH_ID
+
+    key = Workspace(tmp_path).key
+    mine = {"graph_id": DEFAULT_GRAPH_ID, "workspace_dir": key}
+    stored = (
+        [{"thread_id": f"t-{i:02}", "metadata": mine} for i in range(25)]
+        + [{"thread_id": "other-folder", "metadata": {**mine, "workspace_dir": "/x"}}]
+        + [{"thread_id": "other-graph", "metadata": {**mine, "graph_id": "other"}}]
+    )
+
+    for minute, row in enumerate(stored):
+        row["updated_at"] = f"2026-12-12T00:{minute:02}:00Z"
+
+    async def search(*, metadata, limit, offset, sort_by, sort_order, select):
+        rows = [
+            row
+            for row in stored
+            if all(row["metadata"].get(k) == v for k, v in metadata.items())
+        ]
+        rows.sort(key=lambda row: row[sort_by], reverse=sort_order == "desc")
+        # Only the asked columns: a whole row carries the conversation.
+        return [{k: row[k] for k in select} for row in rows[offset : offset + limit]]
+
+    gateway = _stored(tmp_path)
+    gateway.thread_store.client = SimpleNamespace(
+        threads=SimpleNamespace(search=search)
+    )
+    agent = await _agent(monkeypatch, config, gateway, FakeEditor())
+
+    first = await agent.list_sessions(cwd=str(tmp_path))
+    second = await agent.list_sessions(cwd=str(tmp_path), cursor=first.next_cursor)
+
+    assert [s.session_id for s in [*first.sessions, *second.sessions]] == [
+        f"t-{i:02}" for i in reversed(range(25))
+    ]
+    assert len(first.sessions) == 20
+    assert second.next_cursor is None
+    assert first.sessions[0].cwd == str(Workspace(tmp_path).root)
+    assert first.sessions[0].updated_at == "2026-12-12T00:24:00Z"
+
+
+async def test_list_titles_sessions_and_skips_those_never_used(
+    monkeypatch, tmp_path, config
+):
+    folder = {"workspace_dir": Workspace(tmp_path).key}
+
+    def said(content):
+        return {"type": "human", "content": content}
+
+    stored = {
+        "used": [said("Reproduce\nthe table"), said("yes")],
+        "unused": [],
+        "no-folder": [said("hi")],
+        "unreadable": RuntimeError("graph failed to build"),
+        "malformed": [said([{"type": "text", "text": None}])],
+    }
+
+    async def search(**_kw):
+        return [
+            {"thread_id": tid, "metadata": {} if tid == "no-folder" else folder}
+            for tid in stored
+        ]
+
+    async def state_values(_target, thread_id):
+        if isinstance(stored[thread_id], Exception):
+            raise stored[thread_id]
+        return {"messages": stored[thread_id]}
+
+    gateway = _stored(tmp_path)
+    gateway.thread_store.client = SimpleNamespace(
+        threads=SimpleNamespace(search=search)
+    )
+    gateway.get_state_values = state_values
+    agent = await _agent(monkeypatch, config, gateway, FakeEditor())
+
+    listed = await agent.list_sessions()
+
+    assert {s.session_id: s.title for s in listed.sessions} == {
+        "used": "Reproduce the table",
+        "unreadable": None,
+        "malformed": None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("project", "served", "listed"),
+    [
+        ({}, True, ["t-1", "t-tui"]),
+        ({}, False, ["t-1"]),
+        ({"missing": True}, True, ["t-1"]),
+        ({"workspace_dir": "/other"}, True, ["t-1"]),
+    ],
+    ids=["registered", "refused", "folder gone", "not registered"],
+)
+async def test_list_registers_a_registered_folder_again(
+    monkeypatch, tmp_path, config, project, served, listed
+):
+    """A registration is what tells the server of the TUI's conversations."""
+    folder = Workspace(tmp_path)
+    threads = ["t-1"]
+
+    def serve(_config, root):
+        if root is not None and served:
+            threads.append("t-tui")
+        return SimpleNamespace(served=root is None or served, error="refused")
+
+    async def search(**_kw):
+        metadata = {"workspace_dir": folder.key}
+        return [{"thread_id": tid, "metadata": metadata} for tid in threads]
+
+    gateway = _stored(tmp_path)
+    gateway.thread_store.client = SimpleNamespace(
+        threads=SimpleNamespace(search=search)
+    )
+    agent = await _agent(monkeypatch, config, gateway, FakeEditor())
+    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.registration.served_projects",
+        lambda _url: [{"workspace_dir": folder.key, **project}],
+    )
+
+    response = await agent.list_sessions(cwd=str(tmp_path))
+
+    assert [s.session_id for s in response.sessions] == listed
+
+
+@pytest.mark.parametrize("request_", ["list", "load", "delete"])
+async def test_past_sessions_start_a_stopped_server_again(
+    monkeypatch, tmp_path, config, request_
+):
+    async def search(**_kw):
+        return []
+
+    gateway = _stored(tmp_path)
+    gateway.thread_store.client = SimpleNamespace(
+        threads=SimpleNamespace(search=search)
+    )
+    agent = await _agent(monkeypatch, config, gateway, FakeEditor())
+    await agent.list_sessions()
+    starts = []
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.serve_project",
+        lambda _config, folder: (
+            starts.append(folder) or SimpleNamespace(served=True, error=None)
+        ),
+    )
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.ask", lambda _url: "refused"
+    )
+
+    if request_ == "list":
+        await agent.list_sessions()
+    elif request_ == "load":
+        await agent.load_session(cwd=str(tmp_path), session_id="t-1")
+    else:
+        await agent.delete_session(session_id="t-1")
+
+    assert starts[0] is None
+
+
+async def test_reopening_a_session_with_a_running_turn_is_refused(
+    monkeypatch, tmp_path, config
+):
+    hold = asyncio.Event()
+    gateway = _stored(tmp_path)
+    gateway.stream = scripted_stream(
+        [[{"type": "text", "content": "working"}]], hold=hold
+    )
+    editor = FakeEditor()
+    agent = await _agent(monkeypatch, config, gateway, editor)
+    await agent.load_session(cwd=str(tmp_path), session_id="t-1")
+    turn = asyncio.create_task(agent.prompt(session_id="t-1", prompt=_text("go")))
+    async with asyncio.timeout(5):
+        while not any(
+            u.session_update == "agent_message_chunk" and u.content.text == "working"
+            for u in editor.updates
+        ):
+            await asyncio.sleep(0.01)
+
+    with pytest.raises(RequestError):
+        await agent.resume_session(cwd=str(tmp_path), session_id="t-1")
+    await agent.cancel(session_id="t-1")
+    await asyncio.wait_for(turn, 5)
+
+
+async def test_close_stops_a_running_turn_and_delete_removes_the_thread(
+    monkeypatch, tmp_path, config
+):
+    hold = asyncio.Event()
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[{"type": "text", "content": "working"}]], hold=hold)
+    )
+    editor = FakeEditor()
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+    turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
+    async with asyncio.timeout(5):
+        while not editor.updates:
+            await asyncio.sleep(0.01)
+
+    await agent.delete_session(session_id=sid)
+    # Close waits for the stopped turn: it has already answered.
+    assert turn.done()
+    response = turn.result()
+    await agent.close_session(session_id="unknown")
+
+    assert response.stop_reason == "cancelled"
+    assert gateway.cancelled == [sid]
+    assert ("delete_thread", sid) in gateway.thread_store.calls
+    with pytest.raises(RequestError) as caught:
+        await agent.prompt(session_id=sid, prompt=_text("gone"))
+    assert (caught.value.code, caught.value.data) == (-32002, {"sessionId": sid})
+
+
+@pytest.mark.parametrize("stop", ["cancel", "close_session", None])
+async def test_prompt_waits_for_another_apps_run_and_leaves_it_alone(
+    monkeypatch, tmp_path, config, stop
+):
+    waiting, ended = asyncio.Event(), asyncio.Event()
+    gateway = FakeGraphGateway(stream=scripted_stream([[DONE]]))
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, FakeEditor())
+
+    async def wait_until_idle(*_args, **_kw):
+        waiting.set()
+        await ended.wait()
+        return False  # still running when the wait is over
+
+    gateway.wait_until_idle = wait_until_idle
+    turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
+    await asyncio.wait_for(waiting.wait(), 5)
+
+    if stop is None:
+        ended.set()
+        with pytest.raises(RequestError, match="not sent"):
+            await asyncio.wait_for(turn, 5)
+    else:
+        await getattr(agent, stop)(session_id=sid)
+        response = await asyncio.wait_for(turn, 5)
+        assert response.stop_reason == "cancelled"
+    assert (gateway.cancelled, gateway.requests) == ([], [])
+
+
 async def test_cancelled_session_new_does_not_cancel_the_server_start(
     monkeypatch, tmp_path, config
 ):
@@ -1059,3 +1489,30 @@ async def test_cancel_while_a_turn_ends_leaves_the_session_usable(
     second = await agent.prompt(session_id=sid, prompt=_text("two"))
 
     assert (first.stop_reason, second.stop_reason) == ("end_turn", "end_turn")
+
+
+async def test_a_cancelled_close_leaves_the_session_usable(
+    monkeypatch, tmp_path, config
+):
+    hold = asyncio.Event()
+    gateway = FakeGraphGateway(
+        stream=scripted_stream(
+            [[{"type": "text", "content": "working"}], [DONE]], hold=hold
+        )
+    )
+    editor = FakeEditor()
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+    turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
+    async with asyncio.timeout(5):
+        while not editor.updates:
+            await asyncio.sleep(0.01)
+
+    closing = asyncio.create_task(agent.close_session(session_id=sid))
+    await asyncio.sleep(0)
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    await asyncio.wait_for(turn, 5)
+    response = await agent.prompt(session_id=sid, prompt=_text("again"))
+
+    assert response.stop_reason == "end_turn"
