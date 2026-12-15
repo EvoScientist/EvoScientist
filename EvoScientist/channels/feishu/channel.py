@@ -573,7 +573,12 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             try:
                 await self._feishu_send(reply_url, body, headers)
                 return
-            except Exception as e:
+            except RuntimeError as e:
+                # A new message would hit the same permission error or rate
+                # limit (and leave the thread), so the retry policy decides.
+                delay = self._extract_retry_after(e)
+                if delay is None or delay == self._rate_limit_delay:
+                    raise
                 logger.warning(f"Feishu reply failed, sending as a new message: {e}")
 
         # Normal send (non-reply or reply fallback)
@@ -592,7 +597,11 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             try:
                 await self._feishu_send(url, body, headers)
                 return
-            except Exception as e:
+            except RuntimeError as e:
+                # Plain text only helps when the post body was rejected.
+                delay = self._extract_retry_after(e)
+                if delay is None or delay == self._rate_limit_delay:
+                    raise
                 logger.warning(f"Feishu rich-text send failed, sending plain text: {e}")
 
         # Fallback: plain text
