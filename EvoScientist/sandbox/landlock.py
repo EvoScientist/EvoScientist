@@ -143,8 +143,7 @@ class Landlock:
             notes.insert(
                 0,
                 f"Commands run under Landlock because bubblewrap cannot start "
-                f"here ({codes}). Under bubblewrap the paths below would stay "
-                "read-only.",
+                f"here ({codes}).",
             )
         return tuple(notes)
 
@@ -419,9 +418,8 @@ def rules(
 def filesystem_type(path: Path) -> int | None:
     """``statfs``'s ``f_type`` for ``path``, or None when it cannot be read.
     ``f_type`` is the first field on every Linux architecture."""
-    libc = ctypes.CDLL(None, use_errno=True)
     buffer = ctypes.create_string_buffer(256)
-    if libc.statfs(os.fsencode(path), buffer) != 0:
+    if _libc().statfs(os.fsencode(path), buffer) != 0:
         return None
     return ctypes.c_long.from_buffer(buffer).value
 
@@ -432,6 +430,11 @@ def _within(path: Path, root: Path) -> bool:
 
 def _overlap(a: Path, b: Path) -> bool:
     return _within(a, b) or _within(b, a)
+
+
+@functools.cache
+def _libc() -> ctypes.CDLL:
+    return ctypes.CDLL(None, use_errno=True)
 
 
 def _launcher_python() -> str:

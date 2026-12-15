@@ -30,19 +30,21 @@ class Wrapped:
     """What a launcher turns a command into.
 
     ``argv`` runs the command confined. ``pass_fds`` stay open in the child
-    (the pipe bubblewrap's shell reports its pid on); once ``Popen`` has
-    returned or failed the caller closes its own copies, so a launcher must
-    not close them itself.
+    (a launcher's report pipe: bubblewrap's shell reports its pid on it,
+    Landlock's script that its rules applied); once ``Popen`` has returned
+    or failed the caller closes its own copies, so a launcher must not close
+    them itself.
 
-    ``shell_pid`` gives the shell's pid once the process started, when
-    ``Popen.pid`` is the launcher's own; None means the launcher execs the
-    shell in place. Every caller calls it once, and it must return or raise
-    within a few seconds: a launcher that waits for a report reads it with a
-    deadline, and the report ends early when the process dies. ``execute``
-    calls it after the process can be cancelled; a background launch records
-    the job only after it, so there the deadline alone bounds the wait.
-    ``release`` frees what the launcher kept
-    for the report (the pipe's read end); the caller calls it once the
+    ``shell_pid`` gives the shell's pid once the launcher confirmed the
+    start: ``Popen.pid`` when the launcher execs the shell in place
+    (Landlock), the shell's own when it stays its parent (bubblewrap). None
+    means ``Popen.pid``, with nothing to confirm. Every caller calls it
+    once, and it must return or raise within a few seconds: a launcher that
+    waits for a report reads it with a deadline, and the report ends early
+    when the process dies. ``execute`` calls it after the process can be
+    cancelled; a background launch records the job only after it, so there
+    the deadline alone bounds the wait. ``release`` frees what the launcher
+    kept for the report (the pipe's read end); the caller calls it once the
     command has ended or failed to start, also when ``shell_pid`` never
     ran, so it must be safe to call after ``shell_pid`` and more than once.
 
@@ -70,7 +72,7 @@ class Launcher(Protocol):
     def check(self, scope: WriteScope) -> Reason | tuple[str, ...]:
         """Whether the launcher can confine this session's scope: a reason
         turns the sandbox off for the session (a workspace that holds the
-        home folder, a filesystem it cannot confine), otherwise the notes
+        home folder or EvoScientist's own folders), otherwise the notes
         the state carries (paths it cannot protect, a kernel gap). Called
         once per session, with the scope at its start."""
 

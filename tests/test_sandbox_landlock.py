@@ -96,12 +96,17 @@ def test_only_the_write_rights_are_handled(abi):
 
 @POSIX
 @pytest.mark.parametrize("case", ["workspace", "run folder", "autoskills"])
-def test_folders_files_and_devices_get_their_rights(tmp_path, home, stand_in, case):
+def test_folders_files_and_devices_get_their_rights(
+    monkeypatch, tmp_path, home, stand_in, case
+):
     evo = evo_folders(home)
     ws = tmp_path / "ws"
     ws.mkdir()
     (home / ".ssh").mkdir()
     (home / ".ssh" / "known_hosts").write_text("")
+    gpu = tmp_path / "nvidia0"
+    gpu.write_text("")
+    monkeypatch.setattr(ll, "gpu_nodes", lambda: [str(gpu)])
     if case == "run folder":
         folders = SessionFolders(ws / "runs" / "r1", ws / "skills", ws / "media")
     elif case == "autoskills":
@@ -124,6 +129,8 @@ def test_folders_files_and_devices_get_their_rights(tmp_path, home, stand_in, ca
     assert granted[str(resolved(evo["research_env"]))] == folder
     assert granted[str(resolved(home / ".ssh" / "known_hosts"))] == single
     assert granted["/dev/null"] == single
+    # The GPU nodes, looked up for each command.
+    assert granted[str(resolved(gpu))] == single
     if os.path.isdir("/proc"):
         assert granted["/proc"] == single
     # Nothing above or beside the scope, and no not-writable path.
@@ -326,6 +333,10 @@ def test_the_launcher_runs_on_the_base_python(
         ("missing", "does not exist"),
         ("holds the config folder", "overlaps EvoScientist's folder"),
         ("inside the data folder", "overlaps EvoScientist's folder"),
+        (
+            "inside memories kept outside the data folder",
+            "overlaps EvoScientist's folder",
+        ),
         ("inside the research environment", None),
         ("another folder", None),
     ],
@@ -333,12 +344,13 @@ def test_the_launcher_runs_on_the_base_python(
 def test_extra_write_paths_landlock_cannot_grant_are_refused(
     tmp_path, home, stand_in, extra, refused
 ):
-    evo = evo_folders(home)
+    evo = {**evo_folders(home), "memories_dir": tmp_path / "memories"}
     ws = tmp_path / "ws"
     path = {
         "missing": tmp_path / "missing",
         "holds the config folder": evo["config_dir"].parent,
         "inside the data folder": evo["data_dir"] / "sub",
+        "inside memories kept outside the data folder": evo["memories_dir"] / "sub",
         "inside the research environment": evo["research_env"] / "lib",
         "another folder": tmp_path / "other",
     }[extra]
@@ -398,6 +410,14 @@ def test_the_state_says_why_landlock_cannot_run(
     assert words in state.reason.text
     launch = agent_shell.prepare("echo ran", None)
     assert sandbox.for_session(work, None, None, dangerous=False).wrap(launch) is launch
+
+
+@LINUX
+def test_the_filesystem_type_is_read_from_the_kernel(tmp_path):
+    # PROC_SUPER_MAGIC: a wrong field or offset would not give it.
+    assert ll.filesystem_type(Path("/proc")) == 0x9FA0
+    assert ll.filesystem_type(tmp_path) not in (None, 0x9FA0, ll.V9FS_MAGIC)
+    assert ll.filesystem_type(tmp_path / "missing") is None
 
 
 @LINUX
