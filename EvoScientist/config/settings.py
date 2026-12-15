@@ -1354,6 +1354,24 @@ def env_origins() -> dict[str, dict[str, str]]:
     return {key: dict(value) for key, value in _ENV_ORIGINS.items()}
 
 
+# The user's own exports, which applying a config or ccproxy's route can replace.
+_USER_ENV: dict[str, str] = {}
+
+
+def undo_config_exports() -> None:
+    """Make the environment what it was before a config was applied, so that a
+    config read again is not overridden by the last one. Flags and ``.env``
+    values stay."""
+    for env_key in _ENV_FIELDS.keys() & os.environ.keys() - _ENV_ORIGINS.keys():
+        _USER_ENV[env_key] = os.environ[env_key]
+    for env_key, origin in env_origins().items():
+        if origin["source"] in ("file", "default", "ccproxy"):
+            os.environ.pop(env_key, None)
+            del _ENV_ORIGINS[env_key]
+    for env_key, value in _USER_ENV.items():
+        os.environ.setdefault(env_key, value)
+
+
 # Config fields that provably never reach the langgraph dev server: the
 # channel stack + STT run in the CLI process, display/workspace/frontend knobs
 # shape the CLI itself. Everything else counts as server config (the drift
@@ -1446,6 +1464,10 @@ def _same_value(field: str, a: Any, b: Any) -> bool:
         a, b = (
             os.path.realpath(os.path.expanduser(str(v))) if v else "" for v in (a, b)
         )
+    field_type = _config_field_type(field, None)
+    if get_origin(field_type) is Literal:
+        # The file's spelling as loading normalizes it (``OAuth`` is ``oauth``).
+        a, b = (_match_literal(v, get_args(field_type)) or v for v in (a, b))
     return str(_plain_config_value(a)) == str(_plain_config_value(b))
 
 
@@ -1469,6 +1491,14 @@ def config_value_origin(
     if mapping is None:
         mapping = _saved_mapping()
     saved = mapping.get(field)
+    field_type = _config_field_type(field, None)
+    if (
+        saved is not None
+        and get_origin(field_type) is Literal
+        and _match_literal(saved, get_args(field_type)) is None
+    ):
+        # Loading replaced a value it does not accept with the default.
+        saved = None
     if saved is not None and saved != "":
         return "file" if _same_value(field, saved, value) else "cli"
     default = next(f.default for f in fields(EvoScientistConfig) if f.name == field)
