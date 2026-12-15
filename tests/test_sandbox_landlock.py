@@ -209,6 +209,24 @@ def test_what_landlock_cannot_protect_is_named_or_left_out(
     assert "ABI 4" not in notes
 
 
+@POSIX
+def test_the_research_environment_as_the_agents_python_is_not_called_unwritable(
+    tmp_path, home, stand_in
+):
+    # No usable python on PATH: the agent's Python is the research environment.
+    evo = evo_folders(home)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    scope = scope_of(evo, SessionFolders(ws, None, None), agent_env=evo["research_env"])
+    launcher = _launcher()
+
+    notes = "\n".join(launcher.check(scope))
+    granted = _granted(launcher, scope, ws)
+
+    assert "is not writable on this run" not in notes
+    assert str(resolved(evo["research_env"])) in granted
+
+
 def _held_open(path: Path) -> int:
     """How many of this process's descriptors point at ``path``."""
     count = 0

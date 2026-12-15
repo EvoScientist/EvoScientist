@@ -306,6 +306,10 @@ def _plan(
     for entry in scope.writable:
         if entry is work:
             continue
+        # Granted as a reopened entry below (the research environment as
+        # the agent's Python); not left out for lying in the data folder.
+        if any(_within(entry.path, r.path) for r in scope.reopened):
+            continue
         held = [
             p
             for p in scope.protected
