@@ -491,6 +491,52 @@ async def test_async_subagent_launch_links_to_the_launching_session(sync):
     assert session_sets.owner("child") == "parent"
 
 
+@pytest.mark.parametrize(
+    ("sync", "task_id", "linked"),
+    [(False, "child", True), (True, "child", True), (False, "other", False)],
+    ids=["async", "sync", "untracked"],
+)
+async def test_async_subagent_follow_up_restores_the_link(sync, task_id, linked):
+    """After a server restart only the task the caller's state records is
+    linked again: the model names the task."""
+    from unittest.mock import MagicMock, patch
+
+    from EvoScientist.middleware.expert_async_subagent import EvoAsyncSubAgentMiddleware
+    from EvoScientist.paths import Workspace
+
+    spec = {"name": "helper", "description": "d", "graph_id": "g", "url": "http://x"}
+    middleware = EvoAsyncSubAgentMiddleware(
+        workspace=Workspace("/nonexistent/ws"), async_subagents=[spec]
+    )
+    update = next(t for t in middleware.tools if t.name == "update_async_task")
+    client = MagicMock()
+    client.runs.create = (Mock if sync else AsyncMock)(return_value={"run_id": "r2"})
+    tracked = {
+        "task_id": "child",
+        "agent_name": "helper",
+        "thread_id": "child",
+        "run_id": "r1",
+        "status": "success",
+    }
+    runtime = SimpleNamespace(
+        tool_call_id="tc",
+        config={"configurable": {"thread_id": "parent"}},
+        state={"async_tasks": {"child": tracked}},
+    )
+    kwargs = {"task_id": task_id, "message": "more", "runtime": runtime}
+    with patch(
+        "EvoScientist.middleware.expert_async_subagent._ClientCache."
+        + ("get_sync" if sync else "get_async"),
+        return_value=client,
+    ):
+        if sync:
+            update.func(**kwargs)
+        else:
+            await update.coroutine(**kwargs)
+
+    assert (session_sets.owner("child") == "parent") is linked
+
+
 def test_every_agent_has_the_editors_tools(monkeypatch, tmp_path):
     from unittest.mock import MagicMock
 

@@ -79,6 +79,7 @@ from deepagents.middleware.async_subagents import (
     _build_list_tasks_tool,
     _build_update_tool,
     _ClientCache,
+    _resolve_tracked_task,
     _validate_agent_type,
 )
 from langchain.agents.middleware.types import AgentMiddleware
@@ -100,6 +101,14 @@ def _share_session_mcp(child_thread_id: str, runtime: Any) -> None:
     parent = (config.get("configurable") or {}).get("thread_id")
     if isinstance(parent, str) and parent:
         session_sets.link(child_thread_id, session_sets.owner(parent))
+
+
+def _share_tracked_session_mcp(task_id: str, runtime: Any) -> None:
+    """A follow-up restores the link a server restart dropped, for a task the
+    caller's state records: the model's ``task_id`` alone is not trusted."""
+    tracked = _resolve_tracked_task(task_id, runtime)
+    if not isinstance(tracked, str):
+        _share_session_mcp(tracked["thread_id"], runtime)
 
 
 @contextmanager
@@ -152,12 +161,14 @@ def _build_expert_update_tool(
         task_id: str, message: str, runtime: ToolRuntime
     ) -> str | Command:
         with _caller_model_scope(runtime):
+            _share_tracked_session_mcp(task_id, runtime)
             return orig_func(task_id=task_id, message=message, runtime=runtime)
 
     async def aupdate_async_task(
         task_id: str, message: str, runtime: ToolRuntime
     ) -> str | Command:
         with _caller_model_scope(runtime):
+            _share_tracked_session_mcp(task_id, runtime)
             return await orig_coro(task_id=task_id, message=message, runtime=runtime)
 
     return StructuredTool.from_function(
