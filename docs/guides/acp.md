@@ -1,0 +1,44 @@
+# Editors (ACP)
+
+`EvoSci acp` runs EvoScientist as an [Agent Client Protocol](https://agentclientprotocol.com) agent, so editors that embed agents (Zed, T3 Code, Neovim and Emacs plugins) can use it. The editor starts the command and talks to it over stdin and stdout.
+
+## Set up
+
+1. Install and configure EvoScientist once in a terminal (`EvoSci onboard`).
+2. In the editor, add a custom ACP agent whose command is `EvoSci` with the argument `acp`. In Zed, add this to your settings; other editors take the same command and argument:
+
+```json
+{
+  "agent_servers": {
+    "EvoScientist": { "type": "custom", "command": "EvoSci", "args": ["acp"] }
+  }
+}
+```
+
+If the editor cannot find `EvoSci`, use the full path that `which EvoSci` prints (`where.exe EvoSci` on Windows).
+
+Each editor session is an EvoScientist conversation in the folder the editor opens. Turns run on the shared background server (`EvoSci server status`). It starts with the agent if it is not running, and keeps running after the editor closes; `EvoSci server stop` stops it.
+
+## Modes and models
+
+| Option | Values |
+|---|---|
+| Mode | **Ask**: the editor asks before shell commands, background processes, deletions and scheduled tasks. **Auto-approve**: they run without asking. |
+| Model | The models of every provider EvoScientist has credentials for. |
+
+A session starts in Auto-approve only when `auto_approve`, `auto_mode` or `dangerous_mode` is set in your config; otherwise it starts in Ask. Commands on your `shell_allow_list` run without asking in either mode. A turn that started in Auto-approve keeps running without asking: switching to Ask applies from your next prompt.
+
+When the editor asks, **Allow for this session** covers later calls of the same tool in that session; for `execute` that is every shell command. It is not offered for deletions and scheduled tasks, and switching the mode withdraws it.
+
+**Reject** ends the turn, so your next prompt can say what to do instead. When the agent asked for several calls in one step and you allowed some of them, those run, the others are refused, and the turn carries on. A sub-agent's calls count on their own: rejecting all of them ends the turn.
+
+## Questions
+
+When the agent asks you something (`ask_user`), editors that support forms show one: pick a choice, or pick **Other** and type your answer. Declining the form tells the agent you chose not to answer, and it carries on. Editors without forms get the questions as a message that ends the turn; answer them in your next prompt.
+
+## Current limits
+
+- The editor's own MCP servers are not connected; the session uses the servers in EvoScientist's `mcp.yaml`.
+- Sessions cannot be listed, reopened or deleted from the editor yet.
+- Images and audio in prompts are not accepted.
+- When a background process or an async sub-agent finishes, the agent is not told until you mention it.
