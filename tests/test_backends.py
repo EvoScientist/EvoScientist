@@ -2025,7 +2025,22 @@ class TestSandboxCommandChecks:
                 'if "%x%"=="1" rd /s /q b',
                 'if "%x%"=="1" rd ./s ./q b',
             ),
+            # Words the tokenizer joins, and a redirection before the switches.
+            (
+                r"if exist b\ rmdir /s /q b",
+                r"if exist b\ rmdir /s /q b",
+                r"if exist b\ rmdir ./s ./q b",
+            ),
+            (
+                r'if exist "b\" (rd "b\" /s /q)',
+                r'if exist "b\" (rd "b\" /s /q)',
+                r'if exist "b\" (rd "b\" ./s ./q)',
+            ),
+            ("rd/s /q b", "rd/s /q b", "rd/s ./q b"),
+            ("rd 2>nul /s /q b", "rd 2>nul /s /q b", "rd 2>nul ./s ./q b"),
+            ("erase /q /a-r b", "erase /q /a-r b", "erase ./q ./a-r b"),
             ("dir /a:d /o:-d /?", "dir /a:d /o:-d /?", "dir ./a:d ./o:-d ./?"),
+            ("dir /a:rd /ahs /o-d", "dir /a:rd /ahs /o-d", "dir ./a:rd ./ahs ./o-d"),
             ("cd x && rd /s y", "cd x && rd /s y", "cd x && rd C:/W/s y"),
             (
                 "dir /b /tmp/a /data/raw",
@@ -2035,6 +2050,11 @@ class TestSandboxCommandChecks:
             # Words of other commands still map under cmd.exe: a later command,
             # a plain argument named like a command, a POSIX shell's script.
             ("cat /x && del /q y", "cat ./x && del /q y", "cat ./x && del ./q y"),
+            (
+                "del /q y && cat a/del delta /x",
+                "del /q y && cat a/del delta ./x",
+                "del ./q y && cat a/del delta ./x",
+            ),
             ("python x.py dir /x", "python x.py dir ./x", "python x.py dir ./x"),
             ('sh -c "rd /s x"', 'sh -c "rd ./s x"', 'sh -c "rd ./s x"'),
         ],

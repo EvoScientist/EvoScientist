@@ -2522,14 +2522,19 @@ def _is_system_path(path: str) -> bool:
 _DRIVE_PATH_RE = re.compile(r"[A-Za-z]:([\\/]|$)")
 
 # cmd.exe switches, alone or run together: /s, /s/q, /-y, /?, /ad, /a:d, /o:-d.
-# Names of one or two characters, so a path like /data/raw still maps.
-_CMD_SWITCHES_RE = re.compile(r"(?:/-?[A-Za-z0-9?]{1,2}(?::[^/\s]*)?)+")
+# Names of one or two characters, so a path like /data/raw still maps, or the
+# attribute and sort lists of del and dir: /a-r, /ahs, /o-d.
+_CMD_SWITCHES_RE = re.compile(
+    r"(?:/(?:a[-adhilors]{2,}|o[-degns]{2,}|-?[a-z0-9?]{1,2})(?::[^/\s]*)?)+",
+    re.IGNORECASE,
+)
 # cmd.exe commands whose switches are left as written. Mapped to `./s`, cmd
 # reads `.` plus `/s`, so `rd ./s ./q x` empties the current folder (#836).
 # They count wherever they appear (`if "%x%"=="1" rd`, `start cmd /c rd`); `dir`,
 # which changes nothing and is a common word, only as the command itself.
-_CMD_SWITCH_COMMANDS = frozenset(
-    {"rd", "rmdir", "del", "erase", "copy", "move", "xcopy", "cmd"}
+# Searched, as the tokenizer joins `x\ rd` and `rd/s` into one word.
+_CMD_SWITCH_COMMAND_RE = re.compile(
+    r"(?:^|[\s(@])(?:rd|rmdir|del|erase|copy|move|xcopy|cmd)(?![\w.-])"
 )
 
 
@@ -2667,14 +2672,18 @@ def _convert_command_paths(
     scripts = shell_syntax.shell_script_words(words.tokens)
     switch_words: set[int] = set()
     if not nested and _runs_in_cmd():
-        # From one of these commands to the next operator; `dir` as a plain
+        # From one of these commands to the next command; `dir` as a plain
         # argument (`python x.py dir /x`) is not one, so its words are paths.
         in_switch_command = False
         for token, is_command_name in zip(words.tokens, words.name_flags, strict=True):
             word = str(token["value"]).lstrip("@").lower().removesuffix(".exe")
             if token["type"] != "word":
-                in_switch_command = False
-            elif word in _CMD_SWITCH_COMMANDS or (is_command_name and word == "dir"):
+                # A redirection (`rd 2>nul /s x`) doesn't end the command.
+                if token["value"] in shell_syntax.COMMAND_START_OPS:
+                    in_switch_command = False
+            elif _CMD_SWITCH_COMMAND_RE.search(word) or (
+                is_command_name and word == "dir"
+            ):
                 in_switch_command = True
             elif in_switch_command:
                 switch_words.add(int(token["start"]))
