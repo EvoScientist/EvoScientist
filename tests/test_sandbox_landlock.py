@@ -139,7 +139,6 @@ def test_folders_files_and_devices_get_their_rights(tmp_path, home, stand_in, ca
         ("above the home folder", Code.WORKSPACE_HOLDS_HOME, "project folder"),
         ("holds the data folder", Code.WORKSPACE_HOLDS_EVOSCIENTIST, "evo"),
         ("inside the config folder", Code.WORKSPACE_HOLDS_EVOSCIENTIST, "config"),
-        ("on 9p", Code.FILESYSTEM_UNCONFINABLE, "Install bubblewrap"),
     ],
 )
 def test_a_workspace_landlock_cannot_confine_turns_it_off(
@@ -154,13 +153,8 @@ def test_a_workspace_landlock_cannot_confine_turns_it_off(
         "above the home folder": tmp_path / "top",
         "holds the data folder": tmp_path / "evo",
         "inside the config folder": evo["config_dir"] / "ws",
-        "on 9p": tmp_path / "ws",
     }[layout]
     ws.mkdir(parents=True, exist_ok=True)
-    if layout == "on 9p":
-        monkeypatch.setattr(
-            ll, "filesystem_type", lambda p: ll.V9FS_MAGIC if p == resolved(ws) else 0
-        )
     scope = scope_of(evo, SessionFolders(ws, None, None))
 
     reason = _launcher().check(scope)
@@ -203,10 +197,46 @@ def test_what_landlock_cannot_protect_is_named_or_left_out(
     for path in (git / "hooks", git / "config"):
         assert f"{resolved(path)} is writable on this run" in notes
     assert str(resolved(git)) in granted
-    for path in (home, home / ".ssh" / "keys", nine):
+    for path in (home, home / ".ssh" / "keys"):
         assert f"{resolved(path)} is not writable on this run" in notes
         assert str(resolved(path)) not in granted
+    # On 9p the folder is granted, and named for its limits.
+    assert str(resolved(nine)) in granted
+    assert f"{resolved(nine)} is on a 9p filesystem" in notes
     assert "ABI 4" not in notes
+
+
+def _held_open(path: Path) -> int:
+    """How many of this process's descriptors point at ``path``."""
+    count = 0
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            count += os.readlink(f"/proc/self/fd/{fd}") == str(path)
+        except OSError:
+            pass
+    return count
+
+
+@LINUX
+def test_a_workspace_on_9p_is_held_open_for_landlocks_grant(
+    monkeypatch, tmp_path, home, stand_in
+):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(
+        ll, "filesystem_type", lambda p: ll.V9FS_MAGIC if p == resolved(ws) else 0
+    )
+    scope = scope_of(evo_folders(home), SessionFolders(ws, None, None))
+    launcher = _launcher()
+
+    notes = launcher.check(scope)
+    granted = [_granted(launcher, scope, ws) for _ in range(2)]
+
+    assert any(f"{resolved(ws)} is on a 9p filesystem" in n for n in notes)
+    assert str(resolved(ws)) in granted[0]
+    # Held once, across commands, and by this process only.
+    assert _held_open(resolved(ws)) == 1
+    assert _held_open(tmp_path / "evo-tmp") == 0
 
 
 @pytest.mark.parametrize("abi", [2, 3])

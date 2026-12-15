@@ -21,6 +21,7 @@ import select
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -98,6 +99,9 @@ class Landlock:
     def __init__(self) -> None:
         self.abi = 0
         self.skipped: tuple[Reason, ...] = ()
+        # 9p folders held open for the life of the process (see _plan).
+        self._pins: dict[Path, int] = {}
+        self._pins_lock = threading.Lock()
 
     def probe(self) -> Reason | None:
         if uv_tool.docker_image():
@@ -141,6 +145,7 @@ class Landlock:
             raise SandboxRefused(f"The command did not run: {plan.text}")
         _refuse_extra(scope)
         make_missing_folders(plan.granted)
+        self._pin(plan.pinned)
         pairs = rules(plan.granted, self.abi, gpu_nodes())
         read, write = os.pipe()
         released = False
@@ -169,6 +174,20 @@ class Landlock:
             shell_pid=lambda popen: _read_report(read, popen),
             release=release,
         )
+
+    def _pin(self, paths: Iterable[Path]) -> None:
+        """Hold each folder open (``O_PATH``, not inherited) so its inode,
+        and the Landlock rule tied to it, outlive the lookups. Kept until
+        the process exits: no hook tells when a session ends. A folder that
+        cannot be opened is left unpinned; its writes are then refused."""
+        with self._pins_lock:
+            for path in paths:
+                if path in self._pins:
+                    continue
+                try:
+                    self._pins[path] = os.open(path, os.O_PATH | os.O_CLOEXEC)
+                except OSError as exc:
+                    logger.debug(f"Could not pin {path}: {exc}")
 
 
 # --------------------------------------------------------------------------- #
@@ -211,9 +230,12 @@ def _unavailable(exc: OSError) -> Reason:
 # What one session or command may write
 # --------------------------------------------------------------------------- #
 class _Plan:
-    def __init__(self, granted: list[Entry], notes: list[str]) -> None:
+    def __init__(
+        self, granted: list[Entry], notes: list[str], pinned: list[Path]
+    ) -> None:
         self.granted = granted
         self.notes = notes
+        self.pinned = pinned
 
 
 def _plan(
@@ -230,7 +252,8 @@ def _plan(
     overlaps EvoScientist's config or data folder, turns it off; the
     workspace's other not-writable paths stay writable and are named; any
     other writable entry that overlaps a not-writable path is left out,
-    except the git folder, whose hooks and config are named.
+    except the git folder, whose hooks and config are named. Granted folders
+    on 9p are listed for pinning and named.
     """
     home = resolved(Path("~")) if home is None else home
     filesystem = filesystem_type if filesystem is None else filesystem
@@ -266,18 +289,6 @@ def _plan(
                     "commands run without the sandbox. Use a workspace outside "
                     "it.",
                 )
-        # 9p makes a new inode on each lookup, and a Landlock rule is tied to
-        # one: a grant holds only for the command's current folder, whose
-        # inode stays alive.
-        if filesystem(work.path) == V9FS_MAGIC:
-            return Reason(
-                Code.FILESYSTEM_UNCONFINABLE,
-                f"The workspace {work.path} is on a 9p filesystem (a Windows "
-                "drive under WSL2), where Landlock only allows writes under "
-                "the command's current folder, so commands run without the "
-                "sandbox. Install bubblewrap (sudo apt install bubblewrap), or "
-                "move the workspace to the Linux filesystem.",
-            )
         granted.append(work)
         for entry in scope.protected:
             if _overlap(entry.path, work.path):
@@ -298,13 +309,6 @@ def _plan(
                 f"{held[0].path}, which must stay read-only."
             )
             continue
-        if filesystem(entry.path) == V9FS_MAGIC:
-            notes.append(
-                f"{entry.path} is not writable on this run: on its 9p "
-                "filesystem Landlock only allows writes under the command's "
-                "current folder."
-            )
-            continue
         if entry.role is Role.GIT:
             for p in scope.protected:
                 if p.role is Role.GIT_CONTROL and _within(p.path, entry.path):
@@ -312,6 +316,19 @@ def _plan(
         granted.append(entry)
     granted.extend(scope.reopened)
     granted.extend(scope.extra)
+
+    # 9p makes a new inode on each lookup and a Landlock rule is tied to one,
+    # so a grant there holds only while something keeps the folder open: the
+    # launcher pins these folders for the life of the process.
+    pinned = [e.path for e in granted if filesystem(e.path) == V9FS_MAGIC]
+    for path in pinned:
+        notes.append(
+            f"{path} is on a 9p filesystem (a Windows drive under WSL2): "
+            "Landlock's grant there holds only while EvoScientist keeps the "
+            "folder open, which it does until it exits. If the folder is "
+            "renamed, or removed and made again, writes there are refused "
+            "until EvoScientist restarts."
+        )
 
     python = resolved(sys.base_prefix)
     holder = next((e.path for e in granted if _within(python, e.path)), None)
@@ -326,7 +343,7 @@ def _plan(
             f"This kernel offers Landlock ABI {abi}, which does not refuse "
             "truncating a file by its path outside the write scope."
         )
-    return _Plan(granted, notes)
+    return _Plan(granted, notes, pinned)
 
 
 def _refuse_extra(scope: WriteScope) -> None:
