@@ -812,7 +812,7 @@ async def stop_thread_runs(gateway, target, thread_id: str) -> None:
         await gateway.cancel(target, thread_id)
     except Exception:
         logging.getLogger(__name__).warning(
-            "Could not stop the runs on thread %s or close its approval; the "
+            "Could not stop the runs on thread %s or close its pause; the "
             "next message closes it once the thread is idle",
             thread_id,
             exc_info=True,

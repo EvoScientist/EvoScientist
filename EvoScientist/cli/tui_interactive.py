@@ -2815,12 +2815,6 @@ def run_textual_interactive(
                                     result = await asyncio.to_thread(
                                         lambda f=_ask_fn, e=event: f(e),
                                     )
-                                    if is_stream_cancel_requested(cancel_scope):
-                                        # A stop withdraws the question.
-                                        _hitl_declined = "stopped"
-                                        state.pending_ask_user = None
-                                        response = await _mark_cancelled_response()
-                                        break
                                 else:
                                     # Interactive TUI: display widget, collect via arrow keys
                                     from .widgets.ask_user_widget import AskUserWidget
@@ -2846,6 +2840,9 @@ def run_textual_interactive(
                                     except Exception:
                                         pass
                                     _prompt.disabled = False
+                                if is_stream_cancel_requested(cancel_scope):
+                                    response = await _mark_cancelled_response()
+                                    break
                                 _hold(
                                     event.get("interrupt_id"),
                                     result,
@@ -2897,15 +2894,19 @@ def run_textual_interactive(
                                     "Waiting for channel user approval...",
                                     style="dim italic",
                                 )
-                                outcome = await asyncio.to_thread(
-                                    channel_hitl_fn,
-                                    action_reqs,
-                                    human_budget_exhausted=hitl_budget_stop(
-                                        human_rounds=_human_rounds,
-                                        total_rounds=_hitl_round,
-                                        needs_human=True,
-                                    ),
-                                )
+                                try:
+                                    outcome = await asyncio.to_thread(
+                                        channel_hitl_fn,
+                                        action_reqs,
+                                        human_budget_exhausted=hitl_budget_stop(
+                                            human_rounds=_human_rounds,
+                                            total_rounds=_hitl_round,
+                                            needs_human=True,
+                                        ),
+                                    )
+                                except asyncio.CancelledError:
+                                    _hitl_declined = "rejected"
+                                    raise
                                 if outcome.budget_exhausted:
                                     _hitl_budget_exhausted = True
                                     continue
@@ -3212,19 +3213,18 @@ def run_textual_interactive(
                             # Held answers are resumed even after a later
                             # decline or a spent budget; a stop resumes nothing.
                             _will_resume = _hitl_resuming and not _stopped
-                            _ends_at_pause = not _will_resume and (
+                            # A withdrawn question rejects nothing: what still
+                            # ran reads interrupted.
+                            _withdrawn = _hitl_declined == "stopped"
+                            _ends_at_pause = not (_will_resume or _withdrawn) and (
                                 _hitl_budget_exhausted
                                 or _hitl_unresolved
                                 or _hitl_declined is not None
                             )
-                            # A stop cut what ran beside a sub-agent's pause, or
-                            # withdrew the pause: other boxes and our own calls
-                            # read interrupted.
-                            _withdrawn = _hitl_declined == "stopped"
+                            # A stop cut what ran beside a sub-agent's pause:
+                            # other boxes and our own calls read interrupted.
                             _cut_beside = (
-                                _ends_at_pause
-                                and _stopped
-                                and (bool(_paused_boxes) or _withdrawn)
+                                _ends_at_pause and _stopped and bool(_paused_boxes)
                             )
                             # Mark any still-running tool widgets as interrupted
                             # (skip if HITL approved — tools will continue next
@@ -3247,7 +3247,6 @@ def run_textual_interactive(
                                     try:
                                         sa_w.finalize(
                                             rejected=_ends_at_pause
-                                            and not _withdrawn
                                             and (
                                                 not _cut_beside
                                                 or _box_id in _paused_boxes
@@ -3344,10 +3343,10 @@ def run_textual_interactive(
             # The turn ends at a pause nobody will answer: the round budget
             # is spent, the user declined or stopped, or the pause could not
             # be resolved. Close the parked checkpoint without resuming the
-            # agent. At a decline the finally above left the widgets "running"
-            # so they show rejected here; a stop marked them interrupted. A
-            # stop records its reason in ``_hitl_declined``, unless the user
-            # had already declined: the decline is recorded.
+            # agent. The finally above left our own calls "running" so they
+            # show rejected here, except those a stop cut. A stop records its
+            # reason in ``_hitl_declined``, unless the user had already
+            # declined: the decline is recorded.
             _pause_left = (
                 state.pending_interrupt is not None
                 or state.pending_ask_user is not None

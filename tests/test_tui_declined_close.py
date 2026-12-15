@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import traceback
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -482,7 +483,7 @@ async def test_a_stop_at_an_open_question_withdraws_it(
         },
         {"type": "subagent_end", "instance_id": "a", "paused": True},
     ]
-    script = [[*(box if before == "box" else []), sibling, *pauses, DONE], FINISHED]
+    script = [[*(box if before == "box" else []), sibling, *pauses], FINISHED]
 
     def _prepare(app):
         app._runtime_gateways.graph_gateway.idle = idle
@@ -495,7 +496,7 @@ async def test_a_stop_at_an_open_question_withdraws_it(
             workspace,
             script,
             agent,
-            hold=None,
+            hold=asyncio.Event(),
             when=lambda app: app._ask_user_future is not None,
             prepare=_prepare,
         )
@@ -1225,31 +1226,102 @@ async def test_ctrl_c_while_the_answer_is_finalized_still_closes(
     assert _closed(agent) == [REJECTED]
 
 
-async def test_ctrl_c_while_the_answer_is_finalized_after_an_approval_closes(
-    monkeypatch, workspace
+@pytest.mark.parametrize(
+    ("pause", "parked", "closed"),
+    [
+        (approval_interrupt(1), {}, REJECTED),
+        (
+            ASK,
+            {"name": "ask_user", "next": ("tools",)},
+            ("did not finish", "stopped", False),
+        ),
+    ],
+    ids=["approval", "question"],
+)
+async def test_ctrl_c_while_the_answer_is_finalized_closes_the_pause(
+    monkeypatch, workspace, pause, parked, closed
 ):
-    """Approved, but Ctrl+C lands in the cleanup's last wait before the resume is
-    sent: the stop leaves the approval open, so it is closed as a refusal."""
+    """Answered, but Ctrl+C lands in the cleanup's last wait before the resume is
+    sent: the stop refuses an approval and withdraws a question."""
     from EvoScientist.cli.widgets.assistant_message import AssistantMessage
 
     no_config_rule(monkeypatch)
-    agent = parked_agent()
+    agent = parked_agent(**parked)
     finalizing: list[int] = []
 
     async def _slow_stop(_self):
         finalizing.append(1)
         await asyncio.Event().wait()
 
+    def _prepare(app):
+        widget_answers(monkeypatch, app, APPROVING_ONCE)
+        answer = {"status": "answered", "answers": ["yes"]}
+        monkeypatch.setattr(app, "_wait_for_ask_user", AsyncMock(return_value=answer))
+
     monkeypatch.setattr(AssistantMessage, "stop_stream", _slow_stop)
     turn = await ctrl_c_turn(
         monkeypatch,
         workspace,
-        [[{"type": "text", "content": "head"}, approval_interrupt(1), DONE], FINISHED],
+        [[{"type": "text", "content": "head"}, pause, DONE], FINISHED],
         agent,
         hold=None,
         when=lambda _app: bool(finalizing),
-        prepare=lambda app: widget_answers(monkeypatch, app, APPROVING_ONCE),
+        prepare=_prepare,
     )
+    assert len(turn.gateway.requests) == 1
+    assert _close_waits(turn.gateway) == [0]
+    assert _closed(agent) == [closed]
+
+
+async def test_ctrl_c_at_a_chats_approval_refuses_it(monkeypatch, workspace):
+    """Ctrl+C in the terminal while the chat is asked to approve: a refusal, also
+    when the chat has answered a question before it in the same stream."""
+    no_config_rule(monkeypatch)
+    agent = parked_agent()
+    asked, replied = threading.Event(), threading.Event()
+
+    def _unanswered(_reqs, human_budget_exhausted=False):
+        asked.set()
+        replied.wait(10)
+        return ApprovalOutcome(prompted=True)
+
+    def _prepare(app):
+        run = app._stream_with_widgets
+
+        def _as_a_channel_turn(text):
+            return run(
+                text,
+                cancel_scope="tui-channel-turn",
+                channel_ask_user_fn=lambda _event: {
+                    "status": "answered",
+                    "answers": ["yes"],
+                },
+                channel_hitl_fn=_unanswered,
+            )
+
+        app._channel_cancel_scope = "tui-channel-turn"
+        monkeypatch.setattr(app, "_stream_with_widgets", _as_a_channel_turn)
+
+    try:
+        turn = await ctrl_c_turn(
+            monkeypatch,
+            workspace,
+            [
+                [
+                    # Real interrupt ids, so the answer is held for one resume.
+                    {**ASK, "interrupt_id": "1" * 32},
+                    {**approval_interrupt(1), "interrupt_id": "2" * 32},
+                ],
+                FINISHED,
+            ],
+            agent,
+            hold=None,
+            when=lambda _app: asked.is_set(),
+            prepare=_prepare,
+        )
+    finally:
+        replied.set()
+        display_mod.discard_stream_cancel("tui-channel-turn")
     assert len(turn.gateway.requests) == 1
     assert _closed(agent) == [REJECTED]
 

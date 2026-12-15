@@ -1775,7 +1775,8 @@ def _resolve_ask_user_prompt(
     Presents multiple-choice questions with arrow-key navigation via
     ``questionary.select()`` and free-text questions via
     ``questionary.text()`` with required-field validation.  Matches the
-    questionary style used throughout the rest of the CLI.
+    questionary style used throughout the rest of the CLI.  Ctrl+C raises
+    ``_StreamPromptCancelled``: the turn stops at the question.
     """
     import questionary  # type: ignore[import-untyped]
 
@@ -1882,9 +1883,11 @@ def _resolve_ask_user_prompt(
 
             console.print()
 
-    except (EOFError, KeyboardInterrupt):
+    except EOFError:
         console.print("[dim]  Cancelled.[/dim]")
         return {"status": "cancelled"}
+    except KeyboardInterrupt:
+        raise _StreamPromptCancelled from None
 
     return {"answers": answers, "status": "answered"}
 

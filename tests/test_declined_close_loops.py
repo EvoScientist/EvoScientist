@@ -45,15 +45,17 @@ WITHDRAWN = ("asked", "stopped", True)
 _REQUESTS = {"action_requests": [{"name": "execute", "args": {"command": "ls"}}]}
 
 
-def _parked_agent(**kwargs) -> FakeCheckpointAgent:
+def _parked_agent(
+    *, name: str = "execute", next: tuple = BEFORE_TOOLS, **kwargs
+) -> FakeCheckpointAgent:
     call = {
-        "name": "execute",
+        "name": name,
         "args": {"command": "echo 1"},
         "id": "call-1",
         "type": "tool_call",
     }
     return FakeCheckpointAgent(
-        next=BEFORE_TOOLS,
+        next=next,
         values={"messages": [AIMessage(content="", tool_calls=[call])]},
         **kwargs,
     )
@@ -172,23 +174,45 @@ class TestRichLoopClosesAtADecline:
         assert result == "partial"
         assert _closed(agent) == [REJECTED]
 
-    def test_ctrl_c_at_the_terminal_prompt_stops_the_turn(self, monkeypatch):
+    @pytest.mark.parametrize(
+        ("prompt", "pause", "parked", "closed"),
+        [
+            ("select", interrupt_event(1), {}, REJECTED),
+            (
+                "text",
+                {
+                    "type": "ask_user",
+                    "interrupt_id": "q-1",
+                    "questions": [{"question": "?"}],
+                },
+                {"name": "ask_user", "next": ("tools",)},
+                ("did not finish", "stopped", False),
+            ),
+        ],
+        ids=["approval", "question"],
+    )
+    def test_ctrl_c_at_the_terminal_prompt_stops_the_turn(
+        self, monkeypatch, prompt, pause, parked, closed
+    ):
         """questionary turns Ctrl+C into ``None``: a stop, not a decline."""
-        import EvoScientist.channels.interaction as interaction_mod
 
         class _CtrlC:
             async def ask_async(self):
                 return None
 
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
-        monkeypatch.setattr("questionary.select", lambda *_a, **_k: _CtrlC())
-        agent = _parked_agent()
-        gateway = FakeGraphGateway(stream=_one_approval_then_done(), checkpoint=agent)
+        async def _stream(_request):
+            yield {"type": "text", "content": "partial"}
+            yield pause
+
+        no_config_rule(monkeypatch)
+        monkeypatch.setattr(f"questionary.{prompt}", lambda *_a, **_k: _CtrlC())
+        agent = _parked_agent(**parked)
+        gateway = FakeGraphGateway(stream=_stream, checkpoint=agent)
         with AsyncRuntime() as runtime:
             result = self._run(gateway, runtime=runtime)
         assert result == "partial\n[Stopped.]"
+        assert len(gateway.requests) == 1
+        assert _closed(agent) == [closed]
         # Not the decline's wait: a stop's close does not wait.
         assert [timeout for _tid, timeout in gateway.idle_waits] == [0]
 
@@ -1160,6 +1184,7 @@ class TestConsumerClosesAtADecline:
         else:
             assert len(gateway.requests) == 1
             assert _closed(agent) == [closed]
+            assert [timeout for _tid, timeout in gateway.idle_waits] == [0]
 
     @pytest.mark.parametrize(
         ("granted", "carries"),
