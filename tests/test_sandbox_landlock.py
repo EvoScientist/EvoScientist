@@ -190,11 +190,13 @@ def test_what_landlock_cannot_protect_is_named_or_left_out(
     monkeypatch.setattr(
         ll, "filesystem_type", lambda p: ll.V9FS_MAGIC if p == resolved(nine) else 0
     )
-    # Additions that hold, or lie in, a not-writable path, or sit on 9p.
+    # Additions that hold, or lie in, a not-writable path, or sit on 9p; and
+    # one inside the workspace, which the workspace's grant covers anyway.
+    drafts = ws / "skills" / "drafts"
     scope = scope_of(
         evo,
         SessionFolders(ws, ws / "skills", ws / "media"),
-        f"~, ~/.ssh/keys, {nine}",
+        f"~, ~/.ssh/keys, {nine}, {drafts}",
         git_dir=git,
     )
     launcher = _launcher()
@@ -210,6 +212,7 @@ def test_what_landlock_cannot_protect_is_named_or_left_out(
     for path in (home, home / ".ssh" / "keys"):
         assert f"{resolved(path)} is not writable on this run" in notes
         assert str(resolved(path)) not in granted
+    assert f"{resolved(drafts)} is not writable" not in notes
     # On 9p the folder is granted, and named for its limits.
     assert str(resolved(nine)) in granted
     assert f"{resolved(nine)} is on a 9p filesystem" in notes
@@ -243,6 +246,26 @@ def _held_open(path: Path) -> int:
         except OSError:
             pass
     return count
+
+
+@LINUX
+def test_a_launcher_that_cannot_be_read_leaks_no_descriptor(
+    monkeypatch, tmp_path, home, stand_in
+):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    scope = scope_of(evo_folders(home), SessionFolders(ws, None, None))
+
+    def unreadable():
+        raise OSError("the launcher script is gone")
+
+    monkeypatch.setattr(ll, "_script", unreadable)
+    before = len(os.listdir("/proc/self/fd"))
+
+    with pytest.raises(OSError, match="is gone"):
+        _launcher().wrap(["true"], scope, ws)
+
+    assert len(os.listdir("/proc/self/fd")) == before
 
 
 @LINUX
@@ -416,7 +439,8 @@ def test_the_state_says_why_landlock_cannot_run(
 def test_the_filesystem_type_is_read_from_the_kernel(tmp_path):
     # PROC_SUPER_MAGIC: a wrong field or offset would not give it.
     assert ll.filesystem_type(Path("/proc")) == 0x9FA0
-    assert ll.filesystem_type(tmp_path) not in (None, 0x9FA0, ll.V9FS_MAGIC)
+    # Whatever the temporary folder is on (9p on WSL2), the type is read.
+    assert ll.filesystem_type(tmp_path) is not None
     assert ll.filesystem_type(tmp_path / "missing") is None
 
 
@@ -705,10 +729,13 @@ def test_ways_around_the_rules_are_refused(tmp_path, work):
     result = _run(
         work,
         "\n".join(
-            f"{cmd} 2>/dev/null && echo 'GOT: {name}'" for name, cmd in probes.items()
-        ),
+            f'{cmd} 2>/dev/null && echo "GOT: {name}"' for name, cmd in probes.items()
+        )
+        + "\necho RAN",
     )
 
+    # The shell ran: a refused launch would pass the checks below too.
+    assert "RAN" in result.output, result.output
     assert "GOT" not in result.output
     assert (outside / "secret.txt").read_text() == "keep"
     assert work.is_dir()
@@ -780,12 +807,14 @@ def test_writes_through_another_processs_proc_are_refused(tmp_path, work):
             "\n".join(
                 f"echo x 2>/dev/null > /proc/{other.pid}/{t} && echo WROTE {t}"
                 for t in targets
-            ),
+            )
+            + "\necho RAN",
         )
     finally:
         other.kill()
         other.wait()
 
+    assert "RAN" in result.output, result.output
     assert "WROTE" not in result.output
     assert sorted(p.name for p in outside.iterdir()) == ["held.txt"]
     assert (outside / "held.txt").read_text() == ""
@@ -830,9 +859,10 @@ def test_privileges_and_the_state(work):
         and subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
     )
 
-    result = _run(work, 'sudo -n true 2>/dev/null && echo "SUDO WORKS"\n')
+    result = _run(work, 'sudo -n true 2>/dev/null && echo "SUDO WORKS"\necho RAN\n')
     state = sandbox.for_session(work, None, None, dangerous=False).state
 
+    assert "RAN" in result.output, result.output
     if sudo_outside:
         assert "SUDO WORKS" not in result.output
     elif os.environ.get("EVO_TEST_LANDLOCK") == "required":

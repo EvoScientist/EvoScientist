@@ -155,6 +155,7 @@ class Landlock:
         make_missing_folders(plan.granted)
         self._pin(plan.pinned)
         pairs = rules(plan.granted, self.abi, gpu_nodes())
+        script = _script()  # before the pipe: a failure here leaks nothing
         read, write = os.pipe()
         released = False
 
@@ -171,7 +172,7 @@ class Landlock:
                 "-I",
                 "-S",
                 "-c",
-                _script(),
+                script,
                 str(handled_rights(self.abi)),
                 str(write),
                 *flat,
@@ -305,8 +306,11 @@ def _plan(
     for entry in scope.writable:
         if entry is work:
             continue
-        # Granted as a reopened entry below (the research environment as
-        # the agent's Python); not left out for lying in the data folder.
+        # Covered by another grant: the workspace's (a folder added inside
+        # it), or a reopened entry's (the research environment as the
+        # agent's Python). Not called unwritable for what lies around it.
+        if work is not None and _within(entry.path, work.path):
+            continue
         if any(_within(entry.path, r.path) for r in scope.reopened):
             continue
         held = [
