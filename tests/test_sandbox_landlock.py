@@ -633,6 +633,35 @@ def test_ways_around_the_rules_are_refused(tmp_path, work):
     assert work.is_dir()
 
 
+def test_a_folder_swapped_for_a_link_after_the_check_is_left_out(home, work):
+    # A background job could swap the agent's .venv for a link to the home
+    # folder between the check and the next command's launch.
+    venv = work / ".venv"
+    venv.mkdir()
+    (home / ".ssh").mkdir()
+    scope = scope_of(
+        evo_folders(home), SessionFolders(work, None, None), agent_env=venv
+    )
+    launcher = ll.Landlock()
+    assert launcher.probe() is None
+    planted = home / ".ssh" / "planted"
+    wrapped = launcher.wrap(
+        ["/bin/sh", "-c", f"touch {planted}; touch inside"], scope, work
+    )
+    venv.rmdir()
+    venv.symlink_to(home)
+
+    proc = subprocess.Popen(wrapped.argv, pass_fds=wrapped.pass_fds, cwd=work)
+    for fd in wrapped.pass_fds:
+        os.close(fd)
+    wrapped.shell_pid(proc)
+    proc.wait()
+    wrapped.release()
+
+    assert not planted.exists()
+    assert (work / "inside").exists()
+
+
 def test_on_abi_2_only_truncation_by_path_gets_through(monkeypatch, tmp_path, work):
     outside = tmp_path / "outside.txt"
     outside.write_text("keep")

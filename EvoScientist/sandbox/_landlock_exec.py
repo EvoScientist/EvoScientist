@@ -49,6 +49,11 @@ def apply(handled, rules):
             fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
         except OSError:
             continue  # gone since EvoScientist looked: left out for this command
+        # The open follows symlinks: a command may have swapped the path for
+        # a link since EvoScientist checked it, which would move the grant.
+        if os.readlink(f"/proc/self/fd/{fd}") != path:
+            os.close(fd)
+            continue
         try:
             rule = PathBeneath(rights, fd)
             call(
