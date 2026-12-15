@@ -44,15 +44,15 @@ from langgraph.constants import TAG_NOSTREAM
 from .. import paths
 from ..llm.context_window import get_context_window, resolve_context_window
 from .configurable_model import (
-    ModelResolutionError,
     _read_model_override,
     build_override_model,
 )
-from .model_retry import is_transient
 from .proactive_mode import _read_proactive_mode
 
 if TYPE_CHECKING:
     from langchain.agents.middleware.types import ModelRequest
+
+    from .model_retry import ModelRetryMiddleware
 
 
 class _ProfileWindowShim:
@@ -223,6 +223,7 @@ class _PerRunLimitsSummarizationMiddleware(SummarizationMiddleware):
         summary_prompt: str = DEEPAGENTS_DEFAULT_SUMMARY_PROMPT,
         trim_tokens_to_summarize: int | None = None,
         token_counter: Any = count_tokens_approximately,
+        model_retry: ModelRetryMiddleware | None = None,
     ) -> None:
         # Mirror deepagents' ``create_summarization_middleware`` so the
         # in-place replacement is behaviorally identical at construction time.
@@ -237,6 +238,7 @@ class _PerRunLimitsSummarizationMiddleware(SummarizationMiddleware):
             trim_tokens_to_summarize=trim_tokens_to_summarize,
             truncate_args_settings=defaults["truncate_args_settings"],
         )
+        self._model_retry = model_retry
         self._construction_model: Any = construction_model
         # Upstream's summary model: the construction model under its retry policy.
         self._upstream_summary_model: Any = self._lc_helper._summary_model
@@ -274,14 +276,7 @@ class _PerRunLimitsSummarizationMiddleware(SummarizationMiddleware):
         cached = self._model_cache.get(key)
         if cached is not None:
             return cached
-        try:
-            target = build_override_model(model_name, provider)
-        except ModelResolutionError as exc:
-            if not is_transient(exc):
-                raise
-            # Let the inner retry layer build the override again without
-            # sending this run's history to the construction model.
-            return None
+        target = build_override_model(model_name, provider)
         self._model_cache[key] = target
         return target
 
@@ -316,46 +311,55 @@ class _PerRunLimitsSummarizationMiddleware(SummarizationMiddleware):
             self._lc_helper.model = window_shim
         self._synced_state.set((target, resolved))
 
-    def _sync_limits(self) -> bool:
-        """Sync the run's limits; return False when the inner layer must retry."""
-        model_name, provider = _read_model_override()
-        target = (
-            self._construction_model
-            if model_name is None
-            else self._resolve_override_model(model_name, provider)
-        )
-        if target is None:
-            return False
-        self._publish_limits(target)
-        return True
-
-    async def _async_sync_limits(self) -> bool:
-        """Async twin of ``_sync_limits``: cache misses leave the event loop."""
+    def _sync_limits(self, request: ModelRequest | None = None) -> None:
         model_name, provider = _read_model_override()
         if model_name is None:
             self._publish_limits(self._construction_model)
-            return True
-        target = self._model_cache.get((model_name, provider))
-        if target is None:
-            target = await asyncio.to_thread(
+            return
+
+        def resolve():
+            return self._resolve_override_model(model_name, provider)
+
+        if self._model_retry is not None and request is not None:
+            target = self._model_retry.run_with_retry(request, resolve)
+        else:
+            target = resolve()
+        self._publish_limits(target)
+
+    async def _async_sync_limits(self, request: ModelRequest) -> None:
+        model_name, provider = _read_model_override()
+        if model_name is None:
+            self._publish_limits(self._construction_model)
+            return
+        key = (model_name, provider)
+        if key in self._model_cache:
+            self._publish_limits(self._model_cache[key])
+            return
+
+        async def resolve():
+            return await asyncio.to_thread(
                 self._resolve_override_model, model_name, provider
             )
-        if target is None:
-            return False
+
+        if self._model_retry is not None:
+            target = await self._model_retry.arun_with_retry(request, resolve)
+        else:
+            target = await resolve()
         self._publish_limits(target)
-        return True
 
     def wrap_model_call(self, request: ModelRequest, handler):
-        if _read_proactive_mode() or not self._sync_limits():
+        if _read_proactive_mode():
             return handler(request)
+        self._sync_limits(request)
         return super().wrap_model_call(request, handler)
 
     async def awrap_model_call(self, request: ModelRequest, handler) -> Any:
         # A proactive shadow turn writes nothing: summarizing would make another
         # model call and offload the evicted history through the real backend.
         # Its messages already carry the source thread's summary.
-        if _read_proactive_mode() or not await self._async_sync_limits():
+        if _read_proactive_mode():
             return await handler(request)
+        await self._async_sync_limits(request)
         return await super().awrap_model_call(request, handler)
 
     def _get_profile_limits(self) -> int | None:
@@ -392,6 +396,8 @@ class _PerRunLimitsSummarizationMiddleware(SummarizationMiddleware):
 def create_per_run_summarization_middleware(
     construction_model: Any,
     backend: Any,
+    *,
+    model_retry: ModelRetryMiddleware | None = None,
 ) -> _PerRunLimitsSummarizationMiddleware:
     """Build a SummarizationMiddleware whose limits track the run's model.
 
@@ -402,9 +408,13 @@ def create_per_run_summarization_middleware(
         backend: Backend for conversation-history offload — must be the same
             backend the stock instance would have used, since deepagents'
             name-based merge replaces the built-in with this instance.
+        model_retry: The same configured retry policy used below summarization.
+            Only model initialization is attempted again, not summary side effects.
     """
     # Imported here: llm.patches loads the provider SDKs, too slow for CLI startup.
     from ..llm.patches import _patch_deepagents_bound_reasoning_claude_only
 
     _patch_deepagents_bound_reasoning_claude_only()
-    return _PerRunLimitsSummarizationMiddleware(construction_model, backend)
+    return _PerRunLimitsSummarizationMiddleware(
+        construction_model, backend, model_retry=model_retry
+    )

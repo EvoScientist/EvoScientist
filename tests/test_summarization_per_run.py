@@ -307,48 +307,96 @@ async def test_window_cache_once_per_window_for_unhashable_models():
 
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
-    "error",
-    [ValueError("no key"), ConnectionError("try again")],
-    ids=["config", "network"],
+    "scenario", ["ready", "recovers", "exhausted", "disabled", "config"]
 )
-async def test_unbuildable_override_does_not_summarize_with_default(
-    tmp_path, is_async, error
-):
+async def test_long_history_uses_only_the_requested_model(tmp_path, is_async, scenario):
     from deepagents.backends import FilesystemBackend
+    from langchain.agents.middleware.types import ModelRequest
     from langchain_core.language_models import FakeListChatModel
 
-    from EvoScientist.middleware.configurable_model import ModelResolutionError
+    from EvoScientist.middleware.configurable_model import (
+        ConfigurableModelMiddleware,
+        ModelResolutionError,
+    )
+    from EvoScientist.middleware.model_retry import ModelRetryMiddleware
 
     construction = FakeListChatModel(responses=["DEFAULT"])
     construction.profile = {"max_input_tokens": 20_000}
-    backend = FilesystemBackend(root_dir=tmp_path)
-    mw = create_per_run_summarization_middleware(construction, backend)
-    request = _fake_model_request(construction, _e2e_messages())
-    handler = AsyncMock() if is_async else MagicMock()
+    selected = FakeListChatModel(responses=["SELECTED SUMMARY"])
+    selected.profile = {"max_input_tokens": 20_000}
+    now = 0.0
+    waits = []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+        waits.append(seconds)
+
+    async def asleep(seconds):
+        sleep(seconds)
+
+    retry = ModelRetryMiddleware(
+        wait_budget_seconds=0 if scenario == "disabled" else 1.5,
+        unattended=False,
+        clock=lambda: now,
+        sleep=asleep,
+        sync_sleep=sleep,
+        rng=lambda: 0.5,
+    )
+    mw = create_per_run_summarization_middleware(
+        construction, FilesystemBackend(root_dir=tmp_path), model_retry=retry
+    )
+    override = ConfigurableModelMiddleware()
+    history = _e2e_messages()
+    request = ModelRequest(model=construction, messages=history, state={})
+    captured = []
+
+    def terminal(req):
+        captured.append((req.model, req.messages))
+        return MagicMock()
+
+    async def aterminal(req):
+        return terminal(req)
 
     async def run():
         if is_async:
-            return await mw.awrap_model_call(request, handler)
-        return mw.wrap_model_call(request, handler)
+            return await mw.awrap_model_call(
+                request, lambda req: override.awrap_model_call(req, aterminal)
+            )
+        return mw.wrap_model_call(
+            request, lambda req: override.wrap_model_call(req, terminal)
+        )
 
+    transient = ConnectionError("temporary")
+    builds = {
+        "ready": [selected, selected],
+        "recovers": [transient, selected, selected],
+        "exhausted": [transient, transient],
+        "disabled": [transient],
+        "config": [ValueError("missing setting")],
+    }
     with (
-        _patched_config({"model": "broken-model", "model_provider": "requesty"}),
-        patch("EvoScientist.llm.get_chat_model", side_effect=error),
-        patch.object(type(construction), "invoke", autospec=True) as invoke,
-        patch.object(type(construction), "ainvoke", autospec=True) as ainvoke,
+        _patched_config({"model": "selected", "model_provider": "requesty"}),
+        patch("EvoScientist.llm.get_chat_model", side_effect=builds[scenario]) as build,
     ):
-        if isinstance(error, ConnectionError):
-            # The inner retry layer receives the unchanged request.
+        if scenario in {"ready", "recovers"}:
             await run()
-            handler.assert_called_once_with(request)
         else:
-            with pytest.raises(ModelResolutionError, match="requesty:broken-model"):
+            with pytest.raises(ModelResolutionError, match="requesty:selected"):
                 await run()
-            handler.assert_not_called()
+    assert build.call_count == len(builds[scenario])
 
-    invoke.assert_not_called()
-    ainvoke.assert_not_called()
-    assert not (tmp_path / "conversation_history").exists()
+    files = list((tmp_path / "conversation_history").glob("*.md"))
+    if scenario in {"ready", "recovers"}:
+        [(model, messages)] = captured
+        assert model is selected
+        assert len(messages) < len(history)
+        assert "SELECTED SUMMARY" in messages[0].content
+        assert len(files) == 1
+    else:
+        assert not captured
+        assert not files
+    assert waits == ([1.0] if scenario in {"recovers", "exhausted"} else [])
 
 
 async def test_unknown_router_model_is_not_hidden_behind_construction_limits():
@@ -591,6 +639,7 @@ def test_default_middleware_registers_subclass_exactly_once(
     summ = [m for m in mw if m.name == "SummarizationMiddleware"]
     assert len(summ) == 1, "expected exactly one summarization middleware"
     assert isinstance(summ[0], _PerRunLimitsSummarizationMiddleware)
+    assert summ[0]._model_retry is next(m for m in mw if m.name == "model_retry")
 
     # Without a backend (tests, async sub-agent factories) the stock frozen
     # built-in must be left untouched rather than replaced by a shim-backend
@@ -699,6 +748,9 @@ def _assert_per_run_summarization(middleware: list, backend: Any) -> None:
     assert len(summ) == 1, "expected exactly one summarization middleware"
     assert isinstance(summ[0], _PerRunLimitsSummarizationMiddleware)
     assert summ[0]._backend is backend
+    assert summ[0]._model_retry is next(
+        m for m in middleware if m.name == "model_retry"
+    )
 
 
 @patch("deepagents.create_deep_agent")

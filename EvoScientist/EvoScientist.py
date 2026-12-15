@@ -388,11 +388,12 @@ def _inject_subagent_middleware(
             ),
             memory_scheduler=memory_scheduler,
         )
+        model_retry = _model_retry_middleware(
+            cfg, unattended=unattended, honor_run_key=model_retry_honors_run_key
+        )
         middleware = [
             # Retries transient provider failures around everything below.
-            _model_retry_middleware(
-                cfg, unattended=unattended, honor_run_key=model_retry_honors_run_key
-            ),
+            model_retry,
             # Right inside the retry layer — catches provider-SDK exceptions
             # from the model call (including inner middlewares) and
             # normalizes them into a non-dataclass envelope wrapper before
@@ -445,7 +446,9 @@ def _inject_subagent_middleware(
                 chat_model if chat_model is not None else _ensure_chat_model()
             )
             middleware.append(
-                create_per_run_summarization_middleware(summarization_model, backend)
+                create_per_run_summarization_middleware(
+                    summarization_model, backend, model_retry=model_retry
+                )
             )
         sa.setdefault("middleware", []).extend(middleware)
 
@@ -1088,12 +1091,12 @@ def _get_default_middleware(
             from .llm import get_chat_model
 
             tool_selector_model = get_chat_model(model=aux_model, provider=aux_provider)
+    model_retry = _model_retry_middleware(
+        cfg, unattended=unattended, honor_run_key=model_retry_honors_run_key
+    )
     mw = [
-        # Retries transient provider failures around everything below: one
-        # attempt is the primary model plus the fallback chain.
-        _model_retry_middleware(
-            cfg, unattended=unattended, honor_run_key=model_retry_honors_run_key
-        ),
+        # Retries transient provider failures around everything below.
+        model_retry,
         # Right inside the retry layer — catches provider-SDK exceptions
         # from the model call (including exceptions surfaced through inner
         # middlewares) and normalizes them into a non-dataclass envelope
@@ -1211,7 +1214,11 @@ def _get_default_middleware(
     # leave the stock built-in (tests that build the middleware list with
     # no agent backend).
     if backend is not None:
-        mw.append(create_per_run_summarization_middleware(model, backend))
+        mw.append(
+            create_per_run_summarization_middleware(
+                model, backend, model_retry=model_retry
+            )
+        )
 
     # Last on purpose: after_agent hooks run in reverse order, so a revision
     # jumps back to the model before the memory worker launches or the code
