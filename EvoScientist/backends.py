@@ -2675,16 +2675,27 @@ def _convert_command_paths(
         # From one of these commands to the next command; `dir` as a plain
         # argument (`python x.py dir /x`) is not one, so its words are paths.
         in_switch_command = False
+        redirect_target = False
         for token, is_command_name in zip(words.tokens, words.name_flags, strict=True):
             word = str(token["value"]).lstrip("@").lower().removesuffix(".exe")
             if token["type"] != "word":
-                # A redirection (`rd 2>nul /s x`) doesn't end the command.
+                # A redirection (`rd 2>nul /s x`) doesn't end the command, but
+                # the word after it is a file name: `dir > /x` writes to `\x`.
+                # The `&` of `>&2` is part of the redirection, not a new command.
+                if token["value"] == "&" and redirect_target:
+                    continue
                 if token["value"] in shell_syntax.COMMAND_START_OPS:
                     in_switch_command = False
+                redirect_target = any(sign in str(token["value"]) for sign in "<>")
+            elif redirect_target:
+                redirect_target = False
             elif _CMD_SWITCH_COMMAND_RE.search(word) or (
                 is_command_name and word == "dir"
             ):
                 in_switch_command = True
+            elif is_command_name:
+                # Another command, such as the next line's, ends the range.
+                in_switch_command = False
             elif in_switch_command:
                 switch_words.add(int(token["start"]))
     # A variable can be read after a cd or in another folder, so its value names

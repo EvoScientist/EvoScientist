@@ -2038,6 +2038,11 @@ class TestSandboxCommandChecks:
             ),
             ("rd/s /q b", "rd/s /q b", "rd/s ./q b"),
             ("rd 2>nul /s /q b", "rd 2>nul /s /q b", "rd 2>nul ./s ./q b"),
+            # A redirection's file name is a path, and `>&2` doesn't end the command.
+            ("rd 2>nul /s b > /x", "rd 2>nul /s b > ./x", "rd 2>nul ./s b > ./x"),
+            ("rd /s b >&2 /q", "rd /s b >&2 /q", "rd ./s b >&2 ./q"),
+            # The next line is another command.
+            ("rd /s b\ntype /x", "rd /s b\ntype ./x", "rd ./s b\ntype ./x"),
             ("erase /q /a-r b", "erase /q /a-r b", "erase ./q ./a-r b"),
             ("dir /a:d /o:-d /?", "dir /a:d /o:-d /?", "dir ./a:d ./o:-d ./?"),
             ("dir /a:rd /ahs /o-d", "dir /a:rd /ahs /o-d", "dir ./a:rd ./ahs ./o-d"),
