@@ -371,17 +371,23 @@ async def test_auto_approve_picked_at_a_permission_covers_the_rest_of_the_turn(
     assert text.content.text == "ran"
 
 
-@pytest.mark.parametrize(("started", "told"), [("auto-approve", True), ("ask", False)])
+@pytest.mark.parametrize(
+    ("started", "told"), [("auto-approve", True), ("ask", False), ("config", True)]
+)
 async def test_ask_picked_in_an_auto_approve_turn_says_it_applies_later(
     monkeypatch, tmp_path, config, started, told
 ):
+    """A session is in Auto-approve when the editor picked it, or when the
+    config turns approvals off."""
     hold = asyncio.Event()
     gateway = FakeGraphGateway(
         stream=scripted_stream([[{"type": "text", "content": "working"}]], hold=hold)
     )
     editor = FakeEditor()
+    config = replace(config, auto_approve=started == "config")
     agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
-    await agent.set_session_mode(session_id=sid, mode_id=started)
+    if started != "config":
+        await agent.set_session_mode(session_id=sid, mode_id=started)
 
     turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
     async with asyncio.timeout(5):
@@ -428,6 +434,26 @@ async def test_reject_closes_the_pause_without_resuming(
     # The editor does not keep showing the rejected call as running.
     assert editor.updates[-1].tool_call_id == "call-1"
     assert editor.updates[-1].status == "failed"
+
+
+@pytest.mark.parametrize(("parked_at", "closed"), [("a" * 32, True), ("b" * 32, False)])
+async def test_reject_leaves_a_pause_the_thread_moved_on_from(
+    monkeypatch, tmp_path, config, parked_at, closed
+):
+    """With real interrupt ids, only the declined pause is closed."""
+    agent_state = parked_agent()
+    agent_state.interrupts = ({"id": parked_at},)
+    pause = {**_approval(), "interrupt_id": "a" * 32}
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[pause, DONE]]), checkpoint=agent_state
+    )
+    agent, sid = await _session(
+        monkeypatch, tmp_path, config, gateway, FakeEditor("reject")
+    )
+
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    assert bool(agent_state.updates) is closed
 
 
 @pytest.mark.parametrize("answers", [("allow", "reject"), ("reject", "allow")])
@@ -1245,14 +1271,15 @@ async def test_list_pages_the_folders_threads(monkeypatch, tmp_path, config):
     for minute, row in enumerate(stored):
         row["updated_at"] = f"2026-12-12T00:{minute:02}:00Z"
 
-    async def search(*, metadata, limit, offset, sort_by, sort_order, **_kw):
+    async def search(*, metadata, limit, offset, sort_by, sort_order, select):
         rows = [
             row
             for row in stored
             if all(row["metadata"].get(k) == v for k, v in metadata.items())
         ]
         rows.sort(key=lambda row: row[sort_by], reverse=sort_order == "desc")
-        return rows[offset : offset + limit]
+        # Only the asked columns: a whole row carries the conversation.
+        return [{k: row[k] for k in select} for row in rows[offset : offset + limit]]
 
     gateway = _stored(tmp_path)
     gateway.thread_store.client = SimpleNamespace(
@@ -1542,7 +1569,14 @@ async def test_sign_in_takes_the_new_config_and_then_starts_the_server(
             return await agent.list_sessions(cwd=str(tmp_path))
         return await agent.authenticate(method_id="evoscientist-onboard")
 
-    agent.start_when_ready()
+    # Launched as the editor launches it; the Windows branch leaves stdout alone.
+    from EvoScientist.cli import acp_cmd
+
+    with monkeypatch.context() as launch:
+        launch.setattr(sys, "platform", "win32")
+        launch.setattr("EvoScientist.acp.agent.EvoScientistAgent", lambda _c: agent)
+        launch.setattr("acp.run_agent", AsyncMock())
+        await acp_cmd._serve(unconfigured)
     with pytest.raises(RequestError) as before:
         await send(first)
     # The wizard saved config.yaml.
@@ -2233,6 +2267,7 @@ async def test_requests_naming_a_child_session_are_refused(
             None,
         ),
         ("provider: deepseek\n", True, True, "No credentials for deepseek"),
+        ("provider: '[/x]'\n", True, True, "No credentials for [/x]"),
         ("provider: anthropic\nanthropic_auth_mode: oauth\n", True, True, None),
         ("provider: anthropic\nanthropic_auth_mode: oauth\n", True, False, "expired"),
         (
@@ -2456,10 +2491,15 @@ def _save_config(text: str) -> None:
     path.write_text("provider: anthropic\n" + text)
 
 
-@pytest.mark.parametrize("before", ["", "anthropic_auth_mode: api_key\n"])
+@pytest.mark.parametrize(
+    "before",
+    ["", "anthropic_auth_mode: api_key\n", "anthropic_auth_mode: oauht\n"],
+    ids=["unset", "api-key", "rejected-value"],
+)
 def test_a_reread_config_takes_a_saved_oauth_mode(monkeypatch, before):
-    """What this process exported from the first config must not override the
-    file the sign-in wizard saved; a variable the user set still does."""
+    """What this process exported from the first config, also the default it
+    put in place of a value it rejected, must not override the file the
+    sign-in wizard saved; a variable the user set still does."""
     from EvoScientist.acp.agent import current_config
 
     # Set before the process reads its config, as a user does.
