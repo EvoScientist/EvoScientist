@@ -266,14 +266,17 @@ def _plan(
                     "commands run without the sandbox. Use a workspace outside "
                     "it.",
                 )
+        # 9p makes a new inode on each lookup, and a Landlock rule is tied to
+        # one: a grant holds only for the command's current folder, whose
+        # inode stays alive.
         if filesystem(work.path) == V9FS_MAGIC:
             return Reason(
                 Code.FILESYSTEM_UNCONFINABLE,
                 f"The workspace {work.path} is on a 9p filesystem (a Windows "
-                "drive under WSL2), where Landlock refuses every write, so "
-                "commands run without the sandbox. Install bubblewrap (sudo "
-                "apt install bubblewrap), or move the workspace to the Linux "
-                "filesystem.",
+                "drive under WSL2), where Landlock only allows writes under "
+                "the command's current folder, so commands run without the "
+                "sandbox. Install bubblewrap (sudo apt install bubblewrap), or "
+                "move the workspace to the Linux filesystem.",
             )
         granted.append(work)
         for entry in scope.protected:
@@ -297,8 +300,9 @@ def _plan(
             continue
         if filesystem(entry.path) == V9FS_MAGIC:
             notes.append(
-                f"{entry.path} is not writable on this run: Landlock refuses "
-                "every write on its 9p filesystem."
+                f"{entry.path} is not writable on this run: on its 9p "
+                "filesystem Landlock only allows writes under the command's "
+                "current folder."
             )
             continue
         if entry.role is Role.GIT:
