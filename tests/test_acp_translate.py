@@ -8,11 +8,14 @@ import pytest
 
 from EvoScientist.acp.questions import OTHER, form_answers
 from EvoScientist.acp.translate import (
+    ChildSessions,
     Translator,
     diff_hunks,
     host_path,
     tool_title,
 )
+
+WORK = Path("/work/project")
 
 
 @pytest.mark.parametrize(
@@ -176,6 +179,35 @@ def test_form_answers_read_other_and_required(question, content, resume):
     assert form_answers([question], content) == resume
 
 
+_START = {
+    "type": "subagent_start",
+    "name": "r",
+    "instance_id": "i1",
+    "tool_call_id": "t",
+}
+
+
+def _children() -> ChildSessions:
+    parent = Translator(WORK)
+    parent.translate({"type": "tool_call", "name": "task", "id": "t"})
+    return ChildSessions("p", parent)
+
+
+def test_a_resumed_subagent_continues_its_child_session():
+    children = _children()
+    first = children.translate(_START)
+    children.translate({"type": "subagent_end", "instance_id": "i1", "paused": True})
+    again = children.translate(_START)
+
+    # A state change only: the child is not announced again.
+    assert [(to, u.session_id, u.title, u.state.state) for to, u in again] == [
+        ("p", "p/i1", None, "running")
+    ]
+    # Without a description the card still gets a message: the sub-agent's name.
+    sent = [u for to, u in first if to == "p" and u.session_update == "session_message"]
+    assert [m.content[0].text for m in sent] == ["r"]
+
+
 def test_diff_hunks_keep_a_missing_final_newline():
     diff = (
         "--- /a\n+++ /a\n@@ -1,2 +1,2 @@\n a\n-b\n"
@@ -237,3 +269,36 @@ def test_file_change_with_an_empty_diff_is_not_called_too_large(created):
 
     assert shown.content.text != too_large.content.text
     assert "/a" in shown.content.text
+
+
+@pytest.mark.parametrize("kind", ["model_retry", "model_output_discarded"])
+def test_subagent_retry_ends_its_calls_in_the_child_session(kind):
+    """A sub-agent's retry ends the calls it discarded where they show: in its
+    child session, not the parent's."""
+    children = _children()
+    children.translate(_START)
+    children.translate(
+        {
+            "type": "subagent_tool_call",
+            "instance_id": "i1",
+            "name": "execute",
+            "args": {},
+            "id": "c1",
+        }
+    )
+    retry = {
+        "type": kind,
+        "instance_id": "i1",
+        "reason": "overloaded",
+        "discarded": {"text_chars": 0, "tool_call_ids": ["c1"]},
+    }
+
+    assert children.handles(retry)
+    ended = [
+        (to, u.tool_call_id, u.status)
+        for to, u in children.translate(retry)
+        if u.session_update == "tool_call_update"
+    ]
+    assert ended == [("p/i1", "c1", "failed")]
+    # Folded, or for an instance with no child, the parent keeps it.
+    assert not children.handles({**retry, "instance_id": "i2"})
