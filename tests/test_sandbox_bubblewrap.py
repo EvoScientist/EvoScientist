@@ -381,8 +381,18 @@ def test_ubuntus_apparmor_restriction_turns_the_sandbox_off(monkeypatch, tmp_pat
         ("exec sleep 43", "bubblewrap did not start it within"),
         # As when a cancel stops the group while the report is awaited.
         ("kill -9 $$", "it was stopped (signal 9) before bubblewrap started it"),
+        # Starts the shell with the report's pipe closed: the report fails.
+        (
+            f"""exec "{sys.executable}" - "$@" <<'EOF'
+import os, re, sys
+argv = sys.argv[sys.argv.index("--") + 1 :]
+os.close(int(re.search(r"/dev/fd/(\\d+)", argv[2]).group(1)))
+os.execv(argv[0], argv)
+EOF""",
+            "bubblewrap could not set up the sandbox (exit 125)",
+        ),
     ],
-    ids=["setup fails", "never starts", "stopped"],
+    ids=["setup fails", "never starts", "stopped", "report fails"],
 )
 def test_a_command_bubblewrap_does_not_start_is_refused(
     monkeypatch, tmp_path, home, body, reason
@@ -583,7 +593,7 @@ def test_commands_see_and_stop_processes_outside(work):
     assert str(job.pid) in result.output.split()
     assert gone(lambda: job.popen.poll() is None)
     # bubblewrap exits 128 + 15 for its killed shell: no signal to read.
-    assert bg.terminal_status(job) == "error"
+    assert bg.poll_status(job.process_id) == "error"
 
 
 def test_stop_process_and_the_timeout_stop_the_command_and_its_children(work):

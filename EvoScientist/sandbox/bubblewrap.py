@@ -97,7 +97,7 @@ class Bubblewrap:
         report = [
             "/bin/sh",
             "-c",
-            f'printf "%s\\n" "$$" > /dev/fd/{write}; exec "$@"',
+            f'printf "%s\\n" "$$" > /dev/fd/{write} || exit 125; exec "$@"',
             "sh",
         ]
         released = False
