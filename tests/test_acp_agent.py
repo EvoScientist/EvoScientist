@@ -1176,14 +1176,15 @@ async def test_list_pages_the_folders_threads(monkeypatch, tmp_path, config):
     for minute, row in enumerate(stored):
         row["updated_at"] = f"2026-12-12T00:{minute:02}:00Z"
 
-    async def search(*, metadata, limit, offset, sort_by, sort_order, **_kw):
+    async def search(*, metadata, limit, offset, sort_by, sort_order, select):
         rows = [
             row
             for row in stored
             if all(row["metadata"].get(k) == v for k, v in metadata.items())
         ]
         rows.sort(key=lambda row: row[sort_by], reverse=sort_order == "desc")
-        return rows[offset : offset + limit]
+        # Only the asked columns: a whole row carries the conversation.
+        return [{k: row[k] for k in select} for row in rows[offset : offset + limit]]
 
     gateway = _stored(tmp_path)
     gateway.thread_store.client = SimpleNamespace(
