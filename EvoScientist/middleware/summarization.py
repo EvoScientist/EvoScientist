@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import logging
 from typing import TYPE_CHECKING, Any
 
 from deepagents.middleware.summarization import (
@@ -44,14 +43,16 @@ from langgraph.constants import TAG_NOSTREAM
 
 from .. import paths
 from ..llm.context_window import get_context_window, resolve_context_window
-from ..llm.registry import UnknownModelError
-from .configurable_model import _read_model_override
+from .configurable_model import (
+    ModelResolutionError,
+    _read_model_override,
+    build_override_model,
+)
+from .model_retry import is_transient
 from .proactive_mode import _read_proactive_mode
 
 if TYPE_CHECKING:
     from langchain.agents.middleware.types import ModelRequest
-
-logger = logging.getLogger(__name__)
 
 
 class _ProfileWindowShim:
@@ -267,17 +268,20 @@ class _PerRunLimitsSummarizationMiddleware(SummarizationMiddleware):
 
         Called directly from the sync ``wrap_model_call`` path. The async
         path runs it via ``asyncio.to_thread`` so LangGraph dev's blockbuster
-        does not see ``get_chat_model`` blocking the event loop — and so a
-        blockbuster error is not swallowed by the resolution ``except`` and
-        mis-reported as "keep the construction model".
+        does not see ``get_chat_model`` blocking the event loop.
         """
         key = (model_name, provider)
         cached = self._model_cache.get(key)
         if cached is not None:
             return cached
-        from ..llm import get_chat_model
-
-        target = get_chat_model(model=model_name, provider=provider)
+        try:
+            target = build_override_model(model_name, provider)
+        except ModelResolutionError as exc:
+            if not is_transient(exc):
+                raise
+            # Let the inner retry layer build the override again without
+            # sending this run's history to the construction model.
+            return None
         self._model_cache[key] = target
         return target
 
@@ -312,67 +316,46 @@ class _PerRunLimitsSummarizationMiddleware(SummarizationMiddleware):
             self._lc_helper.model = window_shim
         self._synced_state.set((target, resolved))
 
-    def _target_for_override(self, model_name: str | None, provider: str | None) -> Any:
-        if model_name is None:
-            return self._construction_model
-        try:
-            return self._resolve_override_model(model_name, provider)
-        except UnknownModelError:
-            raise
-        except Exception:
-            logger.warning(
-                "SummarizationMiddleware failed to resolve model=%r "
-                "provider=%r; keeping construction-model context limits",
-                model_name,
-                provider,
-                exc_info=True,
-            )
-            return self._construction_model
-
-    def _sync_limits(self) -> None:
-        """Record the current run's context window in per-task state."""
+    def _sync_limits(self) -> bool:
+        """Sync the run's limits; return False when the inner layer must retry."""
         model_name, provider = _read_model_override()
-        self._publish_limits(self._target_for_override(model_name, provider))
+        target = (
+            self._construction_model
+            if model_name is None
+            else self._resolve_override_model(model_name, provider)
+        )
+        if target is None:
+            return False
+        self._publish_limits(target)
+        return True
 
-    async def _async_sync_limits(self) -> None:
+    async def _async_sync_limits(self) -> bool:
         """Async twin of ``_sync_limits``: cache misses leave the event loop."""
         model_name, provider = _read_model_override()
         if model_name is None:
             self._publish_limits(self._construction_model)
-            return
-        if (model_name, provider) in self._model_cache:
-            self._publish_limits(self._model_cache[(model_name, provider)])
-            return
-        try:
+            return True
+        target = self._model_cache.get((model_name, provider))
+        if target is None:
             target = await asyncio.to_thread(
                 self._resolve_override_model, model_name, provider
             )
-        except (asyncio.CancelledError, UnknownModelError):
-            raise
-        except Exception:
-            logger.warning(
-                "SummarizationMiddleware failed to resolve model=%r "
-                "provider=%r; keeping construction-model context limits",
-                model_name,
-                provider,
-                exc_info=True,
-            )
-            target = self._construction_model
+        if target is None:
+            return False
         self._publish_limits(target)
+        return True
 
     def wrap_model_call(self, request: ModelRequest, handler):
-        if _read_proactive_mode():
+        if _read_proactive_mode() or not self._sync_limits():
             return handler(request)
-        self._sync_limits()
         return super().wrap_model_call(request, handler)
 
     async def awrap_model_call(self, request: ModelRequest, handler) -> Any:
         # A proactive shadow turn writes nothing: summarizing would make another
         # model call and offload the evicted history through the real backend.
         # Its messages already carry the source thread's summary.
-        if _read_proactive_mode():
+        if _read_proactive_mode() or not await self._async_sync_limits():
             return await handler(request)
-        await self._async_sync_limits()
         return await super().awrap_model_call(request, handler)
 
     def _get_profile_limits(self) -> int | None:

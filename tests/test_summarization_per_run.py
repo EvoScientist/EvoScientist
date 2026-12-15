@@ -305,17 +305,50 @@ async def test_window_cache_once_per_window_for_unhashable_models():
     assert mw._get_profile_limits() == CONSTRUCTION_WINDOW
 
 
-async def test_resolution_failure_keeps_construction_limits():
-    mw, construction = _make_mw()
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "error",
+    [ValueError("no key"), ConnectionError("try again")],
+    ids=["config", "network"],
+)
+async def test_unbuildable_override_does_not_summarize_with_default(
+    tmp_path, is_async, error
+):
+    from deepagents.backends import FilesystemBackend
+    from langchain_core.language_models import FakeListChatModel
+
+    from EvoScientist.middleware.configurable_model import ModelResolutionError
+
+    construction = FakeListChatModel(responses=["DEFAULT"])
+    construction.profile = {"max_input_tokens": 20_000}
+    backend = FilesystemBackend(root_dir=tmp_path)
+    mw = create_per_run_summarization_middleware(construction, backend)
+    request = _fake_model_request(construction, _e2e_messages())
+    handler = AsyncMock() if is_async else MagicMock()
+
+    async def run():
+        if is_async:
+            return await mw.awrap_model_call(request, handler)
+        return mw.wrap_model_call(request, handler)
+
     with (
-        _patched_config({"model": "broken-model"}),
-        patch("EvoScientist.llm.get_chat_model", side_effect=RuntimeError("no key")),
+        _patched_config({"model": "broken-model", "model_provider": "requesty"}),
+        patch("EvoScientist.llm.get_chat_model", side_effect=error),
+        patch.object(type(construction), "invoke", autospec=True) as invoke,
+        patch.object(type(construction), "ainvoke", autospec=True) as ainvoke,
     ):
-        await mw.awrap_model_call(
-            _fake_model_request(construction), AsyncMock(return_value=MagicMock())
-        )
-    assert mw._get_profile_limits() == CONSTRUCTION_WINDOW
-    assert mw._lc_helper._get_profile_limits() == CONSTRUCTION_WINDOW
+        if isinstance(error, ConnectionError):
+            # The inner retry layer receives the unchanged request.
+            await run()
+            handler.assert_called_once_with(request)
+        else:
+            with pytest.raises(ModelResolutionError, match="requesty:broken-model"):
+                await run()
+            handler.assert_not_called()
+
+    invoke.assert_not_called()
+    ainvoke.assert_not_called()
+    assert not (tmp_path / "conversation_history").exists()
 
 
 async def test_unknown_router_model_is_not_hidden_behind_construction_limits():

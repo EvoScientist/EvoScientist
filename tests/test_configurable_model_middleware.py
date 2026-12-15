@@ -302,7 +302,7 @@ class TestResolveFailure:
             await _call()
 
         msg = str(exc_info.value)
-        assert expected_target in msg
+        assert repr(expected_target) in msg
         assert "boom" in msg
         assert exc_info.value.__cause__ is cause
         handler.assert_not_called()
