@@ -113,9 +113,12 @@ def test_folders_files_and_devices_get_their_rights(tmp_path, home, stand_in, ca
 
     granted = _granted(_launcher(), scope, ws)
 
-    folder, single = ll.handled_rights(4), ll.file_rights(4)
+    folder, single = ll.folder_rights(4), ll.file_rights(4)
     work = resolved(folders.work_dir)
     assert granted[str(work)] == folder
+    # Handled but never granted: no device node can be made anywhere.
+    assert folder & (ll.MAKE_CHAR | ll.MAKE_BLOCK) == 0
+    assert ll.handled_rights(4) & (ll.MAKE_CHAR | ll.MAKE_BLOCK)
     # Missing writable folders are made first; a file is not.
     assert granted[str(resolved(home / "new" / "data"))] == folder
     assert granted[str(resolved(evo["research_env"]))] == folder
@@ -256,6 +259,18 @@ def test_the_truncation_gap_and_the_launchers_python_are_named(
     assert "bubblewrap cannot start here (userns_blocked)" in notes[0]
     assert any("The Python that starts each command" in n for n in notes)
     assert any("truncating a file" in n for n in notes) is (abi == 2)
+
+
+@pytest.mark.parametrize("root", [True, False])
+def test_root_is_named(monkeypatch, tmp_path, home, stand_in, root):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setattr(os, "geteuid", lambda: 0 if root else 1000, raising=False)
+    scope = scope_of(evo_folders(home), SessionFolders(ws, None, None))
+
+    notes = _launcher().check(scope)
+
+    assert any("runs as root" in n for n in notes) is root
 
 
 @POSIX

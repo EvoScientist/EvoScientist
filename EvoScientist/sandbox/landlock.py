@@ -86,6 +86,15 @@ def handled_rights(abi: int) -> int:
     return rights | TRUNCATE if abi >= 3 else rights
 
 
+def folder_rights(abi: int) -> int:
+    """The rights a writable folder gets: every handled one but making device
+    nodes, which nothing in a workspace needs and which root could use to
+    write a disk through a node it made there. The same for every folder, so
+    moves between them keep working (``REFER``)."""
+    rights = handled_rights(abi)
+    return rights & ~(MAKE_CHAR | MAKE_BLOCK)
+
+
 def file_rights(abi: int) -> int:
     """The rights a single file can hold."""
     return WRITE_FILE | TRUNCATE if abi >= 3 else WRITE_FILE
@@ -346,7 +355,18 @@ def _plan(
             f"This kernel offers Landlock ABI {abi}, which does not refuse "
             "truncating a file by its path outside the write scope."
         )
+    if _is_root():
+        notes.append(
+            "EvoScientist runs as root, and Landlock leaves root's privileges "
+            "to commands: writes through /proc/sys and loading kernel modules "
+            "are not refused. Run EvoScientist as a regular user to close this."
+        )
     return _Plan(granted, notes, pinned)
+
+
+def _is_root() -> bool:
+    geteuid = getattr(os, "geteuid", None)
+    return geteuid is not None and geteuid() == 0
 
 
 def _refuse_extra(scope: WriteScope) -> None:
@@ -375,7 +395,7 @@ def rules(
 ) -> list[tuple[int, str]]:
     """``(rights, path)`` for each path that exists: every handled right on a
     folder, the file rights on a file or device node."""
-    folder, single = handled_rights(abi), file_rights(abi)
+    folder, single = folder_rights(abi), file_rights(abi)
     out: list[tuple[int, str]] = []
     # Resolved, since the launcher leaves out a path that is a link when it
     # opens it (/dev/ptmx links to pts/ptmx in some containers).
