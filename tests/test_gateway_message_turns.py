@@ -1237,22 +1237,35 @@ async def test_skip_replay_uses_a_newest_run_lookup_within_the_quiet_window():
     assert clock.now == pytest.approx(1.6 + server_mod._REPLAY_SETTLE_SECONDS)
 
 
-async def test_skip_replay_after_a_stalled_newest_run_lookup_ends_at_the_quiet_window():
-    """A lookup that never returns leaves no marker; the replay, quiet since
-    its only envelope, ends a quiet window after it."""
+@pytest.mark.parametrize(
+    ("replay", "arrivals", "ends_at"),
+    [
+        # Quiet since its only envelope: a quiet window after it.
+        pytest.param([_lifecycle("run-0", "running")], [0.1], 2.1, id="quiet"),
+        # The rest arrived during the lookup, at unknown times: a full quiet
+        # window after the last one is drained, when the lookup gives up.
+        pytest.param(
+            _earlier_run("run-0", "old"), [0.1, 0.2, 0.3, 0.4], 4.1, id="queued"
+        ),
+    ],
+)
+async def test_skip_replay_after_a_stalled_newest_run_lookup_ends_at_the_quiet_window(
+    replay, arrivals, ends_at
+):
+    """A lookup that never returns leaves no marker; the quiet window applies."""
     clock = _Clock()
     async with _ThreadEvents(
-        _source([_lifecycle("run-0", "running")], then_wait=True),
+        _source(replay, then_wait=True),
         quiet_seconds=2.0,
         first_event_seconds=5.0,
         max_seconds=30.0,
         clock=clock,
-        wait_for=_arrivals_wait_for(clock, [0.1], lookup_seconds=math.inf),
+        wait_for=_arrivals_wait_for(clock, arrivals, lookup_seconds=math.inf),
     ) as events:
         skipped = await events.skip_replay(_newest_run_0)
 
-    assert skipped == 1
-    assert clock.now == pytest.approx(2.1)
+    assert skipped == len(replay)
+    assert clock.now == pytest.approx(ends_at)
 
 
 async def test_skip_replay_skips_a_paused_runs_tail_after_its_end():
