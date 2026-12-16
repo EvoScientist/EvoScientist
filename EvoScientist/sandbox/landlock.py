@@ -398,10 +398,7 @@ def rules(
     folder, the file rights on a file or device node."""
     folder, single = folder_rights(abi), file_rights(abi)
     out: list[tuple[int, str]] = []
-    # Resolved, since the launcher leaves out a path that is a link when it
-    # opens it (/dev/ptmx links to pts/ptmx in some containers).
-    shared = [os.path.realpath(p) for p in SHARED_FOLDERS]
-    for path in [*(str(e.path) for e in entries), *shared]:
+    for path in [*(str(e.path) for e in entries), *SHARED_FOLDERS]:
         try:
             mode = os.stat(path).st_mode
         except OSError:
@@ -409,7 +406,7 @@ def rules(
         out.append((folder if stat.S_ISDIR(mode) else single, path))
     for path in [*DEVICE_FILES, *devices, *FILE_RIGHT_FOLDERS]:
         if os.path.exists(path):
-            out.append((single, os.path.realpath(path)))
+            out.append((single, path))
     return out
 
 
