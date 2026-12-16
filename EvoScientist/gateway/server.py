@@ -545,7 +545,16 @@ class _ThreadEvents:
                     if open_run_id == run_id:
                         open_run_id = None
             if skipped == 1 and newest_run is not None:
-                end_run_id = await newest_run()
+                # Envelopes keep queuing meanwhile; a lookup that outlasts
+                # the cap leaves the replay as unfinished as a busy one.
+                try:
+                    end_run_id = await self._wait_for(
+                        newest_run(), deadline - self._clock()
+                    )
+                except TimeoutError:
+                    raise _ReplayCapError(
+                        f"Thread history replay did not finish within {max_seconds:g}s"
+                    ) from None
         # Hitting the cap means replay is still producing envelopes. Starting
         # the run now would miss its live events on this connection.
         raise _ReplayCapError(
