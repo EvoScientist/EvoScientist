@@ -42,6 +42,7 @@ from ..paths import (
 from ..runtime import AsyncRuntime
 from ..stream.console import console
 from . import (
+    acp_cmd,  # noqa: F401 — registers `EvoSci acp`
     async_notifier,
     login_cmd,  # noqa: F401 — registers `EvoSci login` / `EvoSci logout`
     server_cmd,  # noqa: F401 — registers `EvoSci server` commands
