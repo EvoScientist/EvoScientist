@@ -350,7 +350,7 @@ def test_ubuntus_apparmor_restriction_turns_the_sandbox_off(monkeypatch, tmp_pat
     ("body", "reason"),
     [
         (
-            'echo "bwrap: setup failed" >&2; exit 1',
+            'echo "first" >&2; echo "bwrap: setup failed" >&2; exit 1',
             "bubblewrap could not set up the sandbox (exit 1)",
         ),
         ("exec sleep 43", "bubblewrap did not start it within"),
@@ -392,6 +392,9 @@ def test_a_command_bubblewrap_does_not_start_is_refused(
 
     assert result.exit_code == 1
     assert result.output.startswith(f"The command did not run: {reason}")
+    if "setup failed" in body:
+        # bubblewrap's last line says why; a background job's is in its log.
+        assert result.output.endswith(f"{reason}: bwrap: setup failed.")
     assert out.startswith(f"The command did not run: {reason}")
     assert bg._PROCESSES == {}
     assert not (work / "ran.txt").exists()
@@ -627,7 +630,8 @@ def test_a_setup_that_fails_refuses_the_command(monkeypatch, work):
         "echo ran > ran.txt"
     )
 
-    assert result.output.startswith(
-        "The command did not run: bubblewrap could not set up the sandbox (exit 1)."
+    assert result.output == (
+        "The command did not run: bubblewrap could not set up the sandbox (exit 1): "
+        "bwrap: Can't find source path /no/such: No such file or directory."
     )
     assert not (work / "ran.txt").exists()
