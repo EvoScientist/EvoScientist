@@ -2156,6 +2156,9 @@ def run_textual_interactive(
                 # A pseudo id (no LangGraph id) leaves nothing to match: no guard.
                 _ids = list(_pause_ids)
                 _guard = _ids if _ids and all(map(is_interrupt_id, _ids)) else None
+                # Once the close has run, a cancel stops only the results
+                # read: the thread may already run another client's turn.
+                _closed = False
                 try:
                     if queued and _channel_turn:
                         await queue_pause_close(
@@ -2177,6 +2180,7 @@ def run_textual_interactive(
                         interrupt_ids=_guard if queued else None,
                         queued=queued,
                     )
+                    _closed = True
                     if queued and detached_boxes:
                         for event in await late_results(
                             graph_gateway, _target, _tid, set(detached_boxes)
@@ -2190,7 +2194,11 @@ def run_textual_interactive(
                     # Only this turn's stop (Ctrl+C sets the scope of the turn
                     # it cancels) cancels the other tasks; on quit the pause is
                     # left for the next message.
-                    if queued and is_stream_cancel_requested(cancel_scope):
+                    if (
+                        queued
+                        and not _closed
+                        and is_stream_cancel_requested(cancel_scope)
+                    ):
                         await _stop_runs()
                     raise
                 except Exception as exc:

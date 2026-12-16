@@ -295,20 +295,34 @@ class TestRichLoopClosesAtADecline:
         # Not the decline's wait: a stop's close does not wait.
         assert [timeout for _tid, timeout in gateway.idle_waits] == [0]
 
-    def test_a_stop_during_the_reject_wait_cancels_the_runs(self, printed):
+    @pytest.mark.parametrize(
+        ("closed", "stops_the_thread"),
+        [
+            pytest.param(False, True, id="close-pending"),
+            # The thread may already run another client's turn.
+            pytest.param(True, False, id="reading-results"),
+        ],
+    )
+    def test_a_stop_during_the_reject_wait_cancels_the_runs_only_before_the_close(
+        self, printed, closed, stops_the_thread
+    ):
         cancel_scope = "scope:reject-wait"
         waiting = threading.Event()
 
-        class _HeldClose(FakeGraphGateway):
+        class _Held(FakeGraphGateway):
             async def join_run(self, target, thread_id, run_id):
-                waiting.set()
+                if not closed:
+                    waiting.set()
                 return await super().join_run(target, thread_id, run_id)
 
+            async def get_state_values(self, target, thread_id):
+                waiting.set()
+                await asyncio.Event().wait()
+
         agent = _with_detached_writer(success=None)
-        gateway = _HeldClose(
-            stream=_approval_beside_a_detached_writer(), checkpoint=agent
-        )
-        gateway.hold_close = asyncio.Event()
+        gateway = _Held(stream=_approval_beside_a_detached_writer(), checkpoint=agent)
+        if not closed:
+            gateway.hold_close = asyncio.Event()
         with ThreadPoolExecutor(max_workers=1) as executor, AsyncRuntime() as runtime:
             worker = executor.submit(
                 self._run,
@@ -321,10 +335,15 @@ class TestRichLoopClosesAtADecline:
             display_mod.request_stream_cancel(cancel_scope)
             assert worker.result(timeout=2) == "partial\n[Stopped.]"
         display_mod.discard_stream_cancel(cancel_scope)
-        assert gateway.cancelled == ["t1"]
-        # The stop cut the sub-agent left running: it no longer reads as going on.
-        (line,) = _writer_line(printed)
-        assert "(did not finish)" in line
+        assert gateway.cancelled == ["t1"] * stops_the_thread
+        assert gateway.joined_runs == ["close-1"]
+        if stops_the_thread:
+            # The stop cut the sub-agent left running: it no longer reads as
+            # going on.
+            (line,) = _writer_line(printed)
+            assert "(did not finish)" in line
+        else:
+            assert _writer_line(printed) == []
 
     def test_a_reject_on_the_channel_closes_as_rejected_without_a_limit_notice(self):
         from EvoScientist.channels.hitl_budget import HITL_BUDGET_STOP_NOTICE

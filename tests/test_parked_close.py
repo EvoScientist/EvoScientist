@@ -660,6 +660,7 @@ async def test_the_server_queues_the_close_behind_the_paused_run_and_joins_it():
     """One run with no input, queued (``enqueue``) on the turn's assistant
     and folders; its status says how it ended."""
     from EvoScientist.backends import CLOSE_PAUSE_KEY
+    from EvoScientist.langgraph_dev.assistants import launch_assistant_id
 
     threads = _ParkedServerThreads(
         threads=[{"thread_id": "t-srv"}], states={"t-srv": _parked_server_state()}
@@ -689,7 +690,7 @@ async def test_the_server_queues_the_close_behind_the_paused_run_and_joins_it():
 
     ((thread_id, assistant_id, kwargs),) = created
     assert (thread_id, run_id) == ("t-srv", "close-run")
-    assert assistant_id == gateway._target_assistant_id(target)
+    assert assistant_id == launch_assistant_id(target.graph_id, target.workspace_dir)
     assert kwargs == {
         "input": None,
         "config": {

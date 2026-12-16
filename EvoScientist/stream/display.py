@@ -2199,6 +2199,9 @@ def _run_streaming(
             if sa.detached and sa.parent_tool_call_id
         }
         late: list[dict] = []
+        # Once the close has run, a stop cuts only the results read: the
+        # thread may already run another client's turn.
+        closed = False
 
         async def _show_wait_notice() -> None:
             console.print(f"[yellow]{REJECT_WAIT_NOTICE}[/yellow]")
@@ -2210,6 +2213,7 @@ def _run_streaming(
             publish_to_channel_origin(thread_id, QUEUED_CLOSE_NOTICE)
 
         async def _run_close() -> None:
+            nonlocal closed
             from ..backends import (
                 close_parked_checkpoint,
                 close_stopped_pause,
@@ -2239,6 +2243,7 @@ def _run_streaming(
                 interrupt_ids=guard if joined else None,
                 queued=joined,
             )
+            closed = True
             if joined and detached:
                 late.extend(
                     await late_results(gateway, target, thread_id, set(detached))
@@ -2276,7 +2281,7 @@ def _run_streaming(
             if not is_stream_cancel_requested(cancel_scope):
                 raise
             _stopped_response()
-            if joined:
+            if joined and not closed:
                 from ..backends import stop_thread_runs
 
                 runtime.run_sync(lambda: stop_thread_runs(gateway, target, thread_id))

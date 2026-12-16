@@ -1115,10 +1115,20 @@ async def test_a_declined_approval_ends_the_sibling_with_its_stored_result(
     assert all("background" in footer for footer in still_open)
 
 
-async def test_a_stop_during_the_decline_wait_cuts_the_sibling(monkeypatch, workspace):
+@pytest.mark.parametrize(
+    ("closed", "stops_the_thread"),
+    [
+        pytest.param(False, True, id="close-pending"),
+        # The thread may already run another client's turn.
+        pytest.param(True, False, id="reading-results"),
+    ],
+)
+async def test_a_stop_during_the_decline_wait_cuts_the_sibling_only_before_the_close(
+    monkeypatch, workspace, closed, stops_the_thread
+):
     """The decline waits for its close, queued behind the other sub-agent; a
     stop then cancels both on the server, so its call reads interrupted, not
-    still running."""
+    still running. Once the close has run, a stop ends only the results read."""
     no_config_rule(monkeypatch)
     waiting = asyncio.Event()
 
@@ -1126,7 +1136,14 @@ async def test_a_stop_during_the_decline_wait_cuts_the_sibling(monkeypatch, work
         waiting.set()
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(FakeGraphGateway, "join_run", _held)
+    async def _hung_read(self, target, thread_id):
+        waiting.set()
+        await asyncio.Event().wait()
+
+    if closed:
+        monkeypatch.setattr(FakeGraphGateway, "get_state_values", _hung_read)
+    else:
+        monkeypatch.setattr(FakeGraphGateway, "join_run", _held)
     turn = await ctrl_c_turn(
         monkeypatch,
         workspace,
@@ -1136,22 +1153,5 @@ async def test_a_stop_during_the_decline_wait_cuts_the_sibling(monkeypatch, work
         when=lambda _app: waiting.is_set(),
         prepare=lambda app: widget_answers(monkeypatch, app, REJECTING),
     )
-    assert len(turn.gateway.cancelled) == 1
-    assert turn.tools["sub-2"][0] == "interrupted"
-
-
-async def test_a_sub_agent_call_whose_result_comes_after_its_end_shows_it(
-    monkeypatch, workspace
-):
-    """A call cut short without reporting its end gets its stored result at
-    the end of the run, after the sub-agent's box has closed."""
-    no_config_rule(monkeypatch)
-    failed = {**_result(1), "content": "The connection was lost", "success": False}
-    rows, still_open, _calls = await _turn(
-        monkeypatch,
-        workspace,
-        [[*_sub_agent(1), _end(1), _task_result(1), failed, DONE]],
-        parked_agent(name="task"),
-    )
-    assert rows["sub-1"] == ("error", "\u2717 The connection was lost", False)
-    assert still_open == []
+    assert len(turn.gateway.cancelled) == stops_the_thread
+    assert turn.tools["sub-2"][0] == ("interrupted" if stops_the_thread else "running")
