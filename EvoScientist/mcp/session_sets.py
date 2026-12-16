@@ -93,15 +93,16 @@ def _is_lost(exc: BaseException) -> bool:
     return isinstance(exc, (ClosedResourceError, BrokenResourceError))
 
 
-async def _is_gone(client: Any, exc: BaseException) -> bool:
+async def _is_gone(client: Any, exc: BaseException, remote: bool) -> bool:
     """Whether a failed call's connection is gone. A restarted HTTP server
     answers an old session with its own error ("Session not found"), so after
-    any MCP error the server is asked whether it still knows the session."""
+    any MCP error a remote server is asked whether it still knows the session;
+    a local process ends its session only with its pipes."""
     from mcp import MCPError
 
-    if _is_lost(exc):
+    if _is_lost(exc) or not client.is_connected():
         return True
-    if not isinstance(exc, MCPError):
+    if not remote or not isinstance(exc, MCPError):
         return False
     try:
         await asyncio.wait_for(client.ping(), _PING_SECONDS)
@@ -217,7 +218,8 @@ class _Server:
                     if running.done():
                         return running.result()
                 except Exception as exc:
-                    if not await _is_gone(client, exc.__cause__ or exc):
+                    remote = self.connection["transport"] != "stdio"
+                    if not await _is_gone(client, exc.__cause__ or exc, remote):
                         raise
                     left.set()
                 finally:

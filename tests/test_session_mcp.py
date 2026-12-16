@@ -344,9 +344,14 @@ async def _http_counter(port: int) -> asyncio.subprocess.Process:
         raise
 
 
-async def test_a_restarted_http_server_is_connected_again(monkeypatch):
-    """A development server that reloads no longer knows the old session."""
+@pytest.mark.parametrize("cancelled_call", [False, True])
+async def test_a_restarted_http_server_is_connected_again(
+    monkeypatch, tmp_path, cancelled_call
+):
+    """A development server that reloads no longer knows the old session, and
+    its restart ends the request of a cancelled call it was still running."""
     monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setenv("COUNTER_MARKS", str(tmp_path))
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -357,6 +362,14 @@ async def test_a_restarted_http_server_is_connected_again(monkeypatch):
             "t-1", [{"name": "web", "transport": "streamable_http", "url": url}], None
         )
         before = _text(await _tool("t-1", "web_count").ainvoke({}))
+        if cancelled_call:
+            call = asyncio.create_task(_tool("t-1", "web_stall").ainvoke({}))
+            async with asyncio.timeout(20):
+                while not (tmp_path / "stalled").exists():
+                    await asyncio.sleep(0.05)
+            call.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await call
         server.kill()
         await server.wait()
         server = await _http_counter(port)
@@ -382,8 +395,10 @@ async def test_an_error_of_the_call_itself_keeps_the_connection(monkeypatch, tmp
     await session_sets.attach("t-1", [_counter()], str(tmp_path))
     before = _text(await _tool("t-1", "counter_count").ainvoke({}))
     refused = MCPError(code=-32000, message="quota used up")
+    no_ping = MCPError(code=-32601, message="Method not found")
     with monkeypatch.context() as patch:
         patch.setattr(ClientSession, "call_tool", AsyncMock(side_effect=refused))
+        patch.setattr(ClientSession, "send_ping", AsyncMock(side_effect=no_ping))
         failed = await _tool("t-1", "counter_count").ainvoke({})
     assert "quota used up" in _text(failed)  # the model sees the server's reason
 

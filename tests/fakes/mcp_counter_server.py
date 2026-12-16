@@ -2,12 +2,14 @@
 a call that hangs and one that kills it.
 
 Run as a script: ``python tests/fakes/mcp_counter_server.py``, or with
-``--http PORT`` to serve streamable HTTP on that local port.
+``--http PORT`` to serve streamable HTTP, answered with plain JSON, on that
+local port.
 """
 
-import asyncio
 import os
 import sys
+import time
+from pathlib import Path
 
 from mcp.server import MCPServer
 
@@ -30,9 +32,11 @@ def where() -> str:
 
 
 @server.tool()
-async def stall() -> str:
-    """A call that does not end by itself."""
-    await asyncio.sleep(600)
+def stall() -> str:
+    """A call that does not end by itself, nor when it is cancelled."""
+    if marks := os.environ.get("COUNTER_MARKS"):
+        Path(marks, "stalled").touch()
+    time.sleep(600)
     return "done"
 
 
@@ -44,6 +48,11 @@ def crash() -> str:
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--http"]:
-        server.run("streamable-http", host="127.0.0.1", port=int(sys.argv[2]))
+        server.run(
+            "streamable-http",
+            host="127.0.0.1",
+            port=int(sys.argv[2]),
+            json_response=True,
+        )
     else:
         server.run("stdio")
