@@ -69,7 +69,8 @@ EvoSci update
 
 You can also **re-run the install script** to repair or switch versions:
 - Stop EvoScientist and `EvoSci server stop` first (on Windows, running processes lock files and the script will list them).
-- Extras recorded in `uv`'s tool receipt are preserved. On Windows (and with older releases), packages added when you installed a channel or MCP server aren't in the receipt and are removed—add them again afterwards.
+- Extras recorded in `uv`'s tool receipt are preserved. On Windows (and with older releases), packages added when you set up a channel aren't in the receipt and are removed—add them again afterwards.
+- MCP servers installed from the marketplace (`EvoSci mcp install`, `/install-mcp`, onboarding) live in environments of their own, installed with `uv tool install`, so updates and reinstalls leave them alone. `EvoSci setup` moves a server an older release installed into EvoScientist's environment into its own.
 - Interrupted downloads of Node/Git/WebUI retry up to 3 times with resume; if one still fails, re-run `EvoSci setup`.
 
 ## Uninstalling

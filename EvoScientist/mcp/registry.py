@@ -312,63 +312,68 @@ def install_library(package: str) -> bool:
     return _install_via_pip(package)
 
 
-def install_cli_tool(package: str, *, verify_command: str) -> bool:
-    """Install a package whose primary deliverable is a CLI binary.
+class ToolInstallError(Exception):
+    """A command-line tool could not be installed in its own environment.
+    The message says what failed and what to do."""
 
-    Strategy:
 
-    1. **uv tool env** (macOS and Linux): the same receipt-keeping
-       ``uv tool install ... --with <pkg>`` as :func:`install_library` —
-       durable via uv's receipt, binary resolvable via the tool's bin dir.
-    2. **Standalone ``uv tool install <pkg>``**: binary symlinked under
-       ``~/.local/bin`` (``uv tool dir --bin``); survives ``uv sync``.
-    3. **Fallback**: ``uv pip install`` / ``pip install`` into the active
-       venv. Not durable — wiped by ``uv sync`` — but covers the case
-       where ``uv`` isn't available or the package has no console-script.
+# Why a failed MCP server install has no fallback into EvoScientist's
+# environment.
+_OWN_ENV_NOTE = (
+    "It is not installed into EvoScientist's environment instead, where it "
+    "could change EvoScientist's dependencies (such as mcp)."
+)
 
-    *verify_command* is the CLI name expected to appear after step 2; if
-    it's missing from ``uv tool dir --bin`` we fall through to step 3.
+
+def install_cli_tool(package: str, *, verify_command: str) -> None:
+    """Install *package*, whose deliverable is the command *verify_command*,
+    in an environment of its own with ``uv tool install <pkg>``. The command
+    lands in ``uv tool dir --bin``, where :func:`_resolve_command_path` finds
+    it.
+
+    Never into EvoScientist's environment: there the package resolves next to
+    EvoScientist's pinned dependencies, so it can change them (an MCP server
+    that pins ``mcp<2`` downgrades ``mcp``) or settle on an old release of
+    itself that declares no such bound and fails at runtime.
+
+    Raises :class:`ToolInstallError` when uv is missing, the install fails
+    (with uv's error), or it installs no *verify_command*.
     """
-    # No bin-dir verify for step 1: in a uv-tool env the binary lands in
-    # evosci's own bin dir (next to sys.executable), not in `uv tool dir
-    # --bin`. `_resolve_command_path` picks it up via its sys.executable
-    # branch.
-    if _install_with_uv_tool_env(package):
-        return True
     uv = uv_tool.find_uv()
-    if uv:
-        try:
-            result = subprocess.run(
-                [uv, "tool", "install", "-q", package],
-                capture_output=True,
-                text=True,
-                timeout=180,
-            )
-            if result.returncode == 0:
-                import importlib
+    if uv is None:
+        raise ToolInstallError(
+            f"Installing {package} needs uv, which gives it an environment of "
+            "its own, and uv was not found. Install uv "
+            "(https://docs.astral.sh/uv/getting-started/installation/)."
+        )
+    try:
+        result = subprocess.run(
+            [uv, "tool", "install", "-q", package],
+            capture_output=True,
+            text=True,
+            timeout=600,
+            env=_uv_env(uv),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ToolInstallError(
+            f"`uv tool install {package}` did not run: {exc}"
+        ) from exc
+    if result.returncode != 0:
+        raise ToolInstallError(
+            f"`uv tool install {package}` failed (exit {result.returncode}):\n"
+            f"{result.stderr.strip()}"
+        )
+    import importlib
 
-                importlib.invalidate_caches()
-                # `uv tool install` silently produces no bin when the
-                # package lacks a console-script. Check the uv-tool bin
-                # dir directly rather than PATH, which under `uv run`
-                # resolves stale `.venv/bin/` copies first.
-                if _uv_tool_bin(verify_command) is not None:
-                    return True
-                logger.info(
-                    "uv tool install %s succeeded but %s missing from uv "
-                    "tool bin dir; falling back to pip install into current venv",
-                    package,
-                    verify_command,
-                )
-            else:
-                logger.info(
-                    "uv tool install %s failed (exit %d); falling back to pip install",
-                    package,
-                    result.returncode,
-                )
-        except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
-            logger.info("uv tool install %s errored (%s); falling back", package, exc)
-    return _install_via_pip(package)
+    importlib.invalidate_caches()
+    # `uv tool install` silently produces no command when the package has
+    # no console script. Look in the uv tool bin dir, not PATH, which under
+    # `uv run` resolves stale `.venv/bin/` copies first.
+    if _uv_tool_bin(verify_command) is None:
+        raise ToolInstallError(
+            f"`uv tool install {package}` installed no `{verify_command}` "
+            f"command in {_uv_tool_bin_dir() or 'uv tool dir --bin'}."
+        )
 
 
 def _resolve_command_path(command: str) -> str:
@@ -499,7 +504,8 @@ def install_mcp_server(
 
     Handles:
     1. ``env_key``: prints hint, warns if env var is not set
-    2. ``pip_package``: installs via pip/uv
+    2. ``pip_package``: a server with a ``command`` goes into an environment
+       of its own (:func:`install_cli_tool`)
     3. Calls ``add_mcp_server()`` to persist to ``mcp.yaml``
 
     Args:
@@ -536,10 +542,12 @@ def install_mcp_server(
     if entry.pip_package:
         print_fn(f"  Installing {entry.pip_package}...", "dim")
         if entry.command:
-            ok = install_cli_tool(entry.pip_package, verify_command=entry.command)
-        else:
-            ok = install_library(entry.pip_package)
-        if not ok:
+            try:
+                install_cli_tool(entry.pip_package, verify_command=entry.command)
+            except ToolInstallError as exc:
+                print_fn(f"  Failed: {exc}\n  {_OWN_ENV_NOTE}", "red")
+                return False
+        elif not install_library(entry.pip_package):
             print_fn(f"  Failed: {pip_install_hint()} {entry.pip_package}", "red")
             return False
 
@@ -604,3 +612,87 @@ def install_mcp_servers(
         elif print_fn:
             print_fn(f"Failed: {entry.name}", "red")
     return count
+
+
+def _command_package(command: str) -> str | None:
+    """The installed distribution whose console script is *command*."""
+    from importlib.metadata import entry_points
+
+    for ep in entry_points(group="console_scripts", name=command):
+        if ep.dist is not None:
+            return ep.dist.name
+    return None
+
+
+def move_servers_out_of_tool_env(
+    report: Callable[[str], None] = lambda _message: None,
+) -> list[str]:
+    """Give each stdio MCP server that an older EvoScientist installed into
+    its own uv tool environment (``uv tool install --with``) an environment of
+    its own, and point ``mcp.yaml`` at the new command. *report* gets a line
+    before each install. Returns one line per server: moved, or why not and
+    how to try again.
+
+    Such a server resolved next to EvoScientist's pinned dependencies and can
+    end up on a release that does not run with them (``arxiv-mcp-server``
+    0.6.1 on mcp 2). ``EvoSci update`` replays the receipt's ``--with``
+    entries, so the package stays in the environment; only ``mcp.yaml``
+    stops using it.
+    """
+    from .client import _load_user_config, edit_mcp_server
+
+    env = uv_tool.tool_env()
+    if env is None:
+        return []
+    try:
+        receipt = uv_tool.read_receipt(env)
+    except uv_tool.ReceiptError:
+        return []
+    added = {uv_tool.normalize(e["name"]): e for e in receipt.others}
+    lines: list[str] = []
+    for name, server in _load_user_config().items():
+        if not isinstance(server, dict) or server.get("transport") != "stdio":
+            continue
+        command = server.get("command")
+        if not (
+            isinstance(command, str)
+            and os.path.isabs(command)
+            and uv_tool.is_under_env(command)
+        ):
+            continue
+        path = Path(command)
+        # Console scripts are named without the launcher's .exe on Windows.
+        script = (
+            path.stem
+            if sys.platform == "win32" and path.suffix.lower() == ".exe"
+            else path.name
+        )
+        package = _command_package(script)
+        entry = added.get(uv_tool.normalize(package)) if package else None
+        if entry is None:
+            continue
+        report(f"Moving MCP server {name!r} to an environment of its own")
+        try:
+            # The receipt's requirement keeps its extras, version and source.
+            install_cli_tool(uv_tool.requirement_string(entry), verify_command=script)
+            new_command = _resolve_command_path(script)
+            edit_mcp_server(name, command=new_command)
+        except (
+            ToolInstallError,
+            uv_tool.ReceiptError,
+            OSError,
+            KeyError,
+            ValueError,
+        ) as exc:
+            lines.append(
+                f"Could not move the MCP server {name!r} ({package}) out of "
+                f"EvoScientist's environment, where it may not work with "
+                f"EvoScientist's dependencies: {exc}\n"
+                "To try again: EvoSci setup --stage server"
+            )
+            continue
+        lines.append(
+            f"Moved the MCP server {name!r} ({package}) to an environment of "
+            f"its own: {new_command}"
+        )
+    return lines
