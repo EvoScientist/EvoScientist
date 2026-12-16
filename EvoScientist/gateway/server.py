@@ -1816,6 +1816,32 @@ class LangGraphServerGateway:
             values.get("messages"), call_ids, subagent_path
         )
 
+    async def _late_subagent_results(
+        self,
+        thread_id: str,
+        run_id: str,
+        processor: _V3EventProcessor,
+        tracker: _ServerSubagentTracker,
+    ) -> list[GraphEvent]:
+        """Stored results of sub-agents' calls whose results did not stream,
+        for each sub-agent whose ``task`` result was shown: each stored its
+        messages under its own checkpoint namespace."""
+        events: list[GraphEvent] = []
+        for path, call_ids in processor.open_subagent_calls().items():
+            checkpoint_ns = processor.task_checkpoint_ns(tracker.task_call(path))
+            if checkpoint_ns:
+                events.extend(
+                    await self._late_tool_results(
+                        thread_id,
+                        run_id,
+                        processor,
+                        call_ids,
+                        subagent_path=path,
+                        checkpoint_ns=checkpoint_ns,
+                    )
+                )
+        return events
+
     async def _paused_interrupt_events(
         self,
         thread_id: str,
@@ -2485,6 +2511,10 @@ class LangGraphServerGateway:
                         request.thread_id, run_id, processor, running_at_pause
                     ):
                         yield event
+                for event in await self._late_subagent_results(
+                    request.thread_id, run_id, processor, tracker
+                ):
+                    yield event
                 # No pause is left to resume.
                 self._running_at_pause.pop(request.thread_id, None)
                 raise RuntimeError(_run_failure_message(end_event))
@@ -2505,20 +2535,10 @@ class LangGraphServerGateway:
                     request.thread_id, run_id, processor, late_calls
                 ):
                     yield event
-            # The same inside sub-agents whose ``task`` result was shown: each
-            # stored its messages under its own checkpoint namespace.
-            for path, call_ids in processor.open_subagent_calls().items():
-                checkpoint_ns = processor.task_checkpoint_ns(tracker.task_call(path))
-                if checkpoint_ns:
-                    for event in await self._late_tool_results(
-                        request.thread_id,
-                        run_id,
-                        processor,
-                        call_ids,
-                        subagent_path=path,
-                        checkpoint_ns=checkpoint_ns,
-                    ):
-                        yield event
+            for event in await self._late_subagent_results(
+                request.thread_id, run_id, processor, tracker
+            ):
+                yield event
             for event in await self._paused_interrupt_events(
                 request.thread_id,
                 processor,

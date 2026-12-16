@@ -1115,6 +1115,5 @@ async def test_a_sub_agent_call_whose_result_comes_after_its_end_shows_it(
         [[*_sub_agent(1), _end(1), _task_result(1), failed, DONE]],
         parked_agent(name="task"),
     )
-    assert rows["sub-1"][0] == "error"
-    assert rows["sub-1"][2] is False
+    assert rows["sub-1"] == ("error", "\u2717 The connection was lost", False)
     assert still_open == []

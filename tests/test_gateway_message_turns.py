@@ -4273,11 +4273,13 @@ async def test_call_waiting_for_approval_at_a_pause_gets_no_late_result():
         pytest.param(None, [], id="no-namespace"),
     ],
 )
+@pytest.mark.parametrize("ending", ["completed", "failed"])
 async def test_subagent_call_whose_result_did_not_stream_gets_it_at_the_runs_end(
-    stored_at, results
+    stored_at, results, ending
 ):
     """A sub-agent's call cut short without reporting its end: once its
-    ``task`` has ended, its result comes from the sub-agent's own checkpoint."""
+    ``task`` has ended, its result comes from the sub-agent's own checkpoint,
+    also when the run then fails."""
     inner_started = {
         "method": "tools",
         "params": {
@@ -4307,7 +4309,7 @@ async def test_subagent_call_whose_result_did_not_stream_gets_it_at_the_runs_end
             inner_started,
             _lifecycle("run-1", "completed", ["tools:task-1"]),
             _tool("tool-finished", "1-3", tool_name="task", output=task_result),
-            _lifecycle("run-1", "completed"),
+            _lifecycle("run-1", ending),
         ],
     )
     gateway, threads = _gateway(stream)
@@ -4338,7 +4340,20 @@ async def test_subagent_call_whose_result_did_not_stream_gets_it_at_the_runs_end
         }
     }
 
-    events = await _turn(gateway, "go")
+    events: list[dict] = []
+
+    async def collect() -> None:
+        async with asyncio.timeout(GUARD_SECONDS):
+            async for event in gateway.stream_events(
+                RunRequest(message="go", thread_id=THREAD_ID)
+            ):
+                events.append(event)
+
+    if ending == "completed":
+        await collect()
+    else:
+        with pytest.raises(RuntimeError):
+            await collect()
 
     assert [
         (e["id"], e["success"])
