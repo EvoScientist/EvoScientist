@@ -941,6 +941,8 @@ def test_no_clean_stop_without_a_known_process_group(monkeypatch, stop_steps):
     try:
         _clean_stop(monkeypatch, stop_steps)
         manager._end_server_tree(proc.pid, proc)
+        # Sent to no process: a Ctrl+Break to group 0 reaches the whole console.
+        assert not [step for step in stop_steps if step[0] == "clean"]
         assert _server_steps(stop_steps, proc.pid) == [("terminate", proc.pid)]
         assert proc.poll() is not None
     finally:
