@@ -639,6 +639,9 @@ class FakeLangGraphRunModule:
         self.starts: list[dict[str, Any]] = []
         self.responds: list[dict[str, Any]] = []
         self.runs: list[dict[str, Any]] = []
+        # Runs from before this fake, oldest first: listed and read like
+        # ``runs``, and not counted in the ids of new ones.
+        self.earlier_runs: list[dict[str, Any]] = []
         # Set to an error envelope to refuse the next ``input.respond``.
         self.respond_reply: dict[str, Any] | None = None
         # Set to an error envelope to refuse the next ``run.start``.
@@ -1099,7 +1102,10 @@ class _FakeLangGraphRunsClient:
 
         self.gets.append((thread_id, run_id))
         stream = self.threads.streams.get(thread_id)
-        for run in stream.run.runs if stream is not None else []:
+        runs = (
+            [*stream.run.earlier_runs, *stream.run.runs] if stream is not None else []
+        )
+        for run in runs:
             if run["run_id"] == run_id:
                 return run
         raise NotFoundError("not found", response=_not_found_response(), body=None)
@@ -1117,7 +1123,11 @@ class _FakeLangGraphRunsClient:
         select: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         stream = self.threads.streams.get(thread_id)
-        runs = list(reversed(stream.run.runs)) if stream is not None else []
+        runs = (
+            list(reversed([*stream.run.earlier_runs, *stream.run.runs]))
+            if stream is not None
+            else []
+        )
         if status is not None:
             runs = [run for run in runs if run["status"] == status]
         if select is not None:
