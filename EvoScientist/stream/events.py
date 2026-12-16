@@ -609,6 +609,9 @@ class _V3EventProcessor:
         # for a message whose text or end has not: a completion from final
         # state repeats neither.
         self._shown_tool_results: set[str] = set()
+        # Where each finished ``task`` call's sub-agent stored its checkpoints,
+        # by call id: deepagents names it in the result's artifact.
+        self._task_checkpoint_ns: dict[str, str] = {}
         self._shown_file_changes: set[tuple[tuple[str, ...], str]] = set()
         self._root_thinking_open = False
         # Root messages by the id their ``message-start`` gives: the one
@@ -1040,21 +1043,42 @@ class _V3EventProcessor:
             }
         return self.unshown(calls)
 
+    def open_subagent_calls(self) -> dict[tuple[str, ...], set[str]]:
+        """Sub-agents' calls that started and have no result, by sub-agent."""
+        calls: dict[tuple[str, ...], set[str]] = {}
+        for scope, call_id in self._tool_inputs:
+            if scope:
+                calls.setdefault(scope, set()).add(call_id)
+        return calls
+
+    def task_checkpoint_ns(self, tool_call_id: str) -> str | None:
+        """Where the sub-agent of a ``task`` call whose result was shown stored
+        its checkpoints."""
+        return self._task_checkpoint_ns.get(tool_call_id)
+
     def unshown(self, call_ids: set[str]) -> set[str]:
         """The main agent's *call_ids* whose result this turn has not shown."""
         return call_ids - self._shown_tool_results
 
     def late_tool_results(
-        self, messages: object, call_ids: set[str]
+        self,
+        messages: object,
+        call_ids: set[str],
+        subagent_path: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
-        """The results of *call_ids* in *messages* that did not stream.
+        """The results of *call_ids* in *messages* that did not stream: the
+        main agent's, or with *subagent_path* that sub-agent's.
 
         A result counts when it follows the last call with its id: some
         providers use the same call ids again in every turn.
         """
         if not isinstance(messages, list):
             return []
-        call_ids = self.unshown(call_ids)
+        subagent = self.subagents.resolve(subagent_path) if subagent_path else None
+        if subagent_path and subagent is None:
+            return []
+        if subagent is None:
+            call_ids = self.unshown(call_ids)
         found: dict[str, ToolMessage] = {}
         for raw in messages:
             try:
@@ -1068,31 +1092,34 @@ class _V3EventProcessor:
                 found[message.tool_call_id] = message
         events: list[dict[str, Any]] = []
         for message in found.values():
-            events.extend(self._stored_tool_result(message))
+            events.extend(self._stored_tool_result(message, subagent))
         return events
 
-    def _stored_tool_result(self, message: ToolMessage) -> list[dict[str, Any]]:
+    def _stored_tool_result(
+        self, message: ToolMessage, subagent: _SubagentInfo | None = None
+    ) -> list[dict[str, Any]]:
         """A stored result as the live events: its result unless shown, and
         what it changed in a file."""
+        namespace = subagent.path if subagent is not None else ()
         events: list[dict[str, Any]] = []
-        if message.tool_call_id not in self._shown_tool_results:
+        if subagent is not None or message.tool_call_id not in self._shown_tool_results:
             events.extend(
                 self._process_tool_event(
-                    (),
+                    namespace,
                     {
                         "event": "tool-finished",
                         "tool_call_id": message.tool_call_id,
                         "tool_name": message.name,
                         "output": message,
                     },
-                    None,
+                    subagent,
                 )
             )
         events.extend(
             self._process_file_change(
-                (),
+                namespace,
                 {"tool_call_id": message.tool_call_id, "file_change": message.artifact},
-                None,
+                subagent,
             )
         )
         return events
@@ -1538,6 +1565,7 @@ class _V3EventProcessor:
             if event_type == "tool-error" and _is_interrupt_error_message(message):
                 return events
             # Events carry the whole result; renderers shorten it.
+            artifact: object = None
             if event_type == "tool-error":
                 content = str(message or "")
                 success = False
@@ -1556,7 +1584,6 @@ class _V3EventProcessor:
                 if command_message is not None:
                     output = command_message.model_copy(update={"name": None})
                 status: str | None = None
-                artifact: object = None
                 if isinstance(output, ToolMessage):
                     name = output.name or name
                     raw_content, _ = _extract_tool_content(output)
@@ -1582,6 +1609,10 @@ class _V3EventProcessor:
                 )
                 return events
             self._shown_tool_results.add(tool_call_id)
+            stored = _as_raw_map(artifact)
+            checkpoint_ns = stored.get("checkpoint_ns") if stored is not None else None
+            if isinstance(checkpoint_ns, str) and checkpoint_ns:
+                self._task_checkpoint_ns[tool_call_id] = checkpoint_ns
             events.append(
                 self.emitter.tool_result(
                     name, content, success, tool_call_id=tool_call_id

@@ -858,6 +858,8 @@ class _ServerSubagentTracker:
     # Paths of the sub-agents that raised a prompt, with their ancestors: at
     # a pause only these wait for the answer; the others run to their end.
     _asking: set[tuple[str, ...]] = field(default_factory=set)
+    # The ``task`` call that started each sub-agent this turn, open or ended.
+    _task_calls: dict[tuple[str, ...], str] = field(default_factory=dict)
 
     def process(self, event: Mapping[str, Any]) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
@@ -926,10 +928,15 @@ class _ServerSubagentTracker:
             )
         self._active.clear()
         self._ended.clear()
+        self._task_calls.clear()
         self._task_descriptions.clear()
         self._asking.clear()
         self.registry.close()
         return events
+
+    def task_call(self, path: tuple[str, ...]) -> str:
+        """The ``task`` call that started the sub-agent at *path* this turn."""
+        return self._task_calls.get(path, "")
 
     def _remember_task_description(self, data: Mapping[str, Any]) -> None:
         if data.get("event") != "tool-started" or data.get("tool_name") != "task":
@@ -976,6 +983,7 @@ class _ServerSubagentTracker:
         instance_id = ":".join(path)
         call_id = tool_call_id or parsed_tool_call_id or ""
         self._active[path] = (resolved, call_id)
+        self._task_calls[path] = call_id
         self.registry.register(path, resolved)
         return [
             self.emitter.subagent_start(
@@ -1777,12 +1785,21 @@ class LangGraphServerGateway:
         run_id: str,
         processor: _V3EventProcessor,
         call_ids: set[str],
+        *,
+        subagent_path: tuple[str, ...] = (),
+        checkpoint_ns: str = "",
     ) -> list[GraphEvent]:
         """The stored results of *call_ids*, calls whose results did not
-        stream, from the run's last checkpoint."""
+        stream: the main agent's from the run's last checkpoint, or with
+        *subagent_path* that sub-agent's from its own, under *checkpoint_ns*."""
+        where: dict[str, Any] = (
+            {"checkpoint": {"checkpoint_ns": checkpoint_ns}}
+            if checkpoint_ns
+            else {"metadata": {"run_id": run_id}}
+        )
         try:
             history = await self.thread_store.client.threads.get_history(
-                thread_id, limit=1, metadata={"run_id": run_id}
+                thread_id, limit=1, **where
             )
         except Exception:
             logger.warning(
@@ -1795,7 +1812,9 @@ class LangGraphServerGateway:
         values = history[0].get("values") if history else None
         if not isinstance(values, dict):
             return []
-        return processor.late_tool_results(values.get("messages"), call_ids)
+        return processor.late_tool_results(
+            values.get("messages"), call_ids, subagent_path
+        )
 
     async def _paused_interrupt_events(
         self,
@@ -2486,6 +2505,20 @@ class LangGraphServerGateway:
                     request.thread_id, run_id, processor, late_calls
                 ):
                     yield event
+            # The same inside sub-agents whose ``task`` result was shown: each
+            # stored its messages under its own checkpoint namespace.
+            for path, call_ids in processor.open_subagent_calls().items():
+                checkpoint_ns = processor.task_checkpoint_ns(tracker.task_call(path))
+                if checkpoint_ns:
+                    for event in await self._late_tool_results(
+                        request.thread_id,
+                        run_id,
+                        processor,
+                        call_ids,
+                        subagent_path=path,
+                        checkpoint_ns=checkpoint_ns,
+                    ):
+                        yield event
             for event in await self._paused_interrupt_events(
                 request.thread_id,
                 processor,

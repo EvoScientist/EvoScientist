@@ -4266,6 +4266,88 @@ async def test_call_waiting_for_approval_at_a_pause_gets_no_late_result():
 
 
 @pytest.mark.parametrize(
+    ("stored_at", "results"),
+    [
+        pytest.param("tools:task-1", [("sub-1", False)], id="stored"),
+        # A result without the sub-agent's namespace: nothing to read.
+        pytest.param(None, [], id="no-namespace"),
+    ],
+)
+async def test_subagent_call_whose_result_did_not_stream_gets_it_at_the_runs_end(
+    stored_at, results
+):
+    """A sub-agent's call cut short without reporting its end: once its
+    ``task`` has ended, its result comes from the sub-agent's own checkpoint."""
+    inner_started = {
+        "method": "tools",
+        "params": {
+            "namespace": ["tools:task-1"],
+            "data": {
+                "event": "tool-started",
+                "tool_call_id": "sub-1",
+                "tool_name": "lookup",
+                "input": {},
+            },
+        },
+        "event_id": "1-2",
+    }
+    task_result = {
+        "type": "tool",
+        "content": "research done",
+        "name": "task",
+        "tool_call_id": "call-1",
+        "artifact": {"checkpoint_ns": stored_at} if stored_at else None,
+    }
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[
+            _lifecycle("run-1", "running"),
+            _tool("tool-started", "1-0", tool_name="task", input={}),
+            _subagent_lifecycle_started("task-1", "research"),
+            inner_started,
+            _lifecycle("run-1", "completed", ["tools:task-1"]),
+            _tool("tool-finished", "1-3", tool_name="task", output=task_result),
+            _lifecycle("run-1", "completed"),
+        ],
+    )
+    gateway, threads = _gateway(stream)
+    threads.subgraph_states[(THREAD_ID, "tools:task-1")] = {
+        "values": {
+            "messages": [
+                {
+                    "type": "ai",
+                    "content": "",
+                    "id": "ai-sub",
+                    "tool_calls": [
+                        {
+                            "name": "lookup",
+                            "args": {},
+                            "id": "sub-1",
+                            "type": "tool_call",
+                        }
+                    ],
+                },
+                {
+                    "type": "tool",
+                    "content": "The connection was lost",
+                    "name": "lookup",
+                    "tool_call_id": "sub-1",
+                    "status": "error",
+                },
+            ]
+        }
+    }
+
+    events = await _turn(gateway, "go")
+
+    assert [
+        (e["id"], e["success"])
+        for e in events
+        if e["type"] == "subagent_tool_result" and e["instance_id"] == "tools:task-1"
+    ] == results
+
+
+@pytest.mark.parametrize(
     "started",
     [
         # The tool started, then a wrapper cut its run short (an editor MCP
