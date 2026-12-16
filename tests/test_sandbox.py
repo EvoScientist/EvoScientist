@@ -793,11 +793,13 @@ def test_an_add_and_a_built_in_drop_take_effect(tmp_path):
             "data/uv/python",
             "~/.local/share/uv/python",
         ),
-        (
+        # macOS's rows read os.confstr, which Windows lacks.
+        pytest.param(
             "darwin",
             {"XDG_DATA_HOME": "data"},
             "data/uv/python",
             "~/.local/share/uv/python",
+            marks=POSIX,
         ),
         (
             "linux",
@@ -812,9 +814,21 @@ def test_an_add_and_a_built_in_drop_take_effect(tmp_path):
             "jd",
             "data/jupyter",
         ),
-        ("darwin", {"JUPYTER_DATA_DIR": "jd"}, "jd", "~/.local/share/jupyter"),
+        pytest.param(
+            "darwin",
+            {"JUPYTER_DATA_DIR": "jd"},
+            "jd",
+            "~/.local/share/jupyter",
+            marks=POSIX,
+        ),
         # Jupyter on macOS does not read XDG_DATA_HOME.
-        ("darwin", {"XDG_DATA_HOME": "data"}, "~/.local/share/jupyter", "data/jupyter"),
+        pytest.param(
+            "darwin",
+            {"XDG_DATA_HOME": "data"},
+            "~/.local/share/jupyter",
+            "data/jupyter",
+            marks=POSIX,
+        ),
     ],
 )
 def test_a_variable_moves_its_built_in_folder(
