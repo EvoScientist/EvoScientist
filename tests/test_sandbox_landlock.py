@@ -781,11 +781,15 @@ def test_writes_through_another_processs_proc_are_refused(tmp_path, work):
 def test_commands_see_and_stop_processes_outside(work):
     box = sandbox.for_session(work, None, None, dangerous=False)
     bg.launch(
-        "echo $$ > pid.txt; touch ../outside-bg.txt; sleep 47", str(work), sandbox=box
+        "touch ../outside-bg.txt 2> touch.err; echo $$ > pid.txt; sleep 47",
+        str(work),
+        sandbox=box,
     )
     (job,) = bg._PROCESSES.values()
     # The launcher execs the shell in place: one pid.
     assert int(wait_for(work / "pid.txt")) == job.pid == job.popen.pid
+    # The write outside was tried, and refused, before the job is stopped.
+    assert "Permission denied" in (work / "touch.err").read_text()
 
     result = _run(work, f'ps -e > /dev/null && pgrep -f "sleep 47" && kill {job.pid}')
 
