@@ -2043,6 +2043,19 @@ class TestSandboxCommandChecks:
             ("rd /s b >&2 /q", "rd /s b >&2 /q", "rd ./s b >&2 ./q"),
             # The next line is another command.
             ("rd /s b\ntype /x", "rd /s b\ntype ./x", "rd ./s b\ntype ./x"),
+            # `cmd /c` runs its payload as a command of its own, and cmd.exe
+            # reads `&>` as `&` and `>`.
+            ("cmd /c rd /s b", "cmd /c rd /s b", "cmd ./c rd ./s b"),
+            (
+                "cmd /c python g.py /x",
+                "cmd /c python g.py ./x",
+                "cmd ./c python g.py ./x",
+            ),
+            (
+                "dir /b &>nul python g.py /x",
+                "dir /b &>nul python g.py ./x",
+                "dir ./b &>nul python g.py ./x",
+            ),
             ("erase /q /a-r b", "erase /q /a-r b", "erase ./q ./a-r b"),
             ("dir /a:d /o:-d /?", "dir /a:d /o:-d /?", "dir ./a:d ./o:-d ./?"),
             ("dir /a:rd /ahs /o-d", "dir /a:rd /ahs /o-d", "dir ./a:rd ./ahs ./o-d"),

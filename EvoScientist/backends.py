@@ -2676,6 +2676,8 @@ def _convert_command_paths(
         # argument (`python x.py dir /x`) is not one, so its words are paths.
         in_switch_command = False
         redirect_target = False
+        # After `cmd /c` or `/k`, the next word is a command of its own.
+        cmd_shell = payload_next = False
         for token, is_command_name in zip(words.tokens, words.name_flags, strict=True):
             word = str(token["value"]).lstrip("@").lower().removesuffix(".exe")
             if token["type"] != "word":
@@ -2684,20 +2686,28 @@ def _convert_command_paths(
                 # The `&` of `>&2` is part of the redirection, not a new command.
                 if token["value"] == "&" and redirect_target:
                     continue
-                if token["value"] in shell_syntax.COMMAND_START_OPS:
-                    in_switch_command = False
+                # cmd.exe reads `&>` as `&`, a new command, then `>`.
+                if token["value"] in shell_syntax.COMMAND_START_OPS or (
+                    token["value"] == "&>"
+                ):
+                    in_switch_command = payload_next = False
                 redirect_target = any(sign in str(token["value"]) for sign in "<>")
-            elif redirect_target:
+                continue
+            if redirect_target:
                 redirect_target = False
-            elif _CMD_SWITCH_COMMAND_RE.search(word) or (
-                is_command_name and word == "dir"
-            ):
+                continue
+            match = _CMD_SWITCH_COMMAND_RE.search(word)
+            if match or ((is_command_name or payload_next) and word == "dir"):
                 in_switch_command = True
-            elif is_command_name:
+                cmd_shell = bool(match) and match.group().lstrip(" \t(@") == "cmd"
+            elif is_command_name or payload_next:
                 # Another command, such as the next line's, ends the range.
                 in_switch_command = False
             elif in_switch_command:
                 switch_words.add(int(token["start"]))
+                payload_next = cmd_shell and word in ("/c", "/k")
+                continue
+            payload_next = False
     # A variable can be read after a cd or in another folder, so its value names
     # the workspace path, unless that path needs quoting ($VAR would split).
     anchor_values = (
