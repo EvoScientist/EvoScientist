@@ -6,7 +6,7 @@ import asyncio
 import itertools
 import logging
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from ..backends import ParkedCloseReason
     from ..middleware.events import SessionEvents
 
 from langchain_core.messages import BaseMessage, convert_to_messages, messages_from_dict
@@ -1017,6 +1018,13 @@ class _ServerSubagentTracker:
         return name, task_id if sep else None
 
 
+def _target_folders(target: GraphTarget | None) -> dict[str, Any]:
+    """The folders a run on *target* is for, as its ``configurable`` names them."""
+    if target is None:
+        return {}
+    return {"workspace_dir": target.workspace_dir, "run_dir": target.run_dir}
+
+
 @dataclass(slots=True)
 class LangGraphServerGateway:
     """Gateway backed by a running LangGraph server."""
@@ -1182,11 +1190,7 @@ class LangGraphServerGateway:
             if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
             else None
         )
-        folders = (
-            {"workspace_dir": target.workspace_dir, "run_dir": target.run_dir}
-            if target is not None
-            else {}
-        )
+        folders = _target_folders(target)
         # The session grant never reaches the server. The server turns a new
         # message on a thread parked at an approval into a resume and keeps
         # this run's config, so a keyed run would execute a batch nobody
@@ -1472,6 +1476,41 @@ class LangGraphServerGateway:
         await close_parked_checkpoint(
             self, target, thread_id, reason="stopped", wait_seconds=0
         )
+
+    async def queue_close(
+        self,
+        target: GraphTarget,
+        thread_id: str,
+        *,
+        reason: ParkedCloseReason,
+        interrupt_ids: Collection[str] | None = None,
+    ) -> str | None:
+        from ..backends import CLOSE_PAUSE_KEY
+
+        # The folders let the served graph's folder check pass, as a turn's do.
+        run = await self.thread_store.client.runs.create(
+            thread_id,
+            self._target_assistant_id(target),
+            input=None,
+            config={
+                "configurable": {
+                    **{k: v for k, v in _target_folders(target).items() if v},
+                    CLOSE_PAUSE_KEY: {
+                        "reason": reason,
+                        "interrupt_ids": (
+                            None if interrupt_ids is None else list(interrupt_ids)
+                        ),
+                    },
+                }
+            },
+            multitask_strategy="enqueue",
+        )
+        return str(run["run_id"])
+
+    async def join_run(self, target: GraphTarget, thread_id: str, run_id: str) -> str:
+        client = self.thread_store.client
+        await client.runs.join(thread_id, run_id)
+        return str((await client.runs.get(thread_id, run_id))["status"])
 
     async def _find_run_for_request(
         self, thread_id: str, request_id: str

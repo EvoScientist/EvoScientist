@@ -1,9 +1,11 @@
-"""Repair at the served graph's run entry (``_EvoFilteredGraph.astream``).
+"""The served graph's run entry (``_EvoFilteredGraph.astream``).
 
 A run stopped from the WebUI or cut by the server gateway leaves the thread
 parked mid-batch; new input would make LangGraph drop the finished calls'
-results. These tests drive a real deep agent, switched to the served class,
-on the server's SQLite checkpointer with a config shaped like langgraph-api's.
+results, so the entry repairs it first. A run that carries
+``CLOSE_PAUSE_KEY`` closes the thread's pause instead of running the agent.
+These tests drive a real deep agent, switched to the served class, on the
+server's SQLite checkpointer with a config shaped like langgraph-api's.
 """
 
 import asyncio
@@ -44,7 +46,25 @@ class _Model(BaseChatModel):
     def _generate(self, messages, stop=None, run_manager=None, **kwargs: Any):
         _REQUESTS.append(list(messages))
         last = messages[-1]
-        if isinstance(last, HumanMessage) and "apply" in str(last.content):
+        if isinstance(last, HumanMessage) and "ask" in str(last.content):
+            message = AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "ask_here",
+                        "args": {},
+                        "id": "call_ask",
+                        "type": "tool_call",
+                    },
+                    {
+                        "name": "slow_edit",
+                        "args": {"path": "a.py"},
+                        "id": "call_edit",
+                        "type": "tool_call",
+                    },
+                ],
+            )
+        elif isinstance(last, HumanMessage) and "apply" in str(last.content):
             message = AIMessage(
                 content="applying",
                 tool_calls=[
@@ -69,10 +89,19 @@ async def slow_edit(path: str) -> str:
     return f"edited {path}"
 
 
+def ask_here() -> str:
+    """Wait for the user's answer inside the call, as a sub-agent's approval does."""
+    from langgraph.types import interrupt
+
+    return str(interrupt({"question": "go on?"}))
+
+
 def _agent(saver: Any, *, served: bool = True) -> Any:
     from EvoScientist.langgraph_dev.main_graph import _EvoFilteredGraph
 
-    agent = create_deep_agent(model=_Model(), tools=[slow_edit], checkpointer=saver)
+    agent = create_deep_agent(
+        model=_Model(), tools=[slow_edit, ask_here], checkpointer=saver
+    )
     if served:
         agent.__class__ = _EvoFilteredGraph
     return agent
@@ -401,3 +430,134 @@ async def test_config_without_a_root_thread_is_not_read(saver, thread_id, config
     await _enter(agent, _message("hello"), _run_config(thread_id, **configurable))
 
     assert reads == []
+
+
+# -- a run that closes the pause (``CLOSE_PAUSE_KEY``) ---------------------------
+
+
+async def _paused_beside_a_finished_edit(agent: Any, thread_id: str) -> str:
+    """Run "ask": one call waits for the user while the other finishes, as
+    when the close runs after the paused step's other tasks. Returns the
+    pending interrupt's id."""
+    await _run(agent, _message("ask and edit"), _run_config(thread_id, "run-1"))
+    state = await agent.aget_state({"configurable": {"thread_id": thread_id}})
+    (interrupt_id,) = {i.id for task in state.tasks for i in task.interrupts}
+    return interrupt_id
+
+
+def _close_config(thread_id: str, request: Any, **configurable: Any) -> dict:
+    from EvoScientist.backends import CLOSE_PAUSE_KEY
+
+    return _run_config(
+        thread_id, "run-close", **{CLOSE_PAUSE_KEY: request}, **configurable
+    )
+
+
+@pytest.mark.parametrize("reason", ["rejected", "unanswered"])
+async def test_a_close_run_closes_the_pause_without_a_model_step(saver, reason):
+    from tests.fakes.common import close_result
+
+    agent = _agent(saver)
+    interrupt_id = await _paused_beside_a_finished_edit(agent, "t1")
+    model_calls = len(_REQUESTS)
+
+    await _run(
+        agent,
+        None,
+        _close_config("t1", {"reason": reason, "interrupt_ids": [interrupt_id]}),
+    )
+
+    assert len(_REQUESTS) == model_calls
+    state = await agent.aget_state({"configurable": {"thread_id": "t1"}})
+    assert (state.next, state.tasks, state.interrupts) == ((), (), ())
+    results = {
+        m.tool_call_id: m
+        for m in state.values["messages"]
+        if isinstance(m, ToolMessage)
+    }
+    # The call that finished keeps its result; the paused one is closed.
+    assert results["call_edit"].content == "edited a.py"
+    assert close_result(results["call_ask"].content)[:2] == ("did not finish", reason)
+    # Written outside the close run: LangGraph would take a later run with
+    # the same id for a re-entry.
+    assert state.metadata.get("run_id") != "run-close"
+
+
+@pytest.mark.parametrize("moved_on", [False, True], ids=["closes", "moved-on"])
+async def test_a_close_run_never_runs_the_graph(saver, moved_on):
+    """Not even with nothing left to close: a run with no input resumes."""
+    agent = _agent(saver)
+    interrupt_id = await _paused_beside_a_finished_edit(agent, "t1")
+    ids = ["0" * 32] if moved_on else [interrupt_id]
+
+    seen = await _enter(
+        agent, None, _close_config("t1", {"reason": "rejected", "interrupt_ids": ids})
+    )
+
+    assert seen == []
+
+
+async def test_a_close_run_leaves_a_pause_the_thread_moved_on_to(saver):
+    """Another client answered first and the run paused anew."""
+    agent = _agent(saver)
+    await _paused_beside_a_finished_edit(agent, "t1")
+    config = {"configurable": {"thread_id": "t1"}}
+    before = await agent.aget_state(config)
+
+    await _run(
+        agent,
+        None,
+        _close_config("t1", {"reason": "rejected", "interrupt_ids": ["0" * 32]}),
+    )
+
+    after = await agent.aget_state(config)
+    assert after.config == before.config
+
+
+@pytest.mark.parametrize(
+    ("input", "request_"),
+    [
+        pytest.param(None, {"reason": "approved"}, id="approving"),
+        pytest.param(None, {"reason": "stopped"}, id="other-reason"),
+        pytest.param(None, {"reason": "rejected", "interrupt_ids": "i"}, id="bad-ids"),
+        pytest.param(None, "rejected", id="not-a-map"),
+        pytest.param(_message("hello"), {"reason": "rejected"}, id="with-input"),
+    ],
+)
+async def test_a_close_run_that_is_not_one_is_refused_and_runs_nothing(
+    saver, input, request_
+):
+    agent = _agent(saver)
+    await _paused_beside_a_finished_edit(agent, "t1")
+    config = {"configurable": {"thread_id": "t1"}}
+    before = await agent.aget_state(config)
+    model_calls = len(_REQUESTS)
+
+    with pytest.raises(ValueError, match="evoscientist_close_pause"):
+        await _run(agent, input, _close_config("t1", request_))
+
+    assert len(_REQUESTS) == model_calls
+    assert (await agent.aget_state(config)).config == before.config
+
+
+async def test_a_nested_run_ignores_the_close_key_it_inherits(saver):
+    """A sub-graph's run carries its parent's ``configurable``."""
+    agent = _agent(saver)
+    config = _close_config("t1", {"reason": "rejected"}, checkpoint_ns="tools:1")
+
+    assert await _enter(agent, None, config) == [config]
+
+
+async def test_a_close_that_does_not_verify_fails_the_run(saver, monkeypatch):
+    async def not_closed(*_args, **_kwargs):
+        return False
+
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.main_graph._recover_interrupted_graph_state",
+        not_closed,
+    )
+    agent = _agent(saver)
+    await _paused_beside_a_finished_edit(agent, "t1")
+
+    with pytest.raises(RuntimeError, match="Could not close the pause"):
+        await _run(agent, None, _close_config("t1", {"reason": "rejected"}))

@@ -12,6 +12,8 @@ Keep these five boundaries in mind:
 4. **Exposing `--host` is for trusted networks only.** Binding beyond `127.0.0.1` exposes an unauthenticated API that can execute shell commands. Only widen it on a private network you control (or tunnel over SSH instead—see [README.md](README.md#opening-from-another-machine)).
 5. **One user per machine.** Loopback (`127.0.0.1`) blocks the network, not other local OS accounts. On a shared server, isolate each person in their own VM or container, or place authentication in front of the service.
 
+The background server also takes runs that carry the reserved `evoscientist_close_pause` config key: such a run closes the conversation's open approval or question as rejected or unanswered, without running the agent. It can only refuse calls, never approve one, and it writes nothing a local client could not already write through the thread state API.
+
 Behavior that follows directly from this model (such as a command running without a prompt when approvals are turned off) is expected, not a vulnerability.
 
 ## Supported Versions

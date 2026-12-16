@@ -31,7 +31,7 @@ A session starts in Auto-approve only when `auto_approve`, `auto_mode` or `dange
 
 When the editor asks, **Allow … for this conversation** covers later calls of the same tool in that session, also those of its sub-agents; for `execute` that is every shell command. It is not offered for deletions and scheduled tasks, and switching the mode withdraws it.
 
-**Reject** ends the turn, so your next prompt can say what to do instead. When the agent asked for several calls in one step and you allowed some of them, those run, the others are refused, and the turn carries on. A sub-agent's calls count on their own: rejecting all of them ends the turn.
+**Reject** ends the turn, so your next prompt can say what to do instead. When the agent asked for several calls in one step and you allowed some of them, those run, the others are refused, and the turn carries on. A sub-agent's calls count on their own: rejecting all of them ends the turn. When another sub-agent is still working, the turn ends once it finishes and shows its result; stop the turn to cancel it instead.
 
 ## Questions
 

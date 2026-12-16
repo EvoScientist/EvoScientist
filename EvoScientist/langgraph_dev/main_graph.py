@@ -19,6 +19,7 @@ run applies new input (``_repair_before_run``).
 """
 
 import logging
+from collections.abc import Mapping
 from contextlib import aclosing
 from typing import Any
 
@@ -34,9 +35,11 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, PregelTask, StateSnapshot
 
+from EvoScientist.backends import CLOSE_PAUSE_KEY, QUEUED_CLOSE_REASONS
 from EvoScientist.sessions import AGENT_NAME
 from EvoScientist.stream.events import (
     _recover_interrupted_graph_state,
+    _snapshot_interrupt_ids,
     _snapshot_needs_recovery,
 )
 
@@ -175,17 +178,13 @@ def _strip_private(snap):
 _REPAIR_CONFIG_KEYS = ("thread_id", "checkpoint_ns", "graph_id", "assistant_id")
 
 
-def _entry_repair_config(input: Any, config: RunnableConfig) -> dict | None:
-    """The config to repair the thread with before this run, ``None`` to skip.
+def _root_write_config(config: RunnableConfig) -> dict | None:
+    """The config for state writes of the thread's own run, ``None`` for a
+    nested run (a namespace, a parent task, a parent's resume flag).
 
-    Only new input on the root graph replaces the latest checkpoint's tasks:
-    ``None`` and a ``Command`` resume them, and a nested run (a namespace, a
-    parent task, a parent's resume flag) is not the thread's own run. The
-    repair config leaves out ``checkpoint_id``, so it reads the latest
-    checkpoint even when the run addresses one.
+    It leaves out ``checkpoint_id``, so it reads the latest checkpoint even
+    when the run addresses one.
     """
-    if input is None or isinstance(input, Command):
-        return None
     configurable = config.get("configurable") or {}
     if (
         not configurable.get("thread_id")
@@ -199,6 +198,91 @@ def _entry_repair_config(input: Any, config: RunnableConfig) -> dict | None:
             key: configurable[key] for key in _REPAIR_CONFIG_KEYS if key in configurable
         }
     }
+
+
+def _entry_repair_config(input: Any, config: RunnableConfig) -> dict | None:
+    """The config to repair the thread with before this run, ``None`` to skip.
+
+    Only new input on the root graph replaces the latest checkpoint's tasks:
+    ``None`` and a ``Command`` resume them, and a nested run is not the
+    thread's own run.
+    """
+    if input is None or isinstance(input, Command):
+        return None
+    return _root_write_config(config)
+
+
+def _queued_close(input: Any, config: RunnableConfig) -> tuple[dict, dict] | None:
+    """The pause close this run asks for (``CLOSE_PAUSE_KEY``) and the config
+    to write it with; ``None`` for any other run.
+
+    Only the thread's own run with no input closes: a nested run inherits
+    its parent's ``configurable``. Anything else that carries the key is
+    refused rather than run as a turn.
+    """
+    configurable = config.get("configurable") or {}
+    if CLOSE_PAUSE_KEY not in configurable:
+        return None
+    write_config = _root_write_config(config)
+    if write_config is None:
+        return None
+    request = configurable[CLOSE_PAUSE_KEY]
+    if input is not None:
+        raise ValueError(f"A run with {CLOSE_PAUSE_KEY} takes no input")
+    reason = request.get("reason") if isinstance(request, Mapping) else None
+    interrupt_ids = (
+        request.get("interrupt_ids") if isinstance(request, Mapping) else None
+    )
+    if reason not in QUEUED_CLOSE_REASONS or not (
+        interrupt_ids is None
+        or (
+            isinstance(interrupt_ids, list)
+            and all(isinstance(i, str) for i in interrupt_ids)
+        )
+    ):
+        raise ValueError(
+            f"{CLOSE_PAUSE_KEY} takes a reason ({', '.join(QUEUED_CLOSE_REASONS)}) "
+            f"and optional interrupt ids, not {request!r}"
+        )
+    return {"reason": reason, "interrupt_ids": interrupt_ids}, write_config
+
+
+async def _close_pause(graph: Any, request: dict, config: dict) -> None:
+    """Close the thread's pause without another model step, as a run queued
+    behind the paused one: the other tasks of its step have finished.
+
+    With interrupt ids, a thread parked at none of them has moved on (a
+    resume from another client ran first) and is left as it is. Raises when
+    the thread is not left closed.
+    """
+    thread_id = config["configurable"].get("thread_id")
+    if not isinstance(graph.checkpointer, BaseCheckpointSaver):
+        raise RuntimeError(f"Thread {thread_id} has no checkpointer to close")
+    # Written outside this run: its checkpoints would carry the run's id.
+    token = var_child_runnable_config.set(None)
+    try:
+        snapshot = await graph.aget_state(config)
+        pending = _snapshot_interrupt_ids(snapshot)
+        wanted = request["interrupt_ids"]
+        if wanted is not None and pending and pending.isdisjoint(wanted):
+            logger.info(
+                "Thread %s is parked at another pause (%s); the closed pause "
+                "(%s) is no longer pending, so it is left open",
+                thread_id,
+                ", ".join(sorted(pending)),
+                ", ".join(sorted(wanted)),
+            )
+            return
+        if not await _recover_interrupted_graph_state(
+            graph,
+            config,
+            snapshot=snapshot,
+            close_interrupts=True,
+            close_reason=request["reason"],
+        ):
+            raise RuntimeError(f"Could not close the pause on thread {thread_id}")
+    finally:
+        var_child_runnable_config.reset(token)
 
 
 async def _repair_before_run(graph: Any, input: Any, config: RunnableConfig) -> bool:
@@ -299,6 +383,10 @@ class _EvoFilteredGraph(CompiledStateGraph):
     async def astream(self, input, config=None, **kw):
         # ``ensure_config`` adds a parent run's config, which marks a nested run.
         ensured = ensure_config(config)
+        close = _queued_close(input, ensured)
+        if close is not None:
+            await _close_pause(self, *close)
+            return
         if await _repair_before_run(self, input, ensured):
             # Left on the pre-repair checkpoint, the run would undo the repair.
             config = _without_checkpoint(

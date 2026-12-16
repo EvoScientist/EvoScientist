@@ -16,10 +16,11 @@ from EvoScientist.backends import (
     _NO_RETRY,
     _TURN_ENDED,
     HITL_ROUND_LIMIT_REJECT_MESSAGE,
-    REJECT_WAIT_SECONDS,
+    REJECT_WAIT_NOTICE_GRACE_SECONDS,
     abandoned_tool_messages,
     close_parked_checkpoint,
     close_stopped_pause,
+    queue_pause_close,
 )
 from EvoScientist.gateway import GraphTarget, RunRequest
 from EvoScientist.gateway.server import (
@@ -570,39 +571,177 @@ async def test_the_close_gives_up_while_the_run_stays_in_flight(short_idle_wait)
 
 
 @pytest.mark.parametrize(
-    ("busy_past_grace", "calls_expected"),
+    ("busy_past_grace", "notices_expected"),
     [
         pytest.param(False, [], id="settling"),
         pytest.param(True, ["busy"], id="other-tasks"),
     ],
 )
-async def test_the_busy_callback_runs_only_for_a_run_busy_past_the_grace(
-    instant_idle_polls, monkeypatch, busy_past_grace, calls_expected
+async def test_a_queued_close_waits_for_its_run_and_tells_a_busy_thread(
+    busy_past_grace, notices_expected
 ):
-    """A paused run reads busy for a moment while the server saves it: only a
-    run still busy after the grace gets the notice."""
-    if busy_past_grace:
-        monkeypatch.setattr("EvoScientist.backends.REJECT_WAIT_NOTICE_GRACE_SECONDS", 0)
-    threads = _busy_for(2)(
-        threads=[{"thread_id": "t-srv"}], states={"t-srv": _parked_server_state()}
-    )
-    calls: list[str] = []
+    """No poll of the thread: the close runs behind the paused run on the
+    server, and the turn waits for that run. A paused run reads busy for a
+    moment while the server saves it: only a run still busy after the grace
+    gets the notice."""
+    gateway = FakeGraphGateway()
+    gateway.idle = not busy_past_grace
+    notices: list[str] = []
 
     async def on_busy() -> None:
-        calls.append(threads.order[-1])
+        notices.append("busy")
 
     await close_parked_checkpoint(
-        _server_gateway(threads),
+        gateway,
         GraphTarget(),
-        "t-srv",
-        reason="rejected",
-        wait_seconds=REJECT_WAIT_SECONDS,
+        "t1",
+        reason="unanswered",
+        interrupt_ids=["i-1"],
         on_busy=on_busy,
+        queued=True,
     )
 
-    assert calls == calls_expected
-    assert threads.order[:3] == ["busy", "busy", "idle"]
-    assert threads.order[-3:] == ["update", "update", "update"]
+    assert gateway.queued_closes == [("t1", "unanswered", ["i-1"])]
+    assert gateway.joined_runs == ["close-1"]
+    assert notices == notices_expected
+    assert [timeout for _tid, timeout in gateway.idle_waits] == [
+        REJECT_WAIT_NOTICE_GRACE_SECONDS
+    ]
+
+
+@pytest.mark.parametrize(
+    ("status", "raises"),
+    [("error", True), ("interrupted", False)],
+    ids=["failed", "stopped"],
+)
+async def test_a_queued_close_fails_only_when_its_run_failed(status, raises):
+    """A stop cancels the close run and closes the pause itself."""
+    gateway = FakeGraphGateway()
+    gateway.close_status = status
+
+    async def close() -> None:
+        await close_parked_checkpoint(
+            gateway, GraphTarget(), "t1", reason="rejected", queued=True
+        )
+
+    if raises:
+        with pytest.raises(RuntimeError, match="ended error"):
+            await close()
+    else:
+        await close()
+
+
+async def test_a_queued_close_on_the_local_backend_closes_at_once():
+    from EvoScientist.gateway.local import LocalGraphGateway
+
+    agent = FakeCheckpointAgent(
+        next=BEFORE_TOOLS,
+        values={"messages": [_ai(_call("c1", "execute", command="ls"))]},
+    )
+    gateway = LocalGraphGateway()
+
+    await close_parked_checkpoint(
+        gateway,
+        GraphTarget(local_graph=agent),
+        "t1",
+        reason="rejected",
+        queued=True,
+    )
+
+    assert agent.next == ()
+    assert close_result(agent.values["messages"][-1].content) == (
+        "asked",
+        "rejected",
+        True,
+    )
+
+
+async def test_the_server_queues_the_close_behind_the_paused_run_and_joins_it():
+    """One run with no input, queued (``enqueue``) on the turn's assistant
+    and folders; its status says how it ended."""
+    from EvoScientist.backends import CLOSE_PAUSE_KEY
+
+    threads = _ParkedServerThreads(
+        threads=[{"thread_id": "t-srv"}], states={"t-srv": _parked_server_state()}
+    )
+    gateway = _server_gateway(threads)
+    runs = gateway.thread_store.client.runs
+    created: list[tuple] = []
+    joined: list[tuple] = []
+
+    async def create(thread_id, assistant_id, **kwargs):
+        created.append((thread_id, assistant_id, kwargs))
+        return {"run_id": "close-run", "status": "pending"}
+
+    async def join(thread_id, run_id):
+        joined.append((thread_id, run_id))
+        return {}
+
+    async def get(thread_id, run_id):
+        return {"run_id": run_id, "status": "success"}
+
+    runs.create, runs.join, runs.get = create, join, get
+    target = GraphTarget(workspace_dir="/w", run_dir="/w/run")
+
+    run_id = await gateway.queue_close(
+        target, "t-srv", reason="rejected", interrupt_ids=("i-1",)
+    )
+
+    ((thread_id, assistant_id, kwargs),) = created
+    assert (thread_id, run_id) == ("t-srv", "close-run")
+    assert assistant_id == gateway._target_assistant_id(target)
+    assert kwargs == {
+        "input": None,
+        "config": {
+            "configurable": {
+                "workspace_dir": "/w",
+                "run_dir": "/w/run",
+                CLOSE_PAUSE_KEY: {"reason": "rejected", "interrupt_ids": ["i-1"]},
+            }
+        },
+        "multitask_strategy": "enqueue",
+    }
+    # Nothing is written from here: the run closes on the server.
+    assert threads.state_updates == []
+    assert await gateway.join_run(target, "t-srv", run_id) == "success"
+    assert joined == [("t-srv", "close-run")]
+
+
+@pytest.mark.parametrize(
+    ("settles", "notices_expected"),
+    [
+        pytest.param(True, [], id="settling"),
+        pytest.param(False, ["busy"], id="other-tasks"),
+    ],
+)
+async def test_a_close_left_to_the_server_tells_only_a_thread_busy_past_the_grace(
+    settles, notices_expected
+):
+    """The close is queued at once; the chat is told only when the thread
+    is still busy after the grace, not while the paused run is being saved
+    or a close with nothing to wait for runs."""
+    order: list[Any] = []
+
+    class _Gateway(FakeGraphGateway):
+        async def queue_close(self, *args, **kwargs):
+            order.append("queued")
+            return await super().queue_close(*args, **kwargs)
+
+        async def wait_until_idle(self, target, thread_id, *, timeout):
+            order.append(("wait", timeout))
+            return settles and timeout > 0
+
+    notices: list[str] = []
+
+    async def on_busy() -> None:
+        notices.append("busy")
+
+    await queue_pause_close(
+        _Gateway(), GraphTarget(), "t1", reason="rejected", on_busy=on_busy
+    )
+
+    assert order == ["queued", ("wait", REJECT_WAIT_NOTICE_GRACE_SECONDS)]
+    assert notices == notices_expected
 
 
 async def test_a_stop_whose_cancel_fails_is_logged_not_raised(caplog):
