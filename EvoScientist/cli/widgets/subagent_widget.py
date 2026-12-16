@@ -361,9 +361,10 @@ class SubAgentWidget(Vertical):
         """End a detached sub-agent as its ``task`` call ended. Its calls
         ended with it, though their results never streamed: done when it
         succeeded, otherwise cut short."""
-        for tw in self._tool_widgets.values():
-            if tw._status == "running" and success:
-                tw.set_success("")
+        if success:
+            for key, tw in list(self._tool_widgets.items()):
+                if tw._status == "running":
+                    self.complete_tool(tw.tool_name, "", True, key)
         self.finalize()
 
     def finalize(self, *, rejected: bool = False) -> None:

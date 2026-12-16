@@ -129,8 +129,9 @@ async def _started(monkeypatch, workspace, stream, agent):
 
 
 async def _turn(monkeypatch, workspace, script, agent, *, prepare=None, **kwargs):
-    """One turn through the real TUI loop: the rows, the boxes still open and
-    the number of stream calls."""
+    """One turn through the real TUI loop: the rows, the footers of the boxes
+    still open (running, or going on in the background) and the number of
+    stream calls."""
     app, gateway = await _started(
         monkeypatch, workspace, scripted_stream(script), agent
     )
@@ -147,7 +148,9 @@ async def _turn(monkeypatch, workspace, script, agent, *, prepare=None, **kwargs
         await app._stream_with_widgets("hello", **kwargs)
         rows = _rows(app)
         still_open = [
-            box for box in app.query(SubAgentWidget) if box._is_active or box._detached
+            footer
+            for box in app.query(SubAgentWidget)
+            if (footer := _box_shows(box)[1])
         ]
     return rows, still_open, len(gateway.requests)
 
@@ -882,6 +885,26 @@ async def test_a_box_is_drawn_closed_then_open_again_then_closed():
         assert _rows(app) == {"first": REJECTED, "second": REJECTED}
 
 
+async def test_a_detached_box_that_succeeded_shows_every_call_done():
+    """More calls than the box shows while running: once its ``task``
+    succeeds, none of them is left counted as running."""
+    app = _Host()
+    async with app.run_test() as pilot:
+        box = app.query_one(SubAgentWidget)
+        for n in range(3):
+            await box.add_tool_call("execute", {"command": f"echo {n}"}, f"c{n}")
+        box.detach()
+
+        box.finish_detached(True)
+        await pilot.pause()
+
+        assert [state for state, _shown, _ticking in _rows(app).values()] == [
+            "success"
+        ] * 3
+        summary = box.query_one(".sa-collapse-summary", Static)
+        assert not summary.has_class("--visible")
+
+
 async def test_a_discarded_call_is_not_put_back_when_the_box_re_opens():
     """A retried model call can drop a call the box had already cut."""
     app = _Host()
@@ -1001,16 +1024,16 @@ _SIBLING_LEFT_AT_A_PAUSE = [
 
 
 @pytest.mark.parametrize(
-    ("late", "row", "left_open"),
+    ("late", "row", "open_boxes"),
     [
-        ([_task_result(2)], "success", False),
-        ([_task_result(2, success=False)], "interrupted", False),
+        ([_task_result(2)], "success", 0),
+        ([_task_result(2, success=False)], "interrupted", 0),
         # Its result could not be read: it stays in the background.
-        ([], "running", True),
+        ([], "running", 1),
     ],
 )
 async def test_a_sub_agent_left_running_at_anothers_approval_ends_with_its_task_result(
-    monkeypatch, workspace, late, row, left_open
+    monkeypatch, workspace, late, row, open_boxes
 ):
     """The second sub-agent goes on in the background while the first one
     asks; the resumed turn brings its ``task`` result."""
@@ -1027,7 +1050,8 @@ async def test_a_sub_agent_left_running_at_anothers_approval_ends_with_its_task_
     assert rows["sub-1"][0] == "success"
     assert rows["sub-2"][0] == row
     assert rows["sub-2"][2] is False
-    assert len(still_open) == left_open
+    assert len(still_open) == open_boxes
+    assert all("background" in footer for footer in still_open)
 
 
 async def test_a_declined_approval_leaves_the_sibling_in_the_background(
@@ -1047,7 +1071,8 @@ async def test_a_declined_approval_leaves_the_sibling_in_the_background(
     assert rows["sub-1"] == REJECTED
     assert rows["sub-2"][0] == "running"
     assert rows["sub-2"][2] is False
-    assert [box._detached for box in still_open] == [True]
+    (footer,) = still_open
+    assert "background" in footer
 
 
 async def test_a_stop_during_the_decline_wait_cuts_the_sibling(monkeypatch, workspace):

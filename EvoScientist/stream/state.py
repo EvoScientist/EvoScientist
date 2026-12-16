@@ -39,8 +39,6 @@ class SubAgentState:
         self.is_active = True
         # Left running on the server when the turn stopped at another pause.
         self.detached = False
-        # Calls that ended without a result, cut short with the sub-agent.
-        self.cut_call_ids: set[str] = set()
 
     def add_tool_call(self, name: str, args: dict, tool_id: str):
         if not name or not tool_id:
@@ -72,18 +70,6 @@ class SubAgentState:
             if tc["id"] == tool_call_id:
                 self._result_map[tool_call_id] = result
                 return
-
-    def finish_detached(self, success: bool) -> None:
-        """End a detached sub-agent as its ``task`` call ended. Its calls
-        ended with it, though their results never streamed: done when it
-        succeeded, otherwise cut short."""
-        self.detached = False
-        for tc in self.tool_calls:
-            if tc["id"] not in self._result_map:
-                if success:
-                    self.add_tool_result(tc["name"], "", True, tc["id"])
-                else:
-                    self.cut_call_ids.add(tc["id"])
 
     def get_result_for(self, tc: dict) -> dict | None:
         """Get matched result for a tool call."""
@@ -261,7 +247,8 @@ class StreamState:
             result_content = event.get("content", "")
             for sa in self.subagents:
                 if sa.detached and sa.parent_tool_call_id == event["id"]:
-                    sa.finish_detached(event.get("success", True))
+                    # The result of its ``task``: it has ended.
+                    sa.detached = False
             self.tool_results.append(
                 {
                     "name": result_name,

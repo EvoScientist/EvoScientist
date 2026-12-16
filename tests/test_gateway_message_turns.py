@@ -4105,17 +4105,35 @@ def _results(events: list[dict]) -> list[tuple[str, bool]]:
         ),
     ],
 )
+@pytest.mark.parametrize("ending", ["completed", "failed"])
 async def test_subagent_left_running_at_a_pause_ends_with_its_task_result_after_the_resume(
-    checkpoint, results
+    checkpoint, results, ending
 ):
     """The sibling ends on the server after the paused turn stopped reading,
     and the resumed run never streams it: its ``task`` result comes from the
-    resumed run's checkpoint, once, at the end of the answer's turn."""
+    resumed run's checkpoint, once, at the end of the answer's turn, also
+    when that run fails."""
     gateway, threads, stream, paused = await _paused_beside_a_sibling()
-    stream.queued_events = _resumed_asker("run-2")
+    stream.queued_events = [
+        *_resumed_asker("run-2")[:-1],
+        _lifecycle("run-2", ending),
+    ]
     threads.run_states[(THREAD_ID, "run-2")] = {"values": {"messages": checkpoint}}
 
-    resumed = await _turn(gateway, _APPROVE)
+    resumed: list[dict] = []
+
+    async def collect() -> None:
+        async with asyncio.timeout(GUARD_SECONDS):
+            async for event in gateway.stream_events(
+                RunRequest(message=_APPROVE, thread_id=THREAD_ID)
+            ):
+                resumed.append(event)
+
+    if ending == "completed":
+        await collect()
+    else:
+        with pytest.raises(RuntimeError):
+            await collect()
 
     assert _ends(paused)["tools:task-2"] == "detached"
     assert not _results(paused)

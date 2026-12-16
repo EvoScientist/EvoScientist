@@ -250,14 +250,20 @@ def test_a_failed_subagent_row_names_the_reason():
     assert "Collecting foo" not in rendered
 
 
-@pytest.mark.parametrize(("success", "mark"), [(True, "\u2713"), (False, "\u25a0")])
+@pytest.mark.parametrize("success", [True, False])
 def test_subagent_left_running_at_a_pause_reads_unfinished_until_its_task_result(
-    success, mark
+    success,
 ):
-    """The sub-agent goes on in the background while another one asks: it is
-    not shown finished until the result of its ``task`` call arrives."""
+    """The sub-agent goes on in the background while another one asks: it
+    reads so until the result of its ``task`` call arrives."""
     state = StreamState()
     for event in (
+        {
+            "type": "tool_call",
+            "name": "task",
+            "args": {"subagent_type": "writer", "description": "work"},
+            "id": "call-2",
+        },
         {
             "type": "subagent_start",
             "name": "writer",
@@ -282,13 +288,11 @@ def test_subagent_left_running_at_a_pause_reads_unfinished_until_its_task_result
         },
     ):
         state.handle_event(event)
-    (writer,) = state.subagents
 
-    def rendered() -> str:
-        return "".join(_render_text(e) for e in _render_subagent_section(writer))
+    def shown() -> str:
+        return _render_text(create_streaming_display(**state.get_display_args()))
 
-    assert writer.detached
-    assert "\u2713" not in rendered()
+    assert "continues in the background" in shown()
 
     state.handle_event(
         {
@@ -300,9 +304,7 @@ def test_subagent_left_running_at_a_pause_reads_unfinished_until_its_task_result
         }
     )
 
-    assert not writer.detached
-    assert mark in rendered()
-    assert "\u2717" not in rendered()
+    assert "continues in the background" not in shown()
 
 
 def test_streaming_display_keeps_narration_separate_when_answer_streams():

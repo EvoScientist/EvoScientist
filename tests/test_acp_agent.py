@@ -2062,10 +2062,11 @@ async def test_subagent_working_at_anothers_pause_ends_by_its_own_result(
         ("idle", "end_turn"),
     ]
     working = [s[1:] for s in states if s[0] == two]
-    assert working[:2] == [("running", None), ("unknown", None)]
-    assert working[-1] == last
+    assert working == [("running", None), ("unknown", None), last]
     assert _call_states(editor, two) == ([("in-2", ended)] if ended else [])
-    assert ("task-2", ended or "failed") in _call_states(editor, sid)
+    assert [c for c in _call_states(editor, sid) if c[0] == "task-2"] == [
+        ("task-2", ended or "failed")
+    ]
 
 
 @pytest.mark.parametrize(
@@ -2104,10 +2105,11 @@ async def test_subagent_working_at_a_declined_pause_ends_by_its_stored_result(
 
     two = f"{sid}/i2"
     working = [s[1:] for s in _child_states(editor, sid) if s[0] == two]
-    assert working[:2] == [("running", None), ("unknown", None)]
-    assert working[-1] == last
+    assert working == [("running", None), ("unknown", None), last]
     assert _call_states(editor, two) == ([("in-2", ended)] if ended else [])
-    assert ("task-2", ended or "failed") in _call_states(editor, sid)
+    assert [c for c in _call_states(editor, sid) if c[0] == "task-2"] == [
+        ("task-2", ended or "failed")
+    ]
 
 
 async def test_results_from_the_wait_for_a_declined_approval_are_shown_after_it(

@@ -2459,6 +2459,15 @@ class LangGraphServerGateway:
                 # End the turn through the error path, like a local failure.
                 run_ended = True
                 run_failed = True
+                # Sub-agents left running at the pause this run resumed ended
+                # in the earlier run: their results are stored all the same.
+                if running_at_pause:
+                    for event in await self._late_tool_results(
+                        request.thread_id, run_id, processor, running_at_pause
+                    ):
+                        yield event
+                # No pause is left to resume.
+                self._running_at_pause.pop(request.thread_id, None)
                 raise RuntimeError(_run_failure_message(end_event))
             paused = phase == "interrupted"
             run_completed = True
