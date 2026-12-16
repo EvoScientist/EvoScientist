@@ -713,21 +713,22 @@ def test_a_protected_link_keeps_its_own_path(monkeypatch, tmp_path, evo):
     assert resolved(home / ".netrc") not in links
 
 
-@pytest.mark.parametrize("inside", [True, False])
+@pytest.mark.parametrize("layout", ["inside", "holds", "apart"])
 def test_the_python_evoscientist_runs_on_is_not_writable(
-    monkeypatch, tmp_path, evo, inside
+    monkeypatch, tmp_path, evo, layout
 ):
     downloads = tmp_path / "uv" / "python"
-    base = (downloads if inside else tmp_path / "opt") / "cpython-3.12"
-    base.mkdir(parents=True)
+    base = (downloads if layout == "inside" else tmp_path / "opt") / "cpython-3.12"
+    (base / "lib").mkdir(parents=True)
     monkeypatch.setattr(sys, "base_prefix", str(base))
+    added = base / "lib" if layout == "holds" else downloads
 
-    scope = _scope(evo, SessionFolders(tmp_path / "ws", None, None), str(downloads))
+    scope = _scope(evo, SessionFolders(tmp_path / "ws", None, None), str(added))
 
-    assert resolved(downloads) in _paths(scope.writable, Role.USER_ADDED)
+    assert resolved(added) in _paths(scope.writable, Role.USER_ADDED)
     # Only where a command could otherwise write it.
     assert _paths(scope.protected, Role.EVO_PYTHON) == (
-        {resolved(base)} if inside else set()
+        set() if layout == "apart" else {resolved(base)}
     )
 
 

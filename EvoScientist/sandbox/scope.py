@@ -384,7 +384,12 @@ def build_scope(
     # uv's Python downloads stay writable, apart from the one EvoScientist
     # runs on: removing or reinstalling it breaks EvoScientist.
     evo_python = resolved(sys.base_prefix)
-    if any(e.path == evo_python or e.path in evo_python.parents for e in writable):
+    if any(
+        e.path == evo_python
+        or e.path in evo_python.parents
+        or evo_python in e.path.parents
+        for e in writable
+    ):
         protected.append(_protected(evo_python, Kind.DIR, Role.EVO_PYTHON))
 
     reopened = [
