@@ -203,14 +203,22 @@ async def _server_tool(mcp_tool: Any, client: Any, connection: dict[str, Any]) -
     server's process and the event loop of the first call.
     """
     from langchain.mcp import as_langchain_tool
-    from mcp import MCPError
 
-    tool = await as_langchain_tool(mcp_tool, client)
-    describe_error = tool.handle_tool_error
+    tool = _with_server_message(await as_langchain_tool(mcp_tool, client))
 
     async def call(**arguments: Any) -> Any:
         own = await as_langchain_tool(mcp_tool, _fastmcp_client(connection))
         return await own.coroutine(**arguments)
+
+    tool.coroutine = call
+    return tool
+
+
+def _with_server_message(tool: Any) -> Any:
+    """Let a failed call's error output carry the server's own message."""
+    from mcp import MCPError
+
+    describe_error = tool.handle_tool_error
 
     def with_server_message(error: Any) -> Any:
         content = describe_error(error)
@@ -218,7 +226,6 @@ async def _server_tool(mcp_tool: Any, client: Any, connection: dict[str, Any]) -
             content[0]["text"] += f" {error.__cause__.message[:1000]}"
         return content
 
-    tool.coroutine = call
     tool.handle_tool_error = with_server_message
     return tool
 

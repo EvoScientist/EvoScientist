@@ -14,9 +14,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import tempfile
 import weakref
-from collections.abc import Iterable
-from functools import partial
+from collections.abc import Callable, Iterable
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -25,6 +25,9 @@ logger = logging.getLogger(__name__)
 LEASE_SECONDS = 30.0
 # A server that cannot be reached is tried again this many times in a row.
 _RECONNECTS = 3
+# How long the ping after a failed call may take before the call's error is
+# returned as it is.
+_PING_SECONDS = 10.0
 # The longest tool name every provider takes.
 _NAME_LENGTH = 64
 ENDED_MESSAGE = (
@@ -61,26 +64,52 @@ def _prefixes(servers: Iterable[str]) -> dict[str, str]:
 def _reason(exc: BaseException) -> str:
     """Why a connection failed. Other errors can quote the URL or a header, and
     with them a credential: only their type is named."""
-    import httpx
+    import httpx2
 
-    while isinstance(exc, BaseExceptionGroup):  # the transports' task groups
-        exc = exc.exceptions[0]
-    if isinstance(exc, httpx.HTTPStatusError):
+    while True:
+        if isinstance(exc, BaseExceptionGroup):  # the transports' task groups
+            exc = exc.exceptions[0]
+        elif type(exc) is RuntimeError and exc.__cause__ is not None:
+            exc = exc.__cause__  # FastMCP's "Client failed to connect: ..."
+        else:
+            break
+    if isinstance(exc, httpx2.HTTPStatusError):
         return f"HTTP {exc.response.status_code}"
     if _is_lost(exc):
         return "Connection closed"
-    known = isinstance(exc, (OSError, httpx.ConnectError))
+    known = isinstance(exc, (OSError, httpx2.ConnectError))
     return (known and str(exc)) or type(exc).__name__
 
 
 def _is_lost(exc: BaseException) -> bool:
     """Whether a request failed because its connection is gone."""
     from anyio import BrokenResourceError, ClosedResourceError
-    from mcp.shared.exceptions import McpError
+    from mcp import MCPError
 
-    if isinstance(exc, McpError):
-        return str(exc) in ("Connection closed", "Session terminated")
+    if isinstance(exc, MCPError):
+        # Not the code: servers use the SDK's ``CONNECTION_CLOSED`` (-32000)
+        # for their own errors too.
+        return exc.message in ("Connection closed", "Session terminated")
     return isinstance(exc, (ClosedResourceError, BrokenResourceError))
+
+
+async def _is_gone(client: Any, exc: BaseException) -> bool:
+    """Whether a failed call's connection is gone. A restarted HTTP server
+    answers an old session with its own error ("Session not found"), so after
+    any MCP error the server is asked whether it still knows the session."""
+    from mcp import MCPError
+
+    if _is_lost(exc):
+        return True
+    if not isinstance(exc, MCPError):
+        return False
+    try:
+        await asyncio.wait_for(client.ping(), _PING_SECONDS)
+    except TimeoutError:
+        return False  # it just answered the call: busy, not gone
+    except Exception:
+        return True
+    return False
 
 
 class _Server:
@@ -111,20 +140,26 @@ class _Server:
         self._task = asyncio.create_task(self._own(), name=f"mcp-session-{name}")
 
     async def _own(self) -> None:
-        from langchain_mcp_adapters.sessions import create_session
-        from langchain_mcp_adapters.tools import load_mcp_tools
+        from langchain.mcp import as_langchain_tool
+
+        from . import client as mcp_client
 
         failures = 0
         while not self._closing:
             left = self._left = asyncio.Event()
             try:
-                async with create_session(self.connection) as session:
-                    await session.initialize()
-                    tools = await load_mcp_tools(
-                        session,
-                        server_name=self.name,
-                        tool_interceptors=[partial(self._call, left)],
-                    )
+                if self.connection["transport"] == "stdio":
+                    # See ``client._list_server_tools``: a blocking call on Windows.
+                    await asyncio.to_thread(tempfile.gettempdir)
+                async with mcp_client._fastmcp_client(self.connection) as client:
+                    tools = [
+                        mcp_client._with_server_message(
+                            await as_langchain_tool(mcp_tool, client)
+                        )
+                        for mcp_tool in await client.list_tools()
+                    ]
+                    for tool in tools:
+                        tool.coroutine = self._guarded(left, client, tool.coroutine)
                     self.tools = [tool for tool in tools if self._take_name(tool)]
                     self.error = None
                     failures = 0
@@ -161,25 +196,36 @@ class _Server:
         tool.name = f"{self.prefix[: _NAME_LENGTH - len(name) - 1]}_{name}"
         return self._names.setdefault(tool.name, own) == own
 
-    async def _call(self, left: asyncio.Event, request: Any, handler: Any) -> Any:
-        """Run one tool call. The MCP client lets a call wait forever once its
-        session has closed, and does not say when the connection has died."""
+    def _guarded(
+        self, left: asyncio.Event, client: Any, run: Callable[..., Any]
+    ) -> Callable[..., Any]:
+        """Run a tool's calls on this connection only, and end them with it.
+
+        The client does not say when the connection has died, and a call made
+        after it closed would quietly open a new one (a new stdio process).
+        """
         from langchain_core.tools import ToolException
 
-        call = asyncio.ensure_future(handler(request))
-        gone = asyncio.ensure_future(left.wait())
-        try:
-            await asyncio.wait({call, gone}, return_when=asyncio.FIRST_COMPLETED)
-            if call.done():
-                return call.result()
-        except Exception as exc:
-            if not _is_lost(exc):
-                raise
-            left.set()
-        finally:
-            call.cancel()
-            gone.cancel()
-        raise ToolException(ENDED_MESSAGE if self._closing else _LOST_MESSAGE)
+        async def call(**arguments: Any) -> Any:
+            if not left.is_set():
+                running = asyncio.ensure_future(run(**arguments))
+                gone = asyncio.ensure_future(left.wait())
+                try:
+                    await asyncio.wait(
+                        {running, gone}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if running.done():
+                        return running.result()
+                except Exception as exc:
+                    if not await _is_gone(client, exc.__cause__ or exc):
+                        raise
+                    left.set()
+                finally:
+                    running.cancel()
+                    gone.cancel()
+            raise ToolException(ENDED_MESSAGE if self._closing else _LOST_MESSAGE)
+
+        return call
 
     def status(self) -> dict[str, Any]:
         if self.error:
@@ -247,8 +293,11 @@ def _connections(
     from .client import (
         _build_connections,
         _ensure_node_for_stdio,
+        _quiet_import_langchain_mcp,
         _unresolved_node_servers,
     )
+
+    _quiet_import_langchain_mcp()
 
     config = {server["name"]: server for server in servers}
     _ensure_node_for_stdio(config)

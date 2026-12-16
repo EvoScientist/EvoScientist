@@ -1,15 +1,17 @@
 """A stdio MCP server for tests: counts its calls, reports its folder, and has
 a call that hangs and one that kills it.
 
-Run as a script: ``python tests/fakes/mcp_counter_server.py``.
+Run as a script: ``python tests/fakes/mcp_counter_server.py``, or with
+``--http PORT`` to serve streamable HTTP on that local port.
 """
 
 import asyncio
 import os
+import sys
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server import MCPServer
 
-server = FastMCP("counter")
+server = MCPServer("counter")
 _calls = 0
 
 
@@ -41,4 +43,7 @@ def crash() -> str:
 
 
 if __name__ == "__main__":
-    server.run("stdio")
+    if sys.argv[1:2] == ["--http"]:
+        server.run("streamable-http", host="127.0.0.1", port=int(sys.argv[2]))
+    else:
+        server.run("stdio")
