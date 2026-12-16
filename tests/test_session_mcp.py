@@ -157,6 +157,38 @@ async def test_the_reason_has_no_credentials(monkeypatch, error, reason, fastmcp
     assert statuses["s"] == {"status": "failed", "error": reason or str(error)}
 
 
+async def test_a_refused_http_server_is_reported_with_its_status(monkeypatch):
+    """A wrong token: the editor shows the status, not the URL's key."""
+    import http.server
+    import threading
+
+    class Refusing(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length", 0)))
+            self.send_response(401)
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+        do_GET = do_DELETE = do_POST
+
+        def log_message(self, *args):
+            pass
+
+    monkeypatch.setenv("no_proxy", "*")
+    refusing = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Refusing)
+    threading.Thread(target=refusing.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{refusing.server_port}/mcp?key=s3cret"
+    try:
+        statuses = await session_sets.attach(
+            "t-1", [{"name": "web", "transport": "streamable_http", "url": url}], None
+        )
+    finally:
+        refusing.shutdown()
+        refusing.server_close()
+
+    assert statuses["web"] == {"status": "failed", "error": "HTTP 401"}
+
+
 @pytest.mark.parametrize("transport", ["streamable_http", "sse"])
 async def test_a_remote_server_started_later_still_connects(monkeypatch, transport):
     """The user may start an HTTP or SSE server after opening the session."""

@@ -153,6 +153,29 @@ def _stdio_log_file() -> Any:
     return Path(os.devnull)
 
 
+def _http_client(**options: Any) -> Any:
+    """A streamable-HTTP connection's client. A server that refuses the
+    connection (a wrong token or URL) fails it with its HTTP status: the SDK
+    would report only "Server returned an error response"."""
+    from mcp.shared._httpx_utils import create_mcp_http_client
+
+    answered = False
+
+    # Not with ``auth=`` (OAuth): its flow starts with a 401 this would raise.
+    async def refused(response: Any) -> None:
+        nonlocal answered
+        if response.is_success:
+            answered = True
+        elif response.is_error and not answered:
+            response.raise_for_status()
+
+    # FastMCP's own client (without a factory) leaves redirects to the SDK.
+    options.pop("follow_redirects", None)
+    client = create_mcp_http_client(**options)
+    client.event_hooks["response"].append(refused)
+    return client
+
+
 def _fastmcp_client(connection: dict[str, Any]) -> Any:
     """A FastMCP client for one server's connection (see ``_build_connections``)."""
     from fastmcp import Client
@@ -187,6 +210,7 @@ def _fastmcp_client(connection: dict[str, Any]) -> Any:
             connection["url"],
             headers=connection.get("headers"),
             max_sse_event_size=None,
+            httpx_client_factory=_http_client,
         )
     # No time limit on a call: a tool may legitimately run long, as before.
     # No elicitation handler: the client does not offer elicitation, so a
