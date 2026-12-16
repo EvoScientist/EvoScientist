@@ -405,7 +405,8 @@ def build_scope(
     extras = [Entry(resolved(p), _kind(resolved(p)), Role.EXTRA) for p in extra]
     return WriteScope(
         writable=_unique(writable),
-        protected=_unique(protected),
+        # Whole entries: two links to one file each need their own.
+        protected=tuple(dict.fromkeys(protected)),
         reopened=_unique(reopened),
         extra=_unique(extras),
     )

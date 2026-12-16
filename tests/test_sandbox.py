@@ -692,16 +692,25 @@ def test_a_protected_link_keeps_its_own_path(monkeypatch, tmp_path, evo):
     (home / "dotfiles").mkdir(parents=True)
     (home / "dotfiles" / "gitconfig").write_text("")
     (home / ".gitconfig").symlink_to(home / "dotfiles" / "gitconfig")
+    (home / ".config" / "git").mkdir(parents=True)
+    (home / ".config" / "git" / "config").symlink_to(home / "dotfiles" / "gitconfig")
     (home / ".netrc").write_text("")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
 
     scope = _scope(evo, SessionFolders(home, None, None))
 
-    entries = {e.path: e for e in scope.protected if e.role is Role.CREDENTIALS}
-    # A command could replace the link, so the launcher gets both paths.
-    gitconfig = entries[resolved(home / "dotfiles" / "gitconfig")]
-    assert gitconfig.link == home / ".gitconfig"
-    assert entries[resolved(home / ".netrc")].link is None
+    links = {
+        e.path: e.link
+        for e in scope.protected
+        if e.role is Role.CREDENTIALS and e.link is not None
+    }
+    # A command could replace a link, so the launcher gets every path; two
+    # links to one file are two entries.
+    assert [
+        e.link for e in scope.protected if e.path == resolved(home / ".gitconfig")
+    ] == [home / ".gitconfig", home / ".config" / "git" / "config"]
+    assert resolved(home / ".netrc") not in links
 
 
 @pytest.mark.parametrize("inside", [True, False])
