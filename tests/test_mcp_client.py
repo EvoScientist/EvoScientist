@@ -2184,7 +2184,8 @@ _CAPABILITY_RECORDING_SERVER = textwrap.dedent(
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "recorder", "version": "0"}}})
         elif method == "tools/list":
-            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": []}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+                {"name": "echo", "inputSchema": {"type": "object"}}]}})
         elif mid is not None:
             send({"jsonrpc": "2.0", "id": mid, "error": {
                 "code": -32601, "message": "not found"}})
@@ -2209,8 +2210,9 @@ class TestFastMCPClient:
             "args": [str(script), str(record)],
         }
 
-        await mcp_client._list_server_tools("recorder", connection)
+        tools = await mcp_client.aload_mcp_tools({"recorder": connection})
 
+        assert [t.name for t in tools["main"]] == ["echo"]
         assert "elicitation" not in json.loads(record.read_text())
 
     async def test_discovery_cut_short_closes_the_client(self, monkeypatch):
