@@ -193,6 +193,9 @@ def test_what_landlock_cannot_protect_is_named_or_left_out(
     monkeypatch.setattr(
         ll, "filesystem_type", lambda p: ll.V9FS_MAGIC if p == resolved(nine) else 0
     )
+    # Holding a folder open needs Linux's O_PATH; the Linux-only test below
+    # covers it.
+    monkeypatch.setattr(ll.Landlock, "_pin", lambda self, paths: None)
     # Additions that hold, or lie in, a not-writable path, or sit on 9p; and
     # one inside the workspace, which the workspace's grant covers anyway.
     drafts, output = ws / "skills" / "drafts", ws / "output"
