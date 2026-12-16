@@ -498,6 +498,8 @@ class _ThreadEvents:
         ended_run_ids: set[str] = set()
         # The replayed run whose root running came but not yet its root end.
         open_run_id: str | None = None
+        # Seconds of the next quiet window already spent with nothing queued.
+        quiet_spent = 0.0
         while (left := deadline - self._clock()) > 0:
             # Wait longer for the first event than for later quiet gaps: a
             # fresh SSE can take a moment to deliver the first replayed
@@ -517,6 +519,10 @@ class _ThreadEvents:
                 gap = left
             else:
                 gap = quiet_seconds
+            if not inside_run:
+                gap -= quiet_spent
+                if gap <= 0:
+                    return skipped
             timeout = min(gap, left)
             try:
                 event = await self._wait_for(self._queue.get(), timeout)
@@ -528,6 +534,7 @@ class _ThreadEvents:
                         f"Thread history replay did not finish within {max_seconds:g}s"
                     ) from None
                 return skipped
+            quiet_spent = 0.0
             if event is None or isinstance(event, Exception):
                 self._queue.put_nowait(event)
                 return skipped
@@ -545,16 +552,23 @@ class _ThreadEvents:
                     if open_run_id == run_id:
                         open_run_id = None
             if skipped == 1 and newest_run is not None:
-                # Envelopes keep queuing meanwhile; a lookup that outlasts
-                # the cap leaves the replay as unfinished as a busy one.
+                # Bounded by the quiet window: a stalled lookup leaves no
+                # marker, and the replay goes on as without one. Envelopes
+                # keep queuing meanwhile; with none queued, the replay has
+                # been quiet for the whole lookup.
+                lookup_started = self._clock()
                 try:
                     end_run_id = await self._wait_for(
-                        newest_run(), deadline - self._clock()
+                        newest_run(), min(quiet_seconds, left)
                     )
                 except TimeoutError:
-                    raise _ReplayCapError(
-                        f"Thread history replay did not finish within {max_seconds:g}s"
-                    ) from None
+                    logger.warning(
+                        "Reading the newest run took over %gs; waiting for the "
+                        "history replay to go quiet instead",
+                        quiet_seconds,
+                    )
+                if self._queue.empty():
+                    quiet_spent = self._clock() - lookup_started
         # Hitting the cap means replay is still producing envelopes. Starting
         # the run now would miss its live events on this connection.
         raise _ReplayCapError(

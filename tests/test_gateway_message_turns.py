@@ -1214,41 +1214,45 @@ async def test_skip_replay_ends_a_settle_after_the_newest_runs_end(
     assert clock.now == pytest.approx(1.1 + wait)
 
 
-def _lookup_events(clock: _Clock, lookup_seconds: float) -> _ThreadEvents:
-    return _ThreadEvents(
-        _source(_earlier_run("run-0", "old"), then_wait=True),
-        quiet_seconds=2.0,
-        first_event_seconds=5.0,
-        max_seconds=30.0,
-        clock=clock,
-        wait_for=_arrivals_wait_for(
-            clock, [0.1, 0.2, 0.3, 0.4], lookup_seconds=lookup_seconds
-        ),
-    )
-
-
 async def _newest_run_0() -> str | None:
     return "run-0"
 
 
-async def test_skip_replay_uses_a_newest_run_lookup_slower_than_the_quiet_window():
+async def test_skip_replay_uses_a_newest_run_lookup_within_the_quiet_window():
     """The envelopes queued during the lookup are skipped, and the skip ends a
     settle after the newest run's end."""
     clock = _Clock()
-    async with _lookup_events(clock, lookup_seconds=3.0) as events:
+    replay = _earlier_run("run-0", "old")
+    async with _ThreadEvents(
+        _source(replay, then_wait=True),
+        quiet_seconds=2.0,
+        first_event_seconds=5.0,
+        max_seconds=30.0,
+        clock=clock,
+        wait_for=_arrivals_wait_for(clock, [0.1, 0.2, 0.3, 0.4], lookup_seconds=1.5),
+    ) as events:
         skipped = await events.skip_replay(_newest_run_0)
 
-    assert skipped == 4
-    assert clock.now == pytest.approx(3.1 + server_mod._REPLAY_SETTLE_SECONDS)
+    assert skipped == len(replay)
+    assert clock.now == pytest.approx(1.6 + server_mod._REPLAY_SETTLE_SECONDS)
 
 
-async def test_skip_replay_raises_at_the_cap_when_the_newest_run_lookup_stalls():
+async def test_skip_replay_after_a_stalled_newest_run_lookup_ends_at_the_quiet_window():
+    """A lookup that never returns leaves no marker; the replay, quiet since
+    its only envelope, ends a quiet window after it."""
     clock = _Clock()
-    async with _lookup_events(clock, lookup_seconds=math.inf) as events:
-        with pytest.raises(server_mod._ReplayCapError):
-            await events.skip_replay(_newest_run_0)
+    async with _ThreadEvents(
+        _source([_lifecycle("run-0", "running")], then_wait=True),
+        quiet_seconds=2.0,
+        first_event_seconds=5.0,
+        max_seconds=30.0,
+        clock=clock,
+        wait_for=_arrivals_wait_for(clock, [0.1], lookup_seconds=math.inf),
+    ) as events:
+        skipped = await events.skip_replay(_newest_run_0)
 
-    assert clock.now == pytest.approx(30.0)
+    assert skipped == 1
+    assert clock.now == pytest.approx(2.1)
 
 
 async def test_skip_replay_skips_a_paused_runs_tail_after_its_end():
