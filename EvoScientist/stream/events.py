@@ -17,6 +17,7 @@ from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
     BaseMessage,
+    HumanMessage,
     ToolMessage,
     convert_to_messages,
     messages_from_dict,
@@ -1069,8 +1070,11 @@ class _V3EventProcessor:
         """The results of *call_ids* in *messages* that did not stream: the
         main agent's, or with *subagent_path* that sub-agent's.
 
-        A result counts when it follows the last call with its id: some
-        providers use the same call ids again in every turn.
+        A result counts when it follows the last call with its id and the
+        last human message: some providers use the same call ids again in
+        every turn, and a run can fail before its own call is stored. A
+        message injected mid-turn (rubric feedback) can hide a result, which
+        then is not shown; an earlier turn's never is.
         """
         if not isinstance(messages, list):
             return []
@@ -1085,7 +1089,9 @@ class _V3EventProcessor:
                 message = _as_message(raw)
             except Exception:
                 continue
-            if isinstance(message, AIMessage):
+            if isinstance(message, HumanMessage):
+                found.clear()
+            elif isinstance(message, AIMessage):
                 for call in message.tool_calls:
                     found.pop(str(call.get("id")), None)
             elif isinstance(message, ToolMessage) and message.tool_call_id in call_ids:

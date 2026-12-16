@@ -4087,7 +4087,12 @@ def _results(events: list[dict]) -> list[tuple[str, bool]]:
     ("checkpoint", "results"),
     [
         pytest.param(
-            [_BOTH_TASKS, _task_message("call-2", "writer done"), _RESEARCH_DONE],
+            [
+                {"type": "human", "content": "go", "id": "human-1"},
+                _BOTH_TASKS,
+                _task_message("call-2", "writer done"),
+                _RESEARCH_DONE,
+            ],
             [("call-1", True), ("call-2", True)],
             id="stored",
         ),
@@ -4375,8 +4380,12 @@ async def test_subagent_call_whose_result_did_not_stream_gets_it_at_the_runs_end
         pytest.param([], id="never-ran"),
     ],
 )
-async def test_call_whose_result_did_not_stream_gets_it_at_the_runs_end(started):
-    """A result a middleware wrote is only in the run's checkpoint."""
+@pytest.mark.parametrize("ending", ["completed", "failed"])
+async def test_call_whose_result_did_not_stream_gets_it_at_the_runs_end(
+    started, ending
+):
+    """A result a middleware wrote is only in the run's checkpoint; it is
+    sent also when the run then fails."""
     call = {
         "type": "ai",
         "content": "",
@@ -4402,7 +4411,7 @@ async def test_call_whose_result_did_not_stream_gets_it_at_the_runs_end(started)
             _lifecycle("run-1", "running"),
             announced,
             *started,
-            _lifecycle("run-1", "completed"),
+            _lifecycle("run-1", ending),
         ],
     )
     gateway, threads = _gateway(stream)
@@ -4415,13 +4424,79 @@ async def test_call_whose_result_did_not_stream_gets_it_at_the_runs_end(started)
         "id": "tool-1",
     }
     threads.run_states[(THREAD_ID, "run-1")] = {"values": {"messages": [call, result]}}
+    events: list[dict] = []
 
-    events = await _turn(gateway, "go")
+    async def collect() -> None:
+        async with asyncio.timeout(GUARD_SECONDS):
+            async for event in gateway.stream_events(
+                RunRequest(message="go", thread_id=THREAD_ID)
+            ):
+                events.append(event)
+
+    if ending == "completed":
+        await collect()
+    else:
+        with pytest.raises(RuntimeError):
+            await collect()
 
     assert [e["id"] for e in events if e["type"] == "tool_call"] == ["call-1"]
     assert [(e["id"], e["success"]) for e in events if e["type"] == "tool_result"] == [
         ("call-1", False)
     ]
+
+
+async def test_failed_run_shows_no_earlier_turns_result_for_a_reused_call_id():
+    """Some providers use the same call ids in every turn: a run that fails
+    before its own call is stored must not show an earlier turn's result."""
+    call = {"name": "lookup", "args": {}, "id": "call-1", "type": "tool_call"}
+    announced = {
+        "method": "messages",
+        "params": {
+            "namespace": [],
+            "data": {
+                "event": "content-block-finish",
+                "content": {"type": "tool_call", **call},
+            },
+        },
+        "event_id": "1-1",
+    }
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[
+            _lifecycle("run-1", "running"),
+            announced,
+            _lifecycle("run-1", "failed"),
+        ],
+    )
+    gateway, threads = _gateway(stream)
+    threads.run_states[(THREAD_ID, "run-1")] = {
+        "values": {
+            "messages": [
+                {"type": "ai", "content": "", "id": "ai-0", "tool_calls": [call]},
+                {
+                    "type": "tool",
+                    "content": "earlier turn",
+                    "name": "lookup",
+                    "tool_call_id": "call-1",
+                    "id": "tool-0",
+                },
+                {"type": "human", "content": "go", "id": "human-1"},
+            ]
+        }
+    }
+    events: list[dict] = []
+
+    async def collect() -> None:
+        async with asyncio.timeout(GUARD_SECONDS):
+            async for event in gateway.stream_events(
+                RunRequest(message="go", thread_id=THREAD_ID)
+            ):
+                events.append(event)
+
+    with pytest.raises(RuntimeError):
+        await collect()
+
+    assert not [e for e in events if e["type"] == "tool_result"]
 
 
 @pytest.mark.parametrize(

@@ -2504,11 +2504,13 @@ class LangGraphServerGateway:
                 # End the turn through the error path, like a local failure.
                 run_ended = True
                 run_failed = True
-                # Sub-agents left running at the pause this run resumed ended
-                # in the earlier run: their results are stored all the same.
-                if running_at_pause:
+                # Calls whose result did not stream are stored all the same:
+                # those of sub-agents left running at the pause this run
+                # resumed (they ended in the earlier run), and this run's own.
+                late_calls = running_at_pause | processor.open_tool_calls()
+                if late_calls:
                     for event in await self._late_tool_results(
-                        request.thread_id, run_id, processor, running_at_pause
+                        request.thread_id, run_id, processor, late_calls
                     ):
                         yield event
                 for event in await self._late_subagent_results(
