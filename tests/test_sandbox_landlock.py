@@ -553,7 +553,7 @@ def test_a_command_landlock_does_not_start_is_refused(
     assert result.exit_code == 1
     assert result.output.startswith(f"The command did not run: {reason}")
     assert out.startswith(f"The command did not run: {reason}")
-    assert bg._PROCESSES == {}
+    assert bg.list_records(include_all=True) == []
     assert not (work / "ran.txt").exists()
     assert gone(lambda: children_running("time.sleep(43)"))
 
