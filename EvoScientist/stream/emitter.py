@@ -164,12 +164,27 @@ class StreamEventEmitter:
 
     @staticmethod
     def subagent_end(
-        name: str, instance_id: str, *, paused: bool = False
+        name: str,
+        instance_id: str,
+        *,
+        tool_call_id: str = "",
+        paused: bool = False,
+        detached: bool = False,
     ) -> StreamEvent:
-        """Sub-agent delegation completed, or stopped at a pause (``paused``)."""
-        data = {"type": "subagent_end", "name": name, "instance_id": instance_id}
+        """Sub-agent delegation completed, stopped at a pause (``paused``), or
+        left running on the server when the turn stopped at another
+        sub-agent's pause (``detached``): the ``tool_result`` of its
+        ``tool_call_id`` brings its outcome later."""
+        data: dict[str, Any] = {
+            "type": "subagent_end",
+            "name": name,
+            "instance_id": instance_id,
+            "tool_call_id": tool_call_id,
+        }
         if paused:
             data["paused"] = True
+        if detached:
+            data["detached"] = True
         return StreamEvent("subagent_end", data)
 
     @staticmethod

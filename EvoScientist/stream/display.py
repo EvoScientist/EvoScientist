@@ -715,18 +715,21 @@ def _render_subagent_section(sa: "SubAgentState", compact: bool = False) -> list
     Active sub-agents show bordered tool list; completed ones collapse to 1 line.
     """
     elements = []
-    BORDER = "dim cyan" if sa.is_active else "dim"
+    BORDER = "dim cyan" if sa.is_active or sa.detached else "dim"
 
     # Filter out tool calls with empty names
     valid_calls = [tc for tc in sa.tool_calls if tc.get("name")]
 
-    # Split into completed and pending
+    # Split into completed, cut short and pending
     completed = []
+    cut = []
     pending = []
     for tc in valid_calls:
         tr = sa.get_result_for(tc)
         if tr is not None:
             completed.append((tc, tr))
+        elif tc["id"] in sa.cut_call_ids:
+            cut.append(tc)
         else:
             pending.append(tc)
 
@@ -740,7 +743,11 @@ def _render_subagent_section(sa: "SubAgentState", compact: bool = False) -> list
     # --- Compact mode: 1-line summary for completed sub-agents ---
     if compact:
         line = Text()
-        if not sa.is_active:
+        if sa.detached:
+            line.append("\u25b6 ", style="cyan")
+            line.append(display_name, style="cyan")
+            line.append(" (continues in the background)", style="dim")
+        elif not sa.is_active:
             line.append("\u2713 ", style="green")
             line.append(display_name, style="green dim")
             total = len(valid_calls)
@@ -760,6 +767,8 @@ def _render_subagent_section(sa: "SubAgentState", compact: bool = False) -> list
     header.append("\u250c ", style=BORDER)
     if sa.is_active:
         header.append(f"\u25b6 {display_name}", style="bold cyan")
+    elif sa.detached:
+        header.append(f"\u25b6 {display_name}", style="cyan")
     else:
         header.append(f"\u2713 {display_name}", style="bold green")
     elements.append(header)
@@ -798,6 +807,12 @@ def _render_subagent_section(sa: "SubAgentState", compact: bool = False) -> list
                 continue
         elements.append(tc_line)
 
+    for tc in cut:
+        tc_line = Text("\u2502 ", style=BORDER)
+        tc_name = format_tool_compact(tc["name"], tc.get("args"))
+        tc_line.append(f"\u25a0 {tc_name}", style="yellow dim")
+        elements.append(tc_line)
+
     # Pending/running tools — limit visible
     hidden_running = len(pending) - MAX_SA_RUNNING
     if hidden_running > 0:
@@ -818,7 +833,9 @@ def _render_subagent_section(sa: "SubAgentState", compact: bool = False) -> list
         elements.append(spinner_line)
 
     # Footer
-    if not sa.is_active:
+    if sa.detached:
+        elements.append(Text("\u2514 continues in the background", style="dim cyan"))
+    elif not sa.is_active:
         total = len(valid_calls)
         footer = Text(f"\u2514 done ({total} tools)", style="dim green")
         elements.append(footer)

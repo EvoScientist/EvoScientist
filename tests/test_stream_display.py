@@ -14,7 +14,7 @@ from EvoScientist.stream.display import (
     format_tool_result_compact,
     resolve_final_status_footer,
 )
-from EvoScientist.stream.state import SubAgentState
+from EvoScientist.stream.state import StreamState, SubAgentState
 
 
 def _render_text(renderable) -> str:
@@ -248,6 +248,61 @@ def test_a_failed_subagent_row_names_the_reason():
 
     assert "└ [Command failed with exit code 1]" in rendered
     assert "Collecting foo" not in rendered
+
+
+@pytest.mark.parametrize(("success", "mark"), [(True, "\u2713"), (False, "\u25a0")])
+def test_subagent_left_running_at_a_pause_reads_unfinished_until_its_task_result(
+    success, mark
+):
+    """The sub-agent goes on in the background while another one asks: it is
+    not shown finished until the result of its ``task`` call arrives."""
+    state = StreamState()
+    for event in (
+        {
+            "type": "subagent_start",
+            "name": "writer",
+            "description": "work",
+            "instance_id": "tools:task-2",
+            "tool_call_id": "call-2",
+        },
+        {
+            "type": "subagent_tool_call",
+            "subagent": "writer",
+            "name": "read_file",
+            "args": {"file_path": "/a"},
+            "id": "sub-2",
+            "instance_id": "tools:task-2",
+        },
+        {
+            "type": "subagent_end",
+            "name": "writer",
+            "instance_id": "tools:task-2",
+            "tool_call_id": "call-2",
+            "detached": True,
+        },
+    ):
+        state.handle_event(event)
+    (writer,) = state.subagents
+
+    def rendered() -> str:
+        return "".join(_render_text(e) for e in _render_subagent_section(writer))
+
+    assert writer.detached
+    assert "\u2713" not in rendered()
+
+    state.handle_event(
+        {
+            "type": "tool_result",
+            "name": "task",
+            "content": "writer done",
+            "success": success,
+            "id": "call-2",
+        }
+    )
+
+    assert not writer.detached
+    assert mark in rendered()
+    assert "\u2717" not in rendered()
 
 
 def test_streaming_display_keeps_narration_separate_when_answer_streams():

@@ -2142,6 +2142,7 @@ async def test_langgraph_server_gateway_streams_subagent_protocol_events():
             "type": "subagent_end",
             "name": "data-analysis-agent",
             "instance_id": "data-analysis-agent:tool-1",
+            "tool_call_id": "tool-1",
         },
         {"type": "done", "content": "", "response": ""},
     ]
@@ -2216,6 +2217,7 @@ async def test_langgraph_server_gateway_names_a_subagent_in_server_order():
             "type": "subagent_end",
             "name": "code-agent",
             "instance_id": "tools:task-1",
+            "tool_call_id": "call-1",
         },
         {"type": "done", "content": "", "response": ""},
     ]

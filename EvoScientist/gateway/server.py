@@ -847,7 +847,8 @@ class _ServerSubagentTracker:
 
     emitter: StreamEventEmitter
     registry: _SubagentRegistry
-    _active: dict[tuple[str, ...], str] = field(default_factory=dict)
+    # Open sub-agents: name and the ``task`` call that started them.
+    _active: dict[tuple[str, ...], tuple[str, str]] = field(default_factory=dict)
     # Paths whose child already ended. A late event for one of these must not
     # announce a second start with no matching end.
     _ended: set[tuple[str, ...]] = field(default_factory=set)
@@ -905,13 +906,24 @@ class _ServerSubagentTracker:
             return []
         return self.process(envelope)
 
-    def finish(self, *, paused: bool = False) -> list[dict[str, Any]]:
-        """End the sub-agents still open; at a pause those that asked end as paused."""
+    def finish(
+        self, *, paused: bool = False, prompted: bool = False
+    ) -> list[dict[str, Any]]:
+        """End the sub-agents still open. At a pause those that asked end as
+        paused; at a prompt the others go on in the run on the server, so they
+        end as detached (a cancel, a pause without one, ends them plainly)."""
         events: list[dict[str, Any]] = []
         for path in sorted(
             self._active.keys(), key=lambda item: len(item), reverse=True
         ):
-            events.extend(self._end(path, paused=paused and path in self._asking))
+            asked = path in self._asking
+            events.extend(
+                self._end(
+                    path,
+                    paused=paused and asked,
+                    detached=paused and prompted and not asked,
+                )
+            )
         self._active.clear()
         self._ended.clear()
         self._task_descriptions.clear()
@@ -962,26 +974,33 @@ class _ServerSubagentTracker:
         fallback_name, parsed_tool_call_id = self._parse_namespace_segment(path[-1])
         resolved = name or fallback_name
         instance_id = ":".join(path)
-        self._active[path] = resolved
+        call_id = tool_call_id or parsed_tool_call_id or ""
+        self._active[path] = (resolved, call_id)
         self.registry.register(path, resolved)
         return [
             self.emitter.subagent_start(
                 resolved,
                 self._task_descriptions.get(tool_call_id or "", ""),
                 instance_id=instance_id,
-                tool_call_id=tool_call_id or parsed_tool_call_id or "",
+                tool_call_id=call_id,
             ).data
         ]
 
     def _end(
-        self, path: tuple[str, ...], *, paused: bool = False
+        self, path: tuple[str, ...], *, paused: bool = False, detached: bool = False
     ) -> list[dict[str, Any]]:
-        name = self._active.get(path)
-        if name is None:
+        active = self._active.pop(path, None)
+        if active is None:
             return []
-        self._active.pop(path, None)
+        name, tool_call_id = active
         self._ended.add(path)
-        end = self.emitter.subagent_end(name, instance_id=":".join(path), paused=paused)
+        end = self.emitter.subagent_end(
+            name,
+            instance_id=":".join(path),
+            tool_call_id=tool_call_id,
+            paused=paused,
+            detached=detached,
+        )
         return [end.data]
 
     @staticmethod
@@ -1008,6 +1027,12 @@ class LangGraphServerGateway:
     is dispatched onto this sink during ``stream_events`` iteration.
     ``None`` (headless single-shot runs) drops those events.
     """
+    # By thread: the main agent's calls still running when a turn stopped at
+    # a pause. They end in that run after the turn stopped reading, and the
+    # run that resumes it does not stream them again.
+    _running_at_pause: dict[str, set[str]] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def _target_graph_id(self, target: GraphTarget | None = None) -> str:
         return target.graph_id if target is not None else self.graph_id
@@ -1729,6 +1754,49 @@ class LangGraphServerGateway:
         )
         return data["status"]
 
+    def _remember_running_at_pause(
+        self,
+        thread_id: str,
+        processor: _V3EventProcessor,
+        carried: set[str],
+        *,
+        at_pause: bool,
+    ) -> None:
+        """Keep the main agent's calls still running at the pause a run ended
+        at, for the run that resumes it; forget them when it ended otherwise."""
+        if at_pause:
+            self._running_at_pause[thread_id] = processor.unshown(
+                carried
+            ) | processor.open_tool_calls(started_only=True)
+        else:
+            self._running_at_pause.pop(thread_id, None)
+
+    async def _late_tool_results(
+        self,
+        thread_id: str,
+        run_id: str,
+        processor: _V3EventProcessor,
+        call_ids: set[str],
+    ) -> list[GraphEvent]:
+        """The stored results of *call_ids*, calls whose results did not
+        stream, from the run's last checkpoint."""
+        try:
+            history = await self.thread_store.client.threads.get_history(
+                thread_id, limit=1, metadata={"run_id": run_id}
+            )
+        except Exception:
+            logger.warning(
+                "Could not read the stored tool results of run %s on thread %s",
+                run_id,
+                thread_id,
+                exc_info=True,
+            )
+            return []
+        values = history[0].get("values") if history else None
+        if not isinstance(values, dict):
+            return []
+        return processor.late_tool_results(values.get("messages"), call_ids)
+
     async def _paused_interrupt_events(
         self,
         thread_id: str,
@@ -1855,6 +1923,13 @@ class LangGraphServerGateway:
         thread_ready = False
         binding: dict[str, Any] | None = None
         new_message = not isinstance(request.message, Command)
+        # A new message closed the pause: its calls got their results without
+        # a run. Read, not taken: a resume that fails before its run is retried.
+        running_at_pause = (
+            set()
+            if new_message
+            else set(self._running_at_pause.get(request.thread_id, ()))
+        )
         try:
             # Register the thread before the pre-run state read: a thread
             # whose checkpoints exist (shared checkpointer) but which is
@@ -2387,6 +2462,21 @@ class LangGraphServerGateway:
                 raise RuntimeError(_run_failure_message(end_event))
             paused = phase == "interrupted"
             run_completed = True
+            # A root ``interrupted`` can come at the first prompt while a
+            # sibling task still works: when a status poll (live, or before a
+            # read-back) saw the run fail first, no sub-agent waits at it.
+            at_pause = (paused or emitted_interrupt) and not run_failed
+            # Calls whose result did not stream: those that ran on beside the
+            # pause this run resumed, and at the run's end any call still
+            # open (a result a middleware wrote without the tool reporting).
+            late_calls = running_at_pause | (
+                set() if at_pause else processor.open_tool_calls()
+            )
+            if late_calls:
+                for event in await self._late_tool_results(
+                    request.thread_id, run_id, processor, late_calls
+                ):
+                    yield event
             for event in await self._paused_interrupt_events(
                 request.thread_id,
                 processor,
@@ -2395,13 +2485,12 @@ class LangGraphServerGateway:
                 prompted=emitted_interrupt,
                 run_id=run_id,
             ):
+                emitted_interrupt = emitted_interrupt or _is_interrupt_event(event)
                 yield event
-            # A root ``interrupted`` can come at the first prompt while a
-            # sibling task still works: when a status poll (live, or before a
-            # read-back) saw the run fail first, no sub-agent waits at it.
-            for event in tracker.finish(
-                paused=(paused or emitted_interrupt) and not run_failed
-            ):
+            self._remember_running_at_pause(
+                request.thread_id, processor, running_at_pause, at_pause=at_pause
+            )
+            for event in tracker.finish(paused=at_pause, prompted=emitted_interrupt):
                 yield event
         except _PauseStateReadError as exc:
             # Pause already accepted; emit the gateway error shape and leave
@@ -2414,8 +2503,14 @@ class LangGraphServerGateway:
             if emitted_interrupt:
                 # The turn already shows its prompt; cancel or repair could
                 # stop a task still working or clear the pause it answers.
+                self._remember_running_at_pause(
+                    request.thread_id,
+                    processor,
+                    running_at_pause,
+                    at_pause=not run_failed,
+                )
                 yield emitter.error(str(exc)).data
-                for event in tracker.finish(paused=not run_failed):
+                for event in tracker.finish(paused=not run_failed, prompted=True):
                     yield event
                 raise
             # Cancel this request's run, then repair, both before the first yield:

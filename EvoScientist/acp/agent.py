@@ -873,7 +873,6 @@ class EvoScientistAgent:
         reason, error = "error", "The turn failed"
         try:
             stop_reason = await self._turn(session, message)
-            await self._show_late_results(session)
             reason = "unknown"
             return PromptResponse(stop_reason=stop_reason)
         except RequestError as exc:
@@ -1098,7 +1097,9 @@ class EvoScientistAgent:
 
     async def _show_late_results(self, session: _Session) -> None:
         """Show the results of calls that ended while another one waited for
-        the user: the stream had stopped there, so only the thread has them."""
+        the user, when the turn closes that pause instead of resuming it: no
+        run streams them, so only the thread has them (a resumed run's stream
+        brings them)."""
         from ..stream.replay import history_events
 
         translator = session.translator
@@ -1301,7 +1302,7 @@ class EvoScientistAgent:
         self, session: _Session, interrupt_ids: list[str], reason: ParkedCloseReason
     ) -> None:
         """Close the pauses the turn ends at once the run's other tasks
-        finish."""
+        finish, and show how those tasks ended."""
         from ..backends import (
             REJECT_WAIT_GAVE_UP_NOTICE,
             REJECT_WAIT_NOTICE,
@@ -1343,6 +1344,7 @@ class EvoScientistAgent:
                 sid,
                 exc_info=True,
             )
+        await self._show_late_results(session)
 
 
 def claude_sign_in_problem(config: Any) -> str:

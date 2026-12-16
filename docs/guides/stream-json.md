@@ -29,7 +29,7 @@ EvoSci -p "Summarize the attention mechanism into notes.md" \
 | `subagent_tool_call` | `subagent`, `name`, `args`, `id`, `instance_id` | Tool call inside a sub-agent |
 | `subagent_tool_result` | `subagent`, `name`, `content`, `success`, `id`, `instance_id` | Tool result inside a sub-agent (whole, as `tool_result`) |
 | `subagent_text` | `subagent`, `content`, `instance_id` | Text emitted by a sub-agent |
-| `subagent_end` | `name`, `instance_id`, `paused` *(when true)* | Sub-agent finished (or paused for approval/question) |
+| `subagent_end` | `name`, `instance_id`, `tool_call_id`, `paused` or `detached` *(when true)* | Sub-agent's events stopped: it finished, paused for approval/question, or goes on unseen (see below) |
 | `tool_selection` | `tools` | Adaptive tool selector chose visible tools |
 | `summarization_start` | — | Context compaction started |
 | `summarization` | `content` | Context compaction summary |
@@ -52,7 +52,7 @@ EvoSci -p "Summarize the attention mechanism into notes.md" \
 - **`discarded` on retry/fallback events:** Object `{text_chars, thinking_chars, tool_call_ids}` telling UIs what streamed output from the failed attempt to roll back. On `model_retry`, `subagent` and `instance_id` are empty for the main agent; otherwise `subagent` is the sub-agent's name, or `rubric_grader` for the grader.
 - **`interrupt.action_requests`:** One entry per gated call, `{name, args, description, tool_call_id}`; `tool_call_id` matches that call's `tool_call` (or `subagent_tool_call`) event. A call the provider sent without an ID has `tool_call_id` set to `""`, and no `tool_call` event matches it.
 - **`subagent` and `instance_id` on `interrupt` and `ask_user`:** On the `langgraph_server` gateway they name the sub-agent that asks, matching its `subagent_*` events. They are absent when the main agent asks, on the local runtime, and for a sub-agent's request that a turn reads back from thread state without having seen any of that sub-agent's events.
-- **`subagent_end.paused`:** Only the sub-agent that raised the turn's `interrupt` or `ask_user`, and any sub-agent it runs inside, ends as paused; it continues once that is answered. The resumed run sends a new `subagent_start` with the same `instance_id`; treat it as the same sub-agent going on.
+- **`subagent_end`:** `tool_call_id` names the `task` call that started the sub-agent, as on its `subagent_start`. A plain end means its work ended (finished, or cut short when the turn failed or was stopped); its `task` call's `tool_result` follows. When a turn stops at an `interrupt` or `ask_user`, the sub-agent that asked, and any sub-agent it runs inside, ends as `paused`: it continues once that is answered, and the resumed run sends a new `subagent_start` with the same `instance_id`, the same sub-agent going on. Other sub-agents still open on the `langgraph_server` gateway end as `detached`: they keep working on the server, unseen. The `tool_result` of their `task` call (`tool_call_id`) tells how they ended; the session that answers the pause gets it at the end of that turn, but a `--resume` run started later does not, and the thread's stored messages keep it.
 - **`done.last_pass_response`:** Present once a `--rubric` run has been graded (absent when it stopped before any grading pass)—contains only the text written after the final revision feedback, empty when that pass wrote none (while `response` concatenates all passes separated by blank lines).
 
 ### `file_change` payloads

@@ -69,6 +69,8 @@ class SubAgentWidget(Vertical):
         self._sa_name = name
         self._description = description
         self._is_active = True
+        # Left running on the server when the turn stopped at another pause.
+        self._detached = False
         self._frame = 0
         self._tool_count = 0
         self._timer_handle = None
@@ -126,6 +128,8 @@ class SubAgentWidget(Vertical):
             line.append(
                 f"\u250c \u25b6 {self._display_name()} {char}", style="bold cyan"
             )
+        elif self._detached:
+            line.append(f"\u250c \u25b6 {self._display_name()}", style="cyan")
         else:
             line.append(f"\u2713 {self._display_name()}", style="bold green")
             line.append(f"  ({len(self._tool_widgets)} tools)", style="dim")
@@ -135,6 +139,8 @@ class SubAgentWidget(Vertical):
         footer = self.query_one(".sa-footer", Static)
         if self._is_active:
             footer.update(Text("\u2514 running...", style="dim cyan"))
+        elif self._detached:
+            footer.update(Text("\u2514 continues in the background", style="dim cyan"))
         else:
             footer.update(Text(""))
 
@@ -337,6 +343,29 @@ class SubAgentWidget(Vertical):
         self._render_header()
         self._render_footer()
 
+    def detach(self) -> None:
+        """Show the sub-agent as going on in the background: the turn stopped
+        at another sub-agent's pause, and its ``task`` result ends it later.
+        Nothing reports its calls any more, so their timers stop."""
+        self._is_active = False
+        self._detached = True
+        if self._timer_handle is not None:
+            self._timer_handle.stop()
+            self._timer_handle = None
+        for tw in self._tool_widgets.values():
+            tw._stop_timer()
+        self._render_header()
+        self._render_footer()
+
+    def finish_detached(self, success: bool) -> None:
+        """End a detached sub-agent as its ``task`` call ended. Its calls
+        ended with it, though their results never streamed: done when it
+        succeeded, otherwise cut short."""
+        for tw in self._tool_widgets.values():
+            if tw._status == "running" and success:
+                tw.set_success("")
+        self.finalize()
+
     def finalize(self, *, rejected: bool = False) -> None:
         """Mark sub-agent as completed and stop all nested timers.
 
@@ -344,6 +373,7 @@ class SubAgentWidget(Vertical):
         ended at an approval nobody granted.
         """
         self._is_active = False
+        self._detached = False
         if self._timer_handle is not None:
             self._timer_handle.stop()
             self._timer_handle = None

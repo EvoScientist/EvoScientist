@@ -1030,6 +1030,73 @@ class _V3EventProcessor:
         """Count ``messages`` as shown: value snapshots do not emit them."""
         self._seen_value_message_keys |= self._message_keys(messages)
 
+    def open_tool_calls(self, *, started_only: bool = False) -> set[str]:
+        """The main agent's calls shown without a result: those that started,
+        or with *started_only* False also those only announced."""
+        calls = {call_id for scope, call_id in self._tool_inputs if not scope}
+        if not started_only:
+            calls |= {
+                call_id for scope, call_id in self._emitted_tool_calls if not scope
+            }
+        return self.unshown(calls)
+
+    def unshown(self, call_ids: set[str]) -> set[str]:
+        """The main agent's *call_ids* whose result this turn has not shown."""
+        return call_ids - self._shown_tool_results
+
+    def late_tool_results(
+        self, messages: object, call_ids: set[str]
+    ) -> list[dict[str, Any]]:
+        """The results of *call_ids* in *messages* that did not stream.
+
+        A result counts when it follows the last call with its id: some
+        providers use the same call ids again in every turn.
+        """
+        if not isinstance(messages, list):
+            return []
+        call_ids = self.unshown(call_ids)
+        found: dict[str, ToolMessage] = {}
+        for raw in messages:
+            try:
+                message = _as_message(raw)
+            except Exception:
+                continue
+            if isinstance(message, AIMessage):
+                for call in message.tool_calls:
+                    found.pop(str(call.get("id")), None)
+            elif isinstance(message, ToolMessage) and message.tool_call_id in call_ids:
+                found[message.tool_call_id] = message
+        events: list[dict[str, Any]] = []
+        for message in found.values():
+            events.extend(self._stored_tool_result(message))
+        return events
+
+    def _stored_tool_result(self, message: ToolMessage) -> list[dict[str, Any]]:
+        """A stored result as the live events: its result unless shown, and
+        what it changed in a file."""
+        events: list[dict[str, Any]] = []
+        if message.tool_call_id not in self._shown_tool_results:
+            events.extend(
+                self._process_tool_event(
+                    (),
+                    {
+                        "event": "tool-finished",
+                        "tool_call_id": message.tool_call_id,
+                        "tool_name": message.name,
+                        "output": message,
+                    },
+                    None,
+                )
+            )
+        events.extend(
+            self._process_file_change(
+                (),
+                {"tool_call_id": message.tool_call_id, "file_change": message.artifact},
+                None,
+            )
+        )
+        return events
+
     def complete_turn_from_messages(
         self, messages: object, start_messages: object
     ) -> list[dict[str, Any]] | None:
@@ -1138,31 +1205,8 @@ class _V3EventProcessor:
         events: list[dict[str, Any]] = []
         for index, message in enumerate(turn):
             if isinstance(message, ToolMessage):
-                if message.tool_call_id in dangling_call_ids:
-                    continue
-                if message.tool_call_id not in self._shown_tool_results:
-                    events.extend(
-                        self._process_tool_event(
-                            (),
-                            {
-                                "event": "tool-finished",
-                                "tool_call_id": message.tool_call_id,
-                                "tool_name": message.name,
-                                "output": message,
-                            },
-                            None,
-                        )
-                    )
-                events.extend(
-                    self._process_file_change(
-                        (),
-                        {
-                            "tool_call_id": message.tool_call_id,
-                            "file_change": message.artifact,
-                        },
-                        None,
-                    )
-                )
+                if message.tool_call_id not in dangling_call_ids:
+                    events.extend(self._stored_tool_result(message))
                 continue
             if not isinstance(message, AIMessage):
                 continue
@@ -1989,7 +2033,7 @@ async def stream_agent_events(
                 await _put_events(await processor.process(event))
 
         async def _await_subagent_done(
-            subagent: Any, name: str, instance_id: str
+            subagent: Any, name: str, instance_id: str, tool_call_id: str
         ) -> None:
             try:
                 result = subagent.output()
@@ -2000,7 +2044,10 @@ async def stream_agent_events(
                 paused = getattr(subagent, "status", None) == "interrupted"
                 await queue.put(
                     emitter.subagent_end(
-                        name, instance_id=instance_id, paused=paused
+                        name,
+                        instance_id=instance_id,
+                        tool_call_id=tool_call_id,
+                        paused=paused,
                     ).data
                 )
 
@@ -2037,7 +2084,9 @@ async def stream_agent_events(
                     subagents.register(path, name, description)
                     completion_tasks.append(
                         asyncio.create_task(
-                            _await_subagent_done(subagent, name, instance_id)
+                            _await_subagent_done(
+                                subagent, name, instance_id, trigger_call_id
+                            )
                         )
                     )
                 if completion_tasks:

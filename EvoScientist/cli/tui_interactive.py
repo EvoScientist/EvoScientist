@@ -1892,6 +1892,8 @@ def run_textual_interactive(
             todo_w: TodoWidget | None = None
             tool_widgets: dict[str, ToolCallWidget] = {}
             subagent_widgets: dict[str, SubAgentWidget] = {}
+            # Sub-agents left running at another one's pause, by ``task`` call.
+            detached_boxes: dict[str, SubAgentWidget] = {}
             panel_widgets: dict[str, PanelWidget] = {}
 
             @dataclass
@@ -2139,6 +2141,13 @@ def run_textual_interactive(
                     if _channel_turn:
                         _ch_mod.publish_to_channel_origin(_tid, chat_notice)
 
+                async def _stop_runs() -> None:
+                    # This also cancels the sub-agents left running at the pause.
+                    for sa_w in detached_boxes.values():
+                        sa_w.finalize()
+                    detached_boxes.clear()
+                    await stop_thread_runs(graph_gateway, _target, _tid)
+
                 async def _show_wait_notice() -> None:
                     _tell_wait(REJECT_WAIT_NOTICE, REJECT_WAIT_NOTICE_NO_STOP)
 
@@ -2164,7 +2173,7 @@ def run_textual_interactive(
                     # it cancels) cancels the other tasks; on quit the pause is
                     # left for the next message.
                     if declined and is_stream_cancel_requested(cancel_scope):
-                        await stop_thread_runs(graph_gateway, _target, _tid)
+                        await _stop_runs()
                     raise
                 except Exception as exc:
                     busy = isinstance(exc, ThreadBusyError)
@@ -2175,7 +2184,7 @@ def run_textual_interactive(
                         and reason == "rejected"
                         and is_stream_cancel_requested(cancel_scope)
                     ):
-                        await stop_thread_runs(graph_gateway, _target, _tid)
+                        await _stop_runs()
                     elif declined and busy:
                         _tell_wait(
                             REJECT_WAIT_GAVE_UP_NOTICE, REJECT_WAIT_GAVE_UP_NOTICE
@@ -2517,6 +2526,9 @@ def run_textual_interactive(
                             result_content = event.get("content", "")
                             result_success = event.get("success", True)
                             matched_tid = event["id"]
+                            detached_w = detached_boxes.pop(matched_tid, None)
+                            if detached_w is not None:
+                                detached_w.finish_detached(result_success)
                             tw = tool_widgets.get(matched_tid)
                             if tw is not None and tw._status == "running":
                                 if result_success:
@@ -2601,7 +2613,11 @@ def run_textual_interactive(
                             # ended; the end of the round settles its box.
                             if event.get("paused"):
                                 _paused_boxes.add(instance_id)
-                            if sa_w is not None and not event.get("paused"):
+                            elif event.get("detached"):
+                                if sa_w is not None:
+                                    sa_w.detach()
+                                    detached_boxes[event["tool_call_id"]] = sa_w
+                            elif sa_w is not None:
                                 # After a decline an end with open calls is
                                 # a pause the stream could not mark as one.
                                 sa_w.finalize(rejected=_hitl_declined is not None)

@@ -490,10 +490,10 @@ class ChildSessions:
         if kind == "subagent_end":
             if event.get("paused"):
                 return [self.state(child_id, {"state": "requires_action"})]
-            # Without a result of its ``task`` it still works: the stream
-            # stopped at another call's pause.
-            lost = child_id in self._open
-            return [self.state(child_id, {"state": "unknown"})] if lost else []
+            # It still works on the server; the result of its ``task`` ends it.
+            if event.get("detached") and child_id in self._open:
+                return [self.state(child_id, {"state": "unknown"})]
+            return []
         plain = {
             "subagent_text": "text",
             "subagent_tool_call": "tool_call",

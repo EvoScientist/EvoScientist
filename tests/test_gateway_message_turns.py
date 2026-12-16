@@ -298,7 +298,7 @@ async def test_parallel_subagent_pauses_name_the_subagent_that_asks():
         ("interrupt-2", "beta", "tools:task-b"),
     ]
     # Both askers end paused, the one read from state too.
-    assert _ends(events) == {"tools:task-a": True, "tools:task-b": True}
+    assert _ends(events) == {"tools:task-a": "paused", "tools:task-b": "paused"}
 
 
 _ANSWERED_INTERRUPT = {
@@ -3902,7 +3902,12 @@ async def test_subagent_start_carries_the_task_call_description(task_call, descr
             "instance_id": "tools:task-1",
             "tool_call_id": "call-1",
         },
-        {"type": "subagent_end", "name": "research", "instance_id": "tools:task-1"},
+        {
+            "type": "subagent_end",
+            "name": "research",
+            "instance_id": "tools:task-1",
+            "tool_call_id": "call-1",
+        },
     ]
 
 
@@ -3932,43 +3937,376 @@ _ASKER_INTERRUPT = {
 }
 
 
-def _ends(events: list[dict]) -> dict[str, bool]:
+def _ends(events: list[dict]) -> dict[str, str]:
+    """How each sub-agent's events ended: ``paused``, ``detached`` or ``ended``."""
     return {
-        e["instance_id"]: e.get("paused", False)
+        e["instance_id"]: "paused"
+        if e.get("paused")
+        else "detached"
+        if e.get("detached")
+        else "ended"
         for e in events
         if e["type"] == "subagent_end"
     }
 
 
+_ASKER_PAUSED = {"tools:task-1": "paused", "tools:task-2": "detached"}
+_BOTH_ENDED = {"tools:task-1": "ended", "tools:task-2": "ended"}
+
+
 @pytest.mark.parametrize(
-    ("ending", "interrupts", "asker_paused"),
+    ("ending", "interrupts", "ends"),
     [
         pytest.param(
             [_input_requested(["tools:task-1"]), _lifecycle("run-1", "interrupted")],
             [],
-            True,
+            _ASKER_PAUSED,
             id="pause",
         ),
-        pytest.param([_lifecycle("run-1", "completed")], None, False, id="completed"),
+        pytest.param(
+            [_lifecycle("run-1", "completed")], None, _BOTH_ENDED, id="completed"
+        ),
         # A cancel also ends the run with a root ``interrupted``, but no prompt.
-        pytest.param([_lifecycle("run-1", "interrupted")], [], False, id="cancelled"),
+        pytest.param(
+            [_lifecycle("run-1", "interrupted")], [], _BOTH_ENDED, id="cancelled"
+        ),
         pytest.param(
             [
                 _input_requested(["tools:task-1", "tools:inner"]),
                 _lifecycle("run-1", "interrupted"),
             ],
             [],
-            True,
+            _ASKER_PAUSED,
             id="nested-pause",
+        ),
+        # The main agent asks beside the sub-agents (``task`` and ``ask_user``
+        # in one message): none of them waits for the answer.
+        pytest.param(
+            [_input_requested([]), _lifecycle("run-1", "interrupted")],
+            [],
+            {"tools:task-1": "detached", "tools:task-2": "detached"},
+            id="main-agent-asks",
         ),
     ],
 )
 async def test_open_subagents_end_paused_only_when_they_ask_at_the_turns_pause(
-    ending, interrupts, asker_paused
+    ending, interrupts, ends
 ):
+    """At a prompt the sub-agent that asked pauses; the others still work in
+    the run on the server and end detached, with the ``task`` call that
+    brings their result later."""
     events = await _live_events([*_TWO_SUBAGENTS, *ending], interrupts=interrupts)
 
-    assert _ends(events) == {"tools:task-1": asker_paused, "tools:task-2": False}
+    assert _ends(events) == ends
+    sibling_end = next(
+        e
+        for e in events
+        if e["type"] == "subagent_end" and e["instance_id"] == "tools:task-2"
+    )
+    assert sibling_end["tool_call_id"] == "call-2"
+
+
+def _resumed_asker(run_id: str) -> list[dict[str, Any]]:
+    """The answer's run: only the sub-agent that asked goes on. The other
+    one's ``task`` result is already a pending write, so nothing of it streams."""
+    started = _lifecycle(run_id, "started", ["tools:task-1"])
+    started["params"]["data"].update(
+        graph_name="research", cause={"type": "toolCall", "tool_call_id": "call-1"}
+    )
+    return [
+        _lifecycle(run_id, "running"),
+        started,
+        _lifecycle(run_id, "completed", ["tools:task-1"]),
+        _tool("tool-finished", "2-1", tool_name="task", output="research done"),
+        _lifecycle(run_id, "completed"),
+    ]
+
+
+def _task_message(call_id: str, content: str, status: str = "success") -> dict:
+    return {
+        "type": "tool",
+        "content": content,
+        "name": "task",
+        "tool_call_id": call_id,
+        "status": status,
+        "id": f"tool-{call_id}",
+    }
+
+
+_BOTH_TASKS = {
+    "type": "ai",
+    "content": "",
+    "id": "ai-1",
+    "tool_calls": [
+        {"name": "task", "args": {}, "id": "call-1", "type": "tool_call"},
+        {"name": "task", "args": {}, "id": "call-2", "type": "tool_call"},
+    ],
+}
+
+
+_RESEARCH_DONE = _task_message("call-1", "research done")
+
+
+async def _paused_beside_a_sibling(
+    *announced: dict[str, Any],
+) -> tuple[
+    LangGraphServerGateway,
+    FakeLangGraphThreadsClient,
+    FakeLangGraphThreadStream,
+    list[dict],
+]:
+    """A turn that stops at the first sub-agent's approval while the second
+    one's ``task`` call still runs; the thread is left paused."""
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[
+            _lifecycle("run-1", "running"),
+            *announced,
+            _tool("tool-started", "1-0", tool_name="task", input={}),
+            _tool("tool-started", "1-1", tool_call_id="call-2", tool_name="task"),
+            *_TWO_SUBAGENTS[1:],
+            _input_requested(["tools:task-1"]),
+            _lifecycle("run-1", "interrupted"),
+        ],
+    )
+    gateway, threads = _gateway(stream, interrupts=[])
+    paused = await _turn(gateway, "go")
+    threads.states[THREAD_ID]["interrupts"] = [_STATE_INTERRUPT]
+    threads.states[THREAD_ID]["values"] = {"messages": [_BOTH_TASKS]}
+    return gateway, threads, stream, paused
+
+
+_APPROVE = Command(resume={"interrupt-1": {"decisions": [{"type": "approve"}]}})
+
+
+def _results(events: list[dict]) -> list[tuple[str, bool]]:
+    return [(e["id"], e["success"]) for e in events if e["type"] == "tool_result"]
+
+
+@pytest.mark.parametrize(
+    ("checkpoint", "results"),
+    [
+        pytest.param(
+            [_BOTH_TASKS, _task_message("call-2", "writer done"), _RESEARCH_DONE],
+            [("call-1", True), ("call-2", True)],
+            id="stored",
+        ),
+        pytest.param(
+            [_BOTH_TASKS, _task_message("call-2", "boom", "error"), _RESEARCH_DONE],
+            [("call-1", True), ("call-2", False)],
+            id="failed",
+        ),
+        # Some providers use the same call ids again in every turn: an earlier
+        # turn's result is not this call's.
+        pytest.param(
+            [_task_message("call-2", "old"), _BOTH_TASKS, _RESEARCH_DONE],
+            [("call-1", True)],
+            id="earlier-turn-only",
+        ),
+    ],
+)
+async def test_subagent_left_running_at_a_pause_ends_with_its_task_result_after_the_resume(
+    checkpoint, results
+):
+    """The sibling ends on the server after the paused turn stopped reading,
+    and the resumed run never streams it: its ``task`` result comes from the
+    resumed run's checkpoint, once, at the end of the answer's turn."""
+    gateway, threads, stream, paused = await _paused_beside_a_sibling()
+    stream.queued_events = _resumed_asker("run-2")
+    threads.run_states[(THREAD_ID, "run-2")] = {"values": {"messages": checkpoint}}
+
+    resumed = await _turn(gateway, _APPROVE)
+
+    assert _ends(paused)["tools:task-2"] == "detached"
+    assert not _results(paused)
+    assert _results(resumed) == results
+
+
+async def test_late_result_comes_once_across_two_pauses():
+    """The sibling's result streams in the answer's run, which pauses again:
+    the run after the next answer does not show it a second time."""
+    gateway, threads, stream, _ = await _paused_beside_a_sibling()
+    stream.queued_events = [
+        _lifecycle("run-2", "running"),
+        _tool("tool-finished", "2-1", tool_call_id="call-2", tool_name="task"),
+        _input_requested(["tools:task-1"]),
+        _lifecycle("run-2", "interrupted"),
+    ]
+    written = {
+        **_task_message("call-2", "writer done"),
+        "artifact": {"path": "/a.txt", "created": True, "diff": ""},
+    }
+    threads.run_states[(THREAD_ID, "run-2")] = {
+        "values": {"messages": [_BOTH_TASKS, written]}
+    }
+    second = await _turn(gateway, _APPROVE)
+    stream.queued_events = _resumed_asker("run-3")
+    threads.run_states[(THREAD_ID, "run-3")] = {
+        "values": {
+            "messages": [
+                _BOTH_TASKS,
+                _task_message("call-2", "writer done"),
+                _RESEARCH_DONE,
+            ]
+        }
+    }
+
+    third = await _turn(gateway, _APPROVE)
+
+    assert [call for call, _ in _results(second + third)] == ["call-2", "call-1"]
+    # Its stored result is not read again once it streamed.
+    assert not [e for e in second + third if e["type"] == "file_change"]
+
+
+async def test_late_result_comes_after_a_resume_that_failed_before_its_run():
+    """The answer is refused before its run starts; the retried answer still
+    brings the sibling's result."""
+    gateway, threads, stream, _ = await _paused_beside_a_sibling()
+    stream.run.respond_reply = {
+        "type": "error",
+        "id": 1,
+        "error": "no_such_interrupt",
+        "message": "Unknown or already-consumed interrupt: interrupt-1",
+    }
+    with pytest.raises(RuntimeError):
+        await _turn(gateway, _APPROVE)
+    stream.run.respond_reply = None
+    stream.queued_events = _resumed_asker("run-2")
+    threads.run_states[(THREAD_ID, "run-2")] = {
+        "values": {
+            "messages": [
+                _BOTH_TASKS,
+                _task_message("call-2", "writer done"),
+                _RESEARCH_DONE,
+            ]
+        }
+    }
+
+    resumed = await _turn(gateway, _APPROVE)
+
+    assert ("call-2", True) in _results(resumed)
+
+
+async def test_new_message_after_a_pause_shows_no_earlier_call_results():
+    """A new message closes the pause, which writes the calls' results without
+    a run: the new message's turn does not show them."""
+    gateway, threads, stream, _ = await _paused_beside_a_sibling()
+    # Closed by the client that declined it.
+    threads.states[THREAD_ID]["interrupts"] = []
+    stream.queued_events = [
+        _lifecycle("run-2", "running"),
+        _text("Next", "2-0"),
+        _finish("2-1"),
+        _lifecycle("run-2", "completed"),
+    ]
+    threads.run_states[(THREAD_ID, "run-2")] = {
+        "values": {
+            "messages": [_BOTH_TASKS, _task_message("call-2", "closed", "error")]
+        }
+    }
+
+    events = await _turn(gateway, "next")
+
+    assert not _results(events)
+
+
+async def test_call_waiting_for_approval_at_a_pause_gets_no_late_result():
+    """A call only announced at the pause had not run: a decline writes its
+    result without the tool, and the resumed turn does not show that."""
+    gated = {
+        "method": "messages",
+        "params": {
+            "namespace": [],
+            "data": {
+                "event": "content-block-finish",
+                "content": {
+                    "type": "tool_call",
+                    "id": "call-9",
+                    "name": "execute",
+                    "args": {},
+                },
+            },
+        },
+        "event_id": "1-9",
+    }
+    gateway, threads, stream, _ = await _paused_beside_a_sibling(gated)
+    stream.queued_events = _resumed_asker("run-2")
+    threads.run_states[(THREAD_ID, "run-2")] = {
+        "values": {
+            "messages": [
+                _BOTH_TASKS,
+                {**_task_message("call-9", "rejected", "error"), "name": "execute"},
+                _task_message("call-2", "writer done"),
+                _RESEARCH_DONE,
+            ]
+        }
+    }
+
+    resumed = await _turn(gateway, _APPROVE)
+
+    assert "call-9" not in [call for call, _ in _results(resumed)]
+
+
+@pytest.mark.parametrize(
+    "started",
+    [
+        # The tool started, then a wrapper cut its run short (an editor MCP
+        # server that went away): the tool reports no end.
+        pytest.param(
+            [_tool("tool-started", "1-0", tool_name="lookup", input={})],
+            id="cut-short",
+        ),
+        # A middleware answered without running the tool.
+        pytest.param([], id="never-ran"),
+    ],
+)
+async def test_call_whose_result_did_not_stream_gets_it_at_the_runs_end(started):
+    """A result a middleware wrote is only in the run's checkpoint."""
+    call = {
+        "type": "ai",
+        "content": "",
+        "id": "ai-1",
+        "tool_calls": [
+            {"name": "lookup", "args": {}, "id": "call-1", "type": "tool_call"}
+        ],
+    }
+    announced = {
+        "method": "messages",
+        "params": {
+            "namespace": [],
+            "data": {
+                "event": "content-block-finish",
+                "content": {"type": "tool_call", **call["tool_calls"][0]},
+            },
+        },
+        "event_id": "1-1",
+    }
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[
+            _lifecycle("run-1", "running"),
+            announced,
+            *started,
+            _lifecycle("run-1", "completed"),
+        ],
+    )
+    gateway, threads = _gateway(stream)
+    result = {
+        "type": "tool",
+        "content": "The connection was lost",
+        "name": "lookup",
+        "tool_call_id": "call-1",
+        "status": "error",
+        "id": "tool-1",
+    }
+    threads.run_states[(THREAD_ID, "run-1")] = {"values": {"messages": [call, result]}}
+
+    events = await _turn(gateway, "go")
+
+    assert [e["id"] for e in events if e["type"] == "tool_call"] == ["call-1"]
+    assert [(e["id"], e["success"]) for e in events if e["type"] == "tool_result"] == [
+        ("call-1", False)
+    ]
 
 
 @pytest.mark.parametrize(
@@ -4003,7 +4341,7 @@ async def test_pause_seen_only_in_the_read_back_ends_the_asker_paused(
     events = await _turn(gateway, "hi")
 
     assert [e for e in events if e["type"] == "interrupt"] == [_ASKER_INTERRUPT]
-    assert _ends(events) == {"tools:task-1": True, "tools:task-2": False}
+    assert _ends(events) == {"tools:task-1": "paused", "tools:task-2": "detached"}
 
 
 async def test_main_agent_question_read_from_state_names_no_subagent(quiet_poll):
@@ -4036,11 +4374,11 @@ async def test_main_agent_question_read_from_state_names_no_subagent(quiet_poll)
 
 
 @pytest.mark.parametrize(
-    ("status", "paused"),
-    [("interrupted", True), ("timeout", False), ("error", False)],
+    ("status", "ends"),
+    [("interrupted", _ASKER_PAUSED), ("timeout", _BOTH_ENDED), ("error", _BOTH_ENDED)],
 )
 async def test_lost_run_end_after_a_shown_prompt_ends_the_asker_paused_unless_failed(
-    status, paused, quiet_poll
+    status, ends, quiet_poll
 ):
     """The live prompt is shown, then the run's end is lost for good: the turn
     ends with an error, and only a failed run takes the asker's pause along."""
@@ -4064,7 +4402,7 @@ async def test_lost_run_end_after_a_shown_prompt_ends_the_asker_paused_unless_fa
 
     assert [e for e in events if e["type"] == "interrupt"] == [_ASKER_INTERRUPT]
     assert gateway.thread_store.client.runs.cancelled == []
-    assert _ends(events) == {"tools:task-1": paused, "tools:task-2": False}
+    assert _ends(events) == ends
 
 
 async def test_run_failed_after_a_pause_ends_the_asker_plainly(quiet_poll):
@@ -4096,7 +4434,7 @@ async def test_run_failed_after_a_pause_ends_the_asker_plainly(quiet_poll):
     events = await _turn(gateway, "hi")
 
     assert runs.gets == [(THREAD_ID, "run-1")]
-    assert _ends(events) == {"tools:task-1": False}
+    assert _ends(events) == {"tools:task-1": "ended"}
     assert [e for e in events if e["type"] == "interrupt"]
     assert not [e for e in events if e["type"] == "error"]
 
@@ -4128,7 +4466,7 @@ async def test_root_failed_after_a_shown_prompt_ends_the_asker_plainly():
         await collect()
 
     assert [e for e in events if e["type"] == "interrupt"] == [_ASKER_INTERRUPT]
-    assert _ends(events) == {"tools:task-1": False, "tools:task-2": False}
+    assert _ends(events) == {"tools:task-1": "ended", "tools:task-2": "ended"}
 
 
 async def test_pause_whose_prompt_comes_only_from_state_ends_the_asker_paused():
@@ -4155,7 +4493,7 @@ async def test_pause_whose_prompt_comes_only_from_state_ends_the_asker_paused():
     events = await _turn(gateway, "hi")
 
     assert [e for e in events if e["type"] == "interrupt"] == [_ASKER_INTERRUPT]
-    assert _ends(events) == {"tools:task-1": True, "tools:task-2": False}
+    assert _ends(events) == {"tools:task-1": "paused", "tools:task-2": "detached"}
 
 
 async def test_resume_behind_a_busy_run_skips_its_sibling_envelopes():
