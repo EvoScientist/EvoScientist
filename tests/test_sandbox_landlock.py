@@ -195,11 +195,11 @@ def test_what_landlock_cannot_protect_is_named_or_left_out(
     )
     # Additions that hold, or lie in, a not-writable path, or sit on 9p; and
     # one inside the workspace, which the workspace's grant covers anyway.
-    drafts = ws / "skills" / "drafts"
+    drafts, output = ws / "skills" / "drafts", ws / "output"
     scope = scope_of(
         evo,
         SessionFolders(ws, ws / "skills", ws / "media"),
-        f"~, ~/.ssh/keys, {nine}, {drafts}, {downloads}",
+        f"~, ~/.ssh/keys, {nine}, {drafts}, {downloads}, {output}",
         git_dir=git,
     )
     launcher = _launcher()
@@ -218,6 +218,8 @@ def test_what_landlock_cannot_protect_is_named_or_left_out(
         assert f"{resolved(path)} is not writable on this run" in notes
         assert str(resolved(path)) not in granted
     assert f"{resolved(drafts)} is not writable" not in notes
+    # Covered by the workspace's grant, and still made when missing.
+    assert output.is_dir()
     # On 9p the folder is granted, and named for its limits.
     assert str(resolved(nine)) in granted
     assert f"{resolved(nine)} is on a 9p filesystem" in notes

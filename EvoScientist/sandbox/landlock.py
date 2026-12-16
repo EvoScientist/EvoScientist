@@ -152,7 +152,7 @@ class Landlock:
         if isinstance(plan, Reason):
             raise SandboxRefused(f"The command did not run: {plan.text}")
         _refuse_extra(scope)
-        make_missing_folders(plan.granted)
+        make_missing_folders([*plan.granted, *plan.covered])
         self._pin(plan.pinned)
         pairs = rules(plan.granted, self.abi, gpu_nodes())
         script = _script()  # before the pipe: a failure here leaks nothing
@@ -240,11 +240,18 @@ def _unavailable(exc: OSError) -> Reason:
 # --------------------------------------------------------------------------- #
 class _Plan:
     def __init__(
-        self, granted: list[Entry], notes: list[str], pinned: list[Path]
+        self,
+        granted: list[Entry],
+        notes: list[str],
+        pinned: list[Path],
+        covered: list[Entry],
     ) -> None:
         self.granted = granted
         self.notes = notes
         self.pinned = pinned
+        # Writable entries another grant covers: no rule of their own, but
+        # made when missing like the granted ones.
+        self.covered = covered
 
 
 def _plan(
@@ -281,6 +288,7 @@ def _plan(
             )
 
     granted: list[Entry] = []
+    covered: list[Entry] = []
     if work is not None:
         if _within(home, work.path):
             return Reason(
@@ -310,9 +318,10 @@ def _plan(
         # Covered by another grant: the workspace's (a folder added inside
         # it), or a reopened entry's (the research environment as the
         # agent's Python). Not called unwritable for what lies around it.
-        if work is not None and _within(entry.path, work.path):
-            continue
-        if any(_within(entry.path, r.path) for r in scope.reopened):
+        if (work is not None and _within(entry.path, work.path)) or any(
+            _within(entry.path, r.path) for r in scope.reopened
+        ):
+            covered.append(entry)
             continue
         held = [
             p
@@ -362,7 +371,7 @@ def _plan(
             "to commands: writes through /proc/sys and loading kernel modules "
             "are not refused. Run EvoScientist as a regular user to close this."
         )
-    return _Plan(granted, notes, pinned)
+    return _Plan(granted, notes, pinned, covered)
 
 
 def _is_root() -> bool:
