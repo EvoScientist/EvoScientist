@@ -237,6 +237,7 @@ EvoSci -p "Analyze results.csv"               # single-shot mode (or --prompt-fi
 EvoSci --workdir /path/to/project             # open in a specific project folder
 EvoSci -m run                                 # isolated per-session workspace
 EvoSci serve                                  # headless mode for messaging channels
+EvoSci acp                                    # agent for editors such as Zed (docs/guides/acp.md)
 EvoSci deploy                                 # standalone LangGraph server (add --json for programmatic apps)
 EvoSci -p "query" --output-format stream-json # JSONL event stream on stdout (docs/guides/stream-json.md)
 EvoSci -p "query" --rubric @criteria.md       # auto-grade work against a checklist (docs/guides/rubric.md)
@@ -320,6 +321,7 @@ Browse the full documentation index in **[docs/README.md](docs/README.md)**:
 - **[Subscription Sign-In](docs/recipes/subscription-oauth.md)** — Claude Pro/Max (`ccproxy`) and ChatGPT Plus/Pro without API keys
 - **[Goals (`/goal`)](docs/guides/goal.md)** & **[Rubrics (`--rubric` / `/rubric`)](docs/guides/rubric.md)** — Self-checking acceptance criteria
 - **[Model Retries](docs/guides/model-retry.md)** — Transient failure budgets and fallback chains
+- **[Editors (ACP)](docs/guides/acp.md)** — EvoScientist inside Zed and other editors that embed agents
 - **[`stream-json` Protocol](docs/guides/stream-json.md)** — Headless JSONL integration for SDKs and scripts
 - **[24/7 macOS Deployment](docs/recipes/deployment-macos-24h.md)** & **[Literature Survey Example](docs/examples/survey-literature/README.md)**
 - **[Security Policy](SECURITY.md)** — Trust model and vulnerability reporting
