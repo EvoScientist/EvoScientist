@@ -243,14 +243,16 @@ def git_common_dir(work_dir: str | Path) -> Path | None:
     return resolved(Path(work_dir) / out)
 
 
-def agent_environment(python: str | None, own_prefix: str) -> tuple[Path | None, str]:
+def agent_environment(
+    python: str | None, own_prefixes: Sequence[str]
+) -> tuple[Path | None, str]:
     """The agent's Python environment when it may be written, and why or why not.
 
     A venv, a conda environment, or a Python installation this user owns
     (pyenv's) is added; conda's base, a Python installed by the system or
-    marked externally managed, and the environment EvoScientist runs from
-    (``own_prefix``) are not. A venv's ``python`` is not resolved, since it
-    links to its base interpreter.
+    marked externally managed, and the environments EvoScientist runs from
+    (``own_prefixes``: its venv and that venv's base) are not. A venv's
+    ``python`` is not resolved, since it links to its base interpreter.
     """
     if python is None:
         return None, "the agent's shell has no python"
@@ -273,7 +275,7 @@ def agent_environment(python: str | None, own_prefix: str) -> tuple[Path | None,
     env = resolved(prefix)
     if kind == "conda environment" and (prefix / "condabin").is_dir():
         return None, f"{env} is conda's base environment"
-    if env == resolved(own_prefix):
+    if any(env == resolved(own) for own in own_prefixes):
         return None, f"{env} is the environment EvoScientist runs from"
     return env, f"{env} is the agent's {kind}"
 
@@ -362,7 +364,9 @@ class Sandbox:
         from ..config.settings import load_config
         from ..setup.research_env import agent_python
 
-        agent_env, note = agent_environment(agent_python(), sys.prefix)
+        agent_env, note = agent_environment(
+            agent_python(), (sys.prefix, sys.base_prefix)
+        )
         self._session = _Session(
             launcher=launcher,
             tmpdir=tmpdir,

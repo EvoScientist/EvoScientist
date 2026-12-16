@@ -2663,8 +2663,8 @@ def _print_sandbox_writable_paths(value: str) -> None:
         "EvoScientist's config folder, its "
         "data folder (apart from the research environment and the Node "
         "`EvoSci setup` installed) and memories (apart from AutoSkills' "
-        "proposal folder, for AutoSkills only), and the workspace's skills/ "
-        "and media/."
+        "proposal folder, for AutoSkills only), the workspace's skills/ "
+        "and media/, and the Python installation EvoScientist runs on."
     )
 
 

@@ -48,6 +48,7 @@ class Role(StrEnum):
     MEMORIES = "memories"
     WS_SKILLS = "ws_skills"
     WS_MEDIA = "ws_media"
+    EVO_PYTHON = "evo_python"  # the Python installation EvoScientist runs on
     AUTOSKILL = "autoskill"
     PRIVATE_NODE = "private_node"
     EXTRA = "extra"
@@ -103,6 +104,7 @@ class _Row:
     kind: Kind = Kind.DIR
     many: bool = False  # the variable holds a comma-separated list
     expand: bool = False  # the tool expands $VAR in it (conda does)
+    data: str | None = None  # unset variable: this folder under XDG_DATA_HOME
 
 
 # The tool caches whose default lies inside the platform's cache folder are
@@ -115,9 +117,12 @@ _TOOL_CACHES = (
     _Row("npm_config_cache", "~/.npm", Role.CACHE),
     _Row("CONDA_PKGS_DIRS", "~/.conda/pkgs", Role.CACHE, many=True, expand=True),
 )
-_HOME_ENTRIES = (
-    _Row(None, "~/.local/share/jupyter", Role.HOME_FILE),
-    _Row(None, "~/.local/share/uv/python", Role.HOME_FILE),
+# uv follows XDG_DATA_HOME on macOS too; Jupyter only on Linux.
+_UV_PYTHON = _Row(
+    "UV_PYTHON_INSTALL_DIR",
+    "~/.local/share/uv/python",
+    Role.HOME_FILE,
+    data="uv/python",
 )
 _BUILTINS: dict[str, tuple[_Row, ...]] = {
     "linux": (
@@ -126,7 +131,10 @@ _BUILTINS: dict[str, tuple[_Row, ...]] = {
         _Row("TMPDIR", None, Role.USER_TEMP),
         _Row("XDG_CACHE_HOME", "~/.cache", Role.CACHE),
         *_TOOL_CACHES,
-        *_HOME_ENTRIES,
+        _Row(
+            "JUPYTER_DATA_DIR", "~/.local/share/jupyter", Role.HOME_FILE, data="jupyter"
+        ),
+        _UV_PYTHON,
     ),
     # pip caches under ~/Library/Caches, while uv, Hugging Face and torch use
     # ~/.cache on macOS too.
@@ -134,7 +142,8 @@ _BUILTINS: dict[str, tuple[_Row, ...]] = {
         _Row(None, "~/Library/Caches", Role.CACHE),
         _Row("XDG_CACHE_HOME", "~/.cache", Role.CACHE),
         *_TOOL_CACHES,
-        *_HOME_ENTRIES,
+        _Row("JUPYTER_DATA_DIR", "~/.local/share/jupyter", Role.HOME_FILE),
+        _UV_PYTHON,
     ),
 }
 
@@ -158,8 +167,11 @@ def builtin_writable(
     entries: list[Entry] = []
     for row in _BUILTINS[key]:
         value = environ.get(row.env, "").strip() if row.env else ""
+        data_home = environ.get("XDG_DATA_HOME", "").strip()
         if value:
             raw = [v for v in value.split(",") if v.strip()] if row.many else [value]
+        elif row.data is not None and data_home:
+            raw = [os.path.join(data_home, row.data)]
         elif row.default is not None:
             raw = [row.default]
         else:
@@ -369,6 +381,11 @@ def build_scope(
         protected.append(_protected(folders.skills_dir, Kind.DIR, Role.WS_SKILLS))
     if folders.media_dir is not None:
         protected.append(_protected(folders.media_dir, Kind.DIR, Role.WS_MEDIA))
+    # uv's Python downloads stay writable, apart from the one EvoScientist
+    # runs on: removing or reinstalling it breaks EvoScientist.
+    evo_python = resolved(sys.base_prefix)
+    if any(e.path == evo_python or e.path in evo_python.parents for e in writable):
+        protected.append(_protected(evo_python, Kind.DIR, Role.EVO_PYTHON))
 
     reopened = [
         Entry(resolved(home / ".ssh" / "known_hosts"), Kind.FILE, Role.HOME_FILE),

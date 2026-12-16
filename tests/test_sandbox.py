@@ -704,6 +704,24 @@ def test_a_protected_link_keeps_its_own_path(monkeypatch, tmp_path, evo):
     assert entries[resolved(home / ".netrc")].link is None
 
 
+@pytest.mark.parametrize("inside", [True, False])
+def test_the_python_evoscientist_runs_on_is_not_writable(
+    monkeypatch, tmp_path, evo, inside
+):
+    downloads = tmp_path / "uv" / "python"
+    base = (downloads if inside else tmp_path / "opt") / "cpython-3.12"
+    base.mkdir(parents=True)
+    monkeypatch.setattr(sys, "base_prefix", str(base))
+
+    scope = _scope(evo, SessionFolders(tmp_path / "ws", None, None), str(downloads))
+
+    assert resolved(downloads) in _paths(scope.writable, Role.USER_ADDED)
+    # Only where a command could otherwise write it.
+    assert _paths(scope.protected, Role.EVO_PYTHON) == (
+        {resolved(base)} if inside else set()
+    )
+
+
 def test_found_folders_are_writable_and_a_drop_does_not_remove_them(tmp_path, evo):
     ws = tmp_path / "ws"
     git, env = tmp_path / "repo.git", tmp_path / "venv"
@@ -756,14 +774,52 @@ def test_an_add_and_a_built_in_drop_take_effect(tmp_path):
     assert resolved("relative/data") not in paths
 
 
-def test_a_cache_variable_moves_its_built_in_folder(tmp_path):
-    entries = effective_writable(
-        "", platform="linux", environ={"npm_config_cache": str(tmp_path / "npm")}
-    )
+@pytest.mark.parametrize(
+    ("platform", "environ", "moved", "default"),
+    [
+        ("linux", {"npm_config_cache": "npm"}, "npm", "~/.npm"),
+        (
+            "linux",
+            {"XDG_DATA_HOME": "data"},
+            "data/uv/python",
+            "~/.local/share/uv/python",
+        ),
+        (
+            "darwin",
+            {"XDG_DATA_HOME": "data"},
+            "data/uv/python",
+            "~/.local/share/uv/python",
+        ),
+        (
+            "linux",
+            {"UV_PYTHON_INSTALL_DIR": "py", "XDG_DATA_HOME": "data"},
+            "py",
+            "data/uv/python",
+        ),
+        ("linux", {"XDG_DATA_HOME": "data"}, "data/jupyter", "~/.local/share/jupyter"),
+        (
+            "linux",
+            {"JUPYTER_DATA_DIR": "jd", "XDG_DATA_HOME": "data"},
+            "jd",
+            "data/jupyter",
+        ),
+        ("darwin", {"JUPYTER_DATA_DIR": "jd"}, "jd", "~/.local/share/jupyter"),
+        # Jupyter on macOS does not read XDG_DATA_HOME.
+        ("darwin", {"XDG_DATA_HOME": "data"}, "~/.local/share/jupyter", "data/jupyter"),
+    ],
+)
+def test_a_variable_moves_its_built_in_folder(
+    tmp_path, platform, environ, moved, default
+):
+    def path(p):
+        return resolved(p if p.startswith("~") else tmp_path / p)
 
-    paths = {e.path for e in entries}
-    assert resolved(tmp_path / "npm") in paths
-    assert resolved("~/.npm") not in paths
+    environ = {k: str(tmp_path / v) for k, v in environ.items()}
+
+    paths = {e.path for e in effective_writable("", platform=platform, environ=environ)}
+
+    assert path(moved) in paths
+    assert path(default) not in paths
 
 
 @pytest.mark.parametrize("tmpdir", ["site", "/tmp", None])
@@ -1005,6 +1061,7 @@ def _python_in(prefix: Path, *, windows_conda: bool = False) -> str:
         ("conda base", False),
         ("system", False),
         ("own venv", False),
+        pytest.param("own installation", False, marks=POSIX),
         pytest.param("installation", True, marks=POSIX),
         pytest.param("installation, through a link", True, marks=POSIX),
         pytest.param("installation of another user", False, marks=POSIX),
@@ -1022,7 +1079,7 @@ def test_the_agents_environment(monkeypatch, tmp_path, layout, added):
     if layout == "conda base":
         (prefix / "condabin").mkdir()
     lib = prefix / "lib" / "python3.12"
-    if layout.startswith("installation"):
+    if "installation" in layout:
         # pyenv's layout: the standard library in the prefix
         lib.mkdir(parents=True)
         (lib / "os.py").write_text("")
@@ -1037,9 +1094,13 @@ def test_the_agents_environment(monkeypatch, tmp_path, layout, added):
         monkeypatch.setattr(os, "getuid", lambda: os.stat(prefix).st_uid + 1)
     if layout == "installation, externally managed":
         (lib / "EXTERNALLY-MANAGED").write_text("[externally-managed]\n")
-    own = str(prefix) if layout == "own venv" else str(tmp_path / "evoscientist")
+    venv, base = str(tmp_path / "evoscientist"), str(tmp_path / "base")
+    if layout == "own venv":
+        venv = str(prefix)
+    if layout == "own installation":  # the base of EvoScientist's venv
+        base = str(prefix)
 
-    env, note = sandbox.agent_environment(python, own)
+    env, note = sandbox.agent_environment(python, (venv, base))
 
     assert (env == resolved(prefix)) if added else (env is None)
     assert note
