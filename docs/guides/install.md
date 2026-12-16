@@ -70,8 +70,17 @@ EvoSci update
 You can also **re-run the install script** to repair or switch versions:
 - Stop EvoScientist and `EvoSci server stop` first (on Windows, running processes lock files and the script will list them).
 - Extras recorded in `uv`'s tool receipt are preserved. On Windows (and with older releases), packages added when you set up a channel aren't in the receipt and are removed—add them again afterwards.
-- MCP servers installed from the marketplace (`EvoSci mcp install`, `/install-mcp`, onboarding) live in environments of their own, installed with `uv tool install`, so updates and reinstalls leave them alone. `EvoSci setup` moves a server an older release installed into EvoScientist's environment into its own. A server an older release installed there with pip (for example on Windows when its own `uv tool install` failed, or with no uv at all) can't be moved and is removed: install it again with `EvoSci mcp remove <name>` and `EvoSci mcp install <name>`, then re-apply any settings you changed for it.
+- For MCP servers from the marketplace, see [MCP servers across updates](#mcp-servers-across-updates).
 - Interrupted downloads of Node/Git/WebUI retry up to 3 times with resume; if one still fails, re-run `EvoSci setup`.
+
+### MCP servers across updates
+
+MCP servers installed from the marketplace (`EvoSci mcp install`, `/install-mcp`, onboarding) live in environments of their own, installed with `uv tool install`, so updates and reinstalls leave them alone.
+
+Older releases installed some of them into EvoScientist's own environment instead:
+
+- **Added through `uv`'s tool receipt** (macOS/Linux installs): `EvoSci setup`, which `EvoSci update` and the install script run, moves each one into an environment of its own and keeps its settings. It reports "Moved the MCP server …" for each. If it reports that it could not move one, fix what it says and run `EvoSci setup --stage server` again until the server is moved (`EvoSci mcp list` then shows a command outside EvoScientist's environment) before reinstalling by hand.
+- **Installed with pip** (for example on Windows when its own `uv tool install` failed, or with no uv at all): these can't be moved, and an update or reinstall removes them. Note the server's settings in `mcp.yaml` (arguments, environment, `tools`, `expose_to`), run `EvoSci mcp remove <name>` and `EvoSci mcp install <name>`, then re-apply them.
 
 ## Uninstalling
 

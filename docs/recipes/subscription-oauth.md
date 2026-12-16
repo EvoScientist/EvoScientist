@@ -25,7 +25,7 @@ EvoScientist
      "EvoScientist[oauth]==$V"
    which ccproxy
    ```
-   *(`--with-executables-from` puts `ccproxy` on your `PATH`. The reinstall drops packages EvoScientist added for channels—re-add them afterwards, or use `EvoSci onboard` instead. MCP servers from the marketplace live in environments of their own and are not affected; if `EvoSci setup` said it could not move one out of EvoScientist's environment, run `EvoSci setup --stage server` before this reinstall. Source checkout: `uv sync --extra oauth`.)*
+   *(`--with-executables-from` puts `ccproxy` on your `PATH`. The reinstall drops packages EvoScientist added for channels—re-add them afterwards, or use `EvoSci onboard` instead. For MCP servers from the marketplace, see [MCP servers across updates](../guides/install.md#mcp-servers-across-updates). Source checkout: `uv sync --extra oauth`.)*
 
 2. **Authenticate once per machine:**
    ```bash
