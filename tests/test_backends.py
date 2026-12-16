@@ -2046,6 +2046,12 @@ class TestSandboxCommandChecks:
             # `cmd /c` runs its payload as a command of its own, and cmd.exe
             # reads `&>` as `&` and `>`.
             ("cmd /c rd /s b", "cmd /c rd /s b", "cmd ./c rd ./s b"),
+            ("xcopy /c /e a b", "xcopy /c /e a b", "xcopy ./c ./e a b"),
+            (
+                r"if exist b\ cmd /k python g.py /x",
+                r"if exist b\ cmd /k python g.py ./x",
+                r"if exist b\ cmd ./k python g.py ./x",
+            ),
             (
                 "cmd /c python g.py /x",
                 "cmd /c python g.py ./x",

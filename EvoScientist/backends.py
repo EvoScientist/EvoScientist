@@ -2534,7 +2534,7 @@ _CMD_SWITCHES_RE = re.compile(
 # which changes nothing and is a common word, only as the command itself.
 # Searched, as the tokenizer joins `x\ rd` and `rd/s` into one word.
 _CMD_SWITCH_COMMAND_RE = re.compile(
-    r"(?:^|[\s(@])(?:rd|rmdir|del|erase|copy|move|xcopy|cmd)(?![\w.-])"
+    r"(?:^|[\s(@])(rd|rmdir|del|erase|copy|move|xcopy|cmd)(?![\w.-])"
 )
 
 
@@ -2699,7 +2699,7 @@ def _convert_command_paths(
             match = _CMD_SWITCH_COMMAND_RE.search(word)
             if match or ((is_command_name or payload_next) and word == "dir"):
                 in_switch_command = True
-                cmd_shell = bool(match) and match.group().lstrip(" \t(@") == "cmd"
+                cmd_shell = bool(match) and match[1] == "cmd"
             elif is_command_name or payload_next:
                 # Another command, such as the next line's, ends the range.
                 in_switch_command = False
