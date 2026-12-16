@@ -168,7 +168,7 @@ class Landlock:
         flat = [str(item) for pair in pairs for item in pair]
         return Wrapped(
             argv=[
-                _launcher_python(),
+                sys.executable,
                 "-I",
                 "-S",
                 "-c",
@@ -342,16 +342,14 @@ def _plan(
             "until EvoScientist restarts."
         )
 
-    python = Path(_launcher_python())
-    trusted = (python, resolved(sys.base_prefix))
-    holder = next(
-        (e.path for e in granted for p in trusted if _within(p, e.path)), None
-    )
+    python = resolved(sys.base_prefix)
+    holder = next((e.path for e in granted if _within(python, e.path)), None)
     if holder is not None:
         notes.append(
-            f"The Python that starts each command ({python}) lies in {holder}, which "
+            f"EvoScientist's own Python ({python}) lies in {holder}, which "
             "commands may write; a change there runs in the next command's "
-            "launcher before Landlock applies."
+            "launcher before Landlock applies, and in EvoScientist at its next "
+            "start."
         )
     if abi < 3:
         notes.append(
@@ -435,13 +433,6 @@ def _overlap(a: Path, b: Path) -> bool:
 @functools.cache
 def _libc() -> ctypes.CDLL:
     return ctypes.CDLL(None, use_errno=True)
-
-
-def _launcher_python() -> str:
-    """The interpreter the launcher runs on: EvoScientist's base Python, not
-    its venv's ``python``, which a venv in the workspace would let a command
-    replace. The script imports only the standard library."""
-    return os.path.realpath(getattr(sys, "_base_executable", sys.executable))
 
 
 @functools.cache

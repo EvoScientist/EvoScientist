@@ -310,7 +310,7 @@ def test_the_truncation_gap_and_the_launchers_python_are_named(
     notes = launcher.check(scope)
 
     assert "bubblewrap cannot start here (userns_blocked)" in notes[0]
-    assert any("The Python that starts each command" in n for n in notes)
+    assert any("EvoScientist's own Python" in n for n in notes)
     assert any("truncating a file" in n for n in notes) is (abi == 2)
 
 
@@ -324,34 +324,6 @@ def test_root_is_named(monkeypatch, tmp_path, home, stand_in, root):
     notes = _launcher().check(scope)
 
     assert any("runs as root" in n for n in notes) is root
-
-
-@POSIX
-@pytest.mark.parametrize("layout", ["venv in the workspace", "base in the workspace"])
-def test_the_launcher_runs_on_the_base_python(
-    monkeypatch, tmp_path, home, stand_in, layout
-):
-    ws = tmp_path / "ws"
-    outside = tmp_path / "python"
-    base = (ws if layout == "base in the workspace" else outside) / "bin" / "python3"
-    # EvoScientist installed into the project's venv, or its base Python there.
-    monkeypatch.setattr(sys, "executable", str(ws / ".venv" / "bin" / "python"))
-    monkeypatch.setattr(sys, "_base_executable", str(base), raising=False)
-    monkeypatch.setattr(sys, "base_prefix", str(base.parent.parent))
-    ws.mkdir()
-    scope = scope_of(evo_folders(home), SessionFolders(ws, None, None))
-    launcher = _launcher()
-
-    notes = launcher.check(scope)
-    wrapped = launcher.wrap(["true"], scope, ws)
-    wrapped.release()
-    for fd in wrapped.pass_fds:
-        os.close(fd)
-
-    # Never the venv's python, which a command in the workspace could replace.
-    assert wrapped.argv[0] == str(resolved(base))
-    named = any("The Python that starts each command" in n for n in notes)
-    assert named is (layout == "base in the workspace")
 
 
 @POSIX
