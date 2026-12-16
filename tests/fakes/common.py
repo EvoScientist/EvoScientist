@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 from langgraph_sdk.client import LangGraphClient
 
+from EvoScientist.backends import REJECT_WAIT_NOTICE_GRACE_SECONDS
 from EvoScientist.channels.base import Channel
 from EvoScientist.channels.bus.events import InboundMessage, OutboundMessage
 from EvoScientist.commands.base import CommandUI
@@ -374,7 +375,8 @@ class FakeGraphGateway(GraphGateway):
         self.process_status_calls: list[str] = []
         self.checkpoint = checkpoint
         # What ``wait_until_idle`` answers, and its calls. ``busy_until_waited``:
-        # busy when looked at (``timeout=0``), idle at the end of any wait.
+        # still busy after the wait notice's grace, idle at the end of a
+        # longer wait.
         self.idle = True
         self.busy_until_waited = False
         self.idle_waits: list[tuple[str, float]] = []
@@ -530,7 +532,7 @@ class FakeGraphGateway(GraphGateway):
     ) -> bool:
         self.idle_waits.append((thread_id, timeout))
         if self.busy_until_waited:
-            return timeout > 0
+            return timeout > REJECT_WAIT_NOTICE_GRACE_SECONDS
         return self.idle
 
     async def cancel(self, target: GraphTarget, thread_id: str) -> None:

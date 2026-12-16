@@ -569,9 +569,20 @@ async def test_the_close_gives_up_while_the_run_stays_in_flight(short_idle_wait)
     assert "update" not in threads.order
 
 
-async def test_the_busy_callback_runs_once_when_the_run_is_still_working(
-    instant_idle_polls,
+@pytest.mark.parametrize(
+    ("busy_past_grace", "calls_expected"),
+    [
+        pytest.param(False, [], id="settling"),
+        pytest.param(True, ["busy"], id="other-tasks"),
+    ],
+)
+async def test_the_busy_callback_runs_only_for_a_run_busy_past_the_grace(
+    instant_idle_polls, monkeypatch, busy_past_grace, calls_expected
 ):
+    """A paused run reads busy for a moment while the server saves it: only a
+    run still busy after the grace gets the notice."""
+    if busy_past_grace:
+        monkeypatch.setattr("EvoScientist.backends.REJECT_WAIT_NOTICE_GRACE_SECONDS", 0)
     threads = _busy_for(2)(
         threads=[{"thread_id": "t-srv"}], states={"t-srv": _parked_server_state()}
     )
@@ -589,8 +600,9 @@ async def test_the_busy_callback_runs_once_when_the_run_is_still_working(
         on_busy=on_busy,
     )
 
-    assert calls == ["busy"]
-    assert threads.order[3:] == ["update", "update", "update"]
+    assert calls == calls_expected
+    assert threads.order[:3] == ["busy", "busy", "idle"]
+    assert threads.order[-3:] == ["update", "update", "update"]
 
 
 async def test_a_stop_whose_cancel_fails_is_logged_not_raised(caplog):

@@ -16,6 +16,7 @@ from EvoScientist.backends import (
     PAUSE_CLOSE_WAIT_SECONDS,
     REJECT_WAIT_GAVE_UP_NOTICE,
     REJECT_WAIT_NOTICE,
+    REJECT_WAIT_NOTICE_GRACE_SECONDS,
     REJECT_WAIT_NOTICE_NO_STOP,
     REJECT_WAIT_SECONDS,
 )
@@ -134,7 +135,8 @@ class TestRichLoopClosesAtADecline:
         result = self._run(gateway, hitl_prompt_fn=lambda _requests: None)
         assert result == "partial"
         assert len(gateway.requests) == 1
-        assert gateway.idle_waits[-1][1] == REJECT_WAIT_SECONDS
+        waits = [timeout for _tid, timeout in gateway.idle_waits]
+        assert (sum(waits) if wait_notices else waits[-1]) == REJECT_WAIT_SECONDS
         assert sum(REJECT_WAIT_NOTICE in line for line in printed) == wait_notices
         assert (
             sum(REJECT_WAIT_GAVE_UP_NOTICE in line for line in printed)
@@ -165,7 +167,7 @@ class TestRichLoopClosesAtADecline:
             ),
         )
         # The loop serves every chat one message at a time: no hour-long wait.
-        assert gateway.idle_waits[-1][1] == PAUSE_CLOSE_WAIT_SECONDS
+        assert sum(t for _, t in gateway.idle_waits) == PAUSE_CLOSE_WAIT_SECONDS
         # The chat's /stop reaches this wait (the bridge's stop fast path).
         assert published == [("t1", REJECT_WAIT_NOTICE)]
         assert result == "partial"
@@ -199,7 +201,8 @@ class TestRichLoopClosesAtADecline:
         class _BusyUntilStopped(FakeGraphGateway):
             async def wait_until_idle(self, target, thread_id, *, timeout):
                 self.idle_waits.append((thread_id, timeout))
-                if timeout:
+                # Busy through the notice's grace, then held in the long wait.
+                if timeout > REJECT_WAIT_NOTICE_GRACE_SECONDS:
                     waiting.set()
                     await asyncio.Event().wait()
                 return False
@@ -583,7 +586,8 @@ class TestConsumerClosesAtADecline:
         sent, gateway = await self._decline(tmp_path, agent, "2", busy=busy, idle=idle)
         assert sent[-1 - len(notices) :] == [REJECTED_FEEDBACK, *notices]
         assert len(gateway.requests) == 1
-        assert gateway.idle_waits[-1][1] == REJECT_WAIT_SECONDS
+        waits = [timeout for _tid, timeout in gateway.idle_waits]
+        assert (sum(waits) if notices else waits[-1]) == REJECT_WAIT_SECONDS
         if closes:
             assert _closed(agent) == [REJECTED]
             assert agent.next == ()
@@ -645,7 +649,7 @@ class TestConsumerClosesAtADecline:
 
         async def _held_wait(target, thread_id, *, timeout):
             gateway.idle_waits.append((thread_id, timeout))
-            if not timeout:
+            if timeout <= REJECT_WAIT_NOTICE_GRACE_SECONDS:
                 return False
             await release.wait()
             order.append("closed")

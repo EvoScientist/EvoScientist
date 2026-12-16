@@ -32,7 +32,11 @@ from acp.schema import (
 
 from EvoScientist.acp.agent import EvoScientistAgent
 from EvoScientist.acp.questions import OTHER
-from EvoScientist.backends import HITL_SUPPRESSED_KEY, REJECT_WAIT_SECONDS
+from EvoScientist.backends import (
+    HITL_SUPPRESSED_KEY,
+    REJECT_WAIT_NOTICE_GRACE_SECONDS,
+    REJECT_WAIT_SECONDS,
+)
 from EvoScientist.config.settings import EvoScientistConfig
 from EvoScientist.langgraph_dev.manager import (
     ServerRecord,
@@ -778,7 +782,7 @@ async def test_editor_gone_while_streaming_stops_the_thread(
             raise ConnectionError("Connection closed")
 
     async def busy(*_args, timeout, **_kwargs):
-        return timeout != 0
+        return timeout > REJECT_WAIT_NOTICE_GRACE_SECONDS
 
     editor.session_update = gone
     gateway.wait_until_idle = busy

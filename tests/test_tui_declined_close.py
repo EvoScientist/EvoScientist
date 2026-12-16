@@ -152,7 +152,8 @@ async def test_a_reject_on_the_widget_waits_for_a_busy_thread(
         prepare=_prepare,
     )
     assert len(turn.gateway.requests) == 1
-    assert _close_waits(turn.gateway)[-1] == REJECT_WAIT_SECONDS
+    waits = _close_waits(turn.gateway)
+    assert (sum(waits) if wait_notices else waits[-1]) == REJECT_WAIT_SECONDS
     assert shown.count(REJECT_WAIT_NOTICE) == wait_notices
     assert shown.count(REJECT_WAIT_GAVE_UP_NOTICE) == gave_up_notices
     assert turn.gateway.cancelled == []
@@ -194,7 +195,7 @@ async def test_a_channel_reject_on_a_busy_thread_tells_the_chat_at_once(
         prepare=_busy,
     )
     assert _closed(agent) == [REJECTED]
-    assert _close_waits(turn.gateway)[-1] == PAUSE_CLOSE_WAIT_SECONDS
+    assert sum(_close_waits(turn.gateway)) == PAUSE_CLOSE_WAIT_SECONDS
     # A chat's /stop does not end the wait, Ctrl+C does: the stop hint is
     # on the console only.
     assert published == [REJECT_WAIT_NOTICE_NO_STOP]

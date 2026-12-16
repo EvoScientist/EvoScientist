@@ -706,6 +706,10 @@ PAUSE_CLOSE_WAIT_SECONDS = 10.0
 # A decline waits up to an hour for the other tasks of the step; a stop
 # cancels them (``GraphGateway.cancel``).
 REJECT_WAIT_SECONDS = 3600.0
+# The turn's stream ends at the pause, while the server is still saving the
+# paused run: the thread reads busy for up to about a second even when no
+# other task runs. The wait notice shows only for a run still busy after this.
+REJECT_WAIT_NOTICE_GRACE_SECONDS = 3.0
 _REJECT_WAIT = (
     "Waiting for the other tasks of this step to finish before ending the turn"
 )
@@ -741,9 +745,10 @@ async def close_parked_checkpoint(
     resume is not used: that resumes the agent. Raises when the thread is not
     left closed with every call answered, and raises ``ThreadBusyError``
     when the paused run is still working after *wait_seconds* (by default
-    ``PAUSE_CLOSE_WAIT_SECONDS``). *on_busy* is awaited once before the
-    wait when the run is still working. With *interrupt_ids*, a thread
-    parked at none of them has moved on to another pause, which is left open.
+    ``PAUSE_CLOSE_WAIT_SECONDS``). *on_busy* is awaited once when the run
+    is still working after ``REJECT_WAIT_NOTICE_GRACE_SECONDS``. With
+    *interrupt_ids*, a thread parked at none of them has moved on to another
+    pause, which is left open.
     """
     from .gateway.types import ThreadBusyError
     from .stream.events import (
@@ -754,11 +759,13 @@ async def close_parked_checkpoint(
 
     if wait_seconds is None:
         wait_seconds = PAUSE_CLOSE_WAIT_SECONDS
-    if on_busy is not None and not await gateway.wait_until_idle(
-        target, thread_id, timeout=0
-    ):
-        await on_busy()
-    if not await gateway.wait_until_idle(target, thread_id, timeout=wait_seconds):
+    remaining = wait_seconds
+    if on_busy is not None:
+        grace = min(REJECT_WAIT_NOTICE_GRACE_SECONDS, wait_seconds)
+        if not await gateway.wait_until_idle(target, thread_id, timeout=grace):
+            await on_busy()
+            remaining = wait_seconds - grace
+    if not await gateway.wait_until_idle(target, thread_id, timeout=remaining):
         message = (
             f"Thread {thread_id} still has a run in flight after "
             f"{wait_seconds:g} s; its pause was not closed"
