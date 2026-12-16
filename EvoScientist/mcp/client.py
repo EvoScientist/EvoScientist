@@ -154,9 +154,11 @@ def _stdio_log_file() -> Any:
 
 
 def _http_client(**options: Any) -> Any:
-    """A streamable-HTTP connection's client. A server that refuses the
-    connection (a wrong token or URL) fails it with its HTTP status: the SDK
-    would report only "Server returned an error response"."""
+    """An HTTP or SSE connection's client. A server that refuses the
+    connection (a wrong token or URL) fails it with its HTTP status alone: the
+    SDK reports "Server returned an error response" for streamable HTTP, and
+    quotes the URL, with any key in it, for SSE."""
+    import httpx2
     from mcp.shared._httpx_utils import create_mcp_http_client
 
     answered = False
@@ -167,7 +169,13 @@ def _http_client(**options: Any) -> Any:
         if response.is_success:
             answered = True
         elif response.is_error and not answered:
-            response.raise_for_status()
+            # Not ``raise_for_status``: its message quotes the URL, and with
+            # it a key in the query.
+            raise httpx2.HTTPStatusError(
+                f"HTTP {response.status_code}",
+                request=response.request,
+                response=response,
+            )
 
     # FastMCP's own client (without a factory) leaves redirects to the SDK.
     options.pop("follow_redirects", None)
@@ -203,7 +211,11 @@ def _fastmcp_client(connection: dict[str, Any]) -> Any:
             log_file=_stdio_log_file(),
         )
     elif transport == "sse":
-        target = SSETransport(connection["url"], headers=connection.get("headers"))
+        target = SSETransport(
+            connection["url"],
+            headers=connection.get("headers"),
+            httpx_client_factory=_http_client,
+        )
     else:
         # No size limit on a result: the default refuses events over 1 MiB.
         target = StreamableHttpTransport(

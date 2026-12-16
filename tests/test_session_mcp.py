@@ -157,10 +157,16 @@ async def test_the_reason_has_no_credentials(monkeypatch, error, reason, fastmcp
     assert statuses["s"] == {"status": "failed", "error": reason or str(error)}
 
 
-async def test_a_refused_http_server_is_reported_with_its_status(monkeypatch):
-    """A wrong token: the editor shows the status, not the URL's key."""
+@pytest.mark.parametrize("transport", ["streamable_http", "sse"])
+async def test_a_refused_http_server_is_reported_with_its_status(
+    monkeypatch, caplog, transport
+):
+    """A wrong token: the editor and the mcp.yaml loader show the status, not
+    the URL's key."""
     import http.server
     import threading
+
+    from EvoScientist.mcp.client import aload_mcp_tools
 
     class Refusing(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
@@ -178,15 +184,22 @@ async def test_a_refused_http_server_is_reported_with_its_status(monkeypatch):
     refusing = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Refusing)
     threading.Thread(target=refusing.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{refusing.server_port}/mcp?key=s3cret"
+    server = {"transport": transport, "url": url}
+    progress = []
     try:
-        statuses = await session_sets.attach(
-            "t-1", [{"name": "web", "transport": "streamable_http", "url": url}], None
+        statuses = await session_sets.attach("t-1", [{**server, "name": "web"}], None)
+        loaded = await aload_mcp_tools(
+            {"web": server}, on_progress=lambda *event: progress.append(event)
         )
     finally:
         refusing.shutdown()
         refusing.server_close()
 
     assert statuses["web"] == {"status": "failed", "error": "HTTP 401"}
+    assert not any(loaded.values())
+    [(_, _, detail)] = [event for event in progress if event[0] == "error"]
+    assert "401" in detail
+    assert "s3cret" not in detail + caplog.text
 
 
 @pytest.mark.parametrize("transport", ["streamable_http", "sse"])
