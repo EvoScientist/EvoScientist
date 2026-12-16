@@ -281,19 +281,27 @@ def test_a_workspace_on_9p_is_held_open_for_landlocks_grant(
 ):
     ws = tmp_path / "ws"
     ws.mkdir()
+    # A writable folder on the same drive that the first command makes.
+    out = tmp_path / "drive" / "out"
+    nine = {resolved(ws), resolved(out)}
     monkeypatch.setattr(
-        ll, "filesystem_type", lambda p: ll.V9FS_MAGIC if p == resolved(ws) else 0
+        ll,
+        "filesystem_type",
+        lambda p: ll.V9FS_MAGIC if p in nine and p.exists() else 0,
     )
-    scope = scope_of(evo_folders(home), SessionFolders(ws, None, None))
+    scope = scope_of(evo_folders(home), SessionFolders(ws, None, None), str(out))
     launcher = _launcher()
 
     notes = launcher.check(scope)
-    granted = [_granted(launcher, scope, ws) for _ in range(2)]
+    first = _granted(launcher, scope, ws)
+    # Made by the first command, and held open for it already.
+    assert _held_open(resolved(out)) == 1
+    _granted(launcher, scope, ws)
 
     assert any(f"{resolved(ws)} is on a 9p filesystem" in n for n in notes)
-    assert str(resolved(ws)) in granted[0]
+    assert str(resolved(ws)) in first
     # Held once, across commands, and by this process only.
-    assert _held_open(resolved(ws)) == 1
+    assert _held_open(resolved(ws)) == _held_open(resolved(out)) == 1
     assert _held_open(tmp_path / "evo-tmp") == 0
 
 

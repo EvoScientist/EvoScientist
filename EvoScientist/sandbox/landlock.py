@@ -153,7 +153,8 @@ class Landlock:
             raise SandboxRefused(f"The command did not run: {plan.text}")
         _refuse_extra(scope)
         make_missing_folders([*plan.granted, *plan.covered])
-        self._pin(plan.pinned)
+        # After the folders are made: one made just now is pinned too.
+        self._pin(e.path for e in plan.granted if filesystem_type(e.path) == V9FS_MAGIC)
         pairs = rules(plan.granted, self.abi, gpu_nodes())
         script = _script()  # before the pipe: a failure here leaks nothing
         read, write = os.pipe()
