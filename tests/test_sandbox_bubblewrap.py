@@ -393,9 +393,13 @@ def test_a_command_bubblewrap_does_not_start_is_refused(
     assert result.exit_code == 1
     assert result.output.startswith(f"The command did not run: {reason}")
     if "setup failed" in body:
-        # bubblewrap's last line says why; a background job's is in its log.
+        # bubblewrap's last line says why: from its stderr pipe in execute,
+        # from the job's log in run_in_background.
         assert result.output.endswith(f"{reason}: bwrap: setup failed.")
+        assert out.endswith(f"{reason}: bwrap: setup failed.")
     assert out.startswith(f"The command did not run: {reason}")
+    # No job points to a refused launch's log, so none is left.
+    assert list((work / ".bg_processes").glob("*.log")) == []
     assert bg._PROCESSES == {}
     assert not (work / "ran.txt").exists()
     assert gone(lambda: children_running("sleep 43"))

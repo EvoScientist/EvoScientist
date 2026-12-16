@@ -238,6 +238,25 @@ def _watch(proc: BgProcess, on_exit: Callable[[], None] | None = None) -> None:
         on_exit()
 
 
+def _refusal_with_log(exc: Exception, log_file, log_path: Path) -> Exception:
+    """A refused launch's error with the last line its launcher wrote to the
+    job's log (bubblewrap's cause), and the log removed: no job points to it."""
+    log_file.close()
+    try:
+        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        lines = []
+    try:
+        log_path.unlink(missing_ok=True)
+    except OSError as err:
+        logger.debug(f"Could not remove the refused job's log {log_path}: {err}")
+    said = next((line.strip() for line in reversed(lines) if line.strip()), "")
+    message = str(exc)
+    if said and said not in message:
+        message = f"{message.rstrip('.')}: {said}."
+    return type(exc)(message)
+
+
 def launch(
     command: str,
     cwd: str,
@@ -308,13 +327,17 @@ def launch(
             launch.close_pass_fds()
         launch.started(popen)
         pid = launch.pid(popen)
-    except BaseException:
+    except BaseException as exc:
         if popen is not None:
             # Started but not recorded: stop_process and list_processes could
             # never reach it, so it must not keep running.
             _kill_process_tree(popen, forceful=True)
         if launch is not None:
             launch.cleanup()
+        from .sandbox import SandboxRefused
+
+        if isinstance(exc, SandboxRefused):
+            raise _refusal_with_log(exc, log_file, log_path) from None
         raise
     finally:
         # The child inherited its own dup of the fd during spawn; the parent's copy

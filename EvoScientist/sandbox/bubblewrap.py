@@ -308,8 +308,8 @@ def _read_pid(fd: int, popen: subprocess.Popen) -> int:
         )
     exit_code = "" if code is None else f" (exit {code})"
     said = _last_stderr_line(popen)
-    logger.warning(f"bubblewrap could not set up the sandbox{exit_code}: {said!r}")
     said = f": {said}" if said else ""
+    logger.warning(f"bubblewrap could not set up the sandbox{exit_code}{said}")
     raise SandboxRefused(
         f"The command did not run: bubblewrap could not set up the sandbox"
         f"{exit_code}{said}."
@@ -318,7 +318,8 @@ def _read_pid(fd: int, popen: subprocess.Popen) -> int:
 
 def _last_stderr_line(popen: subprocess.Popen) -> str:
     """bubblewrap's last line on stderr when that is a pipe (``execute``),
-    read without waiting; a background job's stderr is its log file."""
+    read without waiting; a background job's stderr is its log file, which
+    ``background.launch`` reads."""
     if popen.stderr is None:
         return ""
     try:
