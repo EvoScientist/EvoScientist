@@ -352,9 +352,14 @@ def _plan(
             "until EvoScientist restarts."
         )
 
-    python = resolved(sys.base_prefix)
-    holder = next((e.path for e in granted if _within(python, e.path)), None)
-    if holder is not None:
+    # The launcher runs on sys.executable: its venv (sys.prefix) and that
+    # venv's base installation both run before Landlock applies.
+    own = (resolved(sys.prefix), resolved(sys.base_prefix))
+    found = next(
+        ((p, e.path) for p in own for e in granted if _within(p, e.path)), None
+    )
+    if found is not None:
+        python, holder = found
         notes.append(
             f"EvoScientist's own Python ({python}) lies in {holder}, which "
             "commands may write; a change there runs in the next command's "

@@ -309,14 +309,19 @@ def test_a_workspace_on_9p_is_held_open_for_landlocks_grant(
     assert _held_open(tmp_path / "evo-tmp") == 0
 
 
-@pytest.mark.parametrize("abi", [2, 3])
+@pytest.mark.parametrize(("abi", "layout"), [(2, "base"), (3, "venv"), (3, "apart")])
 def test_the_truncation_gap_and_the_launchers_python_are_named(
-    monkeypatch, tmp_path, home, stand_in, abi
+    monkeypatch, tmp_path, home, stand_in, abi, layout
 ):
     ws = tmp_path / "ws"
     ws.mkdir()
-    # EvoScientist's own Python in a folder commands may write.
-    monkeypatch.setattr(sys, "base_prefix", str(ws / "python"))
+    # EvoScientist's base Python, or its venv (a dev install into the
+    # project's .venv), in a folder commands may write; or neither.
+    elsewhere = tmp_path / "opt"
+    base = ws / "python" if layout == "base" else elsewhere / "python"
+    venv = ws / ".venv" if layout == "venv" else elsewhere / "venv"
+    monkeypatch.setattr(sys, "base_prefix", str(base))
+    monkeypatch.setattr(sys, "prefix", str(venv))
     scope = scope_of(evo_folders(home), SessionFolders(ws, None, None))
     launcher = _launcher(abi)
     launcher.skipped = (Reason(Code.USERNS_BLOCKED, "blocked"),)
@@ -324,7 +329,11 @@ def test_the_truncation_gap_and_the_launchers_python_are_named(
     notes = launcher.check(scope)
 
     assert "bubblewrap cannot start here (userns_blocked)" in notes[0]
-    assert any("EvoScientist's own Python" in n for n in notes)
+    named = [n for n in notes if "EvoScientist's own Python" in n]
+    if layout == "apart":
+        assert named == []
+    else:
+        assert str(resolved(base if layout == "base" else venv)) in named[0]
     assert any("truncating a file" in n for n in notes) is (abi == 2)
 
 
