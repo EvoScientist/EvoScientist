@@ -4156,3 +4156,46 @@ async def test_pause_whose_prompt_comes_only_from_state_ends_the_asker_paused():
 
     assert [e for e in events if e["type"] == "interrupt"] == [_ASKER_INTERRUPT]
     assert _ends(events) == {"tools:task-1": True, "tools:task-2": False}
+
+
+async def test_resume_behind_a_busy_run_skips_its_sibling_envelopes():
+    """The answer goes out while the sibling of the paused run still works.
+    Its tool envelopes carry no run id and arrive before the answer's run
+    starts; they are the paused run's, not the resume's."""
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[
+            {
+                "method": "tools",
+                "params": {
+                    "namespace": ["tools:task-2"],
+                    "data": {
+                        "event": "tool-finished",
+                        "tool_call_id": "sub-2",
+                        "tool_name": "read_file",
+                        "output": "contents",
+                    },
+                },
+                "event_id": "1-10",
+            },
+            _lifecycle("run-0", "completed", ["tools:task-2"]),
+            _lifecycle("run-1", "running"),
+            _subagent_lifecycle_started("task-1", "research"),
+            _lifecycle("run-1", "completed", ["tools:task-1"]),
+            _lifecycle("run-1", "completed"),
+        ],
+    )
+    gateway, threads = _gateway(
+        stream, values=_EARLIER_STATE, interrupts=[_STATE_INTERRUPT]
+    )
+    threads.threads[0]["status"] = "busy"
+
+    events = await _turn(
+        gateway, Command(resume={"interrupt-1": {"decisions": [{"type": "approve"}]}})
+    )
+
+    assert [e for e in events if e.get("instance_id") == "tools:task-2"] == []
+    assert [e["instance_id"] for e in _subagent_events(events)] == [
+        "tools:task-1",
+        "tools:task-1",
+    ]

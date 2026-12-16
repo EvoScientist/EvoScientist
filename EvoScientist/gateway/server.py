@@ -2024,8 +2024,8 @@ class LangGraphServerGateway:
             # SDK's ``interrupted`` flag, so ``subscribe`` would never end at
             # the resumed run's next pause (#738).
             paused = False
-            # An answer to a busy thread past the replay cap: the queue holds
-            # that run's live envelopes.
+            # An answer to a busy thread: it queues behind that run, whose
+            # envelopes without a run id would otherwise read as its own.
             behind_busy_run = False
             # Any other turn past the replay cap: its run starts anyway and is
             # read back when it has finished (#710).
@@ -2036,36 +2036,36 @@ class LangGraphServerGateway:
                 # would leave us draining history and risk losing live
                 # envelopes for the run we are about to start.
                 if state_values or not process_value_messages:
+                    replay_cap: _ReplayCapError | None = None
                     try:
                         await events.skip_replay()
                     except _ReplayCapError as exc:
-                        if isinstance(
-                            request.message, Command
-                        ) and await self._thread_is_busy(request.thread_id):
-                            # Another task of the paused run can keep the
-                            # SSE from going quiet. The answer queues behind
-                            # that run, whose live envelopes mean this
-                            # connection is normally past the replay when
-                            # the answer's run starts.
-                            behind_busy_run = True
-                        else:
-                            # A connection still replaying gets none of a
-                            # new run's envelopes, and on a long thread no
-                            # cursor skips the replay: start the run, wait
-                            # for it by its status and read it back. An
-                            # answer on an idle thread too, or a prompt
-                            # shown past the cap could never be answered.
-                            # A frontend with a sink shows the cap's line.
-                            logger.log(
-                                logging.WARNING
-                                if self.events is None
-                                else logging.INFO,
-                                "%s on thread %s; starting the run without "
-                                "reading it live",
-                                exc,
-                                request.thread_id,
-                            )
-                            past_replay_cap = exc
+                        replay_cap = exc
+                    if isinstance(
+                        request.message, Command
+                    ) and await self._thread_is_busy(request.thread_id):
+                        # Another task of the paused run is still working:
+                        # its tool and model envelopes carry no run id, so
+                        # wait for the answer's run's own lifecycle. Past
+                        # the cap too: that run's live envelopes mean this
+                        # connection is normally past the replay when the
+                        # answer's run starts.
+                        behind_busy_run = True
+                    elif replay_cap is not None:
+                        # A connection still replaying gets none of a
+                        # new run's envelopes, and on a long thread no
+                        # cursor skips the replay: start the run, wait
+                        # for it by its status and read it back. An
+                        # answer on an idle thread too, or a prompt
+                        # shown past the cap could never be answered.
+                        # A frontend with a sink shows the cap's line.
+                        logger.log(
+                            logging.WARNING if self.events is None else logging.INFO,
+                            "%s on thread %s; starting the run without reading it live",
+                            replay_cap,
+                            request.thread_id,
+                        )
+                        past_replay_cap = replay_cap
                 run_id = await self._start_or_resume(
                     request,
                     binding=binding,
