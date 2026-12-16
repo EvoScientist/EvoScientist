@@ -164,36 +164,17 @@ def _protect(entries: Sequence[Entry], mounts: list[Path]) -> list[str]:
     """Read-only mounts for the not-writable ``entries``.
 
     One inside a writable mount is bound read-only; it is made before the
-    launch when missing, so a failed mount refuses the command. A mount point
-    cannot be moved, but the folders above it can, and a command could then
-    make a new folder at the old path (``mv ~/.config ~/x``, then write
-    ``~/.config/git/config``). So every folder between the writable mount and
-    the entry is bound onto itself first, which makes it a mount point too.
-    One that only holds a writable mount is bound when it exists, so that it
-    still covers that mount.
+    launch when missing, so a failed mount refuses the command. One that only
+    holds a writable mount is bound when it exists, so that it still covers
+    that mount.
     """
-    folders: set[Path] = set()
-    bound: set[Path] = set()
     protect: list[str] = []
     for entry in entries:
         if _inside(entry.path, mounts):
-            bound.add(entry.path)
-            holder = max(
-                (m for m in mounts if m in entry.path.parents),
-                key=lambda m: len(m.parts),
-                default=None,
-            )
-            if holder is not None:
-                folders.update(p for p in entry.path.parents if holder in p.parents)
             protect += _bind("--ro-bind", entry)
         elif any(_inside(m, [entry.path]) for m in mounts):
             protect += _bind("--ro-bind-try", entry)
-    # Folders first, outermost first: a later bind of a folder would cover the
-    # read-only mounts below it. One bound read-only is a mount point anyway.
-    args: list[str] = []
-    for folder in sorted(folders - bound, key=lambda p: len(p.parts)):
-        args += ["--bind", str(folder), str(folder)]
-    return args + protect
+    return protect
 
 
 def _bind(option: str, entry: Entry) -> list[str]:
