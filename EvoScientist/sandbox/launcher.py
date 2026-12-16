@@ -43,9 +43,10 @@ class Wrapped:
     command has ended or failed to start, also when ``shell_pid`` never
     ran, so it must be safe to call after ``shell_pid`` and more than once.
 
-    An exception from ``wrap`` or ``shell_pid`` refuses the command. The
-    process group stays ``Popen.pid``'s either way: stopping a command
-    signals that group.
+    An exception from ``wrap`` or ``shell_pid`` refuses the command, and the
+    caller tells the agent it did not run, so a launcher reports before the
+    command runs: a missing report must mean nothing ran. The process group
+    stays ``Popen.pid``'s either way: stopping a command signals that group.
     """
 
     argv: list[str]

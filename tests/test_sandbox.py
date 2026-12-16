@@ -94,8 +94,10 @@ class Parent:
     name = "stand-in-parent"
 
     def __init__(self, report="pid", program=sys.executable):
-        # "pid" reports it; "none" closes the pipe without a report (the
-        # launcher died); "hang" never reports and keeps running.
+        # "pid" reports it, then lets the shell run the command; "none"
+        # closes the pipe without a report and never runs it (a failed
+        # setup); "hang" never reports and keeps running. As the launcher
+        # contract asks, the command runs only after the report.
         self.report = report
         self.program = program
         self.released = []
@@ -108,16 +110,23 @@ class Parent:
 
     def wrap(self, argv, scope, cwd):
         read, write = os.pipe()
-        report = {
-            "pid": "os.write(fd, str(p.pid).encode()); os.close(fd)",
-            "none": "os.close(fd)",
-            "hang": "import time; time.sleep(60)",
+        failure = {
+            "pid": "",
+            "none": "os.close(fd); time.sleep(60)",
+            "hang": "time.sleep(60)",
         }[self.report]
         code = (
-            "import os, subprocess, sys\n"
+            "import os, subprocess, sys, time\n"
             "fd = int(sys.argv[1])\n"
-            "p = subprocess.Popen(sys.argv[2:])\n"
-            f"{report}\n"
+            f"{failure}\n"
+            # The shell waits on a gate until its pid is reported.
+            "gate, go = os.pipe()\n"
+            "p = subprocess.Popen(['/bin/sh', '-c', "
+            "'read _ < /dev/fd/' + str(gate) + '; exec \"$@\"', 'sh', "
+            "*sys.argv[2:]], pass_fds=(gate,))\n"
+            "os.close(gate)\n"
+            "os.write(fd, str(p.pid).encode()); os.close(fd)\n"
+            "os.write(go, b'go\\n'); os.close(go)\n"
             "sys.exit(p.wait())"
         )
         released = []
@@ -451,7 +460,9 @@ def test_a_launcher_refusal_stops_both_command_paths(
     assert (result.exit_code, result.output[: len(reason)]) == (1, reason)
     assert out.startswith(reason)
     assert bg._PROCESSES == {}
-    # A command that had already started is stopped.
+    assert not (work / "ran.txt").exists()
+    # A launcher process that had already started is stopped (its command
+    # line holds the command).
     assert _gone(lambda: _children_running("sleep 37"))
 
 
@@ -548,7 +559,8 @@ def test_a_cancel_ends_a_launcher_that_never_reports_the_pid(monkeypatch, tmp_pa
 
     worker = threading.Thread(target=run)
     worker.start()
-    # The command runs while execute still waits for the pid report.
+    # The launcher runs (its command line holds the command) while execute
+    # still waits for the pid report.
     assert _gone(lambda: not _children_running("sleep 39"), timeout=10)
     event.set()
     cancel_active_shell_processes(event)
