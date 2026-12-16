@@ -667,16 +667,13 @@ def test_the_three_layers(tmp_path, evo, case):
     assert len(scope.reopened) == 3 + (case == "autoskills")
 
 
-def test_the_git_folders_hooks_and_config_are_not_writable(tmp_path, evo):
-    git = tmp_path / "repo" / ".git"
+def test_the_whole_git_folder_is_writable(tmp_path, evo):
+    git = tmp_path / "main" / ".git"
 
-    scope = _scope(evo, SessionFolders(tmp_path / "repo", None, None), git_dir=git)
+    scope = _scope(evo, SessionFolders(tmp_path / "wt", None, None), git_dir=git)
 
     assert _paths(scope.writable, Role.GIT) == {resolved(git)}
-    assert {e.path: e.kind for e in scope.protected if e.role is Role.GIT_CONTROL} == {
-        resolved(git / "hooks"): Kind.DIR,
-        resolved(git / "config"): Kind.FILE,
-    }
+    assert not [e for e in scope.protected if resolved(git) in e.path.parents]
 
 
 def test_git_follows_xdg_config_home(monkeypatch, tmp_path, evo):
@@ -1058,9 +1055,7 @@ def _git(cwd, *args):
 
 @POSIX
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
-def test_a_repository_made_during_the_session_gets_its_hooks_protected(
-    monkeypatch, tmp_path
-):
+def test_the_git_folder_is_looked_up_once_per_session(monkeypatch, tmp_path):
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(resolved(tmp_path)))
     stand_in = _use(monkeypatch, InPlace())
     work = tmp_path / "ws"
@@ -1070,12 +1065,8 @@ def test_a_repository_made_during_the_session_gets_its_hooks_protected(
 
     backend.execute("true")
 
-    first, last = stand_in.calls[0][1], stand_in.calls[-1][1]
-    assert _paths(first.protected, Role.GIT_CONTROL) == set()
-    assert _paths(last.protected, Role.GIT_CONTROL) == {
-        resolved(work / ".git" / "hooks"),
-        resolved(work / ".git" / "config"),
-    }
+    # A repository made in the workspace is writable as part of it.
+    assert _paths(stand_in.calls[-1][1].writable, Role.GIT) == set()
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")

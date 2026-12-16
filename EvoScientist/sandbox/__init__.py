@@ -390,10 +390,6 @@ class Sandbox:
 
         session = self._session
         assert session is not None
-        if session.git_dir is None:
-            # Looked up again until found, so a `git init` during the session
-            # gets its hooks and config protected from the next command on.
-            session.git_dir = git_common_dir(self.folders.work_dir)
         return build_scope(
             self.folders,
             session.writable_paths,

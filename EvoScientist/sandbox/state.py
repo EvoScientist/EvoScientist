@@ -30,7 +30,6 @@ class Code(StrEnum):
     LANDLOCK_UNAVAILABLE = "landlock_unavailable"
     WORKSPACE_HOLDS_HOME = "workspace_holds_home"
     WORKSPACE_HOLDS_EVOSCIENTIST = "workspace_holds_evoscientist"
-    FILESYSTEM_UNCONFINABLE = "filesystem_unconfinable"
 
 
 @dataclass(frozen=True)

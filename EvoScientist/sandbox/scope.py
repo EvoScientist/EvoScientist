@@ -48,7 +48,6 @@ class Role(StrEnum):
     MEMORIES = "memories"
     WS_SKILLS = "ws_skills"
     WS_MEDIA = "ws_media"
-    GIT_CONTROL = "git_control"
     AUTOSKILL = "autoskill"
     PRIVATE_NODE = "private_node"
     EXTRA = "extra"
@@ -370,12 +369,6 @@ def build_scope(
         protected.append(_protected(folders.skills_dir, Kind.DIR, Role.WS_SKILLS))
     if folders.media_dir is not None:
         protected.append(_protected(folders.media_dir, Kind.DIR, Role.WS_MEDIA))
-    if git_dir is not None:
-        # git runs hooks and config commands (core.fsmonitor, core.hooksPath)
-        # outside the sandbox, the next time the user runs git there.
-        git = resolved(git_dir)
-        protected.append(_protected(git / "hooks", Kind.DIR, Role.GIT_CONTROL))
-        protected.append(_protected(git / "config", Kind.FILE, Role.GIT_CONTROL))
 
     reopened = [
         Entry(resolved(home / ".ssh" / "known_hosts"), Kind.FILE, Role.HOME_FILE),
