@@ -459,7 +459,7 @@ def test_a_launcher_refusal_stops_both_command_paths(
 
     assert (result.exit_code, result.output[: len(reason)]) == (1, reason)
     assert out.startswith(reason)
-    assert bg._PROCESSES == {}
+    assert bg.list_records(include_all=True) == []
     assert not (work / "ran.txt").exists()
     # A launcher process that had already started is stopped (its command
     # line holds the command).
