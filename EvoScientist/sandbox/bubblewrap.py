@@ -88,7 +88,7 @@ class Bubblewrap:
     def wrap(self, argv: list[str], scope: WriteScope, cwd: Path) -> Wrapped:
         mounts = _mounts(scope)
         _refuse_replaceable_links(scope.protected, mounts)
-        _create_missing(scope, mounts)
+        _create_missing(scope)
         read, write = os.pipe()
         # The shell runs only once bubblewrap's setup succeeded: it reports
         # its pid, then becomes the command. dash rejects a two-digit fd in a
@@ -163,18 +163,16 @@ def gpu_nodes() -> list[str]:
 def _protect(entries: Sequence[Entry], mounts: list[Path]) -> list[str]:
     """Read-only mounts for the not-writable ``entries``.
 
-    One inside a writable mount is bound read-only; it is made before the
-    launch when missing, so a failed mount refuses the command. One that only
-    holds a writable mount is bound when it exists, so that it still covers
-    that mount.
+    One inside a writable mount, or one that holds a writable mount (so that
+    it still covers that mount), is bound read-only when it exists. A missing
+    one holds nothing to protect, so it is left out rather than made.
     """
-    protect: list[str] = []
-    for entry in entries:
-        if _inside(entry.path, mounts):
-            protect += _bind("--ro-bind", entry)
-        elif any(_inside(m, [entry.path]) for m in mounts):
-            protect += _bind("--ro-bind-try", entry)
-    return protect
+    return [
+        arg
+        for entry in entries
+        if _inside(entry.path, mounts) or any(_inside(m, [entry.path]) for m in mounts)
+        for arg in _bind("--ro-bind-try", entry)
+    ]
 
 
 def _bind(option: str, entry: Entry) -> list[str]:
@@ -259,16 +257,13 @@ def _refuse_replaceable_links(protected: Sequence[Entry], mounts: list[Path]) ->
                 )
 
 
-def _create_missing(scope: WriteScope, mounts: list[Path]) -> None:
-    """Create what a mount needs before the launch; nothing is removed after.
+def _create_missing(scope: WriteScope) -> None:
+    """Create the missing writable folders a mount needs before the launch,
+    or leave one out when it cannot be; nothing is removed after.
 
-    A missing writable folder is created, or left out when it cannot be; a
-    missing ``sandbox_writable_paths`` entry cannot be told from a file, so it
-    is created as a folder too. A missing writable file (``known_hosts``) is
-    not created. A missing not-writable path inside a writable folder is
-    created empty and
-    bound read-only, so the command cannot create it; removing it later is
-    not safe while another sandboxed command may still run.
+    A missing ``sandbox_writable_paths`` entry cannot be told from a file, so
+    it is created as a folder too. A missing writable file (``known_hosts``)
+    is not created.
     """
     for entry in (*scope.writable, *scope.reopened):
         if entry.kind is Kind.DIR and not os.path.lexists(entry.path):
@@ -276,48 +271,6 @@ def _create_missing(scope: WriteScope, mounts: list[Path]) -> None:
                 os.makedirs(entry.path, exist_ok=True)
             except OSError as exc:
                 logger.debug(f"Left out {entry.path}: {exc}")
-    for entry in scope.protected:
-        if os.path.lexists(entry.path) or not _inside(entry.path, mounts):
-            continue
-        try:
-            _create_empty(entry)
-        except OSError as exc:
-            raise SandboxRefused(
-                f"The command did not run: {entry.path} must stay read-only, "
-                f"and it does not exist and could not be created empty to "
-                f"protect it ({exc})."
-            ) from None
-        if os.path.islink(entry.path):
-            raise SandboxRefused(
-                f"The command did not run: {entry.path} must stay read-only, "
-                "and a link appeared in its place."
-            )
-
-
-def _create_empty(entry: Entry) -> None:
-    """``entry`` as an empty folder (mode 0700) or file (0600), with its
-    missing parent folders (0700)."""
-    missing = []
-    parent = entry.path.parent
-    while not os.path.lexists(parent):
-        missing.append(parent)
-        parent = parent.parent
-    for folder in reversed(missing):
-        try:
-            os.mkdir(folder, 0o700)
-        except FileExistsError:
-            pass
-    if entry.kind is Kind.DIR:
-        try:
-            os.mkdir(entry.path, 0o700)
-        except FileExistsError:
-            pass
-        return
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
-    try:
-        os.close(os.open(entry.path, flags, 0o600))
-    except FileExistsError:
-        pass
 
 
 def _read_pid(fd: int, popen: subprocess.Popen) -> int:

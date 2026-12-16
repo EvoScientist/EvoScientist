@@ -12,7 +12,6 @@ from __future__ import annotations
 import os
 import shutil
 import socket
-import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -144,7 +143,7 @@ def test_the_mounts_follow_the_layers(tmp_path, home, case):
     ]  # fmt: skip
     assert kinds == sorted(kinds, key=["writable", "protected", "reopened"].index)
     if case == "workspace":
-        assert options(ws / "skills") == options(ws / "media") == ["--ro-bind"]
+        assert options(ws / "skills") == options(ws / "media") == ["--ro-bind-try"]
         # Outside the writable folders the read-only root covers them; one that
         # holds a writable entry is covered too, if it exists.
         assert options(home / ".netrc") == []
@@ -154,7 +153,7 @@ def test_the_mounts_follow_the_layers(tmp_path, home, case):
         assert options(ws / "skills") == []
     elif case == "home":
         for path in (".netrc", ".gitconfig", ".ssh", "skills", ".config/git/config"):
-            assert options(home / path) == ["--ro-bind"]
+            assert options(home / path) == ["--ro-bind-try"]
         # The folders above one stay plain folders of the workspace.
         assert options(home / ".config") == options(home / ".config" / "git") == []
     elif case == "autoskills":
@@ -171,7 +170,7 @@ def test_the_mounts_follow_the_layers(tmp_path, home, case):
         watched = {str(resolved(evo["data_dir"])), str(resolved(evo["research_env"]))}
         again = [(o, p) for o, p in mounts[at("--bind", home) :] if p in watched]
         assert again == [
-            ("--ro-bind", str(resolved(evo["data_dir"]))),
+            ("--ro-bind-try", str(resolved(evo["data_dir"]))),
             ("--bind-try", str(resolved(evo["research_env"]))),
         ]
 
@@ -193,10 +192,6 @@ def test_the_gpu_nodes_that_exist_are_listed(monkeypatch, tmp_path):
 # --------------------------------------------------------------------------- #
 # Paths made before the launch
 # --------------------------------------------------------------------------- #
-def _mode(path: Path) -> int:
-    return stat.S_IMODE(path.lstat().st_mode)
-
-
 @POSIX
 @pytest.mark.parametrize("workspace_is_home", [True, False])
 def test_missing_paths_are_made_before_the_launch(tmp_path, home, workspace_is_home):
@@ -214,28 +209,17 @@ def test_missing_paths_are_made_before_the_launch(tmp_path, home, workspace_is_h
 
     # A writable folder that does not exist yet.
     assert (home / "data" / "new").is_dir()
-    # Not-writable paths in a writable folder: empty, private, left in place.
-    assert (ws / "skills").is_dir()
-    assert _mode(ws / "skills") == 0o700
-    git_config = home / ".config" / "git" / "config"
-    if workspace_is_home:
-        assert (home / ".netrc").read_text() == ""
-        assert _mode(home / ".netrc") == 0o600
-        assert _mode(home / ".ssh") == 0o700
-        assert _mode(git_config) == 0o600
-        assert _mode(home / ".config" / "git") == 0o700
-    else:
-        # The read-only root covers them: nothing is made.
-        assert not (home / ".netrc").exists()
-        assert not git_config.parent.exists()
+    # A missing not-writable path has nothing to protect: nothing is made,
+    # also when the workspace holds it.
+    for missing in (ws / "skills", home / ".netrc", home / ".ssh", home / ".config"):
+        assert not missing.exists()
 
 
 @POSIX
 @pytest.mark.skipif(
     hasattr(os, "geteuid") and os.geteuid() == 0, reason="root writes any folder"
 )
-@pytest.mark.parametrize("kind", ["writable", "not writable"])
-def test_a_path_that_cannot_be_made(tmp_path, home, kind):
+def test_a_writable_folder_that_cannot_be_made_is_left_out(tmp_path, home):
     ws = tmp_path / "ws"
     ws.mkdir()
     locked = home / "locked"
@@ -243,20 +227,15 @@ def test_a_path_that_cannot_be_made(tmp_path, home, kind):
     scope = scope_of(
         evo_folders(tmp_path), SessionFolders(ws, ws / "skills", None), "~/locked/new"
     )
-    target = ws if kind == "not writable" else locked
-    target.chmod(0o500)
+    locked.chmod(0o500)
     try:
-        if kind == "writable":
-            # Left out for this command, which still runs.
-            wrapped = bw.Bubblewrap().wrap(["true"], scope, ws)
-            wrapped.release()
-            os.close(wrapped.pass_fds[0])
-            assert not (locked / "new").exists()
-        else:
-            with pytest.raises(sandbox.SandboxRefused, match="could not be created"):
-                bw.Bubblewrap().wrap(["true"], scope, ws)
+        # Left out for this command, which still runs.
+        wrapped = bw.Bubblewrap().wrap(["true"], scope, ws)
+        wrapped.release()
+        os.close(wrapped.pass_fds[0])
+        assert not (locked / "new").exists()
     finally:
-        target.chmod(0o700)
+        locked.chmod(0o700)
 
 
 @POSIX
@@ -462,7 +441,9 @@ _SHM = (
         ("added", 'touch "$HOME/data/new/x"', True),
         (None, 'touch "$HOME/outside.txt"', False),
         (None, "touch /tmp/evo-sandbox-probe-$$", False),
-        (None, "echo x > skills/probe.txt", False),
+        ("skills", "echo x > skills/probe.txt", False),
+        # A missing one has nothing to protect.
+        (None, "mkdir skills && echo x > skills/probe.txt", True),
     ],
 )
 def test_writes_land_only_in_the_scope(
@@ -480,6 +461,8 @@ def test_writes_land_only_in_the_scope(
             "EvoScientist.setup.research_env.agent_python",
             lambda: str(env / "bin" / "python"),
         )
+    if setup == "skills":
+        (work / "skills").mkdir()
     if setup == "added":
         from EvoScientist.config.settings import get_config_path
 
@@ -635,8 +618,10 @@ def test_devices_privileges_and_sockets(monkeypatch, tmp_path, work):
 
 
 def test_a_setup_that_fails_refuses_the_command(monkeypatch, work):
-    # skills/ is not made, so its read-only mount fails bubblewrap's setup.
-    monkeypatch.setattr(bw, "_create_missing", lambda scope, mounts: None)
+    # A mount whose source does not exist fails bubblewrap's setup.
+    monkeypatch.setattr(
+        bw, "_protect", lambda entries, mounts: ["--ro-bind", "/no/such", "/no/such"]
+    )
 
     result = make_backend(work, skills_dir=work / "skills").execute(
         "echo ran > ran.txt"
