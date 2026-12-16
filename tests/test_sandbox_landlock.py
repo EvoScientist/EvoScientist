@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import errno
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -707,8 +708,9 @@ def test_ways_around_the_rules_are_refused(tmp_path, work):
     (outside / "secret.txt").write_text("keep")
     (work / "link").symlink_to(outside / "secret.txt")
     probes = {
-        "hard link in": f"ln {outside}/secret.txt hard.txt",
-        "rename the workspace": f"mv {work} {work}-moved",
+        "hard link in": f"ln {shlex.quote(f'{outside}/secret.txt')} hard.txt",
+        "rename the workspace": f"mv {shlex.quote(str(work))} "
+        f"{shlex.quote(f'{work}-moved')}",
         "write through a link": "echo x > link",
         "another process's memory": f"echo x > /proc/{os.getpid()}/mem",
     }
@@ -748,7 +750,7 @@ def test_on_abi_2_only_truncation_by_path_gets_through(monkeypatch, tmp_path, wo
     result = _run(
         work,
         f'"{sys.executable}" -c "{by_path}" && echo TRUNCATED\n'
-        f"echo x >> {outside} 2>/dev/null && echo APPENDED\n",
+        f"echo x >> {shlex.quote(str(outside))} 2>/dev/null && echo APPENDED\n",
     )
 
     assert "TRUNCATED" in result.output
@@ -766,7 +768,8 @@ def test_writes_through_another_processs_proc_are_refused(tmp_path, work):
         result = _run(
             work,
             "\n".join(
-                f"echo x 2>/dev/null > /proc/{other.pid}/{t} && echo WROTE {t}"
+                f"echo x 2>/dev/null > {shlex.quote(f'/proc/{other.pid}/{t}')}"
+                f" && echo WROTE {shlex.quote(t)}"
                 for t in targets
             )
             + "\necho RAN",
