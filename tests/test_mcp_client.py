@@ -870,8 +870,6 @@ class TestCutOffStdioDiscoveryKillsServer:
             return timeout
 
         monkeypatch.setattr(asyncio, "timeout", recording_timeout)
-        # A slow child can't outlast the SDK's own wait and get killed by it.
-        monkeypatch.setattr("mcp.client.stdio.PROCESS_TERMINATION_TIMEOUT", limit)
         load = asyncio.create_task(mcp_client._load_tools(config, timeout=limit))
         closed = tmp_path / "server.pid.stdin-closed"
         async with asyncio.timeout(30):
