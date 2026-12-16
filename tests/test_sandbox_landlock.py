@@ -183,8 +183,11 @@ def test_what_landlock_cannot_protect_is_named_or_left_out(
     ws = tmp_path / "ws"
     git = tmp_path / "main" / ".git"
     nine = tmp_path / "nine"
-    for path in (ws / "xdg", git, nine, home / ".ssh" / "keys"):
+    downloads = tmp_path / "uv" / "python"
+    for path in (ws / "xdg", git, nine, home / ".ssh" / "keys", downloads / "3.12"):
         path.mkdir(parents=True)
+    # EvoScientist runs on one of uv's Python downloads.
+    monkeypatch.setattr(sys, "base_prefix", str(downloads / "3.12"))
     # Credentials inside the workspace: Landlock stays on and says so.
     monkeypatch.setenv("XDG_CONFIG_HOME", str(ws / "xdg"))
     monkeypatch.setattr(
@@ -196,7 +199,7 @@ def test_what_landlock_cannot_protect_is_named_or_left_out(
     scope = scope_of(
         evo,
         SessionFolders(ws, ws / "skills", ws / "media"),
-        f"~, ~/.ssh/keys, {nine}, {drafts}",
+        f"~, ~/.ssh/keys, {nine}, {drafts}, {downloads}",
         git_dir=git,
     )
     launcher = _launcher()
@@ -206,9 +209,11 @@ def test_what_landlock_cannot_protect_is_named_or_left_out(
 
     for path in (ws / "skills", ws / "media", ws / "xdg" / "git" / "config"):
         assert f"{resolved(path)} is writable on this run" in notes
-    for path in (git / "hooks", git / "config"):
-        assert f"{resolved(path)} is writable on this run" in notes
     assert str(resolved(git)) in granted
+    # The folder holding EvoScientist's Python stays granted, and is named.
+    assert str(resolved(downloads)) in granted
+    assert f"{resolved(downloads)} is not writable" not in notes
+    assert f"lies in {resolved(downloads)}, which commands may write" in notes
     for path in (home, home / ".ssh" / "keys"):
         assert f"{resolved(path)} is not writable on this run" in notes
         assert str(resolved(path)) not in granted

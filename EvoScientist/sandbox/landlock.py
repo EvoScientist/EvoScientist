@@ -261,8 +261,9 @@ def _plan(
     overlaps EvoScientist's config or data folder, turns it off; the
     workspace's other not-writable paths stay writable and are named; any
     other writable entry that overlaps a not-writable path is left out,
-    except the git folder, whose hooks and config are named. Granted folders
-    on 9p are listed for pinning and named.
+    except the folder that holds the Python EvoScientist runs on (uv's Python
+    downloads), which stays granted and is named. Granted folders on 9p are
+    listed for pinning and named.
     """
     home = resolved(Path("~")) if home is None else home
     filesystem = filesystem_type if filesystem is None else filesystem
@@ -316,8 +317,7 @@ def _plan(
         held = [
             p
             for p in scope.protected
-            if _overlap(p.path, entry.path)
-            and not (entry.role is Role.GIT and p.role is Role.GIT_CONTROL)
+            if _overlap(p.path, entry.path) and p.role is not Role.EVO_PYTHON
         ]
         if held:
             notes.append(
@@ -325,10 +325,6 @@ def _plan(
                 f"{held[0].path}, which must stay read-only."
             )
             continue
-        if entry.role is Role.GIT:
-            for p in scope.protected:
-                if p.role is Role.GIT_CONTROL and _within(p.path, entry.path):
-                    note_writable(p, entry.path)
         granted.append(entry)
     granted.extend(scope.reopened)
     granted.extend(scope.extra)
