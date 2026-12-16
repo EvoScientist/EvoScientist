@@ -68,8 +68,9 @@ class Entry:
 @dataclass(frozen=True)
 class WriteScope:
     """The paths one command may write, in the order a launcher applies them:
-    ``writable``, ``protected`` (also paths that do not exist yet),
-    ``reopened``, then ``extra`` (see :class:`~.launcher.Launcher`)."""
+    ``writable``, ``protected`` (listed also when they do not exist yet; a
+    launcher may leave a missing one out), ``reopened``, then ``extra`` (see
+    :class:`~.launcher.Launcher`)."""
 
     writable: tuple[Entry, ...]
     protected: tuple[Entry, ...]
