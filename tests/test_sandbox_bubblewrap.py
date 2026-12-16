@@ -400,7 +400,7 @@ def test_a_command_bubblewrap_does_not_start_is_refused(
     assert out.startswith(f"The command did not run: {reason}")
     # No job points to a refused launch's log, so none is left.
     assert list((work / ".bg_processes").glob("*.log")) == []
-    assert bg._PROCESSES == {}
+    assert bg.list_records(include_all=True) == []
     assert not (work / "ran.txt").exists()
     assert gone(lambda: children_running("sleep 43"))
 
