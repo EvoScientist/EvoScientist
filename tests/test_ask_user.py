@@ -421,7 +421,7 @@ class TestRichCLIPrompt:
         assert result["status"] == "answered"
         assert result["answers"] == ["CIFAR-10"]
 
-    def test_keyboard_interrupt_returns_cancelled(self):
+    def test_end_of_input_returns_cancelled(self):
         from unittest.mock import MagicMock
 
         from EvoScientist.stream.display import _resolve_ask_user_prompt
@@ -430,9 +430,8 @@ class TestRichCLIPrompt:
             "questions": [{"question": "What?", "type": "text"}],
             "tool_call_id": "tc_1",
         }
-        # questionary returns None when user presses Ctrl+C
         mock_text = MagicMock()
-        mock_text.return_value.ask.return_value = None
+        mock_text.return_value.ask.side_effect = EOFError
         with patch("questionary.text", mock_text):
             result = _resolve_ask_user_prompt(data)
         assert result["status"] == "cancelled"
