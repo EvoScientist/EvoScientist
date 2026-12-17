@@ -831,17 +831,19 @@ def test_an_add_and_a_built_in_drop_take_effect(tmp_path):
             "darwin",
             {"JUPYTER_DATA_DIR": "jd"},
             "jd",
-            "~/.local/share/jupyter",
+            "~/Library/Jupyter",
             marks=POSIX,
         ),
         # Jupyter on macOS does not read XDG_DATA_HOME.
         pytest.param(
             "darwin",
             {"XDG_DATA_HOME": "data"},
-            "~/.local/share/jupyter",
+            "~/Library/Jupyter",
             "data/jupyter",
             marks=POSIX,
         ),
+        ("linux", {"XDG_CONFIG_HOME": "c"}, "c/matplotlib", "~/.config/matplotlib"),
+        ("linux", {"TRITON_HOME": "th"}, "th/.triton/cache", "~/.triton/cache"),
     ],
 )
 def test_a_variable_moves_its_built_in_folder(
@@ -858,6 +860,18 @@ def test_a_variable_moves_its_built_in_folder(
     assert path(default) not in paths
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS's own per-user folders")
+@pytest.mark.parametrize("name", ["DARWIN_USER_TEMP_DIR", "DARWIN_USER_CACHE_DIR"])
+def test_macos_adds_its_per_user_folders(name):
+    folder = subprocess.run(
+        ["getconf", name], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    paths = {e.path for e in effective_writable("", platform="darwin", environ={})}
+
+    assert resolved(folder) in paths
+
+
 @pytest.mark.parametrize("tmpdir", ["site", "/tmp", None])
 def test_linux_adds_an_inherited_tmpdir_other_than_tmp(tmp_path, tmpdir):
     site = tmp_path / "scratch" / "job-1"
@@ -871,23 +885,32 @@ def test_linux_adds_an_inherited_tmpdir_other_than_tmp(tmp_path, tmpdir):
     assert temps == ({resolved(site)} if tmpdir == "site" else set())
 
 
-@pytest.mark.parametrize("pkgs_dirs", [False, True])
-def test_condas_package_cache(tmp_path, pkgs_dirs):
+@pytest.mark.parametrize("pkgs_dirs", ["unset", "set", "an empty variable"])
+def test_condas_package_cache(monkeypatch, tmp_path, pkgs_dirs):
     conda = tmp_path / "miniconda3" / "bin" / "conda"
-    environ = {"CONDA_EXE": str(conda), "BASE": str(tmp_path)}
-    if pkgs_dirs:
-        # conda expands variables in it.
+    environ = {"CONDA_EXE": str(conda), "BASE": str(tmp_path), "EMPTY": ""}
+    # conda expands variables in it.
+    if pkgs_dirs == "set":
         environ["CONDA_PKGS_DIRS"] = "$BASE/a,${BASE}/b"
+    if pkgs_dirs == "an empty variable":
+        environ["CONDA_PKGS_DIRS"] = "$EMPTY,${BASE}/b"
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
 
     paths = {e.path for e in effective_writable("", platform="linux", environ=environ)}
 
     # CONDA_PKGS_DIRS, a comma-separated list, wins over the base's pkgs/.
-    expected = {tmp_path / "a", tmp_path / "b"} if pkgs_dirs else set()
-    unexpected = set() if pkgs_dirs else {tmp_path / "a", tmp_path / "b"}
+    listed = {
+        "unset": set(),
+        "set": {tmp_path / "a", tmp_path / "b"},
+        "an empty variable": {tmp_path / "b"},
+    }[pkgs_dirs]
+    unlisted = {tmp_path / "a", tmp_path / "b", cwd} - listed
     base = resolved(tmp_path / "miniconda3" / "pkgs")
-    assert {resolved(p) for p in expected} <= paths
-    assert not {resolved(p) for p in unexpected} & paths
-    assert (base in paths) is not pkgs_dirs
+    assert {resolved(p) for p in listed} <= paths
+    assert not {resolved(p) for p in unlisted} & paths
+    assert (base in paths) is (pkgs_dirs == "unset")
 
 
 def test_native_windows_has_no_built_in_folders():

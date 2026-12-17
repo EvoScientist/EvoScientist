@@ -105,7 +105,8 @@ class _Row:
     kind: Kind = Kind.DIR
     many: bool = False  # the variable holds a comma-separated list
     expand: bool = False  # the tool expands $VAR in it (conda does)
-    data: str | None = None  # unset variable: this folder under XDG_DATA_HOME
+    # Unset variable: this folder under another variable, when that is set.
+    under: tuple[str, str] | None = None
 
 
 # The tool caches whose default lies inside the platform's cache folder are
@@ -118,12 +119,21 @@ _TOOL_CACHES = (
     _Row("npm_config_cache", "~/.npm", Role.CACHE),
     _Row("CONDA_PKGS_DIRS", "~/.conda/pkgs", Role.CACHE, many=True, expand=True),
 )
-# uv follows XDG_DATA_HOME on macOS too; Jupyter only on Linux.
+# uv follows XDG_DATA_HOME on macOS too; Jupyter and matplotlib follow XDG
+# only on Linux.
 _UV_PYTHON = _Row(
     "UV_PYTHON_INSTALL_DIR",
     "~/.local/share/uv/python",
     Role.HOME_FILE,
-    data="uv/python",
+    under=("XDG_DATA_HOME", "uv/python"),
+)
+# Triton creates its kernel cache before it compiles, so a kernel fails
+# where the folder cannot be written.
+_TRITON = _Row(
+    "TRITON_CACHE_DIR",
+    "~/.triton/cache",
+    Role.CACHE,
+    under=("TRITON_HOME", ".triton/cache"),
 )
 _BUILTINS: dict[str, tuple[_Row, ...]] = {
     "linux": (
@@ -133,8 +143,18 @@ _BUILTINS: dict[str, tuple[_Row, ...]] = {
         _Row("XDG_CACHE_HOME", "~/.cache", Role.CACHE),
         *_TOOL_CACHES,
         _Row(
-            "JUPYTER_DATA_DIR", "~/.local/share/jupyter", Role.HOME_FILE, data="jupyter"
+            "JUPYTER_DATA_DIR",
+            "~/.local/share/jupyter",
+            Role.HOME_FILE,
+            under=("XDG_DATA_HOME", "jupyter"),
         ),
+        _Row(
+            "MPLCONFIGDIR",
+            "~/.config/matplotlib",
+            Role.HOME_FILE,
+            under=("XDG_CONFIG_HOME", "matplotlib"),
+        ),
+        _TRITON,
         _UV_PYTHON,
     ),
     # pip caches under ~/Library/Caches, while uv, Hugging Face and torch use
@@ -143,7 +163,10 @@ _BUILTINS: dict[str, tuple[_Row, ...]] = {
         _Row(None, "~/Library/Caches", Role.CACHE),
         _Row("XDG_CACHE_HOME", "~/.cache", Role.CACHE),
         *_TOOL_CACHES,
-        _Row("JUPYTER_DATA_DIR", "~/.local/share/jupyter", Role.HOME_FILE),
+        _Row("JUPYTER_DATA_DIR", "~/Library/Jupyter", Role.HOME_FILE),
+        # matplotlib keeps its config and its cache here on macOS.
+        _Row("MPLCONFIGDIR", "~/.matplotlib", Role.HOME_FILE),
+        _TRITON,
         _UV_PYTHON,
     ),
 }
@@ -168,18 +191,22 @@ def builtin_writable(
     entries: list[Entry] = []
     for row in _BUILTINS[key]:
         value = environ.get(row.env, "").strip() if row.env else ""
-        data_home = environ.get("XDG_DATA_HOME", "").strip()
+        base = environ.get(row.under[0], "").strip() if row.under else ""
         if value:
-            raw = [v for v in value.split(",") if v.strip()] if row.many else [value]
-        elif row.data is not None and data_home:
-            raw = [os.path.join(data_home, row.data)]
+            raw = [value]
+        elif base:
+            raw = [os.path.join(base, row.under[1])]
         elif row.default is not None:
             raw = [row.default]
         else:
             continue
+        if row.many:
+            raw = raw[0].split(",")
         if row.expand:
             raw = [_expand_vars(p, environ) for p in raw]
-        paths = [resolved(p.strip()) for p in raw]
+        # After the expansion: an empty variable leaves an empty item, which
+        # would name the current folder.
+        paths = [resolved(p.strip()) for p in raw if p.strip()]
         if row.role is Role.USER_TEMP:
             paths = [p for p in paths if p != resolved("/tmp")]
         entries.extend(Entry(p, row.kind, row.role) for p in paths)
@@ -205,10 +232,9 @@ def _expand_vars(value: str, environ: Mapping[str, str]) -> str:
 def _darwin_user_dirs() -> list[Entry]:
     """macOS's per-user temp and cache folders under ``/private/var/folders``."""
     entries = []
-    for name, role in (
-        ("CS_DARWIN_USER_TEMP_DIR", Role.USER_TEMP),
-        ("CS_DARWIN_USER_CACHE_DIR", Role.CACHE),
-    ):
+    # <unistd.h>'s _CS_DARWIN_USER_TEMP_DIR and _CS_DARWIN_USER_CACHE_DIR:
+    # os.confstr_names has no Darwin entries, so the names would not resolve.
+    for name, role in ((65537, Role.USER_TEMP), (65538, Role.CACHE)):
         try:
             value = os.confstr(name)
         except (ValueError, OSError):
