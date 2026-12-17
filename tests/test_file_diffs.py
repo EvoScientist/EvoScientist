@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +13,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from EvoScientist.config import EvoScientistConfig
 from EvoScientist.EvoScientist import create_cli_agent
+from EvoScientist.middleware import windows_paths
 from EvoScientist.middleware.file_diffs import (
     DIFF_INPUT_MAX_CHARS,
     DIFF_MAX_CHARS,
@@ -389,30 +391,44 @@ async def test_a_write_over_a_large_file_by_another_spelling_does_not_read_it(
     assert result.artifact == {"path": path, "truncated": True}
 
 
+@pytest.mark.parametrize("in_subagent", [False, True])
 @pytest.mark.usefixtures("no_mcp")
-async def test_a_delete_a_reviewer_edited_records_the_path_it_deleted(tmp_path):
+async def test_a_delete_a_reviewer_edited_records_the_path_it_deleted(
+    tmp_path, monkeypatch, in_subagent
+):
     from langgraph.types import Command
 
+    # Off Windows the sandbox maps ``/C:/b.txt`` to a folder named ``C:``.
+    path, target = str(tmp_path / "b.txt"), tmp_path / "b.txt"
+    if os.name != "nt":
+        monkeypatch.setattr(windows_paths, "os", SimpleNamespace(name="nt"))
+        path, target = r"C:\b.txt", tmp_path / "C:" / "b.txt"
+        target.parent.mkdir()
     (tmp_path / "a.txt").write_text("a\n")
-    (tmp_path / "b.txt").write_text("b\n")
+    target.write_text("b\n")
     delete = _call("delete", "call_d", file_path="/a.txt")
+    responses = [delete, AIMessage("done")]
+    if in_subagent:
+        task = _call("task", "call_t", description="go", subagent_type="code-agent")
+        responses = [task, *responses, AIMessage("done")]
     cfg = EvoScientistConfig(enable_async_subagents=False, memory_workers_enabled=False)
     agent = create_cli_agent(
         workspace=Workspace(tmp_path),
         config=cfg,
-        chat_model=_Scripted(responses=[delete, AIMessage("done")]),
+        chat_model=_Scripted(responses=responses),
         checkpointer=InMemorySaver(),
     )
     config = {"configurable": {"thread_id": "t-1", "hitl_suppressed": False}}
     await agent.ainvoke({"messages": [("user", "go")]}, config)
     edit = {
         "type": "edit",
-        "edited_action": {"name": "delete", "args": {"file_path": "/b.txt"}},
+        "edited_action": {"name": "delete", "args": {"file_path": path}},
     }
 
     state = await agent.ainvoke(Command(resume={"decisions": [edit]}), config)
 
     (result,) = [m for m in state["messages"] if isinstance(m, ToolMessage)]
-    assert result.artifact == {"path": "/b.txt", "deleted": True}
+    if not in_subagent:
+        assert result.artifact == {"path": file_tool_path(path), "deleted": True}
     assert (tmp_path / "a.txt").exists()
-    assert not (tmp_path / "b.txt").exists()
+    assert not target.exists()

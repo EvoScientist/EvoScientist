@@ -764,6 +764,7 @@ class TestStdioLogFile:
         monkeypatch.setattr(sys, "__stderr__", _FakeTextualStderr())
         assert mcp_client._stdio_log_file() == Path(os.devnull)
 
+    @pytest.mark.usefixtures("mcp_client_imported")
     def test_stdio_client_gets_the_log_file_cwd_and_no_keep_alive(self, tmp_path):
         client = mcp_client._fastmcp_client(
             {
@@ -789,6 +790,7 @@ class TestStdioLogFile:
             ("sse", "SSETransport"),
         ],
     )
+    @pytest.mark.usefixtures("mcp_client_imported")
     def test_url_client_keeps_its_transport_and_headers(self, transport, kind):
         headers = {"Authorization": "Bearer token"}
         connection = {"url": "http://localhost:1/mcp", "headers": headers}
@@ -1441,10 +1443,12 @@ class TestParseMcpEditArgs:
 
 @pytest.fixture
 def mcp_client_imported():
-    """Import the MCP client before a test starts a short wall clock.
+    """Import the MCP client through the loader's guarded import.
 
     ``_load_tools`` imports ``langchain.mcp`` on its first call, which takes
-    seconds on a cold disk.
+    seconds on a cold disk, so a test with a short wall clock imports it first.
+    A test that builds FastMCP clients directly imports it this way so FastMCP
+    reads no ``.env`` from the working folder.
     """
     mcp_client._quiet_import_langchain_mcp()
 
