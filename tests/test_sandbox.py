@@ -1109,25 +1109,17 @@ def test_each_backend_builder_hands_its_folders_to_the_sandbox(
 # --------------------------------------------------------------------------- #
 # Per-session lookups
 # --------------------------------------------------------------------------- #
-def _python_in(prefix: Path, *, windows_conda: bool = False) -> str:
-    exe = prefix / "python.exe" if windows_conda else prefix / "bin" / "python"
-    exe.parent.mkdir(parents=True, exist_ok=True)
-    exe.write_text("")
-    return str(exe)
-
-
 @pytest.mark.parametrize(
     ("layout", "added"),
     [
         ("venv", True),
         ("conda env", True),
-        ("conda env, Windows layout", True),
         ("conda base", False),
         ("system", False),
         ("own venv", False),
+        ("no prefix reported", False),
         pytest.param("own installation", False, marks=POSIX),
         pytest.param("installation", True, marks=POSIX),
-        pytest.param("installation, through a link", True, marks=POSIX),
         pytest.param("installation of another user", False, marks=POSIX),
         pytest.param("installation, externally managed", False, marks=POSIX),
         pytest.param("user site folder", False, marks=POSIX),
@@ -1135,7 +1127,8 @@ def _python_in(prefix: Path, *, windows_conda: bool = False) -> str:
 )
 def test_the_agents_environment(monkeypatch, tmp_path, layout, added):
     prefix = tmp_path / "env"
-    python = _python_in(prefix, windows_conda="Windows" in layout)
+    prefix.mkdir()
+    python = str(tmp_path / "shims" / "python")
     if "venv" in layout:
         (prefix / "pyvenv.cfg").write_text("home = /usr/bin\n")
     if "conda" in layout:
@@ -1149,11 +1142,6 @@ def test_the_agents_environment(monkeypatch, tmp_path, layout, added):
         (lib / "os.py").write_text("")
     if layout == "user site folder":
         (lib / "site-packages").mkdir(parents=True)
-    if layout == "installation, through a link":
-        link = tmp_path / "local" / "bin" / "python3"
-        link.parent.mkdir(parents=True)
-        link.symlink_to(python)
-        python = str(link)
     if layout == "installation of another user":
         monkeypatch.setattr(os, "getuid", lambda: os.stat(prefix).st_uid + 1)
     if layout == "installation, externally managed":
@@ -1164,10 +1152,35 @@ def test_the_agents_environment(monkeypatch, tmp_path, layout, added):
     if layout == "own installation":  # the base of EvoScientist's venv
         base = str(prefix)
 
-    env, note = sandbox.agent_environment(python, (venv, base))
+    reported = None if layout == "no prefix reported" else str(prefix)
+
+    env, note = sandbox.agent_environment(python, reported, (venv, base))
 
     assert (env == resolved(prefix)) if added else (env is None)
     assert note
+
+
+@POSIX
+def test_the_session_asks_the_agents_python_for_its_environment(monkeypatch, tmp_path):
+    stand_in = _use(monkeypatch, InPlace())
+    work = tmp_path / "ws"
+    work.mkdir()
+    venv = tmp_path / "venv"
+    venv.mkdir()
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    # A pyenv-style shim: a script, not a link, that picks the Python from
+    # the folder it runs in.
+    shim = tmp_path / "shims" / "python"
+    shim.parent.mkdir()
+    shim.write_text(f'#!/bin/sh\n[ "$PWD" = "{resolved(work)}" ] && echo "{venv}"\n')
+    shim.chmod(0o755)
+    monkeypatch.setattr(
+        "EvoScientist.setup.research_env.agent_python", lambda: str(shim)
+    )
+
+    _backend(work).execute("true")
+
+    assert _paths(stand_in.calls[-1][1].writable, Role.AGENT_ENV) == {resolved(venv)}
 
 
 def _git(cwd, *args):

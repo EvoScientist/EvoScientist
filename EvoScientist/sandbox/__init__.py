@@ -75,6 +75,7 @@ TMP_ROOT = "/tmp"
 # from 64; the rest is room for other sockets, such as tmux's.
 _MAX_SITE_ROOT = 46
 _GIT_TIMEOUT = 10
+_PYTHON_TIMEOUT = 10
 
 
 @functools.cache
@@ -243,65 +244,83 @@ def git_common_dir(work_dir: str | Path) -> Path | None:
     return resolved(Path(work_dir) / out)
 
 
+def _python_prefix(python: str, cwd: Path) -> str | None:
+    """The ``sys.prefix`` ``python`` reports, run in ``cwd``, or None.
+
+    Asking the interpreter covers a pyenv, asdf or mise shim, a script that
+    picks its Python from the folder it runs in, as well as a link.
+    """
+    try:
+        result = subprocess.run(
+            [python, "-c", "import sys; print(sys.prefix)"],
+            cwd=cwd if cwd.is_dir() else None,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_PYTHON_TIMEOUT,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.debug(f"{python} -c 'print(sys.prefix)' in {cwd}: {exc}")
+        return None
+    # The last line: a broken .pth line can print a warning first.
+    lines = result.stdout.strip().splitlines()
+    return lines[-1] if result.returncode == 0 and lines else None
+
+
 def agent_environment(
-    python: str | None, own_prefixes: Sequence[str]
+    python: str | None, prefix: str | None, own_prefixes: Sequence[str]
 ) -> tuple[Path | None, str]:
     """The agent's Python environment when it may be written, and why or why not.
 
-    A venv, a conda environment, or a Python installation this user owns
-    (pyenv's) is added; conda's base, a Python installed by the system or
-    marked externally managed, and the environments EvoScientist runs from
-    (``own_prefixes``: its venv and that venv's base) are not. A venv's
-    ``python`` is not resolved, since it links to its base interpreter.
+    ``prefix`` is the ``sys.prefix`` the agent's ``python`` reports. A venv,
+    a conda environment, or a Python installation this user owns (pyenv's)
+    is added; conda's base, a Python installed by the system or marked
+    externally managed, and the environments EvoScientist runs from
+    (``own_prefixes``: its venv and that venv's base) are not.
     """
     if python is None:
         return None, "the agent's shell has no python"
-    exe = Path(python)
-    for prefix in (exe.parent.parent, exe.parent):  # bin/python, or python.exe
-        if (prefix / "pyvenv.cfg").is_file():
-            kind = "venv"
-            break
-        if (prefix / "conda-meta").is_dir():
-            kind = "conda environment"
-            break
-    else:
-        prefix = _owned_installation(exe)
-        if prefix is None:
-            return None, (
-                f"{python} is not in a venv, a conda environment or a Python "
-                "installation this user owns"
-            )
+    if prefix is None:
+        return None, f"{python} did not say where it is installed"
+    root = Path(prefix)
+    if (root / "pyvenv.cfg").is_file():
+        kind = "venv"
+    elif (root / "conda-meta").is_dir():
+        if (root / "condabin").is_dir():
+            return None, f"{resolved(root)} is conda's base environment"
+        kind = "conda environment"
+    elif _owned_installation(root):
         kind = "Python installation"
-    env = resolved(prefix)
-    if kind == "conda environment" and (prefix / "condabin").is_dir():
-        return None, f"{env} is conda's base environment"
+    else:
+        return None, (
+            f"{python} is not in a venv, a conda environment or a Python "
+            "installation this user owns"
+        )
+    env = resolved(root)
     if any(env == resolved(own) for own in own_prefixes):
         return None, f"{env} is the environment EvoScientist runs from"
     return env, f"{env} is the agent's {kind}"
 
 
-def _owned_installation(exe: Path) -> Path | None:
-    """The prefix of a Python installation this user owns that ``exe`` runs
-    (``~/.pyenv/versions/3.12.x``), or None.
+def _owned_installation(prefix: Path) -> bool:
+    """Whether ``prefix`` is a Python installation this user owns
+    (``~/.pyenv/versions/3.12.x``).
 
-    The executable is resolved, so a link such as ``~/.local/bin/python3``
-    names the installation it leads to, not ``~/.local``. The prefix must
-    hold the standard library (``lib/python3.*/os.py``), so a user site
-    folder does not count, and must not be marked externally managed (uv's
-    interpreters, which pip refuses anyway).
+    It must hold the standard library (``lib/python3.*/os.py``), so a user
+    site folder does not count, and must not be marked externally managed
+    (uv's interpreters, which pip refuses anyway).
     """
     getuid = getattr(os, "getuid", None)
     if getuid is None:  # native Windows runs no launcher
-        return None
-    prefix = resolved(exe).parent.parent
+        return False
     stdlib = [p.parent for p in prefix.glob("lib/python3*/os.py")]
     if not stdlib or any((lib / "EXTERNALLY-MANAGED").exists() for lib in stdlib):
-        return None
+        return False
     try:
-        owner = prefix.stat().st_uid
+        return prefix.stat().st_uid == getuid()
     except OSError:
-        return None
-    return prefix if owner == getuid() else None
+        return False
 
 
 # --------------------------------------------------------------------------- #
@@ -364,8 +383,12 @@ class Sandbox:
         from ..config.settings import load_config
         from ..setup.research_env import agent_python
 
+        python = agent_python()
+        prefix = (
+            None if python is None else _python_prefix(python, self.folders.work_dir)
+        )
         agent_env, note = agent_environment(
-            agent_python(), (sys.prefix, sys.base_prefix)
+            python, prefix, (sys.prefix, sys.base_prefix)
         )
         self._session = _Session(
             launcher=launcher,
