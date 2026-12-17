@@ -80,8 +80,8 @@ class Bubblewrap:
             return Reason(
                 Code.BWRAP_MISSING,
                 "bubblewrap is not installed, so commands run without the "
-                "sandbox. Install it (sudo apt install bubblewrap, or sudo dnf "
-                f"install bubblewrap), then {RESTART}.",
+                "sandbox. Install bubblewrap with your package manager, then "
+                f"{RESTART}.",
             )
         failure = _try_start(bwrap)
         if failure is None:
