@@ -294,6 +294,18 @@ def test_subagent_left_running_at_a_pause_reads_unfinished_until_its_task_result
 
     assert "continues in the background" in shown()
 
+    # The asker's own ``task`` result arrives first and leaves it detached.
+    state.handle_event(
+        {
+            "type": "tool_result",
+            "name": "task",
+            "content": "asker done",
+            "success": True,
+            "id": "call-1",
+        }
+    )
+    assert "continues in the background" in shown()
+
     state.handle_event(
         {
             "type": "tool_result",

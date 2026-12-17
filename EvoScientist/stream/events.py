@@ -27,6 +27,7 @@ from langgraph.types import Command, Interrupt
 from pydantic import ValidationError
 
 from ..memory.worker_activity import clear_completed_memory_activity_counts
+from ..message_meta import message_source
 from ..middleware.message_timestamp import created_at_now, with_created_at
 from ..middleware.tool_history_repair import (
     _INTERRUPTED_RESULT as _INTERRUPTED_TOOL_RESULT,
@@ -1071,10 +1072,9 @@ class _V3EventProcessor:
         main agent's, or with *subagent_path* that sub-agent's.
 
         A result counts when it follows the last call with its id and the
-        last human message: some providers use the same call ids again in
-        every turn, and a run can fail before its own call is stored. A
-        message injected mid-turn (rubric feedback) can hide a result, which
-        then is not shown; an earlier turn's never is.
+        last user message: some providers use the same call ids again in
+        every turn, and a run can fail before its own call is stored. Messages
+        the harness adds mid-run (a rubric revision) do not start a turn.
         """
         if not isinstance(messages, list):
             return []
@@ -1089,7 +1089,7 @@ class _V3EventProcessor:
                 message = _as_message(raw)
             except Exception:
                 continue
-            if isinstance(message, HumanMessage):
+            if isinstance(message, HumanMessage) and message_source(message) is None:
                 found.clear()
             elif isinstance(message, AIMessage):
                 for call in message.tool_calls:
