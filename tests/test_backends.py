@@ -2058,6 +2058,11 @@ class TestSandboxCommandChecks:
                 "cmd ./c python g.py ./x",
             ),
             (
+                "cmd /d/c python g.py /x",
+                "cmd /d/c python g.py ./x",
+                "cmd ./d/c python g.py ./x",
+            ),
+            (
                 "dir /b &>nul python g.py /x",
                 "dir /b &>nul python g.py ./x",
                 "dir ./b &>nul python g.py ./x",

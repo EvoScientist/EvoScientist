@@ -2705,7 +2705,7 @@ def _convert_command_paths(
                 in_switch_command = False
             elif in_switch_command:
                 switch_words.add(int(token["start"]))
-                payload_next = cmd_shell and word in ("/c", "/k")
+                payload_next = cmd_shell and word.endswith(("/c", "/k"))
                 continue
             payload_next = False
     # A variable can be read after a cd or in another folder, so its value names
