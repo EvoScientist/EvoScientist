@@ -1091,17 +1091,26 @@ def test_factory_refused_run_does_not_restart_ccproxy(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("access", "checked"),
-    [("threads.create_run", True), ("threads.read", False)],
+    ("access", "closes_a_pause", "checked"),
+    [
+        pytest.param("threads.create_run", False, True, id="run"),
+        pytest.param("threads.read", False, False, id="read"),
+        pytest.param("threads.create_run", True, False, id="pause-close-run"),
+    ],
 )
-def test_factory_checks_ccproxy_only_at_run_start(monkeypatch, access, checked):
+def test_factory_checks_ccproxy_only_for_model_runs(
+    monkeypatch, access, closes_a_pause, checked
+):
+    """A pause's close run calls no model, so ccproxy cannot hold it up."""
+    from EvoScientist.backends import CLOSE_PAUSE_KEY
     from EvoScientist.langgraph_dev import factories
 
     calls = []
     monkeypatch.setattr(factories, "_graph_for", lambda *a: ("graph", None))
     monkeypatch.setattr(server_ccproxy, "needed", lambda: True)
     monkeypatch.setattr(server_ccproxy, "ensure_serving", lambda *a: calls.append(a))
-    config = {"configurable": {}}
+    configurable = {CLOSE_PAUSE_KEY: {"reason": "rejected"}} if closes_a_pause else {}
+    config = {"configurable": configurable}
 
     graph = asyncio.run(
         factories.served_graph("writing-agent")(

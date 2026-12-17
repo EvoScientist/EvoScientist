@@ -310,7 +310,8 @@ def served_graph(graph_id: str) -> Callable[..., Awaitable[Any]]:
     this server must not serve, and hands them to the checkpointer to stamp.
     A system cron's run refused because its project's folder is missing
     deletes the cron (``server_crons.drop_system_cron``). A run start first
-    checks the server's ccproxy (``server_ccproxy.ensure_serving``).
+    checks the server's ccproxy (``server_ccproxy.ensure_serving``), except a
+    pause's close run (``CLOSE_PAUSE_KEY``), which calls no model.
     """
 
     async def factory(config: dict[str, Any], runtime: ServerRuntime) -> Any:
@@ -334,8 +335,11 @@ def served_graph(graph_id: str) -> Callable[..., Awaitable[Any]]:
         if runtime.access_context == "threads.create_run" and server_ccproxy.needed():
             # ccproxy is started before a run when it is not running; when it
             # cannot be and a configured model is Anthropic's, the run fails
-            # with the reason.
-            await asyncio.to_thread(server_ccproxy.ensure_serving)
+            # with the reason. A pause's close run calls no model.
+            from ..backends import CLOSE_PAUSE_KEY
+
+            if CLOSE_PAUSE_KEY not in (config.get("configurable") or {}):
+                await asyncio.to_thread(server_ccproxy.ensure_serving)
         # Set here, in the access's own task, so the checkpoint writes of the
         # run or update that follow see it; a value set in the worker thread
         # would stay there.
