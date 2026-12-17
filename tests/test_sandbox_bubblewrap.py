@@ -670,8 +670,12 @@ def test_stop_process_and_the_timeout_stop_the_command_and_its_children(work):
 
     assert gone(lambda: _running_anywhere("sleep 48"))
     assert bg.poll_status(job) == "interrupted"
-    result = make_backend(work).execute("sleep 49 & wait", timeout=1)
+    result = make_backend(work).execute(
+        "sleep 49 & echo $! > child.txt; wait", timeout=1
+    )
     assert result.exit_code == 124
+    # The child had started, so its absence below means it was stopped.
+    assert wait_for(work / "child.txt").isdigit()
     assert gone(lambda: _running_anywhere("sleep 49"))
 
 
