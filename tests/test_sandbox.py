@@ -122,7 +122,7 @@ class Parent:
             # The shell waits on a gate until its pid is reported.
             "gate, go = os.pipe()\n"
             "p = subprocess.Popen(['/bin/sh', '-c', "
-            "'read _ < /dev/fd/' + str(gate) + '; exec \"$@\"', 'sh', "
+            "'read _ < /dev/fd/' + str(gate) + ' || exit 125; exec \"$@\"', 'sh', "
             "*sys.argv[2:]], pass_fds=(gate,))\n"
             "os.close(gate)\n"
             "os.write(fd, str(p.pid).encode()); os.close(fd)\n"
@@ -351,14 +351,22 @@ def test_a_project_env_file_cannot_turn_the_sandbox_on(monkeypatch, tmp_path):
     project = tmp_path / "project"
     project.mkdir()
     dotenv = project / ".env"
-    dotenv.write_text(f"{sandbox.OPT_IN}=1\n", encoding="utf-8")
+    dotenv.write_text(
+        f"{sandbox.OPT_IN}=1\nEVOSCIENTIST_LOG_LEVEL=debug\n", encoding="utf-8"
+    )
     monkeypatch.chdir(project)
-    # Undo conftest's stand-in, so the merge really reads this file.
+    # Undo conftest's stand-in, so the merge really reads this file; a server
+    # process would read none.
     monkeypatch.setattr(
         "EvoScientist.config.settings.find_dotenv", lambda *a, **k: str(dotenv)
     )
-    get_effective_config()
+    monkeypatch.setattr("EvoScientist.paths.SERVER_PROCESS", False)
+    monkeypatch.delenv("EVOSCIENTIST_LOG_LEVEL", raising=False)
 
+    merged = get_effective_config()
+
+    # The file was read: a key it may set applies.
+    assert merged.log_level == "debug"
     assert sandbox.OPT_IN not in os.environ
     state = sandbox.for_session(project, None, None, dangerous=False).state
     assert state.reason.code is Code.NOT_ENABLED
@@ -586,12 +594,16 @@ def test_the_tmpdir_is_kept_at_exit_while_a_detached_worker_runs(monkeypatch, tm
     assert backend.execute("sleep 41 > /dev/null 2>&1 &").exit_code == 0
     folder = sandbox._tmpdir
 
-    sandbox._remove_tmpdir(folder)
-    assert folder.exists()
-
-    for group in list(sandbox._started_groups):
-        os.killpg(group, signal.SIGKILL)
-    assert _gone(lambda: _children_running("sleep 41"))
+    groups = list(sandbox._started_groups)
+    try:
+        sandbox._remove_tmpdir(folder)
+        assert folder.exists()
+    finally:
+        for group in groups:
+            os.killpg(group, signal.SIGKILL)
+    # The worker left the test's children when its shell exited; until the
+    # system reaps it, its group still counts.
+    assert _gone(lambda: any(sandbox._group_alive(g) for g in groups))
     sandbox._remove_tmpdir(folder)
     assert not folder.exists()
 
@@ -1053,18 +1065,25 @@ def test_only_config_yaml_sets_the_writable_paths(
         dotenv = project / ".env"
         dotenv.write_text(
             f"EVOSCIENTIST_SANDBOX_WRITABLE_PATHS={added}\n"
-            f"SANDBOX_WRITABLE_PATHS={added}\n",
+            f"SANDBOX_WRITABLE_PATHS={added}\n"
+            "EVOSCIENTIST_LOG_LEVEL=debug\n",
             encoding="utf-8",
         )
-        # Undo conftest's stand-in, so the merge really reads this file.
+        # Undo conftest's stand-in, so the merge really reads this file; a
+        # server process would read none.
         monkeypatch.setattr(
             "EvoScientist.config.settings.find_dotenv", lambda *a, **k: str(dotenv)
         )
+        monkeypatch.setattr("EvoScientist.paths.SERVER_PROCESS", False)
+        monkeypatch.delenv("EVOSCIENTIST_LOG_LEVEL", raising=False)
     merged = get_effective_config()
 
     assert (merged.sandbox_writable_paths == "") is not channel.startswith(
         "config.yaml"
     )
+    if channel == ".env":
+        # The file was read: a key it may set applies.
+        assert merged.log_level == "debug"
     scope = sandbox.for_session(project, None, None, dangerous=False).state.scope
 
     assert (resolved(added) in _paths(scope.writable, Role.USER_ADDED)) is (
@@ -1187,10 +1206,15 @@ def test_the_session_asks_the_agents_python_for_its_environment(monkeypatch, tmp
 
 
 def _git(cwd, *args):
+    # The developer's git config (signing, a default branch) stays out; the
+    # global one is in conftest's throwaway home.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG")}
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
     subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
-         "-c", "protocol.file.allow=always", *args],
-        cwd=cwd, check=True, capture_output=True,
+         "-c", "protocol.file.allow=always", "-c", "commit.gpgsign=false",
+         "-c", "init.defaultBranch=main", *args],
+        cwd=cwd, check=True, capture_output=True, env=env,
     )  # fmt: skip
 
 
@@ -1208,6 +1232,10 @@ def test_the_git_folder_is_looked_up_once_per_session(monkeypatch, tmp_path):
 
     # A repository made in the workspace is writable as part of it.
     assert _paths(stand_in.calls[-1][1].writable, Role.GIT) == set()
+    # A session started in a subfolder of it gets its git folder.
+    (work / "sub").mkdir()
+    _backend(work / "sub").execute("true")
+    assert _paths(stand_in.calls[-1][1].writable, Role.GIT) == {resolved(work / ".git")}
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
