@@ -461,7 +461,10 @@ def work(monkeypatch, tmp_path, home):
 def _run(work: Path, body: str, **kwargs):
     # From a file: execute's checks refuse absolute paths in the command.
     (work / "probe.sh").write_text(body)
-    return make_backend(work, **kwargs).execute("sh probe.sh")
+    backend = make_backend(work, **kwargs)
+    # A row that only expects success passes with the sandbox off too.
+    assert backend._sandbox.state.on, backend._sandbox.state.reason
+    return backend.execute("sh probe.sh")
 
 
 _SHM = (
@@ -576,12 +579,14 @@ def test_writes_through_another_processs_proc_are_refused(tmp_path, work):
             "\n".join(
                 f"echo x 2>/dev/null > /proc/{other.pid}/{t} && echo WROTE {t}"
                 for t in targets
-            ),
+            )
+            + "\necho RAN",
         )
     finally:
         other.kill()
         other.wait()
 
+    assert "RAN" in result.output, result.output
     assert "WROTE" not in result.output
     assert sorted(p.name for p in outside.iterdir()) == ["held.txt"]
     assert (outside / "held.txt").read_text() == ""
@@ -603,6 +608,19 @@ def test_commands_see_and_stop_processes_outside(work):
     assert bg.poll_status(job.process_id) == "error"
 
 
+def _running_anywhere(marker: str) -> bool:
+    """Whether a live process anywhere has ``marker`` in its command line: a
+    leaked child is reparented and no longer counts as this test's."""
+    import psutil
+
+    for proc in psutil.process_iter(["cmdline", "status"]):
+        if proc.info["status"] != psutil.STATUS_ZOMBIE and marker in " ".join(
+            proc.info["cmdline"] or ()
+        ):
+            return True
+    return False
+
+
 def test_stop_process_and_the_timeout_stop_the_command_and_its_children(work):
     box = sandbox.for_session(work, None, None, dangerous=False)
     bg.launch("sleep 48 & wait", str(work), sandbox=box)
@@ -611,11 +629,11 @@ def test_stop_process_and_the_timeout_stop_the_command_and_its_children(work):
 
     bg.stop(job.process_id)
 
-    assert gone(lambda: children_running("sleep 48"))
+    assert gone(lambda: _running_anywhere("sleep 48"))
     assert bg.terminal_status(job) == "interrupted"
     result = make_backend(work).execute("sleep 49 & wait", timeout=1)
     assert result.exit_code == 124
-    assert gone(lambda: children_running("sleep 49"))
+    assert gone(lambda: _running_anywhere("sleep 49"))
 
 
 def test_devices_privileges_and_sockets(monkeypatch, tmp_path, work):
