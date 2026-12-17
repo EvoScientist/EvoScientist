@@ -11,6 +11,7 @@ the command.
 
 from __future__ import annotations
 
+import dataclasses
 import glob
 import logging
 import os
@@ -50,6 +51,7 @@ _BASE = (
     "--bind", "/proc", "/proc",
     "--bind-try", "/dev/shm", "/dev/shm",
 )  # fmt: skip
+_SHM = Path("/dev/shm")
 # Both are needed: --unshare-user lets a root without CAP_SYS_ADMIN start
 # bubblewrap, and --cap-drop ALL keeps root from remounting a read-only path.
 _PRIVILEGE = ("--unshare-user", "--cap-drop", "ALL")
@@ -101,7 +103,7 @@ class Bubblewrap:
         link = _replaceable_link(scope)
         if link is not None:
             raise SandboxRefused(f"The command did not run: {link}")
-        _create_missing(scope)
+        scope = _create_missing(scope)
         read, write = os.pipe()
         # The shell runs only once bubblewrap's setup succeeded: it reports
         # its pid, then becomes the command. dash rejects a two-digit fd in a
@@ -197,7 +199,9 @@ def _bind(option: str, entry: Entry) -> list[str]:
 
 
 def _mounts(scope: WriteScope) -> list[Path]:
-    return [e.path for e in (*scope.writable, *scope.reopened, *scope.extra)]
+    """The writable mounts: the scope's, and the base's ``/dev/shm``, so a
+    not-writable path placed there is bound read-only too."""
+    return [_SHM, *(e.path for e in (*scope.writable, *scope.reopened, *scope.extra))]
 
 
 def _inside(path: Path, roots: Iterable[Path]) -> bool:
@@ -280,20 +284,23 @@ def _writable(folder: Path, scope: WriteScope) -> bool:
     """Whether commands may write in ``folder``: the last of the scope's
     mounts over it decides, and the read-only root covers the rest."""
     mounts = arguments([], scope, [])[len(_BASE) : -len(_PRIVILEGE) - 1]
-    writable = False
+    writable = _inside(folder, [_SHM])  # the base binds it writable
     for option, target in zip(mounts[::3], mounts[2::3], strict=True):
         if _inside(folder, [Path(target)]):
             writable = option != "--ro-bind-try"
     return writable
 
 
-def _create_missing(scope: WriteScope) -> None:
+def _create_missing(scope: WriteScope) -> WriteScope:
     """Create the missing writable folders a mount needs before the launch,
-    or leave one out when it cannot be; nothing is removed after.
+    and return the scope without the writable entries still missing; nothing
+    is removed after.
 
     A missing ``sandbox_writable_paths`` entry cannot be told from a file, so
     it is created as a folder too. A missing writable file (``known_hosts``)
-    is not created.
+    is not created. A path still missing is left out: bubblewrap skips a
+    ``--bind-try`` source only when its lookup fails with ``ENOENT``, and one
+    under a file (``ENOTDIR``) would refuse every command.
     """
     for entry in (*scope.writable, *scope.reopened):
         if entry.kind is Kind.DIR and not os.path.lexists(entry.path):
@@ -301,6 +308,13 @@ def _create_missing(scope: WriteScope) -> None:
                 os.makedirs(entry.path, exist_ok=True)
             except OSError as exc:
                 logger.debug(f"Left out {entry.path}: {exc}")
+
+    def present(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:
+        return tuple(e for e in entries if os.path.exists(e.path))
+
+    return dataclasses.replace(
+        scope, writable=present(scope.writable), reopened=present(scope.reopened)
+    )
 
 
 def _read_pid(fd: int, popen: subprocess.Popen) -> int:

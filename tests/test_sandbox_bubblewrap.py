@@ -184,6 +184,20 @@ def test_the_mounts_follow_the_layers(tmp_path, home, case):
 
 
 @POSIX
+def test_a_protected_path_in_dev_shm_is_bound_read_only(tmp_path, home):
+    # The base binds /dev/shm writable; EvoScientist's folder placed there
+    # must still be covered.
+    evo = evo_folders(tmp_path)
+    evo["config_dir"] = Path("/dev/shm/evo-test-config")
+    scope = scope_of(evo, SessionFolders(tmp_path / "ws", None, None))
+
+    args = bw.arguments(["true"], scope, [])
+
+    i = args.index(str(resolved(evo["config_dir"])))
+    assert args[i - 1] == "--ro-bind-try"
+
+
+@POSIX
 def test_the_gpu_nodes_that_exist_are_listed_and_bound(monkeypatch, tmp_path):
     for name in ("nvidia1", "nvidia0", "nvidiactl", "kfd"):
         (tmp_path / name).write_text("")
@@ -491,6 +505,8 @@ _SHM = (
         ("venv", 'touch "$AGENT_ENV_DIR/installed"', True),
         ("conda", 'touch "$AGENT_ENV_DIR/installed"', True),
         ("added", 'touch "$HOME/data/new/x"', True),
+        # An added path under a file cannot be made: left out, the rest runs.
+        ("stale", "touch inside.txt", True),
         (None, 'touch "$HOME/outside.txt"', False),
         (None, "touch /tmp/evo-sandbox-probe-$$", False),
         ("skills", "echo x > skills/probe.txt", False),
@@ -499,7 +515,7 @@ _SHM = (
     ],
 )
 def test_writes_land_only_in_the_scope(
-    monkeypatch, tmp_path, work, setup, body, writes
+    monkeypatch, tmp_path, home, work, setup, body, writes
 ):
     env = tmp_path / "env"
     if setup in ("venv", "conda"):
@@ -517,18 +533,20 @@ def test_writes_land_only_in_the_scope(
         )
     if setup == "skills":
         (work / "skills").mkdir()
-    if setup == "added":
+    if setup in ("added", "stale"):
         from EvoScientist.config.settings import get_config_path
 
+        added = "~/data/new" if setup == "added" else "~/afile/child"
+        (home / "afile").write_text("")
         config = get_config_path()
         config.parent.mkdir(parents=True, exist_ok=True)
-        config.write_text('sandbox_writable_paths: "~/data/new"\n', encoding="utf-8")
+        config.write_text(f'sandbox_writable_paths: "{added}"\n', encoding="utf-8")
     monkeypatch.setenv("AGENT_ENV_DIR", str(env))
 
     try:
         result = _run(work, body, skills_dir=work / "skills")
     finally:
-        if setup == "added":
+        if setup in ("added", "stale"):
             config.unlink()
 
     if writes:
@@ -601,18 +619,33 @@ def test_writes_through_another_processs_proc_are_refused(tmp_path, work):
 
 def test_commands_see_and_stop_processes_outside(work):
     box = sandbox.for_session(work, None, None, dangerous=False)
-    bg.launch("echo $$ > pid.txt; sleep 47", str(work), sandbox=box)
-    (job,) = bg._PROCESSES.values()
-    # The shell's pid, not bubblewrap's.
-    assert int(wait_for(work / "pid.txt")) == job.pid != job.popen.pid
+    job = bg.launch("echo $$ > pid.txt; sleep 47", str(work), sandbox=box)
+    pid = bg.state_record(job)["pid"]
+    # The shell's pid (its $$), not bubblewrap's.
+    assert int(wait_for(work / "pid.txt")) == pid
 
-    result = _run(work, f'ps -e > /dev/null && pgrep -f "sleep 47" && kill {job.pid}')
+    result = _run(work, f'ps -e > /dev/null && pgrep -f "sleep 47" && kill {pid}')
 
     assert result.exit_code == 0, result.output
-    assert str(job.pid) in result.output.split()
-    assert gone(lambda: job.popen.poll() is None)
+    assert str(pid) in result.output.split()
+    assert gone(lambda: bg.poll_status(job) == "running")
     # bubblewrap exits 128 + 15 for its killed shell: no signal to read.
-    assert bg.poll_status(job.process_id) == "error"
+    assert bg.poll_status(job) == "error"
+
+
+def _sleeping(marker: str) -> list:
+    """The ``sleep`` children with ``marker`` in their command line, not the
+    shell or bubblewrap whose command line holds it too."""
+    import psutil
+
+    found = []
+    for child in children_running(marker):
+        try:
+            if child.name() == "sleep":
+                found.append(child)
+        except psutil.Error:
+            pass
+    return found
 
 
 def _running_anywhere(marker: str) -> bool:
@@ -630,14 +663,13 @@ def _running_anywhere(marker: str) -> bool:
 
 def test_stop_process_and_the_timeout_stop_the_command_and_its_children(work):
     box = sandbox.for_session(work, None, None, dangerous=False)
-    bg.launch("sleep 48 & wait", str(work), sandbox=box)
-    (job,) = bg._PROCESSES.values()
-    assert gone(lambda: not children_running("sleep 48"))
+    job = bg.launch("sleep 48 & wait", str(work), sandbox=box)
+    assert gone(lambda: not _sleeping("sleep 48"))
 
-    bg.stop(job.process_id)
+    bg.stop(job)
 
     assert gone(lambda: _running_anywhere("sleep 48"))
-    assert bg.terminal_status(job) == "interrupted"
+    assert bg.poll_status(job) == "interrupted"
     result = make_backend(work).execute("sleep 49 & wait", timeout=1)
     assert result.exit_code == 124
     assert gone(lambda: _running_anywhere("sleep 49"))
