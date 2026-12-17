@@ -398,7 +398,7 @@ def build_scope(
         _protected(home / ".netrc", Kind.FILE, Role.CREDENTIALS),
         _protected(home / ".gitconfig", Kind.FILE, Role.CREDENTIALS),
         # git's other global config, and its credential stores: git writes
-        # the XDG one when it exists, else ~/.git-credentials.
+        # ~/.git-credentials unless only the XDG one exists.
         _protected(Path(xdg_config) / "git" / "config", Kind.FILE, Role.CREDENTIALS),
         _protected(
             Path(xdg_config) / "git" / "credentials", Kind.FILE, Role.CREDENTIALS
