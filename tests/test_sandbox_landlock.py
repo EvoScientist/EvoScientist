@@ -546,7 +546,10 @@ def test_a_command_landlock_does_not_start_is_refused(
         "_script",
         lambda: f"import os, sys\nfd = int(sys.argv[2])\n{script}\n",
     )
-    monkeypatch.setattr(ll, "_REPORT_TIMEOUT", 0.5)
+    # Short only where the deadline is the case: on a busy machine Python's
+    # own start can take longer than that.
+    if "sleep" in script:
+        monkeypatch.setattr(ll, "_REPORT_TIMEOUT", 0.5)
     use_launcher(monkeypatch, ll.Landlock())
     work = tmp_path / "ws"
     work.mkdir()
