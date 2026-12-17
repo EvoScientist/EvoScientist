@@ -34,6 +34,7 @@ from tests.fakes.sandbox import (
     make_backend,
     running_anywhere,
     scope_of,
+    sleeping,
     wait_for,
 )
 
@@ -661,25 +662,10 @@ def test_commands_see_and_stop_processes_outside(work):
     assert bg.poll_status(job) == "error"
 
 
-def _sleeping(marker: str) -> list:
-    """The ``sleep`` children with ``marker`` in their command line, not the
-    shell or bubblewrap whose command line holds it too."""
-    import psutil
-
-    found = []
-    for child in children_running(marker):
-        try:
-            if child.name() == "sleep":
-                found.append(child)
-        except psutil.Error:
-            pass
-    return found
-
-
 def test_stop_process_and_the_timeout_stop_the_command_and_its_children(work):
     box = sandbox.for_session(work, None, None, dangerous=False)
     job = bg.launch("sleep 48 & wait", str(work), sandbox=box)
-    assert gone(lambda: not _sleeping("sleep 48"))
+    assert gone(lambda: not sleeping("sleep 48"))
 
     bg.stop(job)
 

@@ -34,6 +34,7 @@ from tests.fakes.sandbox import (
     make_backend,
     running_anywhere,
     scope_of,
+    sleeping,
     use_launcher,
     wait_for,
 )
@@ -125,7 +126,8 @@ def test_folders_files_and_devices_get_their_rights(
     assert granted[str(work)] == folder
     # Handled but never granted: no device node can be made anywhere.
     assert folder & (ll.MAKE_CHAR | ll.MAKE_BLOCK) == 0
-    assert ll.handled_rights(4) & (ll.MAKE_CHAR | ll.MAKE_BLOCK)
+    devices = ll.MAKE_CHAR | ll.MAKE_BLOCK
+    assert ll.handled_rights(4) & devices == devices
     # Missing writable folders are made first; a file is not.
     assert granted[str(resolved(home / "new" / "data"))] == folder
     assert granted[str(resolved(evo["research_env"]))] == folder
@@ -568,6 +570,20 @@ def test_a_command_landlock_does_not_start_is_refused(
     assert gone(lambda: children_running("time.sleep(43)"))
 
 
+@POSIX
+def test_a_report_already_in_the_pipe_at_the_deadline_is_read():
+    from EvoScientist.sandbox import _linux
+
+    read, write = os.pipe()
+    # The launcher reported and exec'd (end of file) as the deadline passed.
+    os.write(write, b"ok\n")
+    os.close(write)
+    try:
+        assert _linux.read_report(read, 0, "Landlock", line=False) == b"ok\n"
+    finally:
+        os.close(read)
+
+
 # --------------------------------------------------------------------------- #
 # Under real Landlock
 # --------------------------------------------------------------------------- #
@@ -606,6 +622,8 @@ _SHM = (
     "m = s.SharedMemory(create=True, size=8); m.close(); m.unlink()"
 )
 _RENAME = "import os; os.rename('a/f', 'b/f')"
+# The path comes as an argument: a quote in it would break Python source.
+_TRUNCATE = "import os, sys; os.truncate(sys.argv[1], 0)"
 _PTY = "import os, pty; m, s = pty.openpty(); os.write(s, b'x'); os.open(os.ttyname(s), os.O_RDWR)"
 
 
@@ -732,8 +750,10 @@ def test_ways_around_the_rules_are_refused(tmp_path, work):
         "write through a link": "echo x > link",
     }
     if _kernel_abi() >= 3:
-        by_path = f"import os; os.truncate('{outside}/secret.txt', 0)"
-        probes["truncate outside by path"] = f'"{sys.executable}" -c "{by_path}"'
+        target = shlex.quote(f"{outside}/secret.txt")
+        probes["truncate outside by path"] = (
+            f'"{sys.executable}" -c "{_TRUNCATE}" {target}'
+        )
 
     result = _run(
         work,
@@ -763,10 +783,10 @@ def test_on_abi_2_only_truncation_by_path_gets_through(monkeypatch, tmp_path, wo
     monkeypatch.setattr(ll.Landlock, "probe", abi_2)
 
     # truncate(2) by path, without opening the file: what ABI 3 adds.
-    by_path = f"import os; os.truncate('{outside}', 0)"
+    target = shlex.quote(str(outside))
     result = _run(
         work,
-        f'"{sys.executable}" -c "{by_path}" && echo TRUNCATED\n'
+        f'"{sys.executable}" -c "{_TRUNCATE}" {target} && echo TRUNCATED\n'
         f"echo x >> {shlex.quote(str(outside))} 2>/dev/null && echo APPENDED\n",
     )
 
@@ -804,7 +824,9 @@ def test_writes_through_another_processs_proc_are_refused(tmp_path, work):
 def test_commands_see_and_stop_processes_outside(work):
     box = sandbox.for_session(work, None, None, dangerous=False)
     bg.launch(
-        "touch ../outside-bg.txt 2> touch.err; echo $$ > pid.txt; sleep 47",
+        # Markers apart from the bubblewrap suite's: running_anywhere and
+        # pgrep see every process, also another test worker's.
+        "touch ../outside-bg.txt 2> touch.err; echo $$ > pid.txt; sleep 57",
         str(work),
         sandbox=box,
     )
@@ -814,7 +836,7 @@ def test_commands_see_and_stop_processes_outside(work):
     # The write outside was tried, and refused, before the job is stopped.
     assert "Permission denied" in (work / "touch.err").read_text()
 
-    result = _run(work, f'ps -e > /dev/null && pgrep -f "sleep 47" && kill {job.pid}')
+    result = _run(work, f'ps -e > /dev/null && pgrep -f "sleep 57" && kill {job.pid}')
 
     assert result.exit_code == 0, result.output
     assert str(job.pid) in result.output.split()
@@ -825,17 +847,16 @@ def test_commands_see_and_stop_processes_outside(work):
 
 def test_stop_process_and_the_timeout_stop_the_command_and_its_children(work):
     box = sandbox.for_session(work, None, None, dangerous=False)
-    bg.launch("sleep 48 & wait", str(work), sandbox=box)
-    (job,) = bg._PROCESSES.values()
-    assert gone(lambda: not children_running("sleep 48"))
+    job = bg.launch("sleep 58 & wait", str(work), sandbox=box)
+    assert gone(lambda: not sleeping("sleep 58"))
 
-    bg.stop(job.process_id)
+    bg.stop(job)
 
-    assert gone(lambda: running_anywhere("sleep 48"))
-    assert bg.terminal_status(job) == "interrupted"
-    result = make_backend(work).execute("sleep 49 & wait", timeout=1)
+    assert gone(lambda: running_anywhere("sleep 58"))
+    assert bg.poll_status(job) == "interrupted"
+    result = make_backend(work).execute("sleep 59 & wait", timeout=1)
     assert result.exit_code == 124
-    assert gone(lambda: running_anywhere("sleep 49"))
+    assert gone(lambda: running_anywhere("sleep 59"))
 
 
 def test_commands_keep_the_default_signal_handling(work):

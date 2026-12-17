@@ -93,6 +93,21 @@ def children_running(marker: str) -> list:
     return found
 
 
+def sleeping(marker: str) -> list:
+    """The ``sleep`` children with ``marker`` in their command line, not the
+    shell or launcher whose command line holds it too."""
+    import psutil
+
+    found = []
+    for child in children_running(marker):
+        try:
+            if child.name() == "sleep":
+                found.append(child)
+        except psutil.Error:
+            pass
+    return found
+
+
 def running_anywhere(marker: str) -> bool:
     """Whether a live process anywhere has ``marker`` in its command line: a
     leaked child is reparented and no longer counts as this test's."""
