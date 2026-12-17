@@ -327,7 +327,7 @@ def test_run_streaming_ignores_other_scope_cancel():
             "pending_ask_user",
             {"type": "ask_user", "questions": [{"question": "Which dataset?"}]},
             "ask_user_prompt_fn",
-            None,
+            ["stopped"],
         ),
     ],
     ids=["approval", "ask_user"],
@@ -370,5 +370,4 @@ def test_run_streaming_pending_interrupt_short_circuits_on_cancel(
 
     assert result == "Partial answer\n[Stopped.]"
     assert prompted == []
-    if closed_as is not None:  # only a stopped approval is closed here
-        assert closed == closed_as
+    assert closed == closed_as
