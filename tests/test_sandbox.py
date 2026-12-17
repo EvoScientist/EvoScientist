@@ -746,11 +746,15 @@ def test_the_python_evoscientist_runs_on_is_not_writable(
     monkeypatch, tmp_path, evo, layout
 ):
     downloads = tmp_path / "uv" / "python"
-    base = downloads / "cpython-3.12"
-    (base / "lib").mkdir(parents=True)
-    # Outside tmp_path, which lies in macOS's per-user temp folder.
-    apart = "/nonexistent/cpython-3.12"
-    monkeypatch.setattr(sys, "base_prefix", apart if layout == "apart" else str(base))
+    downloads.mkdir(parents=True)
+    # Outside tmp_path unless inside it: tmp_path lies in macOS's per-user
+    # temp folder, which is writable and would hold it.
+    base = (
+        downloads / "cpython-3.12"
+        if layout == "inside"
+        else Path("/nonexistent/cpython-3.12")
+    )
+    monkeypatch.setattr(sys, "base_prefix", str(base))
     # A folder inside it, as conda's pkgs/ is inside conda's base.
     added = base / "lib" if layout == "holds" else downloads
 
