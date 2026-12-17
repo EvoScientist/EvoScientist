@@ -227,7 +227,12 @@ def test_missing_paths_are_made_before_the_launch(tmp_path, home, workspace_is_h
     assert (home / "data" / "new").is_dir()
     # A missing not-writable path has nothing to protect: nothing is made,
     # also when the workspace holds it.
-    for missing in (ws / "skills", home / ".netrc", home / ".ssh", home / ".config"):
+    for missing in (
+        ws / "skills",
+        home / ".netrc",
+        home / ".ssh",
+        home / ".config/git",
+    ):
         assert not missing.exists()
 
 
@@ -489,7 +494,9 @@ def test_writes_land_only_in_the_scope(
     env = tmp_path / "env"
     if setup in ("venv", "conda"):
         (env / "bin").mkdir(parents=True)
-        (env / "bin" / "python").write_text("")
+        # The session asks the interpreter for its sys.prefix.
+        (env / "bin" / "python").write_text(f'#!/bin/sh\necho "{env}"\n')
+        (env / "bin" / "python").chmod(0o755)
         if setup == "venv":
             (env / "pyvenv.cfg").write_text("")
         else:
