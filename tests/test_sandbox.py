@@ -661,6 +661,7 @@ def test_the_three_layers(tmp_path, evo, case):
         resolved(home / ".netrc"): Kind.FILE,
         resolved(home / ".gitconfig"): Kind.FILE,
         resolved(home / ".config" / "git" / "config"): Kind.FILE,
+        resolved(home / ".config" / "git" / "credentials"): Kind.FILE,
         resolved(home / ".git-credentials"): Kind.FILE,
         resolved(home / ".ssh"): Kind.DIR,
     }
@@ -693,9 +694,9 @@ def test_git_follows_xdg_config_home(monkeypatch, tmp_path, evo):
 
     scope = _scope(evo, SessionFolders(tmp_path / "ws", None, None))
 
-    assert resolved(tmp_path / "xdg" / "git" / "config") in _paths(
-        scope.protected, Role.CREDENTIALS
-    )
+    assert {
+        resolved(tmp_path / "xdg" / "git" / name) for name in ("config", "credentials")
+    } <= _paths(scope.protected, Role.CREDENTIALS)
 
 
 @POSIX
@@ -730,17 +731,21 @@ def test_the_python_evoscientist_runs_on_is_not_writable(
     monkeypatch, tmp_path, evo, layout
 ):
     downloads = tmp_path / "uv" / "python"
-    base = (downloads if layout == "inside" else tmp_path / "opt") / "cpython-3.12"
+    base = downloads / "cpython-3.12"
     (base / "lib").mkdir(parents=True)
-    monkeypatch.setattr(sys, "base_prefix", str(base))
+    # Outside tmp_path, which lies in macOS's per-user temp folder.
+    apart = "/nonexistent/cpython-3.12"
+    monkeypatch.setattr(sys, "base_prefix", apart if layout == "apart" else str(base))
+    # A folder inside it, as conda's pkgs/ is inside conda's base.
     added = base / "lib" if layout == "holds" else downloads
 
     scope = _scope(evo, SessionFolders(tmp_path / "ws", None, None), str(added))
 
     assert resolved(added) in _paths(scope.writable, Role.USER_ADDED)
-    # Only where a command could otherwise write it.
+    # Only where a command could otherwise write it, and not for a folder
+    # inside it.
     assert _paths(scope.protected, Role.EVO_PYTHON) == (
-        set() if layout == "apart" else {resolved(base)}
+        {resolved(base)} if layout == "inside" else set()
     )
 
 

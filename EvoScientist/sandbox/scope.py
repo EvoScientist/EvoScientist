@@ -396,8 +396,12 @@ def build_scope(
     protected = [
         _protected(home / ".netrc", Kind.FILE, Role.CREDENTIALS),
         _protected(home / ".gitconfig", Kind.FILE, Role.CREDENTIALS),
-        # git's other global config, and its credential store.
+        # git's other global config, and its credential stores: git writes
+        # the XDG one when it exists, else ~/.git-credentials.
         _protected(Path(xdg_config) / "git" / "config", Kind.FILE, Role.CREDENTIALS),
+        _protected(
+            Path(xdg_config) / "git" / "credentials", Kind.FILE, Role.CREDENTIALS
+        ),
         _protected(home / ".git-credentials", Kind.FILE, Role.CREDENTIALS),
         _protected(home / ".ssh", Kind.DIR, Role.CREDENTIALS),
         _protected(config_dir, Kind.DIR, Role.EVO_CONFIG),
@@ -409,14 +413,11 @@ def build_scope(
     if folders.media_dir is not None:
         protected.append(_protected(folders.media_dir, Kind.DIR, Role.WS_MEDIA))
     # uv's Python downloads stay writable, apart from the one EvoScientist
-    # runs on: removing or reinstalling it breaks EvoScientist.
+    # runs on: removing or reinstalling it breaks EvoScientist. A writable
+    # folder inside it (conda's pkgs/ and envs/ when EvoScientist runs on
+    # conda's base) leaves it writable: protecting it would refuse those.
     evo_python = resolved(sys.base_prefix)
-    if any(
-        e.path == evo_python
-        or e.path in evo_python.parents
-        or evo_python in e.path.parents
-        for e in writable
-    ):
+    if any(e.path == evo_python or e.path in evo_python.parents for e in writable):
         protected.append(_protected(evo_python, Kind.DIR, Role.EVO_PYTHON))
 
     reopened = [
