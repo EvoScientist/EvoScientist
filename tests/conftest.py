@@ -455,6 +455,7 @@ def _fresh_env_origins(monkeypatch):
     from EvoScientist.config import settings
 
     monkeypatch.setattr(settings, "_ENV_ORIGINS", {})
+    monkeypatch.setattr(settings, "_USER_ENV", {})
 
 
 @pytest.fixture(autouse=True)

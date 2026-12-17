@@ -600,7 +600,9 @@ class InboundConsumer:
             return
         try:
             if stopped:
-                await close_stopped_pause(self.graph_gateway, self._target, thread_id)
+                await close_stopped_pause(
+                    self.graph_gateway, self._target, thread_id, reason=reason
+                )
             else:
                 await close_parked_checkpoint(
                     self.graph_gateway, self._target, thread_id, reason=reason
@@ -952,9 +954,10 @@ class InboundConsumer:
                             received_files=received_files,
                         )
                         if answer is None:
-                            # A stop runs nothing more, held approvals included.
+                            # A stop runs nothing more, held approvals included,
+                            # and withdraws the question.
                             answers.clear()
-                            ending = "rejected"
+                            ending = "stopped"
                             stopped = True
                             break
                         answers[interrupt_id] = answer

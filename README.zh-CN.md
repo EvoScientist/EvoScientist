@@ -243,6 +243,7 @@ EvoSci -p "分析 results.csv"                  # 单次运行（长提示可用
 EvoSci --workdir /path/to/project             # 在指定项目目录启动
 EvoSci -m run                                 # 每个会话使用独立隔离的工作区
 EvoSci serve                                  # 无头模式（用于即时通讯渠道）
+EvoSci acp                                    # 供 Zed 等编辑器接入（见 docs/guides/acp.md）
 EvoSci deploy                                 # 独立 LangGraph 后端（程序集成可加 --json）
 EvoSci -p "query" --output-format stream-json # stdout 输出 JSONL 事件流（见 docs/guides/stream-json.md）
 EvoSci -p "query" --rubric @criteria.md       # 按验收清单自动评分修订（见 docs/guides/rubric.md）
@@ -326,6 +327,7 @@ for state in EvoScientist_agent.stream(
 - **[订阅登录](docs/recipes/subscription-oauth.md)** — 无需 API Key，使用 Claude Pro/Max（`ccproxy`）与 ChatGPT Plus/Pro
 - **[目标（`/goal`）](docs/guides/goal.md)** 与 **[验收清单（`--rubric` / `/rubric`）](docs/guides/rubric.md)** — 自动检查的验收标准
 - **[模型重试](docs/guides/model-retry.md)** — 临时故障的重试预算与备用模型链
+- **[编辑器接入（ACP）](docs/guides/acp.md)** — 在 Zed 等支持 agent 的编辑器中使用 EvoScientist
 - **[`stream-json` 协议](docs/guides/stream-json.md)** — 面向 SDK 与脚本的无头 JSONL 集成
 - **[macOS 7×24 小时部署](docs/recipes/deployment-macos-24h.md)** 与 **[文献综述示例](docs/examples/survey-literature/README.md)**
 - **[安全策略](SECURITY.md)** — 信任模型与漏洞报告

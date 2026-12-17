@@ -356,6 +356,7 @@ def _inject_subagent_middleware(
         ErrorNormalizationMiddleware,
         FileDiffMiddleware,
         ModelRefusalDetectionMiddleware,
+        SessionMCPMiddleware,
         SubagentMessageTimestampMiddleware,
         ToolErrorHandlerMiddleware,
         ToolHistoryRepairMiddleware,
@@ -421,6 +422,7 @@ def _inject_subagent_middleware(
             TodoListMiddleware(),
             WindowsFilePathMiddleware(),
             *([FileDiffMiddleware(backend)] if backend is not None else []),
+            SessionMCPMiddleware(),
             ContextOverflowMapperMiddleware(),
             # Inside the retry layer: marks each provider call for the
             # stream decoder.
@@ -1001,6 +1003,7 @@ def _get_default_middleware(
         MessageTimestampMiddleware,
         ModelFallbackMiddleware,
         ModelRefusalDetectionMiddleware,
+        SessionMCPMiddleware,
         SkillPinMiddleware,
         SkillsReloadMiddleware,
         ToolErrorHandlerMiddleware,
@@ -1115,6 +1118,9 @@ def _get_default_middleware(
         WindowsFilePathMiddleware(),
         # Inside the path rewrite, so it reads the path the tool uses.
         *([FileDiffMiddleware(backend)] if backend is not None else []),
+        # Before the tool selector, so an editor's tools count toward its
+        # threshold.
+        SessionMCPMiddleware(),
         *create_tool_selector_middleware(
             model=tool_selector_model,
             events=events,
