@@ -41,3 +41,18 @@ If the base URL is missing, the error names the environment variable (`CUSTOM_OP
 If your endpoint doesn't require authentication, leave the API key unset. EvoScientist passes a placeholder (`not-needed`) with a one-time warning and explicitly **never** falls back to `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, so your real vendor keys never leak to a third-party server.
 
 *(Note: `EvoSci onboard` does not validate keys for custom endpoints—a bad key surfaces on the first model request.)*
+
+### Example: Rapid-MLX on Apple Silicon
+
+[Rapid-MLX](https://github.com/raullenchai/Rapid-MLX) serves MLX models on a Mac through an OpenAI-compatible API, with no key by default:
+
+```bash
+pip install rapid-mlx
+rapid-mlx serve qwen3.5-4b-4bit --port 8000
+
+EvoSci config set provider custom-openai
+EvoSci config set custom_openai_base_url http://localhost:8000/v1
+EvoSci config set model qwen3.5-4b-4bit
+```
+
+The model pickers list what the server reports at `/v1/models`. Pick a model with tool calling, since the agent relies on it.
