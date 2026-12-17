@@ -381,7 +381,8 @@ async def test_a_restarted_http_server_is_connected_again(
                 await asyncio.sleep(0.05)
         after = _text(await _tool("t-1", "web_count").ainvoke({}))
     finally:
-        server.kill()
+        if server.returncode is None:  # not the one already killed above
+            server.kill()
         await server.wait()
 
     (n1, pid1), (n2, pid2) = before.split(), after.split()
