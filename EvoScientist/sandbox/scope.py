@@ -127,14 +127,6 @@ _UV_PYTHON = _Row(
     Role.HOME_FILE,
     under=("XDG_DATA_HOME", "uv/python"),
 )
-# Triton creates its kernel cache before it compiles, so a kernel fails
-# where the folder cannot be written.
-_TRITON = _Row(
-    "TRITON_CACHE_DIR",
-    "~/.triton/cache",
-    Role.CACHE,
-    under=("TRITON_HOME", ".triton/cache"),
-)
 _BUILTINS: dict[str, tuple[_Row, ...]] = {
     "linux": (
         # The inherited TMPDIR, as clusters give each job; /tmp itself is
@@ -154,7 +146,14 @@ _BUILTINS: dict[str, tuple[_Row, ...]] = {
             Role.HOME_FILE,
             under=("XDG_CONFIG_HOME", "matplotlib"),
         ),
-        _TRITON,
+        # Triton (Linux only) creates its kernel cache before it compiles, so
+        # a kernel fails where the folder cannot be written.
+        _Row(
+            "TRITON_CACHE_DIR",
+            "~/.triton/cache",
+            Role.CACHE,
+            under=("TRITON_HOME", ".triton/cache"),
+        ),
         _UV_PYTHON,
     ),
     # pip caches under ~/Library/Caches, while uv, Hugging Face and torch use
@@ -166,7 +165,6 @@ _BUILTINS: dict[str, tuple[_Row, ...]] = {
         _Row("JUPYTER_DATA_DIR", "~/Library/Jupyter", Role.HOME_FILE),
         # matplotlib keeps its config and its cache here on macOS.
         _Row("MPLCONFIGDIR", "~/.matplotlib", Role.HOME_FILE),
-        _TRITON,
         _UV_PYTHON,
     ),
 }
