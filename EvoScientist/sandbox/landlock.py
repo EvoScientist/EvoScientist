@@ -17,17 +17,21 @@ import errno
 import functools
 import logging
 import os
-import select
 import stat
 import subprocess
 import sys
 import threading
-import time
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 
-from .. import uv_tool
-from .bubblewrap import gpu_nodes, make_missing_folders
+from ._linux import (
+    EVO_ROLES,
+    failed_start,
+    gpu_nodes,
+    make_missing_folders,
+    read_report,
+)
 from .launcher import SandboxRefused, Wrapped
 from .scope import Entry, Role, WriteScope, resolved
 from .state import Code, Reason
@@ -60,8 +64,9 @@ DEVICE_FILES = ("/dev/null", "/dev/zero", "/dev/full", "/dev/tty", "/dev/ptmx")
 FILE_RIGHT_FOLDERS = ("/dev/pts", "/proc")
 SHARED_FOLDERS = ("/dev/shm",)
 
-_EVO_ROLES = (Role.EVO_CONFIG, Role.EVO_DATA)
-_EXTRA_REFUSED = (Role.EVO_CONFIG, Role.EVO_DATA, Role.MEMORIES)
+# A workspace that overlaps one of these turns Landlock off; one that holds
+# the memories folder only gets a note, as for skills/ and media/.
+_WORKSPACE_REFUSED = (Role.EVO_CONFIG, Role.EVO_DATA)
 _REPORT_TIMEOUT = 10.0
 _SCRIPT = Path(__file__).with_name("_landlock_exec.py")
 
@@ -113,12 +118,6 @@ class Landlock:
         self._pins_lock = threading.Lock()
 
     def probe(self) -> Reason | None:
-        if uv_tool.docker_image():
-            return Reason(
-                Code.OFFICIAL_IMAGE,
-                "EvoScientist runs in its official Docker image, where the "
-                "container is the boundary, so commands run without a sandbox.",
-            )
         try:
             abi = landlock_abi()
         except OSError as exc:
@@ -245,29 +244,16 @@ def _unavailable(exc: OSError) -> Reason:
 # --------------------------------------------------------------------------- #
 # What one session or command may write
 # --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
 class _Plan:
-    def __init__(
-        self,
-        granted: list[Entry],
-        notes: list[str],
-        pinned: list[Path],
-        covered: list[Entry],
-    ) -> None:
-        self.granted = granted
-        self.notes = notes
-        self.pinned = pinned
-        # Writable entries another grant covers: no rule of their own, but
-        # made when missing like the granted ones.
-        self.covered = covered
+    granted: list[Entry]
+    notes: list[str]
+    # Writable entries another grant covers: no rule of their own, but made
+    # when missing like the granted ones.
+    covered: list[Entry]
 
 
-def _plan(
-    scope: WriteScope,
-    abi: int,
-    *,
-    home: Path | None = None,
-    filesystem: Callable[[Path], int | None] | None = None,
-) -> Reason | _Plan:
+def _plan(scope: WriteScope, abi: int) -> Reason | _Plan:
     """The entries to grant and the notes, or why Landlock cannot run.
 
     Landlock cannot keep a not-writable path inside a granted folder
@@ -277,10 +263,9 @@ def _plan(
     other writable entry that overlaps a not-writable path is left out,
     except the folder that holds the Python EvoScientist runs on (uv's Python
     downloads), which stays granted and is named. Granted folders on 9p are
-    listed for pinning and named.
+    named; ``wrap`` pins them.
     """
-    home = resolved(Path("~")) if home is None else home
-    filesystem = filesystem_type if filesystem is None else filesystem
+    home = resolved(Path("~"))
     work = next((e for e in scope.writable if e.role is Role.WORKSPACE), None)
     notes: list[str] = []
     noted: set[Path] = set()
@@ -306,7 +291,7 @@ def _plan(
                 "EvoScientist from a project folder to get it back.",
             )
         for entry in scope.protected:
-            if entry.role in _EVO_ROLES and _overlap(entry.path, work.path):
+            if entry.role in _WORKSPACE_REFUSED and _overlap(entry.path, work.path):
                 return Reason(
                     Code.WORKSPACE_HOLDS_EVOSCIENTIST,
                     f"The workspace {work.path} overlaps EvoScientist's folder "
@@ -348,8 +333,7 @@ def _plan(
     # 9p makes a new inode on each lookup and a Landlock rule is tied to one,
     # so a grant there holds only while something keeps the folder open: the
     # launcher pins these folders for the life of the process.
-    pinned = [e.path for e in granted if filesystem(e.path) == V9FS_MAGIC]
-    for path in pinned:
+    for path in [e.path for e in granted if filesystem_type(e.path) == V9FS_MAGIC]:
         notes.append(
             f"{path} is on a 9p filesystem (a Windows drive under WSL2): "
             "Landlock's grant there holds only while EvoScientist keeps the "
@@ -381,7 +365,7 @@ def _plan(
             "to commands: writes through /proc/sys and loading kernel modules "
             "are not refused. Run EvoScientist as a regular user to close this."
         )
-    return _Plan(granted, notes, pinned, covered)
+    return _Plan(granted, notes, covered)
 
 
 def _is_root() -> bool:
@@ -402,7 +386,7 @@ def _refuse_extra(scope: WriteScope) -> None:
         if any(_within(entry.path, r.path) for r in scope.reopened):
             continue
         for p in scope.protected:
-            if p.role in _EXTRA_REFUSED and _overlap(entry.path, p.path):
+            if p.role in EVO_ROLES and _overlap(entry.path, p.path):
                 raise SandboxRefused(
                     f"The command did not run: {entry.path} in "
                     f"extra_write_paths overlaps EvoScientist's folder {p.path}, "
@@ -462,46 +446,17 @@ def _script() -> str:
 def _read_report(fd: int, popen: subprocess.Popen) -> int:
     """``popen.pid`` once the launcher reported ``ok`` and the exec closed
     the pipe, else :class:`SandboxRefused` with the launcher's reason."""
-    deadline = time.monotonic() + _REPORT_TIMEOUT
-    poller = select.poll()
-    poller.register(fd, select.POLLIN)
-    data = b""
-    while True:
-        left = deadline - time.monotonic()
-        if left <= 0:
-            raise SandboxRefused(
-                f"The command did not run: Landlock did not start it within "
-                f"{_REPORT_TIMEOUT:g} s."
-            )
-        if not poller.poll(left * 1000):
-            continue
-        chunk = os.read(fd, 4096)
-        if not chunk:
-            break
-        data += chunk
+    data = read_report(fd, _REPORT_TIMEOUT, "Landlock", line=False)
     text = data.decode("utf-8", errors="replace")
     if text == "ok\n":
         return popen.pid
     if text.startswith("ok\n"):
-        raise SandboxRefused(
-            f"The command did not run: Landlock applied, but the shell could "
-            f"not be started ({text[3:]})."
+        failure = f"Landlock applied, but the shell could not be started ({text[3:]})"
+    elif text:
+        failure = f"Landlock could not be applied ({text})"
+    else:
+        raise failed_start(
+            popen, "Landlock", "the Landlock launcher ended before applying its rules"
         )
-    if text:
-        raise SandboxRefused(
-            f"The command did not run: Landlock could not be applied ({text})."
-        )
-    try:
-        code = popen.wait(timeout=1)
-    except subprocess.TimeoutExpired:
-        code = None
-    if code is not None and code < 0:
-        raise SandboxRefused(
-            f"The command did not run: it was stopped (signal {-code}) before "
-            "Landlock started it."
-        )
-    exit_code = "" if code is None else f" (exit {code})"
-    raise SandboxRefused(
-        f"The command did not run: the Landlock launcher ended before applying "
-        f"its rules{exit_code}."
-    )
+    logger.warning(failure)
+    raise SandboxRefused(f"The command did not run: {failure}.")

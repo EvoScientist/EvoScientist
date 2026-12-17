@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from .. import uv_tool
 from .scope import WriteScope
 from .state import Code, Reason
 
@@ -113,12 +114,19 @@ def pick() -> tuple[Launcher | None, Reason | None]:
     run and how to fix that; that commands then run unconfined is said once
     here, since a launcher tried later may still run them.
     """
+    factories = LAUNCHERS.get(sys.platform, [])
+    if factories and uv_tool.docker_image():
+        return None, Reason(
+            Code.OFFICIAL_IMAGE,
+            "EvoScientist runs in its official Docker image, where the "
+            "container is the boundary, so commands run without a sandbox.",
+        )
     reason = Reason(
         Code.NO_LAUNCHER,
         f"No sandbox launcher exists for this platform ({sys.platform}) yet.",
     )
     skipped: list[Reason] = []
-    for factory in LAUNCHERS.get(sys.platform, []):
+    for factory in factories:
         launcher = factory()
         refused = launcher.probe()
         if refused is None:
@@ -126,8 +134,7 @@ def pick() -> tuple[Launcher | None, Reason | None]:
             return launcher, None
         skipped.append(refused)
     if skipped:
-        texts = list(dict.fromkeys(r.text for r in skipped))
-        if skipped[-1].code is not Code.OFFICIAL_IMAGE:
-            texts.append("Commands run without the sandbox.")
+        texts = [*dict.fromkeys(r.text for r in skipped)]
+        texts.append("Commands run without the sandbox.")
         reason = Reason(skipped[-1].code, " ".join(texts))
     return None, reason

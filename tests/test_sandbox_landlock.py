@@ -486,14 +486,7 @@ def test_after_bubblewrap_the_state_names_both_launchers(
     if machine == "the official image":
         (prefix / uv_tool.DOCKER_MARKER).write_text("")
     monkeypatch.setattr(sys, "prefix", str(prefix))
-    official_text = (
-        ll.Landlock().probe().text if machine == "the official image" else ""
-    )
-    first = (
-        Reason(Code.OFFICIAL_IMAGE, official_text)
-        if official_text
-        else Reason(Code.BWRAP_MISSING, "bubblewrap is not installed.")
-    )
+    first = Reason(Code.BWRAP_MISSING, "bubblewrap is not installed.")
     monkeypatch.setenv(sandbox.OPT_IN, "1")
     monkeypatch.setattr(
         launcher_mod,
@@ -509,11 +502,10 @@ def test_after_bubblewrap_the_state_names_both_launchers(
         assert state.launcher == "landlock"
         assert "bubblewrap cannot start here (bwrap_missing)" in state.notes[0]
     elif machine == "the official image":
-        # Both launchers give the same reason: once.
-        assert (state.reason.code, state.reason.text) == (
-            Code.OFFICIAL_IMAGE,
-            official_text,
-        )
+        # Decided once, before either launcher is tried.
+        assert state.reason.code is Code.OFFICIAL_IMAGE
+        assert state.reason.text.count("official Docker image") == 1
+        assert "bubblewrap" not in state.reason.text
     else:
         assert state.reason.code is Code.LANDLOCK_UNAVAILABLE
         assert state.reason.text.startswith("bubblewrap is not installed. Landlock")

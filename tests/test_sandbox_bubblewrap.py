@@ -20,6 +20,7 @@ import pytest
 
 from EvoScientist import agent_shell, sandbox, uv_tool
 from EvoScientist import background as bg
+from EvoScientist.sandbox import _linux as linux
 from EvoScientist.sandbox import bubblewrap as bw
 from EvoScientist.sandbox import launcher as launcher_mod
 from EvoScientist.sandbox.scope import SessionFolders, resolved
@@ -210,9 +211,11 @@ def test_the_gpu_nodes_that_exist_are_listed_and_bound(monkeypatch, tmp_path):
         (tmp_path / name).write_text("")
     (tmp_path / "nvidia-caps").mkdir()
     monkeypatch.setattr(
-        bw, "GPU_NODES", (str(tmp_path / "nvidia*"), str(tmp_path / "kfd"), "/no/dxg")
+        linux,
+        "GPU_NODES",
+        (str(tmp_path / "nvidia*"), str(tmp_path / "kfd"), "/no/dxg"),
     )
-    nodes = bw.gpu_nodes()
+    nodes = linux.gpu_nodes()
     wrapped = bw.Bubblewrap().wrap(["true"], sandbox.WriteScope((), (), ()), tmp_path)
     wrapped.release()
     os.close(wrapped.pass_fds[0])
@@ -715,7 +718,7 @@ def test_devices_privileges_and_sockets(monkeypatch, tmp_path, work):
     server = socket.socket(socket.AF_UNIX)
     server.bind("s.sock")
     server.listen(1)
-    nodes = " ".join(bw.gpu_nodes())
+    nodes = " ".join(linux.gpu_nodes())
     connect = (
         "import socket; s = socket.socket(socket.AF_UNIX); "
         "s.connect('../outside/s.sock'); print('CONNECTED')"
