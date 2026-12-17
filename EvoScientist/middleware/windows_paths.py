@@ -93,9 +93,11 @@ def _parallel_mutation_error(request: ToolCallRequest) -> ToolMessage | None:
         (m for m in reversed(state.get("messages") or []) if isinstance(m, AIMessage)),
         None,
     )
+    edited = state.get("hitl_edited_tool_calls") or {}
     for earlier in reply.tool_calls if reply else []:
         if earlier["id"] == call["id"]:
             return None
+        earlier = edited.get(earlier["id"]) or earlier
         if earlier["name"] in _MUTATIONS and _mutation_path(earlier) == path:
             return ToolMessage(
                 "Error: parallel file mutations to the same path are not allowed.",
