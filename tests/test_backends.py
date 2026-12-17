@@ -2015,6 +2015,96 @@ class TestSandboxCommandChecks:
             f"cat {ws}/skills/my\\ x.md", ws, skills_dir=skills
         ) == (f"cat {expected}/skills/my\\ x.md", None)
 
+    @pytest.mark.parametrize(
+        ("command", "in_cmd", "in_bash"),
+        [
+            ("rd /s /q skills", "rd /s /q skills", "rd ./s ./q skills"),
+            ("@RD /S/Q out", "@RD /S/Q out", "@RD ./S/Q out"),
+            (
+                'if "%x%"=="1" rd /s /q b',
+                'if "%x%"=="1" rd /s /q b',
+                'if "%x%"=="1" rd ./s ./q b',
+            ),
+            # Words the tokenizer joins, and a redirection before the switches.
+            (
+                r"if exist b\ rmdir /s /q b",
+                r"if exist b\ rmdir /s /q b",
+                r"if exist b\ rmdir ./s ./q b",
+            ),
+            (
+                r'if exist "b\" (rd "b\" /s /q)',
+                r'if exist "b\" (rd "b\" /s /q)',
+                r'if exist "b\" (rd "b\" ./s ./q)',
+            ),
+            ("rd/s /q b", "rd/s /q b", "rd/s ./q b"),
+            ("rd 2>nul /s /q b", "rd 2>nul /s /q b", "rd 2>nul ./s ./q b"),
+            # A redirection's file name is a path, and `>&2` doesn't end the command.
+            ("rd 2>nul /s b > /x", "rd 2>nul /s b > ./x", "rd 2>nul ./s b > ./x"),
+            ("rd /s b >&2 /q", "rd /s b >&2 /q", "rd ./s b >&2 ./q"),
+            # The next line is another command.
+            ("rd /s b\ntype /x", "rd /s b\ntype ./x", "rd ./s b\ntype ./x"),
+            # `cmd /c` runs its payload as a command of its own, and cmd.exe
+            # reads `&>` as `&` and `>`.
+            ("cmd /c rd /s b", "cmd /c rd /s b", "cmd ./c rd ./s b"),
+            ("xcopy /c /e a b", "xcopy /c /e a b", "xcopy ./c ./e a b"),
+            (
+                r"if exist b\ cmd /k python g.py /x",
+                r"if exist b\ cmd /k python g.py ./x",
+                r"if exist b\ cmd ./k python g.py ./x",
+            ),
+            (
+                "cmd /c python g.py /x",
+                "cmd /c python g.py ./x",
+                "cmd ./c python g.py ./x",
+            ),
+            (
+                "cmd /d/c python g.py /x",
+                "cmd /d/c python g.py ./x",
+                "cmd ./d/c python g.py ./x",
+            ),
+            (
+                "dir /b &>nul python g.py /x",
+                "dir /b &>nul python g.py ./x",
+                "dir ./b &>nul python g.py ./x",
+            ),
+            ("erase /q /a-r b", "erase /q /a-r b", "erase ./q ./a-r b"),
+            ("dir /a:d /o:-d /?", "dir /a:d /o:-d /?", "dir ./a:d ./o:-d ./?"),
+            ("dir /a:rd /ahs /o-d", "dir /a:rd /ahs /o-d", "dir ./a:rd ./ahs ./o-d"),
+            ("cd x && rd /s y", "cd x && rd /s y", "cd x && rd C:/W/s y"),
+            (
+                "dir /b /tmp/a /data/raw",
+                "dir /b ./tmp/a ./data/raw",
+                "dir ./b ./tmp/a ./data/raw",
+            ),
+            # Words of other commands still map under cmd.exe: a later command,
+            # a plain argument named like a command, a POSIX shell's script.
+            ("cat /x && del /q y", "cat ./x && del /q y", "cat ./x && del ./q y"),
+            (
+                "del /q y && cat a/del delta /x",
+                "del /q y && cat a/del delta ./x",
+                "del ./q y && cat a/del delta ./x",
+            ),
+            ("python x.py dir /x", "python x.py dir ./x", "python x.py dir ./x"),
+            ('sh -c "rd /s x"', 'sh -c "rd ./s x"', 'sh -c "rd ./s x"'),
+        ],
+    )
+    @pytest.mark.parametrize("bash", [False, True])
+    def test_cmd_switches_are_not_mapped_as_paths(
+        self, monkeypatch, tmp_path, bash, command, in_cmd, in_bash
+    ):
+        # As `./s`, cmd.exe reads `.` plus `/s`: `rd ./s ./q y` empties the
+        # folder, and after a cd `rd C:\W/s` the workspace (#836).
+        from EvoScientist import agent_shell
+
+        monkeypatch.setattr(backends, "_is_windows", lambda: True)
+        monkeypatch.setattr(
+            agent_shell, "agent_bash", lambda: object() if bash else None
+        )
+        # Mapping `/tmp` creates <cwd>/tmp, so that case runs in tmp_path.
+        cwd = str(tmp_path) if "/tmp" in command else r"C:\W"
+        expected = in_bash if bash else in_cmd
+        assert prepare_sandbox_command(command, cwd) == (expected, None)
+
     def test_protected_folders_inside_the_workspace_keep_their_host_path(
         self, tmp_workspace
     ):
