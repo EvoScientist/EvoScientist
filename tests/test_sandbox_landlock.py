@@ -639,7 +639,9 @@ def test_writes_land_only_in_the_scope(
     env = tmp_path / "env"
     if setup in ("venv", "conda"):
         (env / "bin").mkdir(parents=True)
-        (env / "bin" / "python").write_text("")
+        # The session asks the interpreter for its sys.prefix.
+        (env / "bin" / "python").write_text(f'#!/bin/sh\necho "{env}"\n')
+        (env / "bin" / "python").chmod(0o755)
         if setup == "venv":
             (env / "pyvenv.cfg").write_text("")
         else:
