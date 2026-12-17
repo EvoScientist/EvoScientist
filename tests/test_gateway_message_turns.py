@@ -4721,11 +4721,29 @@ async def test_subagent_call_whose_result_did_not_stream_gets_it_at_the_runs_end
     ],
 )
 @pytest.mark.parametrize("ending", ["completed", "failed"])
+@pytest.mark.parametrize(
+    "after",
+    [
+        pytest.param([], id="last"),
+        pytest.param(
+            [
+                {
+                    "type": "human",
+                    "content": "Revise the answer.",
+                    "id": "human-2",
+                    "additional_kwargs": {"lc_source": "rubric_grader"},
+                }
+            ],
+            id="before-rubric-revision",
+        ),
+    ],
+)
 async def test_call_whose_result_did_not_stream_gets_it_at_the_runs_end(
-    started, ending
+    started, ending, after
 ):
     """A result a middleware wrote is only in the run's checkpoint; it is
-    sent also when the run then fails."""
+    sent also when the run then fails, and when a message the harness adds
+    mid-run (a rubric revision) comes after it."""
     call = {
         "type": "ai",
         "content": "",
@@ -4763,7 +4781,9 @@ async def test_call_whose_result_did_not_stream_gets_it_at_the_runs_end(
         "status": "error",
         "id": "tool-1",
     }
-    threads.run_states[(THREAD_ID, "run-1")] = {"values": {"messages": [call, result]}}
+    threads.run_states[(THREAD_ID, "run-1")] = {
+        "values": {"messages": [call, result, *after]}
+    }
     events: list[dict] = []
 
     async def collect() -> None:
