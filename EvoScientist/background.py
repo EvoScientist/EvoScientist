@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 _BG_DIRNAME = ".bg_processes"
 _KILL_GRACE_SECONDS = 2.0
+_REFUSAL_TAIL_BYTES = 4096
 
 
 @dataclass
@@ -242,8 +243,10 @@ def _refusal_with_log(exc: Exception, log_file, log_path: Path) -> Exception:
     """A refused launch's error with the last line its launcher wrote to the
     job's log (bubblewrap's cause), and the log removed: no job points to it."""
     try:
-        log_file.seek(0)
-        lines = log_file.read().splitlines()
+        # The tail only: a command may have filled the log before the refusal.
+        log_file.seek(0, os.SEEK_END)
+        log_file.seek(max(0, log_file.tell() - _REFUSAL_TAIL_BYTES))
+        lines = log_file.read().decode("utf-8", "replace").splitlines()
     except (OSError, ValueError):
         lines = []
     log_file.close()
@@ -301,7 +304,7 @@ def launch(
 
     # Readable too: a refused launch reads its launcher's last line back
     # through this handle, not the name, which a command could have replaced.
-    log_file = open(log_path, "w+", errors="replace")
+    log_file = open(log_path, "w+b")
     # Inside the try, after the log opens: a failure at any step closes the log
     # and leaves no script file behind.
     launch: agent_shell.ShellLaunch | None = None
