@@ -1439,6 +1439,16 @@ class TestParseMcpEditArgs:
 # ---- _load_tools progress callback ----
 
 
+@pytest.fixture
+def mcp_client_imported():
+    """Import the MCP client before a test starts a short wall clock.
+
+    ``_load_tools`` imports ``langchain.mcp`` on its first call, which takes
+    seconds on a cold disk.
+    """
+    mcp_client._quiet_import_langchain_mcp()
+
+
 class TestLoadToolsProgressCallback:
     """Verify per-server ``on_progress`` events fire in the expected order."""
 
@@ -1670,6 +1680,7 @@ class TestLoadToolsProgressCallback:
         assert inflight["peak"] <= 3
         assert inflight["peak"] > 1  # sanity: we *are* parallelizing
 
+    @pytest.mark.usefixtures("mcp_client_imported")
     async def test_slow_server_is_skipped_after_timeout(self, monkeypatch):
         """A server that never answers is cancelled, reported as an error and
         left out, and the other servers still load."""
@@ -1846,6 +1857,7 @@ class TestLoadToolsProgressCallback:
         ), warnings
 
 
+@pytest.mark.usefixtures("mcp_client_imported")
 class TestNetworkDiscoveryDeadline:
     @pytest.mark.parametrize("transport", ["http", "streamable_http", "sse"])
     async def test_cli_skips_hung_network_server_and_loads_healthy_tools(
