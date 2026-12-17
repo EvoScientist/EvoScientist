@@ -1423,7 +1423,6 @@ class LangGraphServerGateway:
                 ):
                     raise TimeoutError
         except TimeoutError:
-            # A run past the runtime's cancel window keeps going.
             logger.warning(
                 "Stopping thread %s took more than %g s; its runs may still be "
                 "going, and its pause, if any, is closed by the next message "
