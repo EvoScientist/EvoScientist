@@ -96,7 +96,10 @@ def test_the_mounts_follow_the_layers(tmp_path, home, case):
         folders = SessionFolders(ws, ws / "skills", ws / "media")
     extra = {"extra home": [home], "extra in config": [evo["config_dir"] / "sub"]}
     extra = [str(p) for p in extra.get(case, [])]
-    scope = scope_of(evo, folders, extra=extra)
+    if case == "workspace":
+        scope = scope_of(evo, folders, "~/config/added", git_dir=ws / ".git")
+    else:
+        scope = scope_of(evo, folders, extra=extra)
 
     args = bw.arguments(["/bin/sh", "-c", "true"], scope, ["/dev/nvidia0"])
 
@@ -149,6 +152,11 @@ def test_the_mounts_follow_the_layers(tmp_path, home, case):
         assert options(home / ".netrc") == []
         assert options(home / ".ssh") == ["--ro-bind-try"]
         assert options(evo["data_dir"]) == ["--ro-bind-try"]
+        # A writable entry inside another needs no mount of its own.
+        assert options(ws / ".git") == []
+        # A not-writable folder that holds a writable entry covers it.
+        config, added = evo["config_dir"], evo["config_dir"] / "added"
+        assert at("--ro-bind-try", config) > at("--bind-try", added)
     elif case == "run folder":
         assert options(ws / "skills") == []
     elif case == "home":
@@ -175,18 +183,26 @@ def test_the_mounts_follow_the_layers(tmp_path, home, case):
         ]
 
 
-def test_the_gpu_nodes_that_exist_are_listed(monkeypatch, tmp_path):
+@POSIX
+def test_the_gpu_nodes_that_exist_are_listed_and_bound(monkeypatch, tmp_path):
     for name in ("nvidia1", "nvidia0", "nvidiactl", "kfd"):
         (tmp_path / name).write_text("")
     (tmp_path / "nvidia-caps").mkdir()
     monkeypatch.setattr(
         bw, "GPU_NODES", (str(tmp_path / "nvidia*"), str(tmp_path / "kfd"), "/no/dxg")
     )
+    nodes = bw.gpu_nodes()
+    wrapped = bw.Bubblewrap().wrap(["true"], sandbox.WriteScope((), (), ()), tmp_path)
+    wrapped.release()
+    os.close(wrapped.pass_fds[0])
 
-    assert set(bw.gpu_nodes()) == {
+    assert set(nodes) == {
         str(tmp_path / n)
         for n in ("nvidia0", "nvidia1", "nvidiactl", "nvidia-caps", "kfd")
     }
+    for node in nodes:
+        i = wrapped.argv.index(node)
+        assert wrapped.argv[i - 1 : i + 2] == ["--dev-bind-try", node, node]
 
 
 # --------------------------------------------------------------------------- #
@@ -246,15 +262,20 @@ def test_a_writable_folder_that_cannot_be_made_is_left_out(tmp_path, home):
         ("a linked .config in front of git/config", ".config"),
         ("a linked .gitconfig outside the workspace", None),
         ("a home folder that is itself a link", None),
+        # The data folder is not writable, so neither is the link in it; the
+        # research environment inside it is writable again.
+        ("a linked memories folder in the data folder", None),
+        ("a linked memories folder in the research environment", "memories"),
     ],
 )
-def test_a_replaceable_link_to_a_protected_path_refuses_the_command(
+def test_a_replaceable_link_to_a_protected_path_turns_the_sandbox_off(
     monkeypatch, tmp_path, home, layout, refused
 ):
     dotfiles = tmp_path / "dotfiles"
     (dotfiles / "config" / "git").mkdir(parents=True)
     (dotfiles / "gitconfig").write_text("")
     ws = home
+    evo = evo_folders(tmp_path)
     if layout.startswith("a linked .gitconfig"):
         (home / ".gitconfig").symlink_to(dotfiles / "gitconfig")
         if "outside" in layout:
@@ -262,20 +283,29 @@ def test_a_replaceable_link_to_a_protected_path_refuses_the_command(
             ws.mkdir()
     elif layout.startswith("a linked .config"):
         (home / ".config").symlink_to(dotfiles / "config")
+    elif layout.startswith("a linked memories"):
+        evo = evo_folders(home)
+        holder = evo["research_env"] if "research" in layout else evo["data_dir"]
+        holder.mkdir(parents=True)
+        evo["memories_dir"] = holder / "memories"
+        evo["memories_dir"].symlink_to(dotfiles)
     else:
         link = tmp_path / "home-link"
         link.symlink_to(home)
         monkeypatch.setenv("HOME", str(link))
         ws = link
-    scope = scope_of(evo_folders(tmp_path), SessionFolders(ws, None, None))
+    scope = scope_of(evo, SessionFolders(ws, None, None))
+
+    checked = bw.Bubblewrap().check(scope)
 
     if refused:
+        assert checked.code is Code.PROTECTED_LINK
+        assert refused in checked.text
+        # Each command checks again: a link made later is refused.
         with pytest.raises(sandbox.SandboxRefused, match=refused):
             bw.Bubblewrap().wrap(["true"], scope, ws)
     else:
-        wrapped = bw.Bubblewrap().wrap(["true"], scope, ws)
-        wrapped.release()
-        os.close(wrapped.pass_fds[0])
+        assert checked == ()
 
 
 # --------------------------------------------------------------------------- #

@@ -29,7 +29,12 @@ logger = logging.getLogger(__name__)
 
 # The system's own copies only: a bwrap in a writable folder could be replaced
 # by a command, and Ubuntu's AppArmor profile names /usr/bin/bwrap.
-BWRAP_PATHS = ("/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap")
+BWRAP_PATHS = (
+    "/usr/bin/bwrap",
+    "/bin/bwrap",
+    "/usr/local/bin/bwrap",
+    "/run/current-system/sw/bin/bwrap",  # NixOS
+)
 CONTAINER_MARKERS = ("/.dockerenv", "/run/.containerenv")
 APPARMOR_SYSCTL = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
 # NVIDIA (with /dev/nvidia-caps/), AMD's ROCm and WSL2's GPU nodes. A missing
@@ -82,12 +87,20 @@ class Bubblewrap:
             return None
         return _failure_reason(failure)
 
-    def check(self, scope: WriteScope) -> tuple[str, ...]:
-        return ()
+    def check(self, scope: WriteScope) -> Reason | tuple[str, ...]:
+        link = _replaceable_link(scope)
+        if link is None:
+            return ()
+        return Reason(
+            Code.PROTECTED_LINK,
+            f"Commands run without the sandbox: {link} Then restart EvoScientist.",
+        )
 
     def wrap(self, argv: list[str], scope: WriteScope, cwd: Path) -> Wrapped:
-        mounts = _mounts(scope)
-        _refuse_replaceable_links(scope.protected, mounts)
+        # A link made after the session's check.
+        link = _replaceable_link(scope)
+        if link is not None:
+            raise SandboxRefused(f"The command did not run: {link}")
         _create_missing(scope)
         read, write = os.pipe()
         # The shell runs only once bubblewrap's setup succeeded: it reports
@@ -135,8 +148,12 @@ def arguments(
     args = list(_BASE)
     for device in devices:
         args += ["--dev-bind-try", device, device]
+    writable = {e.path for e in scope.writable}
     for entry in scope.writable:
-        args += _bind("--bind-try", entry)
+        # One inside another is writable already; a mount of its own would
+        # refuse removing or renaming it (EBUSY).
+        if writable.isdisjoint(entry.path.parents):
+            args += _bind("--bind-try", entry)
     args += _protect(scope.protected, mounts)
     for entry in scope.reopened:
         args += _bind("--bind-try", entry)
@@ -237,24 +254,37 @@ def _failure_reason(failure: str) -> Reason:
     )
 
 
-def _refuse_replaceable_links(protected: Sequence[Entry], mounts: list[Path]) -> None:
-    """Refuse when a link on the way to a not-writable path lies in a
-    writable folder: bubblewrap cannot mount on a link, so a command could
-    replace it and the path would lead to a file of its own."""
-    for entry in protected:
+def _replaceable_link(scope: WriteScope) -> str | None:
+    """Why and how to fix it, when a link on the way to a not-writable path
+    lies in a folder commands may write: bubblewrap cannot mount on a link,
+    so a command could replace it and the path would lead to a file of its
+    own."""
+    for entry in scope.protected:
         if entry.link is None:
             continue
         parts = entry.link.parts
         for i in range(2, len(parts) + 1):
             part = Path(*parts[:i])
-            if os.path.islink(part) and _inside(resolved(part.parent), mounts):
-                raise SandboxRefused(
-                    f"The command did not run: {part} is a link in a folder "
-                    f"commands may write, so a command could replace it and "
-                    f"change {entry.link}, which must stay read-only. Replace "
-                    f"the link with what it points to ({resolved(part)}), or "
-                    "work in a folder that does not hold it."
+            if os.path.islink(part) and _writable(resolved(part.parent), scope):
+                return (
+                    f"{part} is a link in a folder commands may write, so a "
+                    f"command could replace it and change {entry.link}, which "
+                    "must stay read-only. Replace the link with what it points "
+                    f"to ({resolved(part)}), or work in a folder that does not "
+                    "hold it."
                 )
+    return None
+
+
+def _writable(folder: Path, scope: WriteScope) -> bool:
+    """Whether commands may write in ``folder``: the last of the scope's
+    mounts over it decides, and the read-only root covers the rest."""
+    mounts = arguments([], scope, [])[len(_BASE) : -len(_PRIVILEGE) - 1]
+    writable = False
+    for option, target in zip(mounts[::3], mounts[2::3], strict=True):
+        if _inside(folder, [Path(target)]):
+            writable = option != "--ro-bind-try"
+    return writable
 
 
 def _create_missing(scope: WriteScope) -> None:
