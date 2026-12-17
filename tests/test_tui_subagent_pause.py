@@ -1155,3 +1155,20 @@ async def test_a_stop_during_the_decline_wait_cuts_the_sibling_only_before_the_c
     )
     assert len(turn.gateway.cancelled) == stops_the_thread
     assert turn.tools["sub-2"][0] == ("interrupted" if stops_the_thread else "running")
+
+
+async def test_a_sub_agent_call_whose_result_comes_after_its_end_shows_it(
+    monkeypatch, workspace
+):
+    """A call cut short without reporting its end gets its stored result at
+    the end of the run, after the sub-agent's box has closed."""
+    no_config_rule(monkeypatch)
+    failed = {**_result(1), "content": "The connection was lost", "success": False}
+    rows, still_open, _calls = await _turn(
+        monkeypatch,
+        workspace,
+        [[*_sub_agent(1), _end(1), _task_result(1), failed, DONE]],
+        parked_agent(name="task"),
+    )
+    assert rows["sub-1"] == ("error", "\u2717 The connection was lost", False)
+    assert still_open == []
