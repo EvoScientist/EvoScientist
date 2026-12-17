@@ -527,13 +527,16 @@ async def test_turn_starts_its_run_once_the_newest_runs_end_is_replayed(
     assert stream.lost_live_events is False
 
 
-@pytest.mark.parametrize("newest", ["running", "lookup-fails", "not-replayed"], ids=str)
+@pytest.mark.parametrize(
+    "newest", ["running", "timeout", "lookup-fails", "not-replayed"], ids=str
+)
 async def test_turn_without_a_replayed_newest_run_end_waits_for_the_quiet_window(
     newest, monkeypatch
 ):
-    """No usable end: the newest run is still running, the lookup fails, or
-    the server has no stored stream of it (a restart). The quiet window ends
-    the skip, never the settle."""
+    """No usable end: the newest run is still running, ended with a status
+    the replay sends no end for (timeout), the lookup fails, or the server
+    has no stored stream of it (a restart). The quiet window ends the skip,
+    never the settle."""
     monkeypatch.setattr(server_mod, "_REPLAY_SETTLE_SECONDS", 60.0)
     stream = FakeLangGraphThreadStream(
         THREAD_ID,
@@ -548,7 +551,9 @@ async def test_turn_without_a_replayed_newest_run_end_waits_for_the_quiet_window
     stream.run.earlier_runs = [
         _finished_run("run-5")
         if newest == "not-replayed"
-        else _finished_run("run-0", "running" if newest == "running" else "success")
+        else _finished_run(
+            "run-0", newest if newest in ("running", "timeout") else "success"
+        )
     ]
     gateway, _ = _gateway(stream, values=_EARLIER_STATE)
     if newest == "lookup-fails":

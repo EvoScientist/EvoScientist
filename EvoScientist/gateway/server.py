@@ -1477,9 +1477,10 @@ class LangGraphServerGateway:
         return await self._find_run_for_request(thread_id, request_id)
 
     async def _newest_finished_run_id(self, thread_id: str) -> str | None:
-        """The id of the thread's newest run if it has finished, else None.
+        """The id of the thread's newest run if its replay ends, else None.
 
-        A run still pending or running is not at its end yet in a replay.
+        The replay sends a run's end only for success, error and interrupted:
+        langgraph-api reports any other status, a timeout too, as running.
         """
         try:
             runs = await self.thread_store.client.runs.list(
@@ -1493,7 +1494,7 @@ class LangGraphServerGateway:
                 exc_info=True,
             )
             return None
-        if not runs or runs[0].get("status") in _ACTIVE_RUN_STATUSES:
+        if not runs or runs[0].get("status") not in ("success", "error", "interrupted"):
             return None
         run_id = runs[0].get("run_id")
         return str(run_id) if run_id else None
