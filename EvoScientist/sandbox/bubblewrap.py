@@ -24,7 +24,7 @@ from pathlib import Path
 from .. import uv_tool
 from .launcher import SandboxRefused, Wrapped
 from .scope import Entry, Kind, Role, WriteScope, resolved
-from .state import Code, Reason
+from .state import RESTART, Code, Reason
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +81,7 @@ class Bubblewrap:
                 Code.BWRAP_MISSING,
                 "bubblewrap is not installed, so commands run without the "
                 "sandbox. Install it (sudo apt install bubblewrap, or sudo dnf "
-                "install bubblewrap), then restart EvoScientist.",
+                f"install bubblewrap), then {RESTART}.",
             )
         failure = _try_start(bwrap)
         if failure is None:
@@ -95,7 +95,7 @@ class Bubblewrap:
             return ()
         return Reason(
             Code.PROTECTED_LINK,
-            f"Commands run without the sandbox: {link} Then restart EvoScientist.",
+            f"Commands run without the sandbox: {link} Then {RESTART}.",
         )
 
     def wrap(self, argv: list[str], scope: WriteScope, cwd: Path) -> Wrapped:
@@ -249,7 +249,7 @@ def _failure_reason(failure: str) -> Reason:
             f"Ubuntu's AppArmor restriction on user namespaces blocks "
             f"bubblewrap ({failure}), so commands run without the sandbox. An "
             "administrator can allow it once with an AppArmor profile for "
-            "/usr/bin/bwrap that grants userns; then restart EvoScientist.",
+            f"/usr/bin/bwrap that grants userns; then {RESTART}.",
         )
     return Reason(
         Code.USERNS_BLOCKED,

@@ -320,6 +320,7 @@ def test_a_replaceable_link_to_a_protected_path_turns_the_sandbox_off(
     if refused:
         assert checked.code is Code.PROTECTED_LINK
         assert refused in checked.text
+        assert "EvoSci server stop" in checked.text
         # Each command checks again: a link made later is refused.
         with pytest.raises(sandbox.SandboxRefused, match=refused):
             bw.Bubblewrap().wrap(["true"], scope, ws)
@@ -374,6 +375,9 @@ def test_the_state_says_why_bubblewrap_cannot_run(
         code,
         apparmor,
     )
+    # A fix the user makes takes a restart, of a background server too.
+    fixable = machine in ("no bwrap", "AppArmor's restriction")
+    assert ("EvoSci server stop" in box.state.reason.text) is fixable
     # Off: commands run as without the sandbox.
     assert box.wrap(launch) is launch
 
