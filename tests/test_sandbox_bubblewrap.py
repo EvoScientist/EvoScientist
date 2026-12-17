@@ -384,8 +384,12 @@ def test_ubuntus_apparmor_restriction_turns_the_sandbox_off(monkeypatch, tmp_pat
 @pytest.mark.parametrize(
     ("body", "reason"),
     [
+        # A background job's stderr is its log: replaced by name, the
+        # refusal still reads what was written to it.
         (
-            'echo "first" >&2; echo "bwrap: setup failed" >&2; exit 1',
+            'echo "first" >&2; echo "bwrap: setup failed" >&2; '
+            'log=$(readlink /proc/$$/fd/2); case "$log" in *.log) '
+            'rm "$log"; echo "bwrap: replaced" > "$log";; esac; exit 1',
             "bubblewrap could not set up the sandbox (exit 1)",
         ),
         ("exec sleep 43", "bubblewrap did not start it within"),

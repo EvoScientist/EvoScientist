@@ -241,11 +241,12 @@ def _watch(proc: BgProcess, on_exit: Callable[[], None] | None = None) -> None:
 def _refusal_with_log(exc: Exception, log_file, log_path: Path) -> Exception:
     """A refused launch's error with the last line its launcher wrote to the
     job's log (bubblewrap's cause), and the log removed: no job points to it."""
-    log_file.close()
     try:
-        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
+        log_file.seek(0)
+        lines = log_file.read().splitlines()
+    except (OSError, ValueError):
         lines = []
+    log_file.close()
     try:
         log_path.unlink(missing_ok=True)
     except OSError as err:
@@ -298,7 +299,9 @@ def launch(
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"{process_id}.log"
 
-    log_file = open(log_path, "w")
+    # Readable too: a refused launch reads its launcher's last line back
+    # through this handle, not the name, which a command could have replaced.
+    log_file = open(log_path, "w+", errors="replace")
     # Inside the try, after the log opens: a failure at any step closes the log
     # and leaves no script file behind.
     launch: agent_shell.ShellLaunch | None = None
