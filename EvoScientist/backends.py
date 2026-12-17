@@ -812,25 +812,29 @@ async def stop_thread_runs(gateway, target, thread_id: str) -> None:
         await gateway.cancel(target, thread_id)
     except Exception:
         logging.getLogger(__name__).warning(
-            "Could not stop the runs on thread %s or close its approval; the "
+            "Could not stop the runs on thread %s or close its pause; the "
             "next message closes it once the thread is idle",
             thread_id,
             exc_info=True,
         )
 
 
-async def close_stopped_pause(gateway, target, thread_id: str) -> None:
-    """Close the approval a stop left open, as rejected, without waiting.
+async def close_stopped_pause(
+    gateway, target, thread_id: str, *, reason: ParkedCloseReason = "rejected"
+) -> None:
+    """Close the pause a stop left open, without waiting.
 
-    When another task of the step is still running, the thread's runs are
-    stopped instead (``stop_thread_runs``), which closes the pause as
-    stopped. Other close failures raise, as ``close_parked_checkpoint``'s do.
+    A stop at an approval refuses it (``rejected``); one at a question
+    withdraws it (``stopped``). When another task of the step is still
+    running, the thread's runs are stopped instead (``stop_thread_runs``),
+    which closes the pause as stopped. Other close failures raise, as
+    ``close_parked_checkpoint``'s do.
     """
     from .gateway.types import ThreadBusyError
 
     try:
         await close_parked_checkpoint(
-            gateway, target, thread_id, reason="rejected", wait_seconds=0
+            gateway, target, thread_id, reason=reason, wait_seconds=0
         )
     except ThreadBusyError:
         await stop_thread_runs(gateway, target, thread_id)
