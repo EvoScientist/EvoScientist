@@ -752,7 +752,8 @@ def test_the_python_evoscientist_runs_on_is_not_writable(
     base = (
         downloads / "cpython-3.12"
         if layout == "inside"
-        else Path("/nonexistent/cpython-3.12")
+        # abspath: on Windows `/x` has no drive and is not absolute.
+        else Path(os.path.abspath("/nonexistent/cpython-3.12"))
     )
     monkeypatch.setattr(sys, "base_prefix", str(base))
     # A folder inside it, as conda's pkgs/ is inside conda's base.
