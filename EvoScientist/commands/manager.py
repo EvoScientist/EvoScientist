@@ -48,16 +48,6 @@ class CommandManager:
             return None
         return cmd, parts[1:]
 
-    def list_commands(self) -> list[tuple[str, str]]:
-        """List all registered command names and descriptions."""
-        seen = set()
-        results = []
-        for cmd in self._commands.values():
-            if cmd not in seen:
-                results.append((cmd.name, cmd.description))
-                seen.add(cmd)
-        return results
-
     def get_all_commands(self) -> list[Command]:
         """Return all registered command instances."""
         seen = set()
