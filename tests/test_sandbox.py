@@ -286,6 +286,8 @@ def test_a_tmpdir_that_cannot_be_created_names_the_cause(monkeypatch, error, fix
 
     assert reason.code is Code.TMPDIR_UNAVAILABLE
     assert fix in reason.text
+    # A background server keeps the old state until it is stopped.
+    assert "EvoSci server stop" in reason.text
 
 
 @pytest.mark.parametrize(

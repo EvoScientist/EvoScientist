@@ -39,7 +39,7 @@ from .scope import (
     build_scope,
     resolved,
 )
-from .state import Code, Reason, SandboxState
+from .state import RESTART, Code, Reason, SandboxState
 
 if TYPE_CHECKING:
     from ..agent_shell import ShellLaunch
@@ -198,7 +198,7 @@ def _ready_tmpdir(path: Path) -> None:
             raise SandboxRefused(
                 f"The command did not run: the commands' temporary folder {path} "
                 f"was removed and could not be created again ({exc}). "
-                f"{_tmp_fix(exc, path.parent)}, or restart EvoScientist."
+                f"{_tmp_fix(exc, path.parent)}, or {RESTART}."
             ) from None
         info = os.lstat(path)
     getuid = getattr(os, "getuid", None)
@@ -378,7 +378,7 @@ class Sandbox:
             return self._off(
                 Code.TMPDIR_UNAVAILABLE,
                 f"Could not create the commands' temporary folder in {TMP_ROOT} "
-                f"({exc}). {_tmp_fix(exc)}, then restart EvoScientist.",
+                f"({exc}). {_tmp_fix(exc)}, then {RESTART}.",
             )
         from ..config.settings import load_config
         from ..setup.research_env import agent_python

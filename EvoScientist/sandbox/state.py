@@ -32,6 +32,14 @@ class Code(StrEnum):
     WORKSPACE_HOLDS_EVOSCIENTIST = "workspace_holds_evoscientist"
 
 
+# How a fix takes effect: the launcher and each session's state are decided
+# once per process, so a background server keeps the old ones until stopped.
+RESTART = (
+    "restart EvoScientist (run `EvoSci server stop` first, so the background "
+    "server restarts too)"
+)
+
+
 @dataclass(frozen=True)
 class Reason:
     code: Code
