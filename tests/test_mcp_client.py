@@ -1935,14 +1935,14 @@ class TestNetworkDiscoveryDeadline:
         events = []
 
         result = await asyncio.wait_for(
-            mcp_client._load_tools(
+            mcp_client.aload_mcp_tools(
                 {"hung": {"transport": "streamable_http", "url": "http://x/mcp"}},
                 on_progress=lambda *event: events.append(event),
             ),
             timeout=3,
         )
 
-        assert result == {"hung": []}
+        assert result == {"main": []}
         assert ("error", "hung", "timed out after 0.05s") in events
         assert closed == ["hung"]
 
