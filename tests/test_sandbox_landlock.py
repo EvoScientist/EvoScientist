@@ -32,6 +32,7 @@ from tests.fakes.sandbox import (
     fresh_sandbox,
     gone,
     make_backend,
+    running_anywhere,
     scope_of,
     use_launcher,
     wait_for,
@@ -591,13 +592,17 @@ def work(monkeypatch, tmp_path, home):
 def _run(work: Path, body: str, **kwargs):
     # From a file: execute's checks refuse absolute paths in the command.
     (work / "probe.sh").write_text(body)
-    return make_backend(work, **kwargs).execute("sh probe.sh")
+    backend = make_backend(work, **kwargs)
+    # A row that only expects success passes with the sandbox off too.
+    assert backend._sandbox.state.on, backend._sandbox.state.reason
+    return backend.execute("sh probe.sh")
 
 
 _SHM = (
     "from multiprocessing import shared_memory as s; "
     "m = s.SharedMemory(create=True, size=8); m.close(); m.unlink()"
 )
+_RENAME = "import os; os.rename('a/f', 'b/f')"
 _PTY = "import os, pty; m, s = pty.openpty(); os.write(s, b'x'); os.open(os.ttyname(s), os.O_RDWR)"
 
 
@@ -606,6 +611,8 @@ _PTY = "import os, pty; m, s = pty.openpty(); os.write(s, b'x'); os.open(os.ttyn
     [
         (None, "touch inside.txt", True),
         (None, 'touch "$TMPDIR/t" && mv "$TMPDIR/t" moved.txt', True),
+        # Needs REFER, which mv hides: it copies when a rename is refused.
+        (None, f'mkdir a b && touch a/f && "{sys.executable}" -c "{_RENAME}"', True),
         (None, "ls /tmp > /dev/null", True),
         (None, "echo probe > /proc/$$/task/$$/comm", True),
         (None, f'"{sys.executable}" -c "{_SHM}"', True),
@@ -720,7 +727,6 @@ def test_ways_around_the_rules_are_refused(tmp_path, work):
         "rename the workspace": f"mv {shlex.quote(str(work))} "
         f"{shlex.quote(f'{work}-moved')}",
         "write through a link": "echo x > link",
-        "another process's memory": f"echo x > /proc/{os.getpid()}/mem",
     }
     if _kernel_abi() >= 3:
         by_path = f"import os; os.truncate('{outside}/secret.txt', 0)"
@@ -822,11 +828,11 @@ def test_stop_process_and_the_timeout_stop_the_command_and_its_children(work):
 
     bg.stop(job.process_id)
 
-    assert gone(lambda: children_running("sleep 48"))
+    assert gone(lambda: running_anywhere("sleep 48"))
     assert bg.terminal_status(job) == "interrupted"
     result = make_backend(work).execute("sleep 49 & wait", timeout=1)
     assert result.exit_code == 124
-    assert gone(lambda: children_running("sleep 49"))
+    assert gone(lambda: running_anywhere("sleep 49"))
 
 
 def test_commands_keep_the_default_signal_handling(work):

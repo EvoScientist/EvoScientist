@@ -32,6 +32,7 @@ from tests.fakes.sandbox import (
     fresh_sandbox,
     gone,
     make_backend,
+    running_anywhere,
     scope_of,
     wait_for,
 )
@@ -675,19 +676,6 @@ def _sleeping(marker: str) -> list:
     return found
 
 
-def _running_anywhere(marker: str) -> bool:
-    """Whether a live process anywhere has ``marker`` in its command line: a
-    leaked child is reparented and no longer counts as this test's."""
-    import psutil
-
-    for proc in psutil.process_iter(["cmdline", "status"]):
-        if proc.info["status"] != psutil.STATUS_ZOMBIE and marker in " ".join(
-            proc.info["cmdline"] or ()
-        ):
-            return True
-    return False
-
-
 def test_stop_process_and_the_timeout_stop_the_command_and_its_children(work):
     box = sandbox.for_session(work, None, None, dangerous=False)
     job = bg.launch("sleep 48 & wait", str(work), sandbox=box)
@@ -695,7 +683,7 @@ def test_stop_process_and_the_timeout_stop_the_command_and_its_children(work):
 
     bg.stop(job)
 
-    assert gone(lambda: _running_anywhere("sleep 48"))
+    assert gone(lambda: running_anywhere("sleep 48"))
     assert bg.poll_status(job) == "interrupted"
     result = make_backend(work).execute(
         "sleep 49 & echo $! > child.txt; wait", timeout=1
@@ -703,7 +691,7 @@ def test_stop_process_and_the_timeout_stop_the_command_and_its_children(work):
     assert result.exit_code == 124
     # The child had started, so its absence below means it was stopped.
     assert wait_for(work / "child.txt").isdigit()
-    assert gone(lambda: _running_anywhere("sleep 49"))
+    assert gone(lambda: running_anywhere("sleep 49"))
 
 
 def test_devices_privileges_and_sockets(monkeypatch, tmp_path, work):
