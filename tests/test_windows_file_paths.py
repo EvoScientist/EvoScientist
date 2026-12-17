@@ -647,20 +647,41 @@ def test_middleware_does_nothing_off_windows(monkeypatch):
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
-    ("earlier_tool", "earlier_path", "edited_path", "refused"),
+    ("earlier_tool", "earlier_path", "earlier_edited", "edited_path", "refused"),
     [
-        ("write_file", r"C:\Users\me\ws\a.md", None, True),
-        ("delete", "/C:/Users/me/ws/a.md", None, True),
-        ("write_file", r"C:\Users\me\ws\b.md", None, False),
-        ("read_file", r"C:\Users\me\ws\a.md", None, False),
-        # A reviewer's edit of the later call is the path that runs.
-        ("write_file", r"C:\Users\me\ws\b.md", r"C:\Users\me\ws\b.md", True),
-        ("write_file", r"C:\Users\me\ws\a.md", r"C:\Users\me\ws\c.md", False),
+        ("write_file", r"C:\Users\me\ws\a.md", None, None, True),
+        ("delete", "/C:/Users/me/ws/a.md", None, None, True),
+        ("write_file", r"C:\Users\me\ws\b.md", None, None, False),
+        ("read_file", r"C:\Users\me\ws\a.md", None, None, False),
+        # A reviewer's edit of either call is the path that runs.
+        ("write_file", r"C:\Users\me\ws\b.md", None, r"C:\Users\me\ws\b.md", True),
+        ("write_file", r"C:\Users\me\ws\a.md", None, r"C:\Users\me\ws\c.md", False),
+        (
+            "delete",
+            r"C:\Users\me\ws\b.md",
+            r"C:\Users\me\ws\c.md",
+            r"C:\Users\me\ws\b.md",
+            False,
+        ),
     ],
-    ids=["write", "delete", "other-path", "read", "edited-onto", "edited-off"],
+    ids=[
+        "write",
+        "delete",
+        "other-path",
+        "read",
+        "edited-onto",
+        "edited-off",
+        "both-edited",
+    ],
 )
 def test_middleware_refuses_a_parallel_mutation_of_the_same_drive_path(
-    monkeypatch, asynchronous, earlier_tool, earlier_path, edited_path, refused
+    monkeypatch,
+    asynchronous,
+    earlier_tool,
+    earlier_path,
+    earlier_edited,
+    edited_path,
+    refused,
 ):
     monkeypatch.setattr(windows_paths, "os", SimpleNamespace(name="nt"))
     earlier = {
@@ -678,12 +699,16 @@ def test_middleware_refuses_a_parallel_mutation_of_the_same_drive_path(
         "id": "call-1",
     }
     state = {"messages": [AIMessage("", tool_calls=[earlier, later])]}
+    edits = {}
+    if earlier_edited is not None:
+        edits["call-0"] = {"name": earlier_tool, "args": {"file_path": earlier_edited}}
     if edited_path is not None:
-        edit = {
+        edits["call-1"] = {
             "name": "edit_file",
             "args": {**later["args"], "file_path": edited_path},
         }
-        state["hitl_edited_tool_calls"] = {"call-1": edit}
+    if edits:
+        state["hitl_edited_tool_calls"] = edits
     # As in the agent: the approval outside the path rewrite.
     approval = ToolCallApprovalMiddleware(interrupt_on={})
     mw = WindowsFilePathMiddleware()
