@@ -60,12 +60,14 @@ def read_report(fd: int, timeout: float, launcher: str, *, line: bool) -> bytes:
     data = b""
     while not (line and b"\n" in data):
         left = deadline - time.monotonic()
-        if left <= 0:
+        # At the deadline, what is already in the pipe still counts: a report
+        # (or the exec's end of file) that came in just before it.
+        if left <= 0 and not poller.poll(0):
             raise SandboxRefused(
                 f"The command did not run: {launcher} did not start it within "
                 f"{timeout:g} s."
             )
-        if not poller.poll(left * 1000):
+        if left > 0 and not poller.poll(left * 1000):
             continue
         chunk = os.read(fd, 4096)
         if not chunk:
