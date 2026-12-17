@@ -44,12 +44,16 @@ If your endpoint doesn't require authentication, leave the API key unset. EvoSci
 
 ### Example: Rapid-MLX on Apple Silicon
 
-[Rapid-MLX](https://github.com/raullenchai/Rapid-MLX) serves MLX models on a Mac through an OpenAI-compatible API, with no key by default:
+[Rapid-MLX](https://github.com/raullenchai/Rapid-MLX) serves MLX models on a Mac through an OpenAI-compatible API, with no key by default. Install it with Python 3.12 or newer and start the server; it runs in the foreground, so leave it running:
 
 ```bash
-pip install rapid-mlx
+pip install rapid-mlx  # needs Python 3.12+
 rapid-mlx serve qwen3.5-4b-4bit --port 8000
+```
 
+Then configure EvoScientist in a second terminal:
+
+```bash
 EvoSci config set provider custom-openai
 EvoSci config set custom_openai_base_url http://localhost:8000/v1
 EvoSci config set model qwen3.5-4b-4bit
