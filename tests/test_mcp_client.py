@@ -1912,6 +1912,40 @@ class TestNetworkDiscoveryDeadline:
         assert result == {"hung": []}
         assert ("error", "hung", "timed out after 0.02s") in events
 
+    @pytest.mark.parametrize("sleep", ["asyncio", "anyio"])
+    async def test_server_that_closes_within_the_grace_finishes_closing(
+        self, monkeypatch, sleep
+    ):
+        """A timed-out server's short cleanup (its session DELETE) completes."""
+        import anyio
+
+        closed = []
+        pause = asyncio.sleep if sleep == "asyncio" else anyio.sleep
+
+        async def discover(name, connection):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await pause(0.1)
+                closed.append(name)
+
+        monkeypatch.setattr(mcp_client, "_NETWORK_GET_TOOLS_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(mcp_client, "_GET_TOOLS_CLEANUP_GRACE_SECONDS", 1.0)
+        monkeypatch.setattr(mcp_client, "_list_server_tools", discover)
+        events = []
+
+        result = await asyncio.wait_for(
+            mcp_client._load_tools(
+                {"hung": {"transport": "streamable_http", "url": "http://x/mcp"}},
+                on_progress=lambda *event: events.append(event),
+            ),
+            timeout=3,
+        )
+
+        assert result == {"hung": []}
+        assert ("error", "hung", "timed out after 0.05s") in events
+        assert closed == ["hung"]
+
     async def test_cli_stdio_startup_is_not_cut_off_by_network_budget(
         self, monkeypatch
     ):
