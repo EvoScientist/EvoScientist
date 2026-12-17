@@ -806,16 +806,24 @@ def test_an_added_home_or_gitconfig_leaves_the_not_writable_paths_refused(
 # --------------------------------------------------------------------------- #
 def test_an_add_and_a_built_in_drop_take_effect(tmp_path):
     added = tmp_path / "datasets"
+    # Under a folder the user cannot enter: taken as a missing folder.
+    locked = tmp_path / "locked"
+    locked.mkdir(mode=0)
+    unreachable = locked / "x"
 
     # The last three come from a config.yaml edited by hand.
-    entries = effective_writable(
-        f"{added}, -~/.npm, relative/data, -.cache, /bad\0path",
-        platform="linux",
-        environ={},
-    )
+    try:
+        entries = effective_writable(
+            f"{added}, {unreachable}, -~/.npm, relative/data, -.cache, /bad\0path",
+            platform="linux",
+            environ={},
+        )
+    finally:
+        locked.chmod(0o700)
 
     paths = {e.path for e in entries}
     assert resolved(added) in paths
+    assert {e.path: e.kind for e in entries}[resolved(unreachable)] is Kind.DIR
     assert resolved("~/.npm") not in paths
     assert resolved("~/.cache") in paths
     assert resolved("relative/data") not in paths

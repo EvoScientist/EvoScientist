@@ -351,7 +351,10 @@ def _protected(path: str | Path, kind: Kind, role: Role) -> Entry:
 
 
 def _kind(path: Path) -> Kind:
-    return Kind.FILE if path.is_file() else Kind.DIR
+    # os.path.isfile, not Path.is_file: under a folder the user cannot enter
+    # the latter raises PermissionError (Python 3.11 to 3.13); such a path is
+    # taken as a missing one.
+    return Kind.FILE if os.path.isfile(path) else Kind.DIR
 
 
 # --------------------------------------------------------------------------- #
