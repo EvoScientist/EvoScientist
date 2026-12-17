@@ -139,11 +139,14 @@ class Landlock:
             return plan
         notes = list(plan.notes)
         if self.skipped:
+            # With bubblewrap's cause and fix: running it keeps the paths
+            # Landlock cannot protect read-only too.
             codes = ", ".join(dict.fromkeys(r.code.value for r in self.skipped))
+            texts = " ".join(dict.fromkeys(r.text for r in self.skipped))
             notes.insert(
                 0,
                 f"Commands run under Landlock because bubblewrap cannot start "
-                f"here ({codes}).",
+                f"here ({codes}): {texts}",
             )
         return tuple(notes)
 
@@ -222,7 +225,10 @@ def landlock_abi() -> int:
 
 def _unavailable(exc: OSError) -> Reason:
     if exc.errno == errno.ENOSYS:
-        cause = "this kernel is built without Landlock (Linux 5.19 or later with Landlock is needed)"
+        cause = (
+            "this kernel is built without Landlock (Linux 5.19 or later with "
+            "Landlock is needed)"
+        )
     elif exc.errno == errno.EOPNOTSUPP:
         cause = (
             "Landlock is built into this kernel but turned off at boot (add "
@@ -354,12 +360,10 @@ def _plan(
 
     # The launcher runs on sys.executable: its venv (sys.prefix) and that
     # venv's base installation both run before Landlock applies.
-    own = (resolved(sys.prefix), resolved(sys.base_prefix))
-    found = next(
-        ((p, e.path) for p in own for e in granted if _within(p, e.path)), None
-    )
-    if found is not None:
-        python, holder = found
+    for python in dict.fromkeys((resolved(sys.prefix), resolved(sys.base_prefix))):
+        holder = next((e.path for e in granted if _within(python, e.path)), None)
+        if holder is None:
+            continue
         notes.append(
             f"EvoScientist's own Python ({python}) lies in {holder}, which "
             "commands may write; a change there runs in the next command's "

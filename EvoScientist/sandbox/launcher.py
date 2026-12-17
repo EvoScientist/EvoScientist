@@ -109,7 +109,9 @@ def pick() -> tuple[Launcher | None, Reason | None]:
 
     When no launcher can run, the last one's code is given, with the
     distinct texts of every launcher tried: Landlock's reason alone would
-    hide how to get bubblewrap running.
+    hide how to get bubblewrap running. A launcher's text says why it cannot
+    run and how to fix that; that commands then run unconfined is said once
+    here, since a launcher tried later may still run them.
     """
     reason = Reason(
         Code.NO_LAUNCHER,
@@ -125,5 +127,7 @@ def pick() -> tuple[Launcher | None, Reason | None]:
         skipped.append(refused)
     if skipped:
         texts = list(dict.fromkeys(r.text for r in skipped))
+        if skipped[-1].code is not Code.OFFICIAL_IMAGE:
+            texts.append("Commands run without the sandbox.")
         reason = Reason(skipped[-1].code, " ".join(texts))
     return None, reason

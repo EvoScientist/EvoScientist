@@ -79,9 +79,8 @@ class Bubblewrap:
         if bwrap is None:
             return Reason(
                 Code.BWRAP_MISSING,
-                "bubblewrap is not installed, so commands run without the "
-                "sandbox. Install bubblewrap with your package manager, then "
-                f"{RESTART}.",
+                "bubblewrap is not installed. Install bubblewrap with your "
+                f"package manager, then {RESTART}.",
             )
         failure = _try_start(bwrap)
         if failure is None:
@@ -238,7 +237,7 @@ def _failure_reason(failure: str) -> Reason:
         return Reason(
             Code.IN_CONTAINER,
             f"EvoScientist runs inside a container where bubblewrap cannot "
-            f"start ({failure}), so commands run without the sandbox.",
+            f"start ({failure}).",
         )
     try:
         restricted = Path(APPARMOR_SYSCTL).read_text().strip() == "1"
@@ -248,14 +247,14 @@ def _failure_reason(failure: str) -> Reason:
         return Reason(
             Code.USERNS_BLOCKED,
             f"Ubuntu's AppArmor restriction on user namespaces blocks "
-            f"bubblewrap ({failure}), so commands run without the sandbox. An "
+            f"bubblewrap ({failure}). An "
             "administrator can allow it once with an AppArmor profile for "
             f"/usr/bin/bwrap that grants userns; then {RESTART}.",
         )
     return Reason(
         Code.USERNS_BLOCKED,
         f"bubblewrap cannot start on this machine ({failure}); user namespaces "
-        "may be turned off. Commands run without the sandbox.",
+        "may be turned off.",
     )
 
 

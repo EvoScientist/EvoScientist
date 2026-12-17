@@ -309,7 +309,9 @@ def test_a_workspace_on_9p_is_held_open_for_landlocks_grant(
     assert _held_open(tmp_path / "evo-tmp") == 0
 
 
-@pytest.mark.parametrize(("abi", "layout"), [(2, "base"), (3, "venv"), (3, "apart")])
+@pytest.mark.parametrize(
+    ("abi", "layout"), [(2, "base"), (3, "venv"), (3, "both"), (3, "apart")]
+)
 def test_the_truncation_gap_and_the_launchers_python_are_named(
     monkeypatch, tmp_path, home, stand_in, abi, layout
 ):
@@ -317,23 +319,26 @@ def test_the_truncation_gap_and_the_launchers_python_are_named(
     ws.mkdir()
     # EvoScientist's base Python, or its venv (a dev install into the
     # project's .venv), in a folder commands may write; or neither.
-    elsewhere = tmp_path / "opt"
+    elsewhere = home / "opt"
     base = ws / "python" if layout == "base" else elsewhere / "python"
-    venv = ws / ".venv" if layout == "venv" else elsewhere / "venv"
+    venv = ws / ".venv" if layout in ("venv", "both") else elsewhere / "venv"
     monkeypatch.setattr(sys, "base_prefix", str(base))
     monkeypatch.setattr(sys, "prefix", str(venv))
-    scope = scope_of(evo_folders(home), SessionFolders(ws, None, None))
+    # For "both", the venv's base in another folder commands may write, as
+    # uv's Python folder is.
+    added = "~/opt" if layout == "both" else ""
+    scope = scope_of(evo_folders(home), SessionFolders(ws, None, None), added)
     launcher = _launcher(abi)
-    launcher.skipped = (Reason(Code.USERNS_BLOCKED, "blocked"),)
+    launcher.skipped = (Reason(Code.USERNS_BLOCKED, "blocked; the fix"),)
 
     notes = launcher.check(scope)
 
-    assert "bubblewrap cannot start here (userns_blocked)" in notes[0]
+    # bubblewrap's cause and fix stay in the note.
+    assert "bubblewrap cannot start here (userns_blocked): blocked; the fix" in notes[0]
     named = [n for n in notes if "EvoScientist's own Python" in n]
-    if layout == "apart":
-        assert named == []
-    else:
-        assert str(resolved(base if layout == "base" else venv)) in named[0]
+    expected = {"base": [base], "venv": [venv], "both": [venv, base]}
+    for note, python in zip(named, expected.get(layout, []), strict=True):
+        assert str(resolved(python)) in note
     assert any("truncating a file" in n for n in notes) is (abi == 2)
 
 
