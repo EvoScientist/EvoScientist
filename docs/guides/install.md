@@ -80,7 +80,7 @@ MCP servers installed from the marketplace (`EvoSci mcp install`, `/install-mcp`
 Older releases installed some of them into EvoScientist's own environment instead:
 
 - **Added through `uv`'s tool receipt** (macOS/Linux installs): `EvoSci setup`, which `EvoSci update` and the install script run, moves each one into an environment of its own and keeps its settings. It reports "Moved the MCP server …" for each. If it reports that it could not move one, fix what it says and run `EvoSci setup --stage server` again until the server is moved (`EvoSci mcp config <name>` then shows a command outside EvoScientist's environment) before reinstalling by hand.
-- **Installed with pip** (for example on Windows when its own `uv tool install` failed, or with no uv at all): these can't be moved, and an update or reinstall removes them. Note the server's settings in `mcp.yaml` (arguments, environment, `tools`, `expose_to`), run `EvoSci mcp remove <name>` and `EvoSci mcp install <name>`, then re-apply them.
+- **Installed with pip** (for example on Windows when its own `uv tool install` failed, or with no uv at all): these can't be moved, and an update or reinstall removes them. Installing them again needs uv ([install it](https://docs.astral.sh/uv/getting-started/installation/) first if it's missing). Note the server's settings in `mcp.yaml` (arguments, environment, `tools`, `expose_to`), run `EvoSci mcp remove <name>` and `EvoSci mcp install <name>`, then re-apply them.
 
 ## Uninstalling
 
