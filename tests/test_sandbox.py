@@ -567,7 +567,10 @@ def test_a_cancel_ends_a_launcher_that_never_reports_the_pid(monkeypatch, tmp_pa
     worker.join(timeout=15)
 
     assert not worker.is_alive()
-    assert box["result"].exit_code != 0
+    assert (box["result"].exit_code, box["result"].output) == (
+        130,
+        "Command cancelled.",
+    )
     assert _gone(lambda: _children_running("sleep 39"))
 
 

@@ -4030,7 +4030,16 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         except (agent_shell.BashMissingError, SandboxRefused) as exc:
             if process is not None:
                 _terminate_process_tree(process)
-            response = ExecuteResponse(output=str(exc), exit_code=1, truncated=False)
+            # A cancel during the launcher's pid wait stops it, which fails
+            # the report: the command was cancelled, not refused.
+            if cancel_event is not None and cancel_event.is_set():
+                response = ExecuteResponse(
+                    output="Command cancelled.", exit_code=130, truncated=False
+                )
+            else:
+                response = ExecuteResponse(
+                    output=str(exc), exit_code=1, truncated=False
+                )
         except Exception as exc:
             if process is not None:
                 _terminate_process_tree(process)

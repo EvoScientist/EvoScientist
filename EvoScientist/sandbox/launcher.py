@@ -35,10 +35,12 @@ class Wrapped:
 
     ``shell_pid`` gives the shell's pid once the process started, when
     ``Popen.pid`` is the launcher's own; None means the launcher execs the
-    shell in place. Every caller calls it once, after the process can be
-    cancelled, and it must return or raise within a few seconds: a launcher
-    that waits for a report reads it with a deadline, and the report ends
-    early when the process dies. ``release`` frees what the launcher kept
+    shell in place. Every caller calls it once, and it must return or raise
+    within a few seconds: a launcher that waits for a report reads it with a
+    deadline, and the report ends early when the process dies. ``execute``
+    calls it after the process can be cancelled; a background launch records
+    the job only after it, so there the deadline alone bounds the wait.
+    ``release`` frees what the launcher kept
     for the report (the pipe's read end); the caller calls it once the
     command has ended or failed to start, also when ``shell_pid`` never
     ran, so it must be safe to call after ``shell_pid`` and more than once.
