@@ -511,6 +511,8 @@ _SHM = (
         ("added", 'touch "$HOME/data/new/x"', True),
         # An added path under a file cannot be made: left out, the rest runs.
         ("stale", "touch inside.txt", True),
+        # So is one under a folder the user cannot enter.
+        ("locked", "touch inside.txt", True),
         (None, 'touch "$HOME/outside.txt"', False),
         (None, "touch /tmp/evo-sandbox-probe-$$", False),
         ("skills", "echo x > skills/probe.txt", False),
@@ -537,11 +539,14 @@ def test_writes_land_only_in_the_scope(
         )
     if setup == "skills":
         (work / "skills").mkdir()
-    if setup in ("added", "stale"):
+    if setup in ("added", "stale", "locked"):
         from EvoScientist.config.settings import get_config_path
 
-        added = "~/data/new" if setup == "added" else "~/afile/child"
+        added = {"added": "~/data/new", "stale": "~/afile/child"}.get(
+            setup, "~/locked/child"
+        )
         (home / "afile").write_text("")
+        (home / "locked").mkdir(mode=0)
         config = get_config_path()
         config.parent.mkdir(parents=True, exist_ok=True)
         config.write_text(f'sandbox_writable_paths: "{added}"\n', encoding="utf-8")
@@ -550,8 +555,9 @@ def test_writes_land_only_in_the_scope(
     try:
         result = _run(work, body, skills_dir=work / "skills")
     finally:
-        if setup in ("added", "stale"):
+        if setup in ("added", "stale", "locked"):
             config.unlink()
+            (home / "locked").chmod(0o700)
 
     if writes:
         assert result.exit_code == 0, result.output
