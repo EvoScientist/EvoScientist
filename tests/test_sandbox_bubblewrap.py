@@ -418,7 +418,10 @@ def test_a_command_bubblewrap_does_not_start_is_refused(
         tmp_path, f'case "$*" in *" -- /bin/sh -c :") exit 0;; esac\n{body}'
     )
     monkeypatch.setattr(bw, "BWRAP_PATHS", (str(bwrap),))
-    monkeypatch.setattr(bw, "_PID_TIMEOUT", 0.5)
+    # Short only where the deadline is the case: on a busy machine the other
+    # stand-ins can take longer than that to exit.
+    if body.startswith("exec sleep"):
+        monkeypatch.setattr(bw, "_PID_TIMEOUT", 0.5)
     _turn_on(monkeypatch)
     work = tmp_path / "ws"
     work.mkdir()
