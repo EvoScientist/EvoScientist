@@ -170,11 +170,17 @@ def test_a_workspace_landlock_cannot_confine_turns_it_off(
     }[layout]
     ws.mkdir(parents=True, exist_ok=True)
     scope = scope_of(evo, SessionFolders(ws, None, None))
+    launcher = _launcher()
+    launcher.skipped = (Reason(Code.USERNS_BLOCKED, "blocked; the fix"),)
 
-    reason = _launcher().check(scope)
+    reason = launcher.check(scope)
 
     assert reason.code is code
     assert words in reason.text
+    # bubblewrap's cause and fix: it would sandbox this session.
+    assert (
+        "bubblewrap cannot start here (userns_blocked): blocked; the fix" in reason.text
+    )
     with pytest.raises(sandbox.SandboxRefused):
         _launcher().wrap(["true"], scope, ws)
 

@@ -134,20 +134,16 @@ class Landlock:
 
     def check(self, scope: WriteScope) -> Reason | tuple[str, ...]:
         plan = _plan(scope, self.abi)
+        if not self.skipped:
+            return plan if isinstance(plan, Reason) else tuple(plan.notes)
+        # With bubblewrap's cause and fix: running it keeps the paths Landlock
+        # cannot protect read-only too, and has no session check of its own.
+        codes = ", ".join(dict.fromkeys(r.code.value for r in self.skipped))
+        texts = " ".join(dict.fromkeys(r.text for r in self.skipped))
+        why = f"bubblewrap cannot start here ({codes}): {texts}"
         if isinstance(plan, Reason):
-            return plan
-        notes = list(plan.notes)
-        if self.skipped:
-            # With bubblewrap's cause and fix: running it keeps the paths
-            # Landlock cannot protect read-only too.
-            codes = ", ".join(dict.fromkeys(r.code.value for r in self.skipped))
-            texts = " ".join(dict.fromkeys(r.text for r in self.skipped))
-            notes.insert(
-                0,
-                f"Commands run under Landlock because bubblewrap cannot start "
-                f"here ({codes}): {texts}",
-            )
-        return tuple(notes)
+            return Reason(plan.code, f"{plan.text} Landlock runs only because {why}")
+        return (f"Commands run under Landlock because {why}", *plan.notes)
 
     def wrap(self, argv: list[str], scope: WriteScope, cwd: Path) -> Wrapped:
         plan = _plan(scope, self.abi)
