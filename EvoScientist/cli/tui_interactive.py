@@ -2181,7 +2181,7 @@ def run_textual_interactive(
                     # stop, and a chat's /stop may land after the close began.
                     if (
                         busy
-                        and reason == "rejected"
+                        and reason in ("rejected", "stopped")
                         and is_stream_cancel_requested(cancel_scope)
                     ):
                         await _stop_runs()
@@ -2218,10 +2218,23 @@ def run_textual_interactive(
             # the budget-stop notice (that notice is only for a spent cap).
             _hitl_unresolved = False
             # Why the turn ends at a pause: "rejected" or "unanswered" once
-            # an approval was declined. From then on later pauses of the same
+            # an approval was declined, "stopped" once a stop withdrew a
+            # question. From then on later pauses of the same
             # stream are not handled; work that is still running finishes,
             # then the parked checkpoint is closed with this reason.
             _hitl_declined: ParkedCloseReason | None = None
+
+            def _ended_by_stop() -> ParkedCloseReason | None:
+                """How a stop closes the pause it leaves open: it refuses an
+                approval, and withdraws a question with whatever is held
+                beside it. A stop at an approval prompt records its refusal
+                there."""
+                if state.pending_ask_user is not None:
+                    return "stopped"
+                if state.pending_interrupt is not None:
+                    return "rejected"
+                return None
+
             # Which calls carry the session grant: see ``_hitl_when``. Decided
             # where each answer is built, never from the flag at a round's top.
             from ..backends import approve_all_configurable_extra, is_interrupt_id
@@ -2818,10 +2831,6 @@ def run_textual_interactive(
                                     result = await asyncio.to_thread(
                                         lambda f=_ask_fn, e=event: f(e),
                                     )
-                                    if is_stream_cancel_requested(cancel_scope):
-                                        state.pending_ask_user = None
-                                        response = await _mark_cancelled_response()
-                                        break
                                 else:
                                     # Interactive TUI: display widget, collect via arrow keys
                                     from .widgets.ask_user_widget import AskUserWidget
@@ -2847,6 +2856,9 @@ def run_textual_interactive(
                                     except Exception:
                                         pass
                                     _prompt.disabled = False
+                                if is_stream_cancel_requested(cancel_scope):
+                                    response = await _mark_cancelled_response()
+                                    break
                                 _hold(
                                     event.get("interrupt_id"),
                                     result,
@@ -2898,15 +2910,19 @@ def run_textual_interactive(
                                     "Waiting for channel user approval...",
                                     style="dim italic",
                                 )
-                                outcome = await asyncio.to_thread(
-                                    channel_hitl_fn,
-                                    action_reqs,
-                                    human_budget_exhausted=hitl_budget_stop(
-                                        human_rounds=_human_rounds,
-                                        total_rounds=_hitl_round,
-                                        needs_human=True,
-                                    ),
-                                )
+                                try:
+                                    outcome = await asyncio.to_thread(
+                                        channel_hitl_fn,
+                                        action_reqs,
+                                        human_budget_exhausted=hitl_budget_stop(
+                                            human_rounds=_human_rounds,
+                                            total_rounds=_hitl_round,
+                                            needs_human=True,
+                                        ),
+                                    )
+                                except asyncio.CancelledError:
+                                    _hitl_declined = "rejected"
+                                    raise
                                 if outcome.budget_exhausted:
                                     _hitl_budget_exhausted = True
                                     continue
@@ -3187,17 +3203,12 @@ def run_textual_interactive(
                             _turn_cancelled = True
                             raise
                         finally:
-                            # A stop that leaves an approval open is a refusal;
-                            # a question keeps its pause.
+                            # A stop that leaves a pause open ends the turn there.
                             _stopped = _turn_cancelled or is_stream_cancel_requested(
                                 cancel_scope
                             )
-                            if (
-                                _stopped
-                                and state.pending_interrupt is not None
-                                and _hitl_declined is None
-                            ):
-                                _hitl_declined = "rejected"
+                            if _stopped and _hitl_declined is None:
+                                _hitl_declined = _ended_by_stop()
                             # A pause with no resume is closed after the loop.
                             # Mark it here, before widgets, so they stay
                             # "running" for the rejected mark instead of
@@ -3218,7 +3229,10 @@ def run_textual_interactive(
                             # Held answers are resumed even after a later
                             # decline or a spent budget; a stop resumes nothing.
                             _will_resume = _hitl_resuming and not _stopped
-                            _ends_at_pause = not _will_resume and (
+                            # A withdrawn question rejects nothing: what still
+                            # ran reads interrupted.
+                            _withdrawn = _hitl_declined == "stopped"
+                            _ends_at_pause = not (_will_resume or _withdrawn) and (
                                 _hitl_budget_exhausted
                                 or _hitl_unresolved
                                 or _hitl_declined is not None
@@ -3293,17 +3307,13 @@ def run_textual_interactive(
                         _cleaned_up = True
                     finally:
                         # A cancelled turn, or one whose cleanup failed, closes its
-                        # decline here; a stop that left an approval open is one.
+                        # decline here; a stop that left a pause open is one.
                         if _turn_cancelled or not _cleaned_up:
                             if (
-                                (
-                                    _turn_cancelled
-                                    or is_stream_cancel_requested(cancel_scope)
-                                )
-                                and state.pending_interrupt is not None
-                                and _hitl_declined is None
-                            ):
-                                _hitl_declined = "rejected"
+                                _turn_cancelled
+                                or is_stream_cancel_requested(cancel_scope)
+                            ) and _hitl_declined is None:
+                                _hitl_declined = _ended_by_stop()
                             if _hitl_declined is not None:
                                 await _close_ended_pause(
                                     _hitl_declined,
@@ -3347,11 +3357,12 @@ def run_textual_interactive(
             _close_tid = thread_id_override or self._conversation_tid
 
             # The turn ends at a pause nobody will answer: the round budget
-            # is spent, the user declined, or the pause could not be resolved.
-            # Close the parked checkpoint without resuming the agent. The
-            # finally above left the widgets "running" so they show rejected
-            # here. A stopped turn keeps its pause, unless the user had
-            # already declined: the decline is what gets recorded.
+            # is spent, the user declined or stopped, or the pause could not
+            # be resolved. Close the parked checkpoint without resuming the
+            # agent. The finally above left our own calls "running" so they
+            # show rejected here, except those a stop cut. A stop records its
+            # reason in ``_hitl_declined``, unless the user had already
+            # declined: the decline is recorded.
             _pause_left = (
                 state.pending_interrupt is not None
                 or state.pending_ask_user is not None
