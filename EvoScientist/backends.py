@@ -2898,14 +2898,25 @@ def _unencodable_text_error(text: str, argument: str) -> str | None:
     return None
 
 
+# Serialises write_file and edit_file across the process. The parallel-mutation
+# guard compares path strings, so two tool calls of one step can still reach
+# one file under different spellings (`/a.txt`, `/<ws>/a.txt`, a host path);
+# without the lock, an edit's read-modify-write interleaves with the other call
+# and one change is lost.
+_FILE_MUTATION_LOCK = threading.Lock()
+
+
 class _EncodableTextMixin:
     """Refuse text UTF-8 cannot store before deepagents opens the file:
-    its ``FilesystemBackend`` truncates first, so the file would be left empty."""
+    its ``FilesystemBackend`` truncates first, so the file would be left empty.
+
+    Also hold ``_FILE_MUTATION_LOCK`` around every write and edit."""
 
     def write(self, file_path: str, content: str) -> WriteResult:
         if error := _unencodable_text_error(content, "content"):
             return WriteResult(error=f"Error writing file '{file_path}': {error}")
-        return super().write(file_path, content)
+        with _FILE_MUTATION_LOCK:
+            return super().write(file_path, content)
 
     def edit(
         self,
@@ -2916,7 +2927,8 @@ class _EncodableTextMixin:
     ) -> EditResult:
         if error := _unencodable_text_error(new_string, "new_string"):
             return EditResult(error=f"Error editing file '{file_path}': {error}")
-        return super().edit(file_path, old_string, new_string, replace_all)
+        with _FILE_MUTATION_LOCK:
+            return super().edit(file_path, old_string, new_string, replace_all)
 
 
 class WritableFilesystemBackend(_EncodableTextMixin, FilesystemBackend):
@@ -3415,7 +3427,7 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
     - Inherits shell command execution with output truncation and timeout
     - Adds command validation to prevent directory traversal and dangerous operations
     - Adds path sanitization to auto-correct common LLM path mistakes
-    - Compatible with LangGraph checkpointer (no thread locks)
+    - Compatible with LangGraph checkpointer (no locks on the instance)
     """
 
     def __init__(

@@ -2900,6 +2900,65 @@ class TestDeleteBlocked:
         assert (tmp_path / "outside.txt").exists()
 
 
+# === Parallel file mutations ===
+
+
+class TestParallelFileMutations:
+    def test_edits_of_one_file_under_two_spellings_keep_both_changes(
+        self, tmp_workspace, monkeypatch
+    ):
+        """Two edits of one step reach one file as `/a.txt` and `/workspace/a.txt`.
+
+        The first edit holds its read until the second has either read the
+        file too or is waiting to; without serialising, one change is lost.
+        """
+        from deepagents.backends import filesystem
+
+        target = Path(tmp_workspace, "a.txt")
+        target.write_text("alpha\nbeta\n")
+        backend = CustomSandboxBackend(root_dir=tmp_workspace, virtual_mode=True)
+        second_arrived = threading.Event()
+
+        class _SignallingLock:
+            def __init__(self):
+                self._lock = threading.Lock()
+
+            def __enter__(self):
+                if self._lock.locked():
+                    second_arrived.set()
+                self._lock.acquire()
+
+            def __exit__(self, *exc):
+                self._lock.release()
+
+        monkeypatch.setattr(backends, "_FILE_MUTATION_LOCK", _SignallingLock())
+        replace = filesystem.perform_string_replacement
+        second_result = []
+        second = threading.Thread(
+            target=lambda: second_result.append(
+                backend.edit("/workspace/a.txt", "beta", "BETA")
+            )
+        )
+
+        def replace_then_wait(content, *args):
+            if threading.current_thread() is second:
+                second_arrived.set()
+            else:
+                second.start()
+                assert second_arrived.wait(timeout=5)
+            return replace(content, *args)
+
+        monkeypatch.setattr(filesystem, "perform_string_replacement", replace_then_wait)
+
+        first_result = backend.edit("/a.txt", "alpha", "ALPHA")
+        assert first_result.error is None
+        second.join(timeout=5)
+
+        assert not second.is_alive()
+        assert second_result[0].error is None
+        assert target.read_text() == "ALPHA\nBETA\n"
+
+
 # === CustomSandboxBackend._resolve_path ===
 
 
