@@ -19,7 +19,6 @@ import httpx2
 import pytest
 from anyio import BrokenResourceError
 from langchain_core.messages import ToolMessage
-from langchain_core.tools import ToolException
 
 from EvoScientist.mcp import session_sets
 
@@ -301,15 +300,15 @@ async def test_a_lost_connection_fails_its_call_and_is_opened_again(tmp_path):
     await session_sets.attach("t-1", [_counter()], str(tmp_path))
     before = _text(await _tool("t-1", "counter_count").ainvoke({}))
 
-    with pytest.raises(ToolException, match="was lost"):
-        await asyncio.wait_for(_tool("t-1", "counter_crash").ainvoke({}), 20)
+    crash = {"type": "tool_call", "id": "c-1", "name": "counter_crash", "args": {}}
+    failed = await asyncio.wait_for(_tool("t-1", "counter_crash").ainvoke(crash), 20)
+    assert (failed.status, failed.tool_call_id) == ("error", "c-1")
+    assert "was lost" in _text(failed.content)
     async with asyncio.timeout(20):
-        while True:
-            try:
-                after = _text(await _tool("t-1", "counter_count").ainvoke({}))
-                break
-            except ToolException:  # not connected again yet
-                await asyncio.sleep(0.02)
+        while "was lost" in (
+            after := _text(await _tool("t-1", "counter_count").ainvoke({}))
+        ):
+            await asyncio.sleep(0.02)  # not connected again yet
 
     (n1, pid1), (n2, pid2) = before.split(), after.split()
     assert (n1, n2) == ("1", "1")
@@ -374,8 +373,7 @@ async def test_a_restarted_http_server_is_connected_again(
         await server.wait()
         server = await _http_counter(port)
 
-        with pytest.raises(ToolException, match="was lost"):
-            await _tool("t-1", "web_count").ainvoke({})
+        assert "was lost" in _text(await _tool("t-1", "web_count").ainvoke({}))
         async with asyncio.timeout(20):
             while session_sets.renew("t-1")["web"]["status"] != "connected":
                 await asyncio.sleep(0.05)
@@ -463,8 +461,7 @@ async def test_closing_a_set_ends_a_call_that_runs(tmp_path):
 
     await session_sets.detach("t-1")
 
-    with pytest.raises(ToolException, match="has ended"):
-        await asyncio.wait_for(call, 5)
+    assert "has ended" in _text(await asyncio.wait_for(call, 5))
 
 
 async def test_closing_does_not_wait_for_a_server_that_still_connects(tmp_path):
@@ -905,8 +902,7 @@ async def test_a_server_is_reported_as_it_is_now(adapter, monkeypatch, tmp_path)
 
     # It fails again, starts and never answers: that is a new failure.
     late.write_text("import time; time.sleep(600)", encoding="utf-8")
-    with contextlib.suppress(ToolException):
-        await _tool("t-1", "late_crash").ainvoke({})
+    await _tool("t-1", "late_crash").ainvoke({})
     async with asyncio.timeout(10):
         while session_sets.renew("t-1")["late"]["status"] == "connected":
             await asyncio.sleep(0.05)
