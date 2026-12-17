@@ -6,12 +6,14 @@ EvoScientist runs this file's text, never the file, as::
 
 Standard library only: ``-S`` skips site-packages and ``-I`` keeps the
 command's folder off ``sys.path``. Right before the exec it writes ``ok`` to
-the report fd, which the exec then closes. On any failure it writes the cause
-there instead and exits 125, so the command never runs without its rules.
+the report fd, which the exec then closes. A failure before that writes the
+cause instead, and a failed exec writes it after ``ok``; either way it exits
+125, so the command never runs without its rules.
 """
 
 import ctypes
 import os
+import signal
 import sys
 
 # The generic system-call table: the same numbers on x86_64 and arm64.
@@ -82,6 +84,10 @@ def main(args):
         rules = [(int(pairs[i]), pairs[i + 1]) for i in range(0, len(pairs), 2)]
         argv = args[split + 1 :]
         apply(int(args[0]), rules)
+        # Python ignores both and an exec keeps that: `cmd | head` would end
+        # `cmd` with EPIPE errors, or never.
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+        signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
         os.write(report, b"ok\n")
         os.execvp(argv[0], argv)
     except BaseException as exc:

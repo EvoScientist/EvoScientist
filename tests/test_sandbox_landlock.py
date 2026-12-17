@@ -832,6 +832,19 @@ def test_stop_process_and_the_timeout_stop_the_command_and_its_children(work):
     assert gone(lambda: children_running("sleep 49"))
 
 
+def test_commands_keep_the_default_signal_handling(work):
+    _run(
+        work,
+        "(yes; echo $? > pipe.txt) | head -1\n"
+        "(ulimit -c 0; ulimit -f 1; head -c 4096 /dev/zero > big.bin); "
+        "echo $? > size.txt\n",
+    )
+
+    # Stopped by SIGPIPE and SIGXFSZ, as without the sandbox.
+    assert (work / "pipe.txt").read_text().strip() == "141"
+    assert (work / "size.txt").read_text().strip() == "153"
+
+
 def test_privileges_and_the_state(work):
     sudo_outside = (
         shutil.which("sudo") is not None
