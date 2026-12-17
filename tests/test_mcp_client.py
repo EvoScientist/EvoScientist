@@ -994,13 +994,13 @@ class TestStdioErrlogSafetyPatch:
 
 # ---- stdio kill-on-cancel patch ----
 
-# Answers tools/list after a delay, then keeps running after its stdin closes,
-# so the SDK's 2s "wait for exit" never ends on its own.
+# Answers tools/list, then keeps running after its stdin closes, so the SDK's
+# 2s "wait for exit" never ends on its own.
 _STUBBORN_STDIO_SERVER = textwrap.dedent(
     """
     import json, os, sys, time
 
-    delay, pidfile = float(sys.argv[1]), sys.argv[2]
+    pidfile = sys.argv[1]
     with open(pidfile, "w") as f:
         f.write(str(os.getpid()))
 
@@ -1017,12 +1017,12 @@ _STUBBORN_STDIO_SERVER = textwrap.dedent(
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "stubborn", "version": "0"}}})
         elif method == "tools/list":
-            time.sleep(delay)
             send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
                 {"name": "ping", "inputSchema": {"type": "object"}}]}})
         elif mid is not None:
             send({"jsonrpc": "2.0", "id": mid, "result": {}})
 
+    open(pidfile + ".stdin-closed", "w").close()
     while True:
         time.sleep(1)
     """
@@ -1157,9 +1157,9 @@ class TestStdioKillOnCancelPatch:
         assert stdio_mod._create_platform_compatible_process is fake_create
         assert stdio_mod._terminate_process_tree is fake_terminate
 
-    async def test_deadline_during_shutdown_does_not_hang(self, tmp_path):
-        """End to end with a real subprocess: the server answers at 0.5s, so
-        the 1s limit lands inside the SDK's 2s wait for it to exit."""
+    async def test_deadline_during_shutdown_does_not_hang(self, tmp_path, monkeypatch):
+        """End to end with a real subprocess: the time limit runs out once the
+        server sees its stdin close, inside the SDK's wait for it to exit."""
         import asyncio
 
         import psutil
@@ -1173,13 +1173,31 @@ class TestStdioKillOnCancelPatch:
             "stubborn": {
                 "transport": "stdio",
                 "command": sys.executable,
-                "args": [str(script), "0.5", str(pidfile)],
+                "args": [str(script), str(pidfile)],
             }
         }
+        limit = 60.0
+        deadlines: list[asyncio.Timeout] = []
+        real_timeout = asyncio.timeout
 
-        result = await asyncio.wait_for(
-            mcp_client._load_tools(config, timeout=1.0), timeout=15
-        )
+        def recording_timeout(delay):
+            timeout = real_timeout(delay)
+            if delay == limit:
+                deadlines.append(timeout)
+            return timeout
+
+        monkeypatch.setattr(asyncio, "timeout", recording_timeout)
+        # A slow child can't outlast the SDK's own wait and get killed by it.
+        monkeypatch.setattr("mcp.client.stdio.PROCESS_TERMINATION_TIMEOUT", limit)
+        load = asyncio.create_task(mcp_client._load_tools(config, timeout=limit))
+        closed = tmp_path / "server.pid.stdin-closed"
+        async with asyncio.timeout(30):
+            while not closed.exists() and not load.done():
+                await asyncio.sleep(0.01)
+        (deadline,) = deadlines
+        deadline.reschedule(asyncio.get_running_loop().time())
+
+        result = await asyncio.wait_for(load, timeout=15)
 
         assert result == {"stubborn": []}
         # The kill can still be finishing when ``_load_tools`` returns, so
@@ -1210,7 +1228,7 @@ class TestStdioKillOnCancelPatch:
             "stubborn": {
                 "transport": "stdio",
                 "command": sys.executable,
-                "args": [str(script), "0", str(pidfile)],
+                "args": [str(script), str(pidfile)],
             }
         }
         caplog.set_level(logging.WARNING)

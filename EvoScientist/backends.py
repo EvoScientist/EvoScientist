@@ -1532,13 +1532,18 @@ def _is_home_word(raw: str) -> bool:
     return raw.startswith("~") or bool(_HOME_VARIABLE_RE.match(raw.lstrip('"')))
 
 
-def _bare_cd_goes_home() -> bool:
-    """A bare ``cd`` goes home, except in cmd.exe, where it prints the folder."""
+def _runs_in_cmd() -> bool:
+    """Whether the agent's commands run in cmd.exe (Windows without Git Bash)."""
     if not _is_windows():
-        return True
+        return False
     from . import agent_shell
 
-    return agent_shell.uses_bash()
+    return not agent_shell.uses_bash()
+
+
+def _bare_cd_goes_home() -> bool:
+    """A bare ``cd`` goes home, except in cmd.exe, where it prints the folder."""
+    return not _runs_in_cmd()
 
 
 def _folder_target(
@@ -2520,6 +2525,22 @@ def _is_system_path(path: str) -> bool:
 
 _DRIVE_PATH_RE = re.compile(r"[A-Za-z]:([\\/]|$)")
 
+# cmd.exe switches, alone or run together: /s, /s/q, /-y, /?, /ad, /a:d, /o:-d.
+# Names of one or two characters, so a path like /data/raw still maps, or the
+# attribute and sort lists of del and dir: /a-r, /ahs, /o-d.
+_CMD_SWITCHES_RE = re.compile(
+    r"(?:/(?:a[-adhilors]{2,}|o[-degns]{2,}|-?[a-z0-9?]{1,2})(?::[^/\s]*)?)+",
+    re.IGNORECASE,
+)
+# cmd.exe commands whose switches are left as written. Mapped to `./s`, cmd
+# reads `.` plus `/s`, so `rd ./s ./q x` empties the current folder (#836).
+# They count wherever they appear (`if "%x%"=="1" rd`, `start cmd /c rd`); `dir`,
+# which changes nothing and is a common word, only as the command itself.
+# Searched, as the tokenizer joins `x\ rd` and `rd/s` into one word.
+_CMD_SWITCH_COMMAND_RE = re.compile(
+    r"(?:^|[\s(@])(rd|rmdir|del|erase|copy|move|xcopy|cmd)(?![\w.-])"
+)
+
 
 def _windows_workspace_rest(word: str, workspace_root: str | None) -> str | None:
     """The ``/...`` rest of a word that starts with the workspace root, written
@@ -2634,9 +2655,12 @@ def _convert_command_paths(
     media_dirs: tuple[Path, ...] = (),
     workspace_root: str | None = None,
     after_cd: bool = False,
+    nested: bool = False,
 ) -> tuple[str, bool]:
     """:func:`convert_virtual_paths_in_command`, plus whether the result uses
-    the workspace's ``tmp/``; *after_cd* marks a substitution that runs after one."""
+    the workspace's ``tmp/``; *after_cd* marks a substitution that runs after one,
+    and *nested* the script of ``sh -c`` or a quoted substitution, which a POSIX
+    shell runs, so cmd.exe switches don't apply."""
     words = shell_syntax.parse(command)
     cd_starts = [
         int(token["start"])
@@ -2650,6 +2674,44 @@ def _convert_command_paths(
         "media_dirs": media_dirs,
     }
     scripts = shell_syntax.shell_script_words(words.tokens)
+    switch_words: set[int] = set()
+    if not nested and _runs_in_cmd():
+        # From one of these commands to the next command; `dir` as a plain
+        # argument (`python x.py dir /x`) is not one, so its words are paths.
+        in_switch_command = False
+        redirect_target = False
+        # After `cmd /c` or `/k`, the next word is a command of its own.
+        cmd_shell = payload_next = False
+        for token, is_command_name in zip(words.tokens, words.name_flags, strict=True):
+            word = str(token["value"]).lstrip("@").lower().removesuffix(".exe")
+            if token["type"] != "word":
+                # A redirection (`rd 2>nul /s x`) doesn't end the command, but
+                # the word after it is a file name: `dir > /x` writes to `\x`.
+                # The `&` of `>&2` is part of the redirection, not a new command.
+                if token["value"] == "&" and redirect_target:
+                    continue
+                # cmd.exe reads `&>` as `&`, a new command, then `>`.
+                if token["value"] in shell_syntax.COMMAND_START_OPS or (
+                    token["value"] == "&>"
+                ):
+                    in_switch_command = payload_next = False
+                redirect_target = any(sign in str(token["value"]) for sign in "<>")
+                continue
+            if redirect_target:
+                redirect_target = False
+                continue
+            match = _CMD_SWITCH_COMMAND_RE.search(word)
+            if match or ((is_command_name or payload_next) and word == "dir"):
+                in_switch_command = True
+                cmd_shell = bool(match) and match[1] == "cmd"
+            elif is_command_name or payload_next:
+                # Another command, such as the next line's, ends the range.
+                in_switch_command = False
+            elif in_switch_command:
+                switch_words.add(int(token["start"]))
+                payload_next = cmd_shell and word.endswith(("/c", "/k"))
+                continue
+            payload_next = False
     # A variable can be read after a cd or in another folder, so its value names
     # the workspace path, unless that path needs quoting ($VAR would split).
     anchor_values = (
@@ -2674,7 +2736,9 @@ def _convert_command_paths(
             and raw[0] not in script.replace('\\"', "")
         ):
             # The script of `sh -c` runs as a command line of its own.
-            converted, tmp = _convert_command_paths(script, **rules, after_cd=absolute)
+            converted, tmp = _convert_command_paths(
+                script, **rules, after_cd=absolute, nested=True
+            )
             uses_tmp = uses_tmp or tmp
             replacement = (
                 raw
@@ -2687,7 +2751,7 @@ def _convert_command_paths(
             replacement, tmp = shell_syntax.rewrite_substitutions(
                 raw,
                 lambda inner, absolute=absolute: _convert_command_paths(
-                    inner, **rules, after_cd=absolute
+                    inner, **rules, after_cd=absolute, nested=True
                 ),
             )
             uses_tmp = uses_tmp or tmp
@@ -2734,7 +2798,7 @@ def _convert_command_paths(
             replacement, tmp = shell_syntax.rewrite_substitutions(
                 replacement,
                 lambda inner, absolute=absolute: _convert_command_paths(
-                    inner, **rules, after_cd=absolute
+                    inner, **rules, after_cd=absolute, nested=True
                 ),
             )
             uses_tmp = uses_tmp or tmp
@@ -2755,6 +2819,8 @@ def _convert_command_paths(
                         rewritten += "/"
                     replacement = prefix + rewritten + path_word[head.end() :]
                     uses_tmp = uses_tmp or tmp
+        elif start in switch_words and _CMD_SWITCHES_RE.fullmatch(raw):
+            continue
         elif (
             raw.startswith("/")
             or _windows_workspace_rest(raw, workspace_root) is not None
@@ -2779,7 +2845,9 @@ def _convert_command_paths(
         body = command[body_start:body_end]
         converted, tmp = shell_syntax.rewrite_substitutions(
             body,
-            lambda inner: _convert_command_paths(inner, **rules, after_cd=after_cd),
+            lambda inner: _convert_command_paths(
+                inner, **rules, after_cd=after_cd, nested=True
+            ),
             heredoc=True,
         )
         if converted != body:

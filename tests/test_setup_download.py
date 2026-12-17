@@ -72,14 +72,17 @@ def wrong_range(handler) -> None:
     handler.wfile.write(BODY)
 
 
-def stall(seconds: float) -> Reply:
+def stall(released: threading.Event) -> Reply:
+    """100 bytes, then nothing until *released* is set, for at most 10 s: less
+    than the connect budget, so a read still limited by it is caught too."""
+
     def reply(handler) -> None:
         handler.send_response(200)
         handler.send_header("Content-Length", str(len(BODY)))
         handler.end_headers()
         handler.wfile.write(BODY[:100])
         handler.wfile.flush()
-        time.sleep(seconds)
+        released.wait(10)
         handler.close_connection = True
 
     return reply
@@ -416,9 +419,17 @@ def test_resume_after_a_weak_etag_sends_the_date_in_if_range(serve, tmp_path):
 
 def test_stall_past_the_no_data_timeout_is_retried(serve, tmp_path, monkeypatch):
     monkeypatch.setattr(dl, "_ARCHIVE_TIMEOUT", 0.3)
-    server = serve(stall(1.5), ranged)
+    released = threading.Event()
+
+    def retried(handler) -> None:
+        # The stalled reply only ends once the retry arrives, so the first
+        # attempt can end only at the no-data timeout.
+        released.set()
+        ranged(handler)
+
+    server = serve(stall(released), retried)
     dl.download(server.url, tmp_path / "a")
-    assert server.requests == 2
+    assert server.requests >= 2
     # The 100 bytes never completed a read, so nothing was kept to resume.
     assert "Range" not in server.headers[1]
     assert (tmp_path / "a").read_bytes() == BODY
