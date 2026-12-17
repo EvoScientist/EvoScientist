@@ -1,5 +1,6 @@
 """Tests for EvoScientist.mcp.registry."""
 
+import subprocess
 import sys
 from pathlib import Path
 
@@ -584,6 +585,46 @@ class TestUvToolCompat:
         with pytest.raises(reg.ToolInstallError, match="ghost-cli"):
             reg.install_cli_tool("lib-without-entrypoint", verify_command="ghost-cli")
         assert len(commands) == 1
+
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_install_cli_tool_reads_uv_output_as_utf8(
+        self, monkeypatch, tmp_path, fails
+    ):
+        """uv writes UTF-8 whatever the locale's code page, as on Windows with
+        a user folder named in Chinese: the bin dir it names, or its error."""
+        import EvoScientist.mcp.registry as reg
+
+        bin_dir = tmp_path / "张一鸣" / "bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "some-cli").write_text("")
+        (bin_dir / "some-cli").chmod(0o755)
+        path = str(bin_dir).encode()
+
+        def fake_uv(cmd, **kwargs):
+            out, err, code = b"", b"", 0
+            if cmd[1:] == ["tool", "dir", "--bin"]:
+                out = path
+            elif fails:
+                err, code = path, 2
+            # Decoded as the code asks; `text=True` alone means the locale's
+            # code page (cp936 here).
+            enc = kwargs.get("encoding") or "cp936"
+            errors = kwargs.get("errors") or "strict"
+            return subprocess.CompletedProcess(
+                cmd, code, out.decode(enc, errors), err.decode(enc, errors)
+            )
+
+        monkeypatch.setattr(reg.uv_tool, "find_uv", lambda: "uv")
+        monkeypatch.setattr(reg, "_uv_env", lambda uv: None)
+        monkeypatch.setattr(reg.subprocess, "run", fake_uv)
+        monkeypatch.setattr(reg._uv_tool_bin_dir, "_cached", reg._UNSET, raising=False)
+
+        if fails:
+            with pytest.raises(reg.ToolInstallError) as info:
+                reg.install_cli_tool("some-cli", verify_command="some-cli")
+            assert str(bin_dir) in str(info.value)
+        else:
+            reg.install_cli_tool("some-cli", verify_command="some-cli")
 
     def test_install_cli_tool_without_uv_raises(self, monkeypatch):
         import EvoScientist.mcp.registry as reg

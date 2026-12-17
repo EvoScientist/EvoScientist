@@ -113,7 +113,8 @@ def _uv_tool_bin_dir() -> Path | None:
             proc = subprocess.run(
                 [uv, "tool", "dir", "--bin"],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
             )
             if proc.returncode == 0:
@@ -350,7 +351,8 @@ def install_cli_tool(package: str, *, verify_command: str) -> None:
         result = subprocess.run(
             [uv, "tool", "install", "-q", package],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=600,
             env=_uv_env(uv),
         )
