@@ -171,6 +171,8 @@ class _Server:
                     finally:
                         self._connected = False
                         self.error = "connection lost"  # until it is back
+                if not self._closing:
+                    logger.warning("Editor MCP server %r: %s", self.name, self.error)
             except Exception as exc:
                 self.error = _reason(exc)
                 failures += 1
