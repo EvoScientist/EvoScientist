@@ -386,11 +386,13 @@ class FakeGraphGateway(GraphGateway):
         # runs ``join_run`` waited for. A queued close closes the checkpoint
         # at once, as the server does on an idle thread; with ``hold_close``
         # it closes only when the event is set, at the end of its join.
-        # ``close_status`` is how the close run ends.
+        # ``close_status`` is how the close run ends; a close whose recovery
+        # fails ends ``error``, as the server's close run does.
         self.queued_closes: list[tuple[str, str, list[str] | None]] = []
         self.joined_runs: list[str] = []
         self.hold_close: asyncio.Event | None = None
         self.close_status = "success"
+        self.failed_closes: set[str] = set()
         self.requests: list[RunRequest] = []
         self.clone_calls: list[
             tuple[str, dict[str, Any] | None, GraphTarget | None]
@@ -557,9 +559,11 @@ class FakeGraphGateway(GraphGateway):
     ) -> str | None:
         ids = None if interrupt_ids is None else list(interrupt_ids)
         self.queued_closes.append((thread_id, reason, ids))
+        run_id = f"close-{len(self.queued_closes)}"
         if self.hold_close is None and self.close_status == "success":
-            await self._close_now(target, thread_id, reason, ids)
-        return f"close-{len(self.queued_closes)}"
+            if not await self._close_now(target, thread_id, reason, ids):
+                self.failed_closes.add(run_id)
+        return run_id
 
     async def join_run(self, target: GraphTarget, thread_id: str, run_id: str) -> str:
         self.joined_runs.append(run_id)
@@ -567,13 +571,15 @@ class FakeGraphGateway(GraphGateway):
             await self.hold_close.wait()
             if self.close_status == "success":
                 _tid, reason, ids = self.queued_closes[int(run_id.split("-")[1]) - 1]
-                await self._close_now(target, thread_id, reason, ids)
-        return self.close_status
+                if not await self._close_now(target, thread_id, reason, ids):
+                    self.failed_closes.add(run_id)
+        return "error" if run_id in self.failed_closes else self.close_status
 
     async def _close_now(
         self, target: GraphTarget, thread_id: str, reason: Any, ids: Any
-    ) -> None:
-        """What the server's close run does (``main_graph._close_pause``)."""
+    ) -> bool:
+        """What the server's close run does (``main_graph._close_pause``):
+        False when the close fails, which fails the server's run."""
         from EvoScientist.stream.events import (
             _GatewayCheckpointOps,
             _recover_interrupted_graph_state,
@@ -583,8 +589,8 @@ class FakeGraphGateway(GraphGateway):
         ops = _GatewayCheckpointOps(self, target, thread_id)
         pending = _snapshot_interrupt_ids(await ops.aget_state({}))
         if ids is not None and pending and pending.isdisjoint(ids):
-            return
-        await _recover_interrupted_graph_state(
+            return True
+        return await _recover_interrupted_graph_state(
             ops,
             {"configurable": {"thread_id": thread_id}},
             close_interrupts=True,

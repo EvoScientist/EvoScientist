@@ -2292,7 +2292,8 @@ def _run_streaming(
                 runtime.run_sync(lambda: stop_thread_runs(gateway, target, thread_id))
                 _show_detached_ends(cut=True)
         except Exception:
-            # The close has logged why; the turn ends either way.
+            # The close logged why (a close run on the server logs it there);
+            # the turn ends either way.
             _logger.debug(
                 "Parked HITL checkpoint close failed on thread %s",
                 thread_id,

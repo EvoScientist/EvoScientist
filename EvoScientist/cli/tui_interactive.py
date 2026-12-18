@@ -2210,7 +2210,8 @@ def run_textual_interactive(
                         and is_stream_cancel_requested(cancel_scope)
                     ):
                         await _stop_runs()
-                    # The close has logged why; the turn ends either way.
+                    # The close logged why (a close run on the server logs it there);
+                    # the turn ends either way.
                     _channel_logger.debug(
                         "Parked HITL checkpoint close failed on thread %s",
                         _tid,
