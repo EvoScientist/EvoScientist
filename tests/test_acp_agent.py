@@ -115,15 +115,6 @@ class FakeEditor:
         return [u.session_update for u in self.updates]
 
 
-@pytest.fixture(autouse=True)
-def _restore_active_config(monkeypatch):
-    """``current_config`` caches the config it reads as the process's active
-    one, which a later test's model would otherwise be built from."""
-    from EvoScientist import EvoScientist as evosci
-
-    monkeypatch.setattr(evosci, "_config", None)
-
-
 @pytest.fixture
 def config():
     return EvoScientistConfig(
