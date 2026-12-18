@@ -1,6 +1,7 @@
 """Tests for EvoScientist/backends.py — validate_command, path conversion, resolve_path."""
 
 import asyncio
+import contextlib
 import json
 import locale
 import os
@@ -2905,6 +2906,31 @@ class TestDeleteBlocked:
 
 
 class TestParallelFileMutations:
+    @staticmethod
+    def _signal_a_call_that_waits(monkeypatch) -> threading.Event:
+        """Set the returned event when a call finds its file's lock taken."""
+        waiting = threading.Event()
+        file_mutation_lock = backends._file_mutation_lock
+
+        class _SignalWhenWaiting:
+            def __init__(self, lock):
+                self._lock = lock
+
+            def __enter__(self):
+                if self._lock.locked():
+                    waiting.set()
+                return self._lock.__enter__()
+
+            def __exit__(self, *exc):
+                return self._lock.__exit__(*exc)
+
+        monkeypatch.setattr(
+            backends,
+            "_file_mutation_lock",
+            lambda *args: _SignalWhenWaiting(file_mutation_lock(*args)),
+        )
+        return waiting
+
     def test_edits_of_one_file_under_two_spellings_keep_both_changes(
         self, tmp_workspace, monkeypatch
     ):
@@ -2918,21 +2944,7 @@ class TestParallelFileMutations:
         target = Path(tmp_workspace, "a.txt")
         target.write_text("alpha\nbeta\n")
         backend = CustomSandboxBackend(root_dir=tmp_workspace, virtual_mode=True)
-        second_arrived = threading.Event()
-
-        class _SignallingLock:
-            def __init__(self):
-                self._lock = threading.Lock()
-
-            def __enter__(self):
-                if self._lock.locked():
-                    second_arrived.set()
-                self._lock.acquire()
-
-            def __exit__(self, *exc):
-                self._lock.release()
-
-        monkeypatch.setattr(backends, "_FILE_MUTATION_LOCK", _SignallingLock())
+        second_arrived = self._signal_a_call_that_waits(monkeypatch)
         replace = filesystem.perform_string_replacement
         second_result = []
         second = threading.Thread(
@@ -2959,22 +2971,95 @@ class TestParallelFileMutations:
         assert second_result[0].error is None
         assert target.read_text() == "ALPHA\nBETA\n"
 
-    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes")
-    @pytest.mark.parametrize("call", ["write", "edit"])
-    def test_a_named_pipe_is_refused_without_opening_it(self, tmp_workspace, call):
-        os.mkfifo(Path(tmp_workspace, "pipe"))
+    @pytest.mark.parametrize(
+        "second_path",
+        [
+            pytest.param("/workspace/new.txt", id="after-the-first-created-it"),
+            # The same file on a disk that ignores case.
+            pytest.param("/NEW.txt", id="another-case"),
+        ],
+    )
+    def test_a_second_write_of_a_new_file_waits_for_the_first(
+        self, tmp_workspace, monkeypatch, second_path
+    ):
+        """The first write has created the file and still holds its lock when
+        the second call starts; the second must wait rather than write too."""
+        from deepagents.backends import filesystem
+
         backend = CustomSandboxBackend(root_dir=tmp_workspace, virtual_mode=True)
-        args = ("x",) if call == "write" else ("x", "y")
+        second_arrived = self._signal_a_call_that_waits(monkeypatch)
+        second_wrote = threading.Event()
+        second_result = []
+
+        def second_write():
+            try:
+                second_result.append(backend.write(second_path, "second"))
+            finally:
+                second_wrote.set()
+                second_arrived.set()
+
+        second = threading.Thread(target=second_write)
+        write = filesystem.FilesystemBackend.write
+        wrote_while_first_held = []
+
+        def write_then_hold(self, file_path, content):
+            result = write(self, file_path, content)
+            if threading.current_thread() is not second:
+                second.start()
+                assert second_arrived.wait(timeout=5)
+                wrote_while_first_held.append(second_wrote.is_set())
+            return result
+
+        monkeypatch.setattr(filesystem.FilesystemBackend, "write", write_then_hold)
+
+        first_result = backend.write("/new.txt", "first")
+        second.join(timeout=5)
+
+        assert first_result.error is None
+        assert not second.is_alive()
+        assert second_result[0].error is None
+        assert wrote_while_first_held == [False]
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes")
+    def test_a_write_blocked_on_a_named_pipe_does_not_hold_up_other_files(
+        self, tmp_workspace, monkeypatch
+    ):
+        pipe = Path(tmp_workspace, "pipe")
+        os.mkfifo(pipe)
+        backend = CustomSandboxBackend(root_dir=tmp_workspace, virtual_mode=True)
+        file_mutation_lock = backends._file_mutation_lock
+        pipe_locked = threading.Event()
+
+        @contextlib.contextmanager
+        def _signal_pipe_lock(resolve, file_path):
+            with file_mutation_lock(resolve, file_path):
+                if file_path == "/pipe":
+                    pipe_locked.set()
+                yield
+
+        monkeypatch.setattr(backends, "_file_mutation_lock", _signal_pipe_lock)
+        blocked = threading.Thread(
+            target=backend.write, args=("/pipe", "x"), daemon=True
+        )
         result = []
-        caller = threading.Thread(
-            target=lambda: result.append(getattr(backend, call)("/pipe", *args)),
+        other = threading.Thread(
+            target=lambda: result.append(backend.write("/notes.txt", "kept")),
             daemon=True,
         )
-        caller.start()
-        caller.join(timeout=5)
-
-        assert not caller.is_alive()
-        assert "not a regular file" in result[0].error
+        blocked.start()
+        try:
+            assert pipe_locked.wait(timeout=5)
+            other.start()
+            other.join(timeout=5)
+            assert not other.is_alive()
+            assert result[0].error is None
+            assert blocked.is_alive()
+        finally:
+            # A reader lets the blocked open return.
+            fd = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+            blocked.join(timeout=5)
+            os.close(fd)
+        assert not blocked.is_alive()
 
 
 # === CustomSandboxBackend._resolve_path ===

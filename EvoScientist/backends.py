@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import Awaitable, Callable, Collection, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
@@ -2898,38 +2899,52 @@ def _unencodable_text_error(text: str, argument: str) -> str | None:
     return None
 
 
-# Serialises write_file and edit_file across the process. The parallel-mutation
-# guard compares path strings, so two tool calls of one step can still reach
-# one file under different spellings (`/a.txt`, `/<ws>/a.txt`, a host path);
-# without the lock, an edit's read-modify-write interleaves with the other call
-# and one change is lost.
-_FILE_MUTATION_LOCK = threading.Lock()
+# One lock per file being written or edited. The parallel-mutation guard
+# compares path strings, so two tool calls of one step can still reach one file
+# under different spellings (`/a.txt`, `/<ws>/a.txt`, a host path, another case
+# on a case-insensitive disk); without the lock, an edit's read-modify-write
+# interleaves with the other call and one change is lost. Per file, so an open
+# that blocks (a named pipe, a hung mount) holds up only calls on that file.
+# An entry lives while a call holds or waits for its lock.
+_FILE_MUTATION_LOCKS: "weakref.WeakValueDictionary[str, threading.Lock]" = (
+    weakref.WeakValueDictionary()
+)
+_FILE_MUTATION_LOCKS_GUARD = threading.Lock()
+
+
+def _file_mutation_lock(
+    resolve: Callable[[str], Path], file_path: str
+) -> contextlib.AbstractContextManager:
+    try:
+        path = resolve(file_path)
+    except (OSError, RuntimeError, ValueError):
+        # The write or edit resolves the same path and fails the same way.
+        return contextlib.nullcontext()
+    # Links in the path are resolved, but whether the file exists does not
+    # matter, so the key is the same before and after a write creates it.
+    # Case-folded because the disk may ignore case; on one that does not, two
+    # files that differ only in case share a lock.
+    try:
+        key = os.path.realpath(path).casefold()
+    except OSError:
+        key = os.path.abspath(path).casefold()
+    with _FILE_MUTATION_LOCKS_GUARD:
+        lock = _FILE_MUTATION_LOCKS.get(key)
+        if lock is None:
+            lock = _FILE_MUTATION_LOCKS[key] = threading.Lock()
+    return lock
 
 
 class _EncodableTextMixin:
     """Refuse text UTF-8 cannot store before deepagents opens the file:
     its ``FilesystemBackend`` truncates first, so the file would be left empty.
 
-    Also hold ``_FILE_MUTATION_LOCK`` around every write and edit."""
-
-    def _not_a_regular_file(self, file_path: str) -> str | None:
-        # Opening a FIFO or device can block forever, and the lock is process-wide.
-        try:
-            path = self._resolve_path(file_path)
-            # Before Python 3.13 a refused stat raises here rather than reading
-            # as missing; the write reports it.
-            if path.exists() and not path.is_file():
-                return "it is not a regular file"
-        except (OSError, RuntimeError, ValueError):
-            pass
-        return None
+    Also serialise writes and edits of one file."""
 
     def write(self, file_path: str, content: str) -> WriteResult:
-        if error := _unencodable_text_error(
-            content, "content"
-        ) or self._not_a_regular_file(file_path):
+        if error := _unencodable_text_error(content, "content"):
             return WriteResult(error=f"Error writing file '{file_path}': {error}")
-        with _FILE_MUTATION_LOCK:
+        with _file_mutation_lock(self._resolve_path, file_path):
             return super().write(file_path, content)
 
     def edit(
@@ -2939,11 +2954,9 @@ class _EncodableTextMixin:
         new_string: str,
         replace_all: bool = False,
     ) -> EditResult:
-        if error := _unencodable_text_error(
-            new_string, "new_string"
-        ) or self._not_a_regular_file(file_path):
+        if error := _unencodable_text_error(new_string, "new_string"):
             return EditResult(error=f"Error editing file '{file_path}': {error}")
-        with _FILE_MUTATION_LOCK:
+        with _file_mutation_lock(self._resolve_path, file_path):
             return super().edit(file_path, old_string, new_string, replace_all)
 
 
