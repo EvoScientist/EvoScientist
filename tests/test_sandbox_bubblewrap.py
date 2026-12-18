@@ -51,6 +51,9 @@ LINUX = pytest.mark.skipif(
 
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch, tmp_path):
+    # bubblewrap runs on Linux: on macOS the built-ins would add the per-user
+    # temp folder, which holds tmp_path.
+    monkeypatch.setattr("EvoScientist.sandbox.scope._darwin_user_dirs", list)
     yield from fresh_sandbox(monkeypatch, tmp_path)
 
 
