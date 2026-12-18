@@ -217,6 +217,11 @@ def test_state_is_off_with_its_reason_and_the_launch_is_unchanged(
 
     assert not box.state.on
     assert box.state.reason.code is code
+    if launchers == "unavailable":
+        # Every launcher's cause, then once what that means.
+        assert box.state.reason.text == (
+            "no bwrap blocked Commands run without the sandbox."
+        )
     from EvoScientist.agent_shell import ShellLaunch
 
     launch = ShellLaunch(args="echo hi", env=None)

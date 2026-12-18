@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from .. import uv_tool
 from .scope import WriteScope
 from .state import Code, Reason
 
@@ -30,19 +31,21 @@ class Wrapped:
     """What a launcher turns a command into.
 
     ``argv`` runs the command confined. ``pass_fds`` stay open in the child
-    (the pipe bubblewrap's shell reports its pid on); once ``Popen`` has
-    returned or failed the caller closes its own copies, so a launcher must
-    not close them itself.
+    (a launcher's report pipe: bubblewrap's shell reports its pid on it,
+    Landlock's script that its rules applied); once ``Popen`` has returned
+    or failed the caller closes its own copies, so a launcher must not close
+    them itself.
 
-    ``shell_pid`` gives the shell's pid once the process started, when
-    ``Popen.pid`` is the launcher's own; None means the launcher execs the
-    shell in place. Every caller calls it once, and it must return or raise
-    within a few seconds: a launcher that waits for a report reads it with a
-    deadline, and the report ends early when the process dies. ``execute``
-    calls it after the process can be cancelled; a background launch records
-    the job only after it, so there the deadline alone bounds the wait.
-    ``release`` frees what the launcher kept
-    for the report (the pipe's read end); the caller calls it once the
+    ``shell_pid`` gives the shell's pid once the launcher confirmed the
+    start: ``Popen.pid`` when the launcher execs the shell in place
+    (Landlock), the shell's own when it stays its parent (bubblewrap). None
+    means ``Popen.pid``, with nothing to confirm. Every caller calls it
+    once, and it must return or raise within a few seconds: a launcher that
+    waits for a report reads it with a deadline, and the report ends early
+    when the process dies. ``execute`` calls it after the process can be
+    cancelled; a background launch records the job only after it, so there
+    the deadline alone bounds the wait. ``release`` frees what the launcher
+    kept for the report (the pipe's read end); the caller calls it once the
     command has ended or failed to start, also when ``shell_pid`` never
     ran, so it must be safe to call after ``shell_pid`` and more than once.
 
@@ -60,6 +63,8 @@ class Wrapped:
 
 class Launcher(Protocol):
     name: str
+    # Set by pick(): the reasons of the launchers tried before this one.
+    skipped: tuple[Reason, ...]
 
     def probe(self) -> Reason | None:
         """None when this machine can run the launcher, else why not.
@@ -68,15 +73,17 @@ class Launcher(Protocol):
     def check(self, scope: WriteScope) -> Reason | tuple[str, ...]:
         """Whether the launcher can confine this session's scope: a reason
         turns the sandbox off for the session (a workspace that holds the
-        home folder, a filesystem it cannot confine), otherwise the notes
+        home folder or EvoScientist's own folders), otherwise the notes
         the state carries (paths it cannot protect, a kernel gap). Called
         once per session, with the scope at its start."""
 
     def wrap(self, argv: list[str], scope: WriteScope, cwd: Path) -> Wrapped:
-        """Confine ``argv`` to ``scope``. Applies ``scope.writable``,
-        ``scope.protected``, ``scope.reopened``, then ``scope.extra``, then
-        protects the ``EVO_CONFIG``, ``EVO_DATA`` and ``MEMORIES`` entries
-        again and reopens the ``reopened`` entries inside them. Raises
+        """Confine ``argv`` to ``scope``. A launcher that can layer paths
+        applies ``scope.writable``, ``scope.protected``, ``scope.reopened``,
+        then ``scope.extra``, then protects the ``EVO_CONFIG``, ``EVO_DATA``
+        and ``MEMORIES`` entries again and reopens the ``reopened`` entries
+        inside them; one that can only grant (Landlock) leaves out what it
+        cannot protect, as its ``check`` says. Raises
         :class:`SandboxRefused` when the command cannot be confined."""
 
 
@@ -86,25 +93,48 @@ def _bubblewrap() -> Launcher:
     return Bubblewrap()
 
 
+def _landlock() -> Launcher:
+    from .landlock import Landlock
+
+    return Landlock()
+
+
 # Launcher factories per ``sys.platform``, in the order they are tried. A
 # factory imports its module, so other platforms never load it.
-LAUNCHERS: dict[str, list[Callable[[], Launcher]]] = {"linux": [_bubblewrap]}
+LAUNCHERS: dict[str, list[Callable[[], Launcher]]] = {"linux": [_bubblewrap, _landlock]}
 
 
 @functools.cache
 def pick() -> tuple[Launcher | None, Reason | None]:
     """The launcher this process uses, or why there is none.
 
-    When no launcher can run, the last one's reason is given.
+    When no launcher can run, the last one's code is given, with the
+    distinct texts of every launcher tried: Landlock's reason alone would
+    hide how to get bubblewrap running. A launcher's text says why it cannot
+    run and how to fix that; that commands then run unconfined is said once
+    here, since a launcher tried later may still run them.
     """
+    factories = LAUNCHERS.get(sys.platform, [])
+    if factories and uv_tool.docker_image():
+        return None, Reason(
+            Code.OFFICIAL_IMAGE,
+            "EvoScientist runs in its official Docker image, where the "
+            "container is the boundary, so commands run without a sandbox.",
+        )
     reason = Reason(
         Code.NO_LAUNCHER,
         f"No sandbox launcher exists for this platform ({sys.platform}) yet.",
     )
-    for factory in LAUNCHERS.get(sys.platform, []):
+    skipped: list[Reason] = []
+    for factory in factories:
         launcher = factory()
         refused = launcher.probe()
         if refused is None:
+            launcher.skipped = tuple(skipped)
             return launcher, None
-        reason = refused
+        skipped.append(refused)
+    if skipped:
+        texts = [*dict.fromkeys(r.text for r in skipped)]
+        texts.append("Commands run without the sandbox.")
+        reason = Reason(skipped[-1].code, " ".join(texts))
     return None, reason

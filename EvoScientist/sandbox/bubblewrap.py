@@ -12,18 +12,21 @@ the command.
 from __future__ import annotations
 
 import dataclasses
-import glob
 import logging
 import os
-import select
 import subprocess
-import time
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
-from .. import uv_tool
+from ._linux import (
+    EVO_ROLES,
+    failed_start,
+    gpu_nodes,
+    make_missing_folders,
+    read_report,
+)
 from .launcher import SandboxRefused, Wrapped
-from .scope import Entry, Kind, Role, WriteScope, resolved
+from .scope import Entry, WriteScope, resolved
 from .state import RESTART, Code, Reason
 
 logger = logging.getLogger(__name__)
@@ -38,9 +41,6 @@ BWRAP_PATHS = (
 )
 CONTAINER_MARKERS = ("/.dockerenv", "/run/.containerenv")
 APPARMOR_SYSCTL = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
-# NVIDIA (with /dev/nvidia-caps/), AMD's ROCm and WSL2's GPU nodes. A missing
-# /dev/nvidiaN would hide that GPU and renumber the rest.
-GPU_NODES = ("/dev/nvidia*", "/dev/kfd", "/dev/dri/renderD*", "/dev/dxg")
 
 # The host's /proc is bound writable: the NVIDIA library writes
 # /proc/self/task/<tid>/comm and fails without it. Without its own bind,
@@ -55,7 +55,6 @@ _SHM = Path("/dev/shm")
 # Both are needed: --unshare-user lets a root without CAP_SYS_ADMIN start
 # bubblewrap, and --cap-drop ALL keeps root from remounting a read-only path.
 _PRIVILEGE = ("--unshare-user", "--cap-drop", "ALL")
-_EVO_ROLES = (Role.EVO_CONFIG, Role.EVO_DATA, Role.MEMORIES)
 _PROBE_TIMEOUT = 10.0
 _PID_TIMEOUT = 10.0
 
@@ -69,19 +68,12 @@ class Bubblewrap:
         self.bwrap = ""
 
     def probe(self) -> Reason | None:
-        if uv_tool.docker_image():
-            return Reason(
-                Code.OFFICIAL_IMAGE,
-                "EvoScientist runs in its official Docker image, where the "
-                "container is the boundary, so commands run without a sandbox.",
-            )
         bwrap = next((p for p in BWRAP_PATHS if os.access(p, os.X_OK)), None)
         if bwrap is None:
             return Reason(
                 Code.BWRAP_MISSING,
-                "bubblewrap is not installed, so commands run without the "
-                "sandbox. Install bubblewrap with your package manager, then "
-                f"{RESTART}.",
+                "bubblewrap is not installed. Install bubblewrap with your "
+                f"package manager, then {RESTART}.",
             )
         failure = _try_start(bwrap)
         if failure is None:
@@ -103,7 +95,8 @@ class Bubblewrap:
         link = _replaceable_link(scope)
         if link is not None:
             raise SandboxRefused(f"The command did not run: {link}")
-        scope = _create_missing(scope)
+        make_missing_folders((*scope.writable, *scope.reopened))
+        scope = _without_missing(scope)
         read, write = os.pipe()
         # The shell runs only once bubblewrap's setup succeeded: it reports
         # its pid, then becomes the command. dash rejects a two-digit fd in a
@@ -162,21 +155,12 @@ def arguments(
     if scope.extra:
         for entry in scope.extra:
             args += _bind("--bind", entry)
-        evo = [e for e in scope.protected if e.role in _EVO_ROLES]
+        evo = [e for e in scope.protected if e.role in EVO_ROLES]
         args += _protect(evo, mounts)
         for entry in scope.reopened:
             if _inside(entry.path, [e.path for e in evo]):
                 args += _bind("--bind-try", entry)
     return [*args, *_PRIVILEGE, "--", *argv]
-
-
-def gpu_nodes() -> list[str]:
-    """The GPU device nodes on this machine, looked up for each command:
-    ``/dev/nvidia-uvm`` appears only once a CUDA program has run."""
-    found: set[str] = set()
-    for pattern in GPU_NODES:
-        found.update(glob.glob(pattern))
-    return sorted(found)
 
 
 def _protect(entries: Sequence[Entry], mounts: list[Path]) -> list[str]:
@@ -237,7 +221,7 @@ def _failure_reason(failure: str) -> Reason:
         return Reason(
             Code.IN_CONTAINER,
             f"EvoScientist runs inside a container where bubblewrap cannot "
-            f"start ({failure}), so commands run without the sandbox.",
+            f"start ({failure}).",
         )
     try:
         restricted = Path(APPARMOR_SYSCTL).read_text().strip() == "1"
@@ -247,14 +231,14 @@ def _failure_reason(failure: str) -> Reason:
         return Reason(
             Code.USERNS_BLOCKED,
             f"Ubuntu's AppArmor restriction on user namespaces blocks "
-            f"bubblewrap ({failure}), so commands run without the sandbox. An "
+            f"bubblewrap ({failure}). An "
             "administrator can allow it once with an AppArmor profile for "
             f"/usr/bin/bwrap that grants userns; then {RESTART}.",
         )
     return Reason(
         Code.USERNS_BLOCKED,
         f"bubblewrap cannot start on this machine ({failure}); user namespaces "
-        "may be turned off. Commands run without the sandbox.",
+        "may be turned off.",
     )
 
 
@@ -291,23 +275,10 @@ def _writable(folder: Path, scope: WriteScope) -> bool:
     return writable
 
 
-def _create_missing(scope: WriteScope) -> WriteScope:
-    """Create the missing writable folders a mount needs before the launch,
-    and return the scope without the writable entries still missing; nothing
-    is removed after.
-
-    A missing ``sandbox_writable_paths`` entry cannot be told from a file, so
-    it is created as a folder too. A missing writable file (``known_hosts``)
-    is not created. A path still missing is left out: bubblewrap skips a
-    ``--bind-try`` source only when its lookup fails with ``ENOENT``, and one
-    under a file (``ENOTDIR``) would refuse every command.
-    """
-    for entry in (*scope.writable, *scope.reopened):
-        if entry.kind is Kind.DIR and not os.path.lexists(entry.path):
-            try:
-                os.makedirs(entry.path, exist_ok=True)
-            except OSError as exc:
-                logger.debug(f"Left out {entry.path}: {exc}")
+def _without_missing(scope: WriteScope) -> WriteScope:
+    """The scope without the writable entries still missing: bubblewrap skips
+    a ``--bind-try`` source only when its lookup fails with ``ENOENT``, and
+    one under a file (``ENOTDIR``) would refuse every command."""
 
     def present(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:
         return tuple(e for e in entries if os.path.exists(e.path))
@@ -320,43 +291,15 @@ def _create_missing(scope: WriteScope) -> WriteScope:
 def _read_pid(fd: int, popen: subprocess.Popen) -> int:
     """The shell's pid from its report, or :class:`SandboxRefused` when the
     report never comes: bubblewrap's setup failed, or it took too long."""
-    deadline = time.monotonic() + _PID_TIMEOUT
-    poller = select.poll()
-    poller.register(fd, select.POLLIN)
-    data = b""
-    while b"\n" not in data:
-        left = deadline - time.monotonic()
-        if left <= 0:
-            raise SandboxRefused(
-                f"The command did not run: bubblewrap did not start it within "
-                f"{_PID_TIMEOUT:g} s."
-            )
-        if not poller.poll(left * 1000):
-            continue
-        chunk = os.read(fd, 64)
-        if not chunk:
-            break
-        data += chunk
+    data = read_report(fd, _PID_TIMEOUT, "bubblewrap", line=True)
     line = data.split(b"\n", 1)[0].strip()
     if line.isdigit():
         return int(line)
-    try:
-        code = popen.wait(timeout=1)
-    except subprocess.TimeoutExpired:
-        code = None
-    if code is not None and code < 0:
-        # Stopped from outside (a cancel stops the group), not a failed setup.
-        raise SandboxRefused(
-            f"The command did not run: it was stopped (signal {-code}) before "
-            "bubblewrap started it."
-        )
-    exit_code = "" if code is None else f" (exit {code})"
-    said = _last_stderr_line(popen)
-    said = f": {said}" if said else ""
-    logger.warning(f"bubblewrap could not set up the sandbox{exit_code}{said}")
-    raise SandboxRefused(
-        f"The command did not run: bubblewrap could not set up the sandbox"
-        f"{exit_code}{said}."
+    raise failed_start(
+        popen,
+        "bubblewrap",
+        "bubblewrap could not set up the sandbox",
+        _last_stderr_line(popen),
     )
 
 

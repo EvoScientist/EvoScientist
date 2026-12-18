@@ -59,9 +59,15 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq bubblewrap
-      - name: The state names AppArmor's restriction
+      # Pinned to Landlock, so it runs on every runner: ABI 8 on 24.04, 4 on 22.04.
+      - name: Run the sandbox tests under Landlock
+        run: uv run pytest tests/test_sandbox_landlock.py -v -n 4
+        env:
+          EVO_TEST_LANDLOCK: required
+      # bubblewrap is blocked until its profile loads, so Landlock takes over.
+      - name: The state names AppArmor's restriction and runs Landlock
         if: matrix.os != 'ubuntu-22.04'
-        run: uv run pytest -v tests/test_sandbox_bubblewrap.py::test_ubuntus_apparmor_restriction_turns_the_sandbox_off
+        run: uv run pytest -v tests/test_sandbox_bubblewrap.py::test_ubuntus_apparmor_restriction_hands_over_to_landlock
         env:
           EVO_TEST_BWRAP: apparmor
       # 22.04 has no restriction, and the profile does not parse there.

@@ -20,6 +20,7 @@ import pytest
 
 from EvoScientist import agent_shell, sandbox, uv_tool
 from EvoScientist import background as bg
+from EvoScientist.sandbox import _linux as linux
 from EvoScientist.sandbox import bubblewrap as bw
 from EvoScientist.sandbox import launcher as launcher_mod
 from EvoScientist.sandbox.scope import SessionFolders, resolved
@@ -31,7 +32,9 @@ from tests.fakes.sandbox import (
     fresh_sandbox,
     gone,
     make_backend,
+    running_anywhere,
     scope_of,
+    sleeping,
     wait_for,
 )
 
@@ -67,8 +70,12 @@ def home(monkeypatch, tmp_path):
 
 
 def _turn_on(monkeypatch):
+    """bubblewrap as the only launcher, so these tests never run under the
+    Landlock fallback where bubblewrap cannot start."""
     monkeypatch.setenv(sandbox.OPT_IN, "1")
-    monkeypatch.setattr(launcher_mod, "LAUNCHERS", REAL_LAUNCHERS)
+    monkeypatch.setattr(
+        launcher_mod, "LAUNCHERS", {"linux": [launcher_mod._bubblewrap]}
+    )
 
 
 def _fake_bwrap(tmp_path: Path, body: str) -> Path:
@@ -206,9 +213,11 @@ def test_the_gpu_nodes_that_exist_are_listed_and_bound(monkeypatch, tmp_path):
         (tmp_path / name).write_text("")
     (tmp_path / "nvidia-caps").mkdir()
     monkeypatch.setattr(
-        bw, "GPU_NODES", (str(tmp_path / "nvidia*"), str(tmp_path / "kfd"), "/no/dxg")
+        linux,
+        "GPU_NODES",
+        (str(tmp_path / "nvidia*"), str(tmp_path / "kfd"), "/no/dxg"),
     )
-    nodes = bw.gpu_nodes()
+    nodes = linux.gpu_nodes()
     wrapped = bw.Bubblewrap().wrap(["true"], sandbox.WriteScope((), (), ()), tmp_path)
     wrapped.release()
     os.close(wrapped.pass_fds[0])
@@ -382,6 +391,7 @@ def test_the_state_says_why_bubblewrap_cannot_run(
     # A fix the user makes takes a restart, of a background server too.
     fixable = machine in ("no bwrap", "AppArmor's restriction")
     assert ("EvoSci server stop" in box.state.reason.text) is fixable
+    assert box.state.reason.text.count("run without") == 1
     # Off: commands run as without the sandbox.
     assert box.wrap(launch) is launch
 
@@ -390,13 +400,19 @@ def test_the_state_says_why_bubblewrap_cannot_run(
     os.environ.get("EVO_TEST_BWRAP") != "apparmor",
     reason="the CI step that runs before bubblewrap's AppArmor profile is loaded",
 )
-def test_ubuntus_apparmor_restriction_turns_the_sandbox_off(monkeypatch, tmp_path):
-    _turn_on(monkeypatch)
+def test_ubuntus_apparmor_restriction_hands_over_to_landlock(monkeypatch, tmp_path):
+    monkeypatch.setenv(sandbox.OPT_IN, "1")
+    monkeypatch.setattr(launcher_mod, "LAUNCHERS", REAL_LAUNCHERS)
+    work = tmp_path / "ws"
+    work.mkdir()
 
-    reason = sandbox.for_session(tmp_path, None, None, dangerous=False).state.reason
+    reason = bw.Bubblewrap().probe()
+    state = sandbox.for_session(work, None, None, dangerous=False).state
 
     assert reason.code is Code.USERNS_BLOCKED
     assert "AppArmor" in reason.text
+    assert state.launcher == "landlock"
+    assert "bubblewrap cannot start here (userns_blocked)" in state.notes[0]
 
 
 # --------------------------------------------------------------------------- #
@@ -647,42 +663,14 @@ def test_commands_see_and_stop_processes_outside(work):
     assert bg.poll_status(job) == "error"
 
 
-def _sleeping(marker: str) -> list:
-    """The ``sleep`` children with ``marker`` in their command line, not the
-    shell or bubblewrap whose command line holds it too."""
-    import psutil
-
-    found = []
-    for child in children_running(marker):
-        try:
-            if child.name() == "sleep":
-                found.append(child)
-        except psutil.Error:
-            pass
-    return found
-
-
-def _running_anywhere(marker: str) -> bool:
-    """Whether a live process anywhere has ``marker`` in its command line: a
-    leaked child is reparented and no longer counts as this test's."""
-    import psutil
-
-    for proc in psutil.process_iter(["cmdline", "status"]):
-        if proc.info["status"] != psutil.STATUS_ZOMBIE and marker in " ".join(
-            proc.info["cmdline"] or ()
-        ):
-            return True
-    return False
-
-
 def test_stop_process_and_the_timeout_stop_the_command_and_its_children(work):
     box = sandbox.for_session(work, None, None, dangerous=False)
     job = bg.launch("sleep 48 & wait", str(work), sandbox=box)
-    assert gone(lambda: not _sleeping("sleep 48"))
+    assert gone(lambda: not sleeping("sleep 48"))
 
     bg.stop(job)
 
-    assert gone(lambda: _running_anywhere("sleep 48"))
+    assert gone(lambda: running_anywhere("sleep 48"))
     assert bg.poll_status(job) == "interrupted"
     result = make_backend(work).execute(
         "sleep 49 & echo $! > child.txt; wait", timeout=1
@@ -690,7 +678,7 @@ def test_stop_process_and_the_timeout_stop_the_command_and_its_children(work):
     assert result.exit_code == 124
     # The child had started, so its absence below means it was stopped.
     assert wait_for(work / "child.txt").isdigit()
-    assert gone(lambda: _running_anywhere("sleep 49"))
+    assert gone(lambda: running_anywhere("sleep 49"))
 
 
 def test_devices_privileges_and_sockets(monkeypatch, tmp_path, work):
@@ -705,7 +693,7 @@ def test_devices_privileges_and_sockets(monkeypatch, tmp_path, work):
     server = socket.socket(socket.AF_UNIX)
     server.bind("s.sock")
     server.listen(1)
-    nodes = " ".join(bw.gpu_nodes())
+    nodes = " ".join(linux.gpu_nodes())
     connect = (
         "import socket; s = socket.socket(socket.AF_UNIX); "
         "s.connect('../outside/s.sock'); print('CONNECTED')"
