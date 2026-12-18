@@ -125,6 +125,71 @@ def test_remember_and_publish_roundtrip(monkeypatch):
         _stop_loop(loop, thread)
 
 
+def test_serve_attaches_async_plot_to_the_parent_reply(monkeypatch, workspace):
+    from EvoScientist.cli import async_notifier
+    from EvoScientist.cli.commands import _serve_drain_notifications
+    from EvoScientist.paths import SessionDirs
+    from EvoScientist.runtime import AsyncRuntime
+    from tests.fakes.serve import runtime_state
+
+    plot = workspace.root / "plot.png"
+    plot.write_bytes(b"plot")
+    report = workspace.root / "report.pdf"
+    report.write_bytes(b"report")
+
+    async def parent(request):
+        # The parent also lists a sibling, suppressing its later notification.
+        if getattr(request, "async_media_runs", None) is not None:
+            request.async_media_runs["writer"] = "second"
+        yield {"type": "done", "response": "Plot ready"}
+
+    async def writes(task_id, run_id):
+        path = {("child", "run"): "/plot.png", ("writer", "second"): "/report.pdf"}
+        return [
+            {
+                "type": "tool_call",
+                "name": "write_file",
+                "id": "w",
+                "args": {"file_path": path[task_id, run_id]},
+            },
+            {"type": "tool_result", "name": "write_file", "id": "w", "success": True},
+        ]
+
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    loop, publish, thread = _install_fake_bus(monkeypatch)
+    try:
+        with AsyncRuntime(thread_name="test-plot") as runtime:
+            state = runtime_state(dirs=SessionDirs(workspace), async_runtime=runtime)
+            gateway = state.runtime_gateways.graph_gateway
+            gateway.stream = parent
+            gateway.state_values = {"async_tasks": {"child": {"run_id": "run"}}}
+            monkeypatch.setattr(gateway, "get_run_events", writes, raising=False)
+            msg = _make_msg(metadata={"thread_root": "root-1"})
+            channel_cli.remember_channel_origin(state.thread_id, msg)
+            async_notifier.enqueue_task_notification(
+                async_notifier.AsyncTaskNotification(
+                    "child",
+                    "data-analysis-agent",
+                    "success",
+                    "",
+                    origin_cli_thread_id=state.thread_id,
+                    run_id="run",
+                )
+            )
+            _serve_drain_notifications(
+                runtime_state=state, model=None, show_thinking=False
+            )
+        _wait_for_publish(publish)
+        publish.assert_called_once()
+        sent = publish.call_args.args[0]
+        assert (sent.channel, sent.chat_id) == (msg.channel_type, msg.chat_id)
+        assert sent.metadata == msg.metadata
+        assert sent.content == "Plot ready"
+        assert sent.media == [str(plot.resolve()), str(report.resolve())]
+    finally:
+        _stop_loop(loop, thread)
+
+
 def test_origin_remembers_sender_distinct_from_chat_id():
     """The origin stores the human-readable sender separately from chat_id, so
     the notifier closer can show the same handle a normal turn shows.

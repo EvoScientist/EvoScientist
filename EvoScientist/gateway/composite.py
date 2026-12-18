@@ -287,6 +287,9 @@ class CompositeGraphGateway:
     ) -> str:
         return await self._execute.get_run_status(target, thread_id, run_id)
 
+    async def get_run_events(self, thread_id: str, run_id: str) -> list[GraphEvent]:
+        return await self._execute.get_run_events(thread_id, run_id)
+
     async def get_process_status(
         self,
         target: GraphTarget,

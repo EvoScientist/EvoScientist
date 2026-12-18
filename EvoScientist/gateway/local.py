@@ -175,6 +175,7 @@ class LocalGraphGateway:
             goal_request=request.goal_request,
             bg_processes=request.bg_processes,
             notified_async_runs=request.notified_async_runs,
+            async_media_runs=request.async_media_runs,
         )
         try:
             async for event in inner:
@@ -275,6 +276,11 @@ class LocalGraphGateway:
         client = self._dev_server_client()
         run = await client.runs.get(thread_id, run_id)
         return run["status"]
+
+    async def get_run_events(self, thread_id: str, run_id: str) -> list[GraphEvent]:
+        from .server import async_run_events
+
+        return await async_run_events(self._dev_server_client(), thread_id, run_id)
 
     async def get_process_status(
         self,

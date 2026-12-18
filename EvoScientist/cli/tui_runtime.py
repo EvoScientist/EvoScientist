@@ -134,6 +134,7 @@ def run_streaming(
     approve_all_at_start: bool = False,
     bg_processes: dict[str, dict] | None = None,
     notified_async_runs: dict[str, str] | None = None,
+    async_media_runs: dict[str, str] | None = None,
     goal_request: dict[str, Any] | None = None,
 ) -> str:
     """Run streaming with the selected backend."""
@@ -167,6 +168,7 @@ def run_streaming(
         goal_request=goal_request,
         bg_processes=bg_processes,
         notified_async_runs=notified_async_runs,
+        async_media_runs=async_media_runs,
     )
 
 
