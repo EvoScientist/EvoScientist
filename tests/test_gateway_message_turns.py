@@ -504,8 +504,13 @@ def marker_only(monkeypatch):
     monkeypatch.setattr(server_mod, "_REPLAY_SETTLE_SECONDS", 0.01)
 
 
+@pytest.mark.parametrize(
+    ("status", "end"),
+    [("success", "completed"), ("error", "failed"), ("interrupted", "interrupted")],
+    ids=["success", "error", "interrupted"],
+)
 async def test_turn_starts_its_run_once_the_newest_runs_end_is_replayed(
-    marker_only,
+    status, end, marker_only
 ):
     stream = FakeLangGraphThreadStream(
         THREAD_ID,
@@ -515,10 +520,10 @@ async def test_turn_starts_its_run_once_the_newest_runs_end_is_replayed(
             _finish(),
             _lifecycle("run-1", "completed"),
         ],
-        replay=_earlier_run("run-0", "old answer"),
+        replay=[*_earlier_run("run-0", "old answer")[:-1], _lifecycle("run-0", end)],
         stay_open=True,
     )
-    stream.run.earlier_runs = [_finished_run("run-0")]
+    stream.run.earlier_runs = [_finished_run("run-0", status)]
     gateway, _ = _gateway(stream, values=_EARLIER_STATE)
 
     events = await _turn(gateway, "second")
@@ -588,7 +593,10 @@ class _StalledReplayStream(FakeLangGraphThreadStream):
         await asyncio.Event().wait()
 
 
-async def test_turn_after_a_replay_stalled_inside_a_run_reads_its_run_live():
+async def test_turn_after_a_replay_stalled_inside_a_run_reads_its_run_live(
+    monkeypatch,
+):
+    monkeypatch.setattr(server_mod, "_REPLAY_SETTLE_SECONDS", 0.01)
     stream = _StalledReplayStream(
         THREAD_ID,
         events=[
@@ -1240,6 +1248,48 @@ async def test_skip_replay_uses_a_newest_run_lookup_within_the_quiet_window():
 
     assert skipped == len(replay)
     assert clock.now == pytest.approx(1.6 + server_mod._REPLAY_SETTLE_SECONDS)
+
+
+@pytest.mark.parametrize(
+    ("second_at", "skipped_count", "ends_at"),
+    [
+        # Within what the lookup left of the window: the window restarts.
+        pytest.param(1.8, 3, 4.5, id="next-envelope-in-time"),
+        # The lookup spent 1.5 s of the 2 s window: the skip ends at 2.1 s.
+        pytest.param(2.2, 1, 2.1, id="window-runs-out"),
+    ],
+)
+async def test_skip_replay_counts_a_quiet_lookup_only_toward_the_next_gap(
+    second_at, skipped_count, ends_at
+):
+    clock = _Clock()
+    looked_up = asyncio.Event()
+
+    async def held_replay() -> AsyncIterator[Any]:
+        yield _lifecycle("run-0", "running")
+        await looked_up.wait()
+        yield _text("a", "0-1")
+        yield _text("b", "0-2")
+        await asyncio.Event().wait()
+
+    async def newest_run() -> str | None:
+        looked_up.set()
+        return None
+
+    async with _ThreadEvents(
+        held_replay(),
+        quiet_seconds=2.0,
+        first_event_seconds=5.0,
+        max_seconds=30.0,
+        clock=clock,
+        wait_for=_arrivals_wait_for(
+            clock, [0.1, second_at, second_at + 0.7], lookup_seconds=1.5
+        ),
+    ) as events:
+        skipped = await events.skip_replay(newest_run)
+
+    assert skipped == skipped_count
+    assert clock.now == pytest.approx(ends_at)
 
 
 @pytest.mark.parametrize(

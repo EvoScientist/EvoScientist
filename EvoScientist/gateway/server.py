@@ -474,7 +474,9 @@ class _ThreadEvents:
         asked once the first envelope arrived, so the server has taken the
         replay's snapshot: a run that started later is not the replay's, and
         its end never comes. Once that run's root end has been skipped, the
-        quiet window shrinks to ``_REPLAY_SETTLE_SECONDS``.
+        quiet window shrinks to ``_REPLAY_SETTLE_SECONDS``. While waiting for
+        that end, a quiet stretch inside an open replayed run does not end the
+        skip; if that wait reaches the cap, ``_ReplayCapError`` is raised.
 
         Timeouts are read from the module ``_REPLAY_*`` constants when the
         constructor left them unset, so tests can lower them for the suite.
@@ -527,8 +529,8 @@ class _ThreadEvents:
             try:
                 event = await self._wait_for(self._queue.get(), timeout)
             except TimeoutError:
-                # A wait shorter than the quiet window means the overall cap
-                # trimmed the timeout, so replay is still unfinished.
+                # After the first envelope, raise if the cap cut the gap
+                # short or ended the wait inside an open run.
                 if skipped > 0 and (timeout < gap or inside_run):
                     raise _ReplayCapError(
                         f"Thread history replay did not finish within {max_seconds:g}s"
