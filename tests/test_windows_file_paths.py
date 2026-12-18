@@ -21,6 +21,7 @@ from EvoScientist import agent_shell, backends, paths
 from EvoScientist.channels.base import Channel, RawIncoming
 from EvoScientist.cli.file_mentions import resolve_file_mentions
 from EvoScientist.middleware import windows_paths
+from EvoScientist.middleware.hitl import ToolCallApprovalMiddleware
 from EvoScientist.middleware.windows_paths import WindowsFilePathMiddleware
 from EvoScientist.stream.events import build_agent_stream_input
 
@@ -646,16 +647,41 @@ def test_middleware_does_nothing_off_windows(monkeypatch):
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
-    ("earlier_tool", "earlier_path", "refused"),
+    ("earlier_tool", "earlier_path", "earlier_edited", "edited_path", "refused"),
     [
-        ("write_file", r"C:\Users\me\ws\a.md", True),
-        ("delete", "/C:/Users/me/ws/a.md", True),
-        ("write_file", r"C:\Users\me\ws\b.md", False),
-        ("read_file", r"C:\Users\me\ws\a.md", False),
+        ("write_file", r"C:\Users\me\ws\a.md", None, None, True),
+        ("delete", "/C:/Users/me/ws/a.md", None, None, True),
+        ("write_file", r"C:\Users\me\ws\b.md", None, None, False),
+        ("read_file", r"C:\Users\me\ws\a.md", None, None, False),
+        # A reviewer's edit of either call is the path that runs.
+        ("write_file", r"C:\Users\me\ws\b.md", None, r"C:\Users\me\ws\b.md", True),
+        ("write_file", r"C:\Users\me\ws\a.md", None, r"C:\Users\me\ws\c.md", False),
+        (
+            "delete",
+            r"C:\Users\me\ws\b.md",
+            r"C:\Users\me\ws\c.md",
+            r"C:\Users\me\ws\b.md",
+            False,
+        ),
+    ],
+    ids=[
+        "write",
+        "delete",
+        "other-path",
+        "read",
+        "edited-onto",
+        "edited-off",
+        "both-edited",
     ],
 )
 def test_middleware_refuses_a_parallel_mutation_of_the_same_drive_path(
-    monkeypatch, asynchronous, earlier_tool, earlier_path, refused
+    monkeypatch,
+    asynchronous,
+    earlier_tool,
+    earlier_path,
+    earlier_edited,
+    edited_path,
+    refused,
 ):
     monkeypatch.setattr(windows_paths, "os", SimpleNamespace(name="nt"))
     earlier = {
@@ -673,6 +699,18 @@ def test_middleware_refuses_a_parallel_mutation_of_the_same_drive_path(
         "id": "call-1",
     }
     state = {"messages": [AIMessage("", tool_calls=[earlier, later])]}
+    edits = {}
+    if earlier_edited is not None:
+        edits["call-0"] = {"name": earlier_tool, "args": {"file_path": earlier_edited}}
+    if edited_path is not None:
+        edits["call-1"] = {
+            "name": "edit_file",
+            "args": {**later["args"], "file_path": edited_path},
+        }
+    if edits:
+        state["hitl_edited_tool_calls"] = edits
+    # As in the agent: the approval outside the path rewrite.
+    approval = ToolCallApprovalMiddleware(interrupt_on={})
     mw = WindowsFilePathMiddleware()
 
     def run(call):
@@ -682,18 +720,25 @@ def test_middleware_refuses_a_parallel_mutation_of_the_same_drive_path(
             async def ahandler(req):
                 return "done"
 
-            return asyncio.run(mw.awrap_tool_call(request, ahandler))
-        return mw.wrap_tool_call(request, lambda req: "done")
+            return asyncio.run(
+                approval.awrap_tool_call(
+                    request, lambda req: mw.awrap_tool_call(req, ahandler)
+                )
+            )
+        return approval.wrap_tool_call(
+            request, lambda req: mw.wrap_tool_call(req, lambda r: "done")
+        )
 
     assert run(earlier) == "done"
     result = run(later)
     if refused:
+        error = "Error: parallel file mutations to the same path are not allowed."
         assert result.status == "error"
         assert result.name == "edit_file"
         assert result.tool_call_id == "call-1"
-        assert result.content == (
-            "Error: parallel file mutations to the same path are not allowed."
-        )
+        assert result.content.endswith(error)
+        # A refused edit still tells the model a reviewer replaced the call.
+        assert (result.content != error) == (edited_path is not None)
     else:
         assert result == "done"
 
