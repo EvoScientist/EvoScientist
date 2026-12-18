@@ -1204,13 +1204,14 @@ def test_the_session_asks_the_agents_python_for_its_environment(monkeypatch, tmp
     work = tmp_path / "ws"
     work.mkdir()
     venv = tmp_path / "venv"
-    venv.mkdir()
-    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", venv], check=True)
     # A pyenv-style shim: a script, not a link, that picks the Python from
     # the folder it runs in.
     shim = tmp_path / "shims" / "python"
     shim.parent.mkdir()
-    shim.write_text(f'#!/bin/sh\n[ "$PWD" = "{resolved(work)}" ] && echo "{venv}"\n')
+    shim.write_text(
+        f'#!/bin/sh\n[ "$PWD" = "{resolved(work)}" ] && exec "{venv}/bin/python" "$@"\n'
+    )
     shim.chmod(0o755)
     monkeypatch.setattr(
         "EvoScientist.setup.research_env.agent_python", lambda: str(shim)
