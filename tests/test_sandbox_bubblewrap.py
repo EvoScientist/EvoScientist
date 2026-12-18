@@ -272,6 +272,7 @@ def test_a_writable_folder_that_cannot_be_made_is_left_out(tmp_path, home):
         wrapped.release()
         os.close(wrapped.pass_fds[0])
         assert not (locked / "new").exists()
+        assert str(resolved(locked / "new")) not in wrapped.argv
     finally:
         locked.chmod(0o700)
 
