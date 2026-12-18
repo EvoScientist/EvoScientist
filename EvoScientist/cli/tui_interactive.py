@@ -1892,7 +1892,7 @@ def run_textual_interactive(
             todo_w: TodoWidget | None = None
             tool_widgets: dict[str, ToolCallWidget] = {}
             subagent_widgets: dict[str, SubAgentWidget] = {}
-            # Sub-agents left running at another one's pause, by ``task`` call.
+            # Sub-agents left running at a pause another agent raised, by ``task`` call.
             detached_boxes: dict[str, SubAgentWidget] = {}
             panel_widgets: dict[str, PanelWidget] = {}
 

@@ -35,8 +35,9 @@ from deepagents.backends.protocol import (
     WriteResult,
 )
 
-from . import paths, shell_syntax
+from . import paths, sandbox, shell_syntax
 from .cancellation import bind_cancel_event, current_cancel_event
+from .sandbox import SandboxRefused
 
 if TYPE_CHECKING:
     from langgraph.types import Command
@@ -3490,6 +3491,9 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
     - Compatible with LangGraph checkpointer (no thread locks)
     """
 
+    # AutoSkills' backend works in its proposal folder (see EvoScientist.sandbox).
+    _AUTOSKILL = False
+
     def __init__(
         self,
         root_dir: str = ".",
@@ -3572,6 +3576,15 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         # start folder would make `pwd` print the link instead, and absolute
         # paths built from it would miss the workspace.
         self._env = {**self._env, "PWD": str(self.cwd)}
+        # Built here so every builder's backend gets it; shared with this
+        # session's run_in_background.
+        self._sandbox = sandbox.for_session(
+            self.cwd,
+            skills_dir,
+            media_dir,
+            dangerous=dangerous,
+            autoskill=self._AUTOSKILL,
+        )
         # Override parent's "local-" prefix with our own
         self._sandbox_id = f"evosci-{uuid.uuid4().hex[:8]}"
         # Ensure working directory exists
@@ -3966,6 +3979,7 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         launch: agent_shell.ShellLaunch | None = None
         try:
             launch = agent_shell.prepare(command, self._env)
+            launch = self._sandbox.wrap(launch)
             process_options: dict[str, object] = {}
             if os.name == "nt":
                 process_options["creationflags"] = (
@@ -3974,20 +3988,28 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
             else:
                 process_options["start_new_session"] = True
 
-            process = subprocess.Popen(
-                launch.args,
-                shell=launch.shell,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,
-                text=True,
-                env=launch.env,
-                cwd=str(self.cwd),
-                **launch.text_options,
-                **process_options,
-            )
+            try:
+                process = subprocess.Popen(
+                    launch.args,
+                    shell=launch.shell,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    stdin=subprocess.DEVNULL,
+                    text=True,
+                    env=launch.env,
+                    cwd=str(self.cwd),
+                    pass_fds=launch.pass_fds,
+                    **launch.text_options,
+                    **process_options,
+                )
+            finally:
+                launch.close_pass_fds()
             launch.started(process)
             _register_shell_process(cancel_event, process)
+            # Unused here, but a launcher that reports the pid refuses the
+            # command when its start went wrong. After the registration, so a
+            # cancel while it waits stops the process and ends the wait.
+            launch.pid(process)
             deadline = time.monotonic() + effective_timeout
             drain_deadline: float | None = None
 
@@ -4077,8 +4099,19 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
                     exit_code=process.returncode,
                     truncated=truncated,
                 )
-        except agent_shell.BashMissingError as exc:
-            response = ExecuteResponse(output=str(exc), exit_code=1, truncated=False)
+        except (agent_shell.BashMissingError, SandboxRefused) as exc:
+            if process is not None:
+                _terminate_process_tree(process)
+            # A cancel during the launcher's pid wait stops it, which fails
+            # the report: the command was cancelled, not refused.
+            if cancel_event is not None and cancel_event.is_set():
+                response = ExecuteResponse(
+                    output="Command cancelled.", exit_code=130, truncated=False
+                )
+            else:
+                response = ExecuteResponse(
+                    output=str(exc), exit_code=1, truncated=False
+                )
         except Exception as exc:
             if process is not None:
                 _terminate_process_tree(process)
@@ -4195,6 +4228,8 @@ class AutoskillProposalSandboxBackend(CustomSandboxBackend):
     to the proposal root so validation commands can inspect generated skill
     folders without executing in the user's project workspace.
     """
+
+    _AUTOSKILL = True
 
     _RAW_WRITE_ERROR = (
         "Raw workspace writes are blocked for AutoSkills. Write proposal files "

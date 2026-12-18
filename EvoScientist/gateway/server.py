@@ -2568,7 +2568,7 @@ class LangGraphServerGateway:
             # Calls whose result did not stream: those that ran on beside the
             # pause this run resumed, and at the run's end any call still
             # open (a result a middleware wrote without the tool reporting).
-            late_calls = running_at_pause | (
+            late_calls = processor.unshown(running_at_pause) | (
                 set() if at_pause else processor.open_tool_calls()
             )
             if late_calls:

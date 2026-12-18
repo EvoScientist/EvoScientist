@@ -17,6 +17,7 @@ from EvoScientist.backends import (
     REJECT_WAIT_NOTICE,
     REJECT_WAIT_NOTICE_GRACE_SECONDS,
 )
+from EvoScientist.channels.consumer import RESUME_WAIT_NOTICE
 from EvoScientist.channels.hitl_budget import HITL_BUDGET_STOP_NOTICE
 from EvoScientist.channels.interaction import REJECTED_FEEDBACK, ApprovalOutcome
 from EvoScientist.paths import Workspace
@@ -687,7 +688,7 @@ class TestConsumerClosesAtADecline:
     """The standalone consumer: reject, timeout, stop and an unrecognized reply."""
 
     @staticmethod
-    def _consumer(stream, media_dir, agent):
+    def _consumer(stream, media_dir, agent, *, inference_timeout=5.0):
         from EvoScientist.channels.bus.message_bus import MessageBus
         from EvoScientist.channels.channel_manager import ChannelManager
         from EvoScientist.channels.consumer import InboundConsumer
@@ -706,7 +707,7 @@ class TestConsumerClosesAtADecline:
             graph_gateway=gateway,
             max_concurrent=2,
             max_pending=10,
-            inference_timeout=5.0,
+            inference_timeout=inference_timeout,
             drain_timeout=10.0,
         )
         return consumer, bus, gateway
@@ -864,6 +865,81 @@ class TestConsumerClosesAtADecline:
         assert len(gateway.requests) == 2
         assert closed_at_call == [False, True]
         assert _closed(agent) == [REJECTED]
+
+    @pytest.mark.parametrize(
+        ("pause", "busy", "then"),
+        [
+            ("approval", False, None),
+            ("approval", True, None),
+            ("approval", True, "stalls"),
+            ("approval", True, "idle"),
+            ("question", True, None),
+            ("cancelled question", True, None),
+        ],
+        ids=[
+            "idle",
+            "busy",
+            "busy, then stalls after its first event",
+            "busy, then idle at the next answer",
+            "busy at a question's answer",
+            "busy at a cancelled question",
+        ],
+    )
+    async def test_an_answer_queued_behind_the_steps_other_tasks_is_not_timed_out(
+        self, tmp_path, pause, busy, then
+    ):
+        """An answer sent while the step's other tasks run gets no event until
+        they end: its first event is given longer than the idle timeout, and a
+        person who answered is told once. A session grant's answer and a
+        cancelled question get no notice, and an answer sent to an idle thread
+        keeps the idle timeout."""
+        agent = _parked_agent()
+        idle_timeout = 0.1
+        # An approval's reply grants the session, so the run's second approval
+        # is answered without a prompt; a question's answer ends the run.
+        last_call = 3 if pause == "approval" else 2
+
+        async def _fake_stream(_request):
+            call = len(gateway.requests)
+            if call > 1:
+                if then == "idle":
+                    gateway.busy_until_waited = False
+                # The resume's run starts after the idle timeout has passed.
+                await asyncio.sleep(idle_timeout * 3)
+            if call < last_call:
+                if pause != "approval":
+                    yield {
+                        "type": "ask_user",
+                        "interrupt_id": "q-1",
+                        "questions": [{"question": "?"}],
+                    }
+                else:
+                    yield interrupt_event(call)
+                return
+            yield {"type": "text", "content": "finished"}
+            if then == "stalls":
+                await asyncio.sleep(idle_timeout * 3)
+            yield {"type": "done", "content": "finished"}
+
+        consumer, bus, gateway = self._consumer(
+            _fake_stream, tmp_path, agent, inference_timeout=idle_timeout
+        )
+        gateway.busy_until_waited = busy
+        await self._send(bus)
+        task = asyncio.create_task(consumer.run())
+        sent = [(await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)).content]
+        cancelled = pause == "cancelled question"
+        await self._send(bus, content="cancel" if cancelled else "auto")
+        delivered = busy and then is None
+        last = "finished" if delivered else "Sorry, the response timed out"
+        async with asyncio.timeout(10.0):
+            while not sent[-1].startswith(last):
+                sent.append((await bus.consume_outbound()).content)
+        await self._stop(consumer, task)
+
+        told = busy and not cancelled
+        assert sent.count(RESUME_WAIT_NOTICE) == (1 if told else 0)
+        assert len(gateway.requests) == (last_call if busy else 2)
 
     async def test_an_unrecognized_reply_resumes_the_approved_sibling_first(
         self, tmp_path

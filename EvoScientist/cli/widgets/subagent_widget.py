@@ -345,7 +345,7 @@ class SubAgentWidget(Vertical):
 
     def detach(self) -> None:
         """Show the sub-agent as going on in the background: the turn stopped
-        at another sub-agent's pause, and its ``task`` result ends it later.
+        at a pause another agent raised, and its ``task`` result ends it later.
         Nothing reports its calls any more, so their timers stop."""
         self._is_active = False
         self._detached = True
