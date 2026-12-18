@@ -38,6 +38,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
+from .. import uv_tool
 from ._install import (
     kill_tree,
     remove_stale_temp_dirs,
@@ -94,7 +95,7 @@ _SYSTEM_PYTHON_PROBE = (
 _MIN_PYTHON = (3, 9)
 # Files that mark an environment EvoScientist's installer made (uv tool
 # install; the Docker image's /opt/venv). uv builds both without pip.
-_MANAGED_ENV_MARKERS = ("uv-receipt.toml", ".evoscientist-managed")
+_MANAGED_ENV_MARKERS = (uv_tool.RECEIPT_NAME, uv_tool.DOCKER_MARKER)
 # Seconds venv creation and pip may go without printing anything or writing
 # a file before they are stopped; no limit while they make progress.
 _SILENCE_LIMIT = 300

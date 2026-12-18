@@ -36,3 +36,49 @@ jobs:
       # The per-test timeout comes from pyproject.toml.
       - name: Run pytest
         run: uv run pytest -v -n 4 --dist worksteal
+
+  # The Linux sandbox under the real bubblewrap. The runners do not ship it,
+  # and on Ubuntu 24.04 AppArmor blocks it until a profile is loaded, so the
+  # state's reason is checked first, then the profile is loaded.
+  sandbox-linux:
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          python-version: "3.12"
+          cache-dependency-glob: "**/pyproject.toml"
+      - name: Install dependencies
+        run: uv sync --dev
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+      # Pinned to Landlock, so it runs on every runner: ABI 8 on 24.04, 4 on 22.04.
+      - name: Run the sandbox tests under Landlock
+        run: uv run pytest tests/test_sandbox_landlock.py -v -n 4
+        env:
+          EVO_TEST_LANDLOCK: required
+      # bubblewrap is blocked until its profile loads, so Landlock takes over.
+      - name: The state names AppArmor's restriction and runs Landlock
+        if: matrix.os != 'ubuntu-22.04'
+        run: uv run pytest -v tests/test_sandbox_bubblewrap.py::test_ubuntus_apparmor_restriction_hands_over_to_landlock
+        env:
+          EVO_TEST_BWRAP: apparmor
+      # 22.04 has no restriction, and the profile does not parse there.
+      - name: Load bubblewrap's AppArmor profile
+        if: matrix.os != 'ubuntu-22.04'
+        run: |
+          printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' \
+            'profile bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '}' \
+            | sudo tee /etc/apparmor.d/bwrap
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+      - name: Run the sandbox tests under bubblewrap
+        run: uv run pytest tests/test_sandbox_bubblewrap.py -v -n 4
+        env:
+          EVO_TEST_BWRAP: required
