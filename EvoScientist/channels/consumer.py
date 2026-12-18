@@ -264,7 +264,8 @@ class InboundConsumer:
     agent:
         The local agent object used by local graph gateway targets.
     thread_id:
-        Default thread ID for agent conversations.
+        Thread ID prefix for local agent conversations, suffixed by channel
+        and chat ID. When empty, the gateway creates each chat's thread ID.
     workspace:
         The channel's project: every turn's target names it.
     graph_gateway:
@@ -327,7 +328,7 @@ class InboundConsumer:
         self._on_message_sent = on_message_sent
         self._sessions: OrderedDict[str, str] = (
             OrderedDict()
-        )  # sender_id -> thread_id (LRU)
+        )  # session_key -> thread_id (LRU)
 
         # Per-chat locks: same chat is processed serially (bounded)
         self._chat_locks: dict[str, asyncio.Lock] = {}
@@ -357,26 +358,26 @@ class InboundConsumer:
         # the other tasks of its step after the turn ended.
         self._declined_closes: dict[str, asyncio.Task[None]] = {}
 
-    async def _get_thread_id(self, sender_id: str) -> str:
-        """Get or create a thread ID for the given sender.
+    async def _get_thread_id(self, session_key: str) -> str:
+        """Get or create a thread ID for the given channel and chat.
 
-        Uses LRU ordering: recently accessed senders are moved to the
-        end, so eviction always removes the least-recently-active sender.
+        Uses LRU ordering: recently accessed chats are moved to the
+        end, so eviction always removes the least-recently-active chat.
         """
-        if sender_id in self._sessions:
-            self._sessions.move_to_end(sender_id)
-            return self._sessions[sender_id]
+        if session_key in self._sessions:
+            self._sessions.move_to_end(session_key)
+            return self._sessions[session_key]
 
         if len(self._sessions) >= _MAX_SESSIONS:
             # Evict the least-recently-used entry
             self._sessions.popitem(last=False)
         if self.thread_id:
-            self._sessions[sender_id] = f"{self.thread_id}:{sender_id}"
+            self._sessions[session_key] = f"{self.thread_id}:{session_key}"
         else:
-            self._sessions[sender_id] = await self.graph_gateway.create_thread(
+            self._sessions[session_key] = await self.graph_gateway.create_thread(
                 self._target
             )
-        return self._sessions[sender_id]
+        return self._sessions[session_key]
 
     @property
     def _target(self) -> GraphTarget:
@@ -502,13 +503,13 @@ class InboundConsumer:
             return
 
         # Resolved only for real agent turns — a consumed prompt reply must
-        # not create a graph thread or touch the sender-session LRU.
+        # not create a graph thread or touch the chat-session LRU.
         channel = self._get_channel(msg.channel)
 
         async with self._chat_locks[session_key]:
-            # Under the lock: the turn before may have dropped the sender's
+            # Under the lock: the turn before may have dropped the chat's
             # thread (a pause it could not close).
-            thread_id = await self._get_thread_id(msg.sender_id)
+            thread_id = await self._get_thread_id(session_key)
             refeed = None
             if await self._wait_for_close(msg, thread_id):
                 refeed = await self._stream_with_hitl(
@@ -528,7 +529,7 @@ class InboundConsumer:
                 if len(self._chat_locks) > _MAX_CHAT_LOCKS:
                     self._evict_chat_locks()
             async with self._chat_locks[session_key]:
-                thread_id = await self._get_thread_id(refeed.sender_id)
+                thread_id = await self._get_thread_id(session_key)
                 if not await self._wait_for_close(refeed, thread_id):
                     break
                 refeed = await self._stream_with_hitl(
@@ -573,9 +574,8 @@ class InboundConsumer:
         A decline waits for the other tasks of the step in the background,
         so the turn ends at once and gives up its chat lock and worker; the
         thread's next turn waits for that close (``_wait_for_close``). It
-        closes only *pauses* (the turn's interrupt ids): the sender's other
-        chat shares the thread and may have moved it on meanwhile. A stop
-        does not wait: it cancels the other tasks.
+        closes only *pauses* (the turn's interrupt ids). A stop does not
+        wait: it cancels the other tasks.
         """
         from ..backends import (
             close_parked_checkpoint,
@@ -1081,10 +1081,10 @@ class InboundConsumer:
             await self._reply(msg, BUSY_THREAD_GAVE_UP_NOTICE)
 
         except PauseNotClosedError:
-            # A chat has no /new: the sender's next message starts a new
+            # A chat has no /new: the chat's next message starts a new
             # conversation instead of meeting the same pause.
-            if self._sessions.get(msg.sender_id) == thread_id:
-                del self._sessions[msg.sender_id]
+            if self._sessions.get(session_key) == thread_id:
+                del self._sessions[session_key]
             await self._reply(msg, PAUSE_NOT_CLOSED_NOTICE)
 
         except Exception as e:
