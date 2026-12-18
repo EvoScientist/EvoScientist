@@ -2633,6 +2633,39 @@ def config_get(key: str = typer.Argument(..., help="Configuration key to get")):
     display_value = display_config_value(key, value)
 
     console.print(f"[cyan]{key}[/cyan]: {escape(display_value)}")
+    if key == "sandbox_writable_paths":
+        _print_sandbox_writable_paths(value)
+
+
+def _print_sandbox_writable_paths(value: str) -> None:
+    """The folders sandboxed commands may write: the built-in folders with
+    the setting's changes applied, and what holds whatever it says."""
+    from ..sandbox.scope import builtin_writable, effective_writable
+
+    if not builtin_writable():
+        console.print("No sandbox on this platform, so no folders apply.")
+        return
+    entries = effective_writable(value)
+    console.print(
+        "Built-in folders with your changes applied (the never-writable paths "
+        "below still win over them):"
+    )
+    for entry in entries:
+        console.print(f"  {escape(str(entry.path))}  [dim]({entry.role})[/dim]")
+    console.print(
+        "Always writable, found at launch: the workspace (or run folder), the "
+        "commands' TMPDIR, the research environment, the agent's Python "
+        "environment and the repository's git folder."
+    )
+    console.print(
+        "Never writable, even when added: ~/.ssh (apart from known_hosts), "
+        "~/.netrc, ~/.gitconfig, ~/.config/git/config, ~/.git-credentials, "
+        "EvoScientist's config folder, its "
+        "data folder (apart from the research environment and the Node "
+        "`EvoSci setup` installed) and memories (apart from AutoSkills' "
+        "proposal folder, for AutoSkills only), the workspace's skills/ "
+        "and media/, and the Python installation EvoScientist runs on."
+    )
 
 
 @config_app.command("set")
@@ -2852,9 +2885,7 @@ def mcp_edit(
     command: Annotated[
         str | None, typer.Option("--command", help="New command (stdio)")
     ] = None,
-    url: Annotated[
-        str | None, typer.Option("--url", help="New URL (http/sse/websocket)")
-    ] = None,
+    url: Annotated[str | None, typer.Option("--url", help="New URL (http/sse)")] = None,
     tools: Annotated[
         str | None,
         typer.Option(

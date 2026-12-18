@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
+import socket
 import sys
 import time
 from functools import partial
@@ -14,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
+import httpx2
 import pytest
 from anyio import BrokenResourceError
 from langchain_core.messages import ToolMessage
@@ -56,6 +58,19 @@ def _silent(name: str) -> dict:
 
 def _tool(thread_id: str, name: str):
     return next(t for t in session_sets.tools_for(thread_id) if t.name == name)
+
+
+class _Refused:
+    """A client whose connection fails with *error*."""
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    async def __aenter__(self):
+        raise self.error
+
+    async def __aexit__(self, *exc_info):
+        return None
 
 
 async def test_a_stdio_server_is_one_process_in_the_sessions_folder(tmp_path):
@@ -106,32 +121,34 @@ async def test_a_failing_server_is_reported_with_its_reason(tmp_path):
 @pytest.mark.parametrize(
     ("error", "reason"),
     [
-        (httpx.ConnectError("All connection attempts failed"), None),
+        (httpx2.ConnectError("All connection attempts failed"), None),
         (FileNotFoundError(2, "No such file or directory", "npx"), None),
         (
-            httpx.LocalProtocolError("Illegal header value b's3cret'"),
+            httpx2.LocalProtocolError("Illegal header value b's3cret'"),
             "LocalProtocolError",
         ),
         (RuntimeError("Invalid API key: s3cret"), "RuntimeError"),
         (BrokenResourceError(), "Connection closed"),
         (
-            httpx.HTTPStatusError(
+            httpx2.HTTPStatusError(
                 "Client error '401 Unauthorized' for url 'https://x/mcp?key=s3cret'",
-                request=httpx.Request("POST", "https://x/mcp?key=s3cret"),
-                response=httpx.Response(401),
+                request=httpx2.Request("POST", "https://x/mcp?key=s3cret"),
+                response=httpx2.Response(401),
             ),
             "HTTP 401",
         ),
     ],
 )
-async def test_the_reason_has_no_credentials(monkeypatch, error, reason):
-    @contextlib.asynccontextmanager
-    async def create_session(_connection):
-        raise ExceptionGroup("unhandled errors in a TaskGroup", [error])
-        yield
-
+@pytest.mark.parametrize("fastmcp_wraps", [False, True])
+async def test_the_reason_has_no_credentials(monkeypatch, error, reason, fastmcp_wraps):
+    if fastmcp_wraps:  # as FastMCP does for a server it cannot reach
+        wrapped = RuntimeError(f"Client failed to connect: {error}")
+        wrapped.__cause__ = error
+        error_raised = wrapped
+    else:
+        error_raised = ExceptionGroup("unhandled errors in a TaskGroup", [error])
     monkeypatch.setattr(
-        "langchain_mcp_adapters.sessions.create_session", create_session
+        "EvoScientist.mcp.client._fastmcp_client", lambda _c: _Refused(error_raised)
     )
     server = {"name": "s", "transport": "streamable_http", "url": "https://x/mcp"}
 
@@ -141,20 +158,65 @@ async def test_the_reason_has_no_credentials(monkeypatch, error, reason):
 
 
 @pytest.mark.parametrize("transport", ["streamable_http", "sse"])
+async def test_a_refused_http_server_is_reported_with_its_status(
+    monkeypatch, caplog, transport
+):
+    """A wrong token: the editor and the mcp.yaml loader show the status, not
+    the URL's key."""
+    import http.server
+    import threading
+
+    from EvoScientist.mcp.client import aload_mcp_tools
+
+    class Refusing(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length", 0)))
+            self.send_response(401)
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+        do_GET = do_DELETE = do_POST
+
+        def log_message(self, *args):
+            pass
+
+    monkeypatch.setenv("no_proxy", "*")
+    refusing = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Refusing)
+    threading.Thread(target=refusing.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{refusing.server_port}/mcp?key=s3cret"
+    server = {"transport": transport, "url": url}
+    progress = []
+    try:
+        statuses = await session_sets.attach("t-1", [{**server, "name": "web"}], None)
+        loaded = await aload_mcp_tools(
+            {"web": server}, on_progress=lambda *event: progress.append(event)
+        )
+    finally:
+        refusing.shutdown()
+        refusing.server_close()
+
+    assert statuses["web"] == {"status": "failed", "error": "HTTP 401"}
+    assert not any(loaded.values())
+    [(_, _, detail)] = [event for event in progress if event[0] == "error"]
+    assert "401" in detail
+    assert "s3cret" not in detail + caplog.text
+
+
+@pytest.mark.parametrize("transport", ["streamable_http", "sse"])
 async def test_a_remote_server_started_later_still_connects(monkeypatch, transport):
     """The user may start an HTTP or SSE server after opening the session."""
-    from langchain_mcp_adapters import sessions
+    from EvoScientist.mcp import client
 
-    real_create_session, real_sleep = sessions.create_session, asyncio.sleep
+    real_client, real_sleep = client._fastmcp_client, asyncio.sleep
     attempts = 0
 
-    def create_session(connection):
+    def fastmcp_client(connection):
         nonlocal attempts
         attempts += 1
         if attempts <= session_sets._RECONNECTS + 2:
-            raise httpx.ConnectError("All connection attempts failed")
+            return _Refused(httpx2.ConnectError("All connection attempts failed"))
         # Up now: the counter stands in for the remote server.
-        return real_create_session(
+        return real_client(
             {"transport": "stdio", "command": sys.executable, "args": [_SERVER]}
         )
 
@@ -163,7 +225,7 @@ async def test_a_remote_server_started_later_still_connects(monkeypatch, transpo
         backoff = 2 <= delay <= 60
         return await real_sleep(0 if backoff else delay, *args, **kwargs)
 
-    monkeypatch.setattr(sessions, "create_session", create_session)
+    monkeypatch.setattr(client, "_fastmcp_client", fastmcp_client)
     monkeypatch.setattr(asyncio, "sleep", no_backoff)
     monkeypatch.setattr(session_sets, "LEASE_SECONDS", 600)  # kept meanwhile
     server = {"name": "web", "transport": transport, "url": "http://x/mcp"}
@@ -180,17 +242,17 @@ async def test_a_remote_server_started_later_still_connects(monkeypatch, transpo
 
 async def test_a_stdio_server_that_cannot_start_is_not_run_again(monkeypatch):
     """Unlike a remote server: its command needs a new session."""
-    from langchain_mcp_adapters import sessions
+    from EvoScientist.mcp import client
 
     real_sleep = asyncio.sleep
     attempts = 0
 
-    def create_session(connection):
+    def fastmcp_client(connection):
         nonlocal attempts
         attempts += 1
-        raise FileNotFoundError("no-such-command")
+        return _Refused(FileNotFoundError("no-such-command"))
 
-    monkeypatch.setattr(sessions, "create_session", create_session)
+    monkeypatch.setattr(client, "_fastmcp_client", fastmcp_client)
     # No backoff; the lease keeps its own wait, so it does not close the set.
     monkeypatch.setattr(
         asyncio,
@@ -199,8 +261,8 @@ async def test_a_stdio_server_that_cannot_start_is_not_run_again(monkeypatch):
     )
 
     await session_sets.attach("t-1", [_counter()], None)
-    for _ in range(session_sets._RECONNECTS * 10):
-        await real_sleep(0)
+    # It gives up: the server's task ends.
+    await asyncio.wait_for(session_sets._SETS["t-1"].servers["counter"]._task, 5)
 
     assert attempts == session_sets._RECONNECTS + 1
     assert "t-1" in session_sets._SETS
@@ -254,17 +316,92 @@ async def test_a_lost_connection_fails_its_call_and_is_opened_again(tmp_path):
     assert pid1 != pid2
 
 
+async def _http_counter(port: int) -> asyncio.subprocess.Process:
+    server = await asyncio.create_subprocess_exec(
+        sys.executable,
+        _SERVER,
+        "--http",
+        str(port),
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        async with asyncio.timeout(20):
+            while True:
+                if server.returncode is not None:
+                    raise RuntimeError(f"the counter could not serve port {port}")
+                try:
+                    _, writer = await asyncio.open_connection("127.0.0.1", port)
+                except OSError:
+                    await asyncio.sleep(0.05)
+                else:
+                    writer.close()
+                    return server
+    except BaseException:
+        if server.returncode is None:
+            server.kill()
+        await server.wait()
+        raise
+
+
+@pytest.mark.parametrize("cancelled_call", [False, True])
+async def test_a_restarted_http_server_is_connected_again(
+    monkeypatch, tmp_path, cancelled_call
+):
+    """A development server that reloads no longer knows the old session, and
+    its restart ends the request of a cancelled call it was still running."""
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setenv("COUNTER_MARKS", str(tmp_path))
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    url = f"http://127.0.0.1:{port}/mcp"
+    server = await _http_counter(port)
+    try:
+        await session_sets.attach(
+            "t-1", [{"name": "web", "transport": "streamable_http", "url": url}], None
+        )
+        before = _text(await _tool("t-1", "web_count").ainvoke({}))
+        if cancelled_call:
+            call = asyncio.create_task(_tool("t-1", "web_stall").ainvoke({}))
+            async with asyncio.timeout(20):
+                while not (tmp_path / "stalled").exists():
+                    await asyncio.sleep(0.05)
+            call.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await call
+        server.kill()
+        await server.wait()
+        server = await _http_counter(port)
+
+        with pytest.raises(ToolException, match="was lost"):
+            await _tool("t-1", "web_count").ainvoke({})
+        async with asyncio.timeout(20):
+            while session_sets.renew("t-1")["web"]["status"] != "connected":
+                await asyncio.sleep(0.05)
+        after = _text(await _tool("t-1", "web_count").ainvoke({}))
+    finally:
+        if server.returncode is None:  # not the one already killed above
+            server.kill()
+        await server.wait()
+
+    (n1, pid1), (n2, pid2) = before.split(), after.split()
+    assert (n1, n2) == ("1", "1")
+    assert pid1 != pid2
+
+
 async def test_an_error_of_the_call_itself_keeps_the_connection(monkeypatch, tmp_path):
-    from mcp import ClientSession, McpError
-    from mcp.types import ErrorData
+    from mcp import ClientSession, MCPError
 
     await session_sets.attach("t-1", [_counter()], str(tmp_path))
     before = _text(await _tool("t-1", "counter_count").ainvoke({}))
-    refused = McpError(ErrorData(code=-32000, message="quota used up"))
+    refused = MCPError(code=-32000, message="quota used up")
+    no_ping = MCPError(code=-32601, message="Method not found")
     with monkeypatch.context() as patch:
         patch.setattr(ClientSession, "call_tool", AsyncMock(side_effect=refused))
-        with pytest.raises(McpError, match="quota used up"):
-            await _tool("t-1", "counter_count").ainvoke({})
+        patch.setattr(ClientSession, "send_ping", AsyncMock(side_effect=no_ping))
+        failed = await _tool("t-1", "counter_count").ainvoke({})
+    assert "quota used up" in _text(failed)  # the model sees the server's reason
 
     after = _text(await _tool("t-1", "counter_count").ainvoke({}))
 

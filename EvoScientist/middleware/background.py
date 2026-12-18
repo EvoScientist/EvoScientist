@@ -33,7 +33,7 @@ from langchain_core.messages import ToolMessage
 from langchain_core.tools import tool
 from langgraph.types import Command
 
-from .. import agent_shell, background, paths
+from .. import agent_shell, background, paths, sandbox
 from ..backends import is_hitl_suppressed, prepare_sandbox_command
 
 
@@ -145,6 +145,10 @@ def _make_run_in_background(
     there and the backend is the only gate. A plain attended run relies on the
     interrupt + client policy instead.
     """
+    # The same object the session's execute backend uses.
+    session_sandbox = sandbox.for_session(
+        work_dir, skills_dir, media_dir, dangerous=dangerous
+    )
 
     @tool(parse_docstring=True)
     def run_in_background(
@@ -178,8 +182,10 @@ def _make_run_in_background(
             return error
         tid = _origin_thread_id(runtime)
         try:
-            process_id = background.launch(command, cwd, name, origin_thread_id=tid)
-        except agent_shell.BashMissingError as exc:
+            process_id = background.launch(
+                command, cwd, name, origin_thread_id=tid, sandbox=session_sandbox
+            )
+        except (agent_shell.BashMissingError, sandbox.SandboxRefused) as exc:
             return str(exc)
         label = f" (name={name!r})" if name else ""
         # In dangerous mode `/` is the real root, so advertise the real log path;

@@ -4535,13 +4535,18 @@ async def test_subagent_left_running_at_a_pause_ends_with_its_task_result_after_
     assert _results(resumed) == results
 
 
-async def test_late_result_comes_once_across_two_pauses():
-    """The sibling's result streams in the answer's run, which pauses again:
-    the run after the next answer does not show it a second time."""
+@pytest.mark.parametrize("streamed", [True, False], ids=["streamed", "stored"])
+async def test_late_result_comes_once_across_two_pauses(streamed):
+    """The answer's run pauses again: the sibling's result streams in it, or
+    is stored only after that pause. It comes once either way, and a turn
+    whose carried calls all streamed reads no stored results."""
     gateway, threads, stream, _ = await _paused_beside_a_sibling()
+    sibling_result = _tool(
+        "tool-finished", "2-1", tool_call_id="call-2", tool_name="task"
+    )
     stream.queued_events = [
         _lifecycle("run-2", "running"),
-        _tool("tool-finished", "2-1", tool_call_id="call-2", tool_name="task"),
+        *([sibling_result] if streamed else []),
         _input_requested(["tools:task-1"]),
         _lifecycle("run-2", "interrupted"),
     ]
@@ -4550,9 +4555,10 @@ async def test_late_result_comes_once_across_two_pauses():
         "artifact": {"path": "/a.txt", "created": True, "diff": ""},
     }
     threads.run_states[(THREAD_ID, "run-2")] = {
-        "values": {"messages": [_BOTH_TASKS, written]}
+        "values": {"messages": [_BOTH_TASKS, written] if streamed else [_BOTH_TASKS]}
     }
     second = await _turn(gateway, _APPROVE)
+    reads = len(threads.history_gets)
     stream.queued_events = _resumed_asker("run-3")
     threads.run_states[(THREAD_ID, "run-3")] = {
         "values": {
@@ -4566,9 +4572,11 @@ async def test_late_result_comes_once_across_two_pauses():
 
     third = await _turn(gateway, _APPROVE)
 
-    assert [call for call, _ in _results(second + third)] == ["call-2", "call-1"]
-    # Its stored result is not read again once it streamed.
+    late = [("call-2", True)]
+    assert _results(second) == (late if streamed else [])
+    assert _results(third) == [("call-1", True), *([] if streamed else late)]
     assert not [e for e in second + third if e["type"] == "file_change"]
+    assert len(threads.history_gets) - reads == (0 if streamed else 1)
 
 
 async def test_late_result_comes_after_a_resume_that_failed_before_its_run():
