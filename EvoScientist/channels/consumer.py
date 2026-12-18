@@ -979,7 +979,9 @@ class InboundConsumer:
                             stopped = True
                             break
                         answers[interrupt_id] = answer
-                        person_answered = True
+                        person_answered = (
+                            person_answered or answer.get("status") == "answered"
+                        )
                         carry = carry and self._approval_policy.is_session_granted(
                             session_key
                         )

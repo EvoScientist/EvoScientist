@@ -881,6 +881,7 @@ class TestConsumerClosesAtADecline:
             ("approval", True, "stalls"),
             ("approval", True, "idle"),
             ("question", True, None),
+            ("cancelled question", True, None),
         ],
         ids=[
             "idle",
@@ -888,6 +889,7 @@ class TestConsumerClosesAtADecline:
             "busy, then stalls after its first event",
             "busy, then idle at the next answer",
             "busy at a question's answer",
+            "busy at a cancelled question",
         ],
     )
     async def test_an_answer_queued_behind_the_steps_other_tasks_is_not_timed_out(
@@ -895,8 +897,9 @@ class TestConsumerClosesAtADecline:
     ):
         """An answer sent while the step's other tasks run gets no event until
         they end: its first event is given longer than the idle timeout, and a
-        person who answered is told once. A session grant's answer gets no
-        notice, and an answer sent to an idle thread keeps the idle timeout."""
+        person who answered is told once. A session grant's answer and a
+        cancelled question get no notice, and an answer sent to an idle thread
+        keeps the idle timeout."""
         agent = _parked_agent()
         idle_timeout = 0.1
         # An approval's reply grants the session, so the run's second approval
@@ -911,7 +914,7 @@ class TestConsumerClosesAtADecline:
                 # The resume's run starts after the idle timeout has passed.
                 await asyncio.sleep(idle_timeout * 3)
             if call < last_call:
-                if pause == "question":
+                if pause != "approval":
                     yield {
                         "type": "ask_user",
                         "interrupt_id": "q-1",
@@ -932,7 +935,8 @@ class TestConsumerClosesAtADecline:
         await self._send(bus)
         task = asyncio.create_task(consumer.run())
         sent = [(await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)).content]
-        await self._send(bus, content="auto")
+        cancelled = pause == "cancelled question"
+        await self._send(bus, content="cancel" if cancelled else "auto")
         delivered = busy and then is None
         last = "finished" if delivered else "Sorry, the response timed out"
         async with asyncio.timeout(10.0):
@@ -940,7 +944,8 @@ class TestConsumerClosesAtADecline:
                 sent.append((await bus.consume_outbound()).content)
         await self._stop(consumer, task)
 
-        assert sent.count(RESUME_WAIT_NOTICE) == (1 if busy else 0)
+        told = busy and not cancelled
+        assert sent.count(RESUME_WAIT_NOTICE) == (1 if told else 0)
         assert len(gateway.requests) == (last_call if busy else 2)
 
     async def test_an_unrecognized_reply_resumes_the_approved_sibling_first(
