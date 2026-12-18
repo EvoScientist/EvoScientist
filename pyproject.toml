@@ -18,7 +18,7 @@ classifiers = [
 dependencies = [
     "deepagents[quickjs]~=0.7.49",
     "langchain-quickjs>=0.4.0",
-    "langchain>=1.4.6",
+    "langchain>=1.6.0",
     "langchain-anthropic>=1.7.6",
     "langchain-openai>=1.8.5",
     # <3.38: 3.38+ drops the error type and code from the exception text our error checks read
@@ -49,7 +49,10 @@ dependencies = [
     "lazy-loader>=0.5",
     "markdownify>=1.2",
     "tzlocal>=5.0",
-    "langchain-mcp-adapters>=0.3.2",
+    # The client half of FastMCP: what langchain.mcp imports. One client per
+    # server (slim refuses a multi-server config); keep it at or above the
+    # floor of langchain's `mcp` extra.
+    "fastmcp-slim[client]>=4.2.9",
     "agent-client-protocol>=1.1.0",
     # <8.2.7: 8.2.7 Kitty "report-all-keys" breaks CJK input on iTerm2
     "textual>=8.0,<8.2.7",

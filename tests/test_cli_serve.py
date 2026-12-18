@@ -353,6 +353,7 @@ def test_configure_logging_caps_credential_url_loggers(monkeypatch):
         # The level each library logs its request URL at.
         url_log_levels = {
             "httpx": logging.INFO,
+            "httpx2": logging.INFO,
             "telegram": logging.DEBUG,
             "websockets": logging.DEBUG,
             "slack_sdk": logging.DEBUG,
