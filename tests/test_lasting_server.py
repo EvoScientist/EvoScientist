@@ -1188,3 +1188,22 @@ def test_server_stop_after_starts_record_just_appeared_stops_nothing(monkeypatch
     assert result.exit_code == 1
     assert "starting the server" in result.output
     assert stopped == []
+
+
+def test_stage_reports_moved_mcp_servers(started, monkeypatch):
+    from EvoScientist.mcp import registry
+
+    def move(report):
+        report("Moving MCP server 'arxiv'")
+        return ["Moved 'arxiv'"]
+
+    monkeypatch.setattr(registry, "move_servers_out_of_tool_env", move)
+    events, emit = _emit()
+
+    result = server_stage.run_stage(emit, "default")
+
+    assert [(e["status"], e["message"]) for e in events] == [
+        ("running", "Moving MCP server 'arxiv'")
+    ]
+    assert result.status == "done"
+    assert result.message == "Moved 'arxiv'"
