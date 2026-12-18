@@ -2227,6 +2227,14 @@ def test_serve_leaves_an_unanswered_approvals_close_to_the_server(monkeypatch):
     )
     attended_config(monkeypatch)
     monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+
+    async def no_terminal(**_kwargs):
+        raise EOFError
+
+    # Nobody at the terminal; Windows CI has no console for questionary at all.
+    monkeypatch.setattr(
+        "questionary.select", lambda *a, **kw: SimpleNamespace(ask_async=no_terminal)
+    )
     _queue_exits("tid", with_agent=False)
 
     _serve_drain(gateway)
