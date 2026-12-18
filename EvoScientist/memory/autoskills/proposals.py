@@ -2291,6 +2291,9 @@ def _revert_skill_proposal_locked(
     no digests of what it installed, as long as the skill is still there: Undo
     cannot tell which files are its own. Each step can be retried: the
     manifest keeps its decision until the skill is gone and the mark is settled.
+    A missing install path is also refused because Undo cannot safely locate the
+    directory to remove; repair the manifest by hand, and if the skill folder is
+    already gone, the approval may remain stuck until that record is repaired.
 
     Returns the result, and whether the skill index has to be told: the caller
     does that once the draft's lock has been released.
@@ -2327,7 +2330,7 @@ def _revert_skill_proposal_locked(
     if status == "approved" and proposal.operation != "create":
         return refused("revert_unavailable"), False
     installed = manifest.get("approved_skill_path") if status == "approved" else None
-    if installed is not None and not isinstance(installed, str):
+    if status == "approved" and (not isinstance(installed, str) or not installed):
         return refused("skill_changed"), False
     # Submit never overwrites a rejected draft, so a resubmit cannot bring it back.
     rejects = status == "approved" and manifest.get("approved_by") == "auto"
