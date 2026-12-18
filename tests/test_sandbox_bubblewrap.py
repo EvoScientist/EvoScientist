@@ -391,6 +391,7 @@ def test_the_state_says_why_bubblewrap_cannot_run(
     # A fix the user makes takes a restart, of a background server too.
     fixable = machine in ("no bwrap", "AppArmor's restriction")
     assert ("EvoSci server stop" in box.state.reason.text) is fixable
+    assert box.state.reason.text.count("run without") == 1
     # Off: commands run as without the sandbox.
     assert box.wrap(launch) is launch
 
