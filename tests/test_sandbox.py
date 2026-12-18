@@ -418,6 +418,7 @@ def test_a_tmpdir_that_is_no_longer_private_refuses_the_command(monkeypatch, tmp
 
     assert result.exit_code == 1
     assert "mode 0700" in result.output
+    assert "EvoSci server stop" in result.output
     assert not (work / "ran").exists()
 
     # A folder something removed is created again at the same path.

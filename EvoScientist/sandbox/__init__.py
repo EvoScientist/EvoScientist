@@ -209,8 +209,8 @@ def _ready_tmpdir(path: Path) -> None:
     if not private:
         raise SandboxRefused(
             f"The command did not run: the commands' temporary folder {path} is no "
-            "longer a folder only this user can open (mode 0700). Restart "
-            "EvoScientist to get a new one."
+            "longer a folder only this user can open (mode 0700). To get a new "
+            f"one, {RESTART}."
         )
 
 
