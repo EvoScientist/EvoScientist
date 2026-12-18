@@ -740,7 +740,11 @@ def _render_subagent_section(sa: "SubAgentState", compact: bool = False) -> list
     # --- Compact mode: 1-line summary for completed sub-agents ---
     if compact:
         line = Text()
-        if not sa.is_active:
+        if sa.detached:
+            line.append("\u25b6 ", style="cyan")
+            line.append(display_name, style="cyan")
+            line.append(" (continues in the background)", style="dim")
+        elif not sa.is_active:
             line.append("\u2713 ", style="green")
             line.append(display_name, style="green dim")
             total = len(valid_calls)

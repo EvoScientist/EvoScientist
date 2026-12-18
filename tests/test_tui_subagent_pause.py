@@ -75,11 +75,28 @@ def _result(n: int, call_id: str | None = None) -> dict:
     }
 
 
-def _end(n: int, *, paused: bool = False) -> dict:
-    event = {"type": "subagent_end", "name": "code-agent", "instance_id": f"sa-{n}"}
+def _end(n: int, *, paused: bool = False, detached: bool = False) -> dict:
+    event = {
+        "type": "subagent_end",
+        "name": "code-agent",
+        "instance_id": f"sa-{n}",
+        "tool_call_id": f"task-{n}",
+    }
     if paused:
         event["paused"] = True
+    if detached:
+        event["detached"] = True
     return event
+
+
+def _task_result(n: int, success: bool = True) -> dict:
+    return {
+        "type": "tool_result",
+        "name": "task",
+        "content": "done",
+        "success": success,
+        "id": f"task-{n}",
+    }
 
 
 def _two_parked(order: str) -> list[dict]:
@@ -112,8 +129,9 @@ async def _started(monkeypatch, workspace, stream, agent):
 
 
 async def _turn(monkeypatch, workspace, script, agent, *, prepare=None, **kwargs):
-    """One turn through the real TUI loop: the rows, the boxes still open and
-    the number of stream calls."""
+    """One turn through the real TUI loop: the rows, the footers of the boxes
+    still open (running, or going on in the background) and the number of
+    stream calls."""
     app, gateway = await _started(
         monkeypatch, workspace, scripted_stream(script), agent
     )
@@ -129,7 +147,11 @@ async def _turn(monkeypatch, workspace, script, agent, *, prepare=None, **kwargs
             prepare(app)
         await app._stream_with_widgets("hello", **kwargs)
         rows = _rows(app)
-        still_open = [box for box in app.query(SubAgentWidget) if box._is_active]
+        still_open = [
+            footer
+            for box in app.query(SubAgentWidget)
+            if (footer := _box_shows(box)[1])
+        ]
     return rows, still_open, len(gateway.requests)
 
 
@@ -863,6 +885,26 @@ async def test_a_box_is_drawn_closed_then_open_again_then_closed():
         assert _rows(app) == {"first": REJECTED, "second": REJECTED}
 
 
+async def test_a_detached_box_that_succeeded_shows_every_call_done():
+    """More calls than the box shows while running: once its ``task``
+    succeeds, none of them is left counted as running."""
+    app = _Host()
+    async with app.run_test() as pilot:
+        box = app.query_one(SubAgentWidget)
+        for n in range(3):
+            await box.add_tool_call("execute", {"command": f"echo {n}"}, f"c{n}")
+        box.detach()
+
+        box.finish_detached(True)
+        await pilot.pause()
+
+        assert [state for state, _shown, _ticking in _rows(app).values()] == [
+            "success"
+        ] * 3
+        summary = box.query_one(".sa-collapse-summary", Static)
+        assert not summary.has_class("--visible")
+
+
 async def test_a_discarded_call_is_not_put_back_when_the_box_re_opens():
     """A retried model call can drop a call the box had already cut."""
     app = _Host()
@@ -969,3 +1011,109 @@ async def test_a_stop_right_after_the_approval_still_settles_the_box(
             assert not app.query_one(SubAgentWidget)._is_active
     finally:
         display_mod.discard_stream_cancel("tui-stop-box")
+
+
+_SIBLING_LEFT_AT_A_PAUSE = [
+    *_sub_agent(1),
+    *_sub_agent(2),
+    approval_interrupt(1),
+    _end(1, paused=True),
+    _end(2, detached=True),
+    DONE,
+]
+
+
+@pytest.mark.parametrize(
+    ("late", "row", "open_boxes"),
+    [
+        ([_task_result(2)], "success", 0),
+        ([_task_result(2, success=False)], "interrupted", 0),
+        # Its result could not be read: it stays in the background.
+        ([], "running", 1),
+    ],
+)
+async def test_a_sub_agent_left_running_at_anothers_approval_ends_with_its_task_result(
+    monkeypatch, workspace, late, row, open_boxes
+):
+    """The second sub-agent goes on in the background while the first one
+    asks; the resumed turn brings its ``task`` result."""
+    no_config_rule(monkeypatch)
+    resumed = [*_sub_agent(1), _result(1), _end(1), _task_result(1), *late, DONE]
+    rows, still_open, calls = await _turn(
+        monkeypatch,
+        workspace,
+        [_SIBLING_LEFT_AT_A_PAUSE, resumed],
+        parked_agent(name="task"),
+        prepare=lambda app: widget_answers(monkeypatch, app, APPROVING_ONCE),
+    )
+    assert calls == 2
+    assert rows["sub-1"][0] == "success"
+    assert rows["sub-2"][0] == row
+    assert rows["sub-2"][2] is False
+    assert len(still_open) == open_boxes
+    assert all("background" in footer for footer in still_open)
+
+
+async def test_a_declined_approval_leaves_the_sibling_in_the_background(
+    monkeypatch, workspace
+):
+    """The other sub-agent ran to its end on the server: the decline does not
+    make its call read rejected."""
+    no_config_rule(monkeypatch)
+    rows, still_open, calls = await _turn(
+        monkeypatch,
+        workspace,
+        [_SIBLING_LEFT_AT_A_PAUSE, FINISHED],
+        parked_agent(name="task"),
+        prepare=lambda app: widget_answers(monkeypatch, app, REJECTING),
+    )
+    assert calls == 1
+    assert rows["sub-1"] == REJECTED
+    assert rows["sub-2"][0] == "running"
+    assert rows["sub-2"][2] is False
+    (footer,) = still_open
+    assert "background" in footer
+
+
+async def test_a_stop_during_the_decline_wait_cuts_the_sibling(monkeypatch, workspace):
+    """The decline waits for the other sub-agent; a stop then cancels it on
+    the server, so its call reads interrupted, not still running."""
+    no_config_rule(monkeypatch)
+    waiting = asyncio.Event()
+
+    async def _busy_until_stopped(self, target, thread_id, *, timeout):
+        self.idle_waits.append((thread_id, timeout))
+        if timeout:
+            waiting.set()
+            await asyncio.Event().wait()
+        return False
+
+    monkeypatch.setattr(FakeGraphGateway, "wait_until_idle", _busy_until_stopped)
+    turn = await ctrl_c_turn(
+        monkeypatch,
+        workspace,
+        [_SIBLING_LEFT_AT_A_PAUSE, FINISHED],
+        parked_agent(name="task"),
+        hold=None,
+        when=lambda _app: waiting.is_set(),
+        prepare=lambda app: widget_answers(monkeypatch, app, REJECTING),
+    )
+    assert len(turn.gateway.cancelled) == 1
+    assert turn.tools["sub-2"][0] == "interrupted"
+
+
+async def test_a_sub_agent_call_whose_result_comes_after_its_end_shows_it(
+    monkeypatch, workspace
+):
+    """A call cut short without reporting its end gets its stored result at
+    the end of the run, after the sub-agent's box has closed."""
+    no_config_rule(monkeypatch)
+    failed = {**_result(1), "content": "The connection was lost", "success": False}
+    rows, still_open, _calls = await _turn(
+        monkeypatch,
+        workspace,
+        [[*_sub_agent(1), _end(1), _task_result(1), failed, DONE]],
+        parked_agent(name="task"),
+    )
+    assert rows["sub-1"] == ("error", "\u2717 The connection was lost", False)
+    assert still_open == []
