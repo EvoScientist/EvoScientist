@@ -37,7 +37,11 @@ dependencies = [
     "questionary>=2.1",
     "typer>=0.24",
     "python-dotenv>=1.0",
-    "langgraph-api>=0.13.3",
+    # >=0.18: pulls langgraph-runtime-inmem 0.38, whose run cancel no longer
+    # stops listening after 240 s (#739). <0.19: 0.19 runs the Go core server
+    # by default and 0.20 drops the Python runtime EvoScientist uses
+    # (langgraph_runtime.ops, langgraph_runtime_inmem.database).
+    "langgraph-api>=0.18,<0.19",
     "langgraph-cli[inmem]>=0.4",
     "langgraph-sdk>=0.4",
     "langgraph-checkpoint-sqlite>=3.0",

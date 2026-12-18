@@ -2654,7 +2654,15 @@ async def test_langgraph_server_gateway_abort_during_subagent_does_not_raise():
     await gen.aclose()
 
 
-async def test_langgraph_server_gateway_clears_stuck_state_after_run_failure():
+@pytest.mark.parametrize("stops", [True, False])
+async def test_langgraph_server_gateway_clears_stuck_state_after_run_failure(
+    monkeypatch, stops
+):
+    """The repair waits for the cancelled run; one that doesn't stop is left alone."""
+    monkeypatch.setattr("EvoScientist.gateway.server._IDLE_POLL_SECONDS", 0)
+    if not stops:
+        monkeypatch.setattr("EvoScientist.gateway.server._CANCEL_SECONDS", 0)
+
     class _FailingStream(FakeLangGraphThreadStream):
         async def _iter_events(self):
             for event in self.queued_events:
@@ -2676,7 +2684,25 @@ async def test_langgraph_server_gateway_clears_stuck_state_after_run_failure():
             },
         ],
     )
-    threads = FakeLangGraphThreadsClient(
+
+    class _StoppingThreadsClient(FakeLangGraphThreadsClient):
+        """Busy, and refusing state writes, until the cancelled run has stopped."""
+
+        busy_reads = 0
+        refused_writes = 0
+
+        async def get(self, thread_id: str):
+            busy = self.busy_reads > 0
+            self.busy_reads -= busy
+            return {"thread_id": thread_id, "status": "busy" if busy else "idle"}
+
+        async def update_state(self, thread_id, values, *, as_node=None):
+            if self.busy_reads:
+                self.refused_writes += 1
+                raise RuntimeError("thread has in-flight runs")
+            return await super().update_state(thread_id, values, as_node=as_node)
+
+    threads = _StoppingThreadsClient(
         threads=[],
         states={
             "abc12345": {
@@ -2693,7 +2719,7 @@ async def test_langgraph_server_gateway_clears_stuck_state_after_run_failure():
             return []
 
         async def cancel_many(self, *, thread_id: str, run_ids):
-            pass
+            threads.busy_reads = 2 if stops else 10**6
 
     client.runs = _FakeRunsClient()
     gateway = LangGraphServerGateway(
@@ -2706,9 +2732,8 @@ async def test_langgraph_server_gateway_clears_stuck_state_after_run_failure():
         ):
             pass
 
-    assert threads.state_updates == [
-        *_repair_updates("abc12345"),
-    ]
+    assert threads.state_updates == (_repair_updates("abc12345") if stops else [])
+    assert threads.refused_writes == 0
 
 
 async def test_server_gateway_failure_closes_unanswered_calls_in_sdk_state():
