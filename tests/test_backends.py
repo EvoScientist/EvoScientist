@@ -3,6 +3,7 @@
 import asyncio
 import json
 import locale
+import os
 import re
 import shlex
 import subprocess
@@ -2957,6 +2958,23 @@ class TestParallelFileMutations:
         assert not second.is_alive()
         assert second_result[0].error is None
         assert target.read_text() == "ALPHA\nBETA\n"
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes")
+    @pytest.mark.parametrize("call", ["write", "edit"])
+    def test_a_named_pipe_is_refused_without_opening_it(self, tmp_workspace, call):
+        os.mkfifo(Path(tmp_workspace, "pipe"))
+        backend = CustomSandboxBackend(root_dir=tmp_workspace, virtual_mode=True)
+        args = ("x",) if call == "write" else ("x", "y")
+        result = []
+        caller = threading.Thread(
+            target=lambda: result.append(getattr(backend, call)("/pipe", *args)),
+            daemon=True,
+        )
+        caller.start()
+        caller.join(timeout=5)
+
+        assert not caller.is_alive()
+        assert "not a regular file" in result[0].error
 
 
 # === CustomSandboxBackend._resolve_path ===

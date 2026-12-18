@@ -2912,8 +2912,22 @@ class _EncodableTextMixin:
 
     Also hold ``_FILE_MUTATION_LOCK`` around every write and edit."""
 
+    def _not_a_regular_file(self, file_path: str) -> str | None:
+        # Opening a FIFO or device can block forever, and the lock is process-wide.
+        try:
+            path = self._resolve_path(file_path)
+            # Before Python 3.13 a refused stat raises here rather than reading
+            # as missing; the write reports it.
+            if path.exists() and not path.is_file():
+                return "it is not a regular file"
+        except (OSError, RuntimeError, ValueError):
+            pass
+        return None
+
     def write(self, file_path: str, content: str) -> WriteResult:
-        if error := _unencodable_text_error(content, "content"):
+        if error := _unencodable_text_error(
+            content, "content"
+        ) or self._not_a_regular_file(file_path):
             return WriteResult(error=f"Error writing file '{file_path}': {error}")
         with _FILE_MUTATION_LOCK:
             return super().write(file_path, content)
@@ -2925,7 +2939,9 @@ class _EncodableTextMixin:
         new_string: str,
         replace_all: bool = False,
     ) -> EditResult:
-        if error := _unencodable_text_error(new_string, "new_string"):
+        if error := _unencodable_text_error(
+            new_string, "new_string"
+        ) or self._not_a_regular_file(file_path):
             return EditResult(error=f"Error editing file '{file_path}': {error}")
         with _FILE_MUTATION_LOCK:
             return super().edit(file_path, old_string, new_string, replace_all)
