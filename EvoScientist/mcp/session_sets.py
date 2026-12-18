@@ -19,8 +19,6 @@ import weakref
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from langchain_core.tools import ToolException
-
 logger = logging.getLogger(__name__)
 
 # A set nobody renewed for this long closes. The adapter renews it more often.
@@ -41,22 +39,6 @@ _LOST_MESSAGE = (
     "again. If the call changes something, check whether it ran before repeating "
     "it."
 )
-
-
-class _ConnectionEnded(ToolException):
-    """A call whose server connection ended; the model gets the message."""
-
-
-def _show_ended(handle: Callable[[ToolException], Any]) -> Callable[..., Any]:
-    """A tool's error handler that also returns :class:`_ConnectionEnded` as
-    the call's error output. The MCP handler re-raises every error it did not
-    make, and a re-raised error skips the tool's end event, so a client showing
-    live tool status sees the call fail only once the turn is over."""
-
-    def handle_error(error: ToolException) -> Any:
-        return str(error) if isinstance(error, _ConnectionEnded) else handle(error)
-
-    return handle_error
 
 
 def _clean(name: str) -> str:
@@ -179,7 +161,6 @@ class _Server:
                     ]
                     for tool in tools:
                         tool.coroutine = self._guarded(left, client, tool.coroutine)
-                        tool.handle_tool_error = _show_ended(tool.handle_tool_error)
                     self.tools = [tool for tool in tools if self._take_name(tool)]
                     self.error = None
                     failures = 0
@@ -190,6 +171,8 @@ class _Server:
                     finally:
                         self._connected = False
                         self.error = "connection lost"  # until it is back
+                if not self._closing:
+                    logger.warning("Editor MCP server %r: %s", self.name, self.error)
             except Exception as exc:
                 self.error = _reason(exc)
                 failures += 1
@@ -224,6 +207,7 @@ class _Server:
         The client does not say when the connection has died, and a call made
         after it closed would quietly open a new one (a new stdio process).
         """
+        from langchain_core.tools import ToolException
 
         async def call(**arguments: Any) -> Any:
             if not left.is_set():
@@ -239,17 +223,11 @@ class _Server:
                     remote = self.connection["transport"] != "stdio"
                     if not await _is_gone(client, exc.__cause__ or exc, remote):
                         raise
-                    if not (self._closing or left.is_set()):
-                        logger.warning(
-                            "Editor MCP server %r: the connection was lost during "
-                            "a call",
-                            self.name,
-                        )
                     left.set()
                 finally:
                     running.cancel()
                     gone.cancel()
-            raise _ConnectionEnded(ENDED_MESSAGE if self._closing else _LOST_MESSAGE)
+            raise ToolException(ENDED_MESSAGE if self._closing else _LOST_MESSAGE)
 
         return call
 

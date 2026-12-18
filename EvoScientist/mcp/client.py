@@ -252,12 +252,18 @@ async def _server_tool(mcp_tool: Any, client: Any, connection: dict[str, Any]) -
 
 def _with_server_message(tool: Any) -> Any:
     """Let a failed call's error output carry the server's own message."""
+    from langchain_core.tools import ToolException
     from mcp import MCPError
 
     describe_error = tool.handle_tool_error
 
     def with_server_message(error: Any) -> Any:
-        content = describe_error(error)
+        try:
+            content = describe_error(error)
+        except ToolException:
+            # An editor server's lost connection (``session_sets``). Raised, it
+            # would skip the tool's end event: live views show the call running.
+            return str(error)
         if isinstance(error.__cause__, MCPError):
             content[0]["text"] += f" {error.__cause__.message[:1000]}"
         return content
