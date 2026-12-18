@@ -497,10 +497,15 @@ async def test_a_close_run_never_runs_the_graph(saver, moved_on):
     assert seen == []
 
 
-async def test_a_close_run_leaves_a_pause_the_thread_moved_on_to(saver):
-    """Another client answered first and the run paused anew."""
+@pytest.mark.parametrize("left_at", ["a-new-pause", "a-cut-step"])
+async def test_a_close_run_leaves_a_thread_that_moved_on(saver, left_at):
+    """Another client answered first: its run paused anew, or was stopped
+    mid-step with no pause, whose repair belongs to the next message."""
     agent = _agent(saver)
-    await _paused_beside_a_finished_edit(agent, "t1")
+    if left_at == "a-new-pause":
+        await _paused_beside_a_finished_edit(agent, "t1")
+    else:
+        await _cut_mid_batch(agent, "t1")
     config = {"configurable": {"thread_id": "t1"}}
     before = await agent.aget_state(config)
 

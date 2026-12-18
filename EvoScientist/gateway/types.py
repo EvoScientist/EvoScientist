@@ -327,8 +327,8 @@ class GraphGateway(Protocol):
         model step (``CLOSE_PAUSE_KEY``) and returns its id at once, for
         ``join_run``; the other tasks of the paused step finish first, and
         the thread reads busy until the close has run. A stop cancels it with
-        the thread's other runs. With *interrupt_ids*, a thread parked at none
-        of them has moved on and is left as it is. A local backend has
+        the thread's other runs. With *interrupt_ids*, a thread no longer parked
+        at any of them has moved on and is left as it is. A local backend has
         nothing running between turns: it closes at once and returns
         ``None``.
         """

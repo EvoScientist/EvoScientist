@@ -588,7 +588,7 @@ class FakeGraphGateway(GraphGateway):
 
         ops = _GatewayCheckpointOps(self, target, thread_id)
         pending = _snapshot_interrupt_ids(await ops.aget_state({}))
-        if ids is not None and pending and pending.isdisjoint(ids):
+        if ids is not None and pending.isdisjoint(ids):
             return True
         return await _recover_interrupted_graph_state(
             ops,

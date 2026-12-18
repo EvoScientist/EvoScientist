@@ -754,8 +754,8 @@ async def close_parked_checkpoint(
     when the paused run is still working after *wait_seconds* (by default
     ``PAUSE_CLOSE_WAIT_SECONDS``). *on_busy* is awaited once when the run
     is still working after ``REJECT_WAIT_NOTICE_GRACE_SECONDS``. With
-    *interrupt_ids*, a thread parked at none of them has moved on to another
-    pause, which is left open.
+    *interrupt_ids*, a thread no longer parked at any of them has moved on and
+    is left as it is.
 
     *queued* (a reason of ``QUEUED_CLOSE_REASONS``) closes through a run
     queued behind the paused one (``GraphGateway.queue_close``) and waits
@@ -819,13 +819,13 @@ async def close_parked_checkpoint(
             )
             raise
         pending = _snapshot_interrupt_ids(snapshot)
-        if pending and pending.isdisjoint(interrupt_ids):
+        if pending.isdisjoint(interrupt_ids):
             logging.getLogger(__name__).info(
-                "Thread %s is parked at another pause (%s); the declined pause "
-                "(%s) is no longer pending, so it is left open",
+                "Thread %s is no longer parked at the declined pause (%s; "
+                "pending: %s); it is left as it is",
                 thread_id,
-                ", ".join(sorted(pending)),
                 ", ".join(sorted(interrupt_ids)),
+                ", ".join(sorted(pending)) or "none",
             )
             return
     ok = await _recover_interrupted_graph_state(

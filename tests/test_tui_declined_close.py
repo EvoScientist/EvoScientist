@@ -1607,6 +1607,7 @@ async def test_a_stream_that_fails_after_an_answer_resumes_nothing(
     """The held answer goes with the failed stream; its pause is closed."""
     no_config_rule(monkeypatch)
     agent = parked_agent()
+    agent.interrupts = (SimpleNamespace(id="1" * 32),)
 
     async def _failing(_request):
         yield _pause(1)

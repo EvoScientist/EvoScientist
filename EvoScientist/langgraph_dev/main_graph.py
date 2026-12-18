@@ -251,9 +251,10 @@ async def _close_pause(graph: Any, request: dict, config: dict) -> None:
     """Close the thread's pause without another model step, as a run queued
     behind the paused one: the other tasks of its step have finished.
 
-    With interrupt ids, a thread parked at none of them has moved on (a
-    resume from another client ran first) and is left as it is. Raises when
-    the thread is not left closed.
+    With interrupt ids, a thread no longer parked at any of them has moved on
+    (a resume from another client ran first) and is left as it is: what a
+    later run left unfinished is repaired as that run's own interruption.
+    Raises when the thread is not left closed.
     """
     thread_id = config["configurable"].get("thread_id")
     if not isinstance(graph.checkpointer, BaseCheckpointSaver):
@@ -264,13 +265,13 @@ async def _close_pause(graph: Any, request: dict, config: dict) -> None:
         snapshot = await graph.aget_state(config)
         pending = _snapshot_interrupt_ids(snapshot)
         wanted = request["interrupt_ids"]
-        if wanted is not None and pending and pending.isdisjoint(wanted):
+        if wanted is not None and pending.isdisjoint(wanted):
             logger.info(
-                "Thread %s is parked at another pause (%s); the closed pause "
-                "(%s) is no longer pending, so it is left open",
+                "Thread %s is no longer parked at the closed pause (%s; pending: "
+                "%s); it is left as it is",
                 thread_id,
-                ", ".join(sorted(pending)),
                 ", ".join(sorted(wanted)),
+                ", ".join(sorted(pending)) or "none",
             )
             return
         if not await _recover_interrupted_graph_state(

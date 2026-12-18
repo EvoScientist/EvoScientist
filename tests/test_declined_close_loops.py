@@ -875,6 +875,7 @@ class TestConsumerClosesAtADecline:
         import asyncio
 
         agent = _parked_agent()
+        agent.interrupts = (SimpleNamespace(id="1" * 32), SimpleNamespace(id="2" * 32))
         first = {**interrupt_event(1), "interrupt_id": "1" * 32}
         second = {**interrupt_event(2), "interrupt_id": "2" * 32}
         closed_at_call: list[bool] = []
@@ -922,6 +923,7 @@ class TestConsumerClosesAtADecline:
         import asyncio
 
         agent = _parked_agent()
+        agent.interrupts = (SimpleNamespace(id="1" * 32), SimpleNamespace(id="2" * 32))
         first = {**interrupt_event(1), "interrupt_id": "1" * 32}
         second = {**interrupt_event(2), "interrupt_id": "2" * 32}
         calls = 0
@@ -1010,6 +1012,7 @@ class TestConsumerClosesAtADecline:
         """#629: of two pauses the first is rejected; the second is not asked
         and nothing is resumed."""
         agent = _parked_agent()
+        agent.interrupts = (SimpleNamespace(id="1" * 32), SimpleNamespace(id="2" * 32))
 
         async def _fake_stream(_request):
             yield {**interrupt_event(1), "interrupt_id": "1" * 32}
