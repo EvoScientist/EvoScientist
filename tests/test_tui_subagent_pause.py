@@ -9,6 +9,7 @@ import pytest
 
 pytest.importorskip("textual")
 
+from langchain_core.messages import AIMessage, ToolMessage
 from textual.app import App
 from textual.widgets import Static
 
@@ -19,7 +20,7 @@ from EvoScientist.cli.widgets.subagent_widget import SubAgentWidget
 from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
 from EvoScientist.gateway import RuntimeGateways
 from EvoScientist.stream import display as display_mod
-from tests.fakes.common import FakeGraphGateway, no_config_rule
+from tests.fakes.common import FakeCheckpointAgent, FakeGraphGateway, no_config_rule
 from tests.fakes.tui import (
     APPROVE,
     APPROVING_ONCE,
@@ -1054,52 +1055,106 @@ async def test_a_sub_agent_left_running_at_anothers_approval_ends_with_its_task_
     assert all("background" in footer for footer in still_open)
 
 
-async def test_a_declined_approval_leaves_the_sibling_in_the_background(
-    monkeypatch, workspace
+def _with_stored_sibling(success: bool | None):
+    """Parked at the first sub-agent's approval; the second one's ``task``
+    result (*success*), if any, is stored on the thread."""
+    calls = [
+        {"name": "task", "args": {"description": "a"}, "id": "task-1"},
+        {"name": "task", "args": {"description": "b"}, "id": "task-2"},
+    ]
+    messages: list = [AIMessage(content="", tool_calls=calls)]
+    if success is not None:
+        messages.append(
+            ToolMessage(
+                content="done",
+                name="task",
+                tool_call_id="task-2",
+                status="success" if success else "error",
+            )
+        )
+    return FakeCheckpointAgent(next=("tools",), values={"messages": messages})
+
+
+@pytest.mark.parametrize(
+    ("stored", "readable", "row", "open_boxes"),
+    [
+        (True, True, "success", 0),
+        (False, True, "interrupted", 0),
+        # Still running when the close ran: the close cut it.
+        (None, True, "interrupted", 0),
+        # Its result could not be read: it stays in the background.
+        (True, False, "running", 1),
+    ],
+    ids=["succeeded", "failed", "cut-by-the-close", "unreadable"],
+)
+async def test_a_declined_approval_ends_the_sibling_with_its_stored_result(
+    monkeypatch, workspace, stored, readable, row, open_boxes
 ):
-    """The other sub-agent ran to its end on the server: the decline does not
-    make its call read rejected."""
+    """The other sub-agent goes on on the server until the decline's close
+    runs: the decline does not make its call read rejected, and the result
+    stored for it ends its box once the close has run."""
     no_config_rule(monkeypatch)
+
+    def _prepare(app):
+        widget_answers(monkeypatch, app, REJECTING)
+        if not readable:
+            app._runtime_gateways.graph_gateway.state_error = RuntimeError("gone")
+
     rows, still_open, calls = await _turn(
         monkeypatch,
         workspace,
         [_SIBLING_LEFT_AT_A_PAUSE, FINISHED],
-        parked_agent(name="task"),
-        prepare=lambda app: widget_answers(monkeypatch, app, REJECTING),
+        _with_stored_sibling(stored),
+        prepare=_prepare,
     )
     assert calls == 1
     assert rows["sub-1"] == REJECTED
-    assert rows["sub-2"][0] == "running"
+    assert rows["sub-2"][0] == row
     assert rows["sub-2"][2] is False
-    (footer,) = still_open
-    assert "background" in footer
+    assert len(still_open) == open_boxes
+    assert all("background" in footer for footer in still_open)
 
 
-async def test_a_stop_during_the_decline_wait_cuts_the_sibling(monkeypatch, workspace):
-    """The decline waits for the other sub-agent; a stop then cancels it on
-    the server, so its call reads interrupted, not still running."""
+@pytest.mark.parametrize(
+    ("closed", "stops_the_thread"),
+    [
+        pytest.param(False, True, id="close-pending"),
+        # The thread may already run another client's turn.
+        pytest.param(True, False, id="reading-results"),
+    ],
+)
+async def test_a_stop_during_the_decline_wait_cuts_the_sibling_only_before_the_close(
+    monkeypatch, workspace, closed, stops_the_thread
+):
+    """The decline waits for its close, queued behind the other sub-agent; a
+    stop then cancels both on the server, so its call reads interrupted, not
+    still running. Once the close has run, a stop ends only the results read."""
     no_config_rule(monkeypatch)
     waiting = asyncio.Event()
 
-    async def _busy_until_stopped(self, target, thread_id, *, timeout):
-        self.idle_waits.append((thread_id, timeout))
-        if timeout:
-            waiting.set()
-            await asyncio.Event().wait()
-        return False
+    async def _held(self, target, thread_id, run_id):
+        waiting.set()
+        await asyncio.Event().wait()
 
-    monkeypatch.setattr(FakeGraphGateway, "wait_until_idle", _busy_until_stopped)
+    async def _hung_read(self, target, thread_id):
+        waiting.set()
+        await asyncio.Event().wait()
+
+    if closed:
+        monkeypatch.setattr(FakeGraphGateway, "get_state_values", _hung_read)
+    else:
+        monkeypatch.setattr(FakeGraphGateway, "join_run", _held)
     turn = await ctrl_c_turn(
         monkeypatch,
         workspace,
         [_SIBLING_LEFT_AT_A_PAUSE, FINISHED],
-        parked_agent(name="task"),
+        _with_stored_sibling(True),
         hold=None,
         when=lambda _app: waiting.is_set(),
         prepare=lambda app: widget_answers(monkeypatch, app, REJECTING),
     )
-    assert len(turn.gateway.cancelled) == 1
-    assert turn.tools["sub-2"][0] == "interrupted"
+    assert len(turn.gateway.cancelled) == stops_the_thread
+    assert turn.tools["sub-2"][0] == ("interrupted" if stops_the_thread else "running")
 
 
 async def test_a_sub_agent_call_whose_result_comes_after_its_end_shows_it(

@@ -87,8 +87,6 @@ _PAGE = 20
 _CLOSE_WAIT_SECONDS = 10.0
 # How long a prompt waits for another client's run on its thread.
 _BUSY_WAIT_SECONDS = 5.0
-# How long the end of a turn waits for the results its stream did not carry.
-_LATE_RESULTS_SECONDS = 10.0
 # How long a prompt waits for the editor's MCP servers before it says so.
 _MCP_QUIET_SECONDS = 2.0
 
@@ -1097,10 +1095,9 @@ class EvoScientistAgent:
 
     async def _show_late_results(self, session: _Session) -> None:
         """Show the results of calls that ended while another one waited for
-        the user, when the turn closes that pause instead of resuming it: no
-        run streams them, so only the thread has them (a resumed run's stream
-        brings them)."""
-        from ..stream.replay import history_events
+        the user, when the turn closes that pause instead of resuming it (a
+        resumed run's stream brings them)."""
+        from ..stream.replay import _LATE_RESULTS_SECONDS, late_results
 
         translator = session.translator
         assert translator is not None
@@ -1111,10 +1108,11 @@ class EvoScientistAgent:
         # Its own run is over, so a cancel now stops only the read.
         session.phase = "late"
         try:
+            # One bound for the gateway and the read.
             async with asyncio.timeout(_LATE_RESULTS_SECONDS):
                 gateway = await self._ready_gateway()
-                values = await gateway.get_state_values(
-                    session.target, session.session_id
+                events = await late_results(
+                    gateway, session.target, session.session_id, late
                 )
         except Exception:
             logger.warning(
@@ -1123,15 +1121,8 @@ class EvoScientistAgent:
                 exc_info=True,
             )
             return
-        results: list[Mapping[str, Any]] = []
-        for event in history_events(values.get("messages") or []):
-            if event["type"] == "user_message" and not event.get("label"):
-                results = []  # an earlier turn's, which may have the same call ids
-            elif event["type"] in ("tool_result", "file_change"):
-                results.append(event)
-        for event in results:
-            if event.get("id") in late:
-                await self._show(session, translator, event)
+        for event in events:
+            await self._show(session, translator, event)
 
     async def _ask_form(
         self, session: _Session, translator: Translator, event: Mapping[str, Any]
@@ -1304,13 +1295,10 @@ class EvoScientistAgent:
         """Close the pauses the turn ends at once the run's other tasks
         finish, and show how those tasks ended."""
         from ..backends import (
-            REJECT_WAIT_GAVE_UP_NOTICE,
             REJECT_WAIT_NOTICE,
-            REJECT_WAIT_SECONDS,
             close_parked_checkpoint,
             is_interrupt_id,
         )
-        from ..gateway.types import ThreadBusyError
 
         sid = session.session_id
 
@@ -1324,16 +1312,12 @@ class EvoScientistAgent:
                 session.target,
                 sid,
                 reason=reason,
-                wait_seconds=REJECT_WAIT_SECONDS,
+                queued=True,
                 on_busy=notify,
                 # Without real ids nothing tells the pauses apart: close any.
                 interrupt_ids=interrupt_ids
                 if all(is_interrupt_id(i) for i in interrupt_ids)
                 else None,
-            )
-        except ThreadBusyError:
-            await self._send(
-                sid, agent_message(f"\n\n_{REJECT_WAIT_GAVE_UP_NOTICE}_\n\n")
             )
         except ConnectionError:
             raise

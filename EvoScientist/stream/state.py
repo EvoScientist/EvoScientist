@@ -39,6 +39,8 @@ class SubAgentState:
         self.is_active = True
         # Left running on the server when the turn stopped at another pause.
         self.detached = False
+        # Ended without finishing its task: failed, or stopped while detached.
+        self.cut = False
 
     def add_tool_call(self, name: str, args: dict, tool_id: str):
         if not name or not tool_id:
