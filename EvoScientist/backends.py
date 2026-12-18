@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import Awaitable, Callable, Collection, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
@@ -2899,14 +2900,41 @@ def _unencodable_text_error(text: str, argument: str) -> str | None:
     return None
 
 
+# One lock per file being written or edited in this process. The parallel-mutation
+# guard compares path strings within one reply, so it misses a second spelling of
+# a file and another sub-agent or session. Per file, so an open that blocks (a
+# named pipe, a hung mount) does not hold up the rest.
+_FILE_MUTATION_LOCKS: weakref.WeakValueDictionary[str, threading.Lock] = (
+    weakref.WeakValueDictionary()
+)
+_FILE_MUTATION_LOCKS_GUARD = threading.Lock()
+
+
+def _file_mutation_lock(
+    resolve: Callable[[str], Path], file_path: str
+) -> contextlib.AbstractContextManager:
+    try:
+        # Dangerous mode keeps the links in an absolute path, and the disk may
+        # ignore case.
+        key = os.path.realpath(resolve(file_path)).casefold()
+    except (OSError, RuntimeError, ValueError):
+        # The write or edit deals with the path itself.
+        return contextlib.nullcontext()
+    with _FILE_MUTATION_LOCKS_GUARD:
+        return _FILE_MUTATION_LOCKS.setdefault(key, threading.Lock())
+
+
 class _EncodableTextMixin:
     """Refuse text UTF-8 cannot store before deepagents opens the file:
-    its ``FilesystemBackend`` truncates first, so the file would be left empty."""
+    its ``FilesystemBackend`` truncates first, so the file would be left empty.
+
+    Also serialise writes and edits of one file."""
 
     def write(self, file_path: str, content: str) -> WriteResult:
         if error := _unencodable_text_error(content, "content"):
             return WriteResult(error=f"Error writing file '{file_path}': {error}")
-        return super().write(file_path, content)
+        with _file_mutation_lock(self._resolve_path, file_path):
+            return super().write(file_path, content)
 
     def edit(
         self,
@@ -2917,7 +2945,8 @@ class _EncodableTextMixin:
     ) -> EditResult:
         if error := _unencodable_text_error(new_string, "new_string"):
             return EditResult(error=f"Error editing file '{file_path}': {error}")
-        return super().edit(file_path, old_string, new_string, replace_all)
+        with _file_mutation_lock(self._resolve_path, file_path):
+            return super().edit(file_path, old_string, new_string, replace_all)
 
 
 class WritableFilesystemBackend(_EncodableTextMixin, FilesystemBackend):
@@ -3416,7 +3445,7 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
     - Inherits shell command execution with output truncation and timeout
     - Adds command validation to prevent directory traversal and dangerous operations
     - Adds path sanitization to auto-correct common LLM path mistakes
-    - Compatible with LangGraph checkpointer (no thread locks)
+    - Compatible with LangGraph checkpointer (no locks on the instance)
     """
 
     # AutoSkills' backend works in its proposal folder (see EvoScientist.sandbox).
