@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 
 from ..base import Channel, ChannelError, RawIncoming
 from ..capabilities import FEISHU as FEISHU_CAPS
-from ..config import BaseChannelConfig
+from ..config import BaseChannelConfig, secret_field
 from ..mixins import TokenMixin, WebhookMixin
 
 logger = logging.getLogger(__name__)
@@ -241,9 +241,9 @@ def _markdown_to_feishu_post(text: str) -> dict | None:
 @dataclass
 class FeishuConfig(BaseChannelConfig):
     app_id: str = ""
-    app_secret: str = ""
-    verification_token: str = ""
-    encrypt_key: str = ""
+    app_secret: str = secret_field()
+    verification_token: str = secret_field()
+    encrypt_key: str = secret_field()
     webhook_port: int = 9000
     text_chunk_limit: int = 4096
     feishu_domain: str = "https://open.feishu.cn"
@@ -256,6 +256,7 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
     name = "feishu"
     _ready_attrs = ("_http_client", "_access_token")
+    _account_fields = ("app_id",)
     _non_retryable_patterns = (
         *Channel._non_retryable_patterns,
         "app_access_token is empty",  # invalid credentials

@@ -42,7 +42,8 @@ from urllib.parse import quote, urlparse
 
 from ..base import Channel, ChannelError, RawIncoming, media_path
 from ..capabilities import WECHAT as WECHAT_CAPS
-from ..config import BaseChannelConfig
+from ..config import BaseChannelConfig, secret_field
+from ..logging_caps import register_secret
 
 logger = logging.getLogger(__name__)
 
@@ -714,7 +715,7 @@ class WeixinPersonalConfig(BaseChannelConfig):
     """Personal WeChat (iLink Bot) configuration."""
 
     account_id: str = ""
-    token: str = ""
+    token: str = secret_field()
     base_url: str = ILINK_BASE_URL
     cdn_base_url: str = WEIXIN_CDN_BASE_URL
     send_chunk_delay_seconds: float = 1.5
@@ -776,6 +777,7 @@ class WeixinPersonalChannel(Channel):
                 self._token = str(persisted.get("token") or "")
                 if persisted.get("base_url"):
                     self._base_url = str(persisted["base_url"]).rstrip("/")
+        register_secret(self._token)
 
     # ── Lifecycle ──────────────────────────────────────────────────
 
