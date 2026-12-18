@@ -8,10 +8,10 @@ uses to build the SSE error envelope.
   exception.
 
 Middleware wire behavior + ``_provider_from_model`` live in
-``test_error_normalization_middleware.py``. One end-to-end orjson test
-at the bottom guards that a ``ProviderStreamError`` survives
-langgraph_api's UNPATCHED ``serde.default`` under
-``OPT_SERIALIZE_DATACLASS`` — the whole reason the wrapper exists.
+``test_error_normalization_middleware.py``. One end-to-end test at the
+bottom guards that a ``ProviderStreamError`` comes out of langgraph_api's
+UNPATCHED ``serde.json_dumpb`` as the envelope, the whole reason the
+wrapper exists.
 """
 
 from __future__ import annotations
@@ -204,19 +204,19 @@ def test_extractors_return_none_when_attributes_absent():
 
 
 # ---------------------------------------------------------------------------
-# End-to-end: ProviderStreamError survives orjson under
-# OPT_SERIALIZE_DATACLASS via upstream's UNPATCHED serde.default.
+# End-to-end: ProviderStreamError survives upstream's UNPATCHED
+# serde.json_dumpb, the encoder langgraph_api writes SSE error frames with.
 # ---------------------------------------------------------------------------
 
 
-def test_provider_stream_error_survives_orjson_dataclass_option():
+def test_provider_stream_error_serializes_as_envelope_through_serde():
     """Guard: ``ProviderStreamError`` — a plain Exception subclass with
     a ``model_dump()`` hook — must emerge as the envelope on the wire
-    even under ``OPT_SERIALIZE_DATACLASS``, using ONLY upstream's
-    stock ``serde.default``. Proof that we no longer need to patch
-    the serde module.
+    through upstream's stock ``serde.json_dumpb``, whose encoder
+    serializes dataclass instances natively. Proof that we no longer
+    need to patch the serde module.
     """
-    import orjson
+    import json
 
     from EvoScientist.llm.errors import ProviderStreamError
 
@@ -227,12 +227,7 @@ def test_provider_stream_error_survives_orjson_dataclass_option():
         status_code=401,
     )
 
-    wire = orjson.dumps(
-        err,
-        default=_serde_mod.default,  # upstream, unpatched
-        option=orjson.OPT_SERIALIZE_DATACLASS,
-    )
-    decoded = orjson.loads(wire)
+    decoded = json.loads(_serde_mod.json_dumpb(err))
     assert decoded == {
         "error": "UnauthorizedResponseError",
         "class": "openrouter.errors.foo.UnauthorizedResponseError",

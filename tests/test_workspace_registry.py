@@ -890,12 +890,12 @@ async def test_unregister_route_interrupts_runtime_runs(
         )
 
     assert response.status_code == 200
-    assert [run["status"] for run in runtime_store["runs"]] == [
-        "interrupted",
-        "pending",
-        "interrupted",
-    ]
-    assert len(messages) == 2
+    runs = runtime_store["runs"]
+    # The running runs are told to stop; the other project's run is left alone.
+    assert sorted(messages) == sorted(
+        (run["run_id"], run["thread_id"], b"interrupt") for run in (runs[0], runs[2])
+    )
+    assert runs[1]["status"] == "pending"
     assert not projects.is_registered(workspace.key)
     assert projects.is_registered(other.key)
 
