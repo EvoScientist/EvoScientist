@@ -3,13 +3,13 @@
 Provides :class:`ProviderStreamError` — a normalized, non-dataclass
 exception raised by ``ErrorNormalizationMiddleware`` in place of the
 provider SDK exception that a chat model call raised. Non-dataclass on
-purpose: since orjson 3.0, dataclass instances are serialized natively
-via their field enumeration, skipping the ``default=`` hook that
+purpose: langgraph_api's JSON encoder serializes dataclass instances
+natively via their field enumeration, skipping the ``default=`` hook that
 would otherwise build our SSE envelope. Some provider SDKs (openrouter
 today) decorate their exceptions with ``@dataclass``, so their errors
 emerge on the wire as raw dataclass fields — no envelope, no way for
 the WebUI to distinguish quota / auth / rate-limit. Wrapping them in
-a plain ``Exception`` subclass here keeps orjson on the ``default=``
+a plain ``Exception`` subclass here keeps the encoder on the ``default=``
 path, which then calls :meth:`ProviderStreamError.model_dump`
 (upstream ``langgraph_api.serde.default`` checks that hook before its
 ``BaseException`` branch) — no serde monkey-patch needed.

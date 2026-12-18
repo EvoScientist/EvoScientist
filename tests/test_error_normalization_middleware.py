@@ -270,7 +270,7 @@ class TestProviderStreamErrorEnvelope:
 
     def test_provider_stream_error_is_not_a_dataclass(self):
         """The whole point of the wrapper — must not be a dataclass so
-        orjson's OPT_SERIALIZE_DATACLASS fast-path doesn't fire.
+        the JSON encoder's dataclass fast-path doesn't fire.
         """
         err = ProviderStreamError("x", "y.Z", "msg")
         assert not dataclasses.is_dataclass(err)
