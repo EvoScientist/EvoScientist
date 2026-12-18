@@ -1546,8 +1546,18 @@ class LangGraphServerGateway:
         (``_recover_interrupted_graph_state``): finished calls keep their
         results, unfinished ones get the interrupted result. Best-effort: the
         helper logs a failure, and the server repairs the thread when its next
-        run starts. A thread deleted meanwhile needs nothing.
+        run starts; so does a thread whose cancelled run has not stopped in
+        time. A thread deleted meanwhile needs nothing.
         """
+        # A cancelled run holds the thread until it has stopped.
+        if not await self.wait_until_idle(target, thread_id, timeout=_CANCEL_SECONDS):
+            logger.warning(
+                "Thread %s was still busy %g s after its run was cancelled; "
+                "the next run repairs it",
+                thread_id,
+                _CANCEL_SECONDS,
+            )
+            return
         try:
             snapshot = await self.get_state_snapshot(target, thread_id)
         except NotFoundError:
