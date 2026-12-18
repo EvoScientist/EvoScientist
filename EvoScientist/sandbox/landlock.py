@@ -137,12 +137,13 @@ class Landlock:
         if not self.skipped:
             return plan if isinstance(plan, Reason) else tuple(plan.notes)
         # With bubblewrap's cause and fix: running it keeps the paths Landlock
-        # cannot protect read-only too, and has no session check of its own.
+        # cannot protect read-only too, so it can take workspaces Landlock
+        # refuses.
         codes = ", ".join(dict.fromkeys(r.code.value for r in self.skipped))
         texts = " ".join(dict.fromkeys(r.text for r in self.skipped))
         why = f"bubblewrap cannot start here ({codes}): {texts}"
         if isinstance(plan, Reason):
-            return Reason(plan.code, f"{plan.text} Landlock runs only because {why}")
+            return Reason(plan.code, f"{plan.text} Landlock was tried because {why}")
         return (f"Commands run under Landlock because {why}", *plan.notes)
 
     def wrap(self, argv: list[str], scope: WriteScope, cwd: Path) -> Wrapped:
