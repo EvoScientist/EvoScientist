@@ -28,14 +28,18 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import psutil
+
+if TYPE_CHECKING:
+    from .sandbox import Sandbox
 
 logger = logging.getLogger(__name__)
 
 _BG_DIRNAME = ".bg_processes"
 _KILL_GRACE_SECONDS = 2.0
+_REFUSAL_TAIL_BYTES = 4096
 
 
 @dataclass
@@ -235,12 +239,35 @@ def _watch(proc: BgProcess, on_exit: Callable[[], None] | None = None) -> None:
         on_exit()
 
 
+def _refusal_with_log(exc: Exception, log_file, log_path: Path) -> Exception:
+    """A refused launch's error with the last line its launcher wrote to the
+    job's log (bubblewrap's cause), and the log removed: no job points to it."""
+    try:
+        # The tail only: a command may have filled the log before the refusal.
+        log_file.seek(0, os.SEEK_END)
+        log_file.seek(max(0, log_file.tell() - _REFUSAL_TAIL_BYTES))
+        lines = log_file.read().decode("utf-8", "replace").splitlines()
+    except (OSError, ValueError):
+        lines = []
+    log_file.close()
+    try:
+        log_path.unlink(missing_ok=True)
+    except OSError as err:
+        logger.debug(f"Could not remove the refused job's log {log_path}: {err}")
+    said = next((line.strip() for line in reversed(lines) if line.strip()), "")
+    message = str(exc)
+    if said and said not in message:
+        message = f"{message.rstrip('.')}: {said}."
+    return type(exc)(message)
+
+
 def launch(
     command: str,
     cwd: str,
     name: str | None = None,
     *,
     origin_thread_id: str | None = None,
+    sandbox: Sandbox | None = None,
 ) -> str:
     """Launch ``command`` detached in ``cwd``; return a short ``process_id``.
 
@@ -252,6 +279,11 @@ def launch(
     The caller is responsible for validating ``command`` first.
 
     ``origin_thread_id`` records the launching CLI session so ``list_all`` can scope to it.
+
+    ``sandbox`` is the session's :class:`~EvoScientist.sandbox.Sandbox`, the
+    one its ``execute`` uses; it raises
+    :class:`~EvoScientist.sandbox.SandboxRefused` when the command cannot be
+    sandboxed, and nothing starts.
 
     The child gets the same env overrides as the ``execute`` shell
     (:func:`~EvoScientist.setup.agent_env.agent_shell_overrides`), so a
@@ -270,35 +302,48 @@ def launch(
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"{process_id}.log"
 
-    log_file = open(log_path, "w")
+    # Readable too: a refused launch reads its launcher's last line back
+    # through this handle, not the name, which a command could have replaced.
+    log_file = open(log_path, "w+b")
     # Inside the try, after the log opens: a failure at any step closes the log
     # and leaves no script file behind.
     launch: agent_shell.ShellLaunch | None = None
     popen: subprocess.Popen | None = None
     try:
         launch = agent_shell.prepare(command, env)
+        if sandbox is not None:
+            launch = sandbox.wrap(launch)
         platform_options: dict[str, Any] = {}
         if launch.creationflags:
             platform_options["creationflags"] = launch.creationflags
-        popen = subprocess.Popen(
-            launch.args,
-            shell=launch.shell,
-            cwd=cwd,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-            env=launch.env,
-            **platform_options,
-        )
+        try:
+            popen = subprocess.Popen(
+                launch.args,
+                shell=launch.shell,
+                cwd=cwd,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+                env=launch.env,
+                pass_fds=launch.pass_fds,
+                **platform_options,
+            )
+        finally:
+            launch.close_pass_fds()
         launch.started(popen)
-    except BaseException:
+        pid = launch.pid(popen)
+    except BaseException as exc:
         if popen is not None:
             # Started but not recorded: stop_process and list_processes could
             # never reach it, so it must not keep running.
             _kill_process_tree(popen, forceful=True)
         if launch is not None:
             launch.cleanup()
+        from .sandbox import SandboxRefused
+
+        if isinstance(exc, SandboxRefused):
+            raise _refusal_with_log(exc, log_file, log_path) from None
         raise
     finally:
         # The child inherited its own dup of the fd during spawn; the parent's copy
@@ -310,7 +355,7 @@ def launch(
         name=name or command[:40],
         command=command,
         popen=popen,
-        pid=popen.pid,
+        pid=pid,
         log_path=log_path,
         started_at=_now_iso(),
         started_ts=time.time(),
