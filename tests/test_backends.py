@@ -1,10 +1,8 @@
 """Tests for EvoScientist/backends.py — validate_command, path conversion, resolve_path."""
 
 import asyncio
-import contextlib
 import json
 import locale
-import os
 import re
 import shlex
 import subprocess
@@ -2906,160 +2904,104 @@ class TestDeleteBlocked:
 
 
 class TestParallelFileMutations:
-    @staticmethod
-    def _signal_a_call_that_waits(monkeypatch) -> threading.Event:
-        """Set the returned event when a call finds its file's lock taken."""
-        waiting = threading.Event()
-        file_mutation_lock = backends._file_mutation_lock
-
-        class _SignalWhenWaiting:
-            def __init__(self, lock):
-                self._lock = lock
-
-            def __enter__(self):
-                if self._lock.locked():
-                    waiting.set()
-                return self._lock.__enter__()
-
-            def __exit__(self, *exc):
-                return self._lock.__exit__(*exc)
-
-        monkeypatch.setattr(
-            backends,
-            "_file_mutation_lock",
-            lambda *args: _SignalWhenWaiting(file_mutation_lock(*args)),
-        )
-        return waiting
-
-    def test_edits_of_one_file_under_two_spellings_keep_both_changes(
-        self, tmp_workspace, monkeypatch
-    ):
-        """Two edits of one step reach one file as `/a.txt` and `/workspace/a.txt`.
-
-        The first edit holds its read until the second has either read the
-        file too or is waiting to; without serialising, one change is lost.
-        """
-        from deepagents.backends import filesystem
-
-        target = Path(tmp_workspace, "a.txt")
-        target.write_text("alpha\nbeta\n")
-        backend = CustomSandboxBackend(root_dir=tmp_workspace, virtual_mode=True)
-        second_arrived = self._signal_a_call_that_waits(monkeypatch)
-        replace = filesystem.perform_string_replacement
-        second_result = []
-        second = threading.Thread(
-            target=lambda: second_result.append(
-                backend.edit("/workspace/a.txt", "beta", "BETA")
-            )
-        )
-
-        def replace_then_wait(content, *args):
-            if threading.current_thread() is second:
-                second_arrived.set()
-            else:
-                second.start()
-                assert second_arrived.wait(timeout=5)
-            return replace(content, *args)
-
-        monkeypatch.setattr(filesystem, "perform_string_replacement", replace_then_wait)
-
-        first_result = backend.edit("/a.txt", "alpha", "ALPHA")
-        assert first_result.error is None
-        second.join(timeout=5)
-
-        assert not second.is_alive()
-        assert second_result[0].error is None
-        assert target.read_text() == "ALPHA\nBETA\n"
-
     @pytest.mark.parametrize(
-        "second_path",
+        ("first", "second", "waits", "final"),
         [
-            pytest.param("/workspace/new.txt", id="after-the-first-created-it"),
-            # The same file on a disk that ignores case.
-            pytest.param("/NEW.txt", id="another-case"),
+            pytest.param(
+                ("edit", "/a.txt", "alpha", "ALPHA"),
+                ("edit", "/workspace/a.txt", "beta", "BETA"),
+                True,
+                "ALPHA\nBETA\n",
+                id="two-spellings",
+            ),
+            pytest.param(
+                ("write", "/new.txt", "one"),
+                ("edit", "/workspace/new.txt", "one", "two"),
+                True,
+                "two",
+                id="a-file-the-first-created",
+            ),
+            # One file on a disk that ignores case.
+            pytest.param(
+                ("write", "/new.txt", "one"),
+                ("write", "/workspace/NEW.txt", "two"),
+                True,
+                "two",
+                id="another-case",
+            ),
+            # Dangerous mode takes host paths and keeps their links.
+            pytest.param(
+                ("edit", "{ws}/a.txt", "alpha", "ALPHA"),
+                ("edit", "{ws}-link/a.txt", "beta", "BETA"),
+                True,
+                "ALPHA\nBETA\n",
+                id="through-a-link",
+                marks=pytest.mark.skipif(
+                    sys.platform == "win32", reason="POSIX symlinks"
+                ),
+            ),
+            pytest.param(
+                ("write", "/new.txt", "one"),
+                ("write", "/other.txt", "two"),
+                False,
+                "two",
+                id="another-file",
+            ),
         ],
     )
-    def test_a_second_write_of_a_new_file_waits_for_the_first(
-        self, tmp_workspace, monkeypatch, second_path
+    def test_a_call_waits_only_for_one_on_the_same_file(
+        self, tmp_workspace, monkeypatch, first, second, waits, final
     ):
-        """The first write has created the file and still holds its lock when
-        the second call starts; the second must wait rather than write too."""
+        """The second call, on a backend of its own, starts while the first is
+        held: an edit between its read and its write, a write once the file
+        exists."""
         from deepagents.backends import filesystem
 
-        backend = CustomSandboxBackend(root_dir=tmp_workspace, virtual_mode=True)
-        second_arrived = self._signal_a_call_that_waits(monkeypatch)
-        second_wrote = threading.Event()
-        second_result = []
+        Path(tmp_workspace, "a.txt").write_text("alpha\nbeta\n")
+        dangerous = "{ws}" in first[1]
+        if dangerous:
+            Path(f"{tmp_workspace}-link").symlink_to(tmp_workspace)
 
-        def second_write():
-            try:
-                second_result.append(backend.write(second_path, "second"))
-            finally:
-                second_wrote.set()
-                second_arrived.set()
+        def mutation(method, path, *args):
+            backend = CustomSandboxBackend(root_dir=tmp_workspace, dangerous=dangerous)
+            return lambda: getattr(backend, method)(
+                path.format(ws=tmp_workspace), *args
+            )
 
-        second = threading.Thread(target=second_write)
-        write = filesystem.FilesystemBackend.write
-        wrote_while_first_held = []
+        run_first, run_second = mutation(*first), mutation(*second)
+        started, entered, waited, results = threading.Event(), threading.Event(), [], []
 
-        def write_then_hold(self, file_path, content):
-            result = write(self, file_path, content)
-            if threading.current_thread() is not second:
-                second.start()
-                assert second_arrived.wait(timeout=5)
-                wrote_while_first_held.append(second_wrote.is_set())
-            return result
+        def call_second():
+            started.set()
+            results.append(run_second())
 
-        monkeypatch.setattr(filesystem.FilesystemBackend, "write", write_then_hold)
+        other = threading.Thread(target=call_second, daemon=True)
 
-        first_result = backend.write("/new.txt", "first")
-        second.join(timeout=5)
+        def hold_the_first(func):
+            def wrapper(*args):
+                if threading.current_thread() is other:
+                    entered.set()
+                    return func(*args)
+                result = func(*args)
+                other.start()
+                started.wait(timeout=5)
+                waited.append(not entered.wait(timeout=0.2 if waits else 5))
+                return result
 
-        assert first_result.error is None
-        assert not second.is_alive()
-        assert second_result[0].error is None
-        assert wrote_while_first_held == [False]
+            return wrapper
 
-    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes")
-    def test_a_write_blocked_on_a_named_pipe_does_not_hold_up_other_files(
-        self, tmp_workspace, monkeypatch
-    ):
-        pipe = Path(tmp_workspace, "pipe")
-        os.mkfifo(pipe)
-        backend = CustomSandboxBackend(root_dir=tmp_workspace, virtual_mode=True)
-        file_mutation_lock = backends._file_mutation_lock
-        pipe_locked = threading.Event()
+        for owner, name in (
+            (filesystem, "perform_string_replacement"),
+            (filesystem.FilesystemBackend, "write"),
+        ):
+            monkeypatch.setattr(owner, name, hold_the_first(getattr(owner, name)))
 
-        @contextlib.contextmanager
-        def _signal_pipe_lock(resolve, file_path):
-            with file_mutation_lock(resolve, file_path):
-                if file_path == "/pipe":
-                    pipe_locked.set()
-                yield
+        results.append(run_first())
+        other.join(timeout=5)
 
-        monkeypatch.setattr(backends, "_file_mutation_lock", _signal_pipe_lock)
-        blocked = threading.Thread(
-            target=backend.write, args=("/pipe", "x"), daemon=True
-        )
-        result = []
-        other = threading.Thread(
-            target=lambda: result.append(backend.write("/notes.txt", "kept")),
-            daemon=True,
-        )
-        blocked.start()
-        try:
-            assert pipe_locked.wait(timeout=5)
-            other.start()
-            other.join(timeout=5)
-            assert not other.is_alive()
-            assert result[0].error is None
-            assert blocked.is_alive()
-        finally:
-            # A reader lets the blocked open return.
-            fd = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
-            blocked.join(timeout=5)
-            os.close(fd)
-        assert not blocked.is_alive()
+        assert waited == [waits]
+        assert [result.error for result in results] == [None, None]
+        assert Path(tmp_workspace, Path(second[1]).name).read_text() == final
 
 
 # === CustomSandboxBackend._resolve_path ===

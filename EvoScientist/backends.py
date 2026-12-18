@@ -2900,14 +2900,11 @@ def _unencodable_text_error(text: str, argument: str) -> str | None:
     return None
 
 
-# One lock per file being written or edited. The parallel-mutation guard
-# compares path strings, so two tool calls of one step can still reach one file
-# under different spellings (`/a.txt`, `/<ws>/a.txt`, a host path, another case
-# on a case-insensitive disk); without the lock, an edit's read-modify-write
-# interleaves with the other call and one change is lost. Per file, so an open
-# that blocks (a named pipe, a hung mount) holds up only calls on that file.
-# An entry lives while a call holds or waits for its lock.
-_FILE_MUTATION_LOCKS: "weakref.WeakValueDictionary[str, threading.Lock]" = (
+# One lock per file being written or edited in this process. The parallel-mutation
+# guard compares path strings within one reply, so it misses a second spelling of
+# a file and another sub-agent or session. Per file, so an open that blocks (a
+# named pipe, a hung mount) does not hold up the rest.
+_FILE_MUTATION_LOCKS: weakref.WeakValueDictionary[str, threading.Lock] = (
     weakref.WeakValueDictionary()
 )
 _FILE_MUTATION_LOCKS_GUARD = threading.Lock()
@@ -2917,23 +2914,14 @@ def _file_mutation_lock(
     resolve: Callable[[str], Path], file_path: str
 ) -> contextlib.AbstractContextManager:
     try:
-        path = resolve(file_path)
+        # Dangerous mode keeps the links in an absolute path, and the disk may
+        # ignore case.
+        key = os.path.realpath(resolve(file_path)).casefold()
     except (OSError, RuntimeError, ValueError):
-        # The write or edit resolves the same path and fails the same way.
+        # The write or edit deals with the path itself.
         return contextlib.nullcontext()
-    # Links in the path are resolved, but whether the file exists does not
-    # matter, so the key is the same before and after a write creates it.
-    # Case-folded because the disk may ignore case; on one that does not, two
-    # files that differ only in case share a lock.
-    try:
-        key = os.path.realpath(path).casefold()
-    except OSError:
-        key = os.path.abspath(path).casefold()
     with _FILE_MUTATION_LOCKS_GUARD:
-        lock = _FILE_MUTATION_LOCKS.get(key)
-        if lock is None:
-            lock = _FILE_MUTATION_LOCKS[key] = threading.Lock()
-    return lock
+        return _FILE_MUTATION_LOCKS.setdefault(key, threading.Lock())
 
 
 class _EncodableTextMixin:
