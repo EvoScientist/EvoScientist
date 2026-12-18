@@ -1922,6 +1922,7 @@ def _run_streaming(
     cancel_scope: str | None = None,
     *,
     hitl_outcome_fn: Callable[[list, bool], "ApprovalOutcome"] | None = None,
+    queue_close_only: bool = False,
     gateway: GraphGateway,
     received_files: ReceivedFiles | None = None,
     runtime: AsyncRuntime | None = None,
@@ -1999,6 +2000,7 @@ def _run_streaming(
                 ask_user_prompt_fn=ask_user_prompt_fn,
                 cancel_scope=cancel_scope,
                 hitl_outcome_fn=hitl_outcome_fn,
+                queue_close_only=queue_close_only,
                 gateway=gateway,
                 received_files=received_files,
                 runtime=owned_runtime,
@@ -2155,7 +2157,8 @@ def _run_streaming(
         queued behind the paused one, and the turn waits for it, so a
         single-shot run exits on a settled thread: the other tasks of the step
         finish first, and the sub-agents left running then show how they
-        ended. A stop during the wait cancels them. A channel turn leaves the
+        ended. A stop during the wait cancels them. A channel turn, or an
+        ``EvoSci serve`` notification turn (*queue_close_only*), leaves the
         close to the server and ends at once; the chat is told when other
         tasks still run.
         """
@@ -2196,7 +2199,7 @@ def _run_streaming(
         state.pending_interrupt = None
         state.pending_ask_user = None
         queued = reason in QUEUED_CLOSE_REASONS and not stopped
-        joined = queued and hitl_outcome_fn is None
+        joined = queued and hitl_outcome_fn is None and not queue_close_only
         target = _graph_target_for_local_agent(agent, metadata)
         detached = {
             sa.parent_tool_call_id: sa
@@ -2286,7 +2289,7 @@ def _run_streaming(
             if not is_stream_cancel_requested(cancel_scope):
                 raise
             _stopped_response()
-            if joined and not closed:
+            if queued and not closed:
                 from ..backends import stop_thread_runs
 
                 runtime.run_sync(lambda: stop_thread_runs(gateway, target, thread_id))

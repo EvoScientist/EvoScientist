@@ -2200,3 +2200,36 @@ def test_rich_keeps_notifications_while_the_thread_is_busy(
     # Kept, then delivered once the thread is idle (a refused turn: sent again).
     assert len(gateway.requests) == (2 if refused else 1)
     drain_notifications()
+
+
+def test_serve_leaves_an_unanswered_approvals_close_to_the_server(monkeypatch):
+    """Nobody answers a notification turn's approval, and the serve loop
+    handles no chat while the turn is open: the turn ends at once."""
+    from langchain_core.messages import AIMessage
+
+    from tests.fakes.common import (
+        FakeCheckpointAgent,
+        attended_config,
+        interrupt_event,
+    )
+
+    async def park(_request):
+        yield interrupt_event(1)
+
+    call = {"name": "execute", "args": {"command": "ls"}, "id": "c1"}
+    gateway = FakeGraphGateway(
+        stream=park,
+        state_values={"bg_processes": {"p1": {"status": "running"}}},
+        checkpoint=FakeCheckpointAgent(
+            next=("HumanInTheLoopMiddleware.after_model",),
+            values={"messages": [AIMessage(content="", tool_calls=[call])]},
+        ),
+    )
+    attended_config(monkeypatch)
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    _queue_exits("tid", with_agent=False)
+
+    _serve_drain(gateway)
+
+    assert [reason for _tid, reason, _ids in gateway.queued_closes] == ["unanswered"]
+    assert gateway.joined_runs == []

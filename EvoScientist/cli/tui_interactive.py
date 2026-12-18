@@ -2118,9 +2118,9 @@ def run_textual_interactive(
                 behind the paused one, and the turn waits for it: the other
                 tasks of the step finish first, then the sub-agents left
                 running show their results. A stop during that wait (Ctrl+C)
-                cancels them. A channel turn holds the app and its chat's
-                ``/stop`` cannot reach the wait: it leaves the close to the
-                server and ends at once.
+                cancels them. A channel turn leaves the close to the server
+                and ends at once; a chat ``/stop`` that lands before the
+                busy notice cancels them.
                 """
                 from ..backends import (
                     QUEUED_CLOSE_NOTICE,
@@ -2150,6 +2150,9 @@ def run_textual_interactive(
                     self._append_system(REJECT_WAIT_NOTICE, style="yellow")
 
                 async def _tell_chat() -> None:
+                    if is_stream_cancel_requested(cancel_scope):
+                        await _stop_runs()
+                        return
                     self._append_system(QUEUED_CLOSE_NOTICE, style="yellow")
                     _ch_mod.publish_to_channel_origin(_tid, QUEUED_CLOSE_NOTICE)
 

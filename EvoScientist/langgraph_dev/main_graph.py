@@ -15,7 +15,8 @@ into a full ~1.4 MB blob, which the WebUI then downloads. The subclass
 closes the gap without touching the middleware's write path, preserving
 cross-turn REPL persistence as ``langchain-ai/deepagents#3064`` shipped it.
 Its ``astream`` also repairs a thread an earlier run left mid-step before a
-run applies new input (``_repair_before_run``).
+run applies new input (``_repair_before_run``), and for a queued close
+(``CLOSE_PAUSE_KEY``) closes the thread's pause instead of running the agent.
 """
 
 import logging

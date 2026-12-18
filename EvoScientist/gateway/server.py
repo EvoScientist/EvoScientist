@@ -1494,6 +1494,9 @@ class LangGraphServerGateway:
             config={
                 "configurable": {
                     **{k: v for k, v in _target_folders(target).items() if v},
+                    # langgraph-api's private marker: the thread's interrupts
+                    # are refreshed after the run, even when it is stopped.
+                    "__event_streaming_v2": True,
                     CLOSE_PAUSE_KEY: {
                         "reason": reason,
                         "interrupt_ids": (
@@ -1503,6 +1506,8 @@ class LangGraphServerGateway:
                 }
             },
             multitask_strategy="enqueue",
+            # Kept so a client replaying the thread's stream sees this run end.
+            stream_resumable=True,
         )
         return str(run["run_id"])
 

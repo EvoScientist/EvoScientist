@@ -638,16 +638,23 @@ async def test_a_queued_close_on_the_local_backend_closes_at_once():
         next=BEFORE_TOOLS,
         values={"messages": [_ai(_call("c1", "execute", command="ls"))]},
     )
-    gateway = LocalGraphGateway()
 
-    await close_parked_checkpoint(
-        gateway,
-        GraphTarget(local_graph=agent),
-        "t1",
-        reason="rejected",
-        queued=True,
-    )
+    async def close(**kwargs: Any) -> None:
+        await close_parked_checkpoint(
+            LocalGraphGateway(),
+            GraphTarget(local_graph=agent),
+            "t1",
+            reason="rejected",
+            queued=True,
+            **kwargs,
+        )
 
+    # Nothing of the named pause is pending: the thread moved on.
+    await close(interrupt_ids=["i-1"])
+    assert agent.next == BEFORE_TOOLS
+    assert len(agent.values["messages"]) == 1
+
+    await close()
     assert agent.next == ()
     assert close_result(agent.values["messages"][-1].content) == (
         "asked",
@@ -697,10 +704,12 @@ async def test_the_server_queues_the_close_behind_the_paused_run_and_joins_it():
             "configurable": {
                 "workspace_dir": "/w",
                 "run_dir": "/w/run",
+                "__event_streaming_v2": True,
                 CLOSE_PAUSE_KEY: {"reason": "rejected", "interrupt_ids": ["i-1"]},
             }
         },
         "multitask_strategy": "enqueue",
+        "stream_resumable": True,
     }
     # Nothing is written from here: the run closes on the server.
     assert threads.state_updates == []

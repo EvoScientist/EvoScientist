@@ -724,8 +724,8 @@ REJECT_WAIT_NOTICE = (
 )
 # A turn that leaves the close to the server (a channel's) ends at once.
 QUEUED_CLOSE_NOTICE = (
-    "The other tasks of this step are still running; your next message waits "
-    "for them to finish."
+    "The other tasks of this step are still running; this conversation takes a "
+    "new message once they finish."
 )
 
 
@@ -753,16 +753,16 @@ async def close_parked_checkpoint(
     resume is not used: that resumes the agent. Raises when the thread is not
     left closed with every call answered, and raises ``ThreadBusyError``
     when the paused run is still working after *wait_seconds* (by default
-    ``PAUSE_CLOSE_WAIT_SECONDS``). *on_busy* is awaited once when the run
-    is still working after ``REJECT_WAIT_NOTICE_GRACE_SECONDS``. With
-    *interrupt_ids*, a thread no longer parked at any of them has moved on and
-    is left as it is.
+    ``PAUSE_CLOSE_WAIT_SECONDS``). With *interrupt_ids*, a thread no longer
+    parked at any of them has moved on and is left as it is.
 
     *queued* (a reason of ``QUEUED_CLOSE_REASONS``) closes through a run
     queued behind the paused one (``GraphGateway.queue_close``) and waits
     for it instead: the other tasks of the step finish first, with no time
-    limit. A stop cancels that run with the thread's other runs, and the stop
-    closes the pause; that is no failure here.
+    limit. *on_busy* is awaited once when the paused run is still working
+    after ``REJECT_WAIT_NOTICE_GRACE_SECONDS``. A stop cancels that run with
+    the thread's other runs, and the stop closes the pause; that is no
+    failure here.
     """
     from .gateway.types import ThreadBusyError
     from .stream.events import (
@@ -773,13 +773,11 @@ async def close_parked_checkpoint(
 
     if wait_seconds is None:
         wait_seconds = PAUSE_CLOSE_WAIT_SECONDS
-    remaining = wait_seconds
-    if on_busy is not None:
-        grace = min(REJECT_WAIT_NOTICE_GRACE_SECONDS, wait_seconds)
-        if not await gateway.wait_until_idle(target, thread_id, timeout=grace):
-            await on_busy()
-            remaining = wait_seconds - grace
     if queued:
+        if on_busy is not None and not await gateway.wait_until_idle(
+            target, thread_id, timeout=REJECT_WAIT_NOTICE_GRACE_SECONDS
+        ):
+            await on_busy()
         run_id = await gateway.queue_close(
             target, thread_id, reason=reason, interrupt_ids=interrupt_ids
         )
@@ -797,7 +795,7 @@ async def close_parked_checkpoint(
                 f"run ended {status}"
             )
         return
-    if not await gateway.wait_until_idle(target, thread_id, timeout=remaining):
+    if not await gateway.wait_until_idle(target, thread_id, timeout=wait_seconds):
         message = (
             f"Thread {thread_id} still has a run in flight after "
             f"{wait_seconds:g} s; its pause was not closed"

@@ -2177,6 +2177,8 @@ def _serve_drain_notifications(
                 configurable_extra=active_teams_configurable_extra(channel_runtime),
                 gateway=gateway,
                 runtime=runtime_state.async_runtime,
+                # Nobody can stop this turn, and no chat is served meanwhile.
+                queue_close_only=True,
             )
         except ThreadBusyError:
             # The thread turned busy after the check.

@@ -813,6 +813,47 @@ async def test_a_stop_while_the_channel_is_asked_cancels_a_busy_thread(
     assert len(turn.gateway.cancelled) == 1
 
 
+async def test_a_stop_right_after_a_channel_decline_cancels_a_busy_thread(
+    monkeypatch, workspace
+):
+    """The chat's /stop lands while the queued close waits: it cancels the
+    runs, and the chat is not told to wait for them."""
+    no_config_rule(monkeypatch)
+    agent = parked_agent()
+    published: list[str] = []
+    monkeypatch.setattr(
+        tui_mod._ch_mod,
+        "publish_to_channel_origin",
+        lambda _tid, notice: published.append(notice),
+    )
+
+    async def _stop_then_busy(self, target, thread_id, *, timeout):
+        display_mod.request_stream_cancel("tui-stop-late")
+        return False
+
+    def _hold_close(app):
+        app._runtime_gateways.graph_gateway.hold_close = asyncio.Event()
+
+    monkeypatch.setattr(FakeGraphGateway, "wait_until_idle", _stop_then_busy)
+    try:
+        turn = await _turn(
+            monkeypatch,
+            workspace,
+            [[approval_interrupt(1), DONE], FINISHED],
+            agent,
+            channel_hitl_fn=lambda _reqs, human_budget_exhausted=False: ApprovalOutcome(
+                prompted=True, rejected=True
+            ),
+            cancel_scope="tui-stop-late",
+            prepare=_hold_close,
+        )
+    finally:
+        display_mod.discard_stream_cancel("tui-stop-late")
+    assert _written(agent) == []
+    assert len(turn.gateway.cancelled) == 1
+    assert published == []
+
+
 # -- Ctrl+C, through the real action (it cancels the turn's task) ------------------------------
 
 

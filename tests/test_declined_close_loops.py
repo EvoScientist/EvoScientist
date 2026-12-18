@@ -371,6 +371,33 @@ class TestRichLoopClosesAtADecline:
         else:
             assert _writer_line(printed) == []
 
+    def test_a_stop_while_a_channel_turn_waits_for_its_close_cancels_the_runs(self):
+        cancel_scope = "scope:channel-close"
+        waiting = threading.Event()
+
+        class _Held(FakeGraphGateway):
+            async def wait_until_idle(self, target, thread_id, *, timeout):
+                waiting.set()
+                await asyncio.Event().wait()
+
+        gateway = _Held(stream=_one_approval_then_done(), checkpoint=_parked_agent())
+        gateway.hold_close = asyncio.Event()
+        with ThreadPoolExecutor(max_workers=1) as executor, AsyncRuntime() as runtime:
+            worker = executor.submit(
+                self._run,
+                gateway,
+                runtime=runtime,
+                cancel_scope=cancel_scope,
+                hitl_outcome_fn=lambda _reqs, _exhausted: ApprovalOutcome(
+                    prompted=True, rejected=True
+                ),
+            )
+            assert waiting.wait(2)
+            display_mod.request_stream_cancel(cancel_scope)
+            assert worker.result(timeout=2) == "partial\n[Stopped.]"
+        display_mod.discard_stream_cancel(cancel_scope)
+        assert gateway.cancelled == ["t1"]
+
     def test_a_reject_on_the_channel_closes_as_rejected_without_a_limit_notice(self):
         from EvoScientist.channels.hitl_budget import HITL_BUDGET_STOP_NOTICE
 
