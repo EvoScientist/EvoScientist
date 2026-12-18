@@ -12,7 +12,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -24,47 +23,30 @@ from EvoScientist.sandbox.scope import (
     Kind,
     Role,
     SessionFolders,
-    build_scope,
     effective_writable,
     resolved,
 )
 from EvoScientist.sandbox.state import Code
+from tests.fakes.sandbox import (
+    POSIX,
+    STUB_RUNTIME,
+    children_running,
+    evo_folders,
+    fresh_sandbox,
+    gone,
+    make_backend,
+    scope_of,
+    use_launcher,
+    wait_for,
+)
 
 _DEFAULT_TMP_ROOT = sandbox.TMP_ROOT
 assert _DEFAULT_TMP_ROOT == "/tmp"
 
-POSIX = pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="runs a POSIX shell under the launcher; native Windows has no launcher",
-)
-
 
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch, tmp_path):
-    """Per-process caches start empty; the TMPDIR folder goes under tmp_path."""
-    sandbox._opted_in.cache_clear()
-    launcher_mod.pick.cache_clear()
-    sandbox._session_sandbox.cache_clear()
-    monkeypatch.setattr(sandbox, "_started_groups", set())
-    # The developer's own TMPDIR would hold the folder otherwise.
-    monkeypatch.delenv("TMPDIR", raising=False)
-    root = tmp_path / "tmproot"
-    root.mkdir()
-    monkeypatch.setattr(sandbox, "TMP_ROOT", str(root))
-    monkeypatch.setattr(sandbox, "_tmpdir", None)
-    monkeypatch.setattr(launcher_mod, "LAUNCHERS", {})
-    monkeypatch.setattr("EvoScientist.setup.research_env.agent_python", lambda: None)
-    bg._PROCESSES.clear()
-    yield
-    for proc in list(bg._PROCESSES.values()):
-        try:
-            bg._kill_process_tree(proc.popen, forceful=True)
-        except Exception:
-            pass
-    bg._PROCESSES.clear()
-    sandbox._opted_in.cache_clear()
-    launcher_mod.pick.cache_clear()
-    sandbox._session_sandbox.cache_clear()
+    yield from fresh_sandbox(monkeypatch, tmp_path)
 
 
 class InPlace:
@@ -168,27 +150,6 @@ class Refusing:
         raise self.error
 
 
-def _use(monkeypatch, launcher):
-    monkeypatch.setenv(sandbox.OPT_IN, "1")
-    monkeypatch.setattr(launcher_mod, "LAUNCHERS", {sys.platform: [lambda: launcher]})
-    return launcher
-
-
-def _backend(work: Path, **kwargs):
-    from EvoScientist.backends import CustomSandboxBackend
-
-    return CustomSandboxBackend(root_dir=str(work), virtual_mode=True, **kwargs)
-
-
-def _wait_for(path: Path, timeout: float = 10.0) -> str:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if path.exists() and path.read_text().strip():
-            return path.read_text().strip()
-        time.sleep(0.05)
-    raise AssertionError(f"{path} was not written")
-
-
 # --------------------------------------------------------------------------- #
 # The state
 # --------------------------------------------------------------------------- #
@@ -261,7 +222,7 @@ def test_state_is_off_with_its_reason_and_the_launch_is_unchanged(
     launch = ShellLaunch(args="echo hi", env=None)
     assert box.wrap(launch) is launch
     # Off means not refused: the command runs as before.
-    result = _backend(work, dangerous=dangerous).execute("echo ran")
+    result = make_backend(work, dangerous=dangerous).execute("echo ran")
     assert result.exit_code == 0
     assert "ran" in result.output
 
@@ -279,7 +240,7 @@ def test_a_tmpdir_that_cannot_be_created_names_the_cause(monkeypatch, error, fix
     def mkdtemp(**kwargs):
         raise OSError(error, os.strerror(error))
 
-    _use(monkeypatch, InPlace())
+    use_launcher(monkeypatch, InPlace())
     monkeypatch.setattr(sandbox.tempfile, "mkdtemp", mkdtemp)
 
     reason = sandbox.for_session(Path.cwd(), None, None, dangerous=False).state.reason
@@ -318,7 +279,7 @@ def test_the_tmpdir_folder_goes_into_a_short_inherited_tmpdir(
             return real_mkdtemp(prefix=prefix, dir=dir)
 
         monkeypatch.setattr(sandbox.tempfile, "mkdtemp", mkdtemp)
-    _use(monkeypatch, InPlace())
+    use_launcher(monkeypatch, InPlace())
 
     with caplog.at_level("WARNING", logger="EvoScientist.sandbox"):
         state = sandbox.for_session(tmp_path, None, None, dangerous=False).state
@@ -334,7 +295,7 @@ def test_the_tmpdir_folder_goes_into_a_short_inherited_tmpdir(
 
 
 def test_the_launchers_session_check_gives_the_states_notes(monkeypatch, tmp_path):
-    stand_in = _use(monkeypatch, Checked(("skills/ stays writable",)))
+    stand_in = use_launcher(monkeypatch, Checked(("skills/ stays writable",)))
     work = tmp_path / "ws"
     work.mkdir()
 
@@ -348,7 +309,7 @@ def test_the_launchers_session_check_gives_the_states_notes(monkeypatch, tmp_pat
 def test_a_project_env_file_cannot_turn_the_sandbox_on(monkeypatch, tmp_path):
     from EvoScientist.config.settings import get_effective_config
 
-    _use(monkeypatch, InPlace())
+    use_launcher(monkeypatch, InPlace())
     monkeypatch.delenv(sandbox.OPT_IN)
     project = tmp_path / "project"
     project.mkdir()
@@ -381,11 +342,11 @@ def test_a_project_env_file_cannot_turn_the_sandbox_on(monkeypatch, tmp_path):
 def test_execute_runs_the_launchers_argv_in_place_with_a_private_tmpdir(
     monkeypatch, tmp_path
 ):
-    stand_in = _use(monkeypatch, InPlace())
+    stand_in = use_launcher(monkeypatch, InPlace())
     work = tmp_path / "ws"
     work.mkdir()
 
-    result = _backend(work).execute('test -d "$TMPDIR" && printf %s "$TMPDIR"')
+    result = make_backend(work).execute('test -d "$TMPDIR" && printf %s "$TMPDIR"')
 
     assert result.exit_code == 0, result.output
     tmpdir = Path(result.output.strip())
@@ -407,10 +368,10 @@ def test_the_tmpdir_path_is_short():
 
 @POSIX
 def test_a_tmpdir_that_is_no_longer_private_refuses_the_command(monkeypatch, tmp_path):
-    _use(monkeypatch, InPlace())
+    use_launcher(monkeypatch, InPlace())
     work = tmp_path / "ws"
     work.mkdir()
-    backend = _backend(work)
+    backend = make_backend(work)
     assert backend.execute("true").exit_code == 0
     os.chmod(sandbox._tmpdir, 0o755)
 
@@ -458,12 +419,12 @@ def test_a_launcher_refusal_stops_both_command_paths(
 ):
     from EvoScientist.middleware.background import _make_run_in_background
 
-    _use(monkeypatch, launcher())
+    use_launcher(monkeypatch, launcher())
     work = tmp_path / "ws"
     work.mkdir()
     command = "sleep 37 && echo ran > ran.txt"
 
-    result = _backend(work).execute(command)
+    result = make_backend(work).execute(command)
     out = _make_run_in_background(
         work_dir=work, skills_dir=None, dangerous=False
     ).invoke({"command": command})
@@ -474,70 +435,46 @@ def test_a_launcher_refusal_stops_both_command_paths(
     assert not (work / "ran.txt").exists()
     # A launcher process that had already started is stopped (its command
     # line holds the command).
-    assert _gone(lambda: _children_running("sleep 37"))
-
-
-def _children_running(marker: str) -> list:
-    import psutil
-
-    found = []
-    for child in psutil.Process().children(recursive=True):
-        try:
-            if child.status() != psutil.STATUS_ZOMBIE and marker in " ".join(
-                child.cmdline()
-            ):
-                found.append(child)
-        except psutil.Error:
-            pass
-    return found
-
-
-def _gone(running, timeout: float = 5.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while running():
-        if time.monotonic() > deadline:
-            return False
-        time.sleep(0.05)
-    return True
+    assert gone(lambda: children_running("sleep 37"))
 
 
 @POSIX
 def test_run_in_background_shares_executes_sandbox(monkeypatch, tmp_path):
     from EvoScientist.middleware.background import _make_run_in_background
 
-    stand_in = _use(monkeypatch, InPlace())
+    stand_in = use_launcher(monkeypatch, InPlace())
     work = tmp_path / "ws"
     work.mkdir()
-    backend = _backend(work)
+    backend = make_backend(work)
     tool = _make_run_in_background(work_dir=work, skills_dir=None, dangerous=False)
 
     backend.execute("true")
-    tool.func("echo $$ > pid.txt", runtime=_STUB_RUNTIME)
+    tool.func("echo $$ > pid.txt", runtime=STUB_RUNTIME)
 
     assert len(stand_in.calls) == 2
     # One object, so the git folder and the environment are looked up once.
     assert backend._sandbox is sandbox.for_session(work, None, None, dangerous=False)
     (proc,) = bg._PROCESSES.values()
     # In place: the reported pid is the shell's own.
-    assert int(_wait_for(work / "pid.txt")) == proc.pid == proc.popen.pid
+    assert int(wait_for(work / "pid.txt")) == proc.pid == proc.popen.pid
 
 
 @POSIX
 def test_a_launcher_that_stays_the_parent_reports_the_shells_pid(monkeypatch, tmp_path):
-    stand_in = _use(monkeypatch, Parent())
+    stand_in = use_launcher(monkeypatch, Parent())
     work = tmp_path / "ws"
     work.mkdir()
     box = sandbox.for_session(work, None, None, dangerous=False)
-    backend = _backend(work)
+    backend = make_backend(work)
     open_fds = len(os.listdir("/dev/fd"))
 
     bg.launch("echo $$ > pid.txt", str(work), sandbox=box)
 
     (proc,) = bg._PROCESSES.values()
-    assert int(_wait_for(work / "pid.txt")) == proc.pid
+    assert int(wait_for(work / "pid.txt")) == proc.pid
     assert proc.pid != proc.popen.pid
     # The job's watcher releases the launcher's pipe once the job ended.
-    assert _gone(lambda: not stand_in.released)
+    assert gone(lambda: not stand_in.released)
     # execute passes the launcher's descriptors too.
     for _ in range(5):
         result = backend.execute("echo ran")
@@ -557,10 +494,10 @@ def test_a_cancel_ends_a_launcher_that_never_reports_the_pid(monkeypatch, tmp_pa
     from EvoScientist.backends import cancel_active_shell_processes
     from EvoScientist.cancellation import bind_cancel_event
 
-    _use(monkeypatch, Parent(report="hang"))
+    use_launcher(monkeypatch, Parent(report="hang"))
     work = tmp_path / "ws"
     work.mkdir()
-    backend = _backend(work)
+    backend = make_backend(work)
     event = threading.Event()
     box = {}
 
@@ -572,7 +509,7 @@ def test_a_cancel_ends_a_launcher_that_never_reports_the_pid(monkeypatch, tmp_pa
     worker.start()
     # The launcher runs (its command line holds the command) while execute
     # still waits for the pid report.
-    assert _gone(lambda: not _children_running("sleep 39"), timeout=10)
+    assert gone(lambda: not children_running("sleep 39"), timeout=10)
     event.set()
     cancel_active_shell_processes(event)
     worker.join(timeout=15)
@@ -582,17 +519,17 @@ def test_a_cancel_ends_a_launcher_that_never_reports_the_pid(monkeypatch, tmp_pa
         130,
         "Command cancelled.",
     )
-    assert _gone(lambda: _children_running("sleep 39"))
+    assert gone(lambda: children_running("sleep 39"))
 
 
 @POSIX
 def test_the_tmpdir_is_kept_at_exit_while_a_detached_worker_runs(monkeypatch, tmp_path):
     import signal
 
-    _use(monkeypatch, InPlace())
+    use_launcher(monkeypatch, InPlace())
     work = tmp_path / "ws"
     work.mkdir()
-    backend = _backend(work)
+    backend = make_backend(work)
     # A worker left behind by its shell, as `nohup job &` does.
     assert backend.execute("sleep 41 > /dev/null 2>&1 &").exit_code == 0
     folder = sandbox._tmpdir
@@ -606,7 +543,7 @@ def test_the_tmpdir_is_kept_at_exit_while_a_detached_worker_runs(monkeypatch, tm
             os.killpg(group, signal.SIGKILL)
     # The worker left the test's children when its shell exited; until the
     # system reaps it, its group still counts.
-    assert _gone(lambda: any(sandbox._group_alive(g) for g in groups))
+    assert gone(lambda: any(sandbox._group_alive(g) for g in groups))
     sandbox._remove_tmpdir(folder)
     assert not folder.exists()
 
@@ -616,30 +553,7 @@ def test_the_tmpdir_is_kept_at_exit_while_a_detached_worker_runs(monkeypatch, tm
 # --------------------------------------------------------------------------- #
 @pytest.fixture
 def evo(tmp_path):
-    home = Path(os.path.expanduser("~"))
-    data = tmp_path / "data"
-    return {
-        "home": home,
-        "config_dir": tmp_path / "config",
-        "data_dir": data,
-        "memories_dir": data / "memories",
-        "research_env": data / "envs" / "default",
-        "tmpdir": tmp_path / "evo-tmp",
-    }
-
-
-def _scope(evo, folders, writable_paths="", **kwargs):
-    kwargs = {"git_dir": None, "agent_env": None, **kwargs}
-    return build_scope(
-        folders,
-        writable_paths,
-        tmpdir=evo["tmpdir"],
-        config_dir=evo["config_dir"],
-        data_dir=evo["data_dir"],
-        memories_dir=evo["memories_dir"],
-        research_env=evo["research_env"],
-        **kwargs,
-    )
+    return evo_folders(tmp_path)
 
 
 def _paths(entries, role):
@@ -662,7 +576,7 @@ def test_the_three_layers(tmp_path, evo, case):
     (tools / "webui").mkdir()
     (tools / "git-agent.gitconfig").write_text("")
 
-    scope = _scope(evo, folders)
+    scope = scope_of(evo, folders)
 
     work = resolved(folders.work_dir)
     if case == "autoskills":
@@ -701,7 +615,7 @@ def test_the_three_layers(tmp_path, evo, case):
 def test_the_whole_git_folder_is_writable(tmp_path, evo):
     git = tmp_path / "main" / ".git"
 
-    scope = _scope(evo, SessionFolders(tmp_path / "wt", None, None), git_dir=git)
+    scope = scope_of(evo, SessionFolders(tmp_path / "wt", None, None), git_dir=git)
 
     assert _paths(scope.writable, Role.GIT) == {resolved(git)}
     assert not [e for e in scope.protected if resolved(git) in e.path.parents]
@@ -710,7 +624,7 @@ def test_the_whole_git_folder_is_writable(tmp_path, evo):
 def test_git_follows_xdg_config_home(monkeypatch, tmp_path, evo):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
 
-    scope = _scope(evo, SessionFolders(tmp_path / "ws", None, None))
+    scope = scope_of(evo, SessionFolders(tmp_path / "ws", None, None))
 
     assert {
         resolved(tmp_path / "xdg" / "git" / name) for name in ("config", "credentials")
@@ -729,7 +643,7 @@ def test_a_protected_link_keeps_its_own_path(monkeypatch, tmp_path, evo):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
 
-    scope = _scope(evo, SessionFolders(home, None, None))
+    scope = scope_of(evo, SessionFolders(home, None, None))
 
     links = {
         e.path: e.link
@@ -762,7 +676,7 @@ def test_the_python_evoscientist_runs_on_is_not_writable(
     # A folder inside it, as conda's pkgs/ is inside conda's base.
     added = base / "lib" if layout == "holds" else downloads
 
-    scope = _scope(evo, SessionFolders(tmp_path / "ws", None, None), str(added))
+    scope = scope_of(evo, SessionFolders(tmp_path / "ws", None, None), str(added))
 
     assert resolved(added) in _paths(scope.writable, Role.USER_ADDED)
     # Only where a command could otherwise write it, and not for a folder
@@ -777,7 +691,7 @@ def test_found_folders_are_writable_and_a_drop_does_not_remove_them(tmp_path, ev
     git, env = tmp_path / "repo.git", tmp_path / "venv"
     drops = ", ".join(f"-{p}" for p in (ws, evo["tmpdir"], git, env))
 
-    scope = _scope(
+    scope = scope_of(
         evo, SessionFolders(ws, None, None), drops, git_dir=git, agent_env=env
     )
 
@@ -792,7 +706,9 @@ def test_an_added_home_or_gitconfig_leaves_the_not_writable_paths_refused(
 ):
     home = evo["home"]
 
-    scope = _scope(evo, SessionFolders(tmp_path / "ws", None, None), "~, ~/.gitconfig")
+    scope = scope_of(
+        evo, SessionFolders(tmp_path / "ws", None, None), "~, ~/.gitconfig"
+    )
 
     assert _paths(scope.writable, Role.USER_ADDED) == {
         resolved(home),
@@ -1060,7 +976,7 @@ def test_only_config_yaml_sets_the_writable_paths(
 ):
     from EvoScientist.config.settings import get_effective_config
 
-    _use(monkeypatch, InPlace())
+    use_launcher(monkeypatch, InPlace())
     added = tmp_path / "added"
     project = tmp_path / "project"
     project.mkdir()
@@ -1113,16 +1029,16 @@ def test_each_backend_builder_hands_its_folders_to_the_sandbox(
 ):
     from EvoScientist.backends import build_autoskill_agent_backend
 
-    _use(monkeypatch, InPlace())
+    use_launcher(monkeypatch, InPlace())
     ws = tmp_path / "ws"
     run = ws / "runs" / "r1"
     proposals = tmp_path / "memories" / "autoskills" / "proposals"
     for folder in (run, proposals):
         folder.mkdir(parents=True)
     if builder == "workspace":
-        backend = _backend(ws, skills_dir=ws / "skills")
+        backend = make_backend(ws, skills_dir=ws / "skills")
     elif builder == "run folder":
-        backend = _backend(run, skills_dir=ws / "skills", media_dir=ws / "media")
+        backend = make_backend(run, skills_dir=ws / "skills", media_dir=ws / "media")
     else:
         backend = build_autoskill_agent_backend(
             memory_dir=tmp_path / "memories",
@@ -1200,7 +1116,7 @@ def test_the_agents_environment(monkeypatch, tmp_path, layout, added):
 
 @POSIX
 def test_the_session_asks_the_agents_python_for_its_environment(monkeypatch, tmp_path):
-    stand_in = _use(monkeypatch, InPlace())
+    stand_in = use_launcher(monkeypatch, InPlace())
     work = tmp_path / "ws"
     work.mkdir()
     venv = tmp_path / "venv"
@@ -1217,7 +1133,7 @@ def test_the_session_asks_the_agents_python_for_its_environment(monkeypatch, tmp
         "EvoScientist.setup.research_env.agent_python", lambda: str(shim)
     )
 
-    _backend(work).execute("true")
+    make_backend(work).execute("true")
 
     assert _paths(stand_in.calls[-1][1].writable, Role.AGENT_ENV) == {resolved(venv)}
 
@@ -1239,10 +1155,10 @@ def _git(cwd, *args):
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 def test_the_git_folder_is_looked_up_once_per_session(monkeypatch, tmp_path):
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(resolved(tmp_path)))
-    stand_in = _use(monkeypatch, InPlace())
+    stand_in = use_launcher(monkeypatch, InPlace())
     work = tmp_path / "ws"
     work.mkdir()
-    backend = _backend(work)
+    backend = make_backend(work)
     assert backend.execute("git init -q").exit_code == 0
 
     backend.execute("true")
@@ -1251,7 +1167,7 @@ def test_the_git_folder_is_looked_up_once_per_session(monkeypatch, tmp_path):
     assert _paths(stand_in.calls[-1][1].writable, Role.GIT) == set()
     # A session started in a subfolder of it gets its git folder.
     (work / "sub").mkdir()
-    _backend(work / "sub").execute("true")
+    make_backend(work / "sub").execute("true")
     assert _paths(stand_in.calls[-1][1].writable, Role.GIT) == {resolved(work / ".git")}
 
 
@@ -1274,10 +1190,3 @@ def test_the_git_common_folder(monkeypatch, tmp_path):
         main / ".git" / "modules" / "mod"
     )
     assert sandbox.git_common_dir(outside) is None
-
-
-_STUB_RUNTIME = type(
-    "Runtime",
-    (),
-    {"tool_call_id": "call-test", "config": {"configurable": {"thread_id": "T"}}},
-)()

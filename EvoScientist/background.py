@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 _BG_DIRNAME = ".bg_processes"
 _KILL_GRACE_SECONDS = 2.0
+_REFUSAL_TAIL_BYTES = 4096
 
 
 @dataclass
@@ -238,6 +239,28 @@ def _watch(proc: BgProcess, on_exit: Callable[[], None] | None = None) -> None:
         on_exit()
 
 
+def _refusal_with_log(exc: Exception, log_file, log_path: Path) -> Exception:
+    """A refused launch's error with the last line its launcher wrote to the
+    job's log (bubblewrap's cause), and the log removed: no job points to it."""
+    try:
+        # The tail only: a command may have filled the log before the refusal.
+        log_file.seek(0, os.SEEK_END)
+        log_file.seek(max(0, log_file.tell() - _REFUSAL_TAIL_BYTES))
+        lines = log_file.read().decode("utf-8", "replace").splitlines()
+    except (OSError, ValueError):
+        lines = []
+    log_file.close()
+    try:
+        log_path.unlink(missing_ok=True)
+    except OSError as err:
+        logger.debug(f"Could not remove the refused job's log {log_path}: {err}")
+    said = next((line.strip() for line in reversed(lines) if line.strip()), "")
+    message = str(exc)
+    if said and said not in message:
+        message = f"{message.rstrip('.')}: {said}."
+    return type(exc)(message)
+
+
 def launch(
     command: str,
     cwd: str,
@@ -279,7 +302,9 @@ def launch(
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"{process_id}.log"
 
-    log_file = open(log_path, "w")
+    # Readable too: a refused launch reads its launcher's last line back
+    # through this handle, not the name, which a command could have replaced.
+    log_file = open(log_path, "w+b")
     # Inside the try, after the log opens: a failure at any step closes the log
     # and leaves no script file behind.
     launch: agent_shell.ShellLaunch | None = None
@@ -308,13 +333,17 @@ def launch(
             launch.close_pass_fds()
         launch.started(popen)
         pid = launch.pid(popen)
-    except BaseException:
+    except BaseException as exc:
         if popen is not None:
             # Started but not recorded: stop_process and list_processes could
             # never reach it, so it must not keep running.
             _kill_process_tree(popen, forceful=True)
         if launch is not None:
             launch.cleanup()
+        from .sandbox import SandboxRefused
+
+        if isinstance(exc, SandboxRefused):
+            raise _refusal_with_log(exc, log_file, log_path) from None
         raise
     finally:
         # The child inherited its own dup of the fd during spawn; the parent's copy

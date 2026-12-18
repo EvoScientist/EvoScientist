@@ -26,6 +26,7 @@ class Code(StrEnum):
     USERNS_BLOCKED = "userns_blocked"
     IN_CONTAINER = "in_container"
     OFFICIAL_IMAGE = "official_image"
+    PROTECTED_LINK = "protected_link"
     # Linux (Landlock)
     LANDLOCK_UNAVAILABLE = "landlock_unavailable"
     WORKSPACE_HOLDS_HOME = "workspace_holds_home"
