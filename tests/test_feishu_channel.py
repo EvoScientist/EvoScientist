@@ -346,6 +346,15 @@ class TestFeishuMarkdownConversion:
         elements = _parse_inline_text("[click](http://example.com)")
         assert any(e.get("tag") == "a" and e["text"] == "click" for e in elements)
 
+    def test_link_url_with_parentheses(self):
+        elements = _parse_inline_text(
+            "[Python](https://en.wikipedia.org/wiki/Python_(programming_language))"
+        )
+        assert [(e["text"], e["href"]) for e in elements if e.get("tag") == "a"] == [
+            ("Python", "https://en.wikipedia.org/wiki/Python_(programming_language)")
+        ]
+        assert not any(e.get("tag") == "text" for e in elements)
+
     def test_strikethrough(self):
         elements = _parse_inline_text("~~deleted~~")
         assert any(
