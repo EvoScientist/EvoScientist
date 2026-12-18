@@ -183,7 +183,7 @@ def test_run_applies_virtual_path_rewriting(tmp_path, monkeypatch):
     """run_in_background must rewrite virtual paths like execute (shared preprocessing)."""
     captured = {}
 
-    def _spy(command, cwd, name=None, *, origin_thread_id=None):
+    def _spy(command, cwd, name=None, **kwargs):
         captured["command"] = command
         return "pidX"
 
@@ -197,7 +197,7 @@ def test_run_dangerous_allows_real_path_no_rewrite(tmp_path, monkeypatch):
     """In dangerous mode, background commands keep real absolute paths (parity with execute)."""
     captured = {}
 
-    def _spy(command, cwd, name=None, *, origin_thread_id=None):
+    def _spy(command, cwd, name=None, **kwargs):
         captured["command"] = command
         return "pidX"
 
