@@ -172,8 +172,8 @@ class StreamEventEmitter:
         detached: bool = False,
     ) -> StreamEvent:
         """Sub-agent delegation completed, stopped at a pause (``paused``), or
-        left running on the server when the turn stopped at another
-        sub-agent's pause (``detached``): the ``tool_result`` of its
+        left running on the server when the turn stopped at a pause another
+        agent raised (``detached``): the ``tool_result`` of its
         ``tool_call_id`` brings its outcome later."""
         data: dict[str, Any] = {
             "type": "subagent_end",

@@ -51,6 +51,13 @@ logger = logging.getLogger(__name__)
 # A message that finds the conversation's thread busy with an earlier run is
 # sent again once the run ends, for at most this long.
 BUSY_THREAD_RETRY_SECONDS = 600.0
+# An answer sent while the step's other tasks still run is queued behind them
+# on the server: its run gets this long to start, instead of the idle timeout.
+RESUME_WAIT_SECONDS = 3600.0
+RESUME_WAIT_NOTICE = (
+    "The other tasks of this step are still running; your answer is applied "
+    "when they finish."
+)
 # A declined close on an idle thread ends within this; only a longer one
 # gets the busy notice.
 _CLOSE_SETTLE_SECONDS = 5.0
@@ -86,13 +93,16 @@ class ConsumerMetrics:
 async def _timeout_aiter(
     agen: AsyncIterator[T],
     idle_timeout: float,
+    *,
+    first_timeout: float | None = None,
 ) -> AsyncIterator[T]:
     """Wrap an async iterator with a per-yield idle timeout.
 
     If ``__anext__()`` does not produce a value within *idle_timeout*
     seconds, :class:`asyncio.TimeoutError` is raised.  Continuous
     yielding resets the timer each time, so only a truly stalled
-    generator will trigger the timeout.
+    generator will trigger the timeout.  *first_timeout*, when given, is
+    the time allowed for the first value only.
 
     The timeout uses :func:`asyncio.timeout` rather than
     :func:`asyncio.wait_for`: before Python 3.12 ``wait_for`` runs the
@@ -100,13 +110,15 @@ async def _timeout_aiter(
     different task and context than the one that later closes it.
     """
     ait = agen.__aiter__()
+    timeout = idle_timeout if first_timeout is None else first_timeout
     try:
         while True:
             try:
-                async with asyncio.timeout(idle_timeout):
+                async with asyncio.timeout(timeout):
                     item = await ait.__anext__()
             except StopAsyncIteration:
                 return
+            timeout = idle_timeout
             yield item
     finally:
         if hasattr(ait, "aclose"):
@@ -717,6 +729,10 @@ class InboundConsumer:
             # Which calls carry this chat's grant: see ``_hitl_when``.
             approve_all_carry = self._approval_policy.is_session_granted(session_key)
 
+            # Longer than the idle timeout for an answer queued behind the
+            # step's other tasks.
+            first_event_timeout: float | None = None
+
             from ..EvoScientist import file_tool_routes
             from ..stream.display import (
                 forward_media_result,
@@ -785,6 +801,7 @@ class InboundConsumer:
                             )
                         ),
                         self._inference_timeout,
+                        first_timeout=first_event_timeout,
                     )
                 ) as events:
                     async for event in events:
@@ -927,6 +944,7 @@ class InboundConsumer:
                 # waiter), then answer them all with one resume.
                 answers: dict[Any, Any] = {}
                 carry = True
+                person_answered = False
                 for interrupt_id, pause in pauses.items():
                     if answers and not (
                         is_interrupt_id(interrupt_id)
@@ -961,6 +979,7 @@ class InboundConsumer:
                             stopped = True
                             break
                         answers[interrupt_id] = answer
+                        person_answered = True
                         carry = carry and self._approval_policy.is_session_granted(
                             session_key
                         )
@@ -1015,6 +1034,7 @@ class InboundConsumer:
                             stopped = True
                         break
                     answers[interrupt_id] = {"decisions": outcome.decisions}
+                    person_answered = person_answered or outcome.prompted
                     carry = carry and answer_keeps_grant(
                         outcome.session_granted, outcome.decisions
                     )
@@ -1033,6 +1053,16 @@ class InboundConsumer:
                     return refeed_msg
                 stream_input = build_combined_resume(answers)
                 approve_all_carry = carry and not resume_declines(stream_input)
+                # Sent at once also when the step's other tasks still run: the
+                # server queues it behind them, ahead of any later message, and
+                # it gets no event until its run starts.
+                first_event_timeout = None
+                if not await self.graph_gateway.wait_until_idle(
+                    self._target, thread_id, timeout=0
+                ):
+                    first_event_timeout = RESUME_WAIT_SECONDS
+                    if person_answered:
+                        await self._reply(msg, RESUME_WAIT_NOTICE)
                 # continue to next HITL round
 
             # Round budget exhausted. Close the parked checkpoint without
