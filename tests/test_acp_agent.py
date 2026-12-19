@@ -32,7 +32,10 @@ from acp.schema import (
 
 from EvoScientist.acp.agent import EvoScientistAgent
 from EvoScientist.acp.questions import OTHER
-from EvoScientist.backends import HITL_SUPPRESSED_KEY, REJECT_WAIT_SECONDS
+from EvoScientist.backends import (
+    HITL_SUPPRESSED_KEY,
+    REJECT_WAIT_NOTICE_GRACE_SECONDS,
+)
 from EvoScientist.config.settings import EvoScientistConfig
 from EvoScientist.langgraph_dev.manager import (
     ServerRecord,
@@ -423,7 +426,9 @@ async def test_reject_closes_the_pause_without_resuming(
 
     assert response.stop_reason == "end_turn"
     assert len(gateway.requests) == 1
-    assert gateway.idle_waits[-1][1] == REJECT_WAIT_SECONDS
+    # The turn waits for its close, queued behind the paused run.
+    assert gateway.queued_closes == [(sid, "rejected", None)]
+    assert gateway.joined_runs == ["close-1"]
     written = [
         m.content
         for values, _ in agent_state.updates
@@ -546,7 +551,8 @@ async def test_questions_end_the_turn_as_a_message(monkeypatch, tmp_path, config
     # The question was sent, so its call is done.
     assert _call_states(editor, sid) == [("call-1", "completed")]
     assert "Which dataset? (A / B)" in editor.messages()
-    assert gateway.idle_waits[-1][1] == REJECT_WAIT_SECONDS
+    assert gateway.queued_closes == [(sid, "unanswered", None)]
+    assert gateway.joined_runs == ["close-1"]
     written = [
         m.content
         for values, _ in agent_state.updates
@@ -778,7 +784,7 @@ async def test_editor_gone_while_streaming_stops_the_thread(
             raise ConnectionError("Connection closed")
 
     async def busy(*_args, timeout, **_kwargs):
-        return timeout != 0
+        return timeout > REJECT_WAIT_NOTICE_GRACE_SECONDS
 
     editor.session_update = gone
     gateway.wait_until_idle = busy
@@ -1966,7 +1972,7 @@ async def test_a_turn_waiting_for_late_results_ends_and_stops_no_run(
             await asyncio.Event().wait()
 
     if stop is None:
-        monkeypatch.setattr("EvoScientist.acp.agent._LATE_RESULTS_SECONDS", 0.01)
+        monkeypatch.setattr("EvoScientist.stream.replay._LATE_RESULTS_SECONDS", 0.01)
     # A declined approval closes the pause without a run to bring the result.
     gateway = Gateway(stream=scripted_stream([[_TASK, _approval(), DONE]]))
     agent, sid = await _session(
@@ -1984,6 +1990,32 @@ async def test_a_turn_waiting_for_late_results_ends_and_stops_no_run(
     assert gateway.cancelled == []
     if stop == "session/cancel":
         assert ended.stop_reason == "cancelled"
+
+
+async def test_a_server_that_does_not_answer_after_the_close_ends_the_turn(
+    monkeypatch, tmp_path, config
+):
+    """Getting the gateway back counts in the late-results bound too."""
+    monkeypatch.setattr("EvoScientist.stream.replay._LATE_RESULTS_SECONDS", 0.01)
+    gateway = FakeGraphGateway(stream=scripted_stream([[_TASK, _approval(), DONE]]))
+    agent, sid = await _session(
+        monkeypatch, tmp_path, config, gateway, FakeEditor("reject")
+    )
+    ready = agent._ready_gateway
+
+    async def hangs_after_the_close():
+        if gateway.joined_runs:
+            await asyncio.Event().wait()
+        return await ready()
+
+    agent._ready_gateway = hangs_after_the_close
+
+    response = await asyncio.wait_for(
+        agent.prompt(session_id=sid, prompt=_text("go")), 5
+    )
+
+    assert response.stop_reason == "end_turn"
+    assert gateway.joined_runs == ["close-1"]
 
 
 async def test_rejected_subagent_call_ends_in_its_child_session(

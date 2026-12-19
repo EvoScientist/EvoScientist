@@ -560,6 +560,13 @@ def resolve_action_decision(
 # say why the turn ended.
 ParkedCloseReason = Literal["round_limit", "rejected", "unanswered", "stopped"]
 
+# Reserved run ``configurable`` key: a run that carries it, with no input,
+# closes the thread's pause instead of running the agent. Queued behind the
+# paused run, it closes once the other tasks of the step finish
+# (``GraphGateway.queue_close``). It can only refuse calls, never approve one.
+CLOSE_PAUSE_KEY = "evoscientist_close_pause"
+QUEUED_CLOSE_REASONS: tuple[ParkedCloseReason, ...] = ("rejected", "unanswered")
+
 HITL_ROUND_LIMIT_REJECT_MESSAGE = "approval round limit reached"
 
 _NO_RETRY = "Do not retry this tool call unless the user explicitly requests it."
@@ -705,18 +712,21 @@ def abandoned_tool_messages(
 # while it runs. The close is best effort: a pause left open is closed when
 # the next new message finds the thread idle.
 PAUSE_CLOSE_WAIT_SECONDS = 10.0
-# A decline waits up to an hour for the other tasks of the step; a stop
-# cancels them (``GraphGateway.cancel``).
-REJECT_WAIT_SECONDS = 3600.0
-_REJECT_WAIT = (
-    "Waiting for the other tasks of this step to finish before ending the turn"
+# A decline or an unanswered pause that an interactive turn closes is queued
+# behind the paused run (``close_parked_checkpoint(queued=True)``): the turn
+# stays open until the other tasks of the step finish and the close has run.
+# The turn's stream ends at the pause, while the server is still saving the
+# paused run: the thread reads busy for up to about a second even when no
+# other task runs. The wait notice shows only for a run still busy after this.
+REJECT_WAIT_NOTICE_GRACE_SECONDS = 3.0
+REJECT_WAIT_NOTICE = (
+    "Waiting for the other tasks of this step to finish before ending the turn "
+    "(stop to cancel them)."
 )
-REJECT_WAIT_NOTICE = f"{_REJECT_WAIT} (stop to cancel them)."
-# For a surface where a stop cannot reach the wait.
-REJECT_WAIT_NOTICE_NO_STOP = f"{_REJECT_WAIT}."
-REJECT_WAIT_GAVE_UP_NOTICE = (
-    "Stopped waiting for the other tasks; the approval is left open until the "
-    "next message."
+# A turn that leaves the close to the server (a channel's) ends at once.
+QUEUED_CLOSE_NOTICE = (
+    "The other tasks of this step are still running; this conversation takes a "
+    "new message once they finish."
 )
 
 
@@ -729,6 +739,7 @@ async def close_parked_checkpoint(
     wait_seconds: float | None = None,
     on_busy: Callable[[], Awaitable[None]] | None = None,
     interrupt_ids: Collection[str] | None = None,
+    queued: bool = False,
 ) -> None:
     """End a parked HITL/ask_user turn without another model step.
 
@@ -743,9 +754,16 @@ async def close_parked_checkpoint(
     resume is not used: that resumes the agent. Raises when the thread is not
     left closed with every call answered, and raises ``ThreadBusyError``
     when the paused run is still working after *wait_seconds* (by default
-    ``PAUSE_CLOSE_WAIT_SECONDS``). *on_busy* is awaited once before the
-    wait when the run is still working. With *interrupt_ids*, a thread
-    parked at none of them has moved on to another pause, which is left open.
+    ``PAUSE_CLOSE_WAIT_SECONDS``). With *interrupt_ids*, a thread no longer
+    parked at any of them has moved on and is left as it is.
+
+    *queued* (a reason of ``QUEUED_CLOSE_REASONS``) closes through a run
+    queued behind the paused one (``GraphGateway.queue_close``) and waits
+    for it instead: the other tasks of the step finish first, with no time
+    limit. *on_busy* is awaited once when the paused run is still working
+    after ``REJECT_WAIT_NOTICE_GRACE_SECONDS``. A stop cancels that run with
+    the thread's other runs, and the stop closes the pause; that is no
+    failure here.
     """
     from .gateway.types import ThreadBusyError
     from .stream.events import (
@@ -756,10 +774,28 @@ async def close_parked_checkpoint(
 
     if wait_seconds is None:
         wait_seconds = PAUSE_CLOSE_WAIT_SECONDS
-    if on_busy is not None and not await gateway.wait_until_idle(
-        target, thread_id, timeout=0
-    ):
-        await on_busy()
+    if queued:
+        if on_busy is not None and not await gateway.wait_until_idle(
+            target, thread_id, timeout=REJECT_WAIT_NOTICE_GRACE_SECONDS
+        ):
+            await on_busy()
+        run_id = await gateway.queue_close(
+            target, thread_id, reason=reason, interrupt_ids=interrupt_ids
+        )
+        if run_id is None:
+            return
+        status = await gateway.join_run(target, thread_id, run_id)
+        if status == "interrupted":
+            logging.getLogger(__name__).info(
+                "The close of the pause on thread %s was stopped before it ran",
+                thread_id,
+            )
+        elif status != "success":
+            raise RuntimeError(
+                f"Could not close the pause on thread {thread_id}: its close "
+                f"run ended {status}"
+            )
+        return
     if not await gateway.wait_until_idle(target, thread_id, timeout=wait_seconds):
         message = (
             f"Thread {thread_id} still has a run in flight after "
@@ -783,13 +819,13 @@ async def close_parked_checkpoint(
             )
             raise
         pending = _snapshot_interrupt_ids(snapshot)
-        if pending and pending.isdisjoint(interrupt_ids):
+        if pending.isdisjoint(interrupt_ids):
             logging.getLogger(__name__).info(
-                "Thread %s is parked at another pause (%s); the declined pause "
-                "(%s) is no longer pending, so it is left open",
+                "Thread %s is no longer parked at the declined pause (%s; "
+                "pending: %s); it is left as it is",
                 thread_id,
-                ", ".join(sorted(pending)),
                 ", ".join(sorted(interrupt_ids)),
+                ", ".join(sorted(pending)) or "none",
             )
             return
     ok = await _recover_interrupted_graph_state(
@@ -802,6 +838,40 @@ async def close_parked_checkpoint(
     if not ok:
         raise RuntimeError(
             f"Could not close parked HITL checkpoint on thread {thread_id}"
+        )
+
+
+async def queue_pause_close(
+    gateway,
+    target,
+    thread_id: str,
+    *,
+    reason: ParkedCloseReason,
+    interrupt_ids: Collection[str] | None = None,
+    on_busy: Callable[[], Awaitable[None]] | None = None,
+) -> None:
+    """Leave the pause's close to the server, for a turn that ends at once
+    (a channel's): it runs once the other tasks of the step finish
+    (``GraphGateway.queue_close``), and the thread reads busy until then.
+    *on_busy* is awaited once when the thread is still busy
+    ``REJECT_WAIT_NOTICE_GRACE_SECONDS`` after the close was queued: the
+    paused run's save and a close with nothing to wait for end within it. A
+    failure is logged, not raised: the next message closes the pause.
+    """
+    try:
+        await gateway.queue_close(
+            target, thread_id, reason=reason, interrupt_ids=interrupt_ids
+        )
+        if on_busy is not None and not await gateway.wait_until_idle(
+            target, thread_id, timeout=REJECT_WAIT_NOTICE_GRACE_SECONDS
+        ):
+            await on_busy()
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "Could not queue the close of the pause on thread %s; the next "
+            "message closes it",
+            thread_id,
+            exc_info=True,
         )
 
 
