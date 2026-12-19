@@ -1248,6 +1248,7 @@ class TestV3ProtocolStreaming:
         assert subagent_start["instance_id"]
         assert subagent_start["tool_call_id"] == "call_task_1"
         assert subagent_end["instance_id"] == subagent_start["instance_id"]
+        assert subagent_end["tool_call_id"] == "call_task_1"
         assert task_result["id"] == "call_task_1"
         assert task_result["content"] == "subagent final"
         assert "Command(" not in task_result["content"]

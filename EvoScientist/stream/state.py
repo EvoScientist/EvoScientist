@@ -37,6 +37,8 @@ class SubAgentState:
         self.tool_results: list[dict] = []
         self._result_map: dict[str, dict] = {}  # tool_call_id -> result
         self.is_active = True
+        # Left running on the server when the turn stopped at another pause.
+        self.detached = False
 
     def add_tool_call(self, name: str, args: dict, tool_id: str):
         if not name or not tool_id:
@@ -243,6 +245,10 @@ class StreamState:
             result_name = event.get("name", "unknown")
             self.is_processing = True
             result_content = event.get("content", "")
+            for sa in self.subagents:
+                if sa.detached and sa.parent_tool_call_id == event["id"]:
+                    # The result of its ``task``: it has ended.
+                    sa.detached = False
             self.tool_results.append(
                 {
                     "name": result_name,
@@ -303,6 +309,7 @@ class StreamState:
             key = instance_id
             if key in self._subagent_map:
                 self._subagent_map[key].is_active = False
+                self._subagent_map[key].detached = bool(event.get("detached"))
 
         elif event_type == "interrupt":
             self.pending_interrupt = event
