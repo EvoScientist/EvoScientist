@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import Awaitable, Callable, Collection, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
@@ -35,8 +36,9 @@ from deepagents.backends.protocol import (
     WriteResult,
 )
 
-from . import paths, shell_syntax
+from . import paths, sandbox, shell_syntax
 from .cancellation import bind_cancel_event, current_cancel_event
+from .sandbox import SandboxRefused
 
 if TYPE_CHECKING:
     from langgraph.types import Command
@@ -812,25 +814,29 @@ async def stop_thread_runs(gateway, target, thread_id: str) -> None:
         await gateway.cancel(target, thread_id)
     except Exception:
         logging.getLogger(__name__).warning(
-            "Could not stop the runs on thread %s or close its approval; the "
+            "Could not stop the runs on thread %s or close its pause; the "
             "next message closes it once the thread is idle",
             thread_id,
             exc_info=True,
         )
 
 
-async def close_stopped_pause(gateway, target, thread_id: str) -> None:
-    """Close the approval a stop left open, as rejected, without waiting.
+async def close_stopped_pause(
+    gateway, target, thread_id: str, *, reason: ParkedCloseReason = "rejected"
+) -> None:
+    """Close the pause a stop left open, without waiting.
 
-    When another task of the step is still running, the thread's runs are
-    stopped instead (``stop_thread_runs``), which closes the pause as
-    stopped. Other close failures raise, as ``close_parked_checkpoint``'s do.
+    A stop at an approval refuses it (``rejected``); one at a question
+    withdraws it (``stopped``). When another task of the step is still
+    running, the thread's runs are stopped instead (``stop_thread_runs``),
+    which closes the pause as stopped. Other close failures raise, as
+    ``close_parked_checkpoint``'s do.
     """
     from .gateway.types import ThreadBusyError
 
     try:
         await close_parked_checkpoint(
-            gateway, target, thread_id, reason="rejected", wait_seconds=0
+            gateway, target, thread_id, reason=reason, wait_seconds=0
         )
     except ThreadBusyError:
         await stop_thread_runs(gateway, target, thread_id)
@@ -1528,13 +1534,18 @@ def _is_home_word(raw: str) -> bool:
     return raw.startswith("~") or bool(_HOME_VARIABLE_RE.match(raw.lstrip('"')))
 
 
-def _bare_cd_goes_home() -> bool:
-    """A bare ``cd`` goes home, except in cmd.exe, where it prints the folder."""
+def _runs_in_cmd() -> bool:
+    """Whether the agent's commands run in cmd.exe (Windows without Git Bash)."""
     if not _is_windows():
-        return True
+        return False
     from . import agent_shell
 
-    return agent_shell.uses_bash()
+    return not agent_shell.uses_bash()
+
+
+def _bare_cd_goes_home() -> bool:
+    """A bare ``cd`` goes home, except in cmd.exe, where it prints the folder."""
+    return not _runs_in_cmd()
 
 
 def _folder_target(
@@ -2516,6 +2527,22 @@ def _is_system_path(path: str) -> bool:
 
 _DRIVE_PATH_RE = re.compile(r"[A-Za-z]:([\\/]|$)")
 
+# cmd.exe switches, alone or run together: /s, /s/q, /-y, /?, /ad, /a:d, /o:-d.
+# Names of one or two characters, so a path like /data/raw still maps, or the
+# attribute and sort lists of del and dir: /a-r, /ahs, /o-d.
+_CMD_SWITCHES_RE = re.compile(
+    r"(?:/(?:a[-adhilors]{2,}|o[-degns]{2,}|-?[a-z0-9?]{1,2})(?::[^/\s]*)?)+",
+    re.IGNORECASE,
+)
+# cmd.exe commands whose switches are left as written. Mapped to `./s`, cmd
+# reads `.` plus `/s`, so `rd ./s ./q x` empties the current folder (#836).
+# They count wherever they appear (`if "%x%"=="1" rd`, `start cmd /c rd`); `dir`,
+# which changes nothing and is a common word, only as the command itself.
+# Searched, as the tokenizer joins `x\ rd` and `rd/s` into one word.
+_CMD_SWITCH_COMMAND_RE = re.compile(
+    r"(?:^|[\s(@])(rd|rmdir|del|erase|copy|move|xcopy|cmd)(?![\w.-])"
+)
+
 
 def _windows_workspace_rest(word: str, workspace_root: str | None) -> str | None:
     """The ``/...`` rest of a word that starts with the workspace root, written
@@ -2630,9 +2657,12 @@ def _convert_command_paths(
     media_dirs: tuple[Path, ...] = (),
     workspace_root: str | None = None,
     after_cd: bool = False,
+    nested: bool = False,
 ) -> tuple[str, bool]:
     """:func:`convert_virtual_paths_in_command`, plus whether the result uses
-    the workspace's ``tmp/``; *after_cd* marks a substitution that runs after one."""
+    the workspace's ``tmp/``; *after_cd* marks a substitution that runs after one,
+    and *nested* the script of ``sh -c`` or a quoted substitution, which a POSIX
+    shell runs, so cmd.exe switches don't apply."""
     words = shell_syntax.parse(command)
     cd_starts = [
         int(token["start"])
@@ -2646,6 +2676,44 @@ def _convert_command_paths(
         "media_dirs": media_dirs,
     }
     scripts = shell_syntax.shell_script_words(words.tokens)
+    switch_words: set[int] = set()
+    if not nested and _runs_in_cmd():
+        # From one of these commands to the next command; `dir` as a plain
+        # argument (`python x.py dir /x`) is not one, so its words are paths.
+        in_switch_command = False
+        redirect_target = False
+        # After `cmd /c` or `/k`, the next word is a command of its own.
+        cmd_shell = payload_next = False
+        for token, is_command_name in zip(words.tokens, words.name_flags, strict=True):
+            word = str(token["value"]).lstrip("@").lower().removesuffix(".exe")
+            if token["type"] != "word":
+                # A redirection (`rd 2>nul /s x`) doesn't end the command, but
+                # the word after it is a file name: `dir > /x` writes to `\x`.
+                # The `&` of `>&2` is part of the redirection, not a new command.
+                if token["value"] == "&" and redirect_target:
+                    continue
+                # cmd.exe reads `&>` as `&`, a new command, then `>`.
+                if token["value"] in shell_syntax.COMMAND_START_OPS or (
+                    token["value"] == "&>"
+                ):
+                    in_switch_command = payload_next = False
+                redirect_target = any(sign in str(token["value"]) for sign in "<>")
+                continue
+            if redirect_target:
+                redirect_target = False
+                continue
+            match = _CMD_SWITCH_COMMAND_RE.search(word)
+            if match or ((is_command_name or payload_next) and word == "dir"):
+                in_switch_command = True
+                cmd_shell = bool(match) and match[1] == "cmd"
+            elif is_command_name or payload_next:
+                # Another command, such as the next line's, ends the range.
+                in_switch_command = False
+            elif in_switch_command:
+                switch_words.add(int(token["start"]))
+                payload_next = cmd_shell and word.endswith(("/c", "/k"))
+                continue
+            payload_next = False
     # A variable can be read after a cd or in another folder, so its value names
     # the workspace path, unless that path needs quoting ($VAR would split).
     anchor_values = (
@@ -2670,7 +2738,9 @@ def _convert_command_paths(
             and raw[0] not in script.replace('\\"', "")
         ):
             # The script of `sh -c` runs as a command line of its own.
-            converted, tmp = _convert_command_paths(script, **rules, after_cd=absolute)
+            converted, tmp = _convert_command_paths(
+                script, **rules, after_cd=absolute, nested=True
+            )
             uses_tmp = uses_tmp or tmp
             replacement = (
                 raw
@@ -2683,7 +2753,7 @@ def _convert_command_paths(
             replacement, tmp = shell_syntax.rewrite_substitutions(
                 raw,
                 lambda inner, absolute=absolute: _convert_command_paths(
-                    inner, **rules, after_cd=absolute
+                    inner, **rules, after_cd=absolute, nested=True
                 ),
             )
             uses_tmp = uses_tmp or tmp
@@ -2730,7 +2800,7 @@ def _convert_command_paths(
             replacement, tmp = shell_syntax.rewrite_substitutions(
                 replacement,
                 lambda inner, absolute=absolute: _convert_command_paths(
-                    inner, **rules, after_cd=absolute
+                    inner, **rules, after_cd=absolute, nested=True
                 ),
             )
             uses_tmp = uses_tmp or tmp
@@ -2751,6 +2821,8 @@ def _convert_command_paths(
                         rewritten += "/"
                     replacement = prefix + rewritten + path_word[head.end() :]
                     uses_tmp = uses_tmp or tmp
+        elif start in switch_words and _CMD_SWITCHES_RE.fullmatch(raw):
+            continue
         elif (
             raw.startswith("/")
             or _windows_workspace_rest(raw, workspace_root) is not None
@@ -2775,7 +2847,9 @@ def _convert_command_paths(
         body = command[body_start:body_end]
         converted, tmp = shell_syntax.rewrite_substitutions(
             body,
-            lambda inner: _convert_command_paths(inner, **rules, after_cd=after_cd),
+            lambda inner: _convert_command_paths(
+                inner, **rules, after_cd=after_cd, nested=True
+            ),
             heredoc=True,
         )
         if converted != body:
@@ -2826,14 +2900,41 @@ def _unencodable_text_error(text: str, argument: str) -> str | None:
     return None
 
 
+# One lock per file being written or edited in this process. The parallel-mutation
+# guard compares path strings within one reply, so it misses a second spelling of
+# a file and another sub-agent or session. Per file, so an open that blocks (a
+# named pipe, a hung mount) does not hold up the rest.
+_FILE_MUTATION_LOCKS: weakref.WeakValueDictionary[str, threading.Lock] = (
+    weakref.WeakValueDictionary()
+)
+_FILE_MUTATION_LOCKS_GUARD = threading.Lock()
+
+
+def _file_mutation_lock(
+    resolve: Callable[[str], Path], file_path: str
+) -> contextlib.AbstractContextManager:
+    try:
+        # Dangerous mode keeps the links in an absolute path, and the disk may
+        # ignore case.
+        key = os.path.realpath(resolve(file_path)).casefold()
+    except (OSError, RuntimeError, ValueError):
+        # The write or edit deals with the path itself.
+        return contextlib.nullcontext()
+    with _FILE_MUTATION_LOCKS_GUARD:
+        return _FILE_MUTATION_LOCKS.setdefault(key, threading.Lock())
+
+
 class _EncodableTextMixin:
     """Refuse text UTF-8 cannot store before deepagents opens the file:
-    its ``FilesystemBackend`` truncates first, so the file would be left empty."""
+    its ``FilesystemBackend`` truncates first, so the file would be left empty.
+
+    Also serialise writes and edits of one file."""
 
     def write(self, file_path: str, content: str) -> WriteResult:
         if error := _unencodable_text_error(content, "content"):
             return WriteResult(error=f"Error writing file '{file_path}': {error}")
-        return super().write(file_path, content)
+        with _file_mutation_lock(self._resolve_path, file_path):
+            return super().write(file_path, content)
 
     def edit(
         self,
@@ -2844,7 +2945,8 @@ class _EncodableTextMixin:
     ) -> EditResult:
         if error := _unencodable_text_error(new_string, "new_string"):
             return EditResult(error=f"Error editing file '{file_path}': {error}")
-        return super().edit(file_path, old_string, new_string, replace_all)
+        with _file_mutation_lock(self._resolve_path, file_path):
+            return super().edit(file_path, old_string, new_string, replace_all)
 
 
 class WritableFilesystemBackend(_EncodableTextMixin, FilesystemBackend):
@@ -3343,8 +3445,11 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
     - Inherits shell command execution with output truncation and timeout
     - Adds command validation to prevent directory traversal and dangerous operations
     - Adds path sanitization to auto-correct common LLM path mistakes
-    - Compatible with LangGraph checkpointer (no thread locks)
+    - Compatible with LangGraph checkpointer (no locks on the instance)
     """
+
+    # AutoSkills' backend works in its proposal folder (see EvoScientist.sandbox).
+    _AUTOSKILL = False
 
     def __init__(
         self,
@@ -3428,6 +3533,15 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         # start folder would make `pwd` print the link instead, and absolute
         # paths built from it would miss the workspace.
         self._env = {**self._env, "PWD": str(self.cwd)}
+        # Built here so every builder's backend gets it; shared with this
+        # session's run_in_background.
+        self._sandbox = sandbox.for_session(
+            self.cwd,
+            skills_dir,
+            media_dir,
+            dangerous=dangerous,
+            autoskill=self._AUTOSKILL,
+        )
         # Override parent's "local-" prefix with our own
         self._sandbox_id = f"evosci-{uuid.uuid4().hex[:8]}"
         # Ensure working directory exists
@@ -3822,6 +3936,7 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         launch: agent_shell.ShellLaunch | None = None
         try:
             launch = agent_shell.prepare(command, self._env)
+            launch = self._sandbox.wrap(launch)
             process_options: dict[str, object] = {}
             if os.name == "nt":
                 process_options["creationflags"] = (
@@ -3830,20 +3945,28 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
             else:
                 process_options["start_new_session"] = True
 
-            process = subprocess.Popen(
-                launch.args,
-                shell=launch.shell,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,
-                text=True,
-                env=launch.env,
-                cwd=str(self.cwd),
-                **launch.text_options,
-                **process_options,
-            )
+            try:
+                process = subprocess.Popen(
+                    launch.args,
+                    shell=launch.shell,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    stdin=subprocess.DEVNULL,
+                    text=True,
+                    env=launch.env,
+                    cwd=str(self.cwd),
+                    pass_fds=launch.pass_fds,
+                    **launch.text_options,
+                    **process_options,
+                )
+            finally:
+                launch.close_pass_fds()
             launch.started(process)
             _register_shell_process(cancel_event, process)
+            # Unused here, but a launcher that reports the pid refuses the
+            # command when its start went wrong. After the registration, so a
+            # cancel while it waits stops the process and ends the wait.
+            launch.pid(process)
             deadline = time.monotonic() + effective_timeout
             drain_deadline: float | None = None
 
@@ -3933,8 +4056,19 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
                     exit_code=process.returncode,
                     truncated=truncated,
                 )
-        except agent_shell.BashMissingError as exc:
-            response = ExecuteResponse(output=str(exc), exit_code=1, truncated=False)
+        except (agent_shell.BashMissingError, SandboxRefused) as exc:
+            if process is not None:
+                _terminate_process_tree(process)
+            # A cancel during the launcher's pid wait stops it, which fails
+            # the report: the command was cancelled, not refused.
+            if cancel_event is not None and cancel_event.is_set():
+                response = ExecuteResponse(
+                    output="Command cancelled.", exit_code=130, truncated=False
+                )
+            else:
+                response = ExecuteResponse(
+                    output=str(exc), exit_code=1, truncated=False
+                )
         except Exception as exc:
             if process is not None:
                 _terminate_process_tree(process)
@@ -4051,6 +4185,8 @@ class AutoskillProposalSandboxBackend(CustomSandboxBackend):
     to the proposal root so validation commands can inspect generated skill
     folders without executing in the user's project workspace.
     """
+
+    _AUTOSKILL = True
 
     _RAW_WRITE_ERROR = (
         "Raw workspace writes are blocked for AutoSkills. Write proposal files "

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1075,3 +1076,68 @@ async def test_finished_task_is_not_reported_inside_the_run(workspace):
         )
     assert [m.type for m in out["messages"]] == ["human", "ai"]
     assert out["async_tasks"]["t1"]["status"] == "running"
+
+
+@pytest.mark.parametrize(
+    ("steps", "run_id", "status"),
+    [
+        ([["cancel_async_task"], ["check_async_task"]], "r1", "cancelled"),
+        ([["cancel_async_task", "check_async_task"]], "r1", "cancelled"),
+        ([["cancel_async_task"], ["update_async_task"]], "r2", "running"),
+    ],
+    ids=["check-after", "check-in-the-same-step", "update-after"],
+)
+async def test_only_a_new_run_revives_a_cancelled_task(
+    workspace, steps, run_id, status
+):
+    """A check while the cancelled run still reads ``running`` doesn't; an update does."""
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import (
+        FakeMessagesListChatModel,
+    )
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    class _Model(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    def call(names):
+        args = {"task_id": "t1", "message": "go on"}
+        calls = [{"name": name, "args": args, "id": name} for name in names]
+        return AIMessage("", tool_calls=calls)
+
+    client = MagicMock()
+    client.runs.cancel = AsyncMock()
+    client.runs.list = AsyncMock(return_value=[])
+    client.runs.get = AsyncMock(return_value={"run_id": "r1", "status": "running"})
+    client.runs.create = AsyncMock(return_value={"run_id": "r2", "status": "pending"})
+    spec = {**_standard_spec(), "url": "http://127.0.0.1:1"}
+    agent = create_agent(
+        _Model(responses=[*map(call, steps), AIMessage("ok")]),
+        middleware=[
+            EvoAsyncSubAgentMiddleware(workspace=workspace, async_subagents=[spec])
+        ],
+    )
+    task = {
+        "task_id": "t1",
+        "agent_name": "writing-agent",
+        "thread_id": "t1",
+        "run_id": "r1",
+        "status": "running",
+        "created_at": "2026-10-16T00:00:00Z",
+        "last_checked_at": "2026-10-16T00:00:00Z",
+        "last_updated_at": "2026-10-16T00:00:00Z",
+    }
+    with patch(
+        "deepagents.middleware.async_subagents._ClientCache.get_async",
+        return_value=client,
+    ):
+        out = await agent.ainvoke(
+            {"messages": [HumanMessage("stop it")], "async_tasks": {"t1": task}}
+        )
+    client.runs.cancel.assert_awaited_once()
+    stored = out["async_tasks"]["t1"]
+    assert (stored["run_id"], stored["status"]) == (run_id, status)
+    if steps[-1] == ["check_async_task"]:
+        # A check that starts after the cancel also answers ``cancelled``.
+        assert json.loads(out["messages"][-2].content)["status"] == "cancelled"

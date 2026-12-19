@@ -1,6 +1,6 @@
 """MCP (Model Context Protocol) client integration.
 
-Loads MCP server configurations from YAML, connects via langchain-mcp-adapters,
+Loads MCP server configurations from YAML, connects via ``langchain.mcp``,
 and routes the resulting LangChain tools to the appropriate agents.
 """
 
@@ -13,9 +13,9 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 from collections.abc import Callable
-from contextlib import asynccontextmanager
-from functools import wraps
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -28,105 +28,90 @@ logger = logging.getLogger(__name__)
 
 
 # =============================================================================
-# Windows MCP SDK patch — drop the blocking os.access from stdio command resolution
+# MCP servers through langchain.mcp and FastMCP
 # =============================================================================
 #
-# On Windows, ``mcp.client.stdio`` resolves the server command on every stdio
-# session open via ``get_windows_executable_command()``, which calls
-# ``shutil.which()`` → ``os.access()`` — a blocking syscall. ``langgraph dev``
-# enables ``blockbuster`` by default, which flags that ``os.access()`` as an
-# illegal blocking call inside the event loop (one of the two root causes of
-# issue #283; the other is the Selector-loop subprocess fallback handled by
-# ``EvoScientist._winloop``).
-#
-# ``_resolve_command()`` (below) resolves commands to absolute paths at
-# connection-build time, which runs off the event loop. So by the time the
-# stdio transport asks for the executable, a command it found is absolute and
-# there is nothing left to look up. We short-circuit the SDK's resolver for
-# absolute paths, avoiding the ``os.access()`` entirely. A command found
-# nowhere still falls through to the original SDK behaviour (its own
-# ``.cmd``/``.bat`` search); it fails to start otherwise.
+# One FastMCP client per server: a server that fails to start leaves the others
+# working, tool names stay the server's own, and ``fastmcp-slim``'s client is
+# enough (a multi-server config needs FastMCP's server half). Each tool call
+# opens its own connection (``_server_tool``).
 
 
-def _patch_mcp_windows_command_resolver() -> None:
-    """Make the MCP SDK's stdio command resolver skip ``os.access`` for absolute
-    paths.
+@cache
+def _quiet_import_langchain_mcp() -> None:
+    """Import ``langchain.mcp`` without its beta warning, its log handlers and
+    the settings FastMCP would read from the current folder.
 
-    Idempotent. A no-op when the MCP SDK is absent (it is an optional
-    dependency). If the SDK is present but its resolver can't be located, we log
-    a warning rather than failing silently — a silent no-op here would let the
-    blocking ``os.access`` quietly return after an SDK refactor.
+    Reads files: call it off the event loop, which refuses that in the server.
     """
-    try:
-        import mcp.client.stdio as _stdio_mod
-    except ImportError:
-        return  # MCP SDK not installed — nothing to patch.
+    from langchain_core._api import suppress_langchain_beta_warning
 
-    original = getattr(_stdio_mod, "get_windows_executable_command", None)
-    if not callable(original):
-        logger.warning(
-            "MCP SDK layout changed: mcp.client.stdio.get_windows_executable_command "
-            "is missing; the Windows os.access fast-path was NOT applied. MCP stdio "
-            "tool calls may trip blocking-call detection (blockbuster) on Windows."
-        )
+    no_env_file = "FASTMCP_ENV_FILE" not in os.environ
+    if no_env_file:
+        os.environ["FASTMCP_ENV_FILE"] = os.devnull
+    try:
+        # The SDK imports jsonschema only to check a first tool result.
+        import jsonschema  # noqa: F401
+
+        with suppress_langchain_beta_warning():
+            import langchain.mcp  # noqa: F401
+    except ImportError as exc:
+        raise ImportError(
+            f"MCP servers are configured but the MCP client cannot be imported "
+            f"({exc}). Reinstall EvoScientist, or: "
+            f"pip install 'langchain>=1.6' 'fastmcp-slim[client]'"
+        ) from exc
+    finally:
+        if no_env_file:
+            os.environ.pop("FASTMCP_ENV_FILE", None)
+    fastmcp_logger = logging.getLogger("fastmcp")
+    fastmcp_logger.handlers.clear()
+    fastmcp_logger.propagate = True
+    # As quiet as MCP was before: a server's info-level log notifications
+    # stay out of the application's logs.
+    fastmcp_logger.setLevel(logging.WARNING)
+    _stop_stdio_servers_with_the_loop()
+
+
+def _stop_stdio_servers_with_the_loop() -> None:
+    """Stop the stdio servers that still run when their event loop closes.
+
+    The SDK shields a server's shutdown from its own cancel scopes only. A
+    closing loop cancels the tasks themselves, and the server would live on, or
+    hold up the exit until it is done.
+    """
+    from mcp.client import stdio
+
+    create = getattr(stdio, "_create_platform_compatible_process", None)
+    kill = getattr(stdio, "_terminate_process_tree", None)
+    stop = getattr(stdio, "_stop_server_process", None)
+    if create is None or kill is None or stop is None:
+        logger.debug("MCP SDK layout changed: stdio servers may outlive their loop")
         return
 
-    if getattr(original, "_evosci_absolute_fast_path", False):
-        return  # Already patched.
+    guards: set[asyncio.Task] = set()
 
-    def _patched_get_windows_executable_command(command: str) -> str:
-        # Absolute path → already resolved, no filesystem probe needed.
-        if os.path.isabs(command):
-            return command
-        return original(command)
+    async def guard(process: Any, connection: asyncio.Task) -> None:
+        try:
+            await asyncio.wait([connection])
+        finally:
+            # Private SDK helpers: a later SDK may change them, and this runs
+            # as a background task nobody awaits.
+            try:
+                if process.returncode is None:
+                    await kill(process)
+                await stop(process)  # closes its pipes, which a child may still hold
+            except Exception:
+                logger.debug("Could not stop an MCP stdio server", exc_info=True)
 
-    _patched_get_windows_executable_command._evosci_absolute_fast_path = True  # type: ignore[attr-defined]
+    async def create_guarded(*args: Any, **kwargs: Any) -> Any:
+        process = await create(*args, **kwargs)
+        task = asyncio.create_task(guard(process, asyncio.current_task()))
+        guards.add(task)
+        task.add_done_callback(guards.discard)
+        return process
 
-    # Patch the name in the stdio module (the call site resolves it from this
-    # module's globals) and, best-effort, the origin module in case anything
-    # imports it from there directly.
-    _stdio_mod.get_windows_executable_command = _patched_get_windows_executable_command
-    try:
-        import mcp.os.win32.utilities as _win32_utils
-
-        _win32_utils.get_windows_executable_command = (
-            _patched_get_windows_executable_command
-        )
-    except ImportError:
-        pass  # Origin module path differs in this SDK version; stdio patch suffices.
-
-    logger.debug("Applied MCP Windows command-resolver os.access fast-path patch")
-
-
-_patch_mcp_windows_command_resolver()
-
-
-# =============================================================================
-# Windows MCP SDK patch — give stdio subprocesses a real stderr file descriptor
-# =============================================================================
-#
-# ``mcp.client.stdio.stdio_client`` forwards the parent process's ``stderr``
-# (``errlog``, defaulting to ``sys.stderr``) to the MCP server subprocess via
-# ``anyio.open_process`` → ``subprocess.Popen(stderr=...)``. ``Popen`` resolves
-# that to an OS handle by calling ``errlog.fileno()``.
-#
-# Under the Textual TUI (and any non-console host), ``sys.stderr`` is
-# redirected to ``textual.app._PrintCapture``, whose ``fileno()`` returns
-# ``-1``. ``subprocess.Popen`` dutifully converts fd ``-1`` into an invalid
-# Windows handle and the child inherits a broken stderr pipe — every stdio
-# MCP server then fails to spawn with ``OSError: [Errno 9] Bad file
-# descriptor``. HTTP/SSE servers are unaffected (no subprocess), which is why
-# only the stdio server (e.g. arxiv) shows up as failed in the loader. See
-# issue #418; the same class of bug is tracked upstream as
-# modelcontextprotocol/python-sdk#1103.
-#
-# We can't pass ``errlog`` through ``langchain-mcp-adapters`` (it calls
-# ``stdio_client(server_params)`` with no ``errlog``), and the SDK's default
-# is bound once at import time — which may itself already capture a
-# redirected ``sys.stderr``. So we wrap ``stdio_client`` to swap in a safe
-# ``errlog`` at call time whenever the configured one has no usable fileno.
-# The substitute is ``sys.__stderr__`` (the real console handle) when
-# available, otherwise a discarded ``os.devnull`` handle.
+    stdio._create_platform_compatible_process = create_guarded
 
 
 def _stdio_errlog_is_usable(errlog: object) -> bool:
@@ -154,226 +139,160 @@ def _stdio_errlog_is_usable(errlog: object) -> bool:
     return True
 
 
-def _safe_stdio_errlog() -> tuple[Any, bool]:
-    """Return a ``(stream, opened_by_us)`` pair for a usable stderr.
+def _stdio_log_file() -> Any:
+    """Where a stdio server's stderr goes: the console, or nowhere.
 
-    Prefers ``sys.__stderr__`` (the original console handle, so the server's
-    diagnostic output still lands where the user expects — note
-    ``sys.__stderr__`` is the process's original handle and stays usable even
-    while the Textual TUI controls the screen, since Textual only redirects
-    ``sys.stderr``). Falls back to an ``os.devnull`` handle when even
-    ``__stderr__`` is unavailable (e.g. in a GUI/pythonw host with no console).
-
-    The second element is ``True`` when *we* allocated the stream (the
-    ``os.devnull`` case) and therefore own its lifecycle; it is ``False`` for
-    ``sys.__stderr__``, which is process-owned and must never be closed here.
-    Callers use that flag to decide whether to close the stream after the
-    stdio session exits.
+    Under the Textual TUI (and in GUI hosts) ``sys.stderr`` has no file
+    descriptor, and a child started with it fails with ``[Errno 9]``.
+    ``sys.__stderr__`` is the process's original console handle, which Textual
+    leaves alone; without one, ``devnull``.
     """
     dunder = getattr(sys, "__stderr__", None)
     if dunder is not None and _stdio_errlog_is_usable(dunder):
-        return dunder, False
-    # Last resort: discard the server's stderr so the spawn still succeeds.
-    return open(os.devnull, "w", encoding="utf-8", errors="replace"), True
+        return dunder
+    return Path(os.devnull)
 
 
-def _patch_mcp_stdio_errlog_safe() -> None:
-    """Wrap the SDK's ``stdio_client`` to guarantee a usable ``errlog``.
+def _http_client(**options: Any) -> Any:
+    """An HTTP or SSE connection's client. A server that refuses the
+    connection (a wrong token or URL) fails it with its HTTP status alone: the
+    SDK reports "Server returned an error response" for streamable HTTP, and
+    quotes the URL, with any key in it, for SSE."""
+    import httpx2
+    from mcp.shared._httpx_utils import create_mcp_http_client
 
-    Idempotent. A no-op when the MCP SDK is absent (optional dependency).
-    When the caller already supplied a usable ``errlog`` it is forwarded
-    unchanged; only the unsafe default (redirected ``sys.stderr``) is
-    replaced. This keeps the patch transparent for embedders that pass their
-    own ``errlog`` explicitly.
+    answered = False
 
-    The wrapper is installed on both ``mcp.client.stdio.stdio_client`` and
-    ``langchain_mcp_adapters.sessions.stdio_client``: the adapter binds the
-    name via a ``from … import`` at its module load, so updating only the
-    SDK module would leave an already-imported adapter pointing at the
-    unwrapped function.
-    """
-    try:
-        import mcp.client.stdio as _stdio_mod
-    except ImportError:
-        return  # MCP SDK not installed — nothing to patch.
+    # Not with ``auth=`` (OAuth): its flow starts with a 401 this would raise.
+    async def refused(response: Any) -> None:
+        nonlocal answered
+        if response.is_success:
+            answered = True
+        elif response.is_error and not answered:
+            # Not ``raise_for_status``: its message quotes the URL, and with
+            # it a key in the query.
+            raise httpx2.HTTPStatusError(
+                f"HTTP {response.status_code}",
+                request=response.request,
+                response=response,
+            )
 
-    original = getattr(_stdio_mod, "stdio_client", None)
-    if original is None:
-        # The SDK renamed/removed stdio_client — nothing to wrap. Log so a
-        # future SDK refactor doesn't silently drop this guard.
-        logger.warning(
-            "MCP SDK layout changed: mcp.client.stdio.stdio_client is missing; "
-            "the Windows stdio errlog safety patch was NOT applied. MCP stdio "
-            "tool loading may fail with [Errno 9] under a redirected stderr."
+    # FastMCP's own client (without a factory) leaves redirects to the SDK.
+    options.pop("follow_redirects", None)
+    client = create_mcp_http_client(**options)
+    client.event_hooks["response"].append(refused)
+    return client
+
+
+def _fastmcp_client(connection: dict[str, Any]) -> Any:
+    """A FastMCP client for one server's connection (see ``_build_connections``)."""
+    from fastmcp import Client
+    from fastmcp.client.transports import (
+        SSETransport,
+        StdioTransport,
+        StreamableHttpTransport,
+    )
+
+    class ServerClient(Client):
+        async def list_tools_mcp(self, **kwargs: Any) -> Any:
+            page = await super().list_tools_mcp(**kwargs)
+            # Some servers end the list with an empty cursor.
+            page.next_cursor = page.next_cursor or None
+            return page
+
+    transport = connection["transport"]
+    if transport == "stdio":
+        target: Any = StdioTransport(
+            connection["command"],
+            list(connection.get("args") or []),
+            env=connection.get("env"),
+            cwd=connection.get("cwd"),
+            keep_alive=False,
+            log_file=_stdio_log_file(),
         )
-        return
-
-    if getattr(original, "_evosci_errlog_safe", False):
-        return  # Already patched.
-
-    @wraps(original)
-    def _stdio_client_safe(server: Any, errlog: Any = ..., *args: Any, **kwargs: Any):
-        # When the caller didn't supply a usable errlog we allocate a fallback
-        # stream (sys.__stderr__ or os.devnull). The SDK never closes a
-        # caller-provided errlog, so a devnull fallback would leak its fd on
-        # every MCP reload. We allocate the fallback inside the async context
-        # manager below so it is closed on exit — and, if the CM is discarded
-        # before being entered, Python finalises the async generator and runs
-        # the same ``finally``. ``errlog`` is forwarded by keyword so a future
-        # SDK that inserts a positional parameter before it can't mis-bind it.
-        caller_errlog = errlog
-        needs_fallback = errlog is ... or not _stdio_errlog_is_usable(errlog)
-
-        @asynccontextmanager
-        async def _close_owned_errlog():
-            if needs_fallback:
-                # ``opened_by_us`` is True only for the os.devnull case;
-                # sys.__stderr__ is process-owned and must not be closed.
-                errlog, opened_by_us = _safe_stdio_errlog()
-            else:
-                errlog, opened_by_us = caller_errlog, False
-            try:
-                # Construct inside the try so a failure here still reaches the
-                # finally and closes a wrapper-owned fallback stream.
-                # Forward by keyword: robust against future SDK signature changes
-                # that insert a positional parameter before ``errlog``.
-                cm = original(server, *args, errlog=errlog, **kwargs)
-                async with cm as streams:
-                    yield streams
-            finally:
-                if opened_by_us:
-                    close = getattr(errlog, "close", None)
-                    if callable(close):
-                        try:
-                            close()
-                        except Exception:
-                            logger.debug(
-                                "Failed to close fallback stdio errlog", exc_info=True
-                            )
-
-        return _close_owned_errlog()
-
-    _stdio_client_safe._evosci_errlog_safe = True  # type: ignore[attr-defined]
-    _stdio_mod.stdio_client = _stdio_client_safe
-
-    # langchain-mcp-adapters binds stdio_client via a ``from`` import at its
-    # module load, so a pre-imported adapter keeps the unwrapped reference.
-    # Re-bind it too (best-effort; ignore if the layout differs).
-    try:
-        import langchain_mcp_adapters.sessions as _adapter_sessions
-
-        if getattr(_adapter_sessions, "stdio_client", None) is original:
-            _adapter_sessions.stdio_client = _stdio_client_safe
-    except ImportError:
-        pass  # Adapter not installed — nothing extra to rebind.
-
-    logger.debug("Applied MCP stdio errlog safety patch")
-
-
-_patch_mcp_stdio_errlog_safe()
-
-
-def _mcp_major_version() -> int | None:
-    """Return the installed MCP SDK's major version, or None if unknown."""
-    try:
-        from importlib.metadata import version
-
-        return int(version("mcp").split(".")[0])
-    except Exception:
-        return None
-
-
-def _patch_mcp_stdio_kill_on_cancel() -> None:
-    """Kill a stdio server whose shutdown wait is cancelled.
-
-    Idempotent. A no-op when the MCP SDK is absent (optional dependency).
-    In mcp 1.x the stdio shutdown closes the server's stdin, waits up to 2s
-    for it to exit, and kills the process tree only when that wait times
-    out. A cancellation that lands inside the wait (for example our
-    ``get_tools`` deadline) skips the kill, and a server that ignores stdin
-    closing is then waited on with nothing left to stop it. Wrapping the
-    process's ``wait`` kills the tree in that case before the cancellation
-    carries on.
-
-    The SDK's own 2s limit also cancels ``wait``, and its kill fallback
-    calls ``wait`` again, so each process is killed at most once: whichever
-    of the wrapper and the SDK gets there first does the kill, and the
-    other does nothing.
-
-    Skipped on mcp 2.x, which runs its whole shutdown shielded and polls
-    ``returncode`` instead of calling ``wait``.
-    """
-    major = _mcp_major_version()
-    if major is not None and major >= 2:
-        return
-
-    try:
-        import anyio
-        import mcp.client.stdio as _stdio_mod
-    except ImportError:
-        return  # MCP SDK not installed — nothing to patch.
-
-    create = getattr(_stdio_mod, "_create_platform_compatible_process", None)
-    terminate = getattr(_stdio_mod, "_terminate_process_tree", None)
-    if create is None or terminate is None:
-        logger.debug(
-            "MCP SDK layout changed: stdio process helpers are missing; "
-            "the stdio kill-on-cancel patch was not applied"
+    elif transport == "sse":
+        target = SSETransport(
+            connection["url"],
+            headers=connection.get("headers"),
+            httpx_client_factory=_http_client,
         )
-        return
+    else:
+        # No size limit on a result: the default refuses events over 1 MiB.
+        target = StreamableHttpTransport(
+            connection["url"],
+            headers=connection.get("headers"),
+            max_sse_event_size=None,
+            httpx_client_factory=_http_client,
+        )
+    # No time limit on a call: a tool may legitimately run long, as before.
+    # No elicitation handler: the client does not offer elicitation, so a
+    # server does not ask the user for input, as before.
+    # ``legacy`` starts with ``initialize``, as before: ``auto`` first sends a
+    # probe that older servers log, leave unanswered or exit on.
+    return ServerClient(target, timeout=None, mode="legacy")
 
-    if getattr(create, "_evosci_kill_on_cancel", False):
-        return  # Already patched.
 
-    def _claim_kill(process: Any) -> bool:
-        """Mark ``process`` as killed; False if it already was."""
-        if getattr(process, "_evosci_killed", False):
-            return False
+async def _server_tool(mcp_tool: Any, client: Any, connection: dict[str, Any]) -> Any:
+    """The LangChain tool for *mcp_tool*, with its own connection for each call.
+
+    Overlapping calls on one FastMCP client share its session, and so a stdio
+    server's process and the event loop of the first call.
+    """
+    from langchain.mcp import as_langchain_tool
+
+    tool = _with_server_message(await as_langchain_tool(mcp_tool, client))
+
+    async def call(**arguments: Any) -> Any:
+        own = await as_langchain_tool(mcp_tool, _fastmcp_client(connection))
+        return await own.coroutine(**arguments)
+
+    tool.coroutine = call
+    return tool
+
+
+def _with_server_message(tool: Any) -> Any:
+    """Let a failed call's error output carry the server's own message."""
+    from langchain_core.tools import ToolException
+    from mcp import MCPError
+
+    describe_error = tool.handle_tool_error
+
+    def with_server_message(error: Any) -> Any:
         try:
-            process._evosci_killed = True
-        except AttributeError:
-            pass  # Can't track it; kill as the SDK would.
-        return True
+            content = describe_error(error)
+        except ToolException:
+            # An editor server's lost connection (``session_sets``). Raised, it
+            # would skip the tool's end event: live views show the call running.
+            return str(error)
+        if isinstance(error.__cause__, MCPError):
+            content[0]["text"] += f" {error.__cause__.message[:1000]}"
+        return content
 
-    @wraps(create)
-    async def _create_killable_process(*args: Any, **kwargs: Any):
-        process = await create(*args, **kwargs)
-        wait = process.wait
-
-        async def _wait_or_kill():
-            try:
-                return await wait()
-            except anyio.get_cancelled_exc_class():
-                if _claim_kill(process):
-                    # Bounded by the SDK's own termination timeout.
-                    with anyio.CancelScope(shield=True):
-                        try:
-                            await terminate(process)
-                        except Exception:
-                            logger.debug(
-                                "Failed to kill cancelled MCP stdio server",
-                                exc_info=True,
-                            )
-                raise
-
-        try:
-            process.wait = _wait_or_kill
-        except AttributeError:
-            logger.debug("MCP stdio process does not allow wrapping wait()")
-        return process
-
-    @wraps(terminate)
-    async def _terminate_once(process: Any, *args: Any, **kwargs: Any):
-        if _claim_kill(process):
-            await terminate(process, *args, **kwargs)
-
-    _create_killable_process._evosci_kill_on_cancel = True  # type: ignore[attr-defined]
-    _stdio_mod._create_platform_compatible_process = _create_killable_process
-    _stdio_mod._terminate_process_tree = _terminate_once
-    logger.debug("Applied MCP stdio kill-on-cancel patch")
+    tool.handle_tool_error = with_server_message
+    return tool
 
 
-_patch_mcp_stdio_kill_on_cancel()
+async def _list_server_tools(name: str, connection: dict[str, Any]) -> list:
+    """The LangChain tools of server *name*.
+
+    A discovery cut short (a deadline, a failure) closes the client: FastMCP
+    keeps the connection in its own task, which a cancelled call does not stop,
+    so a stdio server would otherwise keep running.
+    """
+    if connection["transport"] == "stdio":
+        # On Windows, older asyncio versions start a process through
+        # ``tempfile``, which first looks for the temp folder: a blocking call.
+        await asyncio.to_thread(tempfile.gettempdir)
+    client = _fastmcp_client(connection)
+    try:
+        async with client:
+            return [
+                await _server_tool(tool, client, connection)
+                for tool in await client.list_tools()
+            ]
+    except BaseException:
+        await asyncio.shield(client.close())
+        raise
 
 
 # =============================================================================
@@ -384,10 +303,16 @@ _patch_mcp_stdio_kill_on_cancel()
 ENV_VAR_RE = re.compile(r"\$\{([^}]+)\}")
 
 # Supported transport protocols
-VALID_TRANSPORTS = {"stdio", "http", "streamable_http", "sse", "websocket"}
+VALID_TRANSPORTS = {"stdio", "http", "streamable_http", "sse"}
+# The MCP client has no WebSocket transport (the MCP spec defines stdio and
+# streamable HTTP; SSE is its older HTTP transport).
+_WEBSOCKET_GONE = (
+    "WebSocket MCP servers are no longer supported; use the server's HTTP "
+    "endpoint instead (transport: http)"
+)
 
 # URL-based transports (share the same connection shape)
-_URL_TRANSPORTS = {"http", "streamable_http", "sse", "websocket"}
+_URL_TRANSPORTS = {"http", "streamable_http", "sse"}
 
 # Upper bound on simultaneous ``get_tools`` attempts in :func:`_load_tools`.
 # Keeps stdio-server fleets from spawning 20+ subprocesses at once while
@@ -511,6 +436,16 @@ def _save_user_config(config: dict[str, Any]) -> None:
 # =============================================================================
 
 
+def _check_transport(transport: str) -> None:
+    if transport == "websocket":
+        raise ValueError(_WEBSOCKET_GONE)
+    if transport not in VALID_TRANSPORTS:
+        raise ValueError(
+            f"Unknown transport {transport!r}. "
+            f"Must be one of: {', '.join(sorted(VALID_TRANSPORTS))}"
+        )
+
+
 def add_mcp_server(
     name: str,
     transport: str,
@@ -527,11 +462,7 @@ def add_mcp_server(
 
     Returns the server entry that was written.
     """
-    if transport not in VALID_TRANSPORTS:
-        raise ValueError(
-            f"Unknown transport {transport!r}. "
-            f"Must be one of: {', '.join(sorted(VALID_TRANSPORTS))}"
-        )
+    _check_transport(transport)
 
     entry: dict[str, Any] = {"transport": transport}
 
@@ -587,11 +518,8 @@ def edit_mcp_server(name: str, **fields: Any) -> dict[str, Any]:
 
     # Re-validate after edits
     transport = entry.get("transport", "")
-    if transport and transport not in VALID_TRANSPORTS:
-        raise ValueError(
-            f"Unknown transport {transport!r}. "
-            f"Must be one of: {', '.join(sorted(VALID_TRANSPORTS))}"
-        )
+    if transport:
+        _check_transport(transport)
     if transport == "stdio" and not entry.get("command"):
         raise ValueError("stdio transport requires a command")
     if transport in _URL_TRANSPORTS and not entry.get("url"):
@@ -898,6 +826,8 @@ def _entry_problems(server: Any) -> list[str]:
     """Why ``load_mcp_config`` skips this ``mcp.yaml`` entry; empty if it loads."""
     if not isinstance(server, dict):
         return ["it has no settings"]
+    if server.get("transport") == "websocket":
+        return [_WEBSOCKET_GONE]
     problems = []
     for key, expected in _FIELD_TYPES.items():
         value = server.get(key)
@@ -1135,7 +1065,8 @@ def _node_server_env(command: str, env: dict[Any, Any]) -> dict[str, str]:
 
 
 def _build_connections(config: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Convert YAML config to ``MultiServerMCPClient`` connections format.
+    """Turn ``mcp.yaml`` entries into the per-server connections
+    ``_fastmcp_client`` reads.
 
     Unknown transports are skipped with a warning.
     """
@@ -1296,15 +1227,9 @@ async def _load_tools(
             the CLI/TUI, or use the server health budget in ``langgraph dev``.
 
     Raises:
-        ImportError: if ``langchain-mcp-adapters`` is not installed.
+        ImportError: if the MCP client cannot be imported.
     """
-    try:
-        from langchain_mcp_adapters.client import MultiServerMCPClient
-    except ImportError:
-        raise ImportError(
-            "MCP servers are configured but langchain-mcp-adapters is not installed.\n"
-            "Install with: pip install langchain-mcp-adapters"
-        ) from None
+    await asyncio.to_thread(_quiet_import_langchain_mcp)
 
     # May download Node (in the CLI process only); off the event loop so the
     # running session stays responsive.
@@ -1353,8 +1278,6 @@ async def _load_tools(
     if not connections:
         return skipped
 
-    client = MultiServerMCPClient(connections)  # type: ignore[invalid-argument-type]
-
     # Cap in-flight connections so a user with many servers doesn't
     # spawn all their stdio subprocesses at once (fd/ulimit pressure,
     # load spikes).  The cap still parallelizes ~an order of magnitude
@@ -1377,14 +1300,14 @@ async def _load_tools(
             )
             try:
                 async with backstop, deadline:
-                    tools = await client.get_tools(server_name=name)
+                    tools = await _list_server_tools(name, connections[name])
                 logger.info("MCP server %r: loaded %d tool(s)", name, len(tools))
                 _report("success", name, str(len(tools)))
                 return name, tools
             except Exception as exc:
                 # Only our own deadline gets the "timed out" message.  A
-                # TimeoutError raised inside ``get_tools`` (a websocket
-                # handshake, ``socket.timeout``) keeps its real error.
+                # TimeoutError raised inside the discovery (a handshake,
+                # ``socket.timeout``) keeps its real error.
                 if isinstance(exc, TimeoutError) and deadline.expired():
                     detail = f"timed out after {server_timeout}s"
                 else:

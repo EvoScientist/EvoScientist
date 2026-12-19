@@ -2015,6 +2015,96 @@ class TestSandboxCommandChecks:
             f"cat {ws}/skills/my\\ x.md", ws, skills_dir=skills
         ) == (f"cat {expected}/skills/my\\ x.md", None)
 
+    @pytest.mark.parametrize(
+        ("command", "in_cmd", "in_bash"),
+        [
+            ("rd /s /q skills", "rd /s /q skills", "rd ./s ./q skills"),
+            ("@RD /S/Q out", "@RD /S/Q out", "@RD ./S/Q out"),
+            (
+                'if "%x%"=="1" rd /s /q b',
+                'if "%x%"=="1" rd /s /q b',
+                'if "%x%"=="1" rd ./s ./q b',
+            ),
+            # Words the tokenizer joins, and a redirection before the switches.
+            (
+                r"if exist b\ rmdir /s /q b",
+                r"if exist b\ rmdir /s /q b",
+                r"if exist b\ rmdir ./s ./q b",
+            ),
+            (
+                r'if exist "b\" (rd "b\" /s /q)',
+                r'if exist "b\" (rd "b\" /s /q)',
+                r'if exist "b\" (rd "b\" ./s ./q)',
+            ),
+            ("rd/s /q b", "rd/s /q b", "rd/s ./q b"),
+            ("rd 2>nul /s /q b", "rd 2>nul /s /q b", "rd 2>nul ./s ./q b"),
+            # A redirection's file name is a path, and `>&2` doesn't end the command.
+            ("rd 2>nul /s b > /x", "rd 2>nul /s b > ./x", "rd 2>nul ./s b > ./x"),
+            ("rd /s b >&2 /q", "rd /s b >&2 /q", "rd ./s b >&2 ./q"),
+            # The next line is another command.
+            ("rd /s b\ntype /x", "rd /s b\ntype ./x", "rd ./s b\ntype ./x"),
+            # `cmd /c` runs its payload as a command of its own, and cmd.exe
+            # reads `&>` as `&` and `>`.
+            ("cmd /c rd /s b", "cmd /c rd /s b", "cmd ./c rd ./s b"),
+            ("xcopy /c /e a b", "xcopy /c /e a b", "xcopy ./c ./e a b"),
+            (
+                r"if exist b\ cmd /k python g.py /x",
+                r"if exist b\ cmd /k python g.py ./x",
+                r"if exist b\ cmd ./k python g.py ./x",
+            ),
+            (
+                "cmd /c python g.py /x",
+                "cmd /c python g.py ./x",
+                "cmd ./c python g.py ./x",
+            ),
+            (
+                "cmd /d/c python g.py /x",
+                "cmd /d/c python g.py ./x",
+                "cmd ./d/c python g.py ./x",
+            ),
+            (
+                "dir /b &>nul python g.py /x",
+                "dir /b &>nul python g.py ./x",
+                "dir ./b &>nul python g.py ./x",
+            ),
+            ("erase /q /a-r b", "erase /q /a-r b", "erase ./q ./a-r b"),
+            ("dir /a:d /o:-d /?", "dir /a:d /o:-d /?", "dir ./a:d ./o:-d ./?"),
+            ("dir /a:rd /ahs /o-d", "dir /a:rd /ahs /o-d", "dir ./a:rd ./ahs ./o-d"),
+            ("cd x && rd /s y", "cd x && rd /s y", "cd x && rd C:/W/s y"),
+            (
+                "dir /b /tmp/a /data/raw",
+                "dir /b ./tmp/a ./data/raw",
+                "dir ./b ./tmp/a ./data/raw",
+            ),
+            # Words of other commands still map under cmd.exe: a later command,
+            # a plain argument named like a command, a POSIX shell's script.
+            ("cat /x && del /q y", "cat ./x && del /q y", "cat ./x && del ./q y"),
+            (
+                "del /q y && cat a/del delta /x",
+                "del /q y && cat a/del delta ./x",
+                "del ./q y && cat a/del delta ./x",
+            ),
+            ("python x.py dir /x", "python x.py dir ./x", "python x.py dir ./x"),
+            ('sh -c "rd /s x"', 'sh -c "rd ./s x"', 'sh -c "rd ./s x"'),
+        ],
+    )
+    @pytest.mark.parametrize("bash", [False, True])
+    def test_cmd_switches_are_not_mapped_as_paths(
+        self, monkeypatch, tmp_path, bash, command, in_cmd, in_bash
+    ):
+        # As `./s`, cmd.exe reads `.` plus `/s`: `rd ./s ./q y` empties the
+        # folder, and after a cd `rd C:\W/s` the workspace (#836).
+        from EvoScientist import agent_shell
+
+        monkeypatch.setattr(backends, "_is_windows", lambda: True)
+        monkeypatch.setattr(
+            agent_shell, "agent_bash", lambda: object() if bash else None
+        )
+        # Mapping `/tmp` creates <cwd>/tmp, so that case runs in tmp_path.
+        cwd = str(tmp_path) if "/tmp" in command else r"C:\W"
+        expected = in_bash if bash else in_cmd
+        assert prepare_sandbox_command(command, cwd) == (expected, None)
+
     def test_protected_folders_inside_the_workspace_keep_their_host_path(
         self, tmp_workspace
     ):
@@ -2808,6 +2898,110 @@ class TestDeleteBlocked:
         with pytest.raises(ValueError, match="traversal"):
             backend.delete("/../outside.txt")
         assert (tmp_path / "outside.txt").exists()
+
+
+# === Parallel file mutations ===
+
+
+class TestParallelFileMutations:
+    @pytest.mark.parametrize(
+        ("first", "second", "waits", "final"),
+        [
+            pytest.param(
+                ("edit", "/a.txt", "alpha", "ALPHA"),
+                ("edit", "/workspace/a.txt", "beta", "BETA"),
+                True,
+                "ALPHA\nBETA\n",
+                id="two-spellings",
+            ),
+            pytest.param(
+                ("write", "/new.txt", "one"),
+                ("edit", "/workspace/new.txt", "one", "two"),
+                True,
+                "two",
+                id="a-file-the-first-created",
+            ),
+            # One file on a disk that ignores case.
+            pytest.param(
+                ("write", "/new.txt", "one"),
+                ("write", "/workspace/NEW.txt", "two"),
+                True,
+                "two",
+                id="another-case",
+            ),
+            # Dangerous mode takes host paths and keeps their links.
+            pytest.param(
+                ("edit", "{ws}/a.txt", "alpha", "ALPHA"),
+                ("edit", "{ws}-link/a.txt", "beta", "BETA"),
+                True,
+                "ALPHA\nBETA\n",
+                id="through-a-link",
+                marks=pytest.mark.skipif(
+                    sys.platform == "win32", reason="POSIX symlinks"
+                ),
+            ),
+            pytest.param(
+                ("write", "/new.txt", "one"),
+                ("write", "/other.txt", "two"),
+                False,
+                "two",
+                id="another-file",
+            ),
+        ],
+    )
+    def test_a_call_waits_only_for_one_on_the_same_file(
+        self, tmp_workspace, monkeypatch, first, second, waits, final
+    ):
+        """The second call, on a backend of its own, starts while the first is
+        held: an edit between its read and its write, a write once the file
+        exists."""
+        from deepagents.backends import filesystem
+
+        Path(tmp_workspace, "a.txt").write_text("alpha\nbeta\n")
+        dangerous = "{ws}" in first[1]
+        if dangerous:
+            Path(f"{tmp_workspace}-link").symlink_to(tmp_workspace)
+
+        def mutation(method, path, *args):
+            backend = CustomSandboxBackend(root_dir=tmp_workspace, dangerous=dangerous)
+            return lambda: getattr(backend, method)(
+                path.format(ws=tmp_workspace), *args
+            )
+
+        run_first, run_second = mutation(*first), mutation(*second)
+        started, entered, waited, results = threading.Event(), threading.Event(), [], []
+
+        def call_second():
+            started.set()
+            results.append(run_second())
+
+        other = threading.Thread(target=call_second, daemon=True)
+
+        def hold_the_first(func):
+            def wrapper(*args):
+                if threading.current_thread() is other:
+                    entered.set()
+                    return func(*args)
+                result = func(*args)
+                other.start()
+                started.wait(timeout=5)
+                waited.append(not entered.wait(timeout=0.2 if waits else 5))
+                return result
+
+            return wrapper
+
+        for owner, name in (
+            (filesystem, "perform_string_replacement"),
+            (filesystem.FilesystemBackend, "write"),
+        ):
+            monkeypatch.setattr(owner, name, hold_the_first(getattr(owner, name)))
+
+        results.append(run_first())
+        other.join(timeout=5)
+
+        assert waited == [waits]
+        assert [result.error for result in results] == [None, None]
+        assert Path(tmp_workspace, Path(second[1]).name).read_text() == final
 
 
 # === CustomSandboxBackend._resolve_path ===

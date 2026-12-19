@@ -3,8 +3,7 @@ model boundary and re-raise as a normalized non-dataclass wrapper.
 
 Some provider SDKs (openrouter.errors.* today) decorate their exception
 classes with ``@dataclass``. When langgraph_api emits an SSE error
-frame via ``json_dumpb`` → ``orjson.dumps(obj, default=default,
-option=OPT_SERIALIZE_DATACLASS)``, orjson's dataclass fast-path
+frame via ``serde.json_dumpb``, its JSON encoder's dataclass fast-path
 enumerates the fields directly and skips the ``default=`` hook that
 builds our envelope. The wire payload comes out as
 ``{"message": …, "status_code": …, "body": …, "headers": null,

@@ -29,6 +29,7 @@ import tempfile
 import threading
 import time
 import weakref
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -307,10 +308,17 @@ def _bash_env(env: dict[str, str] | None, info: GitInfo) -> dict[str, str]:
 class ShellLaunch:
     """How to start one agent command with :class:`subprocess.Popen`.
 
-    Pass ``args``, ``shell`` and ``env`` to ``Popen``, OR :attr:`creationflags`
-    into its flags, decode piped output with :attr:`text_options`, call
-    :meth:`started` right after ``Popen`` returns, and :meth:`cleanup` once the
-    process has ended.
+    Pass ``args``, ``shell``, ``env`` and ``pass_fds`` to ``Popen``, OR
+    :attr:`creationflags` into its flags, decode piped output with
+    :attr:`text_options`, call :meth:`started` right after ``Popen`` returns,
+    close the launcher's descriptors with :meth:`close_pass_fds`, call
+    :meth:`pid` once the process can be cancelled (it is the shell's pid to
+    report), and :meth:`cleanup` once the process has ended or failed to
+    start.
+
+    A sandboxed launch (:mod:`EvoScientist.sandbox`) is an argv list run
+    without a shell; ``pass_fds``, ``shell_pid`` and ``release`` come from
+    its launcher.
     """
 
     args: str | list[str]
@@ -318,6 +326,9 @@ class ShellLaunch:
     script: Path | None = None
     job: int | None = None
     process: subprocess.Popen | None = None
+    pass_fds: tuple[int, ...] = ()
+    shell_pid: Callable[[subprocess.Popen], int] | None = None
+    release: Callable[[], None] | None = None
 
     @property
     def bash(self) -> bool:
@@ -325,7 +336,22 @@ class ShellLaunch:
 
     @property
     def shell(self) -> bool:
-        return not self.bash
+        return not self.bash and isinstance(self.args, str)
+
+    def pid(self, process: subprocess.Popen) -> int:
+        """The shell's pid: ``process``'s own unless a launcher runs the
+        shell as its child. Call it once per process."""
+        return self.shell_pid(process) if self.shell_pid else process.pid
+
+    def close_pass_fds(self) -> None:
+        """Close this process's copies of :attr:`pass_fds` once ``Popen`` has
+        returned or failed; the child keeps its own. Safe to call again."""
+        fds, self.pass_fds = self.pass_fds, ()
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     @property
     def creationflags(self) -> int:
@@ -382,9 +408,12 @@ class ShellLaunch:
                 psutil.Process(process.pid).resume()
 
     def cleanup(self) -> None:
-        """Close the job handle and delete the script file. Safe to call more
-        than once, and from any thread; closing the job leaves anything still
-        in it running."""
+        """Close the job handle, release what a sandbox launcher kept, and
+        delete the script file. Safe to call more than once, and from any
+        thread; closing the job leaves anything still in it running."""
+        release, self.release = self.release, None
+        if release is not None:
+            release()
         with _JOBS_LOCK:
             # Under the lock, so terminate_job() never uses a closed handle
             # whose value Windows may already have given to another job.

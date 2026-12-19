@@ -356,6 +356,7 @@ def _inject_subagent_middleware(
         ErrorNormalizationMiddleware,
         FileDiffMiddleware,
         ModelRefusalDetectionMiddleware,
+        SessionMCPMiddleware,
         SubagentMessageTimestampMiddleware,
         ToolErrorHandlerMiddleware,
         ToolHistoryRepairMiddleware,
@@ -419,9 +420,10 @@ def _inject_subagent_middleware(
             create_context_editing_middleware(chat_model),
             create_runtime_context_middleware(),
             ToolErrorHandlerMiddleware(),
+            TodoListMiddleware(),
             WindowsFilePathMiddleware(),
             *([FileDiffMiddleware(backend)] if backend is not None else []),
-            TodoListMiddleware(),
+            SessionMCPMiddleware(),
             ContextOverflowMapperMiddleware(),
             # Inside the retry layer: marks each provider call for the
             # stream decoder.
@@ -1004,6 +1006,7 @@ def _get_default_middleware(
         MessageTimestampMiddleware,
         ModelFallbackMiddleware,
         ModelRefusalDetectionMiddleware,
+        SessionMCPMiddleware,
         SkillPinMiddleware,
         SkillsReloadMiddleware,
         ToolErrorHandlerMiddleware,
@@ -1112,12 +1115,15 @@ def _get_default_middleware(
         ModelFallbackMiddleware(events=events),
         ContextOverflowMapperMiddleware(),
         ToolErrorHandlerMiddleware(),
-        WindowsFilePathMiddleware(),
-        # Inside the path rewrite, so it reads the path the tool uses.
-        *([FileDiffMiddleware(backend)] if backend is not None else []),
         # deepagents 0.7.0 dropped TodoListMiddleware from its defaults;
         # EXPERIMENT_WORKFLOW planning and the todo UI pipeline require it.
         TodoListMiddleware(),
+        WindowsFilePathMiddleware(),
+        # Inside the path rewrite, so it reads the path the tool uses.
+        *([FileDiffMiddleware(backend)] if backend is not None else []),
+        # Before the tool selector, so an editor's tools count toward its
+        # threshold.
+        SessionMCPMiddleware(),
         *create_tool_selector_middleware(
             model=tool_selector_model,
             events=events,
@@ -1344,28 +1350,35 @@ def _with_approvals(kwargs: dict, *, honor_approve_all: bool) -> dict:
     sub-agents get none, as with ``interrupt_on``: an async agent's pause has
     nobody to answer it.
     """
+    from .middleware import WindowsFilePathMiddleware
     from .middleware.hitl import ToolCallApprovalMiddleware
 
     interrupt_on = _build_hitl_interrupt_on(honor_approve_all=honor_approve_all)
+
+    def with_approval(middleware) -> list:
+        # Outside the path rewrite and the file diff, so both see a reviewer's
+        # edit. After TodoListMiddleware: a thread parked at the approval still
+        # has that one's after_model hook to run.
+        mw = list(middleware)
+        at = next(
+            (i for i, m in enumerate(mw) if m.name == WindowsFilePathMiddleware.name),
+            len(mw),
+        )
+        mw.insert(at, ToolCallApprovalMiddleware(interrupt_on=interrupt_on))
+        return mw
 
     def armed(spec: dict) -> dict:
         if "graph_id" in spec or "runnable" in spec:
             return spec
         return {
             **spec,
-            "middleware": [
-                *spec.get("middleware", ()),
-                ToolCallApprovalMiddleware(interrupt_on=interrupt_on),
-            ],
+            "middleware": with_approval(spec.get("middleware", ())),
         }
 
     return {
         **kwargs,
         "subagents": [armed(spec) for spec in kwargs.get("subagents", ())],
-        "middleware": [
-            *kwargs.get("middleware", ()),
-            ToolCallApprovalMiddleware(interrupt_on=interrupt_on),
-        ],
+        "middleware": with_approval(kwargs.get("middleware", ())),
     }
 
 

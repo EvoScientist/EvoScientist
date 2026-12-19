@@ -455,6 +455,24 @@ def _fresh_env_origins(monkeypatch):
     from EvoScientist.config import settings
 
     monkeypatch.setattr(settings, "_ENV_ORIGINS", {})
+    monkeypatch.setattr(settings, "_USER_ENV", {})
+
+
+def _drop_active_config() -> None:
+    evosci = sys.modules.get("EvoScientist.EvoScientist")
+    if evosci is not None:
+        evosci._config = None
+
+
+@pytest.fixture(autouse=True)
+def _fresh_active_config():
+    """``current_config`` caches the config it reads as the process's active
+    one, which a later test's model would otherwise be built from. It is
+    dropped before and after each test; until a test imports the module there
+    is nothing cached."""
+    _drop_active_config()
+    yield
+    _drop_active_config()
 
 
 @pytest.fixture(autouse=True)

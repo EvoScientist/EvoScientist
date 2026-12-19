@@ -52,6 +52,11 @@ class TestConfigValueOrigin:
         assert config_value_origin("langgraph_dev_port", 7000) == "file"
         assert config_value_origin("langgraph_dev_port", "7000") == "file"
 
+    def test_file_spelled_as_loading_normalizes_it(self, config_file):
+        config_file.write_text("anthropic_auth_mode: OAuth\n", encoding="utf-8")
+        assert config_value_origin("anthropic_auth_mode", "oauth") == "file"
+        assert config_value_origin("anthropic_auth_mode", "api_key") == "cli"
+
     def test_flag_over_the_file(self, config_file):
         config_file.write_text("langgraph_dev_port: 7000\n", encoding="utf-8")
         assert config_value_origin("langgraph_dev_port", 9000) == "cli"
