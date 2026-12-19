@@ -10,16 +10,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 from EvoScientist.backends import (
-    PAUSE_CLOSE_WAIT_SECONDS,
-    REJECT_WAIT_GAVE_UP_NOTICE,
+    QUEUED_CLOSE_NOTICE,
     REJECT_WAIT_NOTICE,
-    REJECT_WAIT_NOTICE_NO_STOP,
-    REJECT_WAIT_SECONDS,
+    REJECT_WAIT_NOTICE_GRACE_SECONDS,
 )
-from EvoScientist.channels.consumer import BUSY_THREAD_WAIT_NOTICE
+from EvoScientist.channels.consumer import RESUME_WAIT_NOTICE
 from EvoScientist.channels.hitl_budget import HITL_BUDGET_STOP_NOTICE
 from EvoScientist.channels.interaction import REJECTED_FEEDBACK, ApprovalOutcome
 from EvoScientist.paths import Workspace
@@ -39,20 +37,23 @@ BEFORE_TOOLS = ("HumanInTheLoopMiddleware.after_model",)
 REJECTED = ("asked", "rejected", True)
 UNANSWERED = ("asked", "unanswered", True)
 ROUND_LIMIT = ("asked", "round_limit", True)
+WITHDRAWN = ("asked", "stopped", True)
 
 
 _REQUESTS = {"action_requests": [{"name": "execute", "args": {"command": "ls"}}]}
 
 
-def _parked_agent(**kwargs) -> FakeCheckpointAgent:
+def _parked_agent(
+    *, name: str = "execute", next: tuple = BEFORE_TOOLS, **kwargs
+) -> FakeCheckpointAgent:
     call = {
-        "name": "execute",
+        "name": name,
         "args": {"command": "echo 1"},
         "id": "call-1",
         "type": "tool_call",
     }
     return FakeCheckpointAgent(
-        next=BEFORE_TOOLS,
+        next=next,
         values={"messages": [AIMessage(content="", tool_calls=[call])]},
         **kwargs,
     )
@@ -72,6 +73,62 @@ def _one_approval_then_done():
         yield {"type": "done", "content": "must not run"}
 
     return _fake_stream
+
+
+def _with_detached_writer(*, success: bool | None) -> FakeCheckpointAgent:
+    """Parked at an approval beside a ``task`` whose sub-agent goes on; its
+    stored result (*success*), if any, is in the thread."""
+    calls = [
+        {"name": "execute", "args": {"command": "echo 1"}, "id": "call-1"},
+        {
+            "name": "task",
+            "args": {"subagent_type": "writer", "description": "work"},
+            "id": "call-2",
+        },
+    ]
+    messages: list = [AIMessage(content="", tool_calls=calls)]
+    if success is not None:
+        messages.append(
+            ToolMessage(
+                content="writer done",
+                name="task",
+                tool_call_id="call-2",
+                status="success" if success else "error",
+            )
+        )
+    return FakeCheckpointAgent(next=("tools",), values={"messages": messages})
+
+
+def _approval_beside_a_detached_writer():
+    async def _fake_stream(_request):
+        yield {"type": "text", "content": "partial"}
+        yield {
+            "type": "tool_call",
+            "name": "task",
+            "args": {"subagent_type": "writer", "description": "work"},
+            "id": "call-2",
+        }
+        yield {
+            "type": "subagent_start",
+            "name": "writer",
+            "description": "work",
+            "instance_id": "tools:task-2",
+            "tool_call_id": "call-2",
+        }
+        yield {
+            "type": "subagent_end",
+            "name": "writer",
+            "instance_id": "tools:task-2",
+            "tool_call_id": "call-2",
+            "detached": True,
+        }
+        yield interrupt_event(1)
+
+    return _fake_stream
+
+
+def _writer_line(printed: list[str]) -> list[str]:
+    return [line for line in printed if "Cooking with writer" in line]
 
 
 def _written(agent: FakeCheckpointAgent) -> list[str]:
@@ -116,39 +173,46 @@ class TestRichLoopClosesAtADecline:
         )
         return lines
 
-    @pytest.mark.parametrize(
-        ("busy", "idle", "wait_notices", "gave_up_notices", "closes"),
-        [
-            pytest.param(False, True, 0, 0, True, id="idle"),
-            pytest.param(True, True, 1, 0, True, id="busy-then-idle"),
-            pytest.param(False, False, 1, 1, False, id="gives-up"),
-        ],
-    )
-    def test_a_reject_at_the_prompt_waits_for_a_busy_thread(
-        self, printed, busy, idle, wait_notices, gave_up_notices, closes
-    ):
+    @pytest.mark.parametrize("busy", [False, True], ids=["idle", "busy"])
+    def test_a_reject_at_the_prompt_waits_for_its_queued_close(self, printed, busy):
         agent = _parked_agent()
         gateway = FakeGraphGateway(stream=_one_approval_then_done(), checkpoint=agent)
-        gateway.busy_until_waited = busy
-        gateway.idle = idle
+        gateway.idle = not busy
         result = self._run(gateway, hitl_prompt_fn=lambda _requests: None)
         assert result == "partial"
         assert len(gateway.requests) == 1
-        assert gateway.idle_waits[-1][1] == REJECT_WAIT_SECONDS
-        assert sum(REJECT_WAIT_NOTICE in line for line in printed) == wait_notices
-        assert (
-            sum(REJECT_WAIT_GAVE_UP_NOTICE in line for line in printed)
-            == gave_up_notices
-        )
+        assert gateway.queued_closes == [("t1", "rejected", None)]
+        assert gateway.joined_runs == ["close-1"]
+        # The server holds the close behind the paused run: no poll past
+        # the notice's grace.
+        assert [timeout for _tid, timeout in gateway.idle_waits] == [
+            REJECT_WAIT_NOTICE_GRACE_SECONDS
+        ]
+        assert sum(REJECT_WAIT_NOTICE in line for line in printed) == busy
         assert gateway.cancelled == []
-        if closes:
-            assert _closed(agent) == [REJECTED]
-            assert agent.next == ()
-        else:
-            assert _written(agent) == []
+        assert _closed(agent) == [REJECTED]
+        assert agent.next == ()
 
-    def test_a_reject_on_the_channel_of_a_busy_thread_tells_the_chat_at_once(
-        self, monkeypatch
+    @pytest.mark.parametrize(
+        ("success", "shown"),
+        [(True, "\u2713 Cooking with writer"), (False, "(did not finish)")],
+        ids=["succeeded", "failed"],
+    )
+    def test_a_sub_agent_left_running_shows_its_result_after_the_close(
+        self, printed, success, shown
+    ):
+        gateway = FakeGraphGateway(
+            stream=_approval_beside_a_detached_writer(),
+            checkpoint=_with_detached_writer(success=success),
+        )
+        self._run(gateway, hitl_prompt_fn=lambda _requests: None)
+        assert gateway.joined_runs == ["close-1"]
+        (line,) = _writer_line(printed)
+        assert shown in line
+
+    @pytest.mark.parametrize("busy", [False, True], ids=["idle", "busy"])
+    def test_a_reject_on_the_channel_leaves_the_close_to_the_server(
+        self, monkeypatch, busy
     ):
         published: list[tuple[str, str]] = []
         monkeypatch.setattr(
@@ -157,54 +221,134 @@ class TestRichLoopClosesAtADecline:
         )
         agent = _parked_agent()
         gateway = FakeGraphGateway(stream=_one_approval_then_done(), checkpoint=agent)
-        gateway.busy_until_waited = True
+        gateway.idle = not busy
         result = self._run(
             gateway,
             hitl_outcome_fn=lambda _reqs, _exhausted: ApprovalOutcome(
                 prompted=True, rejected=True
             ),
         )
-        # The loop serves every chat one message at a time: no hour-long wait.
-        assert gateway.idle_waits[-1][1] == PAUSE_CLOSE_WAIT_SECONDS
-        # The chat's /stop reaches this wait (the bridge's stop fast path).
-        assert published == [("t1", REJECT_WAIT_NOTICE)]
+        # The loop serves every chat one message at a time: the turn ends at once.
+        assert gateway.queued_closes == [("t1", "rejected", None)]
+        assert gateway.joined_runs == []
+        # The chat hears why its next message waits, only while tasks still run.
+        assert published == [("t1", QUEUED_CLOSE_NOTICE)] * busy
         assert result == "partial"
         assert _closed(agent) == [REJECTED]
 
-    def test_ctrl_c_at_the_terminal_prompt_stops_the_turn(self, monkeypatch):
+    def test_a_single_shot_reject_waits_for_its_queued_close(self, printed):
+        """A script running ``EvoSci -p ... && next`` gets a settled thread."""
+        gateway = FakeGraphGateway(
+            stream=_approval_beside_a_detached_writer(),
+            checkpoint=_with_detached_writer(success=True),
+        )
+        display_mod._run_streaming(
+            agent=MagicMock(),
+            message="hello",
+            thread_id="t1",
+            show_thinking=False,
+            interactive=False,
+            gateway=gateway,
+            _state=display_mod.StreamState(),
+            hitl_prompt_fn=lambda _requests: None,
+        )
+        assert gateway.queued_closes == [("t1", "rejected", None)]
+        assert gateway.joined_runs == ["close-1"]
+        (line,) = _writer_line(printed)
+        assert "\u2713 Cooking with writer" in line
+
+    @pytest.mark.parametrize("channel", [False, True], ids=["terminal", "channel"])
+    def test_a_close_leaves_a_pause_the_thread_moved_on_to(self, channel):
+        """Another client answered first and the run paused anew."""
+
+        async def _stream(_request):
+            yield {**interrupt_event(1), "interrupt_id": "a" * 32}
+
+        agent = _parked_agent()
+        agent.interrupts = (SimpleNamespace(id="b" * 32),)
+        gateway = FakeGraphGateway(stream=_stream, checkpoint=agent)
+        if channel:
+            self._run(
+                gateway,
+                hitl_outcome_fn=lambda _reqs, _exhausted: ApprovalOutcome(
+                    prompted=True, rejected=True
+                ),
+            )
+        else:
+            self._run(gateway, hitl_prompt_fn=lambda _requests: None)
+        assert [ids for _tid, _r, ids in gateway.queued_closes] == [["a" * 32]]
+        assert _written(agent) == []
+
+    @pytest.mark.parametrize(
+        ("prompt", "pause", "parked", "closed"),
+        [
+            ("select", interrupt_event(1), {}, REJECTED),
+            (
+                "text",
+                {
+                    "type": "ask_user",
+                    "interrupt_id": "q-1",
+                    "questions": [{"question": "?"}],
+                },
+                {"name": "ask_user", "next": ("tools",)},
+                ("did not finish", "stopped", False),
+            ),
+        ],
+        ids=["approval", "question"],
+    )
+    def test_ctrl_c_at_the_terminal_prompt_stops_the_turn(
+        self, monkeypatch, prompt, pause, parked, closed
+    ):
         """questionary turns Ctrl+C into ``None``: a stop, not a decline."""
-        import EvoScientist.channels.interaction as interaction_mod
 
         class _CtrlC:
             async def ask_async(self):
                 return None
 
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
-        monkeypatch.setattr("questionary.select", lambda *_a, **_k: _CtrlC())
-        agent = _parked_agent()
-        gateway = FakeGraphGateway(stream=_one_approval_then_done(), checkpoint=agent)
+        async def _stream(_request):
+            yield {"type": "text", "content": "partial"}
+            yield pause
+
+        no_config_rule(monkeypatch)
+        monkeypatch.setattr(f"questionary.{prompt}", lambda *_a, **_k: _CtrlC())
+        agent = _parked_agent(**parked)
+        gateway = FakeGraphGateway(stream=_stream, checkpoint=agent)
         with AsyncRuntime() as runtime:
             result = self._run(gateway, runtime=runtime)
         assert result == "partial\n[Stopped.]"
+        assert len(gateway.requests) == 1
+        assert _closed(agent) == [closed]
         # Not the decline's wait: a stop's close does not wait.
         assert [timeout for _tid, timeout in gateway.idle_waits] == [0]
 
-    def test_a_stop_during_the_reject_wait_cancels_the_runs(self):
+    @pytest.mark.parametrize(
+        ("closed", "stops_the_thread"),
+        [
+            pytest.param(False, True, id="close-pending"),
+            # The thread may already run another client's turn.
+            pytest.param(True, False, id="reading-results"),
+        ],
+    )
+    def test_a_stop_during_the_reject_wait_cancels_the_runs_only_before_the_close(
+        self, printed, closed, stops_the_thread
+    ):
         cancel_scope = "scope:reject-wait"
         waiting = threading.Event()
-        agent = _parked_agent()
 
-        class _BusyUntilStopped(FakeGraphGateway):
-            async def wait_until_idle(self, target, thread_id, *, timeout):
-                self.idle_waits.append((thread_id, timeout))
-                if timeout:
+        class _Held(FakeGraphGateway):
+            async def join_run(self, target, thread_id, run_id):
+                if not closed:
                     waiting.set()
-                    await asyncio.Event().wait()
-                return False
+                return await super().join_run(target, thread_id, run_id)
 
-        gateway = _BusyUntilStopped(stream=_one_approval_then_done(), checkpoint=agent)
+            async def get_state_values(self, target, thread_id):
+                waiting.set()
+                await asyncio.Event().wait()
+
+        agent = _with_detached_writer(success=None)
+        gateway = _Held(stream=_approval_beside_a_detached_writer(), checkpoint=agent)
+        if not closed:
+            gateway.hold_close = asyncio.Event()
         with ThreadPoolExecutor(max_workers=1) as executor, AsyncRuntime() as runtime:
             worker = executor.submit(
                 self._run,
@@ -212,6 +356,41 @@ class TestRichLoopClosesAtADecline:
                 runtime=runtime,
                 cancel_scope=cancel_scope,
                 hitl_prompt_fn=lambda _requests: None,
+            )
+            assert waiting.wait(2)
+            display_mod.request_stream_cancel(cancel_scope)
+            assert worker.result(timeout=2) == "partial\n[Stopped.]"
+        display_mod.discard_stream_cancel(cancel_scope)
+        assert gateway.cancelled == ["t1"] * stops_the_thread
+        assert gateway.joined_runs == ["close-1"]
+        if stops_the_thread:
+            # The stop cut the sub-agent left running: it no longer reads as
+            # going on.
+            (line,) = _writer_line(printed)
+            assert "(did not finish)" in line
+        else:
+            assert _writer_line(printed) == []
+
+    def test_a_stop_while_a_channel_turn_waits_for_its_close_cancels_the_runs(self):
+        cancel_scope = "scope:channel-close"
+        waiting = threading.Event()
+
+        class _Held(FakeGraphGateway):
+            async def wait_until_idle(self, target, thread_id, *, timeout):
+                waiting.set()
+                await asyncio.Event().wait()
+
+        gateway = _Held(stream=_one_approval_then_done(), checkpoint=_parked_agent())
+        gateway.hold_close = asyncio.Event()
+        with ThreadPoolExecutor(max_workers=1) as executor, AsyncRuntime() as runtime:
+            worker = executor.submit(
+                self._run,
+                gateway,
+                runtime=runtime,
+                cancel_scope=cancel_scope,
+                hitl_outcome_fn=lambda _reqs, _exhausted: ApprovalOutcome(
+                    prompted=True, rejected=True
+                ),
             )
             assert waiting.wait(2)
             display_mod.request_stream_cancel(cancel_scope)
@@ -244,10 +423,8 @@ class TestRichLoopClosesAtADecline:
         )
         assert result == "partial"
         assert len(gateway.requests) == 1
+        assert gateway.queued_closes == [("t1", "unanswered", None)]
         assert _closed(agent) == [UNANSWERED]
-        assert [timeout for _tid, timeout in gateway.idle_waits] == [
-            PAUSE_CLOSE_WAIT_SECONDS
-        ]
 
     def _stopped_run(self, agent, stream=None, *, idle=True, **kwargs):
         """A turn on its own cancel scope; the callbacks may request the stop."""
@@ -392,20 +569,71 @@ class TestRichLoopClosesAtADecline:
         assert _closed(agent) == [ROUND_LIMIT]
         assert agent.next == ()
 
-    def test_a_stop_at_an_open_question_closes_nothing(self):
-        """Only an approval is refused by a stop; a question keeps its pause."""
-        question = {"name": "ask_user", "args": {}, "id": "q-1", "type": "tool_call"}
+    @pytest.mark.parametrize("idle", [True, False], ids=["idle", "busy"])
+    @pytest.mark.parametrize(
+        ("stop", "approval_open"),
+        [
+            ("streaming", False),
+            ("with the answer", False),
+            ("cutting the prompt", False),
+            ("streaming", True),
+        ],
+        ids=[
+            "streaming",
+            "with-the-answer",
+            "cutting-the-prompt",
+            "beside-an-approval",
+        ],
+    )
+    def test_a_stop_at_an_open_question_withdraws_it(
+        self, monkeypatch, idle, stop, approval_open
+    ):
+        """The next message must not find the question open: an idle thread is
+        closed as stopped, a busy one has its runs cancelled. An approval not
+        yet shown is withdrawn with it, not refused."""
+        calls = [
+            {"name": "execute", "args": {}, "id": "call-1", "type": "tool_call"},
+            {"name": "ask_user", "args": {}, "id": "q-1", "type": "tool_call"},
+        ][0 if approval_open else 1 :]
         agent = FakeCheckpointAgent(
             next=("tools",),
-            values={"messages": [AIMessage(content="", tool_calls=[question])]},
+            values={"messages": [AIMessage(content="", tool_calls=calls)]},
         )
 
         async def _stream(_request):
+            if approval_open:
+                yield interrupt_event(1)
             yield {"type": "ask_user", "interrupt_id": "q-1", "questions": ["?"]}
-            display_mod.request_stream_cancel("scope-stop")
+            if stop == "streaming":
+                display_mod.request_stream_cancel("scope-stop")
 
-        self._stopped_run(agent, _stream)
-        assert agent.updates == []
+        def _stop_then_answer(_pending):
+            display_mod.request_stream_cancel("scope-stop")
+            return {"answers": ["yes"], "status": "answered"}
+
+        def _cut(*_args, **_kwargs):
+            display_mod.request_stream_cancel("scope-stop")
+            raise display_mod._StreamPromptCancelled
+
+        kwargs = {}
+        if stop == "cutting the prompt":
+            monkeypatch.setattr(display_mod, "_resolve_ask_user_prompt", _cut)
+        else:
+            kwargs["ask_user_prompt_fn"] = _stop_then_answer
+        gateway = self._stopped_run(agent, _stream, idle=idle, **kwargs)
+        assert len(gateway.requests) == 1
+        if idle:
+            assert [
+                message.tool_call_id
+                for values, _node in agent.updates
+                if isinstance(values, dict)
+                for message in values["messages"]
+            ] == [call["id"] for call in calls]
+            assert {reason for _what, reason, _ban in _closed(agent)} == {"stopped"}
+            assert gateway.cancelled == []
+        else:
+            assert _written(agent) == []
+            assert gateway.cancelled == ["t1"]
 
     def test_a_close_that_fails_ends_the_turn_with_one_short_log_line(self, caplog):
         agent = _parked_agent(
@@ -487,7 +715,7 @@ class TestConsumerClosesAtADecline:
     """The standalone consumer: reject, timeout, stop and an unrecognized reply."""
 
     @staticmethod
-    def _consumer(stream, media_dir, agent):
+    def _consumer(stream, media_dir, agent, *, inference_timeout=5.0):
         from EvoScientist.channels.bus.message_bus import MessageBus
         from EvoScientist.channels.channel_manager import ChannelManager
         from EvoScientist.channels.consumer import InboundConsumer
@@ -506,7 +734,7 @@ class TestConsumerClosesAtADecline:
             graph_gateway=gateway,
             max_concurrent=2,
             max_pending=10,
-            inference_timeout=5.0,
+            inference_timeout=inference_timeout,
             drain_timeout=10.0,
         )
         return consumer, bus, gateway
@@ -559,119 +787,41 @@ class TestConsumerClosesAtADecline:
             sent.append((await bus.consume_outbound()).content)
         return sent, gateway
 
-    @pytest.mark.parametrize(
-        ("busy", "idle", "notices", "closes"),
-        [
-            pytest.param(False, True, [], True, id="idle"),
-            # A /stop cannot reach the wait here, so the notice offers none.
-            pytest.param(
-                True, True, [REJECT_WAIT_NOTICE_NO_STOP], True, id="busy-then-idle"
-            ),
-            pytest.param(
-                False,
-                False,
-                [REJECT_WAIT_NOTICE_NO_STOP, REJECT_WAIT_GAVE_UP_NOTICE],
-                False,
-                id="gives-up",
-            ),
-        ],
-    )
-    async def test_a_reject_reply_waits_for_a_busy_thread(
-        self, tmp_path, busy, idle, notices, closes
-    ):
+    @pytest.mark.parametrize("busy", [False, True], ids=["idle", "busy"])
+    async def test_a_reject_reply_leaves_the_close_to_the_server(self, tmp_path, busy):
+        """The turn ends at once: the server closes once the other tasks of the
+        step finish, and the thread's next message waits while it is busy."""
         agent = _parked_agent()
-        sent, gateway = await self._decline(tmp_path, agent, "2", busy=busy, idle=idle)
-        assert sent[-1 - len(notices) :] == [REJECTED_FEEDBACK, *notices]
+        sent, gateway = await self._decline(tmp_path, agent, "2", idle=not busy)
+        # The chat hears why its next message waits, only while tasks still run.
+        assert sent[-1 - busy :] == [REJECTED_FEEDBACK, QUEUED_CLOSE_NOTICE][: 1 + busy]
         assert len(gateway.requests) == 1
-        assert gateway.idle_waits[-1][1] == REJECT_WAIT_SECONDS
-        if closes:
-            assert _closed(agent) == [REJECTED]
-            assert agent.next == ()
-        else:
-            assert _written(agent) == []
+        assert len(gateway.queued_closes) == 1
+        assert gateway.queued_closes[0][1] == "rejected"
+        assert gateway.joined_runs == []
+        assert _closed(agent) == [REJECTED]
 
     @pytest.mark.parametrize(
-        ("declined", "parked_at", "closes"),
+        ("declined", "guarded"),
         [
-            pytest.param("a" * 32, SimpleNamespace(id="a" * 32), True, id="same"),
-            # The sender's other chat closed it and its run parked anew.
-            pytest.param("a" * 32, SimpleNamespace(id="b" * 32), False, id="moved-on"),
-            # The server gateway's snapshot keeps the SDK's dicts.
-            pytest.param("a" * 32, {"id": "b" * 32}, False, id="moved-on-server"),
+            pytest.param("a" * 32, ["a" * 32], id="interrupt-id"),
             # No LangGraph id to match: no guard.
-            pytest.param("default", SimpleNamespace(id="b" * 32), True, id="pseudo-id"),
+            pytest.param("default", None, id="pseudo-id"),
         ],
     )
-    async def test_a_declined_close_closes_only_the_declined_pause(
-        self, tmp_path, declined, parked_at, closes
+    async def test_a_declined_close_names_only_the_declined_pause(
+        self, tmp_path, declined, guarded
     ):
+        """The sender's other chat shares the thread and may have moved it on:
+        the server leaves a pause the close does not name."""
+
         async def _stream(_request):
             yield {**interrupt_event(1), "interrupt_id": declined}
 
-        agent = _parked_agent()
-        agent.interrupts = (parked_at,)
-        await self._decline(tmp_path, agent, "2", stream=_stream)
-        if closes:
-            assert _closed(agent) == [REJECTED]
-        else:
-            assert _written(agent) == []
-            assert agent.next == BEFORE_TOOLS
-
-    async def test_the_next_message_waits_for_a_declined_close(
-        self, tmp_path, monkeypatch
-    ):
-        """The close runs after its turn; the thread's next turn starts after it."""
-        import asyncio
-
-        monkeypatch.setattr(
-            "EvoScientist.channels.consumer._CLOSE_SETTLE_SECONDS", 0.01
+        _sent, gateway = await self._decline(
+            tmp_path, _parked_agent(), "2", stream=_stream
         )
-        agent = _parked_agent()
-        release = asyncio.Event()
-        order: list[str] = []
-        calls = 0
-
-        async def _stream(_request):
-            nonlocal calls
-            calls += 1
-            order.append(f"run {calls}")
-            if calls == 1:
-                yield interrupt_event(1)
-                return
-            yield {"type": "text", "content": "next"}
-            yield {"type": "done", "content": "next"}
-
-        consumer, bus, gateway = self._consumer(_stream, tmp_path, agent)
-
-        async def _held_wait(target, thread_id, *, timeout):
-            gateway.idle_waits.append((thread_id, timeout))
-            if not timeout:
-                return False
-            await release.wait()
-            order.append("closed")
-            return True
-
-        gateway.wait_until_idle = _held_wait
-        await self._send(bus)
-        task = asyncio.create_task(consumer.run())
-        sent = [(await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)).content]
-        await self._send(bus, content="2")
-        async with asyncio.timeout(10.0):
-            while REJECT_WAIT_NOTICE_NO_STOP not in sent:
-                sent.append((await bus.consume_outbound()).content)
-        # The declining turn has ended: its chat takes a new message.
-        await self._send(bus, content="next one")
-        async with asyncio.timeout(10.0):
-            while BUSY_THREAD_WAIT_NOTICE not in sent:
-                sent.append((await bus.consume_outbound()).content)
-        assert order == ["run 1"]
-        release.set()
-        async with asyncio.timeout(10.0):
-            while "next" not in sent:
-                sent.append((await bus.consume_outbound()).content)
-        await self._stop(consumer, task)
-        assert order == ["run 1", "closed", "run 2"]
-        assert _closed(agent) == [REJECTED]
+        assert [ids for _tid, _reason, ids in gateway.queued_closes] == [guarded]
 
     async def test_the_round_limit_exit_records_the_limit(self, tmp_path, monkeypatch):
         import asyncio
@@ -709,10 +859,10 @@ class TestConsumerClosesAtADecline:
     @pytest.mark.parametrize("busy", [False, True], ids=["idle", "busy"])
     async def test_a_stop_reply_cancels_only_a_busy_thread(self, tmp_path, busy):
         agent = _parked_agent()
-        sent, gateway = await self._decline(tmp_path, agent, "/stop", busy=busy)
+        _sent, gateway = await self._decline(tmp_path, agent, "/stop", busy=busy)
         assert len(gateway.requests) == 1
         # A stop is not a decline: it does not wait for the other tasks.
-        assert REJECT_WAIT_NOTICE_NO_STOP not in sent
+        assert gateway.queued_closes == []
         assert [timeout for _tid, timeout in gateway.idle_waits] == [0]
         if busy:
             assert _written(agent) == []
@@ -743,56 +893,80 @@ class TestConsumerClosesAtADecline:
         assert closed_at_call == [False, True]
         assert _closed(agent) == [REJECTED]
 
-    async def test_a_refeed_on_an_idle_thread_gets_no_busy_notice(self, tmp_path):
-        """The refeed turn finds the declined close still on its first read: it
-        waits for the close, sends no busy notice, then runs."""
+    @pytest.mark.parametrize(
+        ("pause", "busy", "then"),
+        [
+            ("approval", False, None),
+            ("approval", True, None),
+            ("approval", True, "stalls"),
+            ("approval", True, "idle"),
+            ("question", True, None),
+            ("cancelled question", True, None),
+        ],
+        ids=[
+            "idle",
+            "busy",
+            "busy, then stalls after its first event",
+            "busy, then idle at the next answer",
+            "busy at a question's answer",
+            "busy at a cancelled question",
+        ],
+    )
+    async def test_an_answer_queued_behind_the_steps_other_tasks_is_not_timed_out(
+        self, tmp_path, pause, busy, then
+    ):
+        """An answer sent while the step's other tasks run gets no event until
+        they end: its first event is given longer than the idle timeout, and a
+        person who answered is told once. A session grant's answer and a
+        cancelled question get no notice, and an answer sent to an idle thread
+        keeps the idle timeout."""
         agent = _parked_agent()
-        read_started = asyncio.Event()
-        release = asyncio.Event()
-        refeed_waiting = asyncio.Event()
-        closed_at_call: list[bool] = []
+        idle_timeout = 0.1
+        # An approval's reply grants the session, so the run's second approval
+        # is answered without a prompt; a question's answer ends the run.
+        last_call = 3 if pause == "approval" else 2
 
         async def _fake_stream(_request):
-            closed_at_call.append(bool(_written(agent)))
-            if len(closed_at_call) == 1:
-                yield interrupt_event(1)
+            call = len(gateway.requests)
+            if call > 1:
+                if then == "idle":
+                    gateway.busy_until_waited = False
+                # The resume's run starts after the idle timeout has passed.
+                await asyncio.sleep(idle_timeout * 3)
+            if call < last_call:
+                if pause != "approval":
+                    yield {
+                        "type": "ask_user",
+                        "interrupt_id": "q-1",
+                        "questions": [{"question": "?"}],
+                    }
+                else:
+                    yield interrupt_event(call)
                 return
             yield {"type": "text", "content": "finished"}
+            if then == "stalls":
+                await asyncio.sleep(idle_timeout * 3)
             yield {"type": "done", "content": "finished"}
 
-        consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
-
-        async def _reading(target, thread_id, *, timeout):
-            if not read_started.is_set():
-                read_started.set()
-                await release.wait()
-            return True
-
-        gateway.wait_until_idle = _reading
-        wait_for_close = consumer._wait_for_close
-
-        async def _watched(msg, thread_id):
-            if read_started.is_set():
-                # Runs once the refeed turn has gone as far as it can.
-                asyncio.get_running_loop().call_soon(refeed_waiting.set)
-            return await wait_for_close(msg, thread_id)
-
-        consumer._wait_for_close = _watched
+        consumer, bus, gateway = self._consumer(
+            _fake_stream, tmp_path, agent, inference_timeout=idle_timeout
+        )
+        gateway.busy_until_waited = busy
         await self._send(bus)
         task = asyncio.create_task(consumer.run())
         sent = [(await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)).content]
-        await self._send(bus, content="do something else instead")
+        cancelled = pause == "cancelled question"
+        await self._send(bus, content="cancel" if cancelled else "auto")
+        delivered = busy and then is None
+        last = "finished" if delivered else "Sorry, the response timed out"
         async with asyncio.timeout(10.0):
-            await refeed_waiting.wait()
-        assert closed_at_call == [False]
-        release.set()
-        async with asyncio.timeout(10.0):
-            while "finished" not in sent:
+            while not sent[-1].startswith(last):
                 sent.append((await bus.consume_outbound()).content)
         await self._stop(consumer, task)
-        assert BUSY_THREAD_WAIT_NOTICE not in sent
-        assert closed_at_call == [False, True]
-        assert _closed(agent) == [REJECTED]
+
+        told = busy and not cancelled
+        assert sent.count(RESUME_WAIT_NOTICE) == (1 if told else 0)
+        assert len(gateway.requests) == (last_call if busy else 2)
 
     async def test_an_unrecognized_reply_resumes_the_approved_sibling_first(
         self, tmp_path
@@ -804,6 +978,7 @@ class TestConsumerClosesAtADecline:
         import asyncio
 
         agent = _parked_agent()
+        agent.interrupts = (SimpleNamespace(id="1" * 32), SimpleNamespace(id="2" * 32))
         first = {**interrupt_event(1), "interrupt_id": "1" * 32}
         second = {**interrupt_event(2), "interrupt_id": "2" * 32}
         closed_at_call: list[bool] = []
@@ -851,6 +1026,7 @@ class TestConsumerClosesAtADecline:
         import asyncio
 
         agent = _parked_agent()
+        agent.interrupts = (SimpleNamespace(id="1" * 32), SimpleNamespace(id="2" * 32))
         first = {**interrupt_event(1), "interrupt_id": "1" * 32}
         second = {**interrupt_event(2), "interrupt_id": "2" * 32}
         calls = 0
@@ -939,6 +1115,7 @@ class TestConsumerClosesAtADecline:
         """#629: of two pauses the first is rejected; the second is not asked
         and nothing is resumed."""
         agent = _parked_agent()
+        agent.interrupts = (SimpleNamespace(id="1" * 32), SimpleNamespace(id="2" * 32))
 
         async def _fake_stream(_request):
             yield {**interrupt_event(1), "interrupt_id": "1" * 32}
@@ -1043,20 +1220,21 @@ class TestConsumerClosesAtADecline:
         assert _closed(agent) == [ROUND_LIMIT]
 
     @pytest.mark.parametrize(
-        ("second", "reply", "resumed"),
+        ("second", "reply", "closed"),
         [
-            ("approval", "/stop", False),
-            ("question", "/stop", False),
-            ("question", "cancel", True),
+            ("approval", "/stop", REJECTED),
+            ("question", "/stop", WITHDRAWN),
+            ("question", "cancel", None),
         ],
         ids=["stop-at-approval", "stop-at-question", "cancel-at-question"],
     )
     async def test_a_stop_reply_resumes_no_answer_it_holds(
-        self, tmp_path, second, reply, resumed
+        self, tmp_path, second, reply, closed
     ):
         """#629: of two pauses the first is approved and the second answered.
-        A /stop resumes nothing, the approved one included; ``cancel`` is an
-        answer to a question and goes out with the approval in one resume."""
+        A /stop resumes nothing, the approved one included: at an approval it
+        refuses, at a question it withdraws. ``cancel`` is an answer to a
+        question and goes out with the approval in one resume."""
         import asyncio
 
         agent = _parked_agent()
@@ -1092,11 +1270,13 @@ class TestConsumerClosesAtADecline:
                 asked += 1
                 await self._send(bus, content=next(replies))
         async with asyncio.timeout(10.0):
-            while not (len(gateway.requests) == 2 if resumed else _written(agent)):
+            while not (
+                len(gateway.requests) == 2 if closed is None else _written(agent)
+            ):
                 await asyncio.sleep(0.01)
         await self._stop(consumer, task)
 
-        if resumed:
+        if closed is None:
             assert gateway.requests[1].message.resume == {
                 "1" * 32: {"decisions": [{"type": "approve"}]},
                 "3" * 32: {"status": "cancelled"},
@@ -1104,7 +1284,8 @@ class TestConsumerClosesAtADecline:
             assert _closed(agent) == []
         else:
             assert len(gateway.requests) == 1
-            assert _closed(agent) == [REJECTED]
+            assert _closed(agent) == [closed]
+            assert [timeout for _tid, timeout in gateway.idle_waits] == [0]
 
     @pytest.mark.parametrize(
         ("granted", "carries"),

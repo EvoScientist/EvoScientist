@@ -6,7 +6,14 @@ import asyncio
 import itertools
 import logging
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Collection,
+    Iterator,
+    Mapping,
+)
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -14,6 +21,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from ..backends import ParkedCloseReason
     from ..middleware.events import SessionEvents
 
 from langchain_core.messages import BaseMessage, convert_to_messages, messages_from_dict
@@ -71,6 +79,10 @@ _CANCEL_SECONDS = 3.0
 _REPLAY_QUIET_SECONDS = 2.0
 _REPLAY_FIRST_EVENT_SECONDS = 5.0
 _REPLAY_MAX_SECONDS = 30.0
+# The replay ends with the newest run's root completed/failed/interrupted. A
+# paused run's root interrupted goes out at its first input.requested, so the
+# rest of that run follows it: the skip ends once none arrives for this long.
+_REPLAY_SETTLE_SECONDS = 0.5
 # A read-back of a finished run ends when no envelope arrives for this long.
 _READ_BACK_FIRST_EVENT_SECONDS = 5.0
 # The read-back's budget for a run started past the replay cap: its
@@ -456,13 +468,23 @@ class _ThreadEvents:
         else:
             self._queue.put_nowait(None)
 
-    async def skip_replay(self) -> int:
+    async def skip_replay(
+        self, newest_run: Callable[[], Awaitable[str | None]] | None = None
+    ) -> int:
         """Drop envelopes until none arrives for the quiet window; return the count.
 
         The quiet window only starts after the first envelope. A fresh SSE can
         take longer than the quiet window to deliver the first replayed event,
         and treating that setup delay as the end of the replay would start the
         run too early and lose its live envelopes.
+
+        *newest_run* gives the id of the thread's newest finished run. It is
+        asked once the first envelope arrived, so the server has taken the
+        replay's snapshot: a run that started later is not the replay's, and
+        its end never comes. Once that run's root end has been skipped, the
+        quiet window shrinks to ``_REPLAY_SETTLE_SECONDS``. While waiting for
+        that end, a quiet stretch inside an open replayed run does not end the
+        skip; if that wait reaches the cap, ``_ReplayCapError`` is raised.
 
         Timeouts are read from the module ``_REPLAY_*`` constants when the
         constructor left them unset, so tests can lower them for the suite.
@@ -482,30 +504,81 @@ class _ThreadEvents:
         )
         deadline = self._clock() + max_seconds
         skipped = 0
+        end_run_id: str | None = None
+        ended_run_ids: set[str] = set()
+        # The replayed run whose root running came but not yet its root end.
+        open_run_id: str | None = None
+        # Seconds of the next quiet window already spent with nothing queued.
+        quiet_spent = 0.0
         while (left := deadline - self._clock()) > 0:
             # Wait longer for the first event than for later quiet gaps: a
             # fresh SSE can take a moment to deliver the first replayed
             # envelope. After that, a short quiet stretch means the replay
             # is done.
-            timeout = (
-                min(first_event_seconds, left)
-                if skipped == 0
-                else min(quiet_seconds, left)
-            )
+            # With the newest run known, the replay can only end at a run
+            # boundary: the server sends a replayed run's root end after a
+            # state read, which can stall for seconds under load, so a quiet
+            # stretch inside a run waits for the cap.
+            inside_run = False
+            if skipped == 0:
+                gap = first_event_seconds
+            elif end_run_id in ended_run_ids:
+                gap = _REPLAY_SETTLE_SECONDS
+            elif end_run_id is not None and open_run_id is not None:
+                inside_run = True
+                gap = left
+            else:
+                gap = quiet_seconds
+            if not inside_run:
+                gap -= quiet_spent
+                if gap <= 0:
+                    return skipped
+            timeout = min(gap, left)
             try:
                 event = await self._wait_for(self._queue.get(), timeout)
             except TimeoutError:
-                # A wait shorter than the quiet window means the overall cap
-                # trimmed the timeout, so replay is still unfinished.
-                if skipped > 0 and timeout < quiet_seconds:
+                # After the first envelope, raise if the cap cut the gap
+                # short or ended the wait inside an open run.
+                if skipped > 0 and (timeout < gap or inside_run):
                     raise _ReplayCapError(
                         f"Thread history replay did not finish within {max_seconds:g}s"
                     ) from None
                 return skipped
+            quiet_spent = 0.0
             if event is None or isinstance(event, Exception):
                 self._queue.put_nowait(event)
                 return skipped
             skipped += 1
+            raw_event = _as_raw_map(event)
+            if (
+                raw_event is not None
+                and (run_id := _synth_event_run_id(raw_event)) is not None
+            ):
+                phase = _root_lifecycle_phase(raw_event)
+                if phase == "running":
+                    open_run_id = run_id
+                elif phase in _ROOT_END_PHASES:
+                    ended_run_ids.add(run_id)
+                    if open_run_id == run_id:
+                        open_run_id = None
+            if skipped == 1 and newest_run is not None:
+                # Bounded by the quiet window: a stalled lookup leaves no
+                # marker, and the replay goes on as without one. Envelopes
+                # keep queuing meanwhile; with none queued, the replay has
+                # been quiet for the whole lookup.
+                lookup_started = self._clock()
+                try:
+                    end_run_id = await self._wait_for(
+                        newest_run(), min(quiet_seconds, left)
+                    )
+                except TimeoutError:
+                    logger.warning(
+                        "Reading the newest run took over %gs; waiting for the "
+                        "history replay to go quiet instead",
+                        quiet_seconds,
+                    )
+                if self._queue.empty():
+                    quiet_spent = self._clock() - lookup_started
         # Hitting the cap means replay is still producing envelopes. Starting
         # the run now would miss its live events on this connection.
         raise _ReplayCapError(
@@ -847,7 +920,8 @@ class _ServerSubagentTracker:
 
     emitter: StreamEventEmitter
     registry: _SubagentRegistry
-    _active: dict[tuple[str, ...], str] = field(default_factory=dict)
+    # Open sub-agents: name and the ``task`` call that started them.
+    _active: dict[tuple[str, ...], tuple[str, str]] = field(default_factory=dict)
     # Paths whose child already ended. A late event for one of these must not
     # announce a second start with no matching end.
     _ended: set[tuple[str, ...]] = field(default_factory=set)
@@ -857,6 +931,8 @@ class _ServerSubagentTracker:
     # Paths of the sub-agents that raised a prompt, with their ancestors: at
     # a pause only these wait for the answer; the others run to their end.
     _asking: set[tuple[str, ...]] = field(default_factory=set)
+    # The ``task`` call that started each sub-agent this turn, open or ended.
+    _task_calls: dict[tuple[str, ...], str] = field(default_factory=dict)
 
     def process(self, event: Mapping[str, Any]) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
@@ -905,19 +981,35 @@ class _ServerSubagentTracker:
             return []
         return self.process(envelope)
 
-    def finish(self, *, paused: bool = False) -> list[dict[str, Any]]:
-        """End the sub-agents still open; at a pause those that asked end as paused."""
+    def finish(
+        self, *, paused: bool = False, prompted: bool = False
+    ) -> list[dict[str, Any]]:
+        """End the sub-agents still open. At a pause those that asked end as
+        paused; at a prompt the others go on in the run on the server, so they
+        end as detached (a cancel, a pause without one, ends them plainly)."""
         events: list[dict[str, Any]] = []
         for path in sorted(
             self._active.keys(), key=lambda item: len(item), reverse=True
         ):
-            events.extend(self._end(path, paused=paused and path in self._asking))
+            asked = path in self._asking
+            events.extend(
+                self._end(
+                    path,
+                    paused=paused and asked,
+                    detached=paused and prompted and not asked,
+                )
+            )
         self._active.clear()
         self._ended.clear()
+        self._task_calls.clear()
         self._task_descriptions.clear()
         self._asking.clear()
         self.registry.close()
         return events
+
+    def task_call(self, path: tuple[str, ...]) -> str:
+        """The ``task`` call that started the sub-agent at *path* this turn."""
+        return self._task_calls.get(path, "")
 
     def _remember_task_description(self, data: Mapping[str, Any]) -> None:
         if data.get("event") != "tool-started" or data.get("tool_name") != "task":
@@ -962,32 +1054,47 @@ class _ServerSubagentTracker:
         fallback_name, parsed_tool_call_id = self._parse_namespace_segment(path[-1])
         resolved = name or fallback_name
         instance_id = ":".join(path)
-        self._active[path] = resolved
+        call_id = tool_call_id or parsed_tool_call_id or ""
+        self._active[path] = (resolved, call_id)
+        self._task_calls[path] = call_id
         self.registry.register(path, resolved)
         return [
             self.emitter.subagent_start(
                 resolved,
                 self._task_descriptions.get(tool_call_id or "", ""),
                 instance_id=instance_id,
-                tool_call_id=tool_call_id or parsed_tool_call_id or "",
+                tool_call_id=call_id,
             ).data
         ]
 
     def _end(
-        self, path: tuple[str, ...], *, paused: bool = False
+        self, path: tuple[str, ...], *, paused: bool = False, detached: bool = False
     ) -> list[dict[str, Any]]:
-        name = self._active.get(path)
-        if name is None:
+        active = self._active.pop(path, None)
+        if active is None:
             return []
-        self._active.pop(path, None)
+        name, tool_call_id = active
         self._ended.add(path)
-        end = self.emitter.subagent_end(name, instance_id=":".join(path), paused=paused)
+        end = self.emitter.subagent_end(
+            name,
+            instance_id=":".join(path),
+            tool_call_id=tool_call_id,
+            paused=paused,
+            detached=detached,
+        )
         return [end.data]
 
     @staticmethod
     def _parse_namespace_segment(segment: str) -> tuple[str, str | None]:
         name, sep, task_id = segment.partition(":")
         return name, task_id if sep else None
+
+
+def _target_folders(target: GraphTarget | None) -> dict[str, Any]:
+    """The folders a run on *target* is for, as its ``configurable`` names them."""
+    if target is None:
+        return {}
+    return {"workspace_dir": target.workspace_dir, "run_dir": target.run_dir}
 
 
 @dataclass(slots=True)
@@ -1008,6 +1115,12 @@ class LangGraphServerGateway:
     is dispatched onto this sink during ``stream_events`` iteration.
     ``None`` (headless single-shot runs) drops those events.
     """
+    # By thread: the main agent's calls still running when a turn stopped at
+    # a pause. They end in that run after the turn stopped reading, and the
+    # run that resumes it does not stream them again.
+    _running_at_pause: dict[str, set[str]] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def _target_graph_id(self, target: GraphTarget | None = None) -> str:
         return target.graph_id if target is not None else self.graph_id
@@ -1149,11 +1262,7 @@ class LangGraphServerGateway:
             if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
             else None
         )
-        folders = (
-            {"workspace_dir": target.workspace_dir, "run_dir": target.run_dir}
-            if target is not None
-            else {}
-        )
+        folders = _target_folders(target)
         # The session grant never reaches the server. The server turns a new
         # message on a thread parked at an approval into a resume and keeps
         # this run's config, so a keyed run would execute a batch nobody
@@ -1380,6 +1489,29 @@ class LangGraphServerGateway:
         on_run_attempt()
         return await self._find_run_for_request(thread_id, request_id)
 
+    async def _newest_finished_run_id(self, thread_id: str) -> str | None:
+        """The id of the thread's newest run if its replay ends, else None.
+
+        The replay sends a run's end only for success, error and interrupted:
+        langgraph-api reports any other status, a timeout too, as running.
+        """
+        try:
+            runs = await self.thread_store.client.runs.list(
+                thread_id, limit=1, select=["run_id", "status"]
+            )
+        except Exception:
+            logger.warning(
+                "Could not read the newest run of thread %s; waiting for its "
+                "history replay to go quiet instead",
+                thread_id,
+                exc_info=True,
+            )
+            return None
+        if not runs or runs[0].get("status") not in ("success", "error", "interrupted"):
+            return None
+        run_id = runs[0].get("run_id")
+        return str(run_id) if run_id else None
+
     async def _thread_is_busy(self, thread_id: str) -> bool:
         """Whether a run is in flight on the thread; ``False`` when unknown."""
         try:
@@ -1423,7 +1555,6 @@ class LangGraphServerGateway:
                 ):
                     raise TimeoutError
         except TimeoutError:
-            # A run past the runtime's cancel window keeps going.
             logger.warning(
                 "Stopping thread %s took more than %g s; its runs may still be "
                 "going, and its pause, if any, is closed by the next message "
@@ -1439,6 +1570,46 @@ class LangGraphServerGateway:
         await close_parked_checkpoint(
             self, target, thread_id, reason="stopped", wait_seconds=0
         )
+
+    async def queue_close(
+        self,
+        target: GraphTarget,
+        thread_id: str,
+        *,
+        reason: ParkedCloseReason,
+        interrupt_ids: Collection[str] | None = None,
+    ) -> str | None:
+        from ..backends import CLOSE_PAUSE_KEY
+
+        # The folders let the served graph's folder check pass, as a turn's do.
+        run = await self.thread_store.client.runs.create(
+            thread_id,
+            self._target_assistant_id(target),
+            input=None,
+            config={
+                "configurable": {
+                    **{k: v for k, v in _target_folders(target).items() if v},
+                    # langgraph-api's private marker: the thread's interrupts
+                    # are refreshed after the run, even when it is stopped.
+                    "__event_streaming_v2": True,
+                    CLOSE_PAUSE_KEY: {
+                        "reason": reason,
+                        "interrupt_ids": (
+                            None if interrupt_ids is None else list(interrupt_ids)
+                        ),
+                    },
+                }
+            },
+            multitask_strategy="enqueue",
+            # Kept so a client replaying the thread's stream sees this run end.
+            stream_resumable=True,
+        )
+        return str(run["run_id"])
+
+    async def join_run(self, target: GraphTarget, thread_id: str, run_id: str) -> str:
+        client = self.thread_store.client
+        await client.runs.join(thread_id, run_id)
+        return str((await client.runs.get(thread_id, run_id))["status"])
 
     async def _find_run_for_request(
         self, thread_id: str, request_id: str
@@ -1547,8 +1718,18 @@ class LangGraphServerGateway:
         (``_recover_interrupted_graph_state``): finished calls keep their
         results, unfinished ones get the interrupted result. Best-effort: the
         helper logs a failure, and the server repairs the thread when its next
-        run starts. A thread deleted meanwhile needs nothing.
+        run starts; so does a thread whose cancelled run has not stopped in
+        time. A thread deleted meanwhile needs nothing.
         """
+        # A cancelled run holds the thread until it has stopped.
+        if not await self.wait_until_idle(target, thread_id, timeout=_CANCEL_SECONDS):
+            logger.warning(
+                "Thread %s was still busy %g s after its run was cancelled; "
+                "the next run repairs it",
+                thread_id,
+                _CANCEL_SECONDS,
+            )
+            return
         try:
             snapshot = await self.get_state_snapshot(target, thread_id)
         except NotFoundError:
@@ -1729,6 +1910,86 @@ class LangGraphServerGateway:
         )
         return data["status"]
 
+    def _remember_running_at_pause(
+        self,
+        thread_id: str,
+        processor: _V3EventProcessor,
+        carried: set[str],
+        *,
+        at_pause: bool,
+    ) -> None:
+        """Keep the main agent's calls still running at the pause a run ended
+        at, for the run that resumes it; forget them when it ended otherwise."""
+        if at_pause:
+            self._running_at_pause[thread_id] = processor.unshown(
+                carried
+            ) | processor.open_tool_calls(started_only=True)
+        else:
+            self._running_at_pause.pop(thread_id, None)
+
+    async def _late_tool_results(
+        self,
+        thread_id: str,
+        run_id: str,
+        processor: _V3EventProcessor,
+        call_ids: set[str],
+        *,
+        subagent_path: tuple[str, ...] = (),
+        checkpoint_ns: str = "",
+    ) -> list[GraphEvent]:
+        """The stored results of *call_ids*, calls whose results did not
+        stream: the main agent's from the run's last checkpoint, or with
+        *subagent_path* that sub-agent's from its own, under *checkpoint_ns*."""
+        where: dict[str, Any] = (
+            {"checkpoint": {"checkpoint_ns": checkpoint_ns}}
+            if checkpoint_ns
+            else {"metadata": {"run_id": run_id}}
+        )
+        try:
+            history = await self.thread_store.client.threads.get_history(
+                thread_id, limit=1, **where
+            )
+        except Exception:
+            logger.warning(
+                "Could not read the stored tool results of run %s on thread %s",
+                run_id,
+                thread_id,
+                exc_info=True,
+            )
+            return []
+        values = history[0].get("values") if history else None
+        if not isinstance(values, dict):
+            return []
+        return processor.late_tool_results(
+            values.get("messages"), call_ids, subagent_path
+        )
+
+    async def _late_subagent_results(
+        self,
+        thread_id: str,
+        run_id: str,
+        processor: _V3EventProcessor,
+        tracker: _ServerSubagentTracker,
+    ) -> list[GraphEvent]:
+        """Stored results of sub-agents' calls whose results did not stream,
+        for each sub-agent whose ``task`` result was shown: each stored its
+        messages under its own checkpoint namespace."""
+        events: list[GraphEvent] = []
+        for path, call_ids in processor.open_subagent_calls().items():
+            checkpoint_ns = processor.task_checkpoint_ns(tracker.task_call(path))
+            if checkpoint_ns:
+                events.extend(
+                    await self._late_tool_results(
+                        thread_id,
+                        run_id,
+                        processor,
+                        call_ids,
+                        subagent_path=path,
+                        checkpoint_ns=checkpoint_ns,
+                    )
+                )
+        return events
+
     async def _paused_interrupt_events(
         self,
         thread_id: str,
@@ -1855,6 +2116,13 @@ class LangGraphServerGateway:
         thread_ready = False
         binding: dict[str, Any] | None = None
         new_message = not isinstance(request.message, Command)
+        # A new message closed the pause: its calls got their results without
+        # a run. Read, not taken: a resume that fails before its run is retried.
+        running_at_pause = (
+            set()
+            if new_message
+            else set(self._running_at_pause.get(request.thread_id, ()))
+        )
         try:
             # Register the thread before the pre-run state read: a thread
             # whose checkpoints exist (shared checkpointer) but which is
@@ -2024,8 +2292,8 @@ class LangGraphServerGateway:
             # SDK's ``interrupted`` flag, so ``subscribe`` would never end at
             # the resumed run's next pause (#738).
             paused = False
-            # An answer to a busy thread past the replay cap: the queue holds
-            # that run's live envelopes.
+            # An answer to a busy thread: it queues behind that run, whose
+            # envelopes without a run id would otherwise read as its own.
             behind_busy_run = False
             # Any other turn past the replay cap: its run starts anyway and is
             # read back when it has finished (#710).
@@ -2036,36 +2304,38 @@ class LangGraphServerGateway:
                 # would leave us draining history and risk losing live
                 # envelopes for the run we are about to start.
                 if state_values or not process_value_messages:
+                    replay_cap: _ReplayCapError | None = None
                     try:
-                        await events.skip_replay()
+                        await events.skip_replay(
+                            lambda: self._newest_finished_run_id(request.thread_id)
+                        )
                     except _ReplayCapError as exc:
-                        if isinstance(
-                            request.message, Command
-                        ) and await self._thread_is_busy(request.thread_id):
-                            # Another task of the paused run can keep the
-                            # SSE from going quiet. The answer queues behind
-                            # that run, whose live envelopes mean this
-                            # connection is normally past the replay when
-                            # the answer's run starts.
-                            behind_busy_run = True
-                        else:
-                            # A connection still replaying gets none of a
-                            # new run's envelopes, and on a long thread no
-                            # cursor skips the replay: start the run, wait
-                            # for it by its status and read it back. An
-                            # answer on an idle thread too, or a prompt
-                            # shown past the cap could never be answered.
-                            # A frontend with a sink shows the cap's line.
-                            logger.log(
-                                logging.WARNING
-                                if self.events is None
-                                else logging.INFO,
-                                "%s on thread %s; starting the run without "
-                                "reading it live",
-                                exc,
-                                request.thread_id,
-                            )
-                            past_replay_cap = exc
+                        replay_cap = exc
+                    if isinstance(
+                        request.message, Command
+                    ) and await self._thread_is_busy(request.thread_id):
+                        # Another task of the paused run is still working:
+                        # its tool and model envelopes carry no run id, so
+                        # wait for the answer's run's own lifecycle. Past
+                        # the cap too: that run's live envelopes mean this
+                        # connection is normally past the replay when the
+                        # answer's run starts.
+                        behind_busy_run = True
+                    elif replay_cap is not None:
+                        # A connection still replaying gets none of a
+                        # new run's envelopes, and on a long thread no
+                        # cursor skips the replay: start the run, wait
+                        # for it by its status and read it back. An
+                        # answer on an idle thread too, or a prompt
+                        # shown past the cap could never be answered.
+                        # A frontend with a sink shows the cap's line.
+                        logger.log(
+                            logging.WARNING if self.events is None else logging.INFO,
+                            "%s on thread %s; starting the run without reading it live",
+                            replay_cap,
+                            request.thread_id,
+                        )
+                        past_replay_cap = replay_cap
                 run_id = await self._start_or_resume(
                     request,
                     binding=binding,
@@ -2384,9 +2654,43 @@ class LangGraphServerGateway:
                 # End the turn through the error path, like a local failure.
                 run_ended = True
                 run_failed = True
+                # Calls whose result did not stream are stored all the same:
+                # those of sub-agents left running at the pause this run
+                # resumed (they ended in the earlier run), and this run's own.
+                late_calls = running_at_pause | processor.open_tool_calls()
+                if late_calls:
+                    for event in await self._late_tool_results(
+                        request.thread_id, run_id, processor, late_calls
+                    ):
+                        yield event
+                for event in await self._late_subagent_results(
+                    request.thread_id, run_id, processor, tracker
+                ):
+                    yield event
+                # No pause is left to resume.
+                self._running_at_pause.pop(request.thread_id, None)
                 raise RuntimeError(_run_failure_message(end_event))
             paused = phase == "interrupted"
             run_completed = True
+            # A root ``interrupted`` can come at the first prompt while a
+            # sibling task still works: when a status poll (live, or before a
+            # read-back) saw the run fail first, no sub-agent waits at it.
+            at_pause = (paused or emitted_interrupt) and not run_failed
+            # Calls whose result did not stream: those that ran on beside the
+            # pause this run resumed, and at the run's end any call still
+            # open (a result a middleware wrote without the tool reporting).
+            late_calls = processor.unshown(running_at_pause) | (
+                set() if at_pause else processor.open_tool_calls()
+            )
+            if late_calls:
+                for event in await self._late_tool_results(
+                    request.thread_id, run_id, processor, late_calls
+                ):
+                    yield event
+            for event in await self._late_subagent_results(
+                request.thread_id, run_id, processor, tracker
+            ):
+                yield event
             for event in await self._paused_interrupt_events(
                 request.thread_id,
                 processor,
@@ -2395,13 +2699,12 @@ class LangGraphServerGateway:
                 prompted=emitted_interrupt,
                 run_id=run_id,
             ):
+                emitted_interrupt = emitted_interrupt or _is_interrupt_event(event)
                 yield event
-            # A root ``interrupted`` can come at the first prompt while a
-            # sibling task still works: when a status poll (live, or before a
-            # read-back) saw the run fail first, no sub-agent waits at it.
-            for event in tracker.finish(
-                paused=(paused or emitted_interrupt) and not run_failed
-            ):
+            self._remember_running_at_pause(
+                request.thread_id, processor, running_at_pause, at_pause=at_pause
+            )
+            for event in tracker.finish(paused=at_pause, prompted=emitted_interrupt):
                 yield event
         except _PauseStateReadError as exc:
             # Pause already accepted; emit the gateway error shape and leave
@@ -2414,8 +2717,14 @@ class LangGraphServerGateway:
             if emitted_interrupt:
                 # The turn already shows its prompt; cancel or repair could
                 # stop a task still working or clear the pause it answers.
+                self._remember_running_at_pause(
+                    request.thread_id,
+                    processor,
+                    running_at_pause,
+                    at_pause=not run_failed,
+                )
                 yield emitter.error(str(exc)).data
-                for event in tracker.finish(paused=not run_failed):
+                for event in tracker.finish(paused=not run_failed, prompted=True):
                     yield event
                 raise
             # Cancel this request's run, then repair, both before the first yield:

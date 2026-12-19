@@ -1,5 +1,6 @@
 """Tests for EvoScientist.mcp.registry."""
 
+import subprocess
 import sys
 from pathlib import Path
 
@@ -56,7 +57,7 @@ class TestUvToolCompat:
         monkeypatch.setattr(reg.shutil, "which", lambda x: None)
         assert reg.pip_install_hint() == "pip install"
 
-    # -- install_library / install_cli_tool --
+    # -- install_library --
 
     def test_install_library_uv_tool_env_uses_uv_tool_install(
         self, monkeypatch, tmp_path
@@ -510,41 +511,156 @@ class TestUvToolCompat:
         assert "--with" in commands[0]
         assert commands[1][:3] == ["uv", "pip", "install"]
 
-    def test_install_cli_tool_uv_tool_env_tries_standalone_on_failure(
+    # -- install_cli_tool: an environment of its own, never EvoScientist's --
+
+    def test_install_cli_tool_installs_standalone_in_tool_env(
         self, monkeypatch, tmp_path
     ):
-        """install_cli_tool: uv-tool env, --with fails → standalone uv tool
-        install is tried, then pip fallback."""
+        """Even from EvoScientist's uv tool environment the tool goes into an
+        environment of its own (no ``--with``), with uv's mirror settings."""
         import EvoScientist.mcp.registry as reg
 
-        venv = tmp_path / "uv" / "tools" / "evoscientist"
-        venv.mkdir(parents=True)
-        receipt = venv / "uv-receipt.toml"
-        receipt.write_text(
-            '[tool]\nrequirements = [\n  { name = "evoscientist" },\n]\n'
+        venv = tmp_path / "evoscientist"
+        venv.mkdir()
+        (venv / "uv-receipt.toml").write_text(
+            '[tool]\nrequirements = [{ name = "evoscientist" }]\n'
         )
         _use_tool_env(monkeypatch, venv)
+        uv_env = {"UV_DEFAULT_INDEX": "https://mirror.example/simple"}
+        monkeypatch.setattr(reg, "_uv_env", lambda uv: uv_env)
+        calls: list[tuple[list[str], dict]] = []
 
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return type("R", (), {"returncode": 0, "stderr": ""})()
+
+        monkeypatch.setattr(reg.subprocess, "run", fake_run)
+        monkeypatch.setattr(reg, "_uv_tool_bin", lambda cmd: tmp_path / cmd)
+
+        reg.install_cli_tool("some-cli", verify_command="some-cli")
+
+        assert [(cmd, kw["env"]) for cmd, kw in calls] == [
+            (["uv", "tool", "install", "-q", "some-cli"], uv_env)
+        ]
+
+    def test_install_cli_tool_failure_raises_uv_error_without_pip(
+        self, monkeypatch, tmp_path
+    ):
+        """A failed install reports uv's error and installs nothing into
+        EvoScientist's environment."""
+        import EvoScientist.mcp.registry as reg
+
+        monkeypatch.setattr(reg.uv_tool, "find_uv", lambda: "uv")
+        monkeypatch.setattr(reg, "_uv_env", lambda uv: {})
         commands: list[list[str]] = []
 
         def fake_run(cmd, **kwargs):
             commands.append(cmd)
-            if cmd[:3] == ["uv", "tool", "install"]:
-                return type("R", (), {"returncode": 1, "stderr": "error"})()
-            return type("R", (), {"returncode": 0})()
+            return type(
+                "R", (), {"returncode": 2, "stderr": "error: No solution found\n"}
+            )()
 
-        monkeypatch.setattr(
-            reg.shutil, "which", lambda x: "/usr/bin/uv" if x == "uv" else None
-        )
         monkeypatch.setattr(reg.subprocess, "run", fake_run)
-        result = reg.install_cli_tool("some-cli", verify_command="some-cli")
-        assert result is True
-        assert len(commands) == 3
-        assert commands[0][:3] == ["uv", "tool", "install"]
-        assert "--with" in commands[0]
-        assert commands[1][:3] == ["uv", "tool", "install"]
-        assert "--with" not in commands[1]
-        assert commands[2][:3] == ["uv", "pip", "install"]
+        with pytest.raises(reg.ToolInstallError) as info:
+            reg.install_cli_tool("some-cli", verify_command="some-cli")
+        assert "No solution found" in str(info.value)
+        assert commands == [["uv", "tool", "install", "-q", "some-cli"]]
+
+    def test_install_cli_tool_without_command_raises(self, monkeypatch, tmp_path):
+        """An install that leaves no *verify_command* (no console script)
+        fails instead of falling back to EvoScientist's environment."""
+        import EvoScientist.mcp.registry as reg
+
+        monkeypatch.setattr(reg.uv_tool, "find_uv", lambda: "uv")
+        monkeypatch.setattr(reg, "_uv_env", lambda uv: {})
+        commands: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            commands.append(cmd)
+            return type("R", (), {"returncode": 0, "stderr": ""})()
+
+        monkeypatch.setattr(reg.subprocess, "run", fake_run)
+        monkeypatch.setattr(reg, "_uv_tool_bin", lambda cmd: None)
+        monkeypatch.setattr(reg, "_uv_tool_bin_dir", lambda: tmp_path)
+        with pytest.raises(reg.ToolInstallError, match="ghost-cli"):
+            reg.install_cli_tool("lib-without-entrypoint", verify_command="ghost-cli")
+        assert len(commands) == 1
+
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_install_cli_tool_reads_uv_output_as_utf8(
+        self, monkeypatch, tmp_path, fails
+    ):
+        """uv writes UTF-8 whatever the locale's code page, as on Windows with
+        a user folder named in Chinese: the bin dir it names, or its error."""
+        import EvoScientist.mcp.registry as reg
+
+        bin_dir = tmp_path / "张一鸣" / "bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "some-cli").write_text("")
+        (bin_dir / "some-cli").chmod(0o755)
+        path = str(bin_dir).encode()
+
+        def fake_uv(cmd, **kwargs):
+            out, err, code = b"", b"", 0
+            if cmd[1:] == ["tool", "dir", "--bin"]:
+                out = path
+            elif fails:
+                err, code = path, 2
+            # Decoded as the code asks; `text=True` alone means the locale's
+            # code page (cp936 here).
+            enc = kwargs.get("encoding") or "cp936"
+            errors = kwargs.get("errors") or "strict"
+            return subprocess.CompletedProcess(
+                cmd, code, out.decode(enc, errors), err.decode(enc, errors)
+            )
+
+        monkeypatch.setattr(reg.uv_tool, "find_uv", lambda: "uv")
+        monkeypatch.setattr(reg, "_uv_env", lambda uv: None)
+        monkeypatch.setattr(reg.subprocess, "run", fake_uv)
+        monkeypatch.setattr(reg._uv_tool_bin_dir, "_cached", reg._UNSET, raising=False)
+
+        if fails:
+            with pytest.raises(reg.ToolInstallError) as info:
+                reg.install_cli_tool("some-cli", verify_command="some-cli")
+            assert str(bin_dir) in str(info.value)
+        else:
+            reg.install_cli_tool("some-cli", verify_command="some-cli")
+
+    def test_install_cli_tool_without_uv_raises(self, monkeypatch):
+        import EvoScientist.mcp.registry as reg
+
+        monkeypatch.setattr(reg.uv_tool, "find_uv", lambda: None)
+        ran: list[list[str]] = []
+        monkeypatch.setattr(reg.subprocess, "run", lambda cmd, **kw: ran.append(cmd))
+        with pytest.raises(reg.ToolInstallError, match="uv"):
+            reg.install_cli_tool("some-cli", verify_command="some-cli")
+        assert ran == []
+
+    def test_install_mcp_server_reports_install_error(self, monkeypatch):
+        """The server is not configured, and the error reaches the user."""
+        import EvoScientist.mcp.client as client
+        import EvoScientist.mcp.registry as reg
+
+        def failing(package, *, verify_command):
+            raise reg.ToolInstallError("uv said no")
+
+        monkeypatch.setattr(reg, "install_cli_tool", failing)
+        added: list[str] = []
+        monkeypatch.setattr(
+            client, "add_mcp_server", lambda name, *a, **k: added.append(name)
+        )
+        printed: list[tuple[str, str]] = []
+        entry = reg.MCPServerEntry(
+            name="arxiv", command="arxiv-mcp-server", pip_package="arxiv-mcp-server"
+        )
+        ok = reg.install_mcp_server(
+            entry, print_fn=lambda text, style: printed.append((text, style))
+        )
+        assert ok is False
+        assert added == []
+        (text,) = [t for t, style in printed if style == "red"]
+        assert text.startswith("  Failed: uv said no\n")
+        assert "change EvoScientist's dependencies" in text
 
     def test_install_library_goes_straight_to_pip_outside_uv_tool(self, monkeypatch):
         """install_library outside a uv-tool env must skip ``uv tool install
@@ -568,65 +684,6 @@ class TestUvToolCompat:
         assert len(captured) == 1
         assert captured[0][:3] == ["/usr/bin/uv", "pip", "install"]
         assert sys.executable in captured[0]
-
-    def test_install_cli_tool_prefers_standalone_uv_tool_install(
-        self, monkeypatch, tmp_path
-    ):
-        """install_cli_tool outside a uv-tool env: standalone ``uv tool
-        install <pkg>`` is preferred so the binary survives uv sync."""
-        import EvoScientist.mcp.registry as reg
-
-        captured: list[list[str]] = []
-
-        def fake_run(cmd, **kwargs):
-            captured.append(cmd)
-            return type("R", (), {"returncode": 0})()
-
-        fake_bin = tmp_path / "some-cli"
-        fake_bin.write_text("#!/bin/sh\n")
-        fake_bin.chmod(0o755)
-
-        monkeypatch.setattr(reg.uv_tool, "tool_env", lambda: None)
-        monkeypatch.setattr(
-            reg.shutil, "which", lambda x: "/usr/bin/uv" if x == "uv" else None
-        )
-        monkeypatch.setattr(reg.subprocess, "run", fake_run)
-        monkeypatch.setattr(
-            reg, "_uv_tool_bin", lambda cmd: fake_bin if cmd == "some-cli" else None
-        )
-        result = reg.install_cli_tool("some-cli", verify_command="some-cli")
-        assert result is True
-        assert len(captured) == 1
-        assert captured[0][:3] == ["/usr/bin/uv", "tool", "install"]
-        assert "some-cli" in captured[0]
-
-    def test_install_cli_tool_missing_bin_triggers_pip_fallback(self, monkeypatch):
-        """install_cli_tool: if the binary isn't in uv's tool bin dir after
-        ``uv tool install`` (e.g. package has no console-script), fall
-        through to ``uv pip install``."""
-
-        import EvoScientist.mcp.registry as reg
-
-        captured: list[list[str]] = []
-
-        def fake_run(cmd, **kwargs):
-            captured.append(cmd)
-            return type("R", (), {"returncode": 0})()
-
-        monkeypatch.setattr(reg.uv_tool, "tool_env", lambda: None)
-        monkeypatch.setattr(
-            reg.shutil, "which", lambda x: "/usr/bin/uv" if x == "uv" else None
-        )
-        monkeypatch.setattr(reg.subprocess, "run", fake_run)
-        monkeypatch.setattr(reg, "_uv_tool_bin", lambda cmd: None)
-        result = reg.install_cli_tool(
-            "lib-without-entrypoint", verify_command="ghost-cli"
-        )
-        assert result is True
-        assert len(captured) == 2
-        assert captured[0][:3] == ["/usr/bin/uv", "tool", "install"]
-        assert "--python" in captured[1]
-        assert sys.executable in captured[1]
 
     def test_install_library_falls_back_to_pip_when_no_uv(self, monkeypatch):
 
@@ -730,3 +787,188 @@ class TestUvToolCompat:
         monkeypatch.setattr(reg.shutil, "which", lambda x: str(venv_copy))
         result = reg._resolve_command_path("arxiv-mcp-server")
         assert result == str(uv_copy)
+
+
+class TestMoveServersOutOfToolEnv:
+    """``EvoSci setup`` gives MCP servers an older release installed into
+    EvoScientist's uv tool environment (``--with``) one of their own."""
+
+    @pytest.fixture
+    def tool_env(self, monkeypatch, tmp_path):
+        """EvoScientist's uv tool environment with ``arxiv-mcp-server`` as a
+        receipt ``--with`` entry, its console script and that of ``other-mcp``
+        (not in the receipt) installed; an empty
+        ``mcp.yaml``; the standalone install recorded instead of run, its
+        command landing in a fake ``uv tool dir --bin``."""
+        import EvoScientist.mcp.client as client
+        import EvoScientist.mcp.registry as reg
+
+        env = tmp_path / "evoscientist"
+        (env / "bin").mkdir(parents=True)
+        (env / "uv-receipt.toml").write_text(
+            "[tool]\nrequirements = [\n"
+            '  { name = "evoscientist" },\n'
+            '  { name = "arxiv-mcp-server" },\n'
+            "]\n"
+        )
+        _use_tool_env(monkeypatch, env)
+        site = tmp_path / "site"
+        for name in ("arxiv-mcp-server", "other-mcp"):
+            dist = site / f"{name.replace('-', '_')}-1.0.dist-info"
+            dist.mkdir(parents=True)
+            (dist / "METADATA").write_text(
+                f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n"
+            )
+            (dist / "entry_points.txt").write_text(
+                f"[console_scripts]\n{name} = pkg:main\n"
+            )
+        monkeypatch.syspath_prepend(str(site))
+        monkeypatch.setattr(client, "USER_CONFIG_DIR", tmp_path / "config")
+        monkeypatch.setattr(client, "USER_MCP_CONFIG", tmp_path / "config" / "mcp.yaml")
+        tool_bin = tmp_path / "uv-bin"
+        installs: list[tuple[str, str]] = []
+
+        def install(package, *, verify_command):
+            installs.append((package, verify_command))
+
+        monkeypatch.setattr(reg, "install_cli_tool", install)
+        monkeypatch.setattr(reg, "_uv_tool_bin", lambda cmd: tool_bin / cmd)
+        return env, tool_bin, installs
+
+    @staticmethod
+    def _configure(servers: dict) -> None:
+        from EvoScientist.mcp.client import _save_user_config
+
+        _save_user_config(servers)
+
+    def test_server_from_with_entry_is_reinstalled_and_repointed(self, tool_env):
+        import EvoScientist.mcp.registry as reg
+        from EvoScientist.mcp.client import _load_user_config
+
+        env, tool_bin, installs = tool_env
+        self._configure(
+            {
+                "arxiv": {
+                    "transport": "stdio",
+                    "command": str(env / "bin" / "arxiv-mcp-server"),
+                    "args": ["--storage-path", "/papers"],
+                }
+            }
+        )
+
+        reported: list[str] = []
+        lines = reg.move_servers_out_of_tool_env(reported.append)
+
+        assert installs == [("arxiv-mcp-server", "arxiv-mcp-server")]
+        assert reported == ["Moving MCP server 'arxiv' to an environment of its own"]
+        assert _load_user_config()["arxiv"] == {
+            "transport": "stdio",
+            "command": str(tool_bin / "arxiv-mcp-server"),
+            "args": ["--storage-path", "/papers"],
+        }
+        (line,) = lines
+        assert "'arxiv'" in line
+
+    @pytest.mark.parametrize(
+        "server",
+        [
+            # A command outside EvoScientist's environment.
+            {"transport": "stdio", "command": "/usr/local/bin/arxiv-mcp-server"},
+            # A command in the environment that no --with entry provides.
+            {"transport": "stdio", "command": "{env}/bin/other-mcp"},
+            # A command in the environment that no package provides.
+            {"transport": "stdio", "command": "{env}/bin/python"},
+            {"transport": "stdio", "command": "npx", "args": ["-y", "x"]},
+            {"transport": "streamable_http", "url": "https://example.com/mcp"},
+        ],
+    )
+    def test_other_servers_are_left_alone(self, tool_env, server):
+        import EvoScientist.mcp.registry as reg
+        from EvoScientist.mcp.client import _load_user_config
+
+        env, _, installs = tool_env
+        if "command" in server:
+            server["command"] = server["command"].format(env=env)
+        self._configure({"other": server})
+
+        assert reg.move_servers_out_of_tool_env() == []
+        assert installs == []
+        assert _load_user_config() == {"other": server}
+
+    def test_failed_install_warns_with_retry_command(self, tool_env, monkeypatch):
+        import EvoScientist.mcp.registry as reg
+        from EvoScientist.mcp.client import _load_user_config
+
+        env, _, _ = tool_env
+        server = {
+            "transport": "stdio",
+            "command": str(env / "bin" / "arxiv-mcp-server"),
+            "args": [],
+        }
+        self._configure({"arxiv": server})
+
+        def failing(package, *, verify_command):
+            raise reg.ToolInstallError("uv said no")
+
+        monkeypatch.setattr(reg, "install_cli_tool", failing)
+
+        (line,) = reg.move_servers_out_of_tool_env()
+
+        assert "uv said no" in line
+        assert "EvoSci setup --stage server" in line
+        assert _load_user_config() == {"arxiv": server}
+
+    def test_receipt_requirement_is_installed(self, tool_env):
+        """The receipt entry's source and extras are installed, not the bare
+        name."""
+        import EvoScientist.mcp.registry as reg
+
+        env, _, installs = tool_env
+        (env / "uv-receipt.toml").write_text(
+            "[tool]\nrequirements = [\n"
+            '  { name = "evoscientist" },\n'
+            '  { name = "arxiv-mcp-server", extras = ["pdf"], '
+            'git = "https://github.com/example/arxiv-mcp?rev=v1" },\n'
+            "]\n"
+        )
+        self._configure(
+            {
+                "arxiv": {
+                    "transport": "stdio",
+                    "command": str(env / "bin" / "arxiv-mcp-server"),
+                    "args": [],
+                }
+            }
+        )
+
+        reg.move_servers_out_of_tool_env()
+
+        assert installs == [
+            (
+                "arxiv-mcp-server[pdf] @ git+https://github.com/example/arxiv-mcp@v1",
+                "arxiv-mcp-server",
+            )
+        ]
+
+    def test_windows_exe_command_is_moved(self, tool_env, monkeypatch):
+        import EvoScientist.mcp.registry as reg
+        from EvoScientist.mcp.client import _load_user_config
+
+        env, tool_bin, installs = tool_env
+        monkeypatch.setattr(reg.sys, "platform", "win32")
+        self._configure(
+            {
+                "arxiv": {
+                    "transport": "stdio",
+                    "command": str(env / "Scripts" / "arxiv-mcp-server.exe"),
+                    "args": [],
+                }
+            }
+        )
+
+        reg.move_servers_out_of_tool_env()
+
+        assert installs == [("arxiv-mcp-server", "arxiv-mcp-server")]
+        assert _load_user_config()["arxiv"]["command"] == str(
+            tool_bin / "arxiv-mcp-server"
+        )

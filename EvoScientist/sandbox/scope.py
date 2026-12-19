@@ -1,0 +1,446 @@
+"""The write scope: which paths an agent command may write.
+
+The scope comes in three ordered layers. Layer 1 holds what is writable,
+layer 2 what stays refused even inside layer 1 (credentials, EvoScientist's
+own folders, the workspace's ``skills/`` and ``media/``), and layer 3 the few
+entries inside a layer-2 folder that are writable again. A path in
+``sandbox_writable_paths`` lands in layer 1 only, so the not-writable paths
+win over the setting too.
+"""
+
+from __future__ import annotations
+
+import functools
+import logging
+import os
+import re
+import sys
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+
+class Kind(StrEnum):
+    """What a path is, or would be when it does not exist yet."""
+
+    FILE = "file"
+    DIR = "dir"
+
+
+class Role(StrEnum):
+    """Why a path is in the scope."""
+
+    WORKSPACE = "workspace"
+    TMPDIR = "tmpdir"  # the commands' private TMPDIR folder
+    USER_TEMP = "user_temp"  # the per-user temp folder the system gives
+    CACHE = "cache"
+    RESEARCH_ENV = "research_env"
+    AGENT_ENV = "agent_env"
+    GIT = "git"
+    USER_ADDED = "user_added"
+    HOME_FILE = "home_file"
+    CREDENTIALS = "credentials"
+    EVO_CONFIG = "evo_config"
+    EVO_DATA = "evo_data"
+    MEMORIES = "memories"
+    WS_SKILLS = "ws_skills"
+    WS_MEDIA = "ws_media"
+    EVO_PYTHON = "evo_python"  # the Python installation EvoScientist runs on
+    AUTOSKILL = "autoskill"
+    PRIVATE_NODE = "private_node"
+    EXTRA = "extra"
+
+
+@dataclass(frozen=True)
+class Entry:
+    path: Path  # absolute, symlinks resolved
+    kind: Kind
+    role: Role
+    # A protected entry's path as named (absolute, `~` expanded, links kept)
+    # when it differs from ``path``: a link to the protected file can be
+    # removed or replaced unless the launcher protects the link too.
+    link: Path | None = None
+
+
+@dataclass(frozen=True)
+class WriteScope:
+    """The paths one command may write, in the order a launcher applies them:
+    ``writable``, ``protected`` (listed also when they do not exist yet; a
+    launcher may leave a missing one out), ``reopened``, then ``extra`` (see
+    :class:`~.launcher.Launcher`)."""
+
+    writable: tuple[Entry, ...]
+    protected: tuple[Entry, ...]
+    reopened: tuple[Entry, ...]
+    extra: tuple[Entry, ...] = ()
+
+
+@dataclass(frozen=True)
+class SessionFolders:
+    """The folders a session's commands work with.
+
+    ``work_dir`` is the workspace, the run folder in ``--mode=run``, or
+    AutoSkills' proposal folder when ``autoskill`` is set.
+    """
+
+    work_dir: Path
+    skills_dir: Path | None
+    media_dir: Path | None
+    autoskill: bool = False
+
+
+def resolved(path: str | Path) -> Path:
+    """``path`` with ``~`` expanded, made absolute, symlinks resolved."""
+    return Path(os.path.realpath(os.path.expanduser(str(path))))
+
+
+@dataclass(frozen=True)
+class _Row:
+    env: str | None  # the variable that moves it; None: fixed
+    default: str | None  # used when the variable is unset; None: only the variable
+    role: Role
+    kind: Kind = Kind.DIR
+    many: bool = False  # the variable holds a comma-separated list
+    expand: bool = False  # the tool expands $VAR in it (conda does)
+    # Unset variable: this folder under another variable, when that is set.
+    under: tuple[str, str] | None = None
+
+
+# The tool caches whose default lies inside the platform's cache folder are
+# listed only through their variable: unset, the cache folder covers them.
+_TOOL_CACHES = (
+    _Row("PIP_CACHE_DIR", None, Role.CACHE),
+    _Row("UV_CACHE_DIR", None, Role.CACHE),
+    _Row("HF_HOME", None, Role.CACHE),
+    _Row("TORCH_HOME", None, Role.CACHE),
+    _Row("npm_config_cache", "~/.npm", Role.CACHE),
+    _Row("CONDA_PKGS_DIRS", "~/.conda/pkgs", Role.CACHE, many=True, expand=True),
+)
+# uv follows XDG_DATA_HOME on macOS too; Jupyter and matplotlib follow XDG
+# only on Linux.
+_UV_PYTHON = _Row(
+    "UV_PYTHON_INSTALL_DIR",
+    "~/.local/share/uv/python",
+    Role.HOME_FILE,
+    under=("XDG_DATA_HOME", "uv/python"),
+)
+_BUILTINS: dict[str, tuple[_Row, ...]] = {
+    "linux": (
+        # The inherited TMPDIR, as clusters give each job; /tmp itself is
+        # never added.
+        _Row("TMPDIR", None, Role.USER_TEMP),
+        _Row("XDG_CACHE_HOME", "~/.cache", Role.CACHE),
+        *_TOOL_CACHES,
+        _Row(
+            "JUPYTER_DATA_DIR",
+            "~/.local/share/jupyter",
+            Role.HOME_FILE,
+            under=("XDG_DATA_HOME", "jupyter"),
+        ),
+        _Row(
+            "MPLCONFIGDIR",
+            "~/.config/matplotlib",
+            Role.HOME_FILE,
+            under=("XDG_CONFIG_HOME", "matplotlib"),
+        ),
+        # Triton (Linux only) creates its kernel cache before it compiles, so
+        # a kernel fails where the folder cannot be written.
+        _Row(
+            "TRITON_CACHE_DIR",
+            "~/.triton/cache",
+            Role.CACHE,
+            under=("TRITON_HOME", ".triton/cache"),
+        ),
+        _UV_PYTHON,
+    ),
+    # pip caches under ~/Library/Caches, while uv, Hugging Face and torch use
+    # ~/.cache on macOS too.
+    "darwin": (
+        _Row(None, "~/Library/Caches", Role.CACHE),
+        _Row("XDG_CACHE_HOME", "~/.cache", Role.CACHE),
+        *_TOOL_CACHES,
+        _Row("JUPYTER_DATA_DIR", "~/Library/Jupyter", Role.HOME_FILE),
+        # matplotlib keeps its config and its cache here on macOS.
+        _Row("MPLCONFIGDIR", "~/.matplotlib", Role.HOME_FILE),
+        _UV_PYTHON,
+    ),
+}
+
+
+def _platform_key(platform: str) -> str | None:
+    if platform == "win32":
+        return None
+    return "darwin" if platform == "darwin" else "linux"
+
+
+def builtin_writable(
+    platform: str | None = None, environ: Mapping[str, str] | None = None
+) -> tuple[Entry, ...]:
+    """The built-in writable folders on ``platform``, each moved by its
+    variable when that is set. Empty on native Windows, which has no sandbox.
+    """
+    environ = os.environ if environ is None else environ
+    key = _platform_key(platform or sys.platform)
+    if key is None:
+        return ()
+    entries: list[Entry] = []
+    for row in _BUILTINS[key]:
+        value = environ.get(row.env, "").strip() if row.env else ""
+        base = environ.get(row.under[0], "").strip() if row.under else ""
+        if value:
+            raw = [value]
+        elif base:
+            raw = [os.path.join(base, row.under[1])]
+        elif row.default is not None:
+            raw = [row.default]
+        else:
+            continue
+        if row.many:
+            raw = raw[0].split(",")
+        if row.expand:
+            raw = [_expand_vars(p, environ) for p in raw]
+        # After the expansion: an empty variable leaves an empty item, which
+        # would name the current folder.
+        paths = [resolved(p.strip()) for p in raw if p.strip()]
+        if row.role is Role.USER_TEMP:
+            paths = [p for p in paths if p != resolved("/tmp")]
+        entries.extend(Entry(p, row.kind, row.role) for p in paths)
+    if key == "darwin":
+        entries.extend(_darwin_user_dirs())
+    # conda's own package cache sits in its base environment.
+    conda = environ.get("CONDA_EXE", "").strip()
+    if conda and not environ.get("CONDA_PKGS_DIRS", "").strip():
+        entries.append(
+            Entry(resolved(Path(conda).parent.parent / "pkgs"), Kind.DIR, Role.CACHE)
+        )
+    return _unique(entries)
+
+
+_VAR = re.compile(r"\$(\w+)|\$\{(\w+)\}")
+
+
+def _expand_vars(value: str, environ: Mapping[str, str]) -> str:
+    """``$VAR`` and ``${VAR}`` from ``environ``; an unknown one stays as written."""
+    return _VAR.sub(lambda m: environ.get(m.group(1) or m.group(2), m.group(0)), value)
+
+
+def _darwin_user_dirs() -> list[Entry]:
+    """macOS's per-user temp and cache folders under ``/private/var/folders``."""
+    entries = []
+    # <unistd.h>'s _CS_DARWIN_USER_TEMP_DIR and _CS_DARWIN_USER_CACHE_DIR:
+    # os.confstr_names has no Darwin entries, so the names would not resolve.
+    for name, role in ((65537, Role.USER_TEMP), (65538, Role.CACHE)):
+        try:
+            value = os.confstr(name)
+        except (ValueError, OSError):
+            continue
+        if value:
+            entries.append(Entry(resolved(value), Kind.DIR, role))
+    return entries
+
+
+def _unique(entries: Iterable[Entry]) -> tuple[Entry, ...]:
+    seen: set[Path] = set()
+    out = []
+    for entry in entries:
+        if entry.path not in seen:
+            seen.add(entry.path)
+            out.append(entry)
+    return tuple(out)
+
+
+# --------------------------------------------------------------------------- #
+# sandbox_writable_paths
+# --------------------------------------------------------------------------- #
+def parse_writable_paths(value: str) -> tuple[list[str], list[str]]:
+    """``(adds, drops)`` from the setting: comma-separated paths, a drop
+    written with a leading ``-``."""
+    adds: list[str] = []
+    drops: list[str] = []
+    for item in value.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if item.startswith("-"):
+            drops.append(item[1:].strip())
+        else:
+            adds.append(item)
+    return adds, drops
+
+
+def check_writable_paths(value: str) -> tuple[str, str | None]:
+    """Validate the setting; return ``(value to store, warning)``.
+
+    Raises ``ValueError`` for a path that is not absolute once ``~`` is
+    expanded: it would move with the folder a process runs in. Warns, and
+    still stores, for an added path that does not exist yet and for a drop
+    that is not a built-in folder.
+    """
+    adds, drops = parse_writable_paths(value)
+    for path in adds + drops:
+        if "\0" in path:
+            raise ValueError(f"a path cannot contain a NUL byte: {path!r}")
+        if not _usable(path):
+            raise ValueError(
+                f"expected an absolute path, or one under your home folder "
+                f"(~/...): {path}"
+            )
+    notes = []
+    missing = [p for p in adds if not os.path.exists(os.path.expanduser(p))]
+    if missing:
+        notes.append(
+            f"{', '.join(missing)} does not exist yet; it counts from the first "
+            "command after it is created"
+        )
+    builtins = {entry.path for entry in builtin_writable()}
+    no_effect = [p for p in drops if resolved(p) not in builtins]
+    if no_effect:
+        notes.append(
+            f"dropping {', '.join(no_effect)} has no effect: it is not a built-in "
+            "folder (the workspace, TMPDIR, the agent's Python environment and "
+            "the git folder are always writable)"
+        )
+    stored = ", ".join([*adds, *(f"-{p}" for p in drops)])
+    return stored, "; ".join(notes) or None
+
+
+def effective_writable(
+    value: str,
+    platform: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[Entry, ...]:
+    """The built-in folders minus the setting's drops, plus its adds.
+
+    A path ``config set`` would refuse (not absolute, an unknown ``~user``,
+    a NUL byte), written into ``config.yaml`` by hand, is skipped with a
+    warning.
+    """
+    adds, drops = parse_writable_paths(value)
+    for path in [p for p in adds + drops if not _usable(p)]:
+        _warn_skipped(path)
+    adds = [p for p in adds if _usable(p)]
+    drops = [p for p in drops if _usable(p)]
+    dropped = {resolved(p) for p in drops}
+    kept = [e for e in builtin_writable(platform, environ) if e.path not in dropped]
+    added = [Entry(resolved(p), _kind(resolved(p)), Role.USER_ADDED) for p in adds]
+    return _unique([*kept, *added])
+
+
+def _usable(path: str) -> bool:
+    """An absolute path once ``~`` is expanded, with no NUL byte."""
+    return "\0" not in path and os.path.isabs(os.path.expanduser(path))
+
+
+@functools.cache
+def _warn_skipped(path: str) -> None:
+    logger.warning(
+        f"Ignoring {path!r} in sandbox_writable_paths: not a usable absolute "
+        "path. Fix it with `EvoSci config set sandbox_writable_paths ...`."
+    )
+
+
+def _protected(path: str | Path, kind: Kind, role: Role) -> Entry:
+    """A not-writable entry: its target, and the path as named when a link
+    is on the way (``~/.gitconfig`` linked into a dotfiles folder)."""
+    named = Path(os.path.abspath(os.path.expanduser(str(path))))
+    target = resolved(named)
+    return Entry(target, kind, role, link=named if named != target else None)
+
+
+def _kind(path: Path) -> Kind:
+    # os.path.isfile, not Path.is_file: under a folder the user cannot enter
+    # the latter raises PermissionError (Python 3.11 to 3.13); such a path is
+    # taken as a missing one.
+    return Kind.FILE if os.path.isfile(path) else Kind.DIR
+
+
+# --------------------------------------------------------------------------- #
+# The scope of one command
+# --------------------------------------------------------------------------- #
+def build_scope(
+    folders: SessionFolders,
+    writable_paths: str,
+    *,
+    tmpdir: Path,
+    git_dir: Path | None,
+    agent_env: Path | None,
+    config_dir: Path,
+    data_dir: Path,
+    memories_dir: Path,
+    research_env: Path,
+    extra: Sequence[str] = (),
+) -> WriteScope:
+    """The write scope of one command. Reads nothing but the filesystem's
+    symlinks and which paths are files.
+
+    An AutoSkills session works in its proposal folder, inside memories, so
+    that folder is reopened in layer 3 instead of being the workspace.
+    """
+    home = Path(os.path.expanduser("~"))
+    work = resolved(folders.work_dir)
+    research = resolved(research_env)
+
+    writable = []
+    if not folders.autoskill:
+        writable.append(Entry(work, Kind.DIR, Role.WORKSPACE))
+    writable.append(Entry(resolved(tmpdir), Kind.DIR, Role.TMPDIR))
+    if agent_env is not None:
+        writable.append(Entry(resolved(agent_env), Kind.DIR, Role.AGENT_ENV))
+    if git_dir is not None:
+        writable.append(Entry(resolved(git_dir), Kind.DIR, Role.GIT))
+    writable.extend(effective_writable(writable_paths))
+
+    xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip() or home / ".config"
+    protected = [
+        _protected(home / ".netrc", Kind.FILE, Role.CREDENTIALS),
+        _protected(home / ".gitconfig", Kind.FILE, Role.CREDENTIALS),
+        # git's other global config, and its credential stores: git writes
+        # ~/.git-credentials unless only the XDG one exists.
+        _protected(Path(xdg_config) / "git" / "config", Kind.FILE, Role.CREDENTIALS),
+        _protected(
+            Path(xdg_config) / "git" / "credentials", Kind.FILE, Role.CREDENTIALS
+        ),
+        _protected(home / ".git-credentials", Kind.FILE, Role.CREDENTIALS),
+        _protected(home / ".ssh", Kind.DIR, Role.CREDENTIALS),
+        _protected(config_dir, Kind.DIR, Role.EVO_CONFIG),
+        _protected(data_dir, Kind.DIR, Role.EVO_DATA),
+        _protected(memories_dir, Kind.DIR, Role.MEMORIES),
+    ]
+    if folders.skills_dir is not None:
+        protected.append(_protected(folders.skills_dir, Kind.DIR, Role.WS_SKILLS))
+    if folders.media_dir is not None:
+        protected.append(_protected(folders.media_dir, Kind.DIR, Role.WS_MEDIA))
+    # uv's Python downloads stay writable, apart from the one EvoScientist
+    # runs on: removing or reinstalling it breaks EvoScientist. A writable
+    # folder inside it (conda's pkgs/ and envs/ when EvoScientist runs on
+    # conda's base) leaves it writable: protecting it would refuse those.
+    evo_python = resolved(sys.base_prefix)
+    if any(e.path == evo_python or e.path in evo_python.parents for e in writable):
+        protected.append(_protected(evo_python, Kind.DIR, Role.EVO_PYTHON))
+
+    reopened = [
+        Entry(resolved(home / ".ssh" / "known_hosts"), Kind.FILE, Role.HOME_FILE),
+        Entry(research, Kind.DIR, Role.RESEARCH_ENV),
+    ]
+    # The Node `EvoSci setup` installs is npm's global prefix, so `npm install
+    # -g` writes there. Only the Node folders: the rest of tools/ holds the
+    # agent's git config and EvoScientist's own records.
+    reopened.extend(
+        Entry(resolved(node), Kind.DIR, Role.PRIVATE_NODE)
+        for node in sorted(Path(data_dir).glob("tools/node-v*"))
+        if node.is_dir()
+    )
+    if folders.autoskill:
+        reopened.append(Entry(work, Kind.DIR, Role.AUTOSKILL))
+
+    extras = [Entry(resolved(p), _kind(resolved(p)), Role.EXTRA) for p in extra]
+    return WriteScope(
+        writable=_unique(writable),
+        # Whole entries: two links to one file each need their own.
+        protected=tuple(dict.fromkeys(protected)),
+        reopened=_unique(reopened),
+        extra=_unique(extras),
+    )

@@ -5,8 +5,9 @@ activity is not stored in the thread: a ``task`` call replays as its call and
 final result only.
 """
 
+import asyncio
 import logging
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
@@ -63,6 +64,39 @@ def history_events(messages: Sequence[BaseMessage]) -> list[dict[str, Any]]:
             )
             continue
     return events
+
+
+# How long the read of late results may take before the turn ends without them.
+_LATE_RESULTS_SECONDS = 10.0
+
+
+async def late_results(
+    gateway: Any, target: Any, thread_id: str, call_ids: Collection[str]
+) -> list[dict[str, Any]]:
+    """The stored results of the last turn's calls *call_ids*, as replay
+    events (``tool_result``, and ``file_change`` for a file write).
+
+    For calls that ended while another one waited for the user, when the turn
+    closes that pause instead of resuming it: no run streams their results,
+    so only the thread has them. A failed read is logged and gives none.
+    """
+    if not call_ids:
+        return []
+    try:
+        async with asyncio.timeout(_LATE_RESULTS_SECONDS):
+            values = await gateway.get_state_values(target, thread_id)
+    except Exception:
+        logger.warning(
+            "Could not read the results of thread %s", thread_id, exc_info=True
+        )
+        return []
+    results: list[dict[str, Any]] = []
+    for event in history_events(values.get("messages") or []):
+        if event["type"] == "user_message" and not event.get("label"):
+            results = []  # an earlier turn's, which may have the same call ids
+        elif event["type"] in ("tool_result", "file_change"):
+            results.append(event)
+    return [event for event in results if event.get("id") in call_ids]
 
 
 def _user_events(message: HumanMessage) -> list[dict[str, Any]]:

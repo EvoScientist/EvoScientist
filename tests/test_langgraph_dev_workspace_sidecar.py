@@ -849,6 +849,13 @@ def stop_steps(monkeypatch):
     return steps
 
 
+def _server_steps(steps: list[tuple], pid: int) -> list[tuple]:
+    """The recorded steps on the server ``pid``. A hard stop terminates the
+    server's children too, and on Windows a ``sys.executable`` process can
+    have one (e.g. the real interpreter a venv's python.exe starts)."""
+    return [step for step in steps if step[1] == pid]
+
+
 def _clean_stop(monkeypatch, steps, *, sent: bool = True, then=None):
     def _request(pid):
         steps.append(("clean", pid))
@@ -882,7 +889,10 @@ def test_clean_stop_that_does_not_exit_ends_hard_with_a_warning(
         _clean_stop(monkeypatch, stop_steps)  # sent, but ignored
         with caplog.at_level("WARNING", logger=manager.__name__):
             manager._end_server_tree(proc.pid, proc, break_group=True)
-        assert stop_steps == [("clean", proc.pid), ("terminate", proc.pid)]
+        assert _server_steps(stop_steps, proc.pid) == [
+            ("clean", proc.pid),
+            ("terminate", proc.pid),
+        ]
         assert proc.poll() is not None
         assert "did not exit within 0.2 s of Ctrl+Break" in caplog.text
     finally:
@@ -899,7 +909,10 @@ def test_failed_clean_stop_ends_hard_at_once(monkeypatch, stop_steps):
         started = time.monotonic()
         manager._end_server_tree(proc.pid, proc, break_group=True)
         assert time.monotonic() - started < 10, "waited for a Ctrl+Break never sent"
-        assert stop_steps == [("clean", proc.pid), ("terminate", proc.pid)]
+        assert _server_steps(stop_steps, proc.pid) == [
+            ("clean", proc.pid),
+            ("terminate", proc.pid),
+        ]
         assert proc.poll() is not None
     finally:
         if proc.poll() is None:
@@ -928,7 +941,9 @@ def test_no_clean_stop_without_a_known_process_group(monkeypatch, stop_steps):
     try:
         _clean_stop(monkeypatch, stop_steps)
         manager._end_server_tree(proc.pid, proc)
-        assert stop_steps == [("terminate", proc.pid)]
+        # Sent to no process: a Ctrl+Break to group 0 reaches the whole console.
+        assert not [step for step in stop_steps if step[0] == "clean"]
+        assert _server_steps(stop_steps, proc.pid) == [("terminate", proc.pid)]
         assert proc.poll() is not None
     finally:
         if proc.poll() is None:

@@ -136,6 +136,14 @@ class RecordingGateway:
     async def cancel(self, target, tid):
         self.calls.append(("cancel", tid))
 
+    async def queue_close(self, target, tid, *, reason, interrupt_ids=None):
+        self.calls.append(("queue_close", tid, reason, interrupt_ids))
+        return f"{self.name}-close"
+
+    async def join_run(self, target, tid, run_id):
+        self.calls.append(("join_run", tid, run_id))
+        return "success"
+
 
 def _composite(
     read: RecordingGateway, execute: RecordingGateway
@@ -414,6 +422,20 @@ async def test_cancel_uuid_server_legacy_nothing():
     await comp.cancel(None, UUID)
     await comp.cancel(None, LEGACY)
     assert execute.calls == [("cancel", UUID)]
+    assert read.calls == []
+
+
+async def test_a_queued_close_uuid_server():
+    read, execute = RecordingGateway("r"), RecordingGateway("e")
+    comp = _composite(read, execute)
+    run_id = await comp.queue_close(
+        None, UUID, reason="rejected", interrupt_ids=["i-1"]
+    )
+    assert await comp.join_run(None, UUID, run_id) == "success"
+    assert execute.calls == [
+        ("queue_close", UUID, "rejected", ["i-1"]),
+        ("join_run", UUID, "e-close"),
+    ]
     assert read.calls == []
 
 
