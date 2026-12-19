@@ -326,7 +326,7 @@ class TestFeishuSendErrorCodes:
     @pytest.mark.parametrize(
         ("codes", "reply_to", "sent", "delays"),
         [
-            # No permission: plain text would fail too, so no fallback, no retry.
+            # IP not allowed: plain text would fail too, so no fallback, no retry.
             ([99991401], None, False, []),
             # Rate limited: one post per attempt, retried after the rate-limit delay.
             ([99991400, 99991400], None, False, [FeishuChannel._rate_limit_delay]),
