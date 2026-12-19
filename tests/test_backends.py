@@ -2900,6 +2900,110 @@ class TestDeleteBlocked:
         assert (tmp_path / "outside.txt").exists()
 
 
+# === Parallel file mutations ===
+
+
+class TestParallelFileMutations:
+    @pytest.mark.parametrize(
+        ("first", "second", "waits", "final"),
+        [
+            pytest.param(
+                ("edit", "/a.txt", "alpha", "ALPHA"),
+                ("edit", "/workspace/a.txt", "beta", "BETA"),
+                True,
+                "ALPHA\nBETA\n",
+                id="two-spellings",
+            ),
+            pytest.param(
+                ("write", "/new.txt", "one"),
+                ("edit", "/workspace/new.txt", "one", "two"),
+                True,
+                "two",
+                id="a-file-the-first-created",
+            ),
+            # One file on a disk that ignores case.
+            pytest.param(
+                ("write", "/new.txt", "one"),
+                ("write", "/workspace/NEW.txt", "two"),
+                True,
+                "two",
+                id="another-case",
+            ),
+            # Dangerous mode takes host paths and keeps their links.
+            pytest.param(
+                ("edit", "{ws}/a.txt", "alpha", "ALPHA"),
+                ("edit", "{ws}-link/a.txt", "beta", "BETA"),
+                True,
+                "ALPHA\nBETA\n",
+                id="through-a-link",
+                marks=pytest.mark.skipif(
+                    sys.platform == "win32", reason="POSIX symlinks"
+                ),
+            ),
+            pytest.param(
+                ("write", "/new.txt", "one"),
+                ("write", "/other.txt", "two"),
+                False,
+                "two",
+                id="another-file",
+            ),
+        ],
+    )
+    def test_a_call_waits_only_for_one_on_the_same_file(
+        self, tmp_workspace, monkeypatch, first, second, waits, final
+    ):
+        """The second call, on a backend of its own, starts while the first is
+        held: an edit between its read and its write, a write once the file
+        exists."""
+        from deepagents.backends import filesystem
+
+        Path(tmp_workspace, "a.txt").write_text("alpha\nbeta\n")
+        dangerous = "{ws}" in first[1]
+        if dangerous:
+            Path(f"{tmp_workspace}-link").symlink_to(tmp_workspace)
+
+        def mutation(method, path, *args):
+            backend = CustomSandboxBackend(root_dir=tmp_workspace, dangerous=dangerous)
+            return lambda: getattr(backend, method)(
+                path.format(ws=tmp_workspace), *args
+            )
+
+        run_first, run_second = mutation(*first), mutation(*second)
+        started, entered, waited, results = threading.Event(), threading.Event(), [], []
+
+        def call_second():
+            started.set()
+            results.append(run_second())
+
+        other = threading.Thread(target=call_second, daemon=True)
+
+        def hold_the_first(func):
+            def wrapper(*args):
+                if threading.current_thread() is other:
+                    entered.set()
+                    return func(*args)
+                result = func(*args)
+                other.start()
+                started.wait(timeout=5)
+                waited.append(not entered.wait(timeout=0.2 if waits else 5))
+                return result
+
+            return wrapper
+
+        for owner, name in (
+            (filesystem, "perform_string_replacement"),
+            (filesystem.FilesystemBackend, "write"),
+        ):
+            monkeypatch.setattr(owner, name, hold_the_first(getattr(owner, name)))
+
+        results.append(run_first())
+        other.join(timeout=5)
+
+        assert waited == [waits]
+        assert [result.error for result in results] == [None, None]
+        assert Path(tmp_workspace, Path(second[1]).name).read_text() == final
+
+
 # === CustomSandboxBackend._resolve_path ===
 
 

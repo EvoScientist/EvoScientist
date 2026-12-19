@@ -15,6 +15,7 @@ import pytest
 
 from EvoScientist.middleware.configurable_model import (
     ConfigurableModelMiddleware,
+    ModelResolutionError,
     _read_model_override,
 )
 
@@ -265,47 +266,65 @@ class TestCache:
 
 
 class TestResolveFailure:
-    """If get_chat_model raises, middleware must fall back to original model."""
+    """When an explicit model override cannot be built, fail with an actionable error."""
 
-    def test_sync_falls_back_when_resolve_raises(self):
+    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+    @pytest.mark.parametrize(
+        ("configurable", "expected_target"),
+        [
+            (
+                {"model": "claude-sonnet-5.5", "model_provider": "requesty"},
+                "requesty:claude-sonnet-5.5",
+            ),
+            ({"model": "doesnotexist"}, "doesnotexist"),
+        ],
+    )
+    async def test_raises_model_resolution_error_when_resolve_fails(
+        self, is_async, configurable, expected_target
+    ):
+        mw = ConfigurableModelMiddleware()
+        req = _make_request()
+        handler = (
+            AsyncMock(return_value="ok") if is_async else MagicMock(return_value="ok")
+        )
+        cause = ValueError("boom")
+
+        async def _call():
+            if is_async:
+                return await mw.awrap_model_call(req, handler)
+            return mw.wrap_model_call(req, handler)
+
+        with (
+            _patched_config(configurable),
+            patch("EvoScientist.llm.get_chat_model", side_effect=cause),
+            pytest.raises(ModelResolutionError) as exc_info,
+        ):
+            await _call()
+
+        msg = str(exc_info.value)
+        assert repr(expected_target) in msg
+        assert "boom" in msg
+        assert exc_info.value.__cause__ is cause
+        handler.assert_not_called()
+        req.override.assert_not_called()
+
+    def test_redacts_api_keys_in_cause_text(self, monkeypatch):
+        secret = "sk-test-secret-value-1234567890"
+        monkeypatch.setenv("OPENAI_API_KEY", secret)
         mw = ConfigurableModelMiddleware()
         req = _make_request()
         handler = MagicMock(return_value="ok")
+        cause = ValueError(f"invalid kwargs: api_key={secret}")
 
         with (
-            _patched_config({"model": "doesnotexist", "model_provider": "openai"}),
-            patch(
-                "EvoScientist.llm.get_chat_model",
-                side_effect=ValueError("unknown model"),
-            ),
+            _patched_config({"model": "gpt-5", "model_provider": "openai"}),
+            patch("EvoScientist.llm.get_chat_model", side_effect=cause),
+            pytest.raises(ModelResolutionError) as exc_info,
         ):
             mw.wrap_model_call(req, handler)
 
-        # Override never happened — handler called with original request.
-        handler.assert_called_once_with(req)
-        req.override.assert_not_called()
-
-    async def test_async_falls_back_when_resolve_raises(self):
-        mw = ConfigurableModelMiddleware()
-        req = _make_request()
-
-        called = []
-
-        async def handler(r):
-            called.append(r)
-            return "ok"
-
-        with (
-            _patched_config({"model": "doesnotexist", "model_provider": "openai"}),
-            patch(
-                "EvoScientist.llm.get_chat_model",
-                side_effect=ValueError("unknown model"),
-            ),
-        ):
-            result = await mw.awrap_model_call(req, handler)
-
-        assert result == "ok"
-        assert called == [req]
+        assert secret not in str(exc_info.value)
+        assert "<redacted>" in str(exc_info.value)
 
     def test_sync_raises_for_a_model_the_router_cannot_address(self):
         """A removed router short name fails the call instead of silently
