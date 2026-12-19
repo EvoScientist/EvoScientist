@@ -6,7 +6,7 @@ import asyncio
 import itertools
 import logging
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -71,6 +71,10 @@ _CANCEL_SECONDS = 3.0
 _REPLAY_QUIET_SECONDS = 2.0
 _REPLAY_FIRST_EVENT_SECONDS = 5.0
 _REPLAY_MAX_SECONDS = 30.0
+# The replay ends with the newest run's root completed/failed/interrupted. A
+# paused run's root interrupted goes out at its first input.requested, so the
+# rest of that run follows it: the skip ends once none arrives for this long.
+_REPLAY_SETTLE_SECONDS = 0.5
 # A read-back of a finished run ends when no envelope arrives for this long.
 _READ_BACK_FIRST_EVENT_SECONDS = 5.0
 # The read-back's budget for a run started past the replay cap: its
@@ -456,13 +460,23 @@ class _ThreadEvents:
         else:
             self._queue.put_nowait(None)
 
-    async def skip_replay(self) -> int:
+    async def skip_replay(
+        self, newest_run: Callable[[], Awaitable[str | None]] | None = None
+    ) -> int:
         """Drop envelopes until none arrives for the quiet window; return the count.
 
         The quiet window only starts after the first envelope. A fresh SSE can
         take longer than the quiet window to deliver the first replayed event,
         and treating that setup delay as the end of the replay would start the
         run too early and lose its live envelopes.
+
+        *newest_run* gives the id of the thread's newest finished run. It is
+        asked once the first envelope arrived, so the server has taken the
+        replay's snapshot: a run that started later is not the replay's, and
+        its end never comes. Once that run's root end has been skipped, the
+        quiet window shrinks to ``_REPLAY_SETTLE_SECONDS``. While waiting for
+        that end, a quiet stretch inside an open replayed run does not end the
+        skip; if that wait reaches the cap, ``_ReplayCapError`` is raised.
 
         Timeouts are read from the module ``_REPLAY_*`` constants when the
         constructor left them unset, so tests can lower them for the suite.
@@ -482,30 +496,81 @@ class _ThreadEvents:
         )
         deadline = self._clock() + max_seconds
         skipped = 0
+        end_run_id: str | None = None
+        ended_run_ids: set[str] = set()
+        # The replayed run whose root running came but not yet its root end.
+        open_run_id: str | None = None
+        # Seconds of the next quiet window already spent with nothing queued.
+        quiet_spent = 0.0
         while (left := deadline - self._clock()) > 0:
             # Wait longer for the first event than for later quiet gaps: a
             # fresh SSE can take a moment to deliver the first replayed
             # envelope. After that, a short quiet stretch means the replay
             # is done.
-            timeout = (
-                min(first_event_seconds, left)
-                if skipped == 0
-                else min(quiet_seconds, left)
-            )
+            # With the newest run known, the replay can only end at a run
+            # boundary: the server sends a replayed run's root end after a
+            # state read, which can stall for seconds under load, so a quiet
+            # stretch inside a run waits for the cap.
+            inside_run = False
+            if skipped == 0:
+                gap = first_event_seconds
+            elif end_run_id in ended_run_ids:
+                gap = _REPLAY_SETTLE_SECONDS
+            elif end_run_id is not None and open_run_id is not None:
+                inside_run = True
+                gap = left
+            else:
+                gap = quiet_seconds
+            if not inside_run:
+                gap -= quiet_spent
+                if gap <= 0:
+                    return skipped
+            timeout = min(gap, left)
             try:
                 event = await self._wait_for(self._queue.get(), timeout)
             except TimeoutError:
-                # A wait shorter than the quiet window means the overall cap
-                # trimmed the timeout, so replay is still unfinished.
-                if skipped > 0 and timeout < quiet_seconds:
+                # After the first envelope, raise if the cap cut the gap
+                # short or ended the wait inside an open run.
+                if skipped > 0 and (timeout < gap or inside_run):
                     raise _ReplayCapError(
                         f"Thread history replay did not finish within {max_seconds:g}s"
                     ) from None
                 return skipped
+            quiet_spent = 0.0
             if event is None or isinstance(event, Exception):
                 self._queue.put_nowait(event)
                 return skipped
             skipped += 1
+            raw_event = _as_raw_map(event)
+            if (
+                raw_event is not None
+                and (run_id := _synth_event_run_id(raw_event)) is not None
+            ):
+                phase = _root_lifecycle_phase(raw_event)
+                if phase == "running":
+                    open_run_id = run_id
+                elif phase in _ROOT_END_PHASES:
+                    ended_run_ids.add(run_id)
+                    if open_run_id == run_id:
+                        open_run_id = None
+            if skipped == 1 and newest_run is not None:
+                # Bounded by the quiet window: a stalled lookup leaves no
+                # marker, and the replay goes on as without one. Envelopes
+                # keep queuing meanwhile; with none queued, the replay has
+                # been quiet for the whole lookup.
+                lookup_started = self._clock()
+                try:
+                    end_run_id = await self._wait_for(
+                        newest_run(), min(quiet_seconds, left)
+                    )
+                except TimeoutError:
+                    logger.warning(
+                        "Reading the newest run took over %gs; waiting for the "
+                        "history replay to go quiet instead",
+                        quiet_seconds,
+                    )
+                if self._queue.empty():
+                    quiet_spent = self._clock() - lookup_started
         # Hitting the cap means replay is still producing envelopes. Starting
         # the run now would miss its live events on this connection.
         raise _ReplayCapError(
@@ -1413,6 +1478,29 @@ class LangGraphServerGateway:
         on_run_attempt()
         return await self._find_run_for_request(thread_id, request_id)
 
+    async def _newest_finished_run_id(self, thread_id: str) -> str | None:
+        """The id of the thread's newest run if its replay ends, else None.
+
+        The replay sends a run's end only for success, error and interrupted:
+        langgraph-api reports any other status, a timeout too, as running.
+        """
+        try:
+            runs = await self.thread_store.client.runs.list(
+                thread_id, limit=1, select=["run_id", "status"]
+            )
+        except Exception:
+            logger.warning(
+                "Could not read the newest run of thread %s; waiting for its "
+                "history replay to go quiet instead",
+                thread_id,
+                exc_info=True,
+            )
+            return None
+        if not runs or runs[0].get("status") not in ("success", "error", "interrupted"):
+            return None
+        run_id = runs[0].get("run_id")
+        return str(run_id) if run_id else None
+
     async def _thread_is_busy(self, thread_id: str) -> bool:
         """Whether a run is in flight on the thread; ``False`` when unknown."""
         try:
@@ -2167,7 +2255,9 @@ class LangGraphServerGateway:
                 if state_values or not process_value_messages:
                     replay_cap: _ReplayCapError | None = None
                     try:
-                        await events.skip_replay()
+                        await events.skip_replay(
+                            lambda: self._newest_finished_run_id(request.thread_id)
+                        )
                     except _ReplayCapError as exc:
                         replay_cap = exc
                     if isinstance(

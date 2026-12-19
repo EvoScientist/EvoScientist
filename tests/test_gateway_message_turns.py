@@ -492,6 +492,132 @@ async def test_second_turn_ignores_replayed_history():
     assert stream.lost_live_events is False
 
 
+def _finished_run(run_id: str, status: str = "success") -> dict[str, Any]:
+    return {"run_id": run_id, "status": status, "metadata": {}}
+
+
+@pytest.fixture
+def marker_only(monkeypatch):
+    """A quiet window past the turn guard: a turn ends its skip at the newest
+    run's replayed end or not at all."""
+    monkeypatch.setattr(server_mod, "_REPLAY_QUIET_SECONDS", 60.0)
+    monkeypatch.setattr(server_mod, "_REPLAY_SETTLE_SECONDS", 0.01)
+
+
+@pytest.mark.parametrize(
+    ("status", "end"),
+    [("success", "completed"), ("error", "failed"), ("interrupted", "interrupted")],
+    ids=["success", "error", "interrupted"],
+)
+async def test_turn_starts_its_run_once_the_newest_runs_end_is_replayed(
+    status, end, marker_only
+):
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[
+            _lifecycle("run-1", "running"),
+            _text("new answer", "1-0"),
+            _finish(),
+            _lifecycle("run-1", "completed"),
+        ],
+        replay=[*_earlier_run("run-0", "old answer")[:-1], _lifecycle("run-0", end)],
+        stay_open=True,
+    )
+    stream.run.earlier_runs = [_finished_run("run-0", status)]
+    gateway, _ = _gateway(stream, values=_EARLIER_STATE)
+
+    events = await _turn(gateway, "second")
+
+    assert _texts(events) == ["new answer"]
+    assert stream.lost_live_events is False
+
+
+@pytest.mark.parametrize(
+    "newest", ["running", "timeout", "lookup-fails", "not-replayed"], ids=str
+)
+async def test_turn_without_a_replayed_newest_run_end_waits_for_the_quiet_window(
+    newest, monkeypatch
+):
+    """No usable end: the newest run is still running, ended with a status
+    the replay sends no end for (timeout), the lookup fails, or the server
+    has no stored stream of it (a restart). The quiet window ends the skip,
+    never the settle."""
+    monkeypatch.setattr(server_mod, "_REPLAY_SETTLE_SECONDS", 60.0)
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[
+            _text("new answer", "1-0"),
+            _finish(),
+            _lifecycle("run-1", "completed"),
+        ],
+        replay=_earlier_run("run-0", "old answer"),
+        stay_open=True,
+    )
+    stream.run.earlier_runs = [
+        _finished_run("run-5")
+        if newest == "not-replayed"
+        else _finished_run(
+            "run-0", newest if newest in ("running", "timeout") else "success"
+        )
+    ]
+    gateway, _ = _gateway(stream, values=_EARLIER_STATE)
+    if newest == "lookup-fails":
+        runs = gateway.thread_store.client.runs
+
+        async def unreadable(thread_id: str, **kwargs: Any) -> list[dict[str, Any]]:
+            raise ConnectionError("server busy")
+
+        runs.list = unreadable
+
+    events = await _turn(gateway, "second")
+
+    assert _texts(events) == ["new answer"]
+    assert stream.lost_live_events is False
+
+
+class _StalledReplayStream(FakeLangGraphThreadStream):
+    """The server's replay stalls before an older run's root end, longer than
+    the quiet window (its state read under load)."""
+
+    async def _thread_events(self) -> AsyncIterator[dict[str, Any]]:
+        for index, event in enumerate(self.replay):
+            if index == 2:
+                await asyncio.sleep(0.2)
+            yield event
+        if self.run.started.is_set():
+            self.lost_live_events = True
+        else:
+            await self.run.started.wait()
+            async for event in self._iter_events():
+                yield event
+        await asyncio.Event().wait()
+
+
+async def test_turn_after_a_replay_stalled_inside_a_run_reads_its_run_live(
+    monkeypatch,
+):
+    monkeypatch.setattr(server_mod, "_REPLAY_SETTLE_SECONDS", 0.01)
+    stream = _StalledReplayStream(
+        THREAD_ID,
+        events=[
+            _lifecycle("run-1", "running"),
+            _text("new answer", "1-0"),
+            _finish(),
+            _lifecycle("run-1", "completed"),
+        ],
+        replay=_STALLED_REPLAY,
+    )
+    stream.run.earlier_runs = [_finished_run("run-a"), _finished_run("run-b")]
+    gateway, _ = _gateway(stream, values=_EARLIER_STATE)
+    gateway.events = _Notices()
+
+    events = await _turn(gateway, "second")
+
+    assert _texts(events) == ["new answer"]
+    assert stream.lost_live_events is False
+    assert gateway.events.lines == []
+
+
 async def test_starts_the_run_after_a_long_history_replay(long_first_waits):
     replay = [
         event
@@ -555,10 +681,10 @@ async def test_replay_is_skipped_only_when_the_thread_has_state(
     calls = 0
     original = _ThreadEvents.skip_replay
 
-    async def counting_skip(self):
+    async def counting_skip(self, *args):
         nonlocal calls
         calls += 1
-        return await original(self)
+        return await original(self, *args)
 
     with patch.object(_ThreadEvents, "skip_replay", counting_skip):
         events = await _turn(gateway, "hi")
@@ -1034,6 +1160,270 @@ async def test_skip_replay_returns_zero_when_no_envelope_arrives():
 
     assert skipped == 0
     assert clock.now == 1.0
+
+
+def _arrivals_wait_for(
+    clock: _Clock, arrivals: list[float], *, lookup_seconds: float = 0.0
+):
+    """``wait_for`` on a fake clock where envelope ``i`` arrives at ``arrivals[i]``
+    and the newest-run lookup takes ``lookup_seconds``."""
+    pending = list(arrivals)
+
+    async def wait_for(awaitable, timeout):
+        if awaitable.__name__ != "get":
+            if lookup_seconds > timeout:
+                awaitable.close()
+                clock.now += timeout
+                raise TimeoutError
+            clock.now += lookup_seconds
+            return await awaitable
+        if pending and pending[0] - clock.now <= timeout:
+            clock.now = max(clock.now, pending.pop(0))
+            return await awaitable
+        awaitable.close()
+        clock.now += timeout
+        raise TimeoutError
+
+    return wait_for
+
+
+@pytest.mark.parametrize(
+    ("newest", "wait_after_replay"),
+    [
+        pytest.param("run-0", "settle", id="newest-run-ended"),
+        pytest.param("run-9", "quiet", id="newest-run-not-replayed"),
+        pytest.param(None, "quiet", id="no-newest-run"),
+    ],
+)
+async def test_skip_replay_ends_a_settle_after_the_newest_runs_end(
+    newest, wait_after_replay
+):
+    """The newest finished run's root end is the replay's last run: a settle
+    after it ends the skip. Any other run's end leaves the quiet window."""
+    clock = _Clock()
+    replay = [*_earlier_run("run-old", "a"), *_earlier_run("run-0", "b")]
+    # A run boundary has a longer gap: the server reads the state there.
+    arrivals = [0.1, 0.2, 0.3, 0.4, 0.8, 0.9, 1.0, 1.1]
+    asked_at: list[float] = []
+
+    async def newest_run() -> str | None:
+        asked_at.append(clock.now)
+        return newest
+
+    async with _ThreadEvents(
+        _source(replay, then_wait=True),
+        quiet_seconds=2.0,
+        first_event_seconds=5.0,
+        max_seconds=30.0,
+        clock=clock,
+        wait_for=_arrivals_wait_for(clock, arrivals),
+    ) as events:
+        skipped = await events.skip_replay(newest_run)
+
+    assert skipped == len(replay)
+    # Asked once, after the first envelope: the server's replay is fixed then.
+    assert asked_at == [0.1]
+    wait = server_mod._REPLAY_SETTLE_SECONDS if wait_after_replay == "settle" else 2.0
+    assert clock.now == pytest.approx(1.1 + wait)
+
+
+async def _newest_run_0() -> str | None:
+    return "run-0"
+
+
+async def test_skip_replay_uses_a_newest_run_lookup_within_the_quiet_window():
+    """The envelopes queued during the lookup are skipped, and the skip ends a
+    settle after the newest run's end."""
+    clock = _Clock()
+    replay = _earlier_run("run-0", "old")
+    async with _ThreadEvents(
+        _source(replay, then_wait=True),
+        quiet_seconds=2.0,
+        first_event_seconds=5.0,
+        max_seconds=30.0,
+        clock=clock,
+        wait_for=_arrivals_wait_for(clock, [0.1, 0.2, 0.3, 0.4], lookup_seconds=1.5),
+    ) as events:
+        skipped = await events.skip_replay(_newest_run_0)
+
+    assert skipped == len(replay)
+    assert clock.now == pytest.approx(1.6 + server_mod._REPLAY_SETTLE_SECONDS)
+
+
+@pytest.mark.parametrize(
+    ("second_at", "skipped_count", "ends_at"),
+    [
+        # Within what the lookup left of the window: the window restarts.
+        pytest.param(1.8, 3, 4.5, id="next-envelope-in-time"),
+        # The lookup spent 1.5 s of the 2 s window: the skip ends at 2.1 s.
+        pytest.param(2.2, 1, 2.1, id="window-runs-out"),
+    ],
+)
+async def test_skip_replay_counts_a_quiet_lookup_only_toward_the_next_gap(
+    second_at, skipped_count, ends_at
+):
+    clock = _Clock()
+    looked_up = asyncio.Event()
+
+    async def held_replay() -> AsyncIterator[Any]:
+        yield _lifecycle("run-0", "running")
+        await looked_up.wait()
+        yield _text("a", "0-1")
+        yield _text("b", "0-2")
+        await asyncio.Event().wait()
+
+    async def newest_run() -> str | None:
+        looked_up.set()
+        return None
+
+    async with _ThreadEvents(
+        held_replay(),
+        quiet_seconds=2.0,
+        first_event_seconds=5.0,
+        max_seconds=30.0,
+        clock=clock,
+        wait_for=_arrivals_wait_for(
+            clock, [0.1, second_at, second_at + 0.7], lookup_seconds=1.5
+        ),
+    ) as events:
+        skipped = await events.skip_replay(newest_run)
+
+    assert skipped == skipped_count
+    assert clock.now == pytest.approx(ends_at)
+
+
+@pytest.mark.parametrize(
+    ("replay", "arrivals", "ends_at"),
+    [
+        # Quiet since its only envelope: a quiet window after it.
+        pytest.param([_lifecycle("run-0", "running")], [0.1], 2.1, id="quiet"),
+        # The rest arrived during the lookup, at unknown times: a full quiet
+        # window after the last one is drained, when the lookup gives up.
+        pytest.param(
+            _earlier_run("run-0", "old"), [0.1, 0.2, 0.3, 0.4], 4.1, id="queued"
+        ),
+    ],
+)
+async def test_skip_replay_after_a_stalled_newest_run_lookup_ends_at_the_quiet_window(
+    replay, arrivals, ends_at
+):
+    """A lookup that never returns leaves no marker; the quiet window applies."""
+    clock = _Clock()
+    async with _ThreadEvents(
+        _source(replay, then_wait=True),
+        quiet_seconds=2.0,
+        first_event_seconds=5.0,
+        max_seconds=30.0,
+        clock=clock,
+        wait_for=_arrivals_wait_for(clock, arrivals, lookup_seconds=math.inf),
+    ) as events:
+        skipped = await events.skip_replay(_newest_run_0)
+
+    assert skipped == len(replay)
+    assert clock.now == pytest.approx(ends_at)
+
+
+async def test_skip_replay_skips_a_paused_runs_tail_after_its_end():
+    """A paused run's root ``interrupted`` comes before the rest of the run:
+    envelopes within the settle are still the replay's."""
+    clock = _Clock()
+    replay = [
+        _lifecycle("run-0", "running"),
+        _input_requested([]),
+        _lifecycle("run-0", "interrupted"),
+        _text("tail", "2-1"),
+        _finish("2-2"),
+    ]
+
+    async def newest_run() -> str | None:
+        return "run-0"
+
+    async with _ThreadEvents(
+        _source(replay, then_wait=True),
+        quiet_seconds=2.0,
+        first_event_seconds=5.0,
+        max_seconds=30.0,
+        clock=clock,
+        wait_for=_arrivals_wait_for(clock, [0.1, 0.2, 0.3, 0.6, 0.9]),
+    ) as events:
+        skipped = await events.skip_replay(newest_run)
+        rest = await events.next_within(0)
+
+    assert skipped == len(replay)
+    assert rest is server_mod._QUIET
+
+
+_STALLED_REPLAY = [
+    _lifecycle("run-a", "running"),
+    _text("a", "0-1"),
+    # The server's state read before run-a's root end stalls here.
+    _lifecycle("run-a", "completed"),
+    *_earlier_run("run-b", "b"),
+]
+
+
+async def test_skip_replay_waits_past_the_quiet_window_inside_an_unfinished_run():
+    """With the newest run known, a stall before an older run's root end is
+    not the end of the replay: the skip ends a settle after the newest run's."""
+    clock = _Clock()
+
+    async def newest_run() -> str | None:
+        return "run-b"
+
+    async with _ThreadEvents(
+        _source(_STALLED_REPLAY, then_wait=True),
+        quiet_seconds=2.0,
+        first_event_seconds=5.0,
+        max_seconds=30.0,
+        clock=clock,
+        wait_for=_arrivals_wait_for(clock, [0.1, 0.2, 4.4, 4.5, 4.6, 4.7, 4.8]),
+    ) as events:
+        skipped = await events.skip_replay(newest_run)
+
+    assert skipped == len(_STALLED_REPLAY)
+    assert clock.now == pytest.approx(4.8 + server_mod._REPLAY_SETTLE_SECONDS)
+
+
+async def test_skip_replay_raises_at_the_cap_inside_an_unfinished_run():
+    clock = _Clock()
+
+    async def newest_run() -> str | None:
+        return "run-b"
+
+    async with _ThreadEvents(
+        _source(_STALLED_REPLAY[:2], then_wait=True),
+        quiet_seconds=2.0,
+        first_event_seconds=5.0,
+        max_seconds=30.0,
+        clock=clock,
+        wait_for=_arrivals_wait_for(clock, [0.1, 0.2]),
+    ) as events:
+        with pytest.raises(server_mod._ReplayCapError):
+            await events.skip_replay(newest_run)
+
+    assert clock.now == pytest.approx(30.0)
+
+
+async def test_skip_replay_without_a_newest_run_stops_at_the_quiet_window_inside_a_run():
+    """No newest run (still running, or the lookup failed): today's quiet
+    window, wherever the replay is."""
+    clock = _Clock()
+
+    async def newest_run() -> str | None:
+        return None
+
+    async with _ThreadEvents(
+        _source(_STALLED_REPLAY[:2], then_wait=True),
+        quiet_seconds=2.0,
+        first_event_seconds=5.0,
+        max_seconds=30.0,
+        clock=clock,
+        wait_for=_arrivals_wait_for(clock, [0.1, 0.2]),
+    ) as events:
+        skipped = await events.skip_replay(newest_run)
+
+    assert skipped == 2
+    assert clock.now == pytest.approx(2.2)
 
 
 async def test_thread_events_closes_its_reader():
@@ -3578,9 +3968,9 @@ async def test_past_the_replay_cap_a_refused_start_shows_no_line(
     capped: list[server_mod._ReplayCapError] = []
     skip_replay = server_mod._ThreadEvents.skip_replay
 
-    async def recording_skip(self: server_mod._ThreadEvents) -> int:
+    async def recording_skip(self: server_mod._ThreadEvents, *args: Any) -> int:
         try:
-            return await skip_replay(self)
+            return await skip_replay(self, *args)
         except server_mod._ReplayCapError as exc:
             capped.append(exc)
             raise
@@ -4741,6 +5131,58 @@ async def test_resume_behind_a_busy_run_skips_its_sibling_envelopes():
             _lifecycle("run-1", "completed"),
         ],
     )
+    gateway, threads = _gateway(
+        stream, values=_EARLIER_STATE, interrupts=[_STATE_INTERRUPT]
+    )
+    threads.threads[0]["status"] = "busy"
+
+    events = await _turn(
+        gateway, Command(resume={"interrupt-1": {"decisions": [{"type": "approve"}]}})
+    )
+
+    assert [e for e in events if e.get("instance_id") == "tools:task-2"] == []
+    assert [e["instance_id"] for e in _subagent_events(events)] == [
+        "tools:task-1",
+        "tools:task-1",
+    ]
+
+
+async def test_resume_behind_a_busy_run_ended_by_its_replayed_pause_skips_its_siblings(
+    marker_only,
+):
+    """A guard for a race: the skip ends at the newest run's replayed end while
+    the thread reads busy (a run created after the lookup). The busy run's
+    envelopes, which carry no run id, stay out of the resume."""
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[
+            {
+                "method": "tools",
+                "params": {
+                    "namespace": ["tools:task-2"],
+                    "data": {
+                        "event": "tool-finished",
+                        "tool_call_id": "sub-2",
+                        "tool_name": "read_file",
+                        "output": "contents",
+                    },
+                },
+                "event_id": "1-10",
+            },
+            _lifecycle("run-0", "completed", ["tools:task-2"]),
+            _lifecycle("run-1", "running"),
+            _subagent_lifecycle_started("task-1", "research"),
+            _lifecycle("run-1", "completed", ["tools:task-1"]),
+            _lifecycle("run-1", "completed"),
+        ],
+        replay=[
+            _lifecycle("run-0", "running"),
+            _input_requested([]),
+            _lifecycle("run-0", "interrupted"),
+        ],
+        stay_open=True,
+    )
+    stream.run.earlier_runs = [_finished_run("run-0")]
     gateway, threads = _gateway(
         stream, values=_EARLIER_STATE, interrupts=[_STATE_INTERRUPT]
     )
