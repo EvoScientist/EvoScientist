@@ -533,14 +533,22 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
     # ── Send (template method overrides) ──────────────────────────
 
-    async def _feishu_send(self, url: str, body: dict, headers: dict) -> bool:
-        """POST to Feishu API and return True if code==0."""
-        try:
-            resp = await self._http_client.post(url, json=body, headers=headers)
-            return resp.json().get("code") == 0
-        except Exception as e:
-            logger.warning(f"Feishu send error: {e}")
-            return False
+    async def _feishu_send(self, url: str, body: dict, headers: dict) -> None:
+        """POST to the Feishu API, raising if the reply's ``code`` is not 0.
+
+        The error names Feishu's code and message, so the retry patterns
+        above can tell a permission error or a rate limit from a transient
+        failure.
+        """
+        resp = await self._http_client.post(url, json=body, headers=headers)
+        data = resp.json()
+        code = data.get("code")
+        if code != 0:
+            raise RuntimeError(f"Feishu send failed ({code}): {data.get('msg', '')}")
+
+    def _fallback_may_help(self, exc: RuntimeError) -> bool:
+        """False for a non-retryable or rate-limit error; a fallback would fail too."""
+        return self._extract_retry_after(exc) not in (None, self._rate_limit_delay)
 
     async def _send_chunk(
         self,
@@ -566,8 +574,13 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
                     "msg_type": "text",
                     "content": json.dumps({"text": formatted_text}),
                 }
-            if await self._feishu_send(reply_url, body, headers):
+            try:
+                await self._feishu_send(reply_url, body, headers)
                 return
+            except RuntimeError as e:
+                if not self._fallback_may_help(e):
+                    raise
+                logger.warning(f"Feishu reply failed, sending as a new message: {e}")
 
         # Normal send (non-reply or reply fallback)
         url = (
@@ -582,8 +595,13 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
                 "msg_type": "post",
                 "content": json.dumps(post_content),
             }
-            if await self._feishu_send(url, body, headers):
+            try:
+                await self._feishu_send(url, body, headers)
                 return
+            except RuntimeError as e:
+                if not self._fallback_may_help(e):
+                    raise
+                logger.warning(f"Feishu rich-text send failed, sending plain text: {e}")
 
         # Fallback: plain text
         body = {
@@ -591,8 +609,7 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             "msg_type": "text",
             "content": json.dumps({"text": formatted_text}),
         }
-        if not await self._feishu_send(url, body, headers):
-            raise RuntimeError("Feishu send failed")
+        await self._feishu_send(url, body, headers)
 
     # ── Media helpers ──────────────────────────────────────────────
 
@@ -738,8 +755,7 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
                 "content": json.dumps({"file_key": data["file_key"]}),
             }
 
-        if not await self._feishu_send(send_url, body, headers):
-            return False
+        await self._feishu_send(send_url, body, headers)
 
         # Send caption as a separate text message if provided
         if caption:
@@ -748,7 +764,10 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
                 "msg_type": "text",
                 "content": json.dumps({"text": caption}),
             }
-            await self._feishu_send(send_url, cap_body, headers)
+            try:
+                await self._feishu_send(send_url, cap_body, headers)
+            except Exception as e:
+                logger.warning(f"Feishu caption send failed: {e}")
 
         return True
 
