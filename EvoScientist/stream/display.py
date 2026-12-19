@@ -2263,7 +2263,6 @@ def _run_streaming(
             for event in late:
                 if event["type"] == "tool_result" and event["id"] in detached:
                     state.handle_event(event)
-                    detached[event["id"]].cut = not event.get("success", True)
             for sa in detached.values():
                 if sa.detached and cut:
                     sa.detached = False

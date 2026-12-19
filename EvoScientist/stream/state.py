@@ -251,6 +251,7 @@ class StreamState:
                 if sa.detached and sa.parent_tool_call_id == event["id"]:
                     # The result of its ``task``: it has ended.
                     sa.detached = False
+                    sa.cut = not event.get("success", True)
             self.tool_results.append(
                 {
                     "name": result_name,

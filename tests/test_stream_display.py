@@ -255,7 +255,8 @@ def test_subagent_left_running_at_a_pause_reads_unfinished_until_its_task_result
     success,
 ):
     """The sub-agent goes on in the background while another one asks: it
-    reads so until the result of its ``task`` call arrives."""
+    reads so until the result of its ``task`` call arrives, then reads as
+    that result ended it."""
     state = StreamState()
     for event in (
         {
@@ -317,6 +318,7 @@ def test_subagent_left_running_at_a_pause_reads_unfinished_until_its_task_result
     )
 
     assert "continues in the background" not in shown()
+    assert ("did not finish" in shown()) is not success
 
 
 def test_streaming_display_keeps_narration_separate_when_answer_streams():
