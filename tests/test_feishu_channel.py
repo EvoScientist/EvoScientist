@@ -1,5 +1,6 @@
 """Tests for Feishu channel implementation."""
 
+import asyncio
 import json
 import sys
 from typing import ClassVar
@@ -15,6 +16,7 @@ from EvoScientist.channels.feishu.channel import (
     _parse_inline_elements,
     _parse_inline_text,
 )
+from EvoScientist.channels.retry import RetryConfig
 
 
 class TestFeishuChannel:
@@ -298,6 +300,79 @@ class TestFeishuSendChunk:
         # Should call the reply API endpoint
         first_call_url = channel._http_client.post.call_args_list[0][0][0]
         assert "reply" in first_call_url
+
+
+class TestFeishuSendErrorCodes:
+    """Feishu's error code decides whether a failed send falls back to a
+    simpler form, and whether and when it is retried."""
+
+    @staticmethod
+    def _channel(codes):
+        channel = FeishuChannel(
+            FeishuConfig(app_id="test-app", app_secret="test-secret")
+        )
+        channel._access_token = "fake-token"
+        channel._token_expires = 9999999999
+        channel._retry_config = RetryConfig(attempts=2, jitter=0.0)
+        responses = []
+        for code in codes:
+            response = MagicMock()
+            response.json.return_value = {"code": code, "msg": "failed"}
+            responses.append(response)
+        channel._http_client = MagicMock()
+        channel._http_client.post = AsyncMock(side_effect=responses)
+        return channel
+
+    @pytest.mark.parametrize(
+        ("codes", "reply_to", "sent", "delays"),
+        [
+            # No permission: plain text would fail too, so no fallback, no retry.
+            ([99991401], None, False, []),
+            # Rate limited: one post per attempt, retried after the rate-limit delay.
+            ([99991400, 99991400], None, False, [FeishuChannel._rate_limit_delay]),
+            # A rejected rich-text body: plain text goes through.
+            ([230001, 0], None, True, []),
+            # A rate-limited reply is retried as a reply, not posted outside the thread.
+            ([99991400, 0], "om_1", True, [FeishuChannel._rate_limit_delay]),
+        ],
+    )
+    async def test_error_code_decides_the_fallback_and_the_retry(
+        self, monkeypatch, codes, reply_to, sent, delays
+    ):
+        channel = self._channel(codes)
+        sleep = AsyncMock()
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+
+        result = await channel.send(
+            OutboundMessage(
+                channel="feishu", chat_id="oc_1", content="hi", reply_to=reply_to
+            )
+        )
+
+        assert result is sent
+        posts = channel._http_client.post.await_args_list
+        assert len(posts) == len(codes)
+        assert [c.args[0] for c in sleep.await_args_list] == delays
+        if reply_to:
+            assert all(c.args[0].endswith(f"/{reply_to}/reply") for c in posts)
+
+    @pytest.mark.parametrize(
+        ("codes", "sent"),
+        [
+            # The caption fails after the file went: the file counts.
+            ([0, 99991401], True),
+            # The file fails: no caption is sent.
+            ([99991401], False),
+        ],
+    )
+    async def test_media_send_reports_the_file_not_the_caption(self, codes, sent):
+        channel = self._channel(codes)
+        channel._upload_feishu_resource = AsyncMock(return_value={"file_key": "f_1"})
+
+        result = await channel.send_media("oc_1", "report.pdf", caption="the report")
+
+        assert result is sent
+        assert channel._http_client.post.await_count == len(codes)
 
 
 class TestFeishuMarkdownConversion:
