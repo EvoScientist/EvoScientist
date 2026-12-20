@@ -177,6 +177,7 @@ class TestFeishuErrorPatterns:
         config = FeishuConfig()
         channel = FeishuChannel(config)
         assert "99991400" in channel._rate_limit_patterns
+        assert "230020" in channel._rate_limit_patterns
         assert "频率限制" in channel._rate_limit_patterns
 
     def test_rate_limit_returns_delay(self):
@@ -186,6 +187,21 @@ class TestFeishuErrorPatterns:
         result = channel._extract_retry_after(exc)
         assert result is not None
         assert result == channel._rate_limit_delay
+
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "error code 230002: bot is not in the group",
+            "error code 230006: bot ability is off",
+            "error code 230013: user outside availability",
+            "error code 230027: missing permission",
+            "error code 230035: not allowed to send in this chat",
+        ],
+    )
+    def test_send_api_codes_are_not_retried(self, message):
+        channel = FeishuChannel(FeishuConfig())
+        assert channel._extract_retry_after(Exception(message)) is None
 
 
 class TestFeishuWebhookEvent:
@@ -716,3 +732,26 @@ class TestFeishuWebhookSignatureBypass:
         resp = await channel._handle_event(_FakeFeishuRequest(self.FORGED_V2_EVENT))
         assert resp.status == 200
         channel._on_message.assert_called_once()
+
+
+class TestFeishuSendApiCodes:
+    """Codes the send and reply APIs report on their own."""
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "error code 230002: bot is not in the group",
+            "error code 230006: bot ability is off",
+            "error code 230013: user outside availability",
+            "error code 230027: missing permission",
+            "error code 230035: not allowed to send in this chat",
+        ],
+    )
+    def test_send_api_codes_are_not_retried(self, message):
+        channel = FeishuChannel(FeishuConfig())
+        assert channel._extract_retry_after(Exception(message)) is None
+
+    def test_send_api_rate_limit_gets_the_rate_limit_delay(self):
+        channel = FeishuChannel(FeishuConfig())
+        delay = channel._extract_retry_after(Exception("error code 230020"))
+        assert delay == channel._rate_limit_delay
