@@ -264,8 +264,18 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         "99991401",  # permission denied
         "99991663",  # no permission
         "99991672",  # feature not enabled
+        "230002",  # bot is not in the group
+        "230006",  # bot ability is turned off
+        "230013",  # user outside the bot's availability
+        "230027",  # missing permission for the send API
+        "230035",  # not allowed to send in this chat
     )
-    _rate_limit_patterns = ("99991400", "rate limit", "频率限制")
+    _rate_limit_patterns = (
+        "99991400",  # platform-wide rate limit
+        "230020",  # send and reply API limit: 5 messages per second per chat
+        "rate limit",
+        "频率限制",
+    )
     _rate_limit_delay = 2.0
 
     def __init__(self, config: FeishuConfig):
