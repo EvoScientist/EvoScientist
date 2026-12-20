@@ -237,6 +237,9 @@ class _PerRunLimitsSummarizationMiddleware(SummarizationMiddleware):
             summary_prompt=summary_prompt,
             trim_tokens_to_summarize=trim_tokens_to_summarize,
             truncate_args_settings=defaults["truncate_args_settings"],
+            # Keep the summary a separate call. Upstream's default continues the
+            # agent's own request, so the summary text no longer streams.
+            reuse_agent_prompt=False,
         )
         self._model_retry = model_retry
         self._construction_model: Any = construction_model
