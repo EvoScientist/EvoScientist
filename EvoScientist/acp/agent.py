@@ -366,8 +366,8 @@ class EvoScientistAgent:
         self._forms = getattr(elicitation, "form", None) is not None
         self._subagents = getattr(client_capabilities, "subagents", None) is not None
         auth = getattr(client_capabilities, "auth", None)
-        # Clients older than `auth.terminal`, the ACP registry's check among
-        # them, advertise terminal sign-in with this hint instead.
+        # The ACP registry's auth check sends only this older hint; drop this
+        # check once theirs sends `auth.terminal`.
         hints = getattr(client_capabilities, "field_meta", None) or {}
         auth_methods = []
         if getattr(auth, "terminal", None) or hints.get("terminal-auth"):
