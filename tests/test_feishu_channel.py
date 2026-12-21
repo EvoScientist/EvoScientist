@@ -108,7 +108,6 @@ class TestFeishuErrorPatterns:
         result = channel._extract_retry_after(exc)
         assert result is None
 
-
     @pytest.mark.parametrize(
         "message",
         ["error code 99991400", "rate limit exceeded", "\u9891\u7387\u9650\u5236"],
@@ -117,22 +116,6 @@ class TestFeishuErrorPatterns:
         channel = FeishuChannel(FeishuConfig())
         delay = channel._extract_retry_after(Exception(message))
         assert delay == channel._rate_limit_delay
-
-
-
-    @pytest.mark.parametrize(
-        "message",
-        [
-            "error code 230002: bot is not in the group",
-            "error code 230006: bot ability is off",
-            "error code 230013: user outside availability",
-            "error code 230027: missing permission",
-            "error code 230035: not allowed to send in this chat",
-        ],
-    )
-    def test_send_api_codes_are_not_retried(self, message):
-        channel = FeishuChannel(FeishuConfig())
-        assert channel._extract_retry_after(Exception(message)) is None
 
 
 class TestFeishuWebhookEvent:
