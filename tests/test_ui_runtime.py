@@ -25,7 +25,7 @@ def test_normalize_ui_backend_defaults_to_cli():
 def test_normalize_ui_backend_accepts_known_values():
     assert normalize_ui_backend("cli") == "cli"
     assert normalize_ui_backend("tui") == "tui"
-    assert normalize_ui_backend("TUI") == "tui"
+    assert normalize_ui_backend(" CLI ") == "cli"
 
 
 def test_normalize_ui_backend_unknown_lands_where_the_config_file_does():
@@ -49,8 +49,7 @@ def test_resolve_ui_backend_keeps_tui_when_available(monkeypatch):
     assert resolve_ui_backend("tui") == "tui"
 
 
-@pytest.mark.parametrize("ui_backend", ["tui", "cli"])
-def test_run_streaming_runs_a_failing_turn_once(monkeypatch, ui_backend):
+def test_run_streaming_runs_a_failing_turn_once(monkeypatch):
     """A turn that fails is not run again: its tools have already run."""
     attempts = 0
 
@@ -66,7 +65,7 @@ def test_run_streaming_runs_a_failing_turn_once(monkeypatch, ui_backend):
 
     with pytest.raises(RuntimeError, match="boom"):
         run_streaming(
-            ui_backend=ui_backend,
+            ui_backend="cli",
             agent=object(),
             message="hello",
             thread_id="t1",
@@ -148,18 +147,8 @@ async def test_async_streaming_can_recover_foreground_task_after_cancel(monkeypa
             time.sleep(0.001)
         return "[Stopped.]"
 
-    cleanup_called = False
-
-    async def fake_cleanup() -> None:
-        nonlocal cleanup_called
-        cleanup_called = True
-
     monkeypatch.setattr(
         "EvoScientist.cli.tui_runtime.run_streaming", fake_run_streaming
-    )
-    monkeypatch.setattr(
-        "EvoScientist.middleware.code_interpreter.aclose_code_interpreters",
-        fake_cleanup,
     )
 
     task = asyncio.create_task(
@@ -169,7 +158,6 @@ async def test_async_streaming_can_recover_foreground_task_after_cancel(monkeypa
     task.cancel()
 
     assert await task == "[Stopped.]"
-    assert cleanup_called
     assert not task.cancelled()
     discard_stream_cancel(scope)
 
@@ -190,15 +178,8 @@ async def test_noncooperative_worker_reports_settlement_timeout(monkeypatch):
         finished.set()
         return "late"
 
-    async def fake_cleanup() -> None:
-        return None
-
     monkeypatch.setattr(tui_runtime, "run_streaming", fake_run_streaming)
     monkeypatch.setattr(tui_runtime, "STREAM_CANCEL_SETTLE_TIMEOUT", 0.05)
-    monkeypatch.setattr(
-        "EvoScientist.middleware.code_interpreter.aclose_code_interpreters",
-        fake_cleanup,
-    )
 
     task = asyncio.create_task(
         run_streaming_async(cancel_scope=scope, recover_on_cancel=True)

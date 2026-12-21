@@ -37,6 +37,10 @@ class SubAgentState:
         self.tool_results: list[dict] = []
         self._result_map: dict[str, dict] = {}  # tool_call_id -> result
         self.is_active = True
+        # Left running on the server when the turn stopped at another pause.
+        self.detached = False
+        # Ended without finishing its task: failed, or stopped while detached.
+        self.cut = False
 
     def add_tool_call(self, name: str, args: dict, tool_id: str):
         if not name or not tool_id:
@@ -108,6 +112,8 @@ class StreamState:
         self._subagent_map: dict[str, SubAgentState] = {}
         # Todo list tracking
         self.todo_items: list[dict] = []
+        # Pending write_todos args, committed only on a successful result.
+        self._pending_todos: dict[str, list[dict]] = {}
         # Latest text segment (reset on each tool_call)
         self.latest_text = ""
         self.narrated_response_end = 0
@@ -231,16 +237,21 @@ class StreamState:
 
             self.latest_text = ""  # Reset -- next text segment is a new message
 
-            # Capture todo items from write_todos args (most reliable source)
+            # Hold write_todos args until the call succeeds.
             if tool_name == "write_todos":
-                todos = tool_args.get("todos", [])
-                if isinstance(todos, list) and todos:
-                    self.todo_items = todos
+                todos = tool_args.get("todos")
+                if isinstance(todos, list):
+                    self._pending_todos[tool_id] = todos
 
         elif event_type == "tool_result":
             result_name = event.get("name", "unknown")
             self.is_processing = True
             result_content = event.get("content", "")
+            for sa in self.subagents:
+                if sa.detached and sa.parent_tool_call_id == event["id"]:
+                    # The result of its ``task``: it has ended.
+                    sa.detached = False
+                    sa.cut = not event.get("success", True)
             self.tool_results.append(
                 {
                     "name": result_name,
@@ -249,8 +260,17 @@ class StreamState:
                     "success": event.get("success", True),
                 }
             )
-            # Update todo list from write_todos / read_todos tool results.
-            if result_name in ("write_todos", "read_todos"):
+            # Commit a successful write_todos; a failure keeps the old list.
+            if result_name == "write_todos":
+                pending = self._pending_todos.pop(event["id"], None)
+                if event.get("success", True):
+                    if pending is not None:
+                        self.todo_items = pending
+                    else:
+                        parsed = _parse_todo_items(result_content)
+                        if parsed:
+                            self.todo_items = parsed
+            elif result_name == "read_todos":
                 parsed = _parse_todo_items(result_content)
                 if parsed:
                     self.todo_items = parsed
@@ -292,6 +312,7 @@ class StreamState:
             key = instance_id
             if key in self._subagent_map:
                 self._subagent_map[key].is_active = False
+                self._subagent_map[key].detached = bool(event.get("detached"))
 
         elif event_type == "interrupt":
             self.pending_interrupt = event

@@ -27,8 +27,8 @@ logger = logging.getLogger(__name__)
 
 # Tools that run shell commands and need manual HITL approval (subject to
 # shell_allow_list). Single source of truth for every interrupt consumer
-# (stream/display.py, channels/interaction.py) — keep aligned with the agent's
-# `interrupt_on` set in EvoScientist.py.
+# (stream/display.py, channels/interaction.py) — keep aligned with
+# `HITL_INTERRUPT_ON` in EvoScientist.py.
 HITL_SHELL_TOOLS = ("execute", "run_in_background")
 
 # Armed non-shell destructive tools must always prompt — no allow-list carve-outs
@@ -214,9 +214,9 @@ class EvoScientistConfig:
     # API Keys
     anthropic_api_key: str = ""
     anthropic_base_url: str = ""
-    anthropic_auth_mode: str = "api_key"  # "api_key" | "oauth"
+    anthropic_auth_mode: Literal["api_key", "oauth"] = "api_key"
     openai_api_key: str = ""
-    openai_auth_mode: str = "api_key"  # "api_key" | "oauth"
+    openai_auth_mode: Literal["api_key", "oauth"] = "api_key"
     nvidia_api_key: str = ""
     google_api_key: str = ""
     minimax_api_key: str = ""
@@ -302,14 +302,6 @@ class EvoScientistConfig:
     # Empty string => the host's local IANA zone (resolved via tzlocal), falling
     # back to UTC if it can't be determined; set e.g. "Europe/London" to pin one.
     scheduler_default_timezone: str = ""
-
-    # Whether langgraph dev persists its runtime state to .langgraph_api/ in
-    # the server home (~/.evoscientist/server). True (default) keeps
-    # async-task, scheduler, and Store API state across subprocess restarts.
-    # Set False to suppress writes (state is in-memory only and lost when the
-    # server stops). EvoScientist's main thread persistence uses sessions.db
-    # regardless of this setting.
-    langgraph_dev_file_persistence: bool = True
 
     # Concurrency: how many runs each langgraph dev worker processes in parallel.
     # 10 is the langgraph dev recommended default and works well on a typical
@@ -558,6 +550,14 @@ class EvoScientistConfig:
     # operates on real absolute paths anywhere on disk; the privileged-command
     # blocklist (sudo/chmod/dd/...) still applies. Implies auto_approve.
     dangerous_mode: bool = False
+    # Changes to the folders sandboxed commands may write besides the
+    # workspace: comma-separated paths to add, and built-in folders to drop
+    # written with a leading "-" ("~/datasets, -~/.npm"). Paths must be
+    # absolute or start with ~/ (`config set` refuses others; one written
+    # into config.yaml by hand is skipped with a warning); a comma always
+    # separates two paths. `EvoSci config get sandbox_writable_paths`
+    # shows the resulting list. Read from config.yaml only, after a restart.
+    sandbox_writable_paths: str = ""
 
     # Agent features
     enable_ask_user: bool = True  # Enable ask_user tool for agent-initiated questions
@@ -612,6 +612,15 @@ class EvoScientistConfig:
             )
             self.sandbox_execute_timeout = 300
 
+        # The interpreter refuses a timeout that is not above 0, which would
+        # stop every agent build.
+        t = self.code_interpreter_timeout
+        if isinstance(t, bool) or not isinstance(t, int | float) or not t > 0:
+            logging.getLogger(__name__).warning(
+                "Invalid code_interpreter_timeout %r; falling back to 60.", t
+            )
+            self.code_interpreter_timeout = 60.0
+
         # A retry budget that is not a whole number of seconds (a hand-edited
         # ``60s``) goes back to its default; ``0`` or less switches the retry off.
         for name in ("model_retry_wait_seconds", "auto_mode_retry_wait_seconds"):
@@ -643,6 +652,17 @@ class EvoScientistConfig:
             self.backend_allowed_origins = ",".join(
                 str(s) for s in self.backend_allowed_origins
             )
+        if isinstance(self.sandbox_writable_paths, list | tuple):
+            self.sandbox_writable_paths = ",".join(
+                str(s) for s in self.sandbox_writable_paths
+            )
+        elif not isinstance(self.sandbox_writable_paths, str):
+            logging.getLogger(__name__).warning(
+                "Ignoring sandbox_writable_paths %r in config.yaml: expected "
+                "comma-separated paths or a list of paths.",
+                self.sandbox_writable_paths,
+            )
+            self.sandbox_writable_paths = ""
 
         # auto_mode and dangerous_mode both imply auto_approve regardless of
         # source (CLI, env, config file, direct construction) — done here so the
@@ -1095,7 +1115,7 @@ def validate_setting(key: str, value: Any) -> tuple[Any, str | None]:
         raise ValueError("must be a finite number")
 
     warning = None
-    if key == "sandbox_execute_timeout" and value <= 0:
+    if key in ("sandbox_execute_timeout", "code_interpreter_timeout") and value <= 0:
         raise ValueError("must be greater than 0")
     if key == "memory_skill_synthesis_time":
         value = _normalize_hhmm(value)
@@ -1129,6 +1149,10 @@ def validate_setting(key: str, value: Any) -> tuple[Any, str | None]:
             raise ValueError("is a file, not a folder")
         if not path.exists():
             warning = "the folder does not exist yet; it is created at start"
+    if key == "sandbox_writable_paths":
+        from ..sandbox.scope import check_writable_paths
+
+        value, warning = check_writable_paths(value)
     if key == "reasoning_effort":
         from ..llm.registry import REASONING_LEVELS
 
@@ -1280,7 +1304,6 @@ _ENV_MAPPINGS = {
     "code_interpreter_timeout": "EVOSCIENTIST_CODE_INTERPRETER_TIMEOUT",
     "code_interpreter_max_result_chars": "EVOSCIENTIST_CODE_INTERPRETER_MAX_RESULT_CHARS",
     "sandbox_execute_timeout": "EVOSCIENTIST_SANDBOX_EXECUTE_TIMEOUT",
-    "langgraph_dev_file_persistence": "EVOSCIENTIST_LANGGRAPH_DEV_FILE_PERSISTENCE",
     "langgraph_dev_jobs_per_worker": "EVOSCIENTIST_LANGGRAPH_DEV_JOBS_PER_WORKER",
     "recursion_limit": "EVOSCIENTIST_RECURSION_LIMIT",
     "memory_profile_enabled": "EVOSCIENTIST_MEMORY_PROFILE_ENABLED",
@@ -1354,6 +1377,24 @@ def env_origins() -> dict[str, dict[str, str]]:
     return {key: dict(value) for key, value in _ENV_ORIGINS.items()}
 
 
+# The user's own exports, which applying a config or ccproxy's route can replace.
+_USER_ENV: dict[str, str] = {}
+
+
+def undo_config_exports() -> None:
+    """Make the environment what it was before a config was applied, so that a
+    config read again is not overridden by the last one. Flags and ``.env``
+    values stay."""
+    for env_key in _ENV_FIELDS.keys() & os.environ.keys() - _ENV_ORIGINS.keys():
+        _USER_ENV[env_key] = os.environ[env_key]
+    for env_key, origin in env_origins().items():
+        if origin["source"] in ("file", "default", "ccproxy"):
+            os.environ.pop(env_key, None)
+            del _ENV_ORIGINS[env_key]
+    for env_key, value in _USER_ENV.items():
+        os.environ.setdefault(env_key, value)
+
+
 # Config fields that provably never reach the langgraph dev server: the
 # channel stack + STT run in the CLI process, display/workspace/frontend knobs
 # shape the CLI itself. Everything else counts as server config (the drift
@@ -1399,6 +1440,18 @@ def is_client_only(field: str) -> bool:
     return field in CLIENT_ONLY_FIELDS or field.startswith(CLIENT_ONLY_PREFIXES)
 
 
+# Read anew at every AutoSkills submission and run, and the save itself
+# reconciles each project's cron, so the server needs no restart for them.
+LIVE_FIELDS: frozenset[str] = frozenset(
+    {
+        "memory_skill_synthesis_enabled",
+        "memory_skill_synthesis_mode",
+        "memory_skill_synthesis_cadence",
+        "memory_skill_synthesis_time",
+    }
+)
+
+
 # What a project ``.env`` may set: settings that change only how the EvoSci
 # command itself runs and looks. An explicit list, so a new setting is not
 # settable from a cloned repo's ``.env`` unless added here; bind addresses and
@@ -1434,6 +1487,10 @@ def _same_value(field: str, a: Any, b: Any) -> bool:
         a, b = (
             os.path.realpath(os.path.expanduser(str(v))) if v else "" for v in (a, b)
         )
+    field_type = _config_field_type(field, None)
+    if get_origin(field_type) is Literal:
+        # The file's spelling as loading normalizes it (``OAuth`` is ``oauth``).
+        a, b = (_match_literal(v, get_args(field_type)) or v for v in (a, b))
     return str(_plain_config_value(a)) == str(_plain_config_value(b))
 
 
@@ -1457,6 +1514,14 @@ def config_value_origin(
     if mapping is None:
         mapping = _saved_mapping()
     saved = mapping.get(field)
+    field_type = _config_field_type(field, None)
+    if (
+        saved is not None
+        and get_origin(field_type) is Literal
+        and _match_literal(saved, get_args(field_type)) is None
+    ):
+        # Loading replaced a value it does not accept with the default.
+        saved = None
     if saved is not None and saved != "":
         return "file" if _same_value(field, saved, value) else "cli"
     default = next(f.default for f in fields(EvoScientistConfig) if f.name == field)

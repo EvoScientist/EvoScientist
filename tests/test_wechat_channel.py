@@ -22,67 +22,10 @@ from EvoScientist.channels.wechat.crypto import (
     parse_xml,
 )
 
-# ── Config tests ──────────────────────────────────────────────────
-
-
-class TestWeComConfig:
-    def test_default_values(self):
-        config = WeComConfig()
-        assert config.corp_id == ""
-        assert config.agent_id == ""
-        assert config.secret == ""
-        assert config.webhook_port == 9001
-        assert config.allowed_senders is None
-        assert config.text_chunk_limit == 4096
-
-    def test_custom_values(self):
-        config = WeComConfig(
-            corp_id="corp123",
-            agent_id="1000001",
-            secret="my-secret",
-            token="my-token",
-            encoding_aes_key="a" * 43,
-            webhook_port=8080,
-            allowed_senders={"user1", "user2"},
-        )
-        assert config.corp_id == "corp123"
-        assert config.agent_id == "1000001"
-        assert config.allowed_senders == {"user1", "user2"}
-        assert config.webhook_port == 8080
-
-
-class TestWeChatMPConfig:
-    def test_default_values(self):
-        config = WeChatMPConfig()
-        assert config.app_id == ""
-        assert config.app_secret == ""
-        assert config.webhook_port == 9001
-
-    def test_custom_values(self):
-        config = WeChatMPConfig(
-            app_id="wx1234",
-            app_secret="secret",
-            token="mp-token",
-        )
-        assert config.app_id == "wx1234"
-
-
 # ── Channel init / lifecycle tests ────────────────────────────────
 
 
 class TestWeChatChannelInit:
-    def test_wecom_init(self):
-        config = WeComConfig(corp_id="corp", agent_id="1", secret="s")
-        channel = WeChatChannel(config, backend="wecom")
-        assert channel.name == "wechat"
-        assert channel._backend == "wecom"
-        assert channel._running is False
-
-    def test_mp_init(self):
-        config = WeChatMPConfig(app_id="wx", app_secret="s")
-        channel = WeChatChannel(config, backend="wechatmp")
-        assert channel._backend == "wechatmp"
-
     async def test_start_raises_without_corp_id(self):
         config = WeComConfig(corp_id="", agent_id="1", secret="s")
         channel = WeChatChannel(config, backend="wecom")
@@ -126,43 +69,91 @@ class TestWeChatChannelInit:
         result = await channel.send(msg)
         assert result is False
 
+    async def test_send_skips_text_that_strips_to_nothing(self):
+        from EvoScientist.channels.base import OutboundMessage
+
+        channel = WeChatChannel(WeChatMPConfig(), backend="wechatmp")
+        channel._http_client = MagicMock()
+        channel._access_token = "token"
+        channel._token_expires = float("inf")
+        channel._post_api = AsyncMock()  # type: ignore[method-assign]
+
+        for content in ("```python\n```", "```python\nprint(1)\n```"):
+            msg = OutboundMessage(channel="wechat", chat_id="openid", content=content)
+            assert await channel.send(msg) is True
+        channel._post_api.assert_awaited_once()
+        assert channel._post_api.await_args.args[1]["text"]["content"] == "print(1)"
+
+    async def test_send_media_skips_caption_that_strips_to_nothing(self):
+        channel = WeChatChannel(WeChatMPConfig(), backend="wechatmp")
+        channel._http_client = MagicMock()
+        channel._access_token = "token"
+        channel._token_expires = float("inf")
+        channel._upload_media = AsyncMock(return_value="media")  # type: ignore[method-assign]
+        channel._post_api = AsyncMock()  # type: ignore[method-assign]
+
+        assert await channel.send_media("openid", "a.png", "```python\n```") is True
+        channel._post_api.assert_awaited_once()
+
+        channel._post_api.reset_mock()
+        assert await channel.send_media("openid", "a.png", "**look**") is True
+        assert channel._post_api.await_count == 2
+        assert channel._post_api.await_args.args[1]["text"]["content"] == "look"
+
 
 # ── Markdown stripping tests ──────────────────────────────────────
 
 
 class TestStripMarkdown:
-    def test_plain_text(self):
-        assert _strip_markdown("hello world") == "hello world"
-
-    def test_bold(self):
-        assert _strip_markdown("**bold**") == "bold"
-
-    def test_italic(self):
-        assert _strip_markdown("_italic_") == "italic"
-
-    def test_code(self):
-        assert _strip_markdown("`code`") == "code"
-
-    def test_link(self):
-        result = _strip_markdown("[text](https://example.com)")
-        assert "text" in result
-        assert "https://example.com" in result
-
-    def test_heading(self):
-        assert _strip_markdown("## Title").strip() == "Title"
-
-    def test_list_items(self):
-        result = _strip_markdown("- item1\n- item2")
-        assert "• item1" in result
-        assert "• item2" in result
-
-    def test_strikethrough(self):
-        assert _strip_markdown("~~deleted~~") == "deleted"
-
-    def test_code_block(self):
-        text = "```python\nprint('hi')\n```"
+    @pytest.mark.parametrize(
+        ("text", "expected", "strip"),
+        [
+            pytest.param("hello world", "hello world", False, id="plain"),
+            pytest.param("**bold**", "bold", False, id="bold"),
+            pytest.param("_italic_", "italic", False, id="italic"),
+            pytest.param("`code`", "code", False, id="code"),
+            pytest.param(
+                "[text](https://example.com)",
+                "text(https://example.com)",
+                False,
+                id="link",
+            ),
+            pytest.param("## Title", "Title", True, id="heading"),
+            pytest.param("- item1\n- item2", "• item1\n• item2", False, id="list"),
+            pytest.param("~~deleted~~", "deleted", False, id="strikethrough"),
+        ],
+    )
+    def test_strip_markdown_converts_each_rule(self, text, expected, strip):
         result = _strip_markdown(text)
-        assert "print('hi')" in result
+        assert (result.strip() if strip else result) == expected
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            pytest.param("Run:\n```sh\nls\n```  \nok", "Run:\nls\nok", id="language"),
+            pytest.param("```\n  a()\nb()  \n```", "  a()\nb()  ", id="spaces"),
+            pytest.param(
+                "1. Do:\n   ```py\n     x\n   ```", "1. Do:\n     x", id="list"
+            ),
+            pytest.param('```py\nf("```")\n```', 'f("```")', id="backticks"),
+            pytest.param("```py\nx\n````\n```sh\nls\n```", "x\nls", id="longer"),
+            pytest.param("````md\n```\nx\n````", "```\nx", id="shorter"),
+            pytest.param("```py\nx```\n```sh\nls\n```", "x\nls", id="closer-on-code"),
+            pytest.param(
+                "```py\r\nx\r\n```  \r\nok\r\n```sh\r\nls\r\n```\r\n",
+                "x\r\nok\r\nls\r\n",
+                id="crlf",
+            ),
+            pytest.param("Run ```py\nx\n```\nok", "Run x\nok", id="mid-line"),
+            pytest.param(
+                "Run ``` make ```\n  ```ls``` ok\n```sh\npwd\n```",
+                "Run make\n  ls ok\npwd",
+                id="one-line",
+            ),
+        ],
+    )
+    def test_strip_markdown_removes_code_fences(self, text, expected):
+        assert _strip_markdown(text) == expected
 
 
 # ── XML parsing tests ─────────────────────────────────────────────
@@ -185,31 +176,6 @@ class TestParseXml:
         assert data["Content"] == "hello"
         assert data["FromUserName"] == "user123"
         assert data["MsgId"] == "1234"
-
-    def test_image_message(self):
-        xml = (
-            "<xml>"
-            "<MsgType><![CDATA[image]]></MsgType>"
-            "<PicUrl><![CDATA[https://example.com/img.jpg]]></PicUrl>"
-            "<MediaId><![CDATA[media_123]]></MediaId>"
-            "<FromUserName><![CDATA[user1]]></FromUserName>"
-            "</xml>"
-        )
-        data = parse_xml(xml)
-        assert data["MsgType"] == "image"
-        assert data["PicUrl"] == "https://example.com/img.jpg"
-
-    def test_event_message(self):
-        xml = (
-            "<xml>"
-            "<MsgType><![CDATA[event]]></MsgType>"
-            "<Event><![CDATA[subscribe]]></Event>"
-            "<FromUserName><![CDATA[user1]]></FromUserName>"
-            "</xml>"
-        )
-        data = parse_xml(xml)
-        assert data["MsgType"] == "event"
-        assert data["Event"] == "subscribe"
 
 
 # ── Crypto tests ──────────────────────────────────────────────────

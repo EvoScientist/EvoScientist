@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import logging
 from typing import TYPE_CHECKING, Any
 
 from deepagents.middleware.summarization import (
@@ -40,16 +39,20 @@ from deepagents.middleware.summarization import (
 )
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.runnables.retry import RunnableRetry
+from langgraph.constants import TAG_NOSTREAM
 
+from .. import paths
 from ..llm.context_window import get_context_window, resolve_context_window
-from ..llm.registry import UnknownModelError
-from .configurable_model import _read_model_override
+from .configurable_model import (
+    _read_model_override,
+    build_override_model,
+)
 from .proactive_mode import _read_proactive_mode
 
 if TYPE_CHECKING:
     from langchain.agents.middleware.types import ModelRequest
 
-logger = logging.getLogger(__name__)
+    from .model_retry import ModelRetryMiddleware
 
 
 class _ProfileWindowShim:
@@ -98,6 +101,21 @@ class _ProfileWindowShim:
         return getattr(target, name)
 
 
+def _streamed(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Drop langchain's ``nostream`` tag so a summary shows while it is written.
+
+    The server keeps the tag: its clients would read the summary as reply text.
+    """
+    if paths.SERVER_PROCESS:
+        return kwargs
+    config = kwargs.get("config")
+    tags = config.get("tags") if isinstance(config, dict) else None
+    if not tags or TAG_NOSTREAM not in tags:
+        return kwargs
+    kept = [tag for tag in tags if tag != TAG_NOSTREAM]
+    return {**kwargs, "config": {**config, "tags": kept}}
+
+
 class _SummaryModelShim:
     """Invoke the synced run model for summaries, else the construction model.
 
@@ -127,10 +145,10 @@ class _SummaryModelShim:
         return state[0].with_retry()
 
     def invoke(self, *args: Any, **kwargs: Any) -> Any:
-        return self._target().invoke(*args, **kwargs)
+        return self._target().invoke(*args, **_streamed(kwargs))
 
     async def ainvoke(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._target().ainvoke(*args, **kwargs)
+        return await self._target().ainvoke(*args, **_streamed(kwargs))
 
 
 class _PerRunLimitsSummarizationMiddleware(SummarizationMiddleware):
@@ -205,6 +223,7 @@ class _PerRunLimitsSummarizationMiddleware(SummarizationMiddleware):
         summary_prompt: str = DEEPAGENTS_DEFAULT_SUMMARY_PROMPT,
         trim_tokens_to_summarize: int | None = None,
         token_counter: Any = count_tokens_approximately,
+        model_retry: ModelRetryMiddleware | None = None,
     ) -> None:
         # Mirror deepagents' ``create_summarization_middleware`` so the
         # in-place replacement is behaviorally identical at construction time.
@@ -218,17 +237,27 @@ class _PerRunLimitsSummarizationMiddleware(SummarizationMiddleware):
             summary_prompt=summary_prompt,
             trim_tokens_to_summarize=trim_tokens_to_summarize,
             truncate_args_settings=defaults["truncate_args_settings"],
+            # Keep the summary a separate call. Upstream's default continues the
+            # agent's own request, so the summary text no longer streams.
+            reuse_agent_prompt=False,
         )
+        self._model_retry = model_retry
         self._construction_model: Any = construction_model
-        # Captured before any shim wraps it, so racing installers never nest shims.
+        # Upstream's summary model: the construction model under its retry policy.
         self._upstream_summary_model: Any = self._lc_helper._summary_model
         # Per-task synced state: ``(target_model, resolved_window)`` or None.
         # The default is None and __init__ never sets it — "no override synced
         # in this task" means stock delegation semantics (see
         # ``_get_profile_limits`` / ``_input_budget``), so middleware
-        # instances that never see an override behave exactly like stock.
+        # instances that never see an override keep the stock limits.
         self._synced_state: contextvars.ContextVar[tuple[Any, int] | None] = (
             contextvars.ContextVar("evo_summarization_synced_state", default=None)
+        )
+        # In place from the start, so a run without an override streams its
+        # summary too; until a run syncs a model it calls the one above.
+        self._lc_helper._summary_model = _SummaryModelShim(
+            self._synced_state,
+            self._upstream_summary_model,
         )
         # Keyed by the resolved context window, not the model object: real
         # chat models are unhashable pydantic objects, and the limits are a
@@ -244,17 +273,13 @@ class _PerRunLimitsSummarizationMiddleware(SummarizationMiddleware):
 
         Called directly from the sync ``wrap_model_call`` path. The async
         path runs it via ``asyncio.to_thread`` so LangGraph dev's blockbuster
-        does not see ``get_chat_model`` blocking the event loop — and so a
-        blockbuster error is not swallowed by the resolution ``except`` and
-        mis-reported as "keep the construction model".
+        does not see ``get_chat_model`` blocking the event loop.
         """
         key = (model_name, provider)
         cached = self._model_cache.get(key)
         if cached is not None:
             return cached
-        from ..llm import get_chat_model
-
-        target = get_chat_model(model=model_name, provider=provider)
+        target = build_override_model(model_name, provider)
         self._model_cache[key] = target
         return target
 
@@ -284,67 +309,51 @@ class _PerRunLimitsSummarizationMiddleware(SummarizationMiddleware):
                 self._synced_state,
                 self._construction_model,
             )
-            self._lc_helper._summary_model = _SummaryModelShim(
-                self._synced_state,
-                self._upstream_summary_model,
-            )
             # langchain sizes the summary call's overflow retry from this model's profile.
             self._lc_helper._summary_chat_model = window_shim
             self._lc_helper.model = window_shim
         self._synced_state.set((target, resolved))
 
-    def _target_for_override(self, model_name: str | None, provider: str | None) -> Any:
-        if model_name is None:
-            return self._construction_model
-        try:
-            return self._resolve_override_model(model_name, provider)
-        except UnknownModelError:
-            raise
-        except Exception:
-            logger.warning(
-                "SummarizationMiddleware failed to resolve model=%r "
-                "provider=%r; keeping construction-model context limits",
-                model_name,
-                provider,
-                exc_info=True,
-            )
-            return self._construction_model
-
-    def _sync_limits(self) -> None:
-        """Record the current run's context window in per-task state."""
-        model_name, provider = _read_model_override()
-        self._publish_limits(self._target_for_override(model_name, provider))
-
-    async def _async_sync_limits(self) -> None:
-        """Async twin of ``_sync_limits``: cache misses leave the event loop."""
+    def _sync_limits(self, request: ModelRequest | None = None) -> None:
         model_name, provider = _read_model_override()
         if model_name is None:
             self._publish_limits(self._construction_model)
             return
-        if (model_name, provider) in self._model_cache:
-            self._publish_limits(self._model_cache[(model_name, provider)])
+
+        def resolve():
+            return self._resolve_override_model(model_name, provider)
+
+        if self._model_retry is not None and request is not None:
+            target = self._model_retry.run_with_retry(request, resolve)
+        else:
+            target = resolve()
+        self._publish_limits(target)
+
+    async def _async_sync_limits(self, request: ModelRequest) -> None:
+        model_name, provider = _read_model_override()
+        if model_name is None:
+            self._publish_limits(self._construction_model)
             return
-        try:
-            target = await asyncio.to_thread(
+        key = (model_name, provider)
+        if key in self._model_cache:
+            self._publish_limits(self._model_cache[key])
+            return
+
+        async def resolve():
+            return await asyncio.to_thread(
                 self._resolve_override_model, model_name, provider
             )
-        except (asyncio.CancelledError, UnknownModelError):
-            raise
-        except Exception:
-            logger.warning(
-                "SummarizationMiddleware failed to resolve model=%r "
-                "provider=%r; keeping construction-model context limits",
-                model_name,
-                provider,
-                exc_info=True,
-            )
-            target = self._construction_model
+
+        if self._model_retry is not None:
+            target = await self._model_retry.arun_with_retry(request, resolve)
+        else:
+            target = await resolve()
         self._publish_limits(target)
 
     def wrap_model_call(self, request: ModelRequest, handler):
         if _read_proactive_mode():
             return handler(request)
-        self._sync_limits()
+        self._sync_limits(request)
         return super().wrap_model_call(request, handler)
 
     async def awrap_model_call(self, request: ModelRequest, handler) -> Any:
@@ -353,7 +362,7 @@ class _PerRunLimitsSummarizationMiddleware(SummarizationMiddleware):
         # Its messages already carry the source thread's summary.
         if _read_proactive_mode():
             return await handler(request)
-        await self._async_sync_limits()
+        await self._async_sync_limits(request)
         return await super().awrap_model_call(request, handler)
 
     def _get_profile_limits(self) -> int | None:
@@ -381,12 +390,17 @@ class _PerRunLimitsSummarizationMiddleware(SummarizationMiddleware):
             value = request.model_settings.get(key, getattr(state[0], key, None))
             if isinstance(value, int) and not isinstance(value, bool):
                 output = max(output, value)
-        return max(0, int(state[1] * 0.95) - output)
+        headroom = int(state[1] * 0.95)
+        # As upstream: an output that fills the budget reserves a quarter of the window.
+        reserved = output if output < headroom else min(output, state[1] // 4)
+        return max(0, headroom - reserved)
 
 
 def create_per_run_summarization_middleware(
     construction_model: Any,
     backend: Any,
+    *,
+    model_retry: ModelRetryMiddleware | None = None,
 ) -> _PerRunLimitsSummarizationMiddleware:
     """Build a SummarizationMiddleware whose limits track the run's model.
 
@@ -397,9 +411,13 @@ def create_per_run_summarization_middleware(
         backend: Backend for conversation-history offload — must be the same
             backend the stock instance would have used, since deepagents'
             name-based merge replaces the built-in with this instance.
+        model_retry: The same configured retry policy used below summarization.
+            Only model initialization is attempted again, not summary side effects.
     """
     # Imported here: llm.patches loads the provider SDKs, too slow for CLI startup.
     from ..llm.patches import _patch_deepagents_bound_reasoning_claude_only
 
     _patch_deepagents_bound_reasoning_claude_only()
-    return _PerRunLimitsSummarizationMiddleware(construction_model, backend)
+    return _PerRunLimitsSummarizationMiddleware(
+        construction_model, backend, model_retry=model_retry
+    )

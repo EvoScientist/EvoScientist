@@ -7,7 +7,8 @@ A *process* here is a single detached OS process launched via ``run_in_backgroun
 The registry is **module-global (process-level)**: processes survive ``/new`` and
 ``/resume`` within the same CLI process, but are not persisted across a CLI restart.
 The live ``Popen`` handle is held so ``poll()`` / ``returncode`` stay authoritative
-(no PID-reuse risk).
+for the shell. On POSIX the job's process group is addressed by the shell's pid
+(``start_new_session=True``), which POSIX does not reuse while the group has a member.
 
 Command validation and cwd resolution happen at the tool layer
 (``middleware/background.py``); this module is the pure execution + tracking mechanism
@@ -27,14 +28,18 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Final
 
 import psutil
+
+if TYPE_CHECKING:
+    from .sandbox import Sandbox
 
 logger = logging.getLogger(__name__)
 
 _BG_DIRNAME = ".bg_processes"
 _KILL_GRACE_SECONDS = 2.0
+_REFUSAL_TAIL_BYTES = 4096
 
 
 @dataclass
@@ -85,6 +90,9 @@ def _elapsed(proc: BgProcess) -> int:
     """Seconds the process has run — frozen at first-observed exit once it has exited."""
     end = proc.finished_ts if proc.finished_ts is not None else time.time()
     return int(end - proc.started_ts)
+
+
+EXIT_STATUSES: Final = frozenset({"success", "error", "interrupted"})
 
 
 def terminal_status(proc: BgProcess) -> str | None:
@@ -231,12 +239,35 @@ def _watch(proc: BgProcess, on_exit: Callable[[], None] | None = None) -> None:
         on_exit()
 
 
+def _refusal_with_log(exc: Exception, log_file, log_path: Path) -> Exception:
+    """A refused launch's error with the last line its launcher wrote to the
+    job's log (bubblewrap's cause), and the log removed: no job points to it."""
+    try:
+        # The tail only: a command may have filled the log before the refusal.
+        log_file.seek(0, os.SEEK_END)
+        log_file.seek(max(0, log_file.tell() - _REFUSAL_TAIL_BYTES))
+        lines = log_file.read().decode("utf-8", "replace").splitlines()
+    except (OSError, ValueError):
+        lines = []
+    log_file.close()
+    try:
+        log_path.unlink(missing_ok=True)
+    except OSError as err:
+        logger.debug(f"Could not remove the refused job's log {log_path}: {err}")
+    said = next((line.strip() for line in reversed(lines) if line.strip()), "")
+    message = str(exc)
+    if said and said not in message:
+        message = f"{message.rstrip('.')}: {said}."
+    return type(exc)(message)
+
+
 def launch(
     command: str,
     cwd: str,
     name: str | None = None,
     *,
     origin_thread_id: str | None = None,
+    sandbox: Sandbox | None = None,
 ) -> str:
     """Launch ``command`` detached in ``cwd``; return a short ``process_id``.
 
@@ -248,6 +279,11 @@ def launch(
     The caller is responsible for validating ``command`` first.
 
     ``origin_thread_id`` records the launching CLI session so ``list_all`` can scope to it.
+
+    ``sandbox`` is the session's :class:`~EvoScientist.sandbox.Sandbox`, the
+    one its ``execute`` uses; it raises
+    :class:`~EvoScientist.sandbox.SandboxRefused` when the command cannot be
+    sandboxed, and nothing starts.
 
     The child gets the same env overrides as the ``execute`` shell
     (:func:`~EvoScientist.setup.agent_env.agent_shell_overrides`), so a
@@ -266,35 +302,48 @@ def launch(
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"{process_id}.log"
 
-    log_file = open(log_path, "w")
+    # Readable too: a refused launch reads its launcher's last line back
+    # through this handle, not the name, which a command could have replaced.
+    log_file = open(log_path, "w+b")
     # Inside the try, after the log opens: a failure at any step closes the log
     # and leaves no script file behind.
     launch: agent_shell.ShellLaunch | None = None
     popen: subprocess.Popen | None = None
     try:
         launch = agent_shell.prepare(command, env)
+        if sandbox is not None:
+            launch = sandbox.wrap(launch)
         platform_options: dict[str, Any] = {}
         if launch.creationflags:
             platform_options["creationflags"] = launch.creationflags
-        popen = subprocess.Popen(
-            launch.args,
-            shell=launch.shell,
-            cwd=cwd,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-            env=launch.env,
-            **platform_options,
-        )
+        try:
+            popen = subprocess.Popen(
+                launch.args,
+                shell=launch.shell,
+                cwd=cwd,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+                env=launch.env,
+                pass_fds=launch.pass_fds,
+                **platform_options,
+            )
+        finally:
+            launch.close_pass_fds()
         launch.started(popen)
-    except BaseException:
+        pid = launch.pid(popen)
+    except BaseException as exc:
         if popen is not None:
             # Started but not recorded: stop_process and list_processes could
             # never reach it, so it must not keep running.
             _kill_process_tree(popen, forceful=True)
         if launch is not None:
             launch.cleanup()
+        from .sandbox import SandboxRefused
+
+        if isinstance(exc, SandboxRefused):
+            raise _refusal_with_log(exc, log_file, log_path) from None
         raise
     finally:
         # The child inherited its own dup of the fd during spawn; the parent's copy
@@ -306,7 +355,7 @@ def launch(
         name=name or command[:40],
         command=command,
         popen=popen,
-        pid=popen.pid,
+        pid=pid,
         log_path=log_path,
         started_at=_now_iso(),
         started_ts=time.time(),
@@ -396,44 +445,156 @@ def _kill_process_tree(popen: subprocess.Popen, *, forceful: bool) -> None:
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
     else:
+        # The group id is the shell's pid (start_new_session=True). POSIX does not
+        # reuse it while the group has a member, so this reaches a command that
+        # outlived its shell, which a getpgid lookup on the reaped shell cannot.
+        # EPERM: no member may be signalled; stop() reports what is still running.
         sig = signal.SIGKILL if forceful else signal.SIGTERM
         try:
-            os.killpg(os.getpgid(popen.pid), sig)
-        except ProcessLookupError:
+            os.killpg(popen.pid, sig)
+        except (ProcessLookupError, PermissionError):
             pass
 
 
+def _still_running(popen: subprocess.Popen) -> bool:
+    """Whether any process of the job is alive: the shell, or on POSIX a member of
+    its process group that is not a zombie (nothing may reap one, e.g. EvoSci as
+    PID 1 without an init)."""
+    return popen.poll() is None or bool(_group_members(popen))
+
+
+def _group_members(popen: subprocess.Popen) -> list[int]:
+    """Pids of the job's process group still running, zombies left out (POSIX)."""
+    if os.name == "nt":
+        return []
+    try:
+        os.killpg(popen.pid, 0)  # cheap test for an empty group
+    except ProcessLookupError:
+        return []
+    except PermissionError:
+        pass  # members exist that we may not signal
+    # POSIX does not reuse a pid while a group with that id exists, so once our
+    # shell is reaped, a live process holding its pid means our group has ended.
+    if popen.returncode is not None and psutil.pid_exists(popen.pid):
+        return []
+    members = []
+    # getpgid first: reading every process's status costs far more on a busy host.
+    for pid in psutil.pids():
+        try:
+            if os.getpgid(pid) != popen.pid:
+                continue
+            if psutil.Process(pid).status() != psutil.STATUS_ZOMBIE:
+                members.append(pid)
+        except (OSError, psutil.Error):
+            pass
+    return members
+
+
+def _kill_unseen_members(popen: subprocess.Popen) -> bool:
+    """SIGKILL the group of a job no scan sees running (POSIX); False if refused.
+
+    A process that forks a successor and exits is never in a pid snapshot, but a
+    group signal reaches it; zombies ignore the signal, an empty group raises ESRCH.
+    EPERM: the group still has members, none of which we may signal. macOS also
+    answers EPERM while a member just killed is still exiting, so it counts only
+    once it outlasts ``_KILL_GRACE_SECONDS``.
+    """
+    if os.name == "nt":
+        return True
+    deadline = time.monotonic() + _KILL_GRACE_SECONDS
+    while True:
+        if popen.returncode is not None and psutil.pid_exists(popen.pid):
+            return True  # the shell's pid was reused, so our group has ended
+        try:
+            os.killpg(popen.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            if time.monotonic() < deadline:
+                time.sleep(0.1)
+                continue
+            return False
+        return True
+
+
+def _wait_until_stopped(proc: BgProcess) -> bool:
+    """Poll for up to ``_KILL_GRACE_SECONDS`` until no process of the job runs."""
+    deadline = time.monotonic() + _KILL_GRACE_SECONDS
+    while True:
+        # The group scan runs outside the lock; only the record needs it.
+        if not _still_running(proc.popen):
+            with _LOCK:
+                _record_exit(proc)
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
 def stop(process_id: str) -> str:
-    """Terminate ``process_id`` and its process group (SIGTERM, then SIGKILL)."""
+    """Terminate ``process_id`` and its process group.
+
+    SIGTERM, then SIGKILL after ``_KILL_GRACE_SECONDS``, then up to the same time
+    again for the exit, so a stop takes at most about twice the grace period (three
+    times when its final SIGKILL is refused, or reaches a member no scan saw that
+    is slow to exit). A running job is stopped as a whole
+    group, ``nohup ... &`` children included; when members remain that it may not
+    signal, the answer says so instead of "Stopped".
+    A job that already finished is not signalled: processes of its group that are
+    still running (a command left behind with ``nohup ... &``) are named instead.
+    """
     with _LOCK:
         proc = _PROCESSES.get(process_id)
         if proc is None:
             return f"No such background process: {process_id!r}."
-        if proc.popen.poll() is not None:
+        finished = proc.popen.poll() is not None
+        if finished:
             _record_exit(proc)
-            return f"Process {process_id} already finished (code {proc.returncode})."
-        # The watcher's popen.wait() reaps without the lock, so a tiny PID-reuse race
-        # remains (getpgid on a recycled pid).  On POSIX ProcessLookupError covers the
-        # common case; on Windows ``Popen.terminate()`` is a no-op on a dead handle
-        # so we poll after the call instead.
-        _kill_process_tree(proc.popen, forceful=False)
-        if proc.popen.poll() is not None:
-            _record_exit(proc)
-            return f"Process {process_id} is no longer running."
+        else:
+            # The watcher's popen.wait() reaps without the lock, so a tiny PID-reuse
+            # race remains (killpg on a recycled pid once the group is empty). On
+            # Windows ``Popen.terminate()`` is a no-op on a dead handle; the wait
+            # below polls, so a job that died first is answered at once.
+            _kill_process_tree(proc.popen, forceful=False)
 
-    deadline = time.time() + _KILL_GRACE_SECONDS
-    while time.time() < deadline:
-        with _LOCK:
-            if proc.popen.poll() is not None:
-                _record_exit(proc)
-                break
-        time.sleep(0.1)
-    else:
-        with _LOCK:
-            if proc.popen.poll() is None:
-                _kill_process_tree(proc.popen, forceful=True)
-            _record_exit(proc)
+    if finished:
+        # A command left behind on purpose (nohup ... &) is named, not killed.
+        text = f"Process {process_id} already finished (code {proc.returncode})"
+        survivors = _group_members(proc.popen)
+        if not survivors:
+            return f"{text}."
+        return (
+            f"{text}, but processes it started are still running: pids "
+            f"{', '.join(map(str, survivors))}. stop_process does not stop them; "
+            "use kill <PID> if they should stop."
+        )
 
+    def survivors_answer() -> str | None:
+        survivors = _group_members(proc.popen)
+        if not survivors:
+            return None
+        return (
+            f"Could not stop background process {process_id} (name={proc.name!r}): "
+            "processes of this job are still running after SIGKILL was attempted: "
+            f"pids {', '.join(map(str, survivors))}."
+        )
+
+    if not _wait_until_stopped(proc):
+        if _still_running(proc.popen):
+            _kill_process_tree(proc.popen, forceful=True)
+        if not _wait_until_stopped(proc) and (answer := survivors_answer()):
+            return answer
+
+    if not _kill_unseen_members(proc.popen):
+        return (
+            f"Could not stop background process {process_id} (name={proc.name!r}): "
+            "its process group still has members it may not signal."
+        )
+    # A member that SIGKILL just reached keeps its memory and ports until the
+    # kernel has torn it down. Nothing forks after a group SIGKILL, so a scan now
+    # sees what is left; an empty group costs one killpg probe.
+    if not _wait_until_stopped(proc) and (answer := survivors_answer()):
+        return answer
     with _LOCK:
         _record_exit(proc)
         name = proc.name

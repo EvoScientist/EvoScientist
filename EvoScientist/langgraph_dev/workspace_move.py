@@ -272,10 +272,10 @@ async def move_threads(move: Move) -> int:
     place, so they keep their place in the lists: their folders in metadata
     and config (a run takes the thread's ``workspace_dir`` over its
     assistant's, and a read builds its graph from it) and the assistant in
-    metadata (the WebUI's thread search filters on it; the restore sets it
-    only when absent). Found by those fields, not by the checkpoints, so a
-    thread whose checkpoints moved before a crash is found again. Returns
-    the number of threads changed."""
+    metadata (an ``input.respond`` answer resumes on it, and busy checks find
+    a project's threads by it; the restore sets it only when absent). Found by
+    those fields, not by the checkpoints, so a thread whose checkpoints moved
+    before a crash is found again. Returns the number of threads changed."""
     from langgraph_runtime.database import connect
 
     async with connect() as conn:

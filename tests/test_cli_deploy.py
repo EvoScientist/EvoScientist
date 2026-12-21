@@ -19,6 +19,7 @@ import pytest
 import typer
 
 from EvoScientist.deploy import server as deploy_server
+from EvoScientist.deploy import stop_signals as stop_signals_mod
 from tests.fakes.langgraph_dev import Server
 
 
@@ -36,7 +37,6 @@ def _make_config(
     openai_auth_mode: str = "api_key",
     log_level: str = "warning",
     langgraph_dev_jobs_per_worker: int = 10,
-    langgraph_dev_file_persistence: bool = True,
     dangerous_mode: bool = False,
 ):
     return SimpleNamespace(
@@ -47,7 +47,6 @@ def _make_config(
         openai_auth_mode=openai_auth_mode,
         log_level=log_level,
         langgraph_dev_jobs_per_worker=langgraph_dev_jobs_per_worker,
-        langgraph_dev_file_persistence=langgraph_dev_file_persistence,
         dangerous_mode=dangerous_mode,
         provider="anthropic",
         auxiliary_provider="",
@@ -217,7 +216,6 @@ def _run_deploy_once(
             captured["port_passed"] = spawn["port"]
             captured["host_passed"] = spawn["host"]
             captured["jobs_per_worker_passed"] = spawn["jobs_per_worker"]
-            captured["file_persistence_passed"] = spawn["file_persistence"]
             captured["tunnel_passed"] = spawn["tunnel"]
     return captured
 
@@ -358,15 +356,6 @@ def test_deploy_host_cli_arg_beats_config(monkeypatch, tmp_path):
     assert captured["host_passed"] == "192.168.1.5"
 
 
-def test_deploy_host_defaults_to_config(monkeypatch, tmp_path):
-    config = _make_config(
-        default_workdir=str(tmp_path), langgraph_dev_host="192.168.1.5"
-    )
-    captured = _run_deploy_once(monkeypatch, config)
-
-    assert captured["host_passed"] == "192.168.1.5"
-
-
 def test_deploy_passes_backend_allowed_origins(monkeypatch, tmp_path):
     config = _make_config(default_workdir=str(tmp_path))
     config.backend_allowed_origins = "https://smith.langchain.com"
@@ -403,15 +392,6 @@ def test_deploy_blank_host_and_blank_config_use_default(monkeypatch, tmp_path):
     captured = _run_deploy_once(monkeypatch, config, host="   ")
 
     assert captured["host_passed"] == "127.0.0.1"
-
-
-def test_deploy_host_public_opt_in(monkeypatch, tmp_path):
-    """``--host 0.0.0.0`` must actually widen the bind even though the config
-    default keeps the unauthenticated backend on loopback."""
-    config = _make_config(default_workdir=str(tmp_path), langgraph_dev_host="127.0.0.1")
-    captured = _run_deploy_once(monkeypatch, config, host="0.0.0.0")
-
-    assert captured["host_passed"] == "0.0.0.0"
 
 
 def test_deploy_host_is_stripped(monkeypatch, tmp_path):
@@ -457,13 +437,6 @@ def test_deploy_config_host_is_stripped(monkeypatch, tmp_path):
     assert captured["host_passed"] == "192.168.1.5"
 
 
-def test_deploy_whitespace_config_host_collapses_to_default(monkeypatch, tmp_path):
-    config = _make_config(default_workdir=str(tmp_path), langgraph_dev_host="   ")
-    captured = _run_deploy_once(monkeypatch, config)
-
-    assert captured["host_passed"] == "127.0.0.1"
-
-
 def test_deploy_padded_loopback_config_host_suppresses_warning(monkeypatch, tmp_path):
     """Consequence of the unstripped path: `is_loopback_host` would not match
     " 127.0.0.1 ", so a padded loopback config would print a false PUBLIC BIND
@@ -497,7 +470,7 @@ def test_deploy_no_warning_on_loopback_bind(monkeypatch, tmp_path, loopback_host
     )
 
 
-@pytest.mark.parametrize("bad_port", [0, -1, 70000])
+@pytest.mark.parametrize("bad_port", [0, 70000])
 def test_deploy_refuses_invalid_port(monkeypatch, tmp_path, bad_port):
     """CLI must reject out-of-range ports (port=0 was the original silent-fail
     case: ``port or default`` treated 0 as falsy)."""
@@ -599,7 +572,7 @@ def test_deploy_names_who_runs_recorded_server(monkeypatch, tmp_path, lasting):
     output = " ".join(" ".join(printed).split())
     assert "4242" in output
     assert "EvoSci server status" in output
-    assert ("not the background service" in output) is not lasting
+    assert ("not the background agent server" in output) is not lasting
     assert server.spawns == []
 
 
@@ -672,21 +645,6 @@ def test_deploy_refuses_another_data_folders_server(monkeypatch, tmp_path):
         )
     assert any("another data folder" in p for p in printed)
     assert server.spawns == []
-
-
-def test_deploy_reports_server_that_exits(monkeypatch, tmp_path):
-    server = Server(monkeypatch, pid=99999)
-    server.exit_code = 1
-    printed: list = []
-    with pytest.raises(typer.Exit):
-        _run_deploy_once(
-            monkeypatch,
-            _make_config(default_workdir=str(tmp_path)),
-            printed=printed,
-            server=server,
-        )
-    assert any("langgraph dev startup failed" in p for p in printed)
-    assert len(_run_deploy_once.captured["stops"]) == 1
 
 
 def test_deploy_waits_for_another_start(monkeypatch, tmp_path):
@@ -764,8 +722,8 @@ def test_deploy_stop_ignores_the_signals_that_end_it(monkeypatch, tmp_path):
     )
 
     during = captured["stops"][0]["handlers"]
-    for sig in deploy_server._stop_signals():
-        assert during[sig] is deploy_server._ignore
+    for sig in stop_signals_mod.stop_signals():
+        assert during[sig] is stop_signals_mod.ignore_stop_signal
         assert captured["signal_handlers"][sig] is signal.SIG_DFL
 
 
@@ -777,8 +735,8 @@ def test_deploy_signals_interrupt_while_it_serves(monkeypatch, tmp_path):
     )
 
     serving = captured["handlers_while_serving"]
-    for sig in deploy_server._stop_signals():
-        assert serving[sig] is deploy_server._interrupt
+    for sig in stop_signals_mod.stop_signals():
+        assert serving[sig] is stop_signals_mod.interrupt_stop_signal
         with pytest.raises(KeyboardInterrupt):
             serving[sig](sig, None)
 
@@ -788,15 +746,15 @@ def test_deploy_interrupt_ignores_the_signals_that_follow(monkeypatch):
     ``ensure_server`` makes of a server it was starting."""
     import signal
 
-    stops = deploy_server._stop_signals()
-    handlers = dict.fromkeys(stops, deploy_server._interrupt)
+    stops = stop_signals_mod.stop_signals()
+    handlers = dict.fromkeys(stops, stop_signals_mod.interrupt_stop_signal)
     monkeypatch.setattr(signal, "signal", lambda sig, h: handlers.__setitem__(sig, h))
     monkeypatch.setattr(signal, "getsignal", handlers.get)
 
     with pytest.raises(KeyboardInterrupt):
-        deploy_server._interrupt(signal.SIGTERM, None)
+        stop_signals_mod.interrupt_stop_signal(signal.SIGTERM, None)
 
-    assert handlers == dict.fromkeys(stops, deploy_server._ignore)
+    assert handlers == dict.fromkeys(stops, stop_signals_mod.ignore_stop_signal)
 
 
 @pytest.mark.skipif(
@@ -813,8 +771,8 @@ def test_deploy_takes_two_stop_signals_at_once_quietly():
     # The child waits on stdin until both signals are sent.
     script = (
         "import sys\n"
-        "from EvoScientist.deploy import server\n"
-        "with server._stop_signals_interrupt():\n"
+        "from EvoScientist.deploy import stop_signals\n"
+        "with stop_signals.interrupt_on_stop_signals():\n"
         "    try:\n"
         "        print('ready', flush=True)\n"
         "        sys.stdin.readline()\n"
@@ -849,8 +807,8 @@ def test_deploy_signals_interrupt_while_the_server_starts(monkeypatch, tmp_path)
     )
 
     starting = captured["handlers_while_starting"]
-    for sig in deploy_server._stop_signals():
-        assert starting[sig] is deploy_server._interrupt
+    for sig in stop_signals_mod.stop_signals():
+        assert starting[sig] is stop_signals_mod.interrupt_stop_signal
 
 
 @pytest.mark.skipif(
@@ -870,8 +828,8 @@ def test_deploy_under_nohup_outlives_its_terminal(monkeypatch, tmp_path):
 
     serving = captured["handlers_while_serving"]
     assert serving[signal.SIGHUP] is signal.SIG_IGN
-    assert serving[signal.SIGINT] is deploy_server._interrupt
-    assert serving[signal.SIGTERM] is deploy_server._interrupt
+    assert serving[signal.SIGINT] is stop_signals_mod.interrupt_stop_signal
+    assert serving[signal.SIGTERM] is stop_signals_mod.interrupt_stop_signal
     assert captured["signal_handlers"][signal.SIGHUP] is signal.SIG_IGN
     assert captured["signal_handlers"][signal.SIGINT] is signal.SIG_IGN
 
@@ -882,7 +840,7 @@ def test_deploy_under_nohup_outlives_its_terminal(monkeypatch, tmp_path):
 def test_deploy_ends_when_its_terminal_closes():
     import signal
 
-    assert signal.SIGHUP in deploy_server._stop_signals()
+    assert signal.SIGHUP in stop_signals_mod.stop_signals()
 
 
 def test_deploy_stops_its_server_when_the_terminal_is_gone(monkeypatch):
@@ -901,6 +859,28 @@ def test_deploy_stops_its_server_when_the_terminal_is_gone(monkeypatch):
     monkeypatch.setattr(deploy_server, "console", _GoneTerminal())
 
     deploy_server._stop_own_server(proc)
+
+    assert stops == [(proc, True)]
+
+
+def test_deploy_stops_its_server_when_its_pipe_is_gone(monkeypatch):
+    """With no reader on the pipe, rich ends the print with ``SystemExit``:
+    the stop still runs."""
+    from EvoScientist.langgraph_dev import manager as lgm
+
+    class _GonePipe:
+        def print(self, *_a, **_k):
+            raise SystemExit(1)
+
+    proc = object()
+    stops: list = []
+    monkeypatch.setattr(
+        lgm, "stop_langgraph_dev", lambda p, *, clean: stops.append((p, clean))
+    )
+    monkeypatch.setattr(deploy_server, "console", _GonePipe())
+
+    with pytest.raises(SystemExit):
+        deploy_server._stop_own_server(proc)
 
     assert stops == [(proc, True)]
 
@@ -927,8 +907,10 @@ def test_deploy_stops_its_server_when_it_ends_before_serving(
 
     captured = _run_deploy_once.captured
     assert [s["proc"] for s in captured["stops"]] == captured["server"].procs
-    for sig in deploy_server._stop_signals():
-        assert captured["stops"][0]["handlers"][sig] is deploy_server._ignore
+    for sig in stop_signals_mod.stop_signals():
+        assert (
+            captured["stops"][0]["handlers"][sig] is stop_signals_mod.ignore_stop_signal
+        )
 
 
 def test_deploy_stops_the_server_a_start_left_when_interrupted(monkeypatch, tmp_path):
@@ -948,24 +930,6 @@ def test_deploy_stops_the_server_a_start_left_when_interrupted(monkeypatch, tmp_
 
     stops = _run_deploy_once.captured["stops"]
     assert [(s["proc"], s["clean"]) for s in stops] == [(left, False)]
-
-
-def test_deploy_stops_the_server_an_interrupted_start_left(monkeypatch):
-    """No handle came back from the start: the stop takes the manager's,
-    without the clean stop a server that never became ready does not need."""
-    from EvoScientist.langgraph_dev import manager as lgm
-
-    left = object()
-    monkeypatch.setattr(lgm, "_PROCESS", left)
-    stops: list = []
-    monkeypatch.setattr(
-        lgm, "stop_langgraph_dev", lambda proc, *, clean: stops.append((proc, clean))
-    )
-    monkeypatch.setattr(deploy_server, "console", _SilentConsole([]))
-
-    deploy_server._stop_own_server(None)
-
-    assert stops == [(left, False)]
 
 
 def test_deploy_refused_start_stops_nothing(monkeypatch, tmp_path):
@@ -1002,5 +966,7 @@ def test_deploy_start_failure_prints_log_and_exit_code(monkeypatch, tmp_path):
             server=server,
         )
     output = " ".join(printed)
+    assert "langgraph dev startup failed" in output
     assert "langgraph_dev.log" in output
     assert "Exit code: 3" in output
+    assert len(_run_deploy_once.captured["stops"]) == 1

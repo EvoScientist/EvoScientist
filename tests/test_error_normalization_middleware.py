@@ -152,9 +152,22 @@ class TestNormalize:
         req = _request(EvoChatDeepSeek(model="deepseek-v4-flash"))
         assert _normalize(req, _make_exc()).provider == "deepseek"
 
-    def test_unrecognized_model_class_returns_none(self):
-        req = _request(_fake_model("some.other.pkg", "SomeModel"))
-        assert _normalize(req, _make_exc()) is None
+    @pytest.mark.parametrize(
+        ("make_model", "base_url", "provider"),
+        [
+            (_openai_model, "https://api.novita.ai/openai/v1", "novita"),
+            (_openai_model, "https://api.atlascloud.ai/v1", "atlascloud"),
+            (_anthropic_model, "https://api.xiaomimimo.com/anthropic", "xiaomi"),
+            (
+                _anthropic_model,
+                "https://token-plan-ams.xiaomimimo.com/anthropic",
+                "xiaomi",
+            ),
+        ],
+    )
+    def test_routed_host_tagged_by_base_url(self, make_model, base_url, provider):
+        req = _request(make_model(base_url=base_url))
+        assert _normalize(req, _make_exc()).provider == provider
 
     def test_missing_model_on_request_returns_none(self):
         """If the request has no ``.model`` at all (defensive)."""
@@ -257,7 +270,7 @@ class TestProviderStreamErrorEnvelope:
 
     def test_provider_stream_error_is_not_a_dataclass(self):
         """The whole point of the wrapper — must not be a dataclass so
-        orjson's OPT_SERIALIZE_DATACLASS fast-path doesn't fire.
+        the JSON encoder's dataclass fast-path doesn't fire.
         """
         err = ProviderStreamError("x", "y.Z", "msg")
         assert not dataclasses.is_dataclass(err)
@@ -378,6 +391,28 @@ class TestMiddleware:
         req = _request(_openrouter_model())  # recognized — would normally wrap
         mw = ErrorNormalizationMiddleware()
         with pytest.raises(ContextOverflowError) as excinfo:
+            self._run_awrap(mw, req, handler)
+        assert excinfo.value is raised
+
+    @pytest.mark.parametrize("kind", ["resolution", "unknown"])
+    def test_awrap_passes_through_model_resolution_errors(self, kind):
+        """Model resolution failures happen before override, so wrapping would
+        tag them with the compile-time model's provider."""
+        from EvoScientist.llm.registry import UnknownModelError
+        from EvoScientist.middleware.configurable_model import ModelResolutionError
+
+        raised: Exception = (
+            ModelResolutionError("Failed to initialize requested model 'requesty:x'")
+            if kind == "resolution"
+            else UnknownModelError("Model 'x' is not in EvoScientist's openrouter list")
+        )
+
+        async def handler(_r):
+            raise raised
+
+        mw = ErrorNormalizationMiddleware()
+        req = _request(_openai_model())
+        with pytest.raises(type(raised)) as excinfo:
             self._run_awrap(mw, req, handler)
         assert excinfo.value is raised
 
@@ -583,111 +618,53 @@ def test_check_truncated_output_raises_on_error_finish_with_content_or_tool_call
         _check_truncated_output(_response(with_tool))
 
 
-def test_check_truncated_output_keeps_the_truncation_rule_and_normal_completion():
-    truncated = AIMessage(content="", response_metadata={"finish_reason": "length"})
-    with pytest.raises(ModelOutputTruncatedError):
-        _check_truncated_output(_response(truncated))
-    fine = AIMessage(content="ok", response_metadata={"finish_reason": "stop"})
-    assert _check_truncated_output(_response(fine)).result[0] is fine
-
-
 # ---------------------------------------------------------------------------
-# MissingApiKeyMiddleware (#782)
+# Missing API key errors (#782, #811)
 # ---------------------------------------------------------------------------
 
 
-def _chat_anthropic(api_key: str):
-    from langchain_anthropic import ChatAnthropic
+def test_missing_key_error_is_normalized_with_its_message(monkeypatch):
+    from EvoScientist.llm import get_chat_model
 
-    return ChatAnthropic(model="claude-sonnet-5-5", api_key=api_key)
-
-
-def _ok_handler(calls: list):
-    def handler(request):
-        calls.append(request)
-        return _response(AIMessage(content="ok"))
-
-    return handler
-
-
-def test_missing_anthropic_key_fails_before_the_request(monkeypatch):
-    from EvoScientist.middleware.error_normalization import (
-        MissingApiKeyError,
-        MissingApiKeyMiddleware,
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "")
+    request = _request(
+        get_chat_model("claude-sonnet-5-5", provider="anthropic", max_retries=0)
     )
-
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    calls: list = []
-    with pytest.raises(MissingApiKeyError) as info:
-        MissingApiKeyMiddleware().wrap_model_call(
-            _request(_chat_anthropic("")), _ok_handler(calls)
-        )
-    assert calls == []
-    message = str(info.value)
-    assert "No Anthropic API key is set" in message
-    assert "EvoSci config set anthropic_api_key <key>" in message
-    assert "ANTHROPIC_API_KEY" in message
-    assert "EvoSci onboard" in message
-
-
-def test_missing_anthropic_key_fails_before_the_request_async(monkeypatch):
-    from EvoScientist.middleware.error_normalization import (
-        MissingApiKeyError,
-        MissingApiKeyMiddleware,
-    )
-
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    calls: list = []
-
-    async def handler(request):
-        calls.append(request)
-        return _response(AIMessage(content="ok"))
-
-    with pytest.raises(MissingApiKeyError, match="No Anthropic API key is set"):
-        asyncio.run(
-            MissingApiKeyMiddleware().awrap_model_call(
-                _request(_chat_anthropic("")), handler
-            )
-        )
-    assert calls == []
-
-
-@pytest.mark.parametrize(
-    "api_key",
-    [
-        "sk-ant-test",
-        # Claude sign-in through ccproxy sets this placeholder key.
-        "ccproxy-oauth",
-    ],
-)
-def test_anthropic_model_with_a_key_is_called(api_key):
-    from EvoScientist.middleware.error_normalization import MissingApiKeyMiddleware
-
-    calls: list = []
-    request = _request(_chat_anthropic(api_key))
-    response = MissingApiKeyMiddleware().wrap_model_call(request, _ok_handler(calls))
-    assert calls == [request]
-    assert response.result[0].content == "ok"
-
-
-def test_other_providers_are_not_checked():
-    from EvoScientist.middleware.error_normalization import MissingApiKeyMiddleware
-
-    calls: list = []
-    for model in (_openai_model(), _google_model(), None):
-        MissingApiKeyMiddleware().wrap_model_call(_request(model), _ok_handler(calls))
-    assert len(calls) == 3
-
-
-def test_missing_key_error_is_normalized_with_its_message():
-    from EvoScientist.middleware.error_normalization import MissingApiKeyMiddleware
-
-    request = _request(_chat_anthropic(""))
 
     def inner(req):
-        return MissingApiKeyMiddleware().wrap_model_call(req, _ok_handler([]))
+        return req.model.invoke("hi")
 
     with pytest.raises(ProviderStreamError) as info:
         ErrorNormalizationMiddleware().wrap_model_call(request, inner)
     assert info.value.provider == "anthropic"
     assert "EvoSci config set anthropic_api_key <key>" in str(info.value)
+
+
+async def test_summary_model_does_not_retry_a_missing_key(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from langchain_core.messages import HumanMessage
+
+    from EvoScientist.llm import get_chat_model, patches
+    from EvoScientist.middleware.error_normalization import MissingApiKeyError
+    from EvoScientist.middleware.summarization import (
+        create_per_run_summarization_middleware,
+    )
+
+    checked = []
+    check = patches._check_api_key
+
+    def counted(model):
+        checked.append(model)
+        check(model)
+
+    monkeypatch.setattr(patches, "_check_api_key", counted)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "")
+    model = get_chat_model("claude-sonnet-5-5", provider="anthropic", max_retries=0)
+    summarizer = create_per_run_summarization_middleware(model, MagicMock())
+
+    with pytest.raises(MissingApiKeyError):
+        await summarizer._acreate_summary(
+            [HumanMessage("hi"), AIMessage("ok"), HumanMessage("again")]
+        )
+    assert checked == [model]

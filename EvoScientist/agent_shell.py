@@ -29,6 +29,7 @@ import tempfile
 import threading
 import time
 import weakref
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -106,7 +107,7 @@ def setup_hint() -> str | None:
 
     Names what is missing: a usable ``python`` (any OS), Git Bash (Windows),
     or both, which one ``EvoSci setup`` fixes. For callers that show it
-    themselves (the TUI, ``EvoSci deploy``); not logged here.
+    themselves (``EvoSci deploy``); not logged here.
     """
     from .setup.research_env import agent_python
 
@@ -179,7 +180,7 @@ def shell_drift_message(sidecar: dict) -> str | None:
 @functools.cache
 def log_setup_hint() -> None:
     """Log :func:`setup_hint` once per process where the agent is built, so
-    the Rich CLI, ``-p`` and ``EvoSci serve`` show it."""
+    the Rich CLI, the TUI, ``-p`` and ``EvoSci serve`` show it."""
     hint = setup_hint()
     if hint is not None:
         logger.warning(hint)
@@ -307,10 +308,17 @@ def _bash_env(env: dict[str, str] | None, info: GitInfo) -> dict[str, str]:
 class ShellLaunch:
     """How to start one agent command with :class:`subprocess.Popen`.
 
-    Pass ``args``, ``shell`` and ``env`` to ``Popen``, OR :attr:`creationflags`
-    into its flags, decode piped output with :attr:`text_options`, call
-    :meth:`started` right after ``Popen`` returns, and :meth:`cleanup` once the
-    process has ended.
+    Pass ``args``, ``shell``, ``env`` and ``pass_fds`` to ``Popen``, OR
+    :attr:`creationflags` into its flags, decode piped output with
+    :attr:`text_options`, call :meth:`started` right after ``Popen`` returns,
+    close the launcher's descriptors with :meth:`close_pass_fds`, call
+    :meth:`pid` once the process can be cancelled (it is the shell's pid to
+    report), and :meth:`cleanup` once the process has ended or failed to
+    start.
+
+    A sandboxed launch (:mod:`EvoScientist.sandbox`) is an argv list run
+    without a shell; ``pass_fds``, ``shell_pid`` and ``release`` come from
+    its launcher.
     """
 
     args: str | list[str]
@@ -318,6 +326,9 @@ class ShellLaunch:
     script: Path | None = None
     job: int | None = None
     process: subprocess.Popen | None = None
+    pass_fds: tuple[int, ...] = ()
+    shell_pid: Callable[[subprocess.Popen], int] | None = None
+    release: Callable[[], None] | None = None
 
     @property
     def bash(self) -> bool:
@@ -325,7 +336,22 @@ class ShellLaunch:
 
     @property
     def shell(self) -> bool:
-        return not self.bash
+        return not self.bash and isinstance(self.args, str)
+
+    def pid(self, process: subprocess.Popen) -> int:
+        """The shell's pid: ``process``'s own unless a launcher runs the
+        shell as its child. Call it once per process."""
+        return self.shell_pid(process) if self.shell_pid else process.pid
+
+    def close_pass_fds(self) -> None:
+        """Close this process's copies of :attr:`pass_fds` once ``Popen`` has
+        returned or failed; the child keeps its own. Safe to call again."""
+        fds, self.pass_fds = self.pass_fds, ()
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     @property
     def creationflags(self) -> int:
@@ -382,9 +408,12 @@ class ShellLaunch:
                 psutil.Process(process.pid).resume()
 
     def cleanup(self) -> None:
-        """Close the job handle and delete the script file. Safe to call more
-        than once, and from any thread; closing the job leaves anything still
-        in it running."""
+        """Close the job handle, release what a sandbox launcher kept, and
+        delete the script file. Safe to call more than once, and from any
+        thread; closing the job leaves anything still in it running."""
+        release, self.release = self.release, None
+        if release is not None:
+            release()
         with _JOBS_LOCK:
             # Under the lock, so terminate_job() never uses a closed handle
             # whose value Windows may already have given to another job.
@@ -424,6 +453,16 @@ class _JobApi:
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.CreateJobObjectW.restype = wintypes.HANDLE
         k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.DuplicateHandle.argtypes = [
+            wintypes.HANDLE,
+            wintypes.HANDLE,
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.HANDLE),
+            wintypes.DWORD,
+            wintypes.BOOL,
+            wintypes.DWORD,
+        ]
         k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
         k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -439,6 +478,24 @@ class _JobApi:
 
     def create(self) -> int | None:
         return self._k32.CreateJobObjectW(None, None)
+
+    def share(self, job: int, process: int) -> bool:
+        """Copy the ``job`` handle into ``process``, so the job lives as long
+        as that process does."""
+        from ctypes import wintypes
+
+        copy = wintypes.HANDLE()
+        return bool(
+            self._k32.DuplicateHandle(
+                self._k32.GetCurrentProcess(),
+                job,
+                process,
+                self._ctypes.byref(copy),
+                0,
+                False,
+                2,  # DUPLICATE_SAME_ACCESS
+            )
+        )
 
     def assign(self, job: int, process: int) -> bool:
         return bool(self._k32.AssignProcessToJobObject(job, process))
@@ -521,6 +578,51 @@ def terminate_job(process: subprocess.Popen) -> bool:
         if job is None:
             return False
         return _job_api().terminate(job)
+
+
+@functools.cache
+def _warn_no_server_job(error: int) -> None:
+    logger.warning(
+        f"Could not put the langgraph server in a kill-on-close Windows job "
+        f"(error {error}). Stopping it falls back to the process-tree walk, which "
+        "misses MSYS programs (sleep, grep, ssh, ...) whose parent bash has exited."
+    )
+
+
+def join_server_job(process: subprocess.Popen) -> None:
+    """Put the suspended langgraph server in a kill-on-close job whose only
+    handle lives in the server, so all it starts ends with it; then resume it."""
+    api: _JobApi | None = None
+    try:
+        api = _job_api()
+        job = api.create()
+        if not job:
+            _warn_no_server_job(api.last_error())
+            return
+        try:
+            handle = int(process._handle)
+            # Kill-on-close only once the server holds a copy: closing ours
+            # below would otherwise end it at once.
+            if not (
+                api.assign(job, handle)
+                and api.share(job, handle)
+                and api.kill_on_close(job)
+            ):
+                _warn_no_server_job(api.last_error())
+        finally:
+            api.close(job)
+    except (OSError, AttributeError) as exc:
+        logger.debug(f"No server job: {exc}")
+    finally:
+        import psutil
+
+        try:
+            if api is not None:
+                api.resume(int(process._handle))
+            else:
+                psutil.Process(process.pid).resume()
+        except (OSError, AttributeError, psutil.Error) as exc:
+            logger.debug(f"Could not resume the server: {exc}")
 
 
 class BashMissingError(RuntimeError):

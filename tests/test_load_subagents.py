@@ -129,7 +129,7 @@ def test_async_flag_rejects_quoted_string(tmp_path):
           async: "false"
         """,
     )
-    with pytest.raises(ValueError, match=r"'async' must be a boolean"):
+    with pytest.raises(ValueError, match=r"'bad-agent'.*'async' must be a boolean"):
         load_subagents(config_path)
 
 
@@ -150,51 +150,20 @@ def test_async_flag_rejects_integer(tmp_path):
         load_subagents(config_path)
 
 
-def test_async_flag_error_includes_agent_name(tmp_path):
-    """Error message must include the offending agent name for triage."""
-    config_path = _write_yaml(
-        tmp_path,
-        "bad.yaml",
-        """
-        my-bad-agent:
-          description: ""
-          system_prompt: ""
-          tools: []
-          async: "yes"
-        """,
-    )
-    with pytest.raises(ValueError, match=r"my-bad-agent"):
-        load_subagents(config_path)
-
-
-def test_non_dict_spec_raises(tmp_path):
-    """Yaml entries that aren't mappings must fail loud, not be silently dropped.
-
-    Previously ``_build_one`` had a ``if not isinstance(spec, dict): continue``
-    fallback that swallowed malformed entries — users would see their agent
-    quietly disappear with no error. Now caught during the merge loop.
-    """
-    config_path = _write_yaml(
-        tmp_path,
-        "bad.yaml",
-        """
-        bad-agent: 123
-        """,
-    )
-    with pytest.raises(ValueError, match=r"must map to a spec dict"):
-        load_subagents(config_path)
-
-
-def test_non_dict_spec_error_includes_filename_and_name(tmp_path):
-    """Error must surface BOTH the offending file path and agent name."""
+@pytest.mark.parametrize("value", ['"just a string"', "123"])
+def test_non_dict_spec_error_includes_filename_and_name(tmp_path, value):
+    """Non-mapping yaml entries fail loud (not silently dropped), and the error
+    surfaces BOTH the offending file path and agent name."""
     config_path = _write_yaml(
         tmp_path,
         "weird.yaml",
-        """
-        weird-agent: "just a string"
+        f"""
+        weird-agent: {value}
         """,
     )
-    with pytest.raises(ValueError, match=r"weird\.yaml.*weird-agent"):
+    with pytest.raises(
+        ValueError, match=r"weird\.yaml.*weird-agent.*must map to a spec dict"
+    ):
         load_subagents(config_path)
 
 

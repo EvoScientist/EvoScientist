@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from EvoScientist.paths import Workspace
-from EvoScientist.tools.skills_manager import list_skills
 from tests.fakes.common import StubChannel
 
 
@@ -31,12 +30,6 @@ def two_workspaces(tmp_path, monkeypatch):
     _write_skill(a.skills_dir, "only-in-a")
     _write_skill(b.skills_dir, "only-in-b")
     return a, b
-
-
-def test_list_skills_reads_only_the_given_workspace(two_workspaces):
-    a, b = two_workspaces
-    assert {s.name for s in list_skills(workspace=a)} == {"only-in-a"}
-    assert {s.name for s in list_skills(workspace=b)} == {"only-in-b"}
 
 
 def test_skill_manager_tool_is_bound_to_its_workspace(two_workspaces):

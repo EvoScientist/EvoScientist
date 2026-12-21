@@ -22,7 +22,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypedDict
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, TypedDict
 
 if TYPE_CHECKING:
     from ..gateway import GraphGateway, GraphTarget
@@ -42,6 +42,8 @@ gets polled and reported as a spurious ``interrupted``.
 
 class AsyncTaskState(TypedDict, total=False):
     status: str
+    # Read-side view of the checkpoint receipt for this record's current run.
+    completion_notified: bool
     last_checked_at: str
     last_updated_at: str
     # Registry fields carried by the deepagents ``async_tasks`` channel; the
@@ -79,6 +81,7 @@ class AsyncTaskNotification:
     # ``untracked`` one the agent can only check from its shell.
     pid: int | None = None
     started_at: str | None = None
+    run_id: str | None = None
 
 
 # Per-thread routing: notifications with ``origin_cli_thread_id`` land in
@@ -180,7 +183,7 @@ async def read_async_tasks_from_gateway(
     target: GraphTarget,
     thread_id: str,
 ) -> AsyncTasksState | None:
-    """Read ``async_tasks`` state through the active graph gateway.
+    """Read task records and flag current runs already notified in this thread.
 
     Returns ``None`` when the read fails, so callers can distinguish a
     transient failure from a genuinely empty registry (``{}``). Display-side
@@ -195,7 +198,16 @@ async def read_async_tasks_from_gateway(
     except Exception:
         return None
     values = values or {}
-    return values.get("async_tasks", {})
+    tasks = values.get("async_tasks", {})
+    notified = values.get("notified_async_runs", {})
+    if not tasks or not notified:
+        return tasks
+    return {
+        task_id: {**task, "completion_notified": True}
+        if notified.get(task.get("run_id")) == task_id
+        else task
+        for task_id, task in tasks.items()
+    }
 
 
 # (task_id, run_id) pairs the reader has already enqueued a completion for.
@@ -206,10 +218,11 @@ async def read_async_tasks_from_gateway(
 # the same ``task_id`` (the revision re-dispatches with
 # ``multitask_strategy="interrupt"``), and the revision's completion must
 # surface even when the original run's completion already notified — one
-# enqueue per run, so poll re-enqueue noise stays deduped while a revision
-# still notifies exactly once. Combined with the terminal-in-state skip
-# below, one completion yields exactly one enqueue.
+# reservation per run until the queued notice has had a chance to commit.
 _reader_enqueued_task_ids: set[tuple[str, str]] = set()
+
+# A missing checkpoint receipt allows one retry per run in this process.
+_reader_released_task_ids: set[tuple[str, str]] = set()
 
 # (task_id, run_id) pairs with a status read currently in flight, so
 # concurrent reader invocations (idle tick racing a turn-boundary read)
@@ -227,6 +240,21 @@ _reader_in_flight: set[tuple[str, str]] = set()
 IDLE_READER_MIN_INTERVAL_SECONDS: Final = 3.0
 _idle_reader_last_poll: dict[str | None, float] = {}
 _idle_reader_active_seen: dict[str | None, bool] = {}
+
+
+def release_async_notification_reservations(
+    notified_async_runs: dict[str, str] | None, thread_id: str | None
+) -> None:
+    """Allow the reader to check for a missing receipt once more per run."""
+    newly_released = {
+        (task_id, run_id) for run_id, task_id in (notified_async_runs or {}).items()
+    } - _reader_released_task_ids
+    if not newly_released:
+        return
+    _reader_released_task_ids.update(newly_released)
+    _reader_enqueued_task_ids.difference_update(newly_released)
+    if thread_id is not None:
+        _idle_reader_active_seen[thread_id] = True
 
 
 async def _run_was_rotated(
@@ -288,9 +316,8 @@ async def enqueue_completions_from_state(
         return 1
     still_active = 0
     for task_id, task in registry.items():
-        if task.get("status") in TERMINAL_STATUSES:
-            # Already terminal in state → the agent saw it via a check-tool
-            # writeback; nothing for the reader to surface.
+        if task.get("completion_notified") or task.get("status") in TERMINAL_STATUSES:
+            # Either the notice was delivered or a check tool saw the result.
             continue
         run_id = task.get("run_id")
         if not run_id:
@@ -330,6 +357,7 @@ async def enqueue_completions_from_state(
                     received_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     prompt=str(task.get("description", "")),
                     origin_cli_thread_id=thread_id,
+                    run_id=run_id,
                 )
             )
             _reader_enqueued_task_ids.add(run_key)
@@ -390,9 +418,9 @@ async def enqueue_completions_from_state_throttled(
 
 # --- Background-process reader (mirror of the async-task reader above) --------
 # Process ids the bg-process reader has already surfaced an exit for. The mirrored
-# ``bg_processes[*].status`` only goes terminal once the agent observes the exit
-# via a tool (check/stop/list), so this idempotency set keeps one proactive exit →
-# one enqueue for the agent-didn't-check path, mirroring ``_reader_enqueued_task_ids``.
+# ``bg_processes[*].status`` goes terminal when a tool observes the exit or a
+# notification turn records it. This set keeps one enqueue per CLI process,
+# whether or not that turn completes.
 _reader_enqueued_process_ids: set[str] = set()
 # Process ids a reader invocation is currently awaiting a status for. The
 # idle tick and a turn-boundary read can interleave at the status await;
@@ -409,8 +437,7 @@ UNTRACKED_STATUS: Final = "untracked"
 
 The reader writes it into thread state when it reports the process, so a later
 EvoSci process that resumes the thread does not report it again. It still polls
-a marked process once: a terminal status from a registry that does track it is
-reported as usual.
+a marked process until its status is unknown, or terminal and so reported.
 """
 
 UNTRACKED_HINT: Final = (
@@ -475,9 +502,9 @@ async def _mark_untracked(
       flight on the thread (409).
 
     The mark is built from the snapshot's record, not the one read at the top
-    of the poll, so a terminal status stored since is not overwritten. That
-    narrows the window to the gap between the snapshot and the write; the
-    channel's reducer is last-write-per-key, so there is no compare-and-set.
+    of the poll, so a terminal status stored since is not overwritten. In
+    the gap between the snapshot and the write, the channel's reducer keeps a
+    terminal status over this mark.
 
     ``as_node`` is left to the graph, which infers the node that ran last. An
     ``__end__`` clear counts the tasks it drops as run, and a closed approval and
@@ -560,14 +587,15 @@ async def enqueue_bg_process_completions_from_state(
     Mirror of :func:`enqueue_completions_from_state` for OS background processes.
     Reads the ``bg_processes`` registry the middleware mirrors into state and, for
     each process not already surfaced and not terminal-in-state (a terminal state
-    means the agent already observed the exit via check/stop/list — nothing to
+    means a tool or notification turn already recorded the exit — nothing to
     proactively surface, which is the state-based dedup), polls
     ``gateway.get_process_status``. Newly-terminal processes are enqueued as
     ``kind="bg-process"`` notifications via the shared queue. A process no
     registry this EvoSci process can ask has is marked ``untracked`` in state
     (:func:`_mark_untracked`) and then reported with that status; a marked
-    record is still polled once per EvoSci process, so a terminal status wins
-    over the mark. Returns the still-active count for the idle throttle.
+    record is still polled until its status is unknown or terminal, so a
+    terminal status wins over the mark. Returns the still-active count for the
+    idle throttle.
     """
     registry = await read_bg_processes_from_gateway(gateway, target, thread_id)
     if registry is None:
@@ -701,29 +729,40 @@ def drain_notifications(
 def dedup_notifications(
     notifs: list[AsyncTaskNotification],
     async_tasks: AsyncTasksState | None,
+    *,
+    bg_processes: dict[str, dict] | None = None,
 ) -> list[AsyncTaskNotification]:
-    """Filter notifications the agent has already 'seen' via prior check.
+    """Filter notifications the thread already records as seen.
 
-    Logic: skip a notification if `async_tasks[task_id]` exists with a TERMINAL
-    status and `last_checked_at >= last_updated_at` (timestamps are ISO-8601
-    so lexicographic comparison is correct). Also skip if `last_checked_at`
-    is empty (brand-new task where agent hasn't checked yet).
+    Async tasks can already have a delivery receipt or a recorded status check.
+    Background processes use a terminal thread record or a local observation.
+    An ``untracked`` mark alone does not suppress a notice: the reader stores
+    that mark before enqueueing its first delivery.
     """
     from .. import background  # cli -> core import; lazy to avoid import-order issues
 
     async_tasks = async_tasks or {}
+    bg_processes = bg_processes or {}
     survivors: list[AsyncTaskNotification] = []
     for n in notifs:
         if n.kind == "bg-process":
-            # Background process: skip if the launching session already inspected it
-            # after it finished (check_process / list_processes) — mirrors the task
-            # dedup below. Per-thread: another session's check doesn't suppress this.
-            if background.was_observed_done(n.task_id, n.origin_cli_thread_id):
+            # Skip an exit this thread already records as terminal (a check from
+            # any client, or an earlier notice turn), or one this process's
+            # registry shows was checked from the launching thread. A
+            # server-owned process is absent from that registry.
+            if bg_processes.get(n.task_id, {}).get("status") in TERMINAL_STATUSES or (
+                background.was_observed_done(n.task_id, n.origin_cli_thread_id)
+            ):
                 logger.debug("Dedup: skipping shell notification for %s", n.task_id)
                 continue
             survivors.append(n)
             continue
         task = async_tasks.get(n.task_id)
+        if n.run_id and task and task.get("run_id"):
+            # The queued completion may have already been delivered or the
+            # task may have been revised while the notification waited.
+            if task["run_id"] != n.run_id or task.get("completion_notified"):
+                continue
         if (
             task
             and task.get("status") in TERMINAL_STATUSES
@@ -855,10 +894,24 @@ def format_batch_message(notifs: list[AsyncTaskNotification]) -> str:
 NOTIFICATION_BATCH_GRACE_SECONDS = 0.3
 
 
+class RunMessage(Protocol):
+    def __call__(
+        self,
+        text: str,
+        notifs: list[AsyncTaskNotification],
+        *,
+        bg_processes: dict[str, dict] | None = None,
+        notified_async_runs: dict[str, str] | None = None,
+    ) -> Awaitable[None]: ...
+
+
 async def consume_notifications(
-    run_message: Callable[[str, list[AsyncTaskNotification]], Awaitable[None]],
+    run_message: RunMessage,
     read_async_tasks_state: Callable[[], Awaitable[AsyncTasksState]],
     current_thread_id: str | None = None,
+    *,
+    read_bg_processes_state: Callable[[], Awaitable[dict[str, dict] | None]]
+    | None = None,
 ) -> None:
     """Drain queue, dedup, batch, and inject as a synthetic user message.
 
@@ -867,9 +920,12 @@ async def consume_notifications(
             ``llm_text`` is the full structured message for the LLM
             (from ``format_batch_message``).  ``notifs_list`` is the
             survivors list so callers can render per-task visual lines
-            without re-parsing the text.
+            without re-parsing the text. ``bg_processes`` holds the records to
+            checkpoint with the message, or ``None`` when none needs a mark.
         read_async_tasks_state: async callable returning current ``async_tasks``
                                 from the agent's state for dedup.
+        read_bg_processes_state: optional reader of ``bg_processes``, for dedup
+            and for the records to mark; ``None`` or a failed read marks nothing.
         current_thread_id: the active CLI thread id. When given, only
             notifications whose ``origin_cli_thread_id`` matches (or that
             were enqueued unrouted) are drained — notifications belonging
@@ -891,7 +947,16 @@ async def consume_notifications(
         logger.warning("Failed to read async_tasks state for dedup", exc_info=True)
         async_tasks = {}
 
-    survivors = dedup_notifications(notifs, async_tasks)
+    bg_processes = None
+    if read_bg_processes_state is not None and any(
+        n.kind == "bg-process" for n in notifs
+    ):
+        try:
+            bg_processes = await read_bg_processes_state()
+        except Exception:
+            logger.warning("Failed to read bg_processes state for dedup", exc_info=True)
+
+    survivors = dedup_notifications(notifs, async_tasks, bg_processes=bg_processes)
     if not survivors:
         logger.info(
             "All %d notifications deduped (already known to agent)", len(notifs)
@@ -899,4 +964,24 @@ async def consume_notifications(
         return
 
     text = format_batch_message(survivors)
-    await run_message(text, survivors)
+    marks = {
+        n.task_id: {**bg_processes[n.task_id], "status": n.status}
+        for n in survivors
+        if n.kind == "bg-process"
+        and n.status in TERMINAL_STATUSES
+        and bg_processes is not None
+        and n.task_id in bg_processes
+    }
+    notified = {
+        n.run_id: n.task_id for n in survivors if n.kind == "agent" and n.run_id
+    }
+    try:
+        await run_message(
+            text,
+            survivors,
+            bg_processes=marks or None,
+            notified_async_runs=notified or None,
+        )
+    except (Exception, asyncio.CancelledError):
+        release_async_notification_reservations(notified, current_thread_id)
+        raise

@@ -28,7 +28,9 @@ from ..commands.base import (
 from ..gateway import (
     GraphGateway,
     GraphTarget,
+    PauseNotClosedError,
     RunRequest,
+    ThreadBusyError,
 )
 from ..llm.context_window import DEFAULT_CONTEXT_WINDOW_FALLBACK, resolve_context_window
 from ..paths import (
@@ -40,9 +42,10 @@ from ..paths import (
 from ..runtime import AsyncRuntime
 from ..stream.console import console
 from . import (
+    acp_cmd,  # noqa: F401 — registers `EvoSci acp`
     async_notifier,
+    login_cmd,  # noqa: F401 — registers `EvoSci login` / `EvoSci logout`
     server_cmd,  # noqa: F401 — registers `EvoSci server` commands
-    service_cmd,  # noqa: F401 — registers `EvoSci service`
     workspace_cmd,  # noqa: F401 — registers `EvoSci workspace`
 )
 from ._app import app, channel_app, config_app, configure_app, mcp_app, sessions_app
@@ -313,6 +316,15 @@ def _offer_server_start() -> None:
     record = manager.read_record(older=True)
     if record is not None or manager.is_langgraph_dev_running(port=port, host=host):
         if manager.is_lasting(record):
+            recorded_fp = record.fields.get("config_fingerprint")
+            if (
+                not record.older
+                and record.port == port
+                and isinstance(recorded_fp, str)
+                and recorded_fp == manager._server_config_fingerprint(config)
+            ):
+                # Nothing the server reads changed: no restart needed.
+                return
             # ``EvoSci server start`` registers ``default_workdir``.
             start_again = (
                 "then [bold]EvoSci server start[/bold]"
@@ -322,8 +334,8 @@ def _offer_server_start() -> None:
             console.print(
                 "[dim]The background agent server runs with your previous "
                 "settings; to apply the new ones, restart it: [bold]EvoSci "
-                f"server stop[/bold], {start_again} (this ends its running "
-                "background work).[/dim]"
+                f"server stop[/bold], {start_again} (its background jobs end, "
+                "and a run in progress runs again at the next start).[/dim]"
             )
         else:
             console.print(
@@ -1973,8 +1985,14 @@ def _serve_process_message(
             action_requests, msg, human_budget_exhausted=human_budget_exhausted
         )
 
+    from ..stream.display import received_media_state
+
+    received_files = received_media_state(msg.media)
+
     def _ask_user_prompt(ask_user_data: dict) -> dict:
-        return channel_ask_user_prompt(ask_user_data, msg)
+        return channel_ask_user_prompt(
+            ask_user_data, msg, received_files=received_files
+        )
 
     # ---- Slash command dispatch (cmd_manager, not the agent) ----
     # Headless equivalent of the Rich CLI / TUI slash branch so channel
@@ -2060,6 +2078,7 @@ def _serve_process_message(
                 on_thinking=_send_thinking,
                 on_todo=_send_todo,
                 on_file_write=_send_media,
+                received_files=received_files,
                 work_dir=str(dirs.work_dir),
                 media_dir=dirs.sandbox_media_dir,
                 routes=file_tool_routes(dirs.workspace),
@@ -2072,6 +2091,10 @@ def _serve_process_message(
                 gateway=runtime_gateways.graph_gateway,
                 runtime=runtime_state.async_runtime,
             )
+        except (ThreadBusyError, PauseNotClosedError) as e:
+            # An expected refusal, not a failure: the chat gets its wording
+            # (the console already shows the server's error event).
+            response = str(e)
         except Exception as e:
             response = f"Error: {e}"
             console.print(f"[red]Serve error: {e}[/red]")
@@ -2104,32 +2127,62 @@ def _serve_drain_notifications(
 
     from .tui_runtime import run_streaming
 
-    def _run_notification_message(text: str, notifs: list) -> None:
+    def _run_notification_message(
+        text: str,
+        notifs: list,
+        *,
+        bg_processes: dict[str, dict] | None = None,
+        notified_async_runs: dict[str, str] | None = None,
+    ) -> None:
         """Synchronous wrapper: run the agent on the synthetic notification text."""
-        # Render the per-task visual frame (matches CLI/TUI aesthetic).
-        from EvoScientist.cli.async_notifier import format_notification_lines
+        from EvoScientist.cli.async_notifier import (
+            enqueue_task_notification,
+            format_notification_lines,
+        )
 
-        for line_text, line_style in format_notification_lines(notifs):
-            console.print(line_text, style=line_style, markup=False)
         # Use the current folders from runtime_state (updated by /resume's
         # session-rebind callback).
         tid = runtime_state.thread_id
+        gateway = runtime_state.runtime_gateways.graph_gateway
+
+        def requeue() -> None:
+            for notification in notifs:
+                enqueue_task_notification(notification)
+
+        async def _idle() -> bool:
+            return await gateway.wait_until_idle(
+                GraphTarget(**runtime_state.dirs.metadata()), tid, timeout=0
+            )
+
+        # A thread still busy with an earlier run would refuse the turn:
+        # keep the notifications for a later poll.
+        if not runtime_state.async_runtime.run_sync(_idle):
+            requeue()
+            return
+        # Render the per-task visual frame (matches CLI/TUI aesthetic).
+        for line_text, line_style in format_notification_lines(notifs):
+            console.print(line_text, style=line_style, markup=False)
         meta = _serve_turn_metadata(runtime_state.dirs, model, tid, channel_runtime)
         try:
             response = run_streaming(
                 ui_backend="cli",
                 agent=runtime_state.agent,
                 message=text,
+                bg_processes=bg_processes,
+                notified_async_runs=notified_async_runs,
                 thread_id=tid,
                 show_thinking=show_thinking,
                 interactive=True,
                 metadata=meta,
                 configurable_extra=active_teams_configurable_extra(channel_runtime),
-                gateway=runtime_state.runtime_gateways.graph_gateway,
+                gateway=gateway,
                 runtime=runtime_state.async_runtime,
+                # Nobody can stop this turn, and no chat is served meanwhile.
+                queue_close_only=True,
             )
-        except Exception as exc:
-            _serve_logger.warning("Notification agent turn failed: %s", exc)
+        except ThreadBusyError:
+            # The thread turned busy after the check.
+            requeue()
             return
         if publish_to_channel_origin(tid, response or ""):
             # Mirror a normal channel turn's closing "Replied to" line so the
@@ -2141,8 +2194,20 @@ def _serve_drain_notifications(
                     f"{origin.sender or origin.chat_id}[/dim]"
                 )
 
-    async def _run_notification_message_async(text: str, notifs: list) -> None:
-        await _aio.to_thread(_run_notification_message, text, notifs)
+    async def _run_notification_message_async(
+        text: str,
+        notifs: list,
+        *,
+        bg_processes: dict[str, dict] | None = None,
+        notified_async_runs: dict[str, str] | None = None,
+    ) -> None:
+        await _aio.to_thread(
+            _run_notification_message,
+            text,
+            notifs,
+            bg_processes=bg_processes,
+            notified_async_runs=notified_async_runs,
+        )
 
     async def _read_async_tasks() -> async_notifier.AsyncTasksState:
         thread_id = runtime_state.thread_id
@@ -2159,10 +2224,21 @@ def _serve_drain_notifications(
         return registry or {}
 
     async def _consume() -> None:
+        async def _read_bg_processes() -> dict[str, dict] | None:
+            return await async_notifier.read_bg_processes_from_gateway(
+                runtime_state.runtime_gateways.graph_gateway,
+                GraphTarget(
+                    local_graph=runtime_state.agent,
+                    **runtime_state.dirs.metadata(),
+                ),
+                runtime_state.thread_id,
+            )
+
         await async_notifier.consume_notifications(
             run_message=_run_notification_message_async,
             read_async_tasks_state=_read_async_tasks,
             current_thread_id=runtime_state.thread_id,
+            read_bg_processes_state=_read_bg_processes,
         )
 
     try:
@@ -2559,6 +2635,39 @@ def config_get(key: str = typer.Argument(..., help="Configuration key to get")):
     display_value = display_config_value(key, value)
 
     console.print(f"[cyan]{key}[/cyan]: {escape(display_value)}")
+    if key == "sandbox_writable_paths":
+        _print_sandbox_writable_paths(value)
+
+
+def _print_sandbox_writable_paths(value: str) -> None:
+    """The folders sandboxed commands may write: the built-in folders with
+    the setting's changes applied, and what holds whatever it says."""
+    from ..sandbox.scope import builtin_writable, effective_writable
+
+    if not builtin_writable():
+        console.print("No sandbox on this platform, so no folders apply.")
+        return
+    entries = effective_writable(value)
+    console.print(
+        "Built-in folders with your changes applied (the never-writable paths "
+        "below still win over them):"
+    )
+    for entry in entries:
+        console.print(f"  {escape(str(entry.path))}  [dim]({entry.role})[/dim]")
+    console.print(
+        "Always writable, found at launch: the workspace (or run folder), the "
+        "commands' TMPDIR, the research environment, the agent's Python "
+        "environment and the repository's git folder."
+    )
+    console.print(
+        "Never writable, even when added: ~/.ssh (apart from known_hosts), "
+        "~/.netrc, ~/.gitconfig, ~/.config/git/config, ~/.git-credentials, "
+        "EvoScientist's config folder, its "
+        "data folder (apart from the research environment and the Node "
+        "`EvoSci setup` installed) and memories (apart from AutoSkills' "
+        "proposal folder, for AutoSkills only), the workspace's skills/ "
+        "and media/, and the Python installation EvoScientist runs on."
+    )
 
 
 @config_app.command("set")
@@ -2591,8 +2700,9 @@ def config_set(
 
 
 def _apply_autoskills_settings(config: Any = None) -> None:
-    """Have a running server reschedule every project's AutoSkills cron,
-    reached at *config*'s address (by default the current configuration's)."""
+    """Have a running server reschedule every project's AutoSkills cron:
+    the one its record names, else the one at *config*'s address (by
+    default the current configuration's)."""
     from ..config import get_effective_config
     from ..langgraph_dev.registration import apply_autoskills_settings
 
@@ -2777,9 +2887,7 @@ def mcp_edit(
     command: Annotated[
         str | None, typer.Option("--command", help="New command (stdio)")
     ] = None,
-    url: Annotated[
-        str | None, typer.Option("--url", help="New URL (http/sse/websocket)")
-    ] = None,
+    url: Annotated[str | None, typer.Option("--url", help="New URL (http/sse)")] = None,
     tools: Annotated[
         str | None,
         typer.Option(
@@ -3452,7 +3560,9 @@ def _main_callback(
                         )
                         raise typer.Exit(1)
                 else:
-                    tid = await graph_gateway.create_thread()
+                    tid = await graph_gateway.create_thread(
+                        GraphTarget(**dirs.metadata())
+                    )
                     session_dirs = dirs
                 if in_process:
                     console.print("[dim]Loading agent...[/dim]")
@@ -3537,15 +3647,6 @@ def _main_callback(
                         console.print(f"[yellow]{notice}[/yellow]")
                         raise typer.Exit(exit_code)
                 finally:
-                    # Model failures can bypass middleware ``after_agent``
-                    # hooks. Close any remaining QuickJS workers while this
-                    # event loop is still available; their synchronous GC
-                    # fallback can deadlock during interpreter shutdown.
-                    from ..middleware.code_interpreter import (
-                        aclose_code_interpreters,
-                    )
-
-                    await aclose_code_interpreters()
                     try:
                         print_resume_hint(tid, console=console)
                     except Exception:
@@ -3599,6 +3700,11 @@ def _configure_logging():
     """Configure logging with warning symbols for better visibility."""
     from rich.logging import RichHandler
 
+    from ..channels.logging_caps import (
+        quiet_credential_url_loggers,
+        redact_root_handlers,
+        scrub_url_secrets,
+    )
     from ..config import get_effective_config
 
     def _resolve_log_level() -> int:
@@ -3622,7 +3728,8 @@ def _configure_logging():
                 record = _grader_failure_on_one_line(record)
             if record.levelno == logging.WARNING:
                 # Use Rich console to print dim warning
-                msg = record.getMessage()
+                # Printed directly, so the formatter's scrub never sees it.
+                msg = scrub_url_secrets(record.getMessage())
                 console.print(
                     f"[dim yellow]\u26a0\ufe0f  Warning:[/dim yellow] [dim]{escape(msg)}[/dim]"
                 )
@@ -3649,3 +3756,7 @@ def _configure_logging():
     # Suppress noisy schema warnings from langchain_google_genai
     # (e.g. "Key '$schema' is not supported in schema, ignoring")
     logging.getLogger("langchain_google_genai._function_utils").setLevel(logging.ERROR)
+
+    # Keep channel credentials out of HTTP request logs.
+    quiet_credential_url_loggers()
+    redact_root_handlers()

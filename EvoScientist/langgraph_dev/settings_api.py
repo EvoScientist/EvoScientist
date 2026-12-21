@@ -14,7 +14,8 @@ the routes run them in a thread.
   changes a base URL only together with its stored key.
 - :func:`capture_restart_baseline` records the file when the server starts,
   before it builds any graph; :func:`pending_restart` names the fields that
-  changed since then, except :data:`LIVE_FIELDS`, which apply at once.
+  changed since then, except
+  :data:`~EvoScientist.config.settings.LIVE_FIELDS`, which apply at once.
   Graphs are also built later (another project, a new run folder, one the
   cache dropped), and those can already use part of a saved change; a
   restart applies it to every graph.
@@ -24,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.metadata
+import logging
 import os
 import re
 from dataclasses import fields
@@ -43,6 +45,7 @@ from EvoScientist.config.provider_keys import (
 from EvoScientist.config.settings import (
     _ENV_MAPPINGS,
     API_KEY_FIELDS,
+    LIVE_FIELDS,
     SECRET_FIELDS,
     EvoScientistConfig,
     SettingsError,
@@ -50,7 +53,6 @@ from EvoScientist.config.settings import (
     _config_to_dict,
     config_from_mapping,
     env_origin,
-    get_config_dir,
     get_effective_config,
     is_client_only,
     load_config,
@@ -58,6 +60,8 @@ from EvoScientist.config.settings import (
     set_config_values,
     validate_setting,
 )
+
+logger = logging.getLogger(__name__)
 
 # Fields that decide what the agent may run and who can reach the server.
 # The WebUI may be reachable from other machines, so they change only with
@@ -68,6 +72,8 @@ READ_ONLY_FIELDS: frozenset[str] = frozenset(
         "auto_approve",
         "auto_mode",
         "shell_allow_list",
+        # What sandboxed commands may write.
+        "sandbox_writable_paths",
         "langgraph_dev_host",
         "webui_host",
         "backend_allowed_origins",
@@ -116,17 +122,12 @@ def _reaches_server(name: str) -> bool:
 
 def _file_digests(mapping: dict[str, Any]) -> dict[str, str]:
     """Per-field digests of the file's values (defaults for what it lacks),
-    plus ``mcp.yaml``, the packaged sub-agent specs and the version."""
+    plus the packaged sub-agent specs and the version. ``mcp.yaml`` is left
+    out: the server applies its edits without a restart (``GraphCache``)."""
     values = _config_to_dict(config_from_mapping(mapping))
     digests = {
         name: _digest(value) for name, value in values.items() if _reaches_server(name)
     }
-    mcp_yaml = os.path.join(get_config_dir(), "mcp.yaml")
-    try:
-        with open(mcp_yaml, "rb") as f:
-            digests["mcp.yaml"] = _digest(f.read())
-    except OSError:
-        digests["mcp.yaml"] = _digest(None)
     specs = hashlib.sha256()
     try:
         for name in sorted(os.listdir(_SUBAGENTS_DIR)):
@@ -167,24 +168,12 @@ def capture_restart_baseline() -> None:
     _baseline = _file_digests(mapping)
 
 
-# Read anew at every AutoSkills submission and run, and the save itself
-# reconciles each project's cron, so the server needs no restart for them.
-LIVE_FIELDS: frozenset[str] = frozenset(
-    {
-        "memory_skill_synthesis_enabled",
-        "memory_skill_synthesis_mode",
-        "memory_skill_synthesis_cadence",
-        "memory_skill_synthesis_time",
-    }
-)
-
-
 def pending_restart(mapping: dict[str, Any], shadowed: set[str]) -> list[str]:
     """Fields whose saved value changed since the server started.
 
     ``shadowed`` fields are left out: the environment overrides them, so a
     restart would not apply the saved value either. So are
-    :data:`LIVE_FIELDS`, which apply without one. Outside a server (no
+    :data:`~EvoScientist.config.settings.LIVE_FIELDS`, which apply without one. Outside a server (no
     baseline taken), the first call takes it.
     """
     capture_restart_baseline()
@@ -317,9 +306,10 @@ def _provider_view(spec: KeySpec) -> dict[str, Any]:
 def read_settings() -> dict[str, Any]:
     """The ``GET /api/settings`` body.
 
-    Besides setting names, ``restart_fields`` can name three things that are
-    not settings: ``mcp.yaml`` (the MCP server file), ``subagents`` (the
-    bundled sub-agent definitions) and ``version`` (the installed package).
+    Besides setting names, ``restart_fields`` can name two things that are
+    not settings: ``subagents`` (the bundled sub-agent definitions) and
+    ``version`` (the installed package). ``mcp.yaml`` is never one: the
+    server applies its edits without a restart.
     """
     # The same config reads the graphs do, so ``sources`` sees what they see.
     effective = get_effective_config()
@@ -354,7 +344,20 @@ def read_settings() -> dict[str, Any]:
         "revision": store.revision_of(raw),
         "config_error": config_error,
         "instance": local_secret.instance_id(),
+        "chatgpt": _chatgpt_view(),
     }
+
+
+def _chatgpt_view() -> dict[str, Any]:
+    """Whether a ChatGPT plan is signed in on this machine; never the token."""
+    try:
+        from ..llm import chatgpt_oauth
+
+        state = chatgpt_oauth.status()
+    except Exception:  # the sign-in module does not load; the page still does
+        logger.debug("ChatGPT sign-in state unavailable", exc_info=True)
+        return {"signed_in": False, "plan": None, "problem": "sign-in is unavailable"}
+    return {"signed_in": state.signed_in, "plan": state.plan, "problem": state.problem}
 
 
 # =============================================================================

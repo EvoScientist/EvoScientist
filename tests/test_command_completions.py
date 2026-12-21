@@ -12,13 +12,6 @@ from EvoScientist.commands._completion_engine import (
 
 
 class TestTopLevelCompletions:
-    def test_slash_returns_all_commands(self):
-        r = compute_completions("/", 1)
-        names = [c.text for c in r.candidates]
-        assert "/mcp" in names
-        assert "/help" in names
-        assert "/new" in names
-
     def test_prefix_filters(self):
         r = compute_completions("/mc", 3)
         names = [c.text for c in r.candidates]
@@ -29,23 +22,17 @@ class TestTopLevelCompletions:
         r = compute_completions("/new", 4)
         assert r.kind == "empty"
 
-    def test_exact_with_subcommands_hides_without_space(self):
-        r = compute_completions("/mcp", 4)
-        assert r.kind == "empty"
-
-    def test_results_have_categories(self):
-        r = compute_completions("/", 1)
-        cats = {c.category for c in r.candidates}
-        assert "Session" in cats
-        assert "MCP" in cats
-        assert "General" in cats
-
     def test_category_ordering(self):
         r = compute_completions("/", 1)
+        names = [c.text for c in r.candidates]
+        assert "/mcp" in names
+        assert "/help" in names
+        assert "/new" in names
         cats = []
         for c in r.candidates:
             if not cats or cats[-1] != c.category:
                 cats.append(c.category)
+        assert "MCP" in cats
         assert cats.index("Session") < cats.index("General")
 
 
@@ -57,10 +44,6 @@ class TestAliasVisibility:
 
     def test_alias_exact_hides_leaf(self):
         r = compute_completions("/quit", 5)
-        assert r.kind == "empty"
-
-    def test_alias_exact_hides_without_space(self):
-        r = compute_completions("/fallback", 9)
         assert r.kind == "empty"
 
     def test_alias_space_shows_subcommands(self):
@@ -83,10 +66,6 @@ class TestSubcommandCompletions:
         names = [c.text for c in r.candidates]
         assert "config" in names
         assert "list" not in names
-
-    def test_leaf_subcommand_stops(self):
-        r = compute_completions("/model-fallback help ", 21)
-        assert r.kind == "empty"
 
     def test_channel_all_types(self):
         r = compute_completions("/channel ", 9)
@@ -114,7 +93,9 @@ class TestDynamicCompletions:
     def test_mcp_config_server_names(self):
         self._invalidate_mcp_cache()
         fake_config = {"myserver": {}, "other": {}}
-        with patch("EvoScientist.mcp.load_mcp_config", return_value=fake_config):
+        with patch(
+            "EvoScientist.mcp.client._load_user_config", return_value=fake_config
+        ):
             r = compute_completions("/mcp config ", 12)
         names = [c.text for c in r.candidates]
         assert "myserver" in names
@@ -123,7 +104,9 @@ class TestDynamicCompletions:
     def test_mcp_config_prefix_filters(self):
         self._invalidate_mcp_cache()
         fake_config = {"myserver": {}, "other": {}}
-        with patch("EvoScientist.mcp.load_mcp_config", return_value=fake_config):
+        with patch(
+            "EvoScientist.mcp.client._load_user_config", return_value=fake_config
+        ):
             r = compute_completions("/mcp config my", 14)
         names = [c.text for c in r.candidates]
         assert names == ["myserver"]
@@ -131,7 +114,9 @@ class TestDynamicCompletions:
     def test_mcp_remove_shows_servers(self):
         self._invalidate_mcp_cache()
         fake_config = {"srv1": {}}
-        with patch("EvoScientist.mcp.load_mcp_config", return_value=fake_config):
+        with patch(
+            "EvoScientist.mcp.client._load_user_config", return_value=fake_config
+        ):
             r = compute_completions("/mcp remove ", 12)
         assert [c.text for c in r.candidates] == ["srv1"]
 

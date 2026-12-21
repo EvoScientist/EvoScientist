@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import errno
+import logging
 import os
 import posixpath
 import re
@@ -14,7 +15,8 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+import weakref
+from collections.abc import Awaitable, Callable, Collection, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PureWindowsPath
@@ -34,8 +36,9 @@ from deepagents.backends.protocol import (
     WriteResult,
 )
 
-from . import paths, shell_syntax
+from . import paths, sandbox, shell_syntax
 from .cancellation import bind_cancel_event, current_cancel_event
+from .sandbox import SandboxRefused
 
 if TYPE_CHECKING:
     from langgraph.types import Command
@@ -101,12 +104,24 @@ _BLOCKED_COMMAND_HINTS = dict.fromkeys(
 )
 _KILL_BY_LOOKUP_ERROR = (
     "Command blocked: kill takes only the id of a process you started (kill "
-    "12345, or stop_process with the id run_in_background returned). Ids looked "
-    "up by name or pattern (pgrep, ps, lsof) and -1 / 0 can reach EvoScientist "
+    "12345, or stop_process with the id run_in_background returned). Ids a "
+    "process lookup found (pgrep, pidof, ps, lsof, fuser), also through a "
+    "variable or a read loop beside one, and -1 / 0 can reach EvoScientist "
     "itself."
 )
-# `$HOME` / `${HOME}` at the start of a path.
-_HOME_VARIABLE_RE = re.compile(r"\$\{?HOME\b")
+# The home folder as a variable at the start of a path: `$HOME` / `${HOME}`,
+# `$USERPROFILE` (Git Bash) or cmd.exe's `%USERPROFILE%` (any case).
+_HOME_VARIABLE_RE = re.compile(r"\$\{?(?:HOME|USERPROFILE)\b|(?i:%USERPROFILE%)")
+# The home folder itself as an rm target: `~` or `~user` as written, or one
+# of the variables above, then only `/`, `/.`, `/*` or `/.*` steps. Each step
+# takes one slash, so a long run of slashes splits one way only (no
+# backtracking).
+_HOME_STEPS = r"(?:/\.?\*?)*"
+_HOME_TILDE_TARGET_RE = re.compile(rf"~(?:\w[\w.-]*)?{_HOME_STEPS}")
+_HOME_VARIABLE_TARGET_RE = re.compile(
+    rf"(?:\$(?:HOME|USERPROFILE)|\$\{{(?:HOME|USERPROFILE)\}}|(?i:%USERPROFILE%))"
+    rf"{_HOME_STEPS}"
+)
 # Commands that find processes by name, pattern or resource.
 _PROCESS_LOOKUP_COMMANDS = frozenset({"pgrep", "pidof", "ps", "lsof", "fuser"})
 # Of those, the ones whose only job is matching names.
@@ -543,7 +558,14 @@ def resolve_action_decision(
 # straight back to the model. Surfaces call ``close_parked_checkpoint`` so the
 # clear → patch → clear → verify sequence is shared with crash recovery, and
 # say why the turn ended.
-ParkedCloseReason = Literal["round_limit", "rejected", "unanswered"]
+ParkedCloseReason = Literal["round_limit", "rejected", "unanswered", "stopped"]
+
+# Reserved run ``configurable`` key: a run that carries it, with no input,
+# closes the thread's pause instead of running the agent. Queued behind the
+# paused run, it closes once the other tasks of the step finish
+# (``GraphGateway.queue_close``). It can only refuse calls, never approve one.
+CLOSE_PAUSE_KEY = "evoscientist_close_pause"
+QUEUED_CLOSE_REASONS: tuple[ParkedCloseReason, ...] = ("rejected", "unanswered")
 
 HITL_ROUND_LIMIT_REJECT_MESSAGE = "approval round limit reached"
 
@@ -570,6 +592,11 @@ _ASKED_RESULT: dict[ParkedCloseReason, str] = {
         f"({HITL_ROUND_LIMIT_REJECT_MESSAGE}). The tool was not executed. "
         f"{_NO_RETRY}"
     ),
+    "stopped": (
+        "The approval request for the tool call `{name}` with id {call_id} was "
+        "withdrawn when the user stopped the turn. The tool was not executed. "
+        f"{_NO_RETRY}"
+    ),
 }
 # How the turn ended, for a call that did not run or did not finish: no retry ban.
 _TURN_ENDED: dict[ParkedCloseReason, str] = {
@@ -578,6 +605,7 @@ _TURN_ENDED: dict[ParkedCloseReason, str] = {
         "the turn ended with an approval request or question left unanswered"
     ),
     "round_limit": HITL_ROUND_LIMIT_REJECT_MESSAGE,
+    "stopped": "the turn ended when the user stopped it",
 }
 
 
@@ -639,14 +667,16 @@ def abandoned_tool_messages(
     rest were simply not executed; anywhere else a valid call had started.
     A malformed call never runs.
     """
-    from langchain_core.messages import ToolMessage
+    from langchain_core.messages import ToolMessage, add_notification_metadata
 
     from .EvoScientist import HITL_INTERRUPT_ON
+    from .message_meta import TURN_CLOSED_SOURCE
 
     results = []
     for call, invalid in _unanswered_calls(messages) or ():
         call_id = call["id"]
         name = call.get("name") or "tool"
+        asked = False
         if invalid or (parked_before_tools and name not in HITL_INTERRUPT_ON):
             content = (
                 f"The tool call for `{name}` with id {call_id} was not executed: "
@@ -654,17 +684,50 @@ def abandoned_tool_messages(
             )
         elif parked_before_tools:
             content = _ASKED_RESULT[reason].format(name=name, call_id=call_id)
+            asked = True
         else:
             content = (
                 f"The tool call for `{name}` with id {call_id} did not finish "
                 f"({_TURN_ENDED[reason]}). {_MAY_HAVE_RUN}"
             )
-        results.append(
-            ToolMessage(
-                content=content, name=name, tool_call_id=call_id, status="error"
-            )
+        result = ToolMessage(
+            content=content, name=name, tool_call_id=call_id, status="error"
         )
+        if asked and reason == "rejected":
+            # Tagged as HumanInTheLoopMiddleware tags a reject it resumes with.
+            result = add_notification_metadata(
+                result, source="hitl_interrupt_decision", data={"decision": "reject"}
+            )
+        else:
+            # Lets a replay tell this result from a tool that failed.
+            result = add_notification_metadata(
+                result, source=TURN_CLOSED_SOURCE, data={"asked": asked}
+            )
+        results.append(result)
     return results
+
+
+# How long a close at the end of a turn waits for the paused run to stop
+# working on the other tasks of its step: the server refuses state writes
+# while it runs. The close is best effort: a pause left open is closed when
+# the next new message finds the thread idle.
+PAUSE_CLOSE_WAIT_SECONDS = 10.0
+# A decline or an unanswered pause that an interactive turn closes is queued
+# behind the paused run (``close_parked_checkpoint(queued=True)``): the turn
+# stays open until the other tasks of the step finish and the close has run.
+# The turn's stream ends at the pause, while the server is still saving the
+# paused run: the thread reads busy for up to about a second even when no
+# other task runs. The wait notice shows only for a run still busy after this.
+REJECT_WAIT_NOTICE_GRACE_SECONDS = 3.0
+REJECT_WAIT_NOTICE = (
+    "Waiting for the other tasks of this step to finish before ending the turn "
+    "(stop to cancel them)."
+)
+# A turn that leaves the close to the server (a channel's) ends at once.
+QUEUED_CLOSE_NOTICE = (
+    "The other tasks of this step are still running; this conversation takes a "
+    "new message once they finish."
+)
 
 
 async def close_parked_checkpoint(
@@ -673,6 +736,10 @@ async def close_parked_checkpoint(
     thread_id: str,
     *,
     reason: ParkedCloseReason,
+    wait_seconds: float | None = None,
+    on_busy: Callable[[], Awaitable[None]] | None = None,
+    interrupt_ids: Collection[str] | None = None,
+    queued: bool = False,
 ) -> None:
     """End a parked HITL/ask_user turn without another model step.
 
@@ -685,13 +752,86 @@ async def close_parked_checkpoint(
     Finished sibling writes (``ask_user`` beside another tool) stay in
     history; unanswered calls get results worded for ``reason``. A rejecting
     resume is not used: that resumes the agent. Raises when the thread is not
-    left closed with every call answered.
-    """
-    from .stream.events import _GatewayCheckpointOps, _recover_interrupted_graph_state
+    left closed with every call answered, and raises ``ThreadBusyError``
+    when the paused run is still working after *wait_seconds* (by default
+    ``PAUSE_CLOSE_WAIT_SECONDS``). With *interrupt_ids*, a thread no longer
+    parked at any of them has moved on and is left as it is.
 
+    *queued* (a reason of ``QUEUED_CLOSE_REASONS``) closes through a run
+    queued behind the paused one (``GraphGateway.queue_close``) and waits
+    for it instead: the other tasks of the step finish first, with no time
+    limit. *on_busy* is awaited once when the paused run is still working
+    after ``REJECT_WAIT_NOTICE_GRACE_SECONDS``. A stop cancels that run with
+    the thread's other runs, and the stop closes the pause; that is no
+    failure here.
+    """
+    from .gateway.types import ThreadBusyError
+    from .stream.events import (
+        _GatewayCheckpointOps,
+        _recover_interrupted_graph_state,
+        _snapshot_interrupt_ids,
+    )
+
+    if wait_seconds is None:
+        wait_seconds = PAUSE_CLOSE_WAIT_SECONDS
+    if queued:
+        if on_busy is not None and not await gateway.wait_until_idle(
+            target, thread_id, timeout=REJECT_WAIT_NOTICE_GRACE_SECONDS
+        ):
+            await on_busy()
+        run_id = await gateway.queue_close(
+            target, thread_id, reason=reason, interrupt_ids=interrupt_ids
+        )
+        if run_id is None:
+            return
+        status = await gateway.join_run(target, thread_id, run_id)
+        if status == "interrupted":
+            logging.getLogger(__name__).info(
+                "The close of the pause on thread %s was stopped before it ran",
+                thread_id,
+            )
+        elif status != "success":
+            raise RuntimeError(
+                f"Could not close the pause on thread {thread_id}: its close "
+                f"run ended {status}"
+            )
+        return
+    if not await gateway.wait_until_idle(target, thread_id, timeout=wait_seconds):
+        message = (
+            f"Thread {thread_id} still has a run in flight after "
+            f"{wait_seconds:g} s; its pause was not closed"
+        )
+        if wait_seconds:
+            logging.getLogger(__name__).warning(message)
+        raise ThreadBusyError(message)
+    ops = _GatewayCheckpointOps(gateway, target, thread_id)
+    config = {"configurable": {"thread_id": thread_id}}
+    snapshot = None
+    if interrupt_ids is not None:
+        try:
+            snapshot = await ops.aget_state(config)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Could not read the state of thread %s; its declined pause "
+                "was left open",
+                thread_id,
+                exc_info=True,
+            )
+            raise
+        pending = _snapshot_interrupt_ids(snapshot)
+        if pending.isdisjoint(interrupt_ids):
+            logging.getLogger(__name__).info(
+                "Thread %s is no longer parked at the declined pause (%s; "
+                "pending: %s); it is left as it is",
+                thread_id,
+                ", ".join(sorted(interrupt_ids)),
+                ", ".join(sorted(pending)) or "none",
+            )
+            return
     ok = await _recover_interrupted_graph_state(
-        _GatewayCheckpointOps(gateway, target, thread_id),
-        {"configurable": {"thread_id": thread_id}},
+        ops,
+        config,
+        snapshot=snapshot,
         close_interrupts=True,
         close_reason=reason,
     )
@@ -699,6 +839,77 @@ async def close_parked_checkpoint(
         raise RuntimeError(
             f"Could not close parked HITL checkpoint on thread {thread_id}"
         )
+
+
+async def queue_pause_close(
+    gateway,
+    target,
+    thread_id: str,
+    *,
+    reason: ParkedCloseReason,
+    interrupt_ids: Collection[str] | None = None,
+    on_busy: Callable[[], Awaitable[None]] | None = None,
+) -> None:
+    """Leave the pause's close to the server, for a turn that ends at once
+    (a channel's): it runs once the other tasks of the step finish
+    (``GraphGateway.queue_close``), and the thread reads busy until then.
+    *on_busy* is awaited once when the thread is still busy
+    ``REJECT_WAIT_NOTICE_GRACE_SECONDS`` after the close was queued: the
+    paused run's save and a close with nothing to wait for end within it. A
+    failure is logged, not raised: the next message closes the pause.
+    """
+    try:
+        await gateway.queue_close(
+            target, thread_id, reason=reason, interrupt_ids=interrupt_ids
+        )
+        if on_busy is not None and not await gateway.wait_until_idle(
+            target, thread_id, timeout=REJECT_WAIT_NOTICE_GRACE_SECONDS
+        ):
+            await on_busy()
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "Could not queue the close of the pause on thread %s; the next "
+            "message closes it",
+            thread_id,
+            exc_info=True,
+        )
+
+
+async def stop_thread_runs(gateway, target, thread_id: str) -> None:
+    """Cancel the thread's runs and close its pause (``GraphGateway.cancel``).
+
+    A failure is logged, not raised: the turn ends either way.
+    """
+    try:
+        await gateway.cancel(target, thread_id)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "Could not stop the runs on thread %s or close its pause; the "
+            "next message closes it once the thread is idle",
+            thread_id,
+            exc_info=True,
+        )
+
+
+async def close_stopped_pause(
+    gateway, target, thread_id: str, *, reason: ParkedCloseReason = "rejected"
+) -> None:
+    """Close the pause a stop left open, without waiting.
+
+    A stop at an approval refuses it (``rejected``); one at a question
+    withdraws it (``stopped``). When another task of the step is still
+    running, the thread's runs are stopped instead (``stop_thread_runs``),
+    which closes the pause as stopped. Other close failures raise, as
+    ``close_parked_checkpoint``'s do.
+    """
+    from .gateway.types import ThreadBusyError
+
+    try:
+        await close_parked_checkpoint(
+            gateway, target, thread_id, reason=reason, wait_seconds=0
+        )
+    except ThreadBusyError:
+        await stop_thread_runs(gateway, target, thread_id)
 
 
 def build_hitl_resume(interrupt_id: str, decisions: list[dict]) -> "Command":
@@ -709,11 +920,75 @@ def build_hitl_resume(interrupt_id: str, decisions: list[dict]) -> "Command":
     call ``execute`` do exactly that, and a flat resume raises
     ``RuntimeError: When there are multiple pending interrupts …``. Resuming a
     single id resolves that interrupt and re-parks the rest (they re-emit on the
-    next stream), so callers drain them one at a time. Safe for N=1 too.
+    next stream), so the Rich CLI drains them one at a time; the TUI and the
+    channels consumer answer them all with ``build_combined_resume``. Safe for
+    N=1 too.
     """
     from langgraph.types import Command
 
     return Command(resume={interrupt_id: {"decisions": decisions}})
+
+
+def build_ask_user_resume(interrupt_id: str | None, payload: dict) -> "Command":
+    """Key an ask_user answer by the id of the interrupt the client displayed.
+
+    An event without a real id (the stream decoders' ``"default"``) resumes
+    flat: LangGraph reads ``resume`` as an id map only when every key is an
+    xxh3-128 digest, so a keyed ``{"default": payload}`` would be handed to
+    the node as the answer itself.
+
+    Keying matters when the agent calls ``ask_user`` twice in one message:
+    both interrupts are pending at once and a flat resume raises
+    ``RuntimeError: When there are multiple pending interrupts …``. The
+    keyed resume answers the interrupt the client displayed and re-parks the
+    rest, which re-emit on the next stream and are drained one at a time (the
+    Rich CLI; the TUI and the consumer use ``build_combined_resume``).
+    """
+    from langgraph.types import Command
+
+    if not interrupt_id or interrupt_id == "default":
+        return Command(resume=payload)  # single unkeyed interrupt
+    return Command(resume={interrupt_id: payload})
+
+
+_INTERRUPT_ID_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def is_interrupt_id(key: object) -> bool:
+    """Whether *key* has the shape LangGraph gives an interrupt id (xxh3-128 hex)."""
+    return isinstance(key, str) and _INTERRUPT_ID_RE.fullmatch(key) is not None
+
+
+def build_combined_resume(answers: dict[str, Any]) -> "Command":
+    """One resume for every pause of a stopped run, keyed by interrupt id.
+
+    *answers* maps each interrupt id to its answer (``{"decisions": [...]}``
+    for an approval, the ask_user payload for a question). Paused tasks that
+    are not in the map stay parked; tasks still running when a pause was
+    answered are re-run by the resume, so the resume goes out only once the
+    run has stopped.
+
+    One answer resumes exactly as ``build_hitl_resume`` /
+    ``build_ask_user_resume`` do. With more than one, LangGraph reads
+    ``resume`` as an id map only when every key is an interrupt id, so a
+    stray key (the stream decoders' ``"default"``) would hand the whole map
+    to one node as its answer: that raises instead.
+    """
+    from langgraph.types import Command
+
+    if not answers:
+        raise ValueError("build_combined_resume needs at least one answer")
+    if len(answers) == 1:
+        ((interrupt_id, answer),) = answers.items()
+        if not interrupt_id or interrupt_id == "default":
+            return Command(resume=answer)
+        return Command(resume={interrupt_id: answer})
+    if bad := [key for key in answers if not is_interrupt_id(key)]:
+        raise ValueError(
+            f"Cannot combine answers keyed by non-interrupt ids {bad!r}; "
+            "only one such answer can be resumed at a time"
+        )
+    return Command(resume=dict(answers))
 
 
 _SSH_OPTIONS_WITH_VALUE = {
@@ -828,7 +1103,7 @@ def _ssh_invocations(
 
     prev_end = 0
     for token in tokens:
-        ends_command = shell_syntax.COMMAND_NEWLINE_RE.search(
+        ends_command = shell_syntax.command_newline(
             command, prev_end, int(token["start"])
         )
         if token.get("type") == "op" or ends_command is not None:
@@ -971,20 +1246,63 @@ def _split_command_segments(command: str) -> list[str] | None:
     return segments
 
 
+# What a value can be glued to: a variable or option name and ``=`` (also ``a[i]=``,
+# ``+=``, ``:=``, ``-DX:PATH=``), or a short-option cluster (``-o``, ``-Wl,``).
+_GLUED_VALUE_PREFIX_RE = re.compile(
+    r"\+{0,2}[\w.-]+(?:\[[^]]*\])?(?::[A-Z]+)?[+:?!]*=|-[A-Za-z]+,?"
+)
+
+
 def _has_traversal_component(command: str) -> bool:
     """Check if command contains '..' as a path component (not substring)."""
     from pathlib import PurePosixPath
 
-    decoded = (
-        str(token["value"])
-        for token in shell_syntax.parse(command).tokens
-        if token["type"] == "word"
-    )
+    parsed = shell_syntax.parse(command)
+    tokens = parsed.tokens
+    decoded = (str(token["value"]) for token in tokens if token["type"] == "word")
     # Quotes and escapes can split a literal path component as written.
     # Inspect shell-decoded words too.
     for token in (*command.split(), *decoded):
         if ".." in PurePosixPath(token).parts:
             return True
+        # A glued value can hold another prefix (CFLAGS=-I../x), a few deep at
+        # most; a variable's value can be a ':' list (PYTHONPATH=a:../b).
+        value = token
+        for _ in range(4):
+            glued = _GLUED_VALUE_PREFIX_RE.match(value)
+            if glued is None:
+                break
+            value = value[glued.end() :]
+            entries = [value] if glued[0].startswith("-") else value.split(":")
+            if any(".." in PurePosixPath(entry).parts for entry in entries):
+                return True
+
+    # The substitution helper reads shell words, not whole commands: comments
+    # and literal heredoc bodies must not affect its quote tracking.
+    def check_substitution(inner: str) -> tuple[str, bool]:
+        return inner, _has_traversal_component(inner)
+
+    for token in tokens:
+        if token["type"] == "word" and int(token["start"]) not in parsed.delimiters:
+            _, traversal = shell_syntax.rewrite_substitutions(
+                str(token["raw"]), check_substitution
+            )
+            if traversal:
+                return True
+    for start, end, expands in parsed.bodies:
+        if expands:
+            _, traversal = shell_syntax.rewrite_substitutions(
+                command[start:end], check_substitution, heredoc=True
+            )
+            if traversal:
+                return True
+    # A shell's script (bash -c '...') is a command line of its own: check
+    # inside it too, the way _extract_all_paths recurses into script words.
+    scripts = shell_syntax.shell_script_words(tokens)
+    for token in tokens:
+        if token["type"] == "word" and int(token["start"]) in scripts:
+            if _has_traversal_component(str(token["value"])):
+                return True
     return False
 
 
@@ -1236,71 +1554,353 @@ def _removal_problem(
     return None
 
 
-def _protected_removal_error(target: str) -> str:
+def _protected_removal_error(target: str, folder: str | None = None) -> str:
+    """The refusal of removing *target*; *folder*: the workspace folder, other
+    than the root, that the command may change into and *target* is read from."""
+    read_from = (
+        f" (read from '{folder}', a folder this command may change into)"
+        if folder
+        else ""
+    )
     return (
-        f"Command blocked: '{target}' is or holds a protected folder (skills, "
-        f"memories or media), which shell commands may not remove."
+        f"Command blocked: '{target}'{read_from} is or holds a protected folder "
+        f"(skills, memories or media), which shell commands may not remove."
     )
 
 
+def _outside_removal_error(operand: str) -> str:
+    """The refusal of a recursive rm of *operand*, outside the workspace."""
+    return (
+        f"Command blocked: rm would remove '{operand}', which is "
+        f"outside the workspace or may expand there. Remove a "
+        f"path inside the workspace (e.g., './build')."
+    )
+
+
+def _unknown_values_error(word: str) -> str:
+    """The refusal of a command whose *word* may name paths the check does
+    not follow (see :class:`shell_syntax.UnknownValues`)."""
+    return (
+        f"Command blocked: '{word}' may name paths the check does not follow: "
+        f"it uses a variable this command sets other than with a plain "
+        f"NAME=value (printf -v, unset, a loop over a variable's words, or any "
+        f"variable once the command runs eval), or one with too many values "
+        f"to check. Write the path out instead."
+    )
+
+
+def _workspace_folder(folder: str, root: str) -> str | None:
+    """*folder* relative to the workspace *root*, ``/`` separated; ``None``
+    for the root itself or a folder outside it."""
+    if folder == root or not _under_any(folder, (root,)):
+        return None
+    return folder[len(root.rstrip("/")) + 1 :]
+
+
 def _is_home_word(raw: str) -> bool:
-    """Whether a word as written starts in the home folder: ``~`` or
-    ``$HOME`` that the shell expands (not inside single quotes)."""
+    """Whether a word as written starts in the home folder: ``~``, ``$HOME``
+    or ``$USERPROFILE`` that the shell expands (not inside single quotes), or
+    cmd.exe's ``%USERPROFILE%``."""
     return raw.startswith("~") or bool(_HOME_VARIABLE_RE.match(raw.lstrip('"')))
+
+
+def _runs_in_cmd() -> bool:
+    """Whether the agent's commands run in cmd.exe (Windows without Git Bash)."""
+    if not _is_windows():
+        return False
+    from . import agent_shell
+
+    return not agent_shell.uses_bash()
 
 
 def _bare_cd_goes_home() -> bool:
     """A bare ``cd`` goes home, except in cmd.exe, where it prints the folder."""
-    if not _is_windows():
-        return True
-    from . import agent_shell
+    return not _runs_in_cmd()
 
-    return agent_shell.uses_bash()
+
+def _folder_target(
+    found: shell_syntax.SimpleCommand,
+    assigned: dict[str, tuple[str, ...] | None] | None = None,
+) -> tuple[str, dict[str, object] | None] | None:
+    """The target of a ``cd`` / ``pushd`` as written, with its token: the
+    first argument that is not an option as the shell reads it (``"-P"`` is
+    one, and so is ``$O`` when every value *assigned* to it is); ``None``
+    when it names none."""
+    for arg, token in zip(found.args, found.tokens, strict=True):
+        value = str(token["value"]) if token is not None else arg
+        if value.startswith("-") and value != "-":
+            continue
+        if assigned and "$" in arg:
+            values = shell_syntax.word_values(arg, value, assigned)
+            if values and all(each.startswith("-") and each != "-" for each in values):
+                continue
+        return arg, token
+    return None
 
 
 def _cd_target_outside(command: str, allow_prefixes: tuple[str, ...]) -> str | None:
     """The ``cd`` / ``pushd`` that leaves *allow_prefixes*, as written: an
     absolute target outside them (a drive path on Windows too), the home
-    folder (``~``, ``$HOME``) or a bare ``cd``."""
+    folder (``~``, ``$HOME``) or a bare ``cd``. A target that names a
+    variable the command sets is also read with each of its values, where a
+    ``..`` component leaves too (``T=..; cd "$T"``); one whose values are not
+    followed is read as written when only the run sets it (``read D``), as
+    a variable the command does not set. :class:`shell_syntax.UnknownValues`
+    when the check knows its values only in part (``T=.; T+=.``)."""
+
+    def absolute_outside(path: str) -> bool:
+        return (
+            path.startswith("/") or (_is_windows() and bool(_DRIVE_PATH_RE.match(path)))
+        ) and not _under_any(path, allow_prefixes)
+
+    assigned = shell_syntax.assigned_values(command) if "$" in command else {}
+    plain: shell_syntax.AssignedValues | None = None
     for found in shell_syntax.simple_commands(command):
-        if found.name not in ("cd", "pushd"):
+        if found.name not in shell_syntax.FOLDER_COMMANDS:
             continue
-        targets = [
-            (arg, token)
-            for arg, token in zip(found.args, found.tokens, strict=True)
-            if not (arg.startswith("-") and arg != "-")
-        ]
-        if not targets:
+        try:
+            target = _folder_target(found, assigned)
+        except shell_syntax.UnknownValues as exc:
+            if exc.partial:
+                raise
+            target = _folder_target(found)  # its options read as written
+        if target is None:
             if found.name == "cd" and _bare_cd_goes_home():
                 return "cd"
             continue
-        arg, token = targets[0]
+        arg, token = target
         # As the agent's shell reads it, so a Windows drive path is absolute too.
         path = _removal_target(token) if token is not None else arg
-        if _is_home_word(arg) or (
-            (path.startswith("/") or (_is_windows() and _DRIVE_PATH_RE.match(path)))
-            and not _under_any(path, allow_prefixes)
+        if _is_home_word(arg) or absolute_outside(path):
+            return f"{found.name} {arg}"
+        if "$" not in arg:
+            continue
+        try:
+            values = shell_syntax.word_values(arg, path, assigned)
+        except shell_syntax.UnknownValues as exc:
+            if exc.partial:  # the values it may have are not all checked
+                raise
+            # The run may also set it (`read D`, `source`): what the run sets
+            # is read as written, as for a variable the command does not set
+            # (the rm check refuses it in front of a recursive rm), and its
+            # plain `=` values are still checked.
+            if plain is None:
+                plain = shell_syntax.assigned_values(command, plain_only=True)
+            try:
+                values = shell_syntax.word_values(arg, path, plain)
+            except shell_syntax.UnknownValues as plain_exc:
+                if plain_exc.partial:
+                    raise
+                continue
+        for value in values or ():
+            if (
+                _is_home_word(value)
+                or absolute_outside(value)
+                or ".." in re.split(r"[\\/]", value)
+            ):
+                return f"{found.name} {arg}"
+        # An empty value outside quotes leaves no argument: a bare cd.
+        if (
+            found.name == "cd"
+            and values
+            and not re.search("[\"']", arg)
+            and any(not value.strip() for value in values)
+            and _bare_cd_goes_home()
         ):
             return f"{found.name} {arg}"
     return None
+
+
+def _literal_folder(operand: str) -> str | None:
+    """The folder an operand names before its first expansion (``$`` or a
+    backtick), as the agent's shell reads it: ``skills`` for
+    ``skills/$(printf demo)`` and ``sk\\ills/$(printf demo)``; ``None`` when
+    no whole folder name comes first."""
+    prefix = re.split(r"[$`]", operand, maxsplit=1)[0]
+    if "/" not in prefix:
+        return None
+    tokens = shell_syntax.tokenize(prefix.rsplit("/", 1)[0])
+    if len(tokens) != 1 or tokens[0]["type"] != "word":
+        return None
+    return _removal_target(tokens[0]) or None
+
+
+# Most folders an rm is checked from; each `cd` may double them.
+_FOLDERS_CAP = 64
+
+
+class _TooManyFolders(Exception):
+    """A command may run in more folders than :data:`_FOLDERS_CAP`."""
+
+
+def _word_paths(
+    word: str,
+    token: dict[str, object] | None,
+    assigned: dict[str, tuple[str, ...] | None],
+    plain: dict[str, tuple[str, ...] | None] | None = None,
+) -> list[str]:
+    """The paths a word may name as the agent's shell reads it, with ``/``
+    separators: with each value of the variables its command sets (see
+    :func:`shell_syntax.word_values`), else itself, also when only the run
+    knows a value (``D=$(date +%F); rm -rf memories/$D``). With *plain* (see
+    :func:`shell_syntax.assigned_values`), a variable only the run sets
+    (``read D``) is read as written too, besides its plain `=` values;
+    :class:`shell_syntax.UnknownValues` otherwise."""
+    path = _removal_target(token) if token is not None else word
+    try:
+        values = shell_syntax.word_values(word, path, assigned)
+    except shell_syntax.UnknownValues as exc:
+        if exc.partial or plain is None:
+            raise
+        values = [*(shell_syntax.word_values(word, path, plain) or ()), path]
+    return [value.replace("\\", "/") for value in values] if values else [path]
+
+
+def _normpath(path: str) -> str:
+    """*path* normalised, with one leading ``/`` (``posixpath.normpath`` keeps
+    two, so ``env -C /`` would read ``//W/skills``)."""
+    return re.sub(r"^/+", "/", posixpath.normpath(path))
+
+
+def _folder_from(folder: str, target: str) -> str | None:
+    """The folder a ``cd`` to *target* from *folder* enters (an absolute
+    target as it is); ``None`` when only the run knows it (an expansion, a
+    glob, ``-``)."""
+    if not target or target == "-" or re.search(r"[$`%*?\[]", target):
+        return None
+    if target.startswith("/") or (_is_windows() and _DRIVE_PATH_RE.match(target)):
+        return _normpath(target)
+    return _normpath(f"{folder}/{target}")
+
+
+def _possible_folders(
+    commands: list[shell_syntax.SimpleCommand],
+    workspace_root: str,
+    assigned: dict[str, tuple[str, ...] | None],
+) -> list[tuple[str, tuple[str, ...]]]:
+    """The folders the commands of one command may run in, read in order,
+    each with the ``env -C`` folders of the command that entered it: the
+    workspace root, and each ``cd`` / ``pushd`` target read from every folder
+    found before it that the ``cd`` may run in (see :func:`_run_folders`),
+    also with the values of the variables the command sets. A target only the
+    run knows adds none, nor do ``cd -`` and ``popd``, which return to one of
+    them. :class:`_TooManyFolders` past :data:`_FOLDERS_CAP` folders."""
+    root = posixpath.normpath(workspace_root.replace("\\", "/"))
+    folders: list[tuple[str, tuple[str, ...]]] = [(root, ())]
+    for found in commands:
+        if found.name not in shell_syntax.FOLDER_COMMANDS:
+            continue
+        target = _folder_target(found, assigned)
+        if target is None:
+            continue
+        for value in _word_paths(*target, assigned):
+            for start in _run_folders(found.folders, list(folders), assigned):
+                entered = _folder_from(start, value)
+                if entered is None or (entered, found.folders) in folders:
+                    continue
+                if len(folders) >= _FOLDERS_CAP:
+                    raise _TooManyFolders
+                folders.append((entered, found.folders))
+    return folders
+
+
+# A function definition in text the parser does not read as code.
+_FUNCTION_TEXT_RE = re.compile(r"\(\s*\)\s*[{(]|\bfunction\s")
+
+
+def _runs_out_of_order(
+    command: str, commands: list[shell_syntax.SimpleCommand]
+) -> bool:
+    """Whether *command* (its *commands*) may change folder in a command
+    that may run again or before one written ahead of it: a ``cd`` /
+    ``pushd``, or code run from a string or a file, inside a loop or a
+    function body (see :class:`shell_syntax.SimpleCommand`), so that the
+    folders it may run in are not read in order. A string run as code
+    (``eval``, ``source``) is not parsed, so a function definition in its
+    text counts too."""
+    if any(
+        found.repeats
+        and (
+            found.name in shell_syntax.FOLDER_COMMANDS
+            or found.name in shell_syntax.CODE_RUNNER_NAMES
+            or found.name in ("source", ".")
+        )
+        for found in commands
+    ):
+        return True
+    return any(
+        found.name in shell_syntax.CODE_RUNNER_NAMES or found.name in ("source", ".")
+        for found in commands
+    ) and bool(_FUNCTION_TEXT_RE.search(command))
+
+
+def _run_folders(
+    chain: tuple[str, ...],
+    folders: list[tuple[str, tuple[str, ...]]],
+    assigned: dict[str, tuple[str, ...] | None],
+) -> list[str]:
+    """The folders a command under the ``env -C`` folders *chain* may run in:
+    each of *folders* (see :func:`_possible_folders`) entered under the start
+    of *chain*, so in the same shell (``env -C a sh -c 'cd b; rm -rf x'``),
+    with the rest of *chain* applied. An ``env -C`` folder only the run knows
+    keeps the folder it is read from, as a ``cd`` to it does
+    (``env -C "$(pwd)"``). :class:`_TooManyFolders` when ``env -C`` folders
+    with many values would take them past :data:`_FOLDERS_CAP`."""
+    reached: list[str] = []
+    for folder, entered_under in folders:
+        if chain[: len(entered_under)] != entered_under:
+            continue
+        starts = [folder]
+        for folder_word in chain[len(entered_under) :]:
+            # One argument already: its value is not split again.
+            values = shell_syntax.word_values(f'"{folder_word}"', folder_word, assigned)
+            starts = list(
+                dict.fromkeys(
+                    _folder_from(start, value.replace("\\", "/")) or start
+                    for start in starts
+                    for value in (values or [folder_word])
+                )
+            )
+            if len(starts) > _FOLDERS_CAP:
+                raise _TooManyFolders
+        reached.extend(starts)
+    reached = list(dict.fromkeys(reached))
+    if len(reached) > max(_FOLDERS_CAP, len(folders)):
+        raise _TooManyFolders
+    return reached
+
+
+def _removes_protected(
+    path: str, workspace_root: str, protected: tuple[str, ...]
+) -> bool:
+    """Whether removing *path* (absolute, ``/`` separators) removes a protected
+    folder: inside one anywhere, or holding one in the workspace."""
+    path = posixpath.normpath(path)
+    return (
+        _under_any(path, protected)
+        or _removal_problem(path, workspace_root, protected) == "protected"
+    )
 
 
 def _recursive_rm_operands(
     found: shell_syntax.SimpleCommand,
 ) -> list[tuple[str, dict[str, object] | None]]:
     """The operands of an ``rm`` that removes folders (``-r``, ``-R``,
-    ``--recursive``, in any spelling), with their tokens."""
+    ``--recursive``, in any spelling), with their tokens. Options are read as
+    the shell passes them to rm, so a quoted ``'-r'`` counts too."""
     if found.name != "rm":
         return []
     operands: list[tuple[str, dict[str, object] | None]] = []
     recursive = options_done = False
     for arg, token in zip(found.args, found.tokens, strict=True):
-        if not options_done and arg == "--":
+        value = str(token["value"]) if token is not None else arg
+        if not options_done and value == "--":
             options_done = True
-        elif not options_done and arg.startswith("-") and arg != "-":
+        elif not options_done and value.startswith("-") and value != "-":
             recursive = recursive or (
-                arg == "--recursive"
-                or (not arg.startswith("--") and bool({"r", "R"} & set(arg[1:])))
+                # GNU rm takes any unambiguous prefix of a long option.
+                (len(value) > 2 and "--recursive".startswith(value))
+                or (not value.startswith("--") and bool({"r", "R"} & set(value[1:])))
             )
         else:
             operands.append((arg, token))
@@ -1309,24 +1909,113 @@ def _recursive_rm_operands(
 
 def _whole_system_target(operand: str, token: dict[str, object] | None) -> bool:
     """Whether an rm operand is the file system root, a drive root or the home
-    folder itself (optionally followed by ``/`` or ``/*``)."""
+    folder itself, ``~user``'s too (optionally followed by ``/``, ``/.``,
+    ``/*`` or ``/.*``; rm itself refuses a ``.`` operand, but not every rm is
+    checked)."""
     path = _removal_target(token) if token is not None else operand
     if re.fullmatch(r"/+\*?|[A-Za-z]:/*\*?", path):
         return True
-    value = str(token["value"]) if token is not None else operand
-    home = r"(\$HOME|\$\{HOME\})(/\*?)?"
+    # The shell expands a tilde only while its prefix is unquoted; the steps
+    # after it are read as the shell passes them (`~/""` is `~/`).
+    tilde_prefix = operand.split("/", 1)[0]
     return bool(
-        (operand.startswith("~") and re.fullmatch(r"~(/\*?)?", operand))
-        or (_is_home_word(operand) and re.fullmatch(home, value))
+        (
+            operand.startswith("~")
+            and not re.search(r"[\"'\\]", tilde_prefix)
+            and _HOME_TILDE_TARGET_RE.fullmatch(path.replace("\\", "/"))
+        )
+        or (
+            _is_home_word(operand)
+            and _HOME_VARIABLE_TARGET_RE.fullmatch(path.replace("\\", "/"))
+        )
     )
 
 
+# `$NAME` / `${NAME...}`: the variable a word expands.
+_VARIABLE_REFERENCE_RE = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)")
+# Commands that read lines into variables: their options whose value is the
+# rest of the word or the next word, and the variable set without operands.
+_READ_COMMANDS = {
+    "read": (frozenset("adinNptu"), "REPLY"),
+    "mapfile": (frozenset("dnOsuCc"), "MAPFILE"),
+    "readarray": (frozenset("dnOsuCc"), "MAPFILE"),
+}
+
+
+def _runs_lookup(text: str) -> bool:
+    """Whether a word runs a process lookup in a ``$(...)`` or backticks."""
+    return ("$(" in text or "`" in text) and bool(
+        _PROCESS_LOOKUP_COMMANDS.intersection(shell_syntax.command_names(text))
+    )
+
+
+def _read_variables(found: shell_syntax.SimpleCommand) -> list[str]:
+    """The variables a ``read``, ``mapfile`` or ``readarray`` sets: its
+    operands and a ``read -a`` array, or ``REPLY`` / ``MAPFILE``."""
+    options_with_value, default = _READ_COMMANDS[found.name]
+    values = [
+        str(token["value"]) if token is not None else arg
+        for arg, token in zip(found.args, found.tokens, strict=True)
+    ]
+    names: list[str] = []
+    index = 0
+    while index < len(values):
+        value = values[index]
+        index += 1
+        if value == "--":
+            names.extend(values[index:])
+            break
+        if not value.startswith("-") or value == "-":
+            names.append(value)
+            continue
+        for position, letter in enumerate(value[1:], start=1):
+            if letter not in options_with_value:
+                continue
+            target = value[position + 1 :]
+            if not target and index < len(values):
+                target = values[index]
+                index += 1
+            if letter == "a" and found.name == "read":
+                names.append(target)
+            break
+    # `read 'p[0]'` sets an element of the array `p`.
+    names = [
+        match[1]
+        for match in (re.fullmatch(r"([A-Za-z_]\w*)(?:\[[^\]]*\])?", n) for n in names)
+        if match is not None
+    ]
+    return names or [default]
+
+
+def _looked_up_variables(
+    command: str, commands: list[shell_syntax.SimpleCommand], looks_up: bool
+) -> frozenset[str]:
+    """The variables that may hold ids a process lookup found: set from a
+    substitution that runs one, looped over one in ``for``, or set by a
+    ``read`` in a command that runs one (*looks_up*), wherever its input
+    comes from."""
+    names = {
+        name for name, value in shell_syntax.assignments(command) if _runs_lookup(value)
+    }
+    for found in commands:
+        if found.name == "for" and found.args[1:2] == ("in",):
+            if any(_runs_lookup(arg) for arg in found.args[2:]):
+                names.add(found.args[0])
+        elif found.name in _READ_COMMANDS and looks_up:
+            names.update(_read_variables(found))
+    return frozenset(names)
+
+
 def _kill_by_lookup(
-    found: shell_syntax.SimpleCommand, looks_up: bool, by_name: bool
+    found: shell_syntax.SimpleCommand,
+    looks_up: bool,
+    by_name: bool,
+    looked_up: frozenset[str] = frozenset(),
 ) -> bool:
     """Whether a kill reaches processes found by name or pattern, or -1, 0 or
     a process group. *looks_up*: the command runs a process lookup; *by_name*:
-    one that matches names (pgrep, pidof), so a variable holds its ids."""
+    one that matches names (pgrep, pidof), so a variable holds its ids;
+    *looked_up*: the variables that hold ids a lookup found."""
     if found.name == "fuser":
         return any(
             arg in ("-k", "--kill")
@@ -1357,12 +2046,165 @@ def _kill_by_lookup(
     return any(
         re.fullmatch(r"-\d+|0+|-\$.+", arg)  # -1, a process group, or 0
         or (by_name and "$" in arg and "$(" not in arg and arg not in ("$!", "${!}"))
+        or not looked_up.isdisjoint(_VARIABLE_REFERENCE_RE.findall(arg))
         or (
             ("$(" in arg or "`" in arg)
             and _PROCESS_LOOKUP_COMMANDS.intersection(shell_syntax.command_names(arg))
         )
         for arg in args
     )
+
+
+def _value_outside(path: str, workspace_root: str, protected: tuple[str, ...]) -> bool:
+    """Whether a value of a variable, read as the path an rm removes, climbs
+    with ``..``, starts at home or lies outside the workspace."""
+    return (
+        _is_home_word(path)
+        or ".." in path.split("/")
+        or (
+            (path.startswith("/") or bool(_DRIVE_PATH_RE.match(path)))
+            and _removal_problem(path, workspace_root, protected) == "outside"
+        )
+    )
+
+
+def _blank_substitutions(word: str) -> str:
+    """*word* with the body of each ``$(...)`` and backtick substitution
+    emptied."""
+    out: list[str] = []
+    index, quote = 0, None
+    while index < len(word):
+        char = word[index]
+        if quote == "'":
+            quote = None if char == "'" else quote
+        elif char == "\\":
+            out.append(word[index : index + 2])
+            index += 2
+            continue
+        elif char == "'" and quote is None:
+            quote = "'"
+        elif char == '"':
+            quote = None if quote == '"' else '"'
+        elif word.startswith("$(", index):
+            close = shell_syntax.matching_paren(word, index + 2)
+            if close is not None:
+                out.append("$()")
+                index = close + 1
+                continue
+        elif char == "`":
+            close = word.find("`", index + 1)
+            if close != -1:
+                out.append("``")
+                index = close + 1
+                continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _folder_removal_error(
+    command: str,
+    commands: list[shell_syntax.SimpleCommand],
+    workspace_root: str,
+    protected: tuple[str, ...],
+) -> str | None:
+    """The refusal of a recursive rm in *command* (its *commands*) that
+    removes a protected folder, with every operand read from every folder the
+    rm may run in, and with the values of the variables the command sets:
+    only a protected folder is refused (rm itself refuses `.`). A first
+    segment that expands may be anything, so it is left alone, unless the
+    folder it is read from is itself in a protected folder."""
+    removals = [
+        (found, operand, token)
+        for found in commands
+        for operand, token in _recursive_rm_operands(found)
+    ]
+    if not removals:
+        return None
+    relative = any(
+        not (path.startswith("/") or _DRIVE_PATH_RE.match(path))
+        for _found, operand, token in removals
+        for path in [_removal_target(token) if token is not None else operand]
+    )
+    changes_folder = any(
+        found.name in shell_syntax.FOLDER_COMMANDS for found in commands
+    )
+    # `cd NAME` may enter the folder in $NAME.
+    hides_folder_changes = any(
+        found.name == "shopt" and "cdable_vars" in found.args for found in commands
+    )
+    if relative and (
+        hides_folder_changes
+        or (changes_folder and _runs_out_of_order(command, commands))
+    ):
+        return (
+            "Command blocked: the folder each recursive rm runs in is not "
+            "followed, as the command changes folder in a loop or a function "
+            "(or with cdable_vars). Run the rm as a command of its own, or "
+            "name its path from the workspace root."
+        )
+    assigned = shell_syntax.assigned_values(command)
+    # A variable only the run sets (`read D`) is read as written, as one the
+    # command does not set, besides its plain `=` values.
+    plain = shell_syntax.assigned_values(command, plain_only=True)
+    # Built once, and only when a relative path needs it.
+    folders: list[tuple[str, tuple[str, ...]]] | None = None
+    for found, operand, token in removals:
+        if token is not None:
+            operand_paths = _word_paths(operand, token, assigned, plain)
+            # A value of a variable the command sets, checked as a written
+            # path is: it may not climb with `..`, start at home or lie
+            # outside.
+            for path in operand_paths:
+                if path == _removal_target(token):
+                    continue
+                if _value_outside(path, workspace_root, protected):
+                    return _outside_removal_error(operand)
+        else:
+            # Its values too, with each substitution emptied and the quotes
+            # dropped, so the words inside a substitution are not read as
+            # values.
+            blank = _blank_substitutions(operand)
+            for path in _word_paths(blank, None, assigned, plain):
+                if path == blank:
+                    continue
+                if _value_outside(re.sub("[\"']", "", path), workspace_root, protected):
+                    return _outside_removal_error(operand)
+            # Glued to a substitution: whatever it expands to stays under the
+            # literal folder written before it, or under the folder the rm
+            # runs in when none is.
+            try:
+                written_values = shell_syntax.word_values(operand, operand, assigned)
+            except shell_syntax.UnknownValues as exc:
+                if exc.partial:
+                    raise
+                written_values = [
+                    *(shell_syntax.word_values(operand, operand, plain) or ()),
+                    operand,
+                ]
+            operand_paths = [
+                _literal_folder(written) or written
+                for written in written_values or [operand]
+            ]
+        relative_paths = []
+        for path in operand_paths:
+            if not (path.startswith("/") or _DRIVE_PATH_RE.match(path)):
+                relative_paths.append(path)
+            elif _removes_protected(path, workspace_root, protected):
+                return _protected_removal_error(operand)
+        if not relative_paths:
+            continue
+        if folders is None:
+            folders = _possible_folders(commands, workspace_root, assigned)
+        for folder in _run_folders(found.folders, folders, assigned):
+            for path in relative_paths:
+                if _removes_protected(
+                    _normpath(f"{folder}/{path}"), workspace_root, protected
+                ):
+                    return _protected_removal_error(
+                        operand, _workspace_folder(folder, folders[0][0])
+                    )
+    return None
 
 
 def validate_command(
@@ -1384,8 +2226,10 @@ def validate_command(
             absolute system paths). Privileged commands (:data:`BLOCKED_COMMANDS`)
             and catastrophic patterns (:data:`_DESTRUCTIVE_PATTERNS`) are still
             enforced.
-        workspace_root: The workspace; ``cd`` may enter it, and a destructive
-            pattern whose target lies strictly inside it is allowed.
+        workspace_root: The workspace; ``cd`` may enter it, a destructive
+            pattern whose target lies strictly inside it is allowed, and the
+            relative operands of a recursive rm are resolved against it and
+            every folder a ``cd`` or ``pushd`` in the command may enter.
 
     Returns:
         None if command is safe, error message string if blocked.
@@ -1408,9 +2252,12 @@ def validate_command(
                     f"Use relative paths (e.g., './file.py') instead."
                 )
 
-        outside = _cd_target_outside(
-            command, (workspace_root,) if workspace_root else ()
-        )
+        try:
+            outside = _cd_target_outside(
+                command, (workspace_root,) if workspace_root else ()
+            )
+        except shell_syntax.UnknownValues as exc:
+            return _unknown_values_error(exc.word)
         if outside is not None:
             return (
                 f"Command blocked: '{outside}' leaves the workspace. "
@@ -1467,11 +2314,21 @@ def validate_command(
                 if problem == "protected":
                     return _protected_removal_error(operand)
                 if problem is not None:
-                    return (
-                        f"Command blocked: rm would remove '{operand}', which is "
-                        f"outside the workspace or may expand there. Remove a "
-                        f"path inside the workspace (e.g., './build')."
-                    )
+                    return _outside_removal_error(operand)
+        try:
+            refusal = _folder_removal_error(
+                command, commands, workspace_root, protected
+            )
+        except shell_syntax.UnknownValues as exc:
+            refusal = _unknown_values_error(exc.word)
+        except _TooManyFolders:
+            refusal = (
+                f"Command blocked: it may change into more than {_FOLDERS_CAP} "
+                f"folders, more than the check follows. Split it into shorter "
+                f"commands."
+            )
+        if refusal is not None:
+            return refusal
 
     # Dangerous mode allows rm anywhere, but never of the whole system or home.
     if dangerous:
@@ -1486,6 +2343,11 @@ def validate_command(
     # Blocked commands and kills by lookup, wherever they run — always enforced.
     looks_up = any(found.name in _PROCESS_LOOKUP_COMMANDS for found in commands)
     by_name = any(found.name in _NAME_LOOKUP_COMMANDS for found in commands)
+    looked_up = (
+        _looked_up_variables(command, commands, looks_up)
+        if any(found.name in _KILL_COMMANDS for found in commands)
+        else frozenset()
+    )
     for found in commands:
         if found.name in BLOCKED_COMMANDS:
             hint = _BLOCKED_COMMAND_HINTS.get(
@@ -1495,7 +2357,9 @@ def validate_command(
                 f"Command blocked: '{found.name}' is not allowed in sandbox mode. "
                 f"{hint}"
             )
-        if found.name in _KILL_COMMANDS and _kill_by_lookup(found, looks_up, by_name):
+        if found.name in _KILL_COMMANDS and _kill_by_lookup(
+            found, looks_up, by_name, looked_up
+        ):
             return _KILL_BY_LOOKUP_ERROR
 
     # Absolute-system-path check — skipped in dangerous mode.
@@ -1733,6 +2597,22 @@ def _is_system_path(path: str) -> bool:
 
 _DRIVE_PATH_RE = re.compile(r"[A-Za-z]:([\\/]|$)")
 
+# cmd.exe switches, alone or run together: /s, /s/q, /-y, /?, /ad, /a:d, /o:-d.
+# Names of one or two characters, so a path like /data/raw still maps, or the
+# attribute and sort lists of del and dir: /a-r, /ahs, /o-d.
+_CMD_SWITCHES_RE = re.compile(
+    r"(?:/(?:a[-adhilors]{2,}|o[-degns]{2,}|-?[a-z0-9?]{1,2})(?::[^/\s]*)?)+",
+    re.IGNORECASE,
+)
+# cmd.exe commands whose switches are left as written. Mapped to `./s`, cmd
+# reads `.` plus `/s`, so `rd ./s ./q x` empties the current folder (#836).
+# They count wherever they appear (`if "%x%"=="1" rd`, `start cmd /c rd`); `dir`,
+# which changes nothing and is a common word, only as the command itself.
+# Searched, as the tokenizer joins `x\ rd` and `rd/s` into one word.
+_CMD_SWITCH_COMMAND_RE = re.compile(
+    r"(?:^|[\s(@])(rd|rmdir|del|erase|copy|move|xcopy|cmd)(?![\w.-])"
+)
+
 
 def _windows_workspace_rest(word: str, workspace_root: str | None) -> str | None:
     """The ``/...`` rest of a word that starts with the workspace root, written
@@ -1847,9 +2727,12 @@ def _convert_command_paths(
     media_dirs: tuple[Path, ...] = (),
     workspace_root: str | None = None,
     after_cd: bool = False,
+    nested: bool = False,
 ) -> tuple[str, bool]:
     """:func:`convert_virtual_paths_in_command`, plus whether the result uses
-    the workspace's ``tmp/``; *after_cd* marks a substitution that runs after one."""
+    the workspace's ``tmp/``; *after_cd* marks a substitution that runs after one,
+    and *nested* the script of ``sh -c`` or a quoted substitution, which a POSIX
+    shell runs, so cmd.exe switches don't apply."""
     words = shell_syntax.parse(command)
     cd_starts = [
         int(token["start"])
@@ -1863,6 +2746,49 @@ def _convert_command_paths(
         "media_dirs": media_dirs,
     }
     scripts = shell_syntax.shell_script_words(words.tokens)
+    switch_words: set[int] = set()
+    if not nested and _runs_in_cmd():
+        # From one of these commands to the next command; `dir` as a plain
+        # argument (`python x.py dir /x`) is not one, so its words are paths.
+        in_switch_command = False
+        redirect_target = False
+        # After `cmd /c` or `/k`, the next word is a command of its own.
+        cmd_shell = payload_next = False
+        for token, is_command_name in zip(words.tokens, words.name_flags, strict=True):
+            word = str(token["value"]).lstrip("@").lower().removesuffix(".exe")
+            if token["type"] != "word":
+                # A redirection (`rd 2>nul /s x`) doesn't end the command, but
+                # the word after it is a file name: `dir > /x` writes to `\x`.
+                # The `&` of `>&2` is part of the redirection, not a new command.
+                if token["value"] == "&" and redirect_target:
+                    continue
+                # cmd.exe reads `&>` as `&`, a new command, then `>`.
+                if token["value"] in shell_syntax.COMMAND_START_OPS or (
+                    token["value"] == "&>"
+                ):
+                    in_switch_command = payload_next = False
+                redirect_target = any(sign in str(token["value"]) for sign in "<>")
+                continue
+            if redirect_target:
+                redirect_target = False
+                continue
+            match = _CMD_SWITCH_COMMAND_RE.search(word)
+            if match or ((is_command_name or payload_next) and word == "dir"):
+                in_switch_command = True
+                cmd_shell = bool(match) and match[1] == "cmd"
+            elif is_command_name or payload_next:
+                # Another command, such as the next line's, ends the range.
+                in_switch_command = False
+            elif in_switch_command:
+                switch_words.add(int(token["start"]))
+                payload_next = cmd_shell and word.endswith(("/c", "/k"))
+                continue
+            payload_next = False
+    # A variable can be read after a cd or in another folder, so its value names
+    # the workspace path, unless that path needs quoting ($VAR would split).
+    anchor_values = (
+        bool(workspace_root) and _platform_quote(workspace_root)[0] not in "'\""
+    )
     edits: list[tuple[int, int, str]] = []
     uses_tmp = False
     for start, end, quoted in shell_syntax.glued_words(words.tokens):
@@ -1870,6 +2796,9 @@ def _convert_command_paths(
             continue
         raw = command[start:end]
         absolute = after_cd or any(cd_start < start for cd_start in cd_starts)
+        value_absolute = absolute or (
+            anchor_values and bool(shell_syntax.ASSIGNMENT_RE.match(raw.lstrip("'\"")))
+        )
         script = raw[1:-1]
         if (
             start in scripts
@@ -1879,7 +2808,9 @@ def _convert_command_paths(
             and raw[0] not in script.replace('\\"', "")
         ):
             # The script of `sh -c` runs as a command line of its own.
-            converted, tmp = _convert_command_paths(script, **rules, after_cd=absolute)
+            converted, tmp = _convert_command_paths(
+                script, **rules, after_cd=absolute, nested=True
+            )
             uses_tmp = uses_tmp or tmp
             replacement = (
                 raw
@@ -1892,12 +2823,12 @@ def _convert_command_paths(
             replacement, tmp = shell_syntax.rewrite_substitutions(
                 raw,
                 lambda inner, absolute=absolute: _convert_command_paths(
-                    inner, **rules, after_cd=absolute
+                    inner, **rules, after_cd=absolute, nested=True
                 ),
             )
             uses_tmp = uses_tmp or tmp
         elif quoted:
-            anchor = workspace_root if absolute else None
+            anchor = workspace_root if value_absolute else None
 
             def replace_quoted(
                 match: re.Match[str], anchor: str | None = anchor
@@ -1939,7 +2870,7 @@ def _convert_command_paths(
             replacement, tmp = shell_syntax.rewrite_substitutions(
                 replacement,
                 lambda inner, absolute=absolute: _convert_command_paths(
-                    inner, **rules, after_cd=absolute
+                    inner, **rules, after_cd=absolute, nested=True
                 ),
             )
             uses_tmp = uses_tmp or tmp
@@ -1952,7 +2883,7 @@ def _convert_command_paths(
                 rewritten, tmp = _rewrite_path_word(
                     head.group(0),
                     **rules,
-                    absolute=absolute,
+                    absolute=value_absolute,
                     attached=attached is not None,
                 )
                 if rewritten is not None:
@@ -1960,6 +2891,8 @@ def _convert_command_paths(
                         rewritten += "/"
                     replacement = prefix + rewritten + path_word[head.end() :]
                     uses_tmp = uses_tmp or tmp
+        elif start in switch_words and _CMD_SWITCHES_RE.fullmatch(raw):
+            continue
         elif (
             raw.startswith("/")
             or _windows_workspace_rest(raw, workspace_root) is not None
@@ -1972,7 +2905,7 @@ def _convert_command_paths(
                 continue
             prefix, path = attached
             rewritten, tmp = _rewrite_path_word(
-                path, **rules, absolute=absolute, attached=True
+                path, **rules, absolute=value_absolute, attached=True
             )
             uses_tmp = uses_tmp or tmp
             replacement = prefix + rewritten if rewritten is not None else None
@@ -1984,7 +2917,9 @@ def _convert_command_paths(
         body = command[body_start:body_end]
         converted, tmp = shell_syntax.rewrite_substitutions(
             body,
-            lambda inner: _convert_command_paths(inner, **rules, after_cd=after_cd),
+            lambda inner: _convert_command_paths(
+                inner, **rules, after_cd=after_cd, nested=True
+            ),
             heredoc=True,
         )
         if converted != body:
@@ -2011,13 +2946,81 @@ def convert_virtual_paths_in_command(
 
     Words starting with ``/`` are paths. A quoted whole path, or an option
     or assignment value glued to one (``--out=/x``, ``-o/x``, ``X=/x``), is
-    mapped when it names ``/tmp``, a mount or a workspace file. Search lists
-    such as ``PATH``, other quoted text and here-document bodies are data
-    (``print(6 / 3)``), except commands substituted inside double quotes.
+    mapped when it names ``/tmp``, a mount or a workspace file; an assignment's
+    value maps to the workspace path itself, as words after a ``cd`` do, unless
+    that path needs quoting. Search lists such as ``PATH``, other quoted text
+    and here-document bodies are data (``print(6 / 3)``), except commands
+    substituted inside double quotes.
     """
     return _convert_command_paths(
         command, workspace_name, skills_dir, media_dirs, workspace_root
     )[0]
+
+
+def _unencodable_text_error(text: str, argument: str) -> str | None:
+    """Why UTF-8 cannot store ``text`` (an unpaired surrogate), else None."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        return (
+            f"{argument} has an unpaired surrogate ({text[exc.start]!r} at index "
+            f"{exc.start}) that UTF-8 cannot store, so the file was not changed. "
+            "Write the character itself instead of a \\u escape."
+        )
+    return None
+
+
+# One lock per file being written or edited in this process. The parallel-mutation
+# guard compares path strings within one reply, so it misses a second spelling of
+# a file and another sub-agent or session. Per file, so an open that blocks (a
+# named pipe, a hung mount) does not hold up the rest.
+_FILE_MUTATION_LOCKS: weakref.WeakValueDictionary[str, threading.Lock] = (
+    weakref.WeakValueDictionary()
+)
+_FILE_MUTATION_LOCKS_GUARD = threading.Lock()
+
+
+def _file_mutation_lock(
+    resolve: Callable[[str], Path], file_path: str
+) -> contextlib.AbstractContextManager:
+    try:
+        # Dangerous mode keeps the links in an absolute path, and the disk may
+        # ignore case.
+        key = os.path.realpath(resolve(file_path)).casefold()
+    except (OSError, RuntimeError, ValueError):
+        # The write or edit deals with the path itself.
+        return contextlib.nullcontext()
+    with _FILE_MUTATION_LOCKS_GUARD:
+        return _FILE_MUTATION_LOCKS.setdefault(key, threading.Lock())
+
+
+class _EncodableTextMixin:
+    """Refuse text UTF-8 cannot store before deepagents opens the file:
+    its ``FilesystemBackend`` truncates first, so the file would be left empty.
+
+    Also serialise writes and edits of one file."""
+
+    def write(self, file_path: str, content: str) -> WriteResult:
+        if error := _unencodable_text_error(content, "content"):
+            return WriteResult(error=f"Error writing file '{file_path}': {error}")
+        with _file_mutation_lock(self._resolve_path, file_path):
+            return super().write(file_path, content)
+
+    def edit(
+        self,
+        file_path: str,
+        old_string: str,
+        new_string: str,
+        replace_all: bool = False,
+    ) -> EditResult:
+        if error := _unencodable_text_error(new_string, "new_string"):
+            return EditResult(error=f"Error editing file '{file_path}': {error}")
+        with _file_mutation_lock(self._resolve_path, file_path):
+            return super().edit(file_path, old_string, new_string, replace_all)
+
+
+class WritableFilesystemBackend(_EncodableTextMixin, FilesystemBackend):
+    """``FilesystemBackend`` for agent-writable folders."""
 
 
 class ReadOnlyFilesystemBackend(FilesystemBackend):
@@ -2060,7 +3063,7 @@ class ReadOnlyFilesystemBackend(FilesystemBackend):
         )
 
 
-class MemoryFilesystemBackend(FilesystemBackend):
+class MemoryFilesystemBackend(WritableFilesystemBackend):
     """Filesystem backend for memory files with structured-write enforcement.
 
     Agents may read memory files and edit existing profile notes, but raw file
@@ -2118,7 +3121,9 @@ def build_memory_agent_backend(
     from deepagents.backends import CompositeBackend
 
     return CompositeBackend(
-        default=FilesystemBackend(root_dir=str(workspace_dir), virtual_mode=True),
+        default=WritableFilesystemBackend(
+            root_dir=str(workspace_dir), virtual_mode=True
+        ),
         routes={
             "/memories/": MemoryFilesystemBackend(
                 root_dir=str(memory_dir),
@@ -2191,7 +3196,7 @@ def build_autoskill_agent_backend(
                 secondary_dir=str(_BUILTIN_SKILLS_DIR),
                 writable_primary=False,
             ),
-            "/autoskill-proposals/": FilesystemBackend(
+            "/autoskill-proposals/": WritableFilesystemBackend(
                 root_dir=str(proposals_dir),
                 virtual_mode=True,
             ),
@@ -2220,7 +3225,7 @@ class MergedSkillsBackend(BackendProtocol):
         writable_primary: bool = True,
     ):
         primary_backend = (
-            FilesystemBackend if writable_primary else ReadOnlyFilesystemBackend
+            WritableFilesystemBackend if writable_primary else ReadOnlyFilesystemBackend
         )
         self._primary = primary_backend(root_dir=primary_dir, virtual_mode=True)
         self._global = (
@@ -2296,17 +3301,25 @@ class MergedSkillsBackend(BackendProtocol):
             result = backend.ls(path)
             for item in result.entries or []:
                 merged[item["path"]] = item
+        if not path.strip("/"):
+            # deepagents loads a source whose root holds SKILL.md as that one skill.
+            merged.pop("/SKILL.md", None)
         return LsResult(entries=sorted(merged.values(), key=lambda x: x["path"]))
 
     # -- grep: search all tiers --
 
     def grep(
-        self, pattern: str, path: str | None = None, glob: str | None = None
+        self,
+        pattern: str,
+        path: str | None = None,
+        glob: str | None = None,
+        *,
+        ignore_case: bool = False,
     ) -> GrepResult:
         matches = []
         for backend in self._backends():
             try:
-                result = backend.grep(pattern, path, glob)
+                result = backend.grep(pattern, path, glob, ignore_case=ignore_case)
                 matches.extend(result.matches or [])
             except Exception:
                 pass
@@ -2493,7 +3506,7 @@ class _ExecuteCancelEvent(threading.Event):
         return super().is_set() or (self._parent is not None and self._parent.is_set())
 
 
-class CustomSandboxBackend(LocalShellBackend):
+class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
     """
     Custom sandbox backend - inherits LocalShellBackend with added safety.
 
@@ -2502,8 +3515,11 @@ class CustomSandboxBackend(LocalShellBackend):
     - Inherits shell command execution with output truncation and timeout
     - Adds command validation to prevent directory traversal and dangerous operations
     - Adds path sanitization to auto-correct common LLM path mistakes
-    - Compatible with LangGraph checkpointer (no thread locks)
+    - Compatible with LangGraph checkpointer (no locks on the instance)
     """
+
+    # AutoSkills' backend works in its proposal folder (see EvoScientist.sandbox).
+    _AUTOSKILL = False
 
     def __init__(
         self,
@@ -2587,6 +3603,15 @@ class CustomSandboxBackend(LocalShellBackend):
         # start folder would make `pwd` print the link instead, and absolute
         # paths built from it would miss the workspace.
         self._env = {**self._env, "PWD": str(self.cwd)}
+        # Built here so every builder's backend gets it; shared with this
+        # session's run_in_background.
+        self._sandbox = sandbox.for_session(
+            self.cwd,
+            skills_dir,
+            media_dir,
+            dangerous=dangerous,
+            autoskill=self._AUTOSKILL,
+        )
         # Override parent's "local-" prefix with our own
         self._sandbox_id = f"evosci-{uuid.uuid4().hex[:8]}"
         # Ensure working directory exists
@@ -2844,13 +3869,24 @@ class CustomSandboxBackend(LocalShellBackend):
         *,
         max_count: int | None = None,
         context_lines: int = 0,
+        ignore_case: bool = False,
     ) -> GrepResult:
         if path is not None and self._in_media(path):
             return self._media_view.grep(
-                pattern, path, glob, max_count=max_count, context_lines=context_lines
+                pattern,
+                path,
+                glob,
+                max_count=max_count,
+                context_lines=context_lines,
+                ignore_case=ignore_case,
             )
         result = super().grep(
-            pattern, path, glob, max_count=max_count, context_lines=context_lines
+            pattern,
+            path,
+            glob,
+            max_count=max_count,
+            context_lines=context_lines,
+            ignore_case=ignore_case,
         )
         result.matches = self._tool_paths(result.matches)
         return result
@@ -2970,6 +4006,7 @@ class CustomSandboxBackend(LocalShellBackend):
         launch: agent_shell.ShellLaunch | None = None
         try:
             launch = agent_shell.prepare(command, self._env)
+            launch = self._sandbox.wrap(launch)
             process_options: dict[str, object] = {}
             if os.name == "nt":
                 process_options["creationflags"] = (
@@ -2978,20 +4015,28 @@ class CustomSandboxBackend(LocalShellBackend):
             else:
                 process_options["start_new_session"] = True
 
-            process = subprocess.Popen(
-                launch.args,
-                shell=launch.shell,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,
-                text=True,
-                env=launch.env,
-                cwd=str(self.cwd),
-                **launch.text_options,
-                **process_options,
-            )
+            try:
+                process = subprocess.Popen(
+                    launch.args,
+                    shell=launch.shell,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    stdin=subprocess.DEVNULL,
+                    text=True,
+                    env=launch.env,
+                    cwd=str(self.cwd),
+                    pass_fds=launch.pass_fds,
+                    **launch.text_options,
+                    **process_options,
+                )
+            finally:
+                launch.close_pass_fds()
             launch.started(process)
             _register_shell_process(cancel_event, process)
+            # Unused here, but a launcher that reports the pid refuses the
+            # command when its start went wrong. After the registration, so a
+            # cancel while it waits stops the process and ends the wait.
+            launch.pid(process)
             deadline = time.monotonic() + effective_timeout
             drain_deadline: float | None = None
 
@@ -3081,8 +4126,19 @@ class CustomSandboxBackend(LocalShellBackend):
                     exit_code=process.returncode,
                     truncated=truncated,
                 )
-        except agent_shell.BashMissingError as exc:
-            response = ExecuteResponse(output=str(exc), exit_code=1, truncated=False)
+        except (agent_shell.BashMissingError, SandboxRefused) as exc:
+            if process is not None:
+                _terminate_process_tree(process)
+            # A cancel during the launcher's pid wait stops it, which fails
+            # the report: the command was cancelled, not refused.
+            if cancel_event is not None and cancel_event.is_set():
+                response = ExecuteResponse(
+                    output="Command cancelled.", exit_code=130, truncated=False
+                )
+            else:
+                response = ExecuteResponse(
+                    output=str(exc), exit_code=1, truncated=False
+                )
         except Exception as exc:
             if process is not None:
                 _terminate_process_tree(process)
@@ -3199,6 +4255,8 @@ class AutoskillProposalSandboxBackend(CustomSandboxBackend):
     to the proposal root so validation commands can inspect generated skill
     folders without executing in the user's project workspace.
     """
+
+    _AUTOSKILL = True
 
     _RAW_WRITE_ERROR = (
         "Raw workspace writes are blocked for AutoSkills. Write proposal files "
