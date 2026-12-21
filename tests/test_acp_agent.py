@@ -1528,18 +1528,21 @@ async def test_prompt_waits_for_another_apps_run_and_leaves_it_alone(
 # --- signing in -------------------------------------------------------------
 
 
-@pytest.mark.parametrize("terminal", [True, False])
+@pytest.mark.parametrize(
+    ("capabilities", "terminal"),
+    [
+        ({"auth": {"terminal": True}}, True),
+        ({"_meta": {"terminal-auth": True}}, True),
+        ({"auth": {"terminal": False}}, False),
+    ],
+)
 async def test_initialize_offers_terminal_sign_in_only_to_editors_with_terminals(
-    config, terminal
+    config, capabilities, terminal
 ):
-    from acp.schema import AuthCapabilities
-
     agent = EvoScientistAgent(config)
     response = await agent.initialize(
         protocol_version=1,
-        client_capabilities=ClientCapabilities(
-            auth=AuthCapabilities(terminal=terminal)
-        ),
+        client_capabilities=ClientCapabilities.model_validate(capabilities),
     )
 
     offered = [(m.id, m.args) for m in response.auth_methods]
