@@ -5,13 +5,16 @@ the forbidden set: we pass it on purpose and replacing a profile-added
 instance (e.g. the Codex harness profile's) with our identical one is
 desired dedup.
 
-SummarizationMiddleware stays in the forbidden set for the no-backend list.
-The per-run subclass is appended only when a backend is supplied, and that
-one deliberate overlap is asserted separately (#466).
+SummarizationMiddleware and SkillsMiddleware stay in the forbidden set for the
+no-backend list. The per-run summarization subclass (#466) and the skills
+listing (#884) are appended only when a backend is supplied; those two
+deliberate overlaps are asserted separately.
 """
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 DEEPAGENTS_BASE_STACK_NAMES = {
     "SkillsMiddleware",
@@ -43,10 +46,12 @@ def test_no_name_collision_with_deepagents_base_stack(workspace):
 )
 @patch("EvoScientist.EvoScientist._ensure_chat_model")
 @patch("EvoScientist.EvoScientist._ensure_config")
-def test_backend_summarization_is_the_only_deliberate_collision(
-    mock_config, mock_model, mock_ts, workspace
+@pytest.mark.parametrize("for_async_subagent", [False, True])
+def test_backend_summarization_and_skills_are_the_only_deliberate_collisions(
+    mock_config, mock_model, mock_ts, workspace, for_async_subagent
 ):
     from EvoScientist.EvoScientist import _get_default_middleware
+    from EvoScientist.middleware.skills_listing import SkillsListingMiddleware
     from EvoScientist.middleware.summarization import (
         _PerRunLimitsSummarizationMiddleware,
     )
@@ -60,7 +65,12 @@ def test_backend_summarization_is_the_only_deliberate_collision(
     cfg.auxiliary_provider = ""
     mock_config.return_value = cfg
 
-    mw = _get_default_middleware(workspace=workspace, backend=SimpleNamespace())
+    backend = SimpleNamespace()
+    mw = _get_default_middleware(
+        workspace=workspace, backend=backend, for_async_subagent=for_async_subagent
+    )
     overlap = [m for m in mw if m.name in DEEPAGENTS_BASE_STACK_NAMES]
-    assert [m.name for m in overlap] == ["SummarizationMiddleware"]
-    assert isinstance(overlap[0], _PerRunLimitsSummarizationMiddleware)
+    assert [m.name for m in overlap] == ["SkillsMiddleware", "SummarizationMiddleware"]
+    assert isinstance(overlap[0], SkillsListingMiddleware)
+    assert (overlap[0].sources, overlap[0]._backend) == (["/skills/"], backend)
+    assert isinstance(overlap[1], _PerRunLimitsSummarizationMiddleware)
