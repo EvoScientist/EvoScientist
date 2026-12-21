@@ -764,3 +764,98 @@ def test_windows_spaced_root_normalizes_case_and_separators(
     root = r"C:\Users\me\my project"
     command = f'cat {prefix}"c:/users/ME/my project"/tmp/x'
     assert backends.validate_command(command, (root,), workspace_root=root) is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX host paths")
+@pytest.mark.parametrize("workspace_name", ["demo", "scripts", "EvoScientist"])
+@pytest.mark.parametrize("spelling", ["sh {}", 'sh "{}"', "cd sub && sh {}"])
+@pytest.mark.parametrize("tier", ["global", "builtin"])
+def test_skill_folder_under_a_system_folder_is_kept(
+    tmp_path, monkeypatch, tier, spelling, workspace_name
+):
+    """Neither cut at the workspace's name nor moved into the workspace (#884)."""
+    from EvoScientist import backends, paths
+    from EvoScientist.backends import prepare_sandbox_command
+
+    folders = {
+        "global": Path("/home/person/.evoscientist/skills"),
+        "builtin": Path("/usr/lib/python3/site-packages/EvoScientist/skills"),
+    }
+    monkeypatch.setattr(paths, "GLOBAL_SKILLS_DIR", folders["global"])
+    monkeypatch.setattr(backends, "_BUILTIN_SKILLS_DIR", folders["builtin"])
+    command = spelling.format(f"{folders[tier]}/demo/scripts/run.sh")
+
+    converted, error = prepare_sandbox_command(command, tmp_path / workspace_name)
+
+    assert error is None
+    assert converted == command
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell execution")
+@pytest.mark.parametrize("spelling", ["{}", '"{}"', "cd sub && sh {}"])
+@pytest.mark.parametrize("tier", ["workspace", "global", "builtin"])
+def test_skill_script_runs_by_its_real_folder(tmp_path, monkeypatch, tier, spelling):
+    """The skills listing gives each skill's real folder (#884)."""
+    from EvoScientist import backends, paths
+    from EvoScientist.backends import CustomSandboxBackend
+
+    root = tmp_path / "demo"
+    (root / "sub").mkdir(parents=True)
+    folders = {
+        "workspace": root / "skills",
+        "global": tmp_path / "data" / "skills",
+        "builtin": tmp_path / "install" / "EvoScientist" / "skills",
+    }
+    monkeypatch.setattr(paths, "GLOBAL_SKILLS_DIR", folders["global"])
+    monkeypatch.setattr(backends, "_BUILTIN_SKILLS_DIR", folders["builtin"])
+    script = folders[tier] / "demo" / "scripts" / "run.sh"
+    script.parent.mkdir(parents=True)
+    script.write_text(f"echo hello from {tier}\n")
+    command = spelling.format(script.as_posix())
+    if not command.startswith("cd "):
+        command = "sh " + command
+
+    result = CustomSandboxBackend(
+        root_dir=str(root), skills_dir=root / "skills"
+    ).execute(command)
+
+    assert result.exit_code == 0, result.output
+    assert f"hello from {tier}" in result.output
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+def test_skill_folder_by_resolved_spelling_of_a_linked_tier_is_allowed(
+    tmp_path, monkeypatch
+):
+    from EvoScientist import paths
+    from EvoScientist.backends import prepare_sandbox_command
+
+    linked = tmp_path / "skills"
+    linked.symlink_to("/usr/share")
+    monkeypatch.setattr(paths, "GLOBAL_SKILLS_DIR", linked)
+    script = "/usr/share/demo/scripts/run.sh"
+
+    command, error = prepare_sandbox_command(f"sh {script}", tmp_path / "ws")
+
+    assert error is None
+    assert command == f"sh {script}"
+
+
+@pytest.mark.parametrize("uses_bash", [False, True])
+@pytest.mark.parametrize("prefix", ["", "--script=", '"'])
+def test_windows_skill_folder_by_drive_path_is_kept(monkeypatch, uses_bash, prefix):
+    from EvoScientist import agent_shell, backends, paths
+
+    monkeypatch.setattr(backends, "_is_windows", lambda: True)
+    monkeypatch.setattr(agent_shell, "uses_bash", lambda: uses_bash)
+    monkeypatch.setattr(
+        paths, "GLOBAL_SKILLS_DIR", Path(r"C:\Users\me\.evoscientist\skills")
+    )
+    word = prefix + "C:/Users/me/.evoscientist/skills/demo/scripts/run.bat"
+    command = "call " + word + ('"' if prefix == '"' else "")
+
+    converted, _ = backends._convert_command_paths(
+        command, workspace_root=r"C:\Users\me\demo", workspace_name="demo"
+    )
+
+    assert converted == command

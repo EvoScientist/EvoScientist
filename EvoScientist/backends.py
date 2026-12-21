@@ -2402,6 +2402,15 @@ def _skills_tier_paths(
     return (workspace_tier, paths.GLOBAL_SKILLS_DIR, _BUILTIN_SKILLS_DIR)
 
 
+def _skills_roots(skills_dir: str | Path | None) -> tuple[str, ...]:
+    """The skill tiers as configured and as resolved: the skills listing gives
+    resolved folders, so a command may name a skill by either spelling."""
+    tiers = [Path(tier) for tier in _skills_tier_paths(skills_dir) if tier is not None]
+    return tuple(
+        dict.fromkeys(str(t) for tier in tiers for t in (tier, tier.resolve()))
+    )
+
+
 def _is_windows() -> bool:
     return sys.platform == "win32"
 
@@ -2552,18 +2561,12 @@ def _rewrite_quoted_path(
             resolved = in_workspace("skills/" + skill if skill else "skills")
         return _guard_bare_absolute(resolved)  # already shlex.quoted
 
+    # A skill's real folder, as the skills listing gives it.
+    if _under_any(path, _skills_roots(skills_dir)):
+        return None
+
     if workspace_root and _is_under_allowed_prefix(path, (workspace_root,)):
-        protected = tuple(
-            str(folder)
-            for folder in (
-                skills_dir,
-                paths.GLOBAL_SKILLS_DIR,
-                paths.MEMORIES_DIR,
-                _BUILTIN_SKILLS_DIR,
-                *media_dirs,
-            )
-            if folder is not None
-        )
+        protected = (str(paths.MEMORIES_DIR), *(str(media) for media in media_dirs))
         if _under_any(path, protected):
             return None
         return in_workspace(path[len(workspace_root.rstrip("/")) :].lstrip("/"))
@@ -2655,16 +2658,11 @@ def _rewrite_path_word(
         return None, False
     # Skills, memories and media inside the workspace keep their host path,
     # so validation still sees them as protected.
-    protected = tuple(
-        str(folder)
-        for folder in (
-            skills_dir,
-            paths.GLOBAL_SKILLS_DIR,
-            paths.MEMORIES_DIR,
-            _BUILTIN_SKILLS_DIR,
-            *media_dirs,
-        )
-        if folder is not None
+    skills_roots = _skills_roots(skills_dir)
+    protected = (
+        *skills_roots,
+        str(paths.MEMORIES_DIR),
+        *(str(media) for media in media_dirs),
     )
     rest = _windows_workspace_rest(path, workspace_root)
     if rest is not None:
@@ -2686,6 +2684,10 @@ def _rewrite_path_word(
         if missing_skill and absolute and workspace_root:
             return in_workspace(path), False
         return resolved, False
+
+    # A skill's real folder, as the skills listing gives it.
+    if _under_any(path, skills_roots):
+        return None, False
 
     if workspace_root and _is_under_allowed_prefix(path, (workspace_root,)):
         if _under_any(path, protected):
@@ -3426,17 +3428,17 @@ def prepare_sandbox_command(
         )
     # The rewrite injects absolute paths under these, and host paths under the
     # workspace are real paths inside the sandbox.
-    allow_prefixes = tuple(
-        str(prefix)
-        for prefix in (
-            skills_dir,
-            paths.GLOBAL_SKILLS_DIR,
-            paths.MEMORIES_DIR,
-            _BUILTIN_SKILLS_DIR,
-            *media_dirs,
-            None if dangerous else cwd_str,
-        )
-        if prefix is not None
+    allow_prefixes = (
+        *_skills_roots(skills_dir),
+        *(
+            str(prefix)
+            for prefix in (
+                paths.MEMORIES_DIR,
+                *media_dirs,
+                None if dangerous else cwd_str,
+            )
+            if prefix is not None
+        ),
     )
     error = validate_command(
         command,
