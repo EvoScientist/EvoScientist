@@ -1,0 +1,270 @@
+"""The skills listing names each skill's real folder (#884)."""
+
+from __future__ import annotations
+
+import os
+import sys
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+from deepagents import create_deep_agent
+from deepagents.backends import CompositeBackend, FilesystemBackend
+from langchain_core.language_models.fake_chat_models import (
+    FakeMessagesListChatModel,
+)
+from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
+from langgraph.checkpoint.memory import InMemorySaver
+
+from EvoScientist.backends import MergedSkillsBackend
+from EvoScientist.middleware.skills_listing import (
+    SKILL_PATHS_NOTE,
+    SkillsListingMiddleware,
+)
+
+_SEEN: list[list[BaseMessage]] = []
+
+
+class _RecordingModel(FakeMessagesListChatModel):
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        _SEEN.append(list(messages))
+        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+
+def _skill(tier: Path, name: str) -> Path:
+    folder = tier / name
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: The {name} skill.\n---\n\nRun scripts/run.py.\n",
+        encoding="utf-8",
+    )
+    return folder
+
+
+@pytest.fixture
+def tiers(tmp_path):
+    tiers = SimpleNamespace(
+        root=tmp_path / "ws",
+        workspace=tmp_path / "ws" / "skills",
+        global_=tmp_path / "global",
+        builtin=tmp_path / "builtin",
+    )
+    for folder in (tiers.workspace, tiers.global_, tiers.builtin):
+        folder.mkdir(parents=True)
+    return tiers
+
+
+def _backend(tiers) -> CompositeBackend:
+    return CompositeBackend(
+        default=FilesystemBackend(root_dir=str(tiers.root), virtual_mode=True),
+        routes={
+            "/skills/": MergedSkillsBackend(
+                primary_dir=str(tiers.workspace),
+                global_dir=str(tiers.global_),
+                secondary_dir=str(tiers.builtin),
+            )
+        },
+    )
+
+
+def _agent(backend, *, middleware=None, subagents=(), responses=None, saver=None):
+    if middleware is None:
+        middleware = [SkillsListingMiddleware(backend=backend, sources=["/skills/"])]
+    return create_deep_agent(
+        model=_RecordingModel(responses=responses or [AIMessage(content="ok")]),
+        backend=backend,
+        skills=["/skills/"],
+        middleware=middleware,
+        subagents=list(subagents),
+        checkpointer=saver or InMemorySaver(),
+    )
+
+
+def _system_text(messages: list[BaseMessage]) -> str:
+    return next(m for m in messages if isinstance(m, SystemMessage)).text
+
+
+def _config(thread_id: str | None = None) -> dict:
+    return {"configurable": {"thread_id": thread_id or str(uuid.uuid4())}}
+
+
+async def _listing(agent, mode: str, config: dict | None = None) -> str:
+    _SEEN.clear()
+    payload = {"messages": [("user", "hi")]}
+    if mode == "async":
+        await agent.ainvoke(payload, config=config or _config())
+    else:
+        agent.invoke(payload, config=config or _config())
+    return _system_text(_SEEN[-1])
+
+
+def _line(folder: Path) -> str:
+    return f"  -> Skill directory: `{folder.resolve().as_posix()}`"
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_each_skill_lists_the_folder_it_is_served_from(tiers, mode):
+    workspace_demo = _skill(tiers.workspace, "demo")
+    global_demo = _skill(tiers.global_, "demo")
+    (global_demo / "scripts").mkdir()
+    only_global = _skill(tiers.global_, "solo-global")
+    only_builtin = _skill(tiers.builtin, "solo-builtin")
+
+    text = await _listing(_agent(_backend(tiers)), mode)
+
+    assert _line(workspace_demo) in text
+    assert _line(global_demo) not in text
+    assert _line(only_global) in text
+    assert _line(only_builtin) in text
+    assert text.count(SKILL_PATHS_NOTE) == 1
+    folders = [
+        line.split("`")[1] for line in text.splitlines() if "Skill directory:" in line
+    ]
+    assert len(folders) == 3
+    assert all(Path(folder).is_absolute() for folder in folders)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes and symlinks")
+@pytest.mark.parametrize("case", ["unreadable", "link_outside_tier"])
+async def test_workspace_copy_the_file_tools_refuse_lists_the_global_folder(
+    tiers, tmp_path, case
+):
+    global_demo = _skill(tiers.global_, "demo")
+    if case == "unreadable":
+        if os.geteuid() == 0:
+            pytest.skip("root reads mode-000 files")
+        (_skill(tiers.workspace, "demo") / "SKILL.md").chmod(0)
+    else:
+        (tiers.workspace / "demo").symlink_to(_skill(tmp_path / "elsewhere", "demo"))
+
+    text = await _listing(_agent(_backend(tiers)), "sync")
+
+    assert _line(global_demo) in text
+    assert text.count("Skill directory:") == 1
+
+
+async def test_no_skills_keeps_deepagents_listing(tiers):
+    text = await _listing(_agent(_backend(tiers)), "sync")
+
+    assert "No skills available yet" in text
+    assert SKILL_PATHS_NOTE not in text
+
+
+async def test_skills_loaded_before_the_upgrade_list_no_folder(tiers):
+    """A resumed thread keeps the skills an older build loaded, without folders."""
+    from deepagents.middleware.skills import SkillsMiddleware
+
+    _skill(tiers.global_, "demo")
+    backend = _backend(tiers)
+    saver = InMemorySaver()
+    config = _config()
+    before = _agent(
+        backend,
+        middleware=[SkillsMiddleware(backend=backend, sources=["/skills/"])],
+        saver=saver,
+    )
+    await _listing(before, "sync", config)
+
+    text = await _listing(_agent(backend, saver=saver), "sync", config)
+
+    assert "- **demo**" in text
+    assert "Skill directory:" not in text
+    assert SKILL_PATHS_NOTE not in text
+
+
+async def test_main_agent_and_sync_subagent_list_folders_once(tiers):
+    demo = _skill(tiers.global_, "demo")
+    backend = _backend(tiers)
+    helper = {
+        "name": "helper",
+        "description": "Helps.",
+        "system_prompt": "You help.",
+        "skills": ["/skills/"],
+        "middleware": [SkillsListingMiddleware(backend=backend, sources=["/skills/"])],
+    }
+    task = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "task",
+                "args": {"description": "Do it.", "subagent_type": "helper"},
+                "id": "call-1",
+            }
+        ],
+    )
+    agent = _agent(
+        backend,
+        subagents=[helper],
+        responses=[task, AIMessage(content="sub done"), AIMessage(content="done")],
+    )
+
+    _SEEN.clear()
+    agent.invoke({"messages": [("user", "hi")]}, config=_config())
+
+    main, sub = _system_text(_SEEN[0]), _system_text(_SEEN[1])
+    assert "You help." in sub
+    for text in (main, sub):
+        assert text.count("- **demo**") == 1
+        assert text.count(_line(demo)) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+async def test_symlinked_skill_folder_loads_under_the_server_blocking_guard(tiers):
+    from langgraph_runtime_inmem.queue import _enable_blockbuster
+
+    real = _skill(tiers.global_ / "store", "linked")
+    (tiers.global_ / "linked").symlink_to(real)
+    middleware = SkillsListingMiddleware(backend=_backend(tiers), sources=["/skills/"])
+
+    guard = _enable_blockbuster()
+    try:
+        update = await middleware.abefore_agent({}, None, {})
+        text = middleware.format_skills_list(update["skills_metadata"])
+    finally:
+        guard.deactivate()
+
+    assert _line(real) in text
+
+
+def test_sync_subagents_with_skills_get_the_listing(workspace):
+    from EvoScientist.EvoScientist import _inject_subagent_middleware
+    from tests.fakes.common import _mock_config
+
+    backend = SimpleNamespace()
+    with_skills = {"name": "a", "skills": ["/skills/"]}
+    without = {"name": "b"}
+    _inject_subagent_middleware(
+        [with_skills, without],
+        workspace=workspace,
+        cfg=_mock_config(),
+        chat_model=MagicMock(profile={"max_input_tokens": 200_000}),
+        backend=backend,
+    )
+
+    listing = [
+        m for m in with_skills["middleware"] if isinstance(m, SkillsListingMiddleware)
+    ]
+    assert [(m.sources, m._backend) for m in listing] == [(["/skills/"], backend)]
+    assert not any(
+        isinstance(m, SkillsListingMiddleware) for m in without["middleware"]
+    )
+
+
+def test_autoskills_lists_folders_from_its_own_backend(workspace):
+    from EvoScientist.memory.agents import autoskills
+
+    with patch.object(autoskills, "build_memory_agent_graph") as build:
+        autoskills.build_autoskills_graph(workspace=workspace)
+
+    kwargs = build.call_args.kwargs
+    listing = [
+        m for m in kwargs["middleware"] if isinstance(m, SkillsListingMiddleware)
+    ]
+    assert [(m.sources, m._backend) for m in listing] == [
+        (kwargs["skills"], kwargs["backend"])
+    ]

@@ -46,6 +46,7 @@ from .scheduler import (
 )
 from .session_mcp import SessionMCPMiddleware
 from .skill_pin import SkillPinMiddleware
+from .skills_listing import SkillsListingMiddleware
 from .skills_reload import SkillsReloadMiddleware
 from .summarization import create_per_run_summarization_middleware
 from .tool_error_handler import ToolErrorHandlerMiddleware
@@ -75,6 +76,7 @@ __all__ = [
     "SchedulerMiddleware",
     "SessionMCPMiddleware",
     "SkillPinMiddleware",
+    "SkillsListingMiddleware",
     "SkillsReloadMiddleware",
     "SubagentMessageTimestampMiddleware",
     "ToolErrorHandlerMiddleware",

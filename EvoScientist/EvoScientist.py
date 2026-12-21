@@ -357,6 +357,7 @@ def _inject_subagent_middleware(
         FileDiffMiddleware,
         ModelRefusalDetectionMiddleware,
         SessionMCPMiddleware,
+        SkillsListingMiddleware,
         SubagentMessageTimestampMiddleware,
         ToolErrorHandlerMiddleware,
         ToolHistoryRepairMiddleware,
@@ -444,6 +445,10 @@ def _inject_subagent_middleware(
                 )
             )
         if backend is not None:
+            if sa.get("skills"):
+                middleware.append(
+                    SkillsListingMiddleware(backend=backend, sources=sa["skills"])
+                )
             summarization_model = (
                 chat_model if chat_model is not None else _ensure_chat_model()
             )
@@ -1008,6 +1013,7 @@ def _get_default_middleware(
         ModelRefusalDetectionMiddleware,
         SessionMCPMiddleware,
         SkillPinMiddleware,
+        SkillsListingMiddleware,
         SkillsReloadMiddleware,
         ToolErrorHandlerMiddleware,
         ToolHistoryRepairMiddleware,
@@ -1220,6 +1226,12 @@ def _get_default_middleware(
     # leave the stock built-in (tests that build the middleware list with
     # no agent backend).
     if backend is not None:
+        # Same name merge: replaces deepagents' skills listing in place.
+        mw.append(
+            SkillsListingMiddleware(
+                backend=backend, sources=list(DEFAULT_SKILL_SOURCES)
+            )
+        )
         mw.append(
             create_per_run_summarization_middleware(
                 model, backend, model_retry=model_retry
