@@ -26,8 +26,9 @@ _INLINE_PREFIX = "\x00INLINE"
 InlineRule = tuple[str, str]
 
 # [text](url): the url may hold one level of balanced parentheses, e.g. Wikipedia
-# and MSDN links. Group 1 is the text, group 2 the url.
-MARKDOWN_LINK = r"\[([^\]]+)\]\(((?:[^()]|\([^()]*\))+)\)"
+# and MSDN links; anything else ends at the first ")". Group 1 is the text, group 2
+# the url.
+MARKDOWN_LINK = r"\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+|[^)]+)\)"
 
 
 def convert_markdown(

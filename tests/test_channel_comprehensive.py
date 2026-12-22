@@ -446,6 +446,11 @@ class TestUnifiedFormatterLinks:
             "<https://a.example/x|a> and <https://b.example/y_(z)|b>"
         )
 
+    @pytest.mark.parametrize("fmt", ["html", "slack_mrkdwn"])
+    def test_unclosed_url_does_not_run_on_to_a_later_paren(self, fmt):
+        text = "[a](https://a.example/y_(z) then\n1) next"
+        assert UnifiedFormatter(fmt).format(text).endswith(" then\n1) next")
+
 
 # ═══════════════════════════════════════════════════════════════════
 # 5. Channel base class
