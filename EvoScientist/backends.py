@@ -3189,6 +3189,9 @@ def build_autoskill_agent_backend(
             # the other agents.
             env=agent_shell_overrides(),
             skills_dir=skills_dir,
+            # Never `dangerous`, even under dangerous_mode: it only validates
+            # proposals in its own folder, so the check stays on there too.
+            never_pauses=True,
         ),
         routes={
             "/memories/": ReadOnlyFilesystemBackend(
@@ -3479,16 +3482,16 @@ def prepare_sandbox_command(
     if error:
         return command, error
 
-    # No interactive approval is reachable here (unattended main agent, or an
-    # async sub-agent on a remote thread), so refuse the narrow dangerous set
+    # The run never pauses for a person, so refuse the narrow dangerous set
     # with a reason the agent can act on rather than running it blind.
     if guard_dangerous and not dangerous:
         dangerous_reason = check_dangerous_command(original_command)
         if dangerous_reason:
             return _restore_spans(command, ssh_replacements), (
-                f"Command blocked: {dangerous_reason}. "
-                f"Rewrite it to avoid that, or request approval from the user "
-                f"(the orchestrator can re-issue it after approval)."
+                f"Command blocked: {dangerous_reason}. This run cannot pause for "
+                "a person to approve it: rewrite the command to avoid that, or "
+                "report it to whoever started this run, who can run it after "
+                "approval."
             )
 
     if uses_tmp:
@@ -3563,7 +3566,7 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         env: dict[str, str] | None = None,
         inherit_env: bool = True,
         dangerous: bool = False,
-        guard_dangerous: bool = False,
+        never_pauses: bool = False,
         refuse_delete: bool = False,
         skills_dir: str | Path | None = None,
         media_dir: str | Path | None = None,
@@ -3583,11 +3586,9 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
                 paths anywhere on disk (no workspace confinement). Forces
                 ``virtual_mode=False`` and relaxes path validation while keeping
                 the privileged-command blocklist. Defaults to False.
-            guard_dangerous: Refuse the narrow dangerous-command set (see
-                :func:`check_dangerous_command`) outright, for contexts where
-                no interactive approval is reachable (unattended auto-approve
-                runs, async sub-agents). Bypassed when ``dangerous=True``.
-                Defaults to False.
+            never_pauses: The graph never pauses for a person (async
+                sub-agents, the scheduler, the async expert container,
+                AutoSkills). See :meth:`run_never_pauses`.
             refuse_delete: Refuse the recursive ``delete`` FS tool outright,
                 relaying an approval request to the orchestrator. Used for async
                 research sub-agents (writing / data-analysis) that have no
@@ -3613,7 +3614,7 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
             if self._media_dir
             else None
         )
-        self._guard_dangerous = guard_dangerous
+        self._never_pauses = never_pauses
         self._refuse_delete = refuse_delete
         if dangerous:
             # Real paths require the legacy (non-virtual) resolution path so the
@@ -3986,7 +3987,7 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
             self.cwd,
             virtual_mode=self.virtual_mode,
             dangerous=self._dangerous,
-            guard_dangerous=self._effective_guard_dangerous(),
+            guard_dangerous=self.run_never_pauses(),
             skills_dir=self._skills_dir,
             media_dir=self._media_dir,
         )
@@ -3995,19 +3996,16 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
 
         return self._execute_prepared_command(command, timeout=timeout)
 
-    def _effective_guard_dangerous(self) -> bool:
-        """Guard the dangerous-command set for this call.
+    def run_never_pauses(self) -> bool:
+        """Whether the current call's run never pauses for a person.
 
-        The construction flag stays a floor (``True`` for guarded async
-        sub-agents, which have no approval path at all). On top of it, a run
-        with HITL suppressed (``auto_mode`` or attended ``auto_approve``) is
-        guarded per call: the interrupt is disarmed there, so the backend is
-        the only gate. A plain attended run (no auto_mode/auto_approve) is NOT
-        guarded here — the HITL interrupt plus the client policy decide, so the
-        flag is not baked at construction and a mid-session flip can never
-        leave it stale.
+        True on a graph built with ``never_pauses``, and per call on a run
+        with HITL suppressed (``auto_mode`` or ``auto_approve``, which
+        ``dangerous_mode`` sets). Such a run has the dangerous-command check
+        on its commands. A person's own "approve all" or allow list does not
+        count: that run can still pause.
         """
-        return self._guard_dangerous or is_hitl_suppressed()
+        return self._never_pauses or is_hitl_suppressed()
 
     def _execute_prepared_command(
         self,

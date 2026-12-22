@@ -873,7 +873,7 @@ def _get_default_backend(
     workspace: Workspace,
     *,
     work_dir: str | Path | None = None,
-    guard_dangerous: bool | None = None,
+    never_pauses: bool = False,
     refuse_delete: bool = False,
 ):
     """Build the default composite backend for ``workspace``.
@@ -884,16 +884,14 @@ def _get_default_backend(
     ``--mode=run`` folder, channel attachments in the workspace's ``media/``
     stay readable by their real path.
 
-    ``guard_dangerous`` — when ``None`` (default) the backend derives the guard
-    per call from the run's HITL-suppression state (``is_hitl_suppressed``): an
-    unattended run is guarded, an armed run relies on the interrupt + client
-    policy. The two research async sub-agent graphs (``writing-agent`` /
-    ``data-analysis-agent``) pass ``True`` because their remote thread has no
-    approval path at all (see ``subagents/_factory._GUARDED_ASYNC_SUBAGENTS``);
-    that becomes an always-on floor.
-    ``refuse_delete`` — the same two async graphs pass ``True`` so the recursive
-    ``delete`` FS tool is refused and relayed to the orchestrator for approval,
-    rather than deleting unattended.
+    ``never_pauses`` — the graphs that never pause for a person (the async
+    sub-agents, the scheduler and the async expert container) pass ``True``;
+    other graphs get the same per call from the run's HITL-suppression state
+    (see ``CustomSandboxBackend.run_never_pauses``).
+    ``refuse_delete`` — the two research async graphs (``writing-agent`` /
+    ``data-analysis-agent``) pass ``True`` so the recursive ``delete`` FS tool
+    is refused and relayed to the orchestrator for approval, rather than
+    deleting unattended.
     """
     from deepagents.backends import CompositeBackend
 
@@ -901,10 +899,6 @@ def _get_default_backend(
     from .setup.agent_env import agent_shell_overrides
 
     cfg = _ensure_config()
-    if guard_dangerous is None:
-        # Not baked from cfg.auto_approve: the backend derives it per call from
-        # the run's HITL-suppression state so a mid-session flip can't go stale.
-        guard_dangerous = False
     root_dir = str(work_dir if work_dir is not None else workspace.root)
 
     # Dangerous mode opens the workspace (`/`) route to the real filesystem;
@@ -915,7 +909,7 @@ def _get_default_backend(
         virtual_mode=True,
         timeout=cfg.sandbox_execute_timeout,
         dangerous=cfg.dangerous_mode,
-        guard_dangerous=guard_dangerous,
+        never_pauses=never_pauses,
         refuse_delete=refuse_delete,
         env=agent_shell_overrides(),
         skills_dir=workspace.skills_dir,
@@ -1522,9 +1516,6 @@ def create_cli_agent(
         virtual_mode=True,
         timeout=cfg.sandbox_execute_timeout,
         dangerous=cfg.dangerous_mode,
-        # Guard derived per call from the run's HITL-suppression state (see
-        # CustomSandboxBackend._effective_guard_dangerous), not baked here.
-        guard_dangerous=False,
         env=agent_shell_overrides(),
         skills_dir=workspace.skills_dir,
         media_dir=media_dir,
