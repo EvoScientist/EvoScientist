@@ -34,6 +34,7 @@ from ..channels.interaction import (
     ApprovalPolicy,
     InteractionIO,
     PendingReplyRegistry,
+    agent_message_text,
     is_slash_command,
     is_stop_command,
     resolve_approval,
@@ -73,6 +74,12 @@ class ChannelMessage:
     chat_id: str = ""
     message_id: str | None = None
     media: list[str] = field(default_factory=list)
+    is_group: bool = False
+
+    @property
+    def agent_text(self) -> str:
+        """The text a turn sends to the agent; ``content`` is what is shown."""
+        return agent_message_text(self.content, self.sender, is_group=self.is_group)
 
 
 # Thread-safe queue: bus → main
@@ -1233,6 +1240,7 @@ async def _handle_bus_message(bus, manager, msg) -> None:
         bus_ref=bus,
         chat_id=msg.chat_id,
         message_id=msg.message_id,
+        is_group=msg.is_group,
     )
     response_waiter = _enqueue_channel_message(cm)
 

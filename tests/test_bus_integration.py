@@ -297,6 +297,7 @@ class TestBusInboundConsumer:
                     sender_id="user1",
                     chat_id="chat1",
                     content="cancel me",
+                    is_group=True,
                 ),
             )
         )
@@ -307,6 +308,7 @@ class TestBusInboundConsumer:
             await asyncio.sleep(0.05)
 
         queued = _message_queue.get_nowait()
+        assert queued.is_group
         with channel_mod._response_lock:
             assert queued.msg_id in channel_mod._pending_responses
 

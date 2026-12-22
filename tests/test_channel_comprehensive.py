@@ -41,6 +41,7 @@ from EvoScientist.channels.capabilities import ChannelCapabilities
 from EvoScientist.channels.channel_manager import AccountManager, ChannelManager
 from EvoScientist.channels.consumer import InboundConsumer
 from EvoScientist.channels.formatter import convert_markdown
+from EvoScientist.channels.interaction import agent_message_text
 from EvoScientist.channels.middleware import DedupCache, MentionGatingMiddleware
 from EvoScientist.channels.retry import RetryConfig, RetryInfo, retry_async
 from EvoScientist.paths import Workspace
@@ -732,6 +733,10 @@ class TestInboundPipeline:
         content = (await ch._queue.get()).content
         assert "[from: u2] chatter" in content
         assert content.endswith("[Current message from: u1 - respond to this]\ndo it")
+        # The label names u1 already; text merged in front of the block does not.
+        assert agent_message_text(content, "u1", is_group=True) == content
+        merged = f"wait\n{content}"
+        assert agent_message_text(merged, "u1", is_group=True) == f"[from: u1] {merged}"
 
 
 class TestChannelDebounce:
