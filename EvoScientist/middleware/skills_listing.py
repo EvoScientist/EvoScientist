@@ -68,12 +68,11 @@ class SkillsListingMiddleware(SkillsMiddleware):
         key = skill_path
         if isinstance(backend, CompositeBackend):
             backend, key = backend._get_backend_and_key(skill_path)
-        found = _routed_file_path(backend, key)
-        if found is None:
-            return None
         if isinstance(backend, MergedSkillsBackend):
-            found = backend.configured_path(found)
-        return found.parent.as_posix()
+            found = backend.configured_file_path(key)
+        else:
+            found = _routed_file_path(backend, key)
+        return found.parent.as_posix() if found is not None else None
 
     def format_skills_list(self, skills: list[SkillMetadata]) -> str:
         if not any(skill.get("directory") for skill in skills):

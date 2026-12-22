@@ -3252,16 +3252,17 @@ class MergedSkillsBackend(BackendProtocol):
             if backend is not None
         ]
 
-    def configured_path(self, path: Path) -> Path:
-        """*path*, a resolved path in one of the tiers, under that tier's folder
-        as configured: how the operator and commands name it (a mapped network
-        drive resolves to a server path, a linked home to its target)."""
-        for backend, folder in self._configured:
-            try:
-                return folder / path.relative_to(backend.cwd)
-            except ValueError:
-                continue
-        return path
+    def configured_file_path(self, file_path: str) -> Path | None:
+        """The file ``read`` serves, under its tier's folder as configured: how
+        the operator and commands name it (a mapped network drive resolves to a
+        server path, a linked home to its target). Mapped by the serving tier,
+        since tiers may overlap once resolved."""
+        serving = self._serving(file_path)
+        if serving is None:
+            return None
+        backend, path = serving
+        folder = next(folder for tier, folder in self._configured if tier is backend)
+        return folder / path.relative_to(backend.cwd)
 
     def _backends(self):
         """Yield backends in priority order: primary → global → secondary."""
@@ -3282,6 +3283,11 @@ class MergedSkillsBackend(BackendProtocol):
             except (ValueError, OSError):
                 return None
             return path if path.is_file() else None
+        serving = self._serving(file_path)
+        return serving[1] if serving is not None else None
+
+    def _serving(self, file_path: str) -> tuple[FilesystemBackend, Path] | None:
+        """The tier ``read`` serves *file_path* from, and the file there."""
         found = []
         for backend in self._backends():
             try:
@@ -3291,15 +3297,15 @@ class MergedSkillsBackend(BackendProtocol):
             if path.is_file():
                 found.append((backend, path))
         if len(found) == 1:
-            return found[0][1]
+            return found[0]
         for backend, path in found:
             try:
                 result = backend.read(file_path)
                 if hasattr(result, "error"):
                     if result.error is None:
-                        return path
+                        return backend, path
                 elif not str(result).startswith("Error:"):
-                    return path
+                    return backend, path
             except (ValueError, OSError):
                 continue
         return None
