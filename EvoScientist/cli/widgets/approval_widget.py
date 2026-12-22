@@ -53,6 +53,11 @@ class ApprovalWidget(AnswerList):
         height: auto;
         margin: 0 0 0 4;
     }
+    ApprovalWidget .approval-note {
+        height: auto;
+        color: $text-muted;
+        text-style: italic;
+    }
     ApprovalWidget .approval-options {
         height: auto;
     }
@@ -121,7 +126,7 @@ class ApprovalWidget(AnswerList):
             yield Static(
                 "Auto-approve for this session does not cover calls with "
                 "extra write paths.",
-                classes="approval-help",
+                classes="approval-note",
             )
 
         # Options as Static text (not buttons)
