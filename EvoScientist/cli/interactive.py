@@ -1126,17 +1126,15 @@ def cmd_interactive(
                             release_media_snapshot(file_path)
                             return
 
-                        async def _send_then_cleanup() -> None:
-                            try:
-                                await channel_ref.send_media(
-                                    recipient=msg.chat_id,
-                                    file_path=file_path,
-                                    metadata=msg.metadata,
-                                )
-                            finally:
-                                release_media_snapshot(file_path)
-
-                        _send_to_channel(_send_then_cleanup(), "Media", timeout=30)
+                        _send_to_channel(
+                            channel_ref.send_media(
+                                recipient=msg.chat_id,
+                                file_path=file_path,
+                                metadata=msg.metadata,
+                            ),
+                            "Media",
+                            timeout=30,
+                        )
 
                     def _channel_hitl_outcome(
                         action_requests: list, human_budget_exhausted: bool

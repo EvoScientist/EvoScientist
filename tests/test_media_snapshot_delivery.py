@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+
+import pytest
 
 from EvoScientist.stream import display
 
@@ -72,5 +75,132 @@ def test_a_snapshot_keeps_the_file_suffix(tmp_path):
     sent: list[str] = []
 
     display.forward_media_result(state, result, set(), sent.append, tmp_path)
-    assert Path(sent[0]).suffix == ".pdf"
+    assert Path(sent[0]) != original
+    assert Path(sent[0]).name == "report.pdf"
     _cleanup(sent[0])
+
+
+@pytest.mark.parametrize(
+    "outcome", ["sent", "refused", "error", "unready", "cancelled"]
+)
+async def test_standalone_releases_sent_snapshots(tmp_path, monkeypatch, outcome):
+    """The standalone runner bypasses ChannelManager when sending snapshots."""
+    from EvoScientist.channels.bus.events import OutboundMessage
+    from EvoScientist.channels.standalone import _deliver_outbound
+    from tests.fakes.common import StubChannel
+
+    source = tmp_path / "plot.svg"
+    source.write_bytes(b"first")
+    state = display.StreamState()
+    event = _result_event(state, str(source))
+    copies = []
+    display.forward_media_result(state, event, set(), copies.append, tmp_path)
+    (snapshot,) = copies
+    copy = Path(snapshot)
+    channel = StubChannel()
+    seen = []
+
+    async def receive(recipient, file_path, caption="", metadata=None):
+        seen.append(Path(file_path).read_bytes())
+        if outcome == "error":
+            raise OSError("delivery failed")
+        if outcome == "cancelled":
+            raise asyncio.CancelledError
+        return outcome == "sent"
+
+    try:
+        assert copy != source
+        source.write_bytes(b"second")
+        monkeypatch.setattr(channel, "_send_media_impl", receive)
+        if outcome == "unready":
+            monkeypatch.setattr(channel, "_is_ready", lambda: False)
+        msg = OutboundMessage(channel="stub", chat_id="local", content="", media=copies)
+        if outcome == "sent":
+            await _deliver_outbound(channel, msg)
+        elif outcome == "cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await _deliver_outbound(channel, msg)
+        else:
+            with pytest.raises(RuntimeError, match="send_media"):
+                await _deliver_outbound(channel, msg)
+        assert seen == ([] if outcome == "unready" else [b"first"])
+        assert source.read_bytes() == b"second"
+        assert not copy.exists()
+        assert not copy.parent.exists()
+    finally:
+        display.release_media_snapshot(snapshot)
+
+
+async def test_channel_preserves_ordinary_file(tmp_path):
+    from tests.fakes.common import StubChannel
+
+    source = tmp_path / "keep.svg"
+    source.write_bytes(b"original")
+    await StubChannel().send_media("local", str(source))
+    assert source.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("failure", ["tempdir", "copy"])
+def test_copy_failure_does_not_abort_or_mark_as_sent(
+    tmp_path, monkeypatch, caplog, failure
+):
+    src = tmp_path / "chart.png"
+    src.write_bytes(b"original")
+    state = display.StreamState()
+    event = _result_event(state, str(src))
+    root = display._snapshot_parent()
+    before = set(root.iterdir())
+
+    def fail(*args, **kwargs):
+        if failure == "copy":
+            args[1].write_bytes(b"partial")
+        raise OSError("out of space")
+
+    seen = set()
+    queued = []
+    with monkeypatch.context() as m:
+        if failure == "copy":
+            m.setattr(display.shutil, "copyfile", fail)
+        else:
+            m.setattr(display.tempfile, "mkdtemp", fail)
+        display.forward_media_result(state, event, seen, queued.append, tmp_path)
+    assert not queued
+    assert not seen
+    assert set(root.iterdir()) == before
+    assert "Could not copy media file" in caplog.text
+    assert src.read_bytes() == b"original"
+
+
+def test_snapshot_left_in_queue_is_deleted_on_exit(tmp_path, monkeypatch):
+    import atexit
+
+    callbacks = []
+    src = tmp_path / "chart.svg"
+    src.write_text("chart")
+    with monkeypatch.context() as m:
+        m.setattr(display, "_snapshot_root", None)
+        m.setattr(atexit, "register", callbacks.append)
+        copy = display._snapshot_media_file(str(src))
+    assert copy is not None
+    assert Path(copy).exists()
+    (cleanup,) = callbacks
+    cleanup()
+    assert not Path(copy).parent.parent.exists()
+    assert src.read_text() == "chart"
+
+
+async def test_standalone_releases_unstarted_files(tmp_path, monkeypatch):
+    from EvoScientist.channels.bus.events import OutboundMessage
+    from EvoScientist.channels.standalone import _deliver_outbound
+    from tests.fakes.common import StubChannel
+
+    src = tmp_path / "a.svg"
+    src.write_bytes(b"original")
+    copies = [display._snapshot_media_file(str(src)) for _ in range(2)]
+    channel = StubChannel()
+    monkeypatch.setattr(channel, "_is_ready", lambda: False)
+    msg = OutboundMessage(channel="stub", chat_id="local", content="", media=copies)
+    with pytest.raises(RuntimeError, match="send_media"):
+        await _deliver_outbound(channel, msg)
+    assert all(not Path(c).exists() for c in copies)
+    assert src.read_bytes() == b"original"

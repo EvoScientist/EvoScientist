@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from EvoScientist.channels.bus.events import InboundMessage
+from EvoScientist.stream.display import release_media_snapshot
 from tests.fakes.common import FakeGraphGateway, stub_consumer
 
 
@@ -148,9 +149,13 @@ async def test_standalone_question_answer_attachments(workspace, case):
         while not consumer.bus.outbound.empty():
             queued.append(consumer.bus.outbound.get_nowait())
         assert any(out.content == "Summary complete" for out in queued)
-        assert [path for out in queued for path in out.media] == _expected(
-            workspace.root, case
-        )
+        media = [path for out in queued for path in out.media]
+        try:
+            assert [path.source for path in media] == _expected(workspace.root, case)
+            assert all(Path(path).is_file() for path in media)
+        finally:
+            for path in media:
+                release_media_snapshot(path)
         assert consumer._reply_registry._pending == {}
     finally:
         task.cancel()
@@ -323,12 +328,15 @@ async def test_channel_question_answer_attachments(
     channel = StubChannel()
     manager.register(channel)
     sent = []
+    copies = []
 
-    async def send_media(*, file_path, **_kwargs):
-        sent.append(file_path)
+    async def receive(recipient, file_path, caption="", metadata=None):
+        copy = Path(file_path)
+        sent.append((file_path.source, copy.is_file()))
+        copies.append(copy)
         return True
 
-    monkeypatch.setattr(channel, "send_media", send_media)
+    monkeypatch.setattr(channel, "_send_media_impl", receive)
     monkeypatch.setattr(channel_mod, "_reply_registry", PendingReplyRegistry())
     monkeypatch.setattr(channel_mod, "_bus_loop", asyncio.get_running_loop())
     monkeypatch.setattr(channel_mod, "_message_queue", queue.Queue())
@@ -359,7 +367,8 @@ async def test_channel_question_answer_attachments(
         await asyncio.wait_for(reply, timeout=5)
         assert len(gateway.requests) == 2
         assert gateway.requests[0].message == msg.content
-        assert sent == _expected(workspace.root, case)
+        assert sent == [(src, True) for src in _expected(workspace.root, case)]
+        assert not any(path.exists() for path in copies)
         assert channel_mod._message_queue.empty()
         assert channel_mod._reply_registry._pending == {}
     finally:

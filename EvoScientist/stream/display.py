@@ -108,19 +108,43 @@ def release_media_snapshot(path: str) -> None:
         cleanup()
 
 
+_snapshot_root: tuple[int, Path] | None = None
+_snapshot_lock = threading.Lock()
+
+
+def _snapshot_parent() -> Path:
+    """Collect orphaned copies at normal process exit, even if a send never starts."""
+    import atexit
+
+    global _snapshot_root
+    pid = os.getpid()
+    with _snapshot_lock:
+        if _snapshot_root and _snapshot_root[0] == pid and _snapshot_root[1].is_dir():
+            return _snapshot_root[1]
+        root = Path(tempfile.mkdtemp(prefix="evosci-media-"))
+
+        def cleanup() -> None:
+            if os.getpid() == pid:
+                shutil.rmtree(root, ignore_errors=True)
+
+        atexit.register(cleanup)
+        _snapshot_root = (pid, root)
+        return root
+
+
 def _snapshot_media_file(path: str) -> MediaSnapshot | None:
-    """Copy *path* into a private folder, or ``None`` when it cannot be read."""
+    """Preserve the original filename in a separate directory per delivery."""
+    folder = None
     try:
-        data = Path(path).read_bytes()
+        folder = Path(tempfile.mkdtemp(dir=_snapshot_parent()))
+        copy = folder / Path(path).name
+        shutil.copyfile(path, copy)
     except OSError:
-        return None
-    folder = Path(tempfile.mkdtemp(prefix="evosci-media-"))
-    name = Path(path).name or "media"
-    copy = folder / name
-    try:
-        copy.write_bytes(data)
-    except OSError:
-        shutil.rmtree(folder, ignore_errors=True)
+        _logger.warning(
+            "Could not copy media file %s for delivery", path, exc_info=True
+        )
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
         return None
 
     def cleanup() -> None:

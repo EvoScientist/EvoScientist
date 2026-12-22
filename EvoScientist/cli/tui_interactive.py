@@ -3634,17 +3634,14 @@ def run_textual_interactive(
                         release_media_snapshot(file_path)
                         return
 
-                    async def _send_then_cleanup() -> None:
-                        try:
-                            await channel_ref.send_media(
-                                recipient=msg.chat_id,
-                                file_path=file_path,
-                                metadata=msg.metadata,
-                            )
-                        finally:
-                            release_media_snapshot(file_path)
-
-                    _send_to_channel(_send_then_cleanup(), "Media")
+                    _send_to_channel(
+                        channel_ref.send_media(
+                            recipient=msg.chat_id,
+                            file_path=file_path,
+                            metadata=msg.metadata,
+                        ),
+                        "Media",
+                    )
 
                 def _channel_hitl_prompt(action_requests: list, **kwargs):
                     """Send HITL approval prompt to channel user and wait for reply.
