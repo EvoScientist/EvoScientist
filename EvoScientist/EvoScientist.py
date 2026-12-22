@@ -19,6 +19,7 @@ Usage:
 import json
 import logging
 import os
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -967,6 +968,7 @@ def _get_default_middleware(
     events: "MiddlewareEventSink | None" = None,
     unattended: bool = False,
     model_retry_honors_run_key: bool = True,
+    skills: Sequence[str] | None = DEFAULT_SKILL_SOURCES,
 ):
     """Build the default middleware list.
 
@@ -1002,6 +1004,9 @@ def _get_default_middleware(
             Defaults to the current stream run's sink for main agents; async
             sub-agent stacks are always forced to ``NoOpSink`` (they must not
             drive the main-agent widgets).
+        skills: The ``skills=`` sources the graph passes to
+            ``create_deep_agent``; with a backend, the skills listing lists
+            them (none: no listing).
     """
     from .middleware import (
         ConfigurableModelMiddleware,
@@ -1226,12 +1231,9 @@ def _get_default_middleware(
     # leave the stock built-in (tests that build the middleware list with
     # no agent backend).
     if backend is not None:
-        # Same name merge: replaces deepagents' skills listing in place.
-        mw.append(
-            SkillsListingMiddleware(
-                backend=backend, sources=list(DEFAULT_SKILL_SOURCES)
-            )
-        )
+        if skills:
+            # Same name merge: replaces deepagents' skills listing in place.
+            mw.append(SkillsListingMiddleware(backend=backend, sources=list(skills)))
         mw.append(
             create_per_run_summarization_middleware(
                 model, backend, model_retry=model_retry

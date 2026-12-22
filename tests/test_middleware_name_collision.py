@@ -46,9 +46,12 @@ def test_no_name_collision_with_deepagents_base_stack(workspace):
 )
 @patch("EvoScientist.EvoScientist._ensure_chat_model")
 @patch("EvoScientist.EvoScientist._ensure_config")
-@pytest.mark.parametrize("for_async_subagent", [False, True])
+@pytest.mark.parametrize(
+    ("for_async_subagent", "skills"),
+    [(False, ["/skills/"]), (True, ["/team-skills/"]), (True, None)],
+)
 def test_backend_summarization_and_skills_are_the_only_deliberate_collisions(
-    mock_config, mock_model, mock_ts, workspace, for_async_subagent
+    mock_config, mock_model, mock_ts, workspace, for_async_subagent, skills
 ):
     from EvoScientist.EvoScientist import _get_default_middleware
     from EvoScientist.middleware.skills_listing import SkillsListingMiddleware
@@ -67,10 +70,13 @@ def test_backend_summarization_and_skills_are_the_only_deliberate_collisions(
 
     backend = SimpleNamespace()
     mw = _get_default_middleware(
-        workspace=workspace, backend=backend, for_async_subagent=for_async_subagent
+        workspace=workspace,
+        backend=backend,
+        for_async_subagent=for_async_subagent,
+        skills=skills,
     )
     overlap = [m for m in mw if m.name in DEEPAGENTS_BASE_STACK_NAMES]
-    assert [m.name for m in overlap] == ["SkillsMiddleware", "SummarizationMiddleware"]
-    assert isinstance(overlap[0], SkillsListingMiddleware)
-    assert overlap[0].sources == ["/skills/"]
-    assert isinstance(overlap[1], _PerRunLimitsSummarizationMiddleware)
+    listing = [m for m in overlap if isinstance(m, SkillsListingMiddleware)]
+    assert [m.sources for m in listing] == ([skills] if skills else [])
+    assert [m.name for m in overlap if m not in listing] == ["SummarizationMiddleware"]
+    assert isinstance(overlap[-1], _PerRunLimitsSummarizationMiddleware)
