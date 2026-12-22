@@ -411,6 +411,12 @@ class Sandbox:
             notes=tuple(checked),
         )
 
+    @property
+    def state_known(self) -> bool:
+        """Whether :attr:`state` was decided already, so reading it reads
+        nothing from the system."""
+        return "state" in self.__dict__
+
     def _scope(self, extra: Sequence[str] = ()) -> WriteScope:
         from .. import paths
         from ..setup.research_env import env_dir

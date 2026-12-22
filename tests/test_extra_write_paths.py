@@ -325,6 +325,32 @@ async def test_a_call_carrying_the_field_where_it_is_not_offered_is_refused(
         assert launcher.extra == []
 
 
+async def test_a_run_without_the_sandbox_reads_its_state_off_the_loop_once(
+    monkeypatch, tmp_path
+):
+    import EvoScientist.middleware.extra_write_paths as module
+
+    hops = []
+    to_thread = asyncio.to_thread
+
+    async def counting(func, *args, **kwargs):
+        # asyncio is one module: count only this middleware's hops.
+        name = getattr(func, "__qualname__", "")
+        if name.startswith("ExtraWritePathsMiddleware."):
+            hops.append(name.rsplit(".", 1)[1])
+        return await to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(module.asyncio, "to_thread", counting)
+    call = _call("c1", "execute", command="echo hi")
+    agent = _agent(tmp_path, [AIMessage("", tool_calls=[call])])
+
+    await agent.ainvoke({"messages": [("user", "go")]}, config=_config(suppressed=True))
+
+    # The first model call decides the state; later calls and replies
+    # without the field stay on the loop.
+    assert hops == ["_offered"]
+
+
 async def test_the_key_on_another_tool_does_not_park_a_run_that_never_pauses(
     tmp_path, launcher
 ):

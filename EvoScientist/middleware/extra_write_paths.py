@@ -256,8 +256,15 @@ class ExtraWritePathsMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
-        # The sandbox's state is decided on its first read, which runs git.
-        offered = await asyncio.to_thread(self._offered)
+        shell = _shell(self._backend)
+        if shell is None or (
+            shell.command_sandbox.state_known and not shell.command_sandbox.state.on
+        ):
+            offered = False
+        else:
+            # The sandbox's state is decided on its first read, which runs
+            # git; the run's config may be read from disk.
+            offered = await asyncio.to_thread(self._offered)
         return await handler(self._with_field(request, offered))
 
     # -- the verdicts the approval rule reads ------------------------------ #
@@ -295,7 +302,14 @@ class ExtraWritePathsMiddleware(AgentMiddleware):
         return self._verdicts(state)
 
     async def aafter_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
-        return await asyncio.to_thread(self._verdicts, state)
+        messages = state.get("messages") or []
+        last = messages[-1] if messages else None
+        if isinstance(last, AIMessage) and any(
+            is_extra_write_paths_call(call) for call in last.tool_calls
+        ):
+            # The check reads the filesystem.
+            return await asyncio.to_thread(self._verdicts, state)
+        return self._verdicts(state)
 
     # -- the call ---------------------------------------------------------- #
     def _paths(self, request: ToolCallRequest) -> tuple[str, ...] | ToolMessage:
