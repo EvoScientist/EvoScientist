@@ -146,11 +146,17 @@ class Landlock:
             return Reason(plan.code, f"{plan.text} Landlock was tried because {why}")
         return (f"Commands run under Landlock because {why}", *plan.notes)
 
+    def refusal(self, scope: WriteScope) -> str | None:
+        plan = _plan(scope, self.abi)
+        return plan.text if isinstance(plan, Reason) else _extra_refusal(scope)
+
     def wrap(self, argv: list[str], scope: WriteScope, cwd: Path) -> Wrapped:
         plan = _plan(scope, self.abi)
         if isinstance(plan, Reason):
             raise SandboxRefused(f"The command did not run: {plan.text}")
-        _refuse_extra(scope)
+        refused = _extra_refusal(scope)
+        if refused is not None:
+            raise SandboxRefused(f"The command did not run: {refused}")
         make_missing_folders([*plan.granted, *plan.covered])
         # After the folders are made: one made just now is pinned too.
         self._pin(e.path for e in plan.granted if filesystem_type(e.path) == V9FS_MAGIC)
@@ -370,25 +376,24 @@ def _is_root() -> bool:
     return geteuid is not None and geteuid() == 0
 
 
-def _refuse_extra(scope: WriteScope) -> None:
-    """``extra_write_paths`` that Landlock cannot grant safely: a missing
+def _extra_refusal(scope: WriteScope) -> str | None:
+    """Why Landlock cannot grant ``extra_write_paths`` safely: a missing
     path, or one that overlaps EvoScientist's config, data or memories
     folder outside its reopened entries."""
     for entry in scope.extra:
         if not os.path.exists(entry.path):
-            raise SandboxRefused(
-                f"The command did not run: {entry.path} in extra_write_paths "
-                "does not exist; create it first."
-            )
+            return f"{entry.path} in extra_write_paths does not exist; create it first."
         if any(_within(entry.path, r.path) for r in scope.reopened):
             continue
         for p in scope.protected:
             if p.role in EVO_ROLES and _overlap(entry.path, p.path):
-                raise SandboxRefused(
-                    f"The command did not run: {entry.path} in "
-                    f"extra_write_paths overlaps EvoScientist's folder {p.path}, "
-                    "which Landlock cannot keep read-only inside it."
+                return (
+                    f"{entry.path} in extra_write_paths overlaps EvoScientist's "
+                    f"folder {p.path}, which Landlock cannot keep read-only "
+                    "inside it. Name a folder that does not hold it; bubblewrap, "
+                    "where it can run, keeps that folder read-only instead."
                 )
+    return None
 
 
 def rules(

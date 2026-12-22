@@ -353,6 +353,8 @@ def test_a_linked_evoscientist_folder_in_an_extra_path_is_refused(tmp_path, home
     ws = tmp_path / "ws"
     scope = scope_of(evo, SessionFolders(ws, None, None), extra=[str(home)])
 
+    # Asked before a person approves the paths, then again at the launch.
+    assert ".evoscientist is a link" in bw.Bubblewrap().refusal(scope)
     with pytest.raises(sandbox.SandboxRefused, match=r"\.evoscientist is a link"):
         bw.Bubblewrap().wrap(["true"], scope, ws)
 

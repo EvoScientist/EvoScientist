@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import contextvars
 import errno
 import logging
 import os
@@ -358,6 +359,29 @@ RUBRIC_RUN_KEY = "rubric_run"
 # included, share the one dict, so the retry layer also marks on it that a
 # call used its whole budget: later calls in the run are then not retried.
 MODEL_RETRY_RUN_KEY = "model_retry"
+
+# The ``execute`` field naming paths one command may write beyond the
+# sandbox's scope. A person decides on every call that carries it.
+EXTRA_WRITE_PATHS = "extra_write_paths"
+
+# The checked paths of the ``execute`` call being run, set by
+# ``ExtraWritePathsMiddleware`` around the tool; ``aexecute`` reaches
+# ``execute`` through ``asyncio.to_thread``, which copies it.
+current_extra_write_paths: contextvars.ContextVar[tuple[str, ...]] = (
+    contextvars.ContextVar("current_extra_write_paths", default=())
+)
+
+
+def carries_extra_write_paths(args: Any) -> bool:
+    """Whether a tool call's *args* carry ``extra_write_paths``: the key with
+    any value but ``None`` or ``[]``, a malformed one included, so such a
+    call is asked about or refused, never answered automatically."""
+    return (
+        isinstance(args, dict)
+        and EXTRA_WRITE_PATHS in args
+        and args[EXTRA_WRITE_PATHS] is not None
+        and args[EXTRA_WRITE_PATHS] != []
+    )
 
 
 def is_hitl_suppressed(config=None) -> bool:
@@ -3996,6 +4020,11 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
 
         return self._execute_prepared_command(command, timeout=timeout)
 
+    @property
+    def command_sandbox(self) -> sandbox.Sandbox:
+        """The session's sandbox, shared with its ``run_in_background``."""
+        return self._sandbox
+
     def run_never_pauses(self) -> bool:
         """Whether the current call's run never pauses for a person.
 
@@ -4036,7 +4065,9 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         launch: agent_shell.ShellLaunch | None = None
         try:
             launch = agent_shell.prepare(command, self._env)
-            launch = self._sandbox.wrap(launch)
+            launch = self._sandbox.wrap(
+                launch, extra_write_paths=current_extra_write_paths.get()
+            )
             process_options: dict[str, object] = {}
             if os.name == "nt":
                 process_options["creationflags"] = (

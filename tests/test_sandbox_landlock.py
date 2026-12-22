@@ -400,6 +400,12 @@ def test_extra_write_paths_landlock_cannot_grant_are_refused(
         path.mkdir(parents=True, exist_ok=True)
     scope = scope_of(evo, SessionFolders(ws, None, None), extra=[str(path)])
 
+    # Asked before a person approves the paths, then again at the launch.
+    assert (
+        (refused in (_launcher().refusal(scope) or ""))
+        if refused
+        else (_launcher().refusal(scope) is None)
+    )
     if refused:
         with pytest.raises(sandbox.SandboxRefused, match=refused):
             _launcher().wrap(["true"], scope, ws)

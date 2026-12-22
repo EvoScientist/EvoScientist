@@ -355,6 +355,7 @@ def _inject_subagent_middleware(
         ConfigurableModelMiddleware,
         ContextOverflowMapperMiddleware,
         ErrorNormalizationMiddleware,
+        ExtraWritePathsMiddleware,
         FileDiffMiddleware,
         ModelRefusalDetectionMiddleware,
         SessionMCPMiddleware,
@@ -424,7 +425,11 @@ def _inject_subagent_middleware(
             ToolErrorHandlerMiddleware(),
             TodoListMiddleware(),
             WindowsFilePathMiddleware(),
-            *([FileDiffMiddleware(backend)] if backend is not None else []),
+            *(
+                [FileDiffMiddleware(backend), ExtraWritePathsMiddleware(backend)]
+                if backend is not None
+                else []
+            ),
             SessionMCPMiddleware(),
             ContextOverflowMapperMiddleware(),
             # Inside the retry layer: marks each provider call for the
@@ -1006,6 +1011,7 @@ def _get_default_middleware(
         ConfigurableModelMiddleware,
         ContextOverflowMapperMiddleware,
         ErrorNormalizationMiddleware,
+        ExtraWritePathsMiddleware,
         FileDiffMiddleware,
         MessageTimestampMiddleware,
         ModelFallbackMiddleware,
@@ -1126,6 +1132,8 @@ def _get_default_middleware(
         WindowsFilePathMiddleware(),
         # Inside the path rewrite, so it reads the path the tool uses.
         *([FileDiffMiddleware(backend)] if backend is not None else []),
+        # Inside the approval middleware, so it checks a reviewer's edit.
+        *([ExtraWritePathsMiddleware(backend)] if backend is not None else []),
         # Before the tool selector, so an editor's tools count toward its
         # threshold.
         SessionMCPMiddleware(),
@@ -1308,21 +1316,35 @@ def _hitl_when(request) -> bool:
     the grant with an approval answer only when the grant itself produced it
     (all approve; never the reply that grants), and otherwise with a
     question's answer or a turn's first call while a grant is in force.
+
+    The grant does not cover a call with ``extra_write_paths``: a message
+    holding one is asked about whole, so the resume answers every call.
     """
     from .backends import is_hitl_approve_all
+    from .middleware.extra_write_paths import holds_extra_write_paths
 
+    if not _hitl_when_served(request):
+        return False
     config = getattr(getattr(request, "runtime", None), "config", None)
-    return _hitl_when_served(request) and not is_hitl_approve_all(config)
+    return not is_hitl_approve_all(config) or holds_extra_write_paths(
+        getattr(request, "state", None)
+    )
 
 
 def _hitl_when_served(request) -> bool:
     """``_hitl_when`` for the graph a server serves: only ``hitl_suppressed`` skips.
 
     No server run has a use for the session grant (the server gateway drops
-    it), so a client that sends the key anyway is still asked.
+    it), so a client that sends the key anyway is still asked. A call with
+    ``extra_write_paths`` is always asked about, unless they were refused:
+    then the tool returns the refusal without a card.
     """
     from .backends import is_hitl_suppressed
+    from .middleware.extra_write_paths import approval_override
 
+    override = approval_override(request)
+    if override is not None:
+        return override
     config = getattr(getattr(request, "runtime", None), "config", None)
     return not is_hitl_suppressed(config)
 
