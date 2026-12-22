@@ -401,10 +401,12 @@ _CARD = [
         "name": "execute",
         "args": {
             "command": "git config --global user.x y && " + "echo padding " * 10,
-            "extra_write_paths": ["~", _LONG_PATH],
+            "extra_write_paths": ["~", _LONG_PATH, "a\nb"],
         },
     },
 ]
+# As the card shows them: a newline cannot make a second line.
+_SHOWN = ("~", _LONG_PATH, "a\\nb")
 
 
 async def _card_text(surface: str) -> str:
@@ -438,11 +440,18 @@ async def _card_text(surface: str) -> str:
             yield ApprovalWidget(_CARD)
 
     app = _Host()
-    async with app.run_test(size=(100, 40)):
+    # Narrow: the long path wraps.
+    async with app.run_test(size=(60, 40)):
         widget = app.query_one(ApprovalWidget)
-        # Room for both path rows and the note on top of the usual 12.
-        assert widget.styles.max_height.value == 15
-        return "\n".join(str(s.render()) for s in widget.query(Static))
+        # The options stay on the card, whatever the paths take.
+        for option in widget.query(".approval-option"):
+            assert widget.content_region.contains_region(option.region)
+        return "\n".join(
+            str(s.render()).replace("\n", "")
+            if "approval-path" in s.classes
+            else str(s.render())
+            for s in widget.query(Static)
+        )
 
 
 @pytest.mark.parametrize(
@@ -453,8 +462,9 @@ async def test_an_approval_card_shows_extra_write_paths_in_full(surface):
 
     # Each on a line of its own (a panel's border aside), not cut.
     lines = [line.strip(" │") for line in text.splitlines()]
-    for path in ("~", _LONG_PATH):
+    for path in _SHOWN:
         assert f"extra write path: {path}" in lines
+    assert "b" not in lines
     assert "does not cover calls with extra write paths" in text
 
 

@@ -44,6 +44,9 @@ class ApprovalWidget(Widget):
         background: $surface;
         border: solid $warning;
     }
+    ApprovalWidget.-extra-write-paths {
+        max-height: 100vh;
+    }
     ApprovalWidget .approval-title {
         height: 1;
         text-style: bold;
@@ -56,6 +59,11 @@ class ApprovalWidget(Widget):
     ApprovalWidget .approval-path {
         height: auto;
         margin: 0 0 0 4;
+    }
+    ApprovalWidget .approval-note {
+        height: auto;
+        color: $text-muted;
+        text-style: italic;
     }
     ApprovalWidget .approval-options {
         height: auto;
@@ -147,7 +155,7 @@ class ApprovalWidget(Widget):
             yield Static(
                 "Auto-approve for this session does not cover calls with "
                 "extra write paths.",
-                classes="approval-help",
+                classes="approval-note",
             )
 
         # Options as Static text (not buttons)
@@ -163,11 +171,10 @@ class ApprovalWidget(Widget):
         )
 
     def on_mount(self) -> None:
-        # Room for the path rows and the note, on top of the usual card.
-        rows = sum(len(shown_extra_write_paths(req)) for req in self._action_requests)
-        max_height = self.styles.max_height
-        if rows and max_height is not None:
-            self.styles.max_height = int(max_height.value) + rows + 1
+        # The paths are shown in full and may wrap: no cap on such a card, so
+        # the options stay on screen whatever the terminal's width.
+        if asks_a_person(self._action_requests):
+            self.add_class("-extra-write-paths")
         self._update_options()
         self.focus()
 
