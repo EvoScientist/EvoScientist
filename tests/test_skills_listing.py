@@ -104,7 +104,7 @@ async def _listing(agent, mode: str, config: dict | None = None) -> str:
 
 
 def _line(folder: Path) -> str:
-    return f"  -> Skill directory: `{folder.resolve().as_posix()}`"
+    return f"  -> Skill directory: `{folder.as_posix()}`"
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -211,6 +211,20 @@ async def test_main_agent_and_sync_subagent_list_folders_once(tiers):
     for text in (main, sub):
         assert text.count("- **demo**") == 1
         assert text.count(_line(demo)) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+async def test_linked_tier_lists_folders_by_its_configured_path(tiers, tmp_path):
+    """Stands in for a mapped network drive, which resolves to a server path."""
+    real = tmp_path / "real-global"
+    _skill(real, "demo")
+    tiers.global_ = tmp_path / "linked-global"
+    tiers.global_.symlink_to(real)
+
+    text = await _listing(_agent(_backend(tiers)), "sync")
+
+    assert _line(tiers.global_ / "demo") in text
+    assert real.as_posix() not in text
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
