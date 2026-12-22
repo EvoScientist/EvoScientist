@@ -9,7 +9,6 @@ from langgraph.graph.state import CompiledStateGraph
 
 from ...backends import build_autoskill_agent_backend
 from ...config import get_effective_config
-from ...middleware.skills_listing import SkillsListingMiddleware
 from ...paths import Workspace
 from ..autoskills.proposals import autoskill_proposals_dir
 from ..autoskills.tools import (
@@ -109,12 +108,6 @@ def build_autoskills_graph(
         memory_dir=memory_dir,
     )
     proposals_dir = autoskill_proposals_dir(agent_paths.memory_dir)
-    backend = build_autoskill_agent_backend(
-        memory_dir=agent_paths.memory_dir,
-        proposals_dir=proposals_dir,
-        skills_dir=workspace.skills_dir,
-        sandbox_timeout=cfg.sandbox_execute_timeout,
-    )
     return build_memory_agent_graph(
         name="evomemory-autoskills",
         system_prompt=_autoskills_system_prompt(),
@@ -125,10 +118,14 @@ def build_autoskills_graph(
         memory_dir=agent_paths.memory_dir,
         workspace_dir=agent_paths.workspace_dir,
         middleware=memory_agent_middleware(
-            SkillsListingMiddleware(backend=backend, sources=["/skills/"]),
             excluded_tools=_AUTOSKILLS_EXCLUDED_TOOLS,
             unattended_retry=True,
         ),
         skills=["/skills/"],
-        backend=backend,
+        backend=build_autoskill_agent_backend(
+            memory_dir=agent_paths.memory_dir,
+            proposals_dir=proposals_dir,
+            skills_dir=workspace.skills_dir,
+            sandbox_timeout=cfg.sandbox_execute_timeout,
+        ),
     )

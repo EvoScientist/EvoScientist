@@ -275,14 +275,13 @@ def test_sync_subagents_with_skills_get_the_listing(workspace):
     )
 
 
-def test_autoskills_gets_the_listing(workspace):
+def test_autoskills_keeps_the_stock_listing(workspace):
+    """AutoSkills reads installed skills through file tools only; a listing that
+    invites running their scripts would contradict its prompt."""
     from EvoScientist.memory.agents import autoskills
 
     with patch.object(autoskills, "build_memory_agent_graph") as build:
         autoskills.build_autoskills_graph(workspace=workspace)
 
-    kwargs = build.call_args.kwargs
-    listing = [
-        m for m in kwargs["middleware"] if isinstance(m, SkillsListingMiddleware)
-    ]
-    assert [m.sources for m in listing] == [kwargs["skills"]]
+    middleware = build.call_args.kwargs["middleware"]
+    assert not any(isinstance(m, SkillsListingMiddleware) for m in middleware)
