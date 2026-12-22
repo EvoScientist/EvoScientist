@@ -14,6 +14,7 @@ from textual.containers import Container  # type: ignore[import-untyped]
 from textual.message import Message  # type: ignore[import-untyped]
 from textual.widgets import Static  # type: ignore[import-untyped]
 
+from ...backends import asks_a_person, shown_extra_write_paths
 from ...stream.utils import approval_target
 from .answer_list import AnswerList
 
@@ -47,6 +48,10 @@ class ApprovalWidget(AnswerList):
     ApprovalWidget .approval-command {
         height: auto;
         margin: 0 0 0 2;
+    }
+    ApprovalWidget .approval-path {
+        height: auto;
+        margin: 0 0 0 4;
     }
     ApprovalWidget .approval-options {
         height: auto;
@@ -104,11 +109,20 @@ class ApprovalWidget(AnswerList):
 
         for i, req in enumerate(self._action_requests, 1):
             name = req.get("name", "")
-            target = approval_target(name, req.get("args"))
+            args = req.get("args")
+            target = approval_target(name, args)
             if count > 1:
                 target = f"{i}. {name}: {target}"
             yield Static(
                 Text(target or name, style="bold #f59e0b"), classes="approval-command"
+            )
+            for path in shown_extra_write_paths(args):
+                yield Static(Text(f"extra write path: {path}"), classes="approval-path")
+        if asks_a_person(self._action_requests):
+            yield Static(
+                "Auto-approve for this session does not cover calls with "
+                "extra write paths.",
+                classes="approval-help",
             )
 
         # Options as Static text (not buttons)

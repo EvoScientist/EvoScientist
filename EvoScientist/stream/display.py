@@ -1993,17 +1993,26 @@ def _prompt_hitl_approval(
 
     import questionary  # type: ignore[import-untyped]
 
+    from ..backends import asks_a_person, shown_extra_write_paths
     from ..cli.widgets.thread_selector import PICKER_STYLE as _PICKER_STYLE
 
     console.print()
     panel_text = Text()
     for i, req in enumerate(action_requests):
         name = req.get("name", "")
-        target = approval_target(name, req.get("args"))
+        args = req.get("args")
+        target = approval_target(name, args)
         desc = f"{name}: {target}" if target else name
         if panel_text.plain:
             panel_text.append("\n")
         panel_text.append(f"  {i + 1}. {desc}", style="yellow")
+        for path in shown_extra_write_paths(args):
+            panel_text.append(f"\n       extra write path: {path}", style="yellow")
+    if asks_a_person(action_requests):
+        panel_text.append(
+            '\n  "Approve all (session)" does not cover calls with extra write paths.',
+            style="dim",
+        )
 
     console.print(
         Panel(
