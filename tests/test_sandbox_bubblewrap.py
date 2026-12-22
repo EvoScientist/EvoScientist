@@ -341,6 +341,22 @@ def test_a_replaceable_link_to_a_protected_path_turns_the_sandbox_off(
         assert checked == ()
 
 
+@POSIX
+def test_a_linked_evoscientist_folder_in_an_extra_path_is_refused(tmp_path, home):
+    # A command could replace the link, and EvoScientist would read its own
+    # folder from there at the next start.
+    (tmp_path / "real-data").mkdir()
+    (home / ".evoscientist").symlink_to(tmp_path / "real-data")
+    evo = evo_folders(tmp_path)
+    evo["data_dir"] = home / ".evoscientist"
+    evo["memories_dir"] = home / ".evoscientist" / "memories"
+    ws = tmp_path / "ws"
+    scope = scope_of(evo, SessionFolders(ws, None, None), extra=[str(home)])
+
+    with pytest.raises(sandbox.SandboxRefused, match=r"\.evoscientist is a link"):
+        bw.Bubblewrap().wrap(["true"], scope, ws)
+
+
 # --------------------------------------------------------------------------- #
 # Availability
 # --------------------------------------------------------------------------- #
@@ -584,6 +600,69 @@ def test_writes_land_only_in_the_scope(
     else:
         assert result.exit_code != 0
         assert "Read-only file system" in result.output
+
+
+@pytest.mark.skipif(
+    shutil.which("git") is None or shutil.which("ssh-keygen") is None,
+    reason="needs git and ssh-keygen",
+)
+@pytest.mark.parametrize(
+    ("gitconfig", "named"),
+    [
+        ("a file", "~"),
+        ("a link into the home folder", "~"),
+        ("a file", "~/.ssh"),
+    ],
+)
+def test_programs_replace_protected_files_inside_an_extra_path(
+    monkeypatch, home, work, gitconfig, named
+):
+    from EvoScientist import paths
+
+    evo = {
+        "CONFIG_DIR": home / ".config" / "evoscientist",
+        "DATA_DIR": home / ".evoscientist",
+        "MEMORIES_DIR": home / ".evoscientist" / "memories",
+    }
+    for name, folder in evo.items():
+        folder.mkdir(parents=True)
+        monkeypatch.setattr(paths, name, folder)
+    if gitconfig == "a file":
+        (home / ".gitconfig").write_text("[user]\n\tname = t\n")
+    else:
+        (home / "dotfiles").mkdir()
+        (home / "dotfiles" / "gitconfig").write_text("[user]\n\tname = t\n")
+        (home / ".gitconfig").symlink_to(home / "dotfiles" / "gitconfig")
+    (home / ".ssh").mkdir()
+    known = home / ".ssh" / "known_hosts"
+    known.write_text("example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n")  # fmt: skip
+    box = sandbox.for_session(work, None, None, dangerous=False)
+    command = (
+        f'ssh-keygen -R example.com -f "{known}" > /dev/null 2>&1 && echo SSH; '
+        f'touch "{evo["CONFIG_DIR"]}/x" "{evo["DATA_DIR"]}/x" 2>&1; '
+    )
+    if named == "~":
+        command += "git config --global user.probe x && echo GIT"
+    launch = box.wrap(
+        agent_shell.prepare(command, None),
+        extra_write_paths=[os.path.expanduser(named)],
+    )
+    proc = subprocess.Popen(
+        launch.args, env=launch.env, cwd=work, pass_fds=launch.pass_fds,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )  # fmt: skip
+    launch.close_pass_fds()
+    launch.pid(proc)
+    out = proc.communicate(timeout=60)[0]
+    launch.cleanup()
+
+    assert "SSH" in out.split(), out
+    assert "example.com" not in known.read_text()
+    if named == "~":
+        assert "GIT" in out.split(), out
+        assert "probe = x" in (home / ".gitconfig").read_text()
+    # EvoScientist's folders stay read-only inside the extra path.
+    assert out.count("Read-only file system") == 2, out
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")

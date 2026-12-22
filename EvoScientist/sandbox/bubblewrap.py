@@ -149,9 +149,16 @@ def arguments(
         # refuse removing or renaming it (EBUSY).
         if writable.isdisjoint(entry.path.parents):
             args += _bind("--bind-try", entry)
-    args += _protect(scope.protected, mounts)
+    # One inside an extra path is writable for that command; a mount of its
+    # own would stay under the extra bind, and a program that replaces the
+    # file (`git config --global`, `ssh-keygen -R`) would fail with EBUSY.
+    extras = [e.path for e in scope.extra]
+    args += _protect(
+        [e for e in scope.protected if not _inside(e.path, extras)], mounts
+    )
     for entry in scope.reopened:
-        args += _bind("--bind-try", entry)
+        if not _inside(entry.path, extras):
+            args += _bind("--bind-try", entry)
     if scope.extra:
         for entry in scope.extra:
             args += _bind("--bind", entry)
@@ -246,9 +253,13 @@ def _replaceable_link(scope: WriteScope) -> str | None:
     """Why and how to fix it, when a link on the way to a not-writable path
     lies in a folder commands may write: bubblewrap cannot mount on a link,
     so a command could replace it and the path would lead to a file of its
-    own."""
+    own. A link named inside an extra path is writable for that command,
+    unless it leads to one of EvoScientist's folders."""
+    extras = [e.path for e in scope.extra]
     for entry in scope.protected:
         if entry.link is None:
+            continue
+        if entry.role not in EVO_ROLES and _inside(entry.link, extras):
             continue
         parts = entry.link.parts
         for i in range(2, len(parts) + 1):
