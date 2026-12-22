@@ -256,18 +256,23 @@ def _replaceable_link(scope: WriteScope) -> str | None:
     """Why and how to fix it, when a link on the way to a not-writable path
     lies in a folder commands may write: bubblewrap cannot mount on a link,
     so a command could replace it and the path would lead to a file of its
-    own. A link named inside an extra path is writable for that command,
-    unless it leads to one of EvoScientist's folders."""
+    own. A link in a folder an extra path grants is writable for that
+    command, unless it leads to one of EvoScientist's folders."""
     extras = [e.path for e in scope.extra]
     for entry in scope.protected:
         if entry.link is None:
             continue
-        if entry.role not in EVO_ROLES and _inside(entry.link, extras):
-            continue
         parts = entry.link.parts
         for i in range(2, len(parts) + 1):
             part = Path(*parts[:i])
-            if os.path.islink(part) and _writable(resolved(part.parent), scope):
+            if not os.path.islink(part):
+                continue
+            # Resolved, as the extra paths are: the home folder may be
+            # reached through a link too.
+            folder = resolved(part.parent)
+            if entry.role not in EVO_ROLES and _inside(folder, extras):
+                continue
+            if _writable(folder, scope):
                 return (
                     f"{part} is a link in a folder commands may write, so a "
                     f"command could replace it and change {entry.link}, which "

@@ -613,6 +613,7 @@ def test_writes_land_only_in_the_scope(
     [
         ("a file", "~"),
         ("a link into the home folder", "~"),
+        ("a link into a home folder reached through a link", "~"),
         ("a file", "~/.ssh"),
     ],
 )
@@ -635,6 +636,9 @@ def test_programs_replace_protected_files_inside_an_extra_path(
         (home / "dotfiles").mkdir()
         (home / "dotfiles" / "gitconfig").write_text("[user]\n\tname = t\n")
         (home / ".gitconfig").symlink_to(home / "dotfiles" / "gitconfig")
+    if "reached through a link" in gitconfig:
+        (home.parent / "home-link").symlink_to(home)
+        monkeypatch.setenv("HOME", str(home.parent / "home-link"))
     (home / ".ssh").mkdir()
     known = home / ".ssh" / "known_hosts"
     known.write_text("example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n")  # fmt: skip
