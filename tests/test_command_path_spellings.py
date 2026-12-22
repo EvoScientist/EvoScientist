@@ -824,21 +824,31 @@ def test_skill_script_runs_by_its_real_folder(tmp_path, monkeypatch, tier, spell
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
-def test_skill_folder_by_resolved_spelling_of_a_linked_tier_is_allowed(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("tier", ["global", "workspace"])
+def test_skill_folder_by_resolved_spelling_of_a_linked_tier(
+    tmp_path, monkeypatch, tier
 ):
+    """The global tier's link is the operator's; the workspace's is the agent's."""
     from EvoScientist import paths
     from EvoScientist.backends import prepare_sandbox_command
 
-    linked = tmp_path / "skills"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    linked = ws / "skills" if tier == "workspace" else tmp_path / "skills"
     linked.symlink_to("/usr/share")
-    monkeypatch.setattr(paths, "GLOBAL_SKILLS_DIR", linked)
+    if tier == "global":
+        monkeypatch.setattr(paths, "GLOBAL_SKILLS_DIR", linked)
     script = "/usr/share/demo/scripts/run.sh"
 
-    command, error = prepare_sandbox_command(f"sh {script}", tmp_path / "ws")
+    command, error = prepare_sandbox_command(
+        f"sh {script}", ws, skills_dir=ws / "skills"
+    )
 
-    assert error is None
-    assert command == f"sh {script}"
+    if tier == "global":
+        assert error is None
+        assert command == f"sh {script}"
+    else:
+        assert error is not None
 
 
 @pytest.mark.parametrize("uses_bash", [False, True])
