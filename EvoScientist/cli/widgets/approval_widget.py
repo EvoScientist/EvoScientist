@@ -141,7 +141,7 @@ class ApprovalWidget(Widget):
             else:
                 label = f"[bold]{name}[/bold]"
             yield Static(label, classes="approval-command")
-            for path in shown_extra_write_paths(args):
+            for path in shown_extra_write_paths(req):
                 yield Static(Text(f"extra write path: {path}"), classes="approval-path")
         if asks_a_person(self._action_requests):
             yield Static(
@@ -164,10 +164,7 @@ class ApprovalWidget(Widget):
 
     def on_mount(self) -> None:
         # Room for the path rows and the note, on top of the usual card.
-        rows = sum(
-            len(shown_extra_write_paths(req.get("args")))
-            for req in self._action_requests
-        )
+        rows = sum(len(shown_extra_write_paths(req)) for req in self._action_requests)
         max_height = self.styles.max_height
         if rows and max_height is not None:
             self.styles.max_height = int(max_height.value) + rows + 1

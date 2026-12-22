@@ -1730,7 +1730,7 @@ def _prompt_hitl_approval(
             panel_text.append("\n")
         panel_text.append(f"  {i + 1}. {desc}", style="yellow")
         # In full, unlike the command: each is a path the person grants.
-        for path in shown_extra_write_paths(args):
+        for path in shown_extra_write_paths(req):
             panel_text.append(f"\n       extra write path: {path}", style="yellow")
     if asks_a_person(action_requests):
         panel_text.append(

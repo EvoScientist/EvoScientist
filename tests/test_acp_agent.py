@@ -316,12 +316,20 @@ async def test_permission_offers_a_session_grant_except_for_always_ask_tools(
         assert editor.asked[0].tool_call.title.endswith("(also writes /x, ~/y)")
 
 
-@pytest.mark.parametrize("answer", ["the grant", "auto mode"])
+@pytest.mark.parametrize(
+    ("answer", "tool", "asked"),
+    [
+        ("the grant", "execute", True),
+        ("auto mode", "execute", True),
+        # The key on another tool is not the field: Auto mode answers as today.
+        ("auto mode", "delete", False),
+    ],
+)
 async def test_no_automatic_answer_approves_extra_write_paths(
-    monkeypatch, tmp_path, config, answer
+    monkeypatch, tmp_path, config, answer, tool, asked
 ):
     field = {"command": "echo 2", "extra_write_paths": ["/x"]}
-    script = [[_approval(n=1), DONE], [DONE], [_approval("execute", field, n=2), DONE]]
+    script = [[_approval(n=1), DONE], [DONE], [_approval(tool, field, n=2), DONE]]
     gateway = FakeGraphGateway(stream=scripted_stream([*script, [DONE]]))
     first = "allow-session" if answer == "the grant" else "allow"
     editor = FakeEditor(first, "allow")
@@ -334,7 +342,8 @@ async def test_no_automatic_answer_approves_extra_write_paths(
         )
     await agent.prompt(session_id=sid, prompt=_text("second"))
 
-    assert [a.tool_call.tool_call_id for a in editor.asked] == ["call-1", "call-2"]
+    expected = ["call-1", "call-2"] if asked else ["call-1"]
+    assert [a.tool_call.tool_call_id for a in editor.asked] == expected
 
 
 async def test_mode_switch_clears_grants_and_auto_mode_skips_approval(

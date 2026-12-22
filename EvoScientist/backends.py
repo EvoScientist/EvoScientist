@@ -384,12 +384,26 @@ def carries_extra_write_paths(args: Any) -> bool:
     )
 
 
-def shown_extra_write_paths(args: Any) -> list[str]:
-    """A call's ``extra_write_paths`` as an approval card shows them: in
-    full and as named, one per line; a malformed value as it came."""
-    if not carries_extra_write_paths(args):
+# The tools the field belongs to (``run_in_background`` refuses it).
+EXTRA_WRITE_PATHS_TOOLS = ("execute", "run_in_background")
+
+
+def is_extra_write_paths_call(request: Any) -> bool:
+    """Whether an action request (``{"name", "args"}``) is a call with
+    ``extra_write_paths``; the key on another tool is not the field."""
+    return (
+        isinstance(request, dict)
+        and request.get("name") in EXTRA_WRITE_PATHS_TOOLS
+        and carries_extra_write_paths(request.get("args"))
+    )
+
+
+def shown_extra_write_paths(request: Any) -> list[str]:
+    """An action request's ``extra_write_paths`` as an approval card shows
+    them: in full, one per line; a malformed value as it came."""
+    if not is_extra_write_paths_call(request):
         return []
-    value = args[EXTRA_WRITE_PATHS]
+    value = request["args"][EXTRA_WRITE_PATHS]
     if isinstance(value, list):
         return [str(path) for path in value]
     return [str(value)]
@@ -397,11 +411,10 @@ def shown_extra_write_paths(args: Any) -> list[str]:
 
 def asks_a_person(action_requests: Any) -> bool:
     """Whether an approval card holds a call that only a person may answer:
-    one that carries ``extra_write_paths``. No session grant, allow list or
+    one with ``extra_write_paths``. No session grant, allow list or
     ``auto_approve`` answers such a card."""
     return isinstance(action_requests, list) and any(
-        isinstance(req, dict) and carries_extra_write_paths(req.get("args"))
-        for req in action_requests
+        is_extra_write_paths_call(req) for req in action_requests
     )
 
 

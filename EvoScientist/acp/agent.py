@@ -1180,7 +1180,7 @@ class EvoScientistAgent:
     ) -> list[dict[str, Any]] | None:
         """One decision per action of an approval; ``None`` when the user
         allowed none of the calls they were asked about."""
-        from ..backends import carries_extra_write_paths
+        from ..backends import is_extra_write_paths_call
         from ..channels.interaction import config_policy_snapshot
 
         decisions: list[dict[str, Any]] = []
@@ -1196,7 +1196,7 @@ class EvoScientistAgent:
                 decision = decided[0]
             elif (
                 session.mode == MODE_AUTO or name in session.grants
-            ) and not carries_extra_write_paths(request.get("args")):
+            ) and not is_extra_write_paths_call(request):
                 # Only a person approves extra_write_paths.
                 decision = {"type": "approve"}
             else:
@@ -1244,7 +1244,7 @@ class EvoScientistAgent:
         assert self._conn is not None
         name = str(request.get("name") or "")
         args = request.get("args") if isinstance(request.get("args"), Mapping) else {}
-        extra = shown_extra_write_paths(dict(args))
+        extra = shown_extra_write_paths({"name": name, "args": dict(args)})
         title = tool_title(name, args)
         if extra:
             # Also on a sub-agent's call folded onto its task's card.
