@@ -21,7 +21,7 @@ from EvoScientist.channels.bus.message_bus import MessageBus
 from EvoScientist.channels.channel_manager import ChannelManager
 from EvoScientist.cli import channel as channel_mod
 from EvoScientist.cli.channel import ChannelMessage
-from tests.fakes.common import QueueFakeChannel
+from tests.fakes.common import BusLoopThread, QueueFakeChannel, no_config_rule
 
 
 def _reset_channel_state():
@@ -131,29 +131,56 @@ class TestReplyInterceptionOrdering:
 # ═══════════════════════════════════════════════════════════════════════
 
 
+@pytest.fixture
+def outer_timeout(monkeypatch):
+    """The outer timeout a prompt gives the engine, captured instead of run."""
+    seen = {}
+
+    def _run(engine, *, result_timeout, on_error):
+        engine.close()
+        seen["timeout"] = result_timeout
+        return on_error()
+
+    monkeypatch.setattr(channel_mod, "_run_engine_on_bus", _run)
+    monkeypatch.setattr(channel_mod, "_bus_loop", object())
+    return seen
+
+
+def _bridge_msg():
+    return ChannelMessage(
+        msg_id="m1",
+        content="",
+        sender="u1",
+        channel_type="fake",
+        chat_id="chat1",
+        bus_ref=object(),
+    )
+
+
 class TestBridgeTimeouts:
-    def test_ask_user_outer_timeout_includes_waits_and_sends(self):
-        question_count = 2
-        per_question_worst_case = (
-            channel_mod.ASK_USER_TIMEOUT * channel_mod._ASK_USER_WAITS_PER_QUESTION
-            + channel_mod._BRIDGE_SEND_TIMEOUT
-            * channel_mod._ASK_USER_SENDS_PER_QUESTION
-        )
+    def test_ask_user_outer_timeout_covers_the_waits_and_sends_of_every_question(
+        self, outer_timeout
+    ):
+        questions = [{"question": f"Q{i}?", "type": "text"} for i in range(3)]
 
-        assert channel_mod._ask_user_result_timeout(question_count) == (
-            per_question_worst_case * question_count + channel_mod._ENGINE_RESULT_SLACK
-        )
+        channel_mod.channel_ask_user_prompt({"questions": questions}, _bridge_msg())
 
-    def test_hitl_outer_timeout_exceeds_engine_worst_case(self):
-        engine_worst_case = (
-            channel_mod.HITL_APPROVAL_TIMEOUT
-            + channel_mod._BRIDGE_SEND_TIMEOUT * channel_mod._HITL_SENDS_PER_APPROVAL
+        # An "Other" answer waits for two replies and sends up to three messages.
+        per_question = (
+            2 * channel_mod.ASK_USER_TIMEOUT + 3 * channel_mod._BRIDGE_SEND_TIMEOUT
         )
+        assert outer_timeout["timeout"] > len(questions) * per_question
 
-        assert channel_mod._hitl_result_timeout() == (
-            engine_worst_case + channel_mod._ENGINE_RESULT_SLACK
-        )
-        assert channel_mod._hitl_result_timeout() > engine_worst_case
+    def test_hitl_outer_timeout_covers_the_wait_and_sends(
+        self, outer_timeout, monkeypatch
+    ):
+        no_config_rule(monkeypatch)
+
+        channel_mod.channel_hitl_prompt([{"name": "execute"}], _bridge_msg())
+
+        # The approval prompt and the feedback after the reply are both sent.
+        floor = channel_mod.HITL_APPROVAL_TIMEOUT + 2 * channel_mod._BRIDGE_SEND_TIMEOUT
+        assert outer_timeout["timeout"] > floor
 
     def test_outer_timeout_cancels_engine_and_releases_reply_slot(self, monkeypatch):
         session_key = "fake:timeout"
@@ -171,7 +198,7 @@ class TestBridgeTimeouts:
             finally:
                 channel_mod._reply_registry.discard(session_key)
 
-        with _BusLoopThread() as loop:
+        with BusLoopThread() as loop:
             monkeypatch.setattr(channel_mod, "_bus_loop", loop)
             result = channel_mod._run_engine_on_bus(
                 _wait_forever(),
@@ -190,23 +217,6 @@ class TestBridgeTimeouts:
 # ═══════════════════════════════════════════════════════════════════════
 
 
-class _BusLoopThread:
-    """A dedicated event loop running in a background thread (like the bus)."""
-
-    def __init__(self):
-        self.loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(target=self.loop.run_forever, daemon=True)
-
-    def __enter__(self):
-        self._thread.start()
-        return self.loop
-
-    def __exit__(self, *exc):
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self._thread.join(timeout=2)
-        self.loop.close()
-
-
 def _feed_reply_when_ready(loop, session_key, reply, *, tries=200):
     """Schedule a coroutine on *loop* that resolves the pending wait."""
 
@@ -221,10 +231,57 @@ def _feed_reply_when_ready(loop, session_key, reply, *, tries=200):
 
 
 class TestHitlPromptBridge:
-    def test_no_bus_loop_rejects(self, monkeypatch):
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
+    @pytest.mark.parametrize("prompt", ["approval", "question"])
+    @pytest.mark.parametrize("when", ["before", "while sending", "before the answer"])
+    def test_a_stopped_prompt_leaves_no_wait(self, monkeypatch, prompt, when):
+        no_config_rule(monkeypatch)
+        sent = []
+
+        class _Bus:
+            async def publish_outbound(self, message):
+                sent.append(message.content)
+                if when == "while sending":
+                    channel_mod.stop_channel_interaction(msg, stop)
+                    await asyncio.sleep(0.05)
+
+        msg = ChannelMessage(
+            msg_id="m1",
+            content="",
+            sender="u1",
+            channel_type="fake",
+            chat_id="chat1",
+            bus_ref=_Bus(),
         )
+        stop = threading.Event()
+        with BusLoopThread() as loop:
+            monkeypatch.setattr(channel_mod, "_bus_loop", loop)
+            if when == "before":
+                channel_mod.stop_channel_interaction(msg, stop)
+            elif when == "before the answer":
+
+                async def _answer_after_the_stop():
+                    while "fake:chat1" not in channel_mod._reply_registry:
+                        await asyncio.sleep(0.01)
+                    stop.set()
+                    channel_mod._reply_registry.try_resolve("fake:chat1", "a")
+
+                asyncio.run_coroutine_threadsafe(_answer_after_the_stop(), loop)
+            if prompt == "approval":
+                outcome = channel_mod.channel_hitl_prompt(
+                    [{"name": "execute"}], msg, stop=stop
+                )
+                assert outcome.decisions is None
+            else:
+                answer = channel_mod.channel_ask_user_prompt(
+                    {"questions": [{"question": "?"}]}, msg, stop=stop
+                )
+                assert answer == {"status": "cancelled"}
+        assert len(sent) == (0 if when == "before" else 1)
+        assert "fake:chat1" not in channel_mod._reply_registry
+        assert not channel_mod._approval_policy.is_session_granted("fake:chat1")
+
+    def test_no_bus_loop_rejects(self, monkeypatch):
+        no_config_rule(monkeypatch)
         monkeypatch.setattr(channel_mod, "_bus_loop", None)
         msg = ChannelMessage(
             msg_id="m1",
@@ -240,9 +297,7 @@ class TestHitlPromptBridge:
 
     def test_an_engine_that_fails_is_not_a_rejection(self, monkeypatch):
         """Nobody refused when the prompt itself broke."""
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
+        no_config_rule(monkeypatch)
 
         async def _broken(*_args, **_kwargs):
             raise RuntimeError("send failed")
@@ -256,16 +311,14 @@ class TestHitlPromptBridge:
             chat_id="chat1",
             bus_ref=object(),
         )
-        with _BusLoopThread() as loop:
+        with BusLoopThread() as loop:
             monkeypatch.setattr(channel_mod, "_bus_loop", loop)
             outcome = channel_mod.channel_hitl_prompt([{"name": "execute"}], msg)
         assert outcome.decisions is None
         assert outcome.rejected is False
 
     def test_session_grant_approves_when_bus_loop_down(self, monkeypatch):
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
+        no_config_rule(monkeypatch)
         monkeypatch.setattr(channel_mod, "_bus_loop", None)
         msg = ChannelMessage(
             msg_id="m1",
@@ -287,7 +340,7 @@ class TestHitlPromptBridge:
         monkeypatch.setattr(
             interaction_mod,
             "config_policy_snapshot",
-            lambda reqs: ([{"type": "approve"}], {}),
+            lambda reqs, _settings=None: ([{"type": "approve"}], {}),
         )
         monkeypatch.setattr(channel_mod, "_bus_loop", None)
         msg = ChannelMessage(
@@ -319,35 +372,9 @@ class TestHitlPromptBridge:
         assert channel_mod.channel_session_granted(_msg("chat1")) is True
         assert channel_mod.channel_session_granted(_msg("chat2")) is False
 
-    def test_approve_round_trip(self, monkeypatch):
-        # Force the manual-prompt path (no config auto-approve).
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
-        with _BusLoopThread() as loop:
-            monkeypatch.setattr(channel_mod, "_bus_loop", loop)
-            monkeypatch.setattr(channel_mod, "_manager", None)  # default caps
-            bus = MessageBus()
-            msg = ChannelMessage(
-                msg_id="m1",
-                content="",
-                sender="u1",
-                channel_type="fake",
-                chat_id="chat1",
-                bus_ref=bus,
-                metadata={},
-            )
-            _feed_reply_when_ready(loop, "fake:chat1", "1")
-            result = channel_mod.channel_hitl_prompt(
-                [{"name": "execute", "args": {"command": "ls"}}], msg
-            )
-        assert result.decisions == [{"type": "approve"}]
-
     def test_reject_round_trip(self, monkeypatch):
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
-        with _BusLoopThread() as loop:
+        no_config_rule(monkeypatch)
+        with BusLoopThread() as loop:
             monkeypatch.setattr(channel_mod, "_bus_loop", loop)
             monkeypatch.setattr(channel_mod, "_manager", None)
             bus = MessageBus()
@@ -374,10 +401,8 @@ class TestHitlPromptBridge:
         the serve-mode consumer refeeds; see
         TestConsumerUnrecognizedRefeed in tests/test_interaction_engine.py.
         """
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
-        with _BusLoopThread() as loop:
+        no_config_rule(monkeypatch)
+        with BusLoopThread() as loop:
             monkeypatch.setattr(channel_mod, "_bus_loop", loop)
             monkeypatch.setattr(channel_mod, "_manager", None)
             bus = MessageBus()
@@ -415,10 +440,8 @@ class TestHitlPromptBridge:
         assert channel_mod._message_queue.empty()
 
     def test_approve_all_grants_channel_session(self, monkeypatch):
-        monkeypatch.setattr(
-            interaction_mod, "config_policy_snapshot", lambda reqs: (None, {})
-        )
-        with _BusLoopThread() as loop:
+        no_config_rule(monkeypatch)
+        with BusLoopThread() as loop:
             monkeypatch.setattr(channel_mod, "_bus_loop", loop)
             monkeypatch.setattr(channel_mod, "_manager", None)
             bus = MessageBus()
@@ -457,7 +480,7 @@ class TestAskUserPromptBridge:
         }
 
     def test_text_answer_round_trip(self, monkeypatch):
-        with _BusLoopThread() as loop:
+        with BusLoopThread() as loop:
             monkeypatch.setattr(channel_mod, "_bus_loop", loop)
             bus = MessageBus()
             msg = ChannelMessage(

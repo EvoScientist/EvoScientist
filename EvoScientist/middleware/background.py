@@ -33,7 +33,7 @@ from langchain_core.messages import ToolMessage
 from langchain_core.tools import tool
 from langgraph.types import Command
 
-from .. import agent_shell, background, paths
+from .. import agent_shell, background, paths, sandbox
 from ..backends import is_hitl_suppressed, prepare_sandbox_command
 
 
@@ -41,9 +41,23 @@ def _bg_processes_reducer(
     existing: "dict[str, BgProcessRecord] | None",
     update: "dict[str, BgProcessRecord]",
 ) -> "dict[str, BgProcessRecord]":
-    """Merge process-record updates into the existing registry (last write per key)."""
+    """Merge per process, keeping a recorded exit over an older snapshot."""
     merged = dict(existing or {})
-    merged.update(update)
+    for process_id, record in update.items():
+        current = merged.get(process_id, {})
+        if record.get("returncode") is None and (
+            # A tool may have stored the exit after the notification consumer
+            # read state. Its returncode must survive that stale input.
+            current.get("returncode") is not None
+            # A notice mark has no returncode, and an ``untracked`` mark built
+            # from an older snapshot must not undo it.
+            or (
+                current.get("status") in background.EXIT_STATUSES
+                and record.get("status") not in background.EXIT_STATUSES
+            )
+        ):
+            continue
+        merged[process_id] = record
     return merged
 
 
@@ -55,7 +69,8 @@ class BgProcessRecord(TypedDict, total=False):
     command: str
     pid: int
     # "running" | terminal (success/error/interrupted) | "untracked" (written by
-    # the client reader when no registry it can ask has the process)
+    # the client reader when no registry it can ask has the process). A notice
+    # turn can set a terminal status without a returncode.
     status: str
     returncode: int | None
     started_at: str
@@ -130,6 +145,10 @@ def _make_run_in_background(
     there and the backend is the only gate. A plain attended run relies on the
     interrupt + client policy instead.
     """
+    # The same object the session's execute backend uses.
+    session_sandbox = sandbox.for_session(
+        work_dir, skills_dir, media_dir, dangerous=dangerous
+    )
 
     @tool(parse_docstring=True)
     def run_in_background(
@@ -163,8 +182,10 @@ def _make_run_in_background(
             return error
         tid = _origin_thread_id(runtime)
         try:
-            process_id = background.launch(command, cwd, name, origin_thread_id=tid)
-        except agent_shell.BashMissingError as exc:
+            process_id = background.launch(
+                command, cwd, name, origin_thread_id=tid, sandbox=session_sandbox
+            )
+        except (agent_shell.BashMissingError, sandbox.SandboxRefused) as exc:
             return str(exc)
         label = f" (name={name!r})" if name else ""
         # In dangerous mode `/` is the real root, so advertise the real log path;

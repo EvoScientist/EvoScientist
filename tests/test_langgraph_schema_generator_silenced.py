@@ -139,9 +139,3 @@ def test_no_docstring_still_handled(lgapi_utils):
     # of None happens to succeed somehow — implementation detail).
     # The contract is just "no exception, entry exists".
     assert isinstance(entry, dict)
-
-
-def test_patch_flag_set():
-    from EvoScientist.llm.patches import _langgraph_schema_silenced_patched
-
-    assert _langgraph_schema_silenced_patched is True

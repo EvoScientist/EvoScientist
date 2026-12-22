@@ -237,6 +237,7 @@ EvoSci -p "Analyze results.csv"               # single-shot mode (or --prompt-fi
 EvoSci --workdir /path/to/project             # open in a specific project folder
 EvoSci -m run                                 # isolated per-session workspace
 EvoSci serve                                  # headless mode for messaging channels
+EvoSci acp                                    # agent for editors such as Zed (docs/guides/acp.md)
 EvoSci deploy                                 # standalone LangGraph server (add --json for programmatic apps)
 EvoSci -p "query" --output-format stream-json # JSONL event stream on stdout (docs/guides/stream-json.md)
 EvoSci -p "query" --rubric @criteria.md       # auto-grade work against a checklist (docs/guides/rubric.md)
@@ -320,6 +321,7 @@ Browse the full documentation index in **[docs/README.md](docs/README.md)**:
 - **[Subscription Sign-In](docs/recipes/subscription-oauth.md)** — Claude Pro/Max (`ccproxy`) and ChatGPT Plus/Pro without API keys
 - **[Goals (`/goal`)](docs/guides/goal.md)** & **[Rubrics (`--rubric` / `/rubric`)](docs/guides/rubric.md)** — Self-checking acceptance criteria
 - **[Model Retries](docs/guides/model-retry.md)** — Transient failure budgets and fallback chains
+- **[Editors (ACP)](docs/guides/acp.md)** — EvoScientist inside Zed and other editors that embed agents
 - **[`stream-json` Protocol](docs/guides/stream-json.md)** — Headless JSONL integration for SDKs and scripts
 - **[24/7 macOS Deployment](docs/recipes/deployment-macos-24h.md)** & **[Literature Survey Example](docs/examples/survey-literature/README.md)**
 - **[Security Policy](SECURITY.md)** — Trust model and vulnerability reporting
@@ -354,8 +356,8 @@ Built on [**LangChain**](https://github.com/langchain-ai/langchain), [**DeepAgen
         </a>
       </td>
       <td align="center">
-        <a href="https://youganglyu.github.io/">
-          <img src="https://youganglyu.github.io/images/profile.png" width="100" height="100" style="object-fit: cover; border-radius: 20%;" alt="Yougang Lyu"/>
+        <a href="https://www.linkedin.com/in/yougang-lyu-05693732a/">
+          <img src="https://avatars.githubusercontent.com/u/82445958?s=400&u=9ef94d5fbb7dceaffe2e22bbc591ddbbecf85cc6&v=4" width="100" height="100" style="object-fit: cover; border-radius: 20%;" alt="Yougang Lyu"/>
           <br />
           <sub><b>Yougang Lyu</b></sub>
         </a>
@@ -369,7 +371,7 @@ Built on [**LangChain**](https://github.com/langchain-ai/langchain), [**DeepAgen
       </td>
       <td align="center">
         <a href="https://www.linkedin.com/in/qianru-meng-410311100/">
-          <img src="https://media.licdn.com/dms/image/v2/D5603AQG1mEbWDSoUbw/profile-displayphoto-shrink_400_400/B56ZsFaQWsHIAo-/0/1765322328104?e=1791417600&v=beta&t=SaQs5BM3h0WtCorTO1JXcR8xHb4GQCXrbBG1Unj__wg" width="100" height="100" style="object-fit: cover; border-radius: 20%;" alt="Qianru Meng"/>
+          <img src="https://media.licdn.com/dms/image/v2/D5603AQG1mEbWDSoUbw/profile-displayphoto-shrink_800_800/B56ZsFaQWsHIAk-/0/1765322328094?e=1798070400&v=beta&t=DQiPsb7l9z2MjpVGBZnRML37a-cjJ1wdahS7whaw4rw" width="100" height="100" style="object-fit: cover; border-radius: 20%;" alt="Qianru Meng"/>
           <br />
           <sub><b>Qianru Meng</b></sub>
         </a>

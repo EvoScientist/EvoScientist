@@ -741,6 +741,7 @@ class WeixinPersonalChannel(Channel):
     name = "wechat"
     capabilities = WECHAT_CAPS
     _ready_attrs = ("_send_session", "_token")
+    _dm_policy_setting = "wechat_personal_dm_policy"
     _typing_interval: float = 5.0
     _rate_limit_patterns = ("rate", "limit", "freq")
     _rate_limit_delay = 2.0

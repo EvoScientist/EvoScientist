@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import threading
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
@@ -16,6 +17,36 @@ DEFAULT_LANGGRAPH_DEV_PORT = 6174
 # through ``_probe_host``, so both this and "0.0.0.0" yield the same client URL.
 DEFAULT_LANGGRAPH_DEV_HOST = "127.0.0.1"
 LANGGRAPH_DEV_AUTH_HEADERS = {"x-auth-scheme": "langsmith"}
+
+
+def _retrieve_future_exception(future: asyncio.Future[Any]) -> None:
+    if not future.cancelled():
+        future.exception()
+
+
+def _patch_langgraph_sdk_sse_ready_future() -> None:
+    """Retrieve SSE ``ready`` errors that ``AsyncThreadStream.events`` gives no way to
+    await, so asyncio does not report them on GC. Drop once the SDK retrieves them."""
+    try:
+        from langgraph_sdk.stream.transport import ProtocolSseTransport
+
+        original = ProtocolSseTransport.open_event_stream
+    except (ImportError, AttributeError):
+        # Only quiets a warning: an SDK that moved this must still give a client.
+        return
+    if getattr(original, "_evoscientist_retrieves_ready", False):
+        return
+
+    @functools.wraps(original)
+    def open_event_stream(self: Any, *args: Any, **kwargs: Any) -> Any:
+        handle = original(self, *args, **kwargs)
+        ready = getattr(handle, "ready", None)
+        if isinstance(ready, asyncio.Future):
+            ready.add_done_callback(_retrieve_future_exception)
+        return handle
+
+    open_event_stream._evoscientist_retrieves_ready = True  # type: ignore[attr-defined]
+    ProtocolSseTransport.open_event_stream = open_event_stream
 
 
 def langgraph_dev_url(
@@ -155,6 +186,8 @@ def get_langgraph_async_client(
     """
     from langgraph_sdk import get_client
     from langgraph_sdk.client import LangGraphClient
+
+    _patch_langgraph_sdk_sse_ready_future()
 
     # ``get_client`` resolves the base URL, the headers (with the API key it
     # reads from the environment) and the timeout, but takes no transport:

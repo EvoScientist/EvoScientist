@@ -25,7 +25,7 @@ EvoScientist
      "EvoScientist[oauth]==$V"
    which ccproxy
    ```
-   *(`--with-executables-from` puts `ccproxy` on your `PATH`. The reinstall drops packages EvoScientist added for MCP servers or channels—re-add them afterwards, or use `EvoSci onboard` instead. Source checkout: `uv sync --extra oauth`.)*
+   *(`--with-executables-from` puts `ccproxy` on your `PATH`. The reinstall drops packages EvoScientist added for channels—re-add them afterwards, or use `EvoSci onboard` instead. For MCP servers from the marketplace, see [MCP servers across updates](../guides/install.md#mcp-servers-across-updates). Source checkout: `uv sync --extra oauth`.)*
 
 2. **Authenticate once per machine:**
    ```bash
@@ -110,7 +110,7 @@ EVOSCIENTIST_OPENAI_AUTH_MODE=oauth \
 | OpenAI connection error to `127.0.0.1` after upgrade | Run `EvoSci server stop` so a fresh server starts without legacy ccproxy routing. |
 | `ccproxy is required ... not found` | Install the extra (Part 1, step 1). |
 | `Run: ccproxy auth login claude_api` | Authenticate Claude OAuth once via that command. |
-| `ccproxy: command not found` (e.g. after `EvoSci update`) | `EvoSci update` doesn't keep `ccproxy` on your `PATH`, but it is still installed next to `EvoSci`: run `E=$(command -v EvoSci); "$(dirname "$(readlink "$E" \|\| echo "$E")")/ccproxy" auth login claude_api`, or re-run the sign-in from `EvoSci onboard`. |
+| `ccproxy: command not found` | `EvoSci onboard` installs `ccproxy` without putting it on your `PATH`, and an `EvoSci update` from an older release removes it from there. To put it back, run the manual install command in Part 1, step 1 with every extra you already use (for example `"EvoScientist[telegram,stt,oauth]==$V"`): the reinstall keeps only the extras it names. To sign in without it, call the copy next to `EvoSci`: `E=$(command -v EvoSci); "$(dirname "$(readlink "$E" \|\| echo "$E")")/ccproxy" auth login claude_api`, or re-run the sign-in from `EvoSci onboard`. |
 | `ccproxy_port 8000 is in use` | Free port `8000` or pick another via `EvoSci config set ccproxy_port <port>`. |
 | `ccproxy` config changes ignored | Run `EvoSci server stop`, restart, and check for a shadowing `.ccproxy.toml` / `ccproxy.toml`. |
 

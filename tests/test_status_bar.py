@@ -227,21 +227,6 @@ def test_status_style_name_thresholds():
     assert status_style_name(95) == "critical"
 
 
-def test_build_status_text_uses_rich_styles():
-    snapshot = SessionStatusSnapshot(
-        model_full="openai/gpt-5.4",
-        model_short="gpt-5.4",
-        context_tokens=10_000,
-        context_window=100_000,
-        context_percent=10,
-    )
-
-    text = build_status_text(snapshot, datetime.now(), 100)
-
-    assert str(text)
-    assert text.spans
-
-
 async def test_build_session_status_snapshot_uses_fallback_window(monkeypatch):
     class _FakeModel:
         model_name: ClassVar[str] = "provider/demo-model"
@@ -362,11 +347,8 @@ class TestRubricBadge:
         assert not any("rubric" in text for _style, text in narrow)
 
     def test_rich_text_carries_the_badge(self):
-        from datetime import datetime
-
-        from EvoScientist.cli.status_bar import build_status_text
-
         text = build_status_text(
             status_snapshot(), datetime.now(), 120, rubric_badge="next"
         )
         assert "rubric: next" in text.plain
+        assert text.spans

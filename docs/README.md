@@ -19,6 +19,7 @@ New to EvoScientist? Read in this order:
 | [Working Toward a Goal](guides/goal.md) | `/goal` in the TUI & CLI: draft acceptance criteria, review them, and grade every turn until met |
 | [Grading With a Rubric](guides/rubric.md) | Explicit checklists via `--rubric` (single-shot) or `/rubric` (interactive), exit codes, and deferral |
 | [Transient Model Retries](guides/model-retry.md) | Retry budgets (`model_retry_wait_seconds`, `auto_mode_retry_wait_seconds`), fallback chains, and backoff |
+| [Editors (ACP)](guides/acp.md) | `EvoSci acp` in Zed and other editors that embed agents: setup, modes, approvals, past sessions, and current limits |
 | [`stream-json` Protocol](guides/stream-json.md) | JSONL event schema (`--output-format stream-json`) for driving EvoScientist headlessly from scripts/SDKs |
 
 ## Recipes & Examples

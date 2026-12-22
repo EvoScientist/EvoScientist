@@ -60,6 +60,8 @@ class TestThreadsCommand:
         ui.mount_renderable.assert_called_once()
         table = ui.mount_renderable.call_args.args[0]
         assert isinstance(table, Table)
+        model = next(col for col in table.columns if col.header == "Model")
+        assert list(model.cells) == ["claude", ""]
         # Footer hint (ported from the pre-migration inline /threads handler)
         footer = ui.append_system.call_args.args[0]
         assert "/resume" in footer
@@ -84,29 +86,9 @@ class TestThreadsCommand:
         ctx.graph_gateway = FakeGraphGateway(thread_store=store)
         await ThreadsCommand().execute(ctx, [])
         ui.append_system.assert_not_called()
-
-    async def test_channel_mode_drops_model_column(self):
-        """Non-interactive (channel) UIs get a narrower table."""
-        from EvoScientist.commands.implementation.session import ThreadsCommand
-
-        ctx, ui = _ctx(supports_interactive=False)
-        threads = [
-            {
-                "thread_id": "t",
-                "preview": "p",
-                "message_count": 1,
-                "model": "m",
-                "updated_at": None,
-            }
-        ]
-        store = FakeThreadStore(threads=threads)
-        ctx.graph_gateway = FakeGraphGateway(thread_store=store)
-        await ThreadsCommand().execute(ctx, [])
-        # Channel mode: no Model column. 5 columns: ID, Preview, Msgs, Workspace,
-        # Last Used.
+        # Channel UIs get a narrower table without the Model column.
         table = ui.mount_renderable.call_args.args[0]
-        column_headers = [col.header for col in table.columns]
-        assert "Model" not in column_headers
+        assert "Model" not in [col.header for col in table.columns]
 
     @staticmethod
     def _workspace_cells(ui) -> list[str]:

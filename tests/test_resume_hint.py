@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 
+import pytest
 from rich.console import Console
 
 from EvoScientist.cli.resume_hint import print_resume_hint
@@ -23,13 +24,8 @@ def test_prints_goodbye_and_hint_for_thread_id():
     assert "EvoSci --resume 365cf731" in output
 
 
-def test_none_thread_id_prints_only_goodbye():
-    output = _capture(None)
-    assert "Goodbye!" in output
-    assert "Resume" not in output
-
-
-def test_empty_thread_id_prints_only_goodbye():
-    output = _capture("")
+@pytest.mark.parametrize("thread_id", [None, ""])
+def test_none_thread_id_prints_only_goodbye(thread_id):
+    output = _capture(thread_id)
     assert "Goodbye!" in output
     assert "Resume" not in output

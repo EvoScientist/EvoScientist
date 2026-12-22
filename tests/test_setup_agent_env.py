@@ -54,6 +54,7 @@ def test_private_node_goes_last_when_the_user_has_a_usable_node(setup):
     overrides = agent_env.agent_shell_overrides()
     assert overrides["PATH"].split(os.pathsep) == [setup["user"], setup["private"]]
     assert os.environ["PATH"] == before
+    assert "NODE_USE_SYSTEM_CA" not in overrides
 
 
 def test_private_node_goes_last_after_ensure_node_dropped_its_record(setup):
@@ -125,10 +126,6 @@ def test_the_users_system_ca_choice_is_kept(setup, monkeypatch):
     setup["state"]["usable"] = False
     monkeypatch.setenv("NODE_USE_SYSTEM_CA", "0")
     assert agent_env.agent_shell_overrides() is None
-
-
-def test_the_users_node_gets_no_system_ca_switch(setup):
-    assert "NODE_USE_SYSTEM_CA" not in agent_env.agent_shell_overrides()
 
 
 def test_research_environment_stays_first(setup, monkeypatch, tmp_path):

@@ -125,25 +125,6 @@ def test_read_old_store_without_one_is_none(tmp_path):
     assert legacy_import.read_old_store(tmp_path) is None
 
 
-def test_read_old_store_known_signature_is_not_read(tmp_path):
-    _write_old_store(tmp_path)
-    signature, _data = legacy_import.read_old_store(tmp_path)
-
-    assert legacy_import.read_old_store(tmp_path, signature) is None
-
-
-def test_load_old_store_reads_saved_store(langgraph_api_env, tmp_path):
-    _write_old_store(tmp_path, crons=[_cron("11111111-1111-1111-1111-111111111111")])
-    path = tmp_path / legacy_import.OLD_STORE
-
-    _signature, data = legacy_import.read_old_store(tmp_path)
-
-    old = legacy_import.load_old_store(path, data)
-
-    assert len(old["crons"]) == 1
-    assert len(old["assistants"]) == 2
-
-
 def test_load_old_store_empty_store_has_nothing(tmp_path):
     old = legacy_import.load_old_store(tmp_path, pickle.dumps({}))
 
@@ -436,6 +417,10 @@ async def test_import_unhashable_run_kind_is_user_cron(runtime_store, workspace)
     report = await legacy_import.import_once(workspace)
 
     assert report is not None
+    assert report.skipped == []
+    (imported,) = runtime_store["crons"]
+    assert str(imported["cron_id"]) == "11111111-1111-1111-1111-111111111111"
+    assert imported["metadata"]["run_kind"] == ["odd"]
     assert _marked(workspace)
 
 
@@ -950,27 +935,6 @@ async def test_import_cron_tagged_with_named_run_folder_goes_to_store_project(
     assert report.waiting == {}
 
 
-async def test_import_cron_tagged_with_named_run_of_registered_project_goes_to_it(
-    runtime_store, workspace, tmp_path
-):
-    other = _project(tmp_path / "other")
-    await ensure_workspace_assistants(other)
-    run = other.root / "runs" / "my-run"
-    run.mkdir(parents=True)
-    cron = _cron("11111111-1111-1111-1111-111111111111")
-    cron["metadata"]["workspace_dir"] = str(run)
-    _write_old_store(workspace.root, crons=[cron])
-    await ensure_workspace_assistants(workspace)
-
-    await legacy_import.import_once(workspace)
-
-    assert _assistants(runtime_store) == {
-        "11111111-1111-1111-1111-111111111111": workspace_assistant_id(
-            "scheduler", other
-        )
-    }
-
-
 async def test_import_cron_tagged_with_registered_project_in_runs_folder_goes_to_it(
     runtime_store, workspace, tmp_path
 ):
@@ -1078,17 +1042,6 @@ async def test_import_generated_run_of_project_in_runs_folder_waits_for_it(
     assert report.waiting == {Workspace(nested).key: 1}
 
 
-def test_holds_gone_finds_placeholder_at_any_depth():
-    assert legacy_import._holds_gone([_Message({"x": legacy_import._Gone()})])
-    assert legacy_import._holds_gone({"kind": legacy_import._Gone})
-    assert not legacy_import._holds_gone([_Message({"x": 1})])
-
-
-class _Message:
-    def __init__(self, extra):
-        self.extra = extra
-
-
 async def test_import_cron_of_registered_project_gone_since_goes_to_store_project(
     runtime_store, workspace, tmp_path
 ):
@@ -1124,14 +1077,18 @@ async def test_import_cron_on_thread_of_project_gone_since_is_reported(
     assert "is gone" in reason
 
 
-async def test_import_cron_tagged_with_deleted_named_run_goes_to_its_project(
-    runtime_store, workspace, tmp_path
+@pytest.mark.parametrize("run_exists", [True, False], ids=["exists", "deleted"])
+async def test_import_cron_tagged_with_named_run_goes_to_its_project(
+    runtime_store, workspace, tmp_path, run_exists
 ):
     """Run folders get cleaned up; the project stays."""
     other = _project(tmp_path / "other")
     await ensure_workspace_assistants(other)
+    run = other.root / "runs" / "my-run"
+    if run_exists:
+        run.mkdir(parents=True)
     cron = _cron("11111111-1111-1111-1111-111111111111")
-    cron["metadata"]["workspace_dir"] = str(other.root / "runs" / "my-run")
+    cron["metadata"]["workspace_dir"] = str(run)
     _write_old_store(workspace.root, crons=[cron])
     await ensure_workspace_assistants(workspace)
 

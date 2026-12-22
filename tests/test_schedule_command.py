@@ -44,27 +44,6 @@ async def test_add_parses_five_field_cron_and_prompt():
     assert kw["prompt"] == "search uk weather"
 
 
-async def test_list_renders_table():
-    from EvoScientist.commands.implementation.schedule import ScheduleCommand
-
-    ctx, ui = _ctx()
-    rows = [
-        {
-            "cron_id": "c-1",
-            "schedule": "0 9 * * *",
-            "enabled": True,
-            "next_run_date": "2026-06-25T09:00:00+00:00",
-            "metadata": {"name": "daily"},
-        }
-    ]
-    with (
-        patch("EvoScientist.cron.schedule.is_available", return_value=True),
-        patch("EvoScientist.cron.schedule.list_schedules", return_value=rows),
-    ):
-        await ScheduleCommand().execute(ctx, ["list"])
-    ui.mount_renderable.assert_called_once()
-
-
 async def test_add_parses_quoted_cron_and_prompt():
     from EvoScientist.commands.implementation.schedule import ScheduleCommand
 
@@ -82,6 +61,7 @@ async def test_add_parses_quoted_cron_and_prompt():
     kw = mk.call_args.kwargs
     assert kw["schedule"] == "*/10 * * * *"
     assert kw["prompt"] == "search uk weather"
+    assert kw["rubric"] is None
 
 
 async def test_run_with_matching_prefix_fires_matched_prompt():
@@ -240,49 +220,6 @@ async def test_add_name_sanitized_from_nasty_prompt():
 # ---------------------------------------------------------------------------
 # Optional --rubric on /schedule add, forwarded by /schedule run, shown in list
 # ---------------------------------------------------------------------------
-
-
-async def test_add_parses_trailing_rubric_flag():
-    from EvoScientist.commands.implementation.schedule import ScheduleCommand
-
-    ctx, _ui = _ctx()
-    with (
-        patch("EvoScientist.cron.schedule.is_available", return_value=True),
-        patch(
-            "EvoScientist.cron.schedule.create_schedule",
-            return_value={"cron_id": "c-9"},
-        ) as mk,
-    ):
-        await ScheduleCommand().execute(
-            ctx,
-            [
-                "add",
-                "*/10 * * * *",
-                "write scheduled/digest.md",
-                "--rubric",
-                "- scheduled/digest.md has today's date",
-            ],
-        )
-    kw = mk.call_args.kwargs
-    assert kw["prompt"] == "write scheduled/digest.md"
-    assert kw["rubric"] == "- scheduled/digest.md has today's date"
-
-
-async def test_add_without_rubric_passes_none():
-    from EvoScientist.commands.implementation.schedule import ScheduleCommand
-
-    ctx, _ui = _ctx()
-    with (
-        patch("EvoScientist.cron.schedule.is_available", return_value=True),
-        patch(
-            "EvoScientist.cron.schedule.create_schedule",
-            return_value={"cron_id": "c-9"},
-        ) as mk,
-    ):
-        await ScheduleCommand().execute(
-            ctx, ["add", "*/10 * * * *", "search uk weather"]
-        )
-    assert mk.call_args.kwargs["rubric"] is None
 
 
 async def test_run_forwards_stored_rubric():

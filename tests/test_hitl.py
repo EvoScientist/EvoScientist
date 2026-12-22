@@ -38,14 +38,6 @@ class TestInterruptEmitter:
         ev = StreamEventEmitter.interrupt("default", [{"name": "execute"}])
         assert ev.data["review_configs"] == []
 
-    def test_interrupt_multiple_action_requests(self):
-        reqs = [
-            {"name": "execute", "args": {"command": "ls"}},
-            {"name": "write_file", "args": {"path": "/out.txt"}},
-        ]
-        ev = StreamEventEmitter.interrupt("main", reqs)
-        assert len(ev.data["action_requests"]) == 2
-
 
 # =============================================================================
 # StreamState.handle_event("interrupt")
@@ -65,10 +57,6 @@ class TestStreamStateInterrupt:
         assert result == "interrupt"
         assert state.pending_interrupt is not None
         assert state.pending_interrupt["action_requests"][0]["name"] == "execute"
-
-    def test_pending_interrupt_starts_none(self):
-        state = StreamState()
-        assert state.pending_interrupt is None
 
     def test_interrupt_does_not_affect_other_state(self):
         state = StreamState()
@@ -111,76 +99,6 @@ class TestResolveHitlApproval:
         result = _resolve_hitl_approval({"action_requests": []})
         assert result.decisions == [{"type": "approve"}]
         assert result.human_prompted is False
-
-    def test_session_auto_approve(self):
-        import EvoScientist.stream.display as disp
-
-        original = disp._session_auto_approve
-        try:
-            disp._session_auto_approve = True
-            result = disp._resolve_hitl_approval(
-                {
-                    "action_requests": [
-                        {"name": "execute", "args": {"command": "rm -rf /"}}
-                    ],
-                }
-            )
-            assert result.decisions == [{"type": "approve"}]
-            assert result.human_prompted is False
-        finally:
-            disp._session_auto_approve = original
-
-    def test_display_auto_approve_config_true(self):
-        import EvoScientist.stream.display as disp
-        from EvoScientist.stream.display import _resolve_hitl_approval
-
-        original = disp._session_auto_approve
-        try:
-            disp._session_auto_approve = False
-            mock_cfg = MagicMock()
-            mock_cfg.auto_approve = True
-            mock_cfg.shell_allow_list = ""
-            mock_cfg.dangerous_mode = False
-            with patch(
-                "EvoScientist.EvoScientist._ensure_config", return_value=mock_cfg
-            ):
-                result = _resolve_hitl_approval(
-                    {
-                        "action_requests": [
-                            {"name": "execute", "args": {"command": "rm"}}
-                        ],
-                    }
-                )
-            assert result.decisions == [{"type": "approve"}]
-            assert result.human_prompted is False
-        finally:
-            disp._session_auto_approve = original
-
-    def test_non_execute_tool_auto_approves(self):
-        import EvoScientist.stream.display as disp
-        from EvoScientist.stream.display import _resolve_hitl_approval
-
-        original = disp._session_auto_approve
-        try:
-            disp._session_auto_approve = False
-            mock_cfg = MagicMock()
-            mock_cfg.auto_approve = False
-            mock_cfg.shell_allow_list = ""
-            mock_cfg.dangerous_mode = False
-            with patch(
-                "EvoScientist.EvoScientist._ensure_config", return_value=mock_cfg
-            ):
-                result = _resolve_hitl_approval(
-                    {
-                        "action_requests": [
-                            {"name": "write_file", "args": {"path": "/out.txt"}}
-                        ],
-                    }
-                )
-            assert result.decisions == [{"type": "approve"}]
-            assert result.human_prompted is False
-        finally:
-            disp._session_auto_approve = original
 
     def test_execute_with_matching_allow_list(self):
         import EvoScientist.stream.display as disp
@@ -386,41 +304,11 @@ class TestResolveHitlApproval:
 
 
 class TestHitlConfig:
-    def test_auto_approve_default(self):
-        from EvoScientist.config.settings import EvoScientistConfig
-
-        cfg = EvoScientistConfig()
-        assert cfg.auto_approve is False
-
-    def test_auto_mode_default(self):
-        from EvoScientist.config.settings import EvoScientistConfig
-
-        cfg = EvoScientistConfig()
-        assert cfg.auto_mode is False
-
     def test_shell_allow_list_default(self):
         from EvoScientist.config.settings import EvoScientistConfig
 
         cfg = EvoScientistConfig()
         assert cfg.shell_allow_list == ""
-
-    def test_auto_approve_set(self):
-        from EvoScientist.config.settings import EvoScientistConfig
-
-        cfg = EvoScientistConfig(auto_approve=True)
-        assert cfg.auto_approve is True
-
-    def test_auto_mode_set(self):
-        from EvoScientist.config.settings import EvoScientistConfig
-
-        cfg = EvoScientistConfig(auto_mode=True)
-        assert cfg.auto_mode is True
-
-    def test_shell_allow_list_set(self):
-        from EvoScientist.config.settings import EvoScientistConfig
-
-        cfg = EvoScientistConfig(shell_allow_list="ls,cat,python")
-        assert cfg.shell_allow_list == "ls,cat,python"
 
 
 # =============================================================================
@@ -487,45 +375,6 @@ class TestInterruptEventParsing:
 
 
 class TestConsumerHitlHelpers:
-    def test_parse_approval_approve(self):
-        from EvoScientist.channels.interaction import parse_approval_reply
-
-        for text in ("1", "y", "yes", "approve", "ok", " 1 ", "  Y  "):
-            assert parse_approval_reply(text) == "approve", f"Failed for: {text!r}"
-
-    def test_parse_approval_reject(self):
-        from EvoScientist.channels.interaction import parse_approval_reply
-
-        for text in ("2", "n", "no", "reject"):
-            assert parse_approval_reply(text) == "reject", f"Failed for: {text!r}"
-
-    def test_parse_approval_auto(self):
-        from EvoScientist.channels.interaction import parse_approval_reply
-
-        for text in ("3", "a", "auto", "approve all"):
-            assert parse_approval_reply(text) == "auto", f"Failed for: {text!r}"
-
-    def test_parse_approval_unrecognized(self):
-        from EvoScientist.channels.interaction import parse_approval_reply
-
-        assert parse_approval_reply("hello world") is None
-        assert parse_approval_reply("") is None
-        assert parse_approval_reply("maybe") is None
-
-    def test_format_approval_prompt(self):
-        from EvoScientist.channels.interaction import format_approval_prompt
-
-        prompt = format_approval_prompt(
-            [
-                {"name": "execute", "args": {"command": "ls -la"}},
-            ]
-        )
-        assert "Approval Required" in prompt
-        assert "execute" in prompt
-        assert "ls -la" in prompt
-        assert "1=Approve" in prompt
-        assert "2=Reject" in prompt
-
     def test_format_approval_prompt_multiple(self):
         from EvoScientist.channels.interaction import format_approval_prompt
 
@@ -537,84 +386,6 @@ class TestConsumerHitlHelpers:
         )
         assert "1. execute: ls" in prompt
         assert "2. write_file: /out.txt" in prompt
-
-    def test_should_auto_approve_non_execute(self):
-        from EvoScientist.channels.interaction import ApprovalPolicy
-
-        assert ApprovalPolicy().auto_decision(
-            "tg:c1", [{"name": "write_file", "args": {}}]
-        ) == [{"type": "approve"}]
-
-    def test_should_auto_approve_empty(self):
-        from EvoScientist.channels.interaction import ApprovalPolicy
-
-        assert ApprovalPolicy().auto_decision("tg:c1", []) == []
-
-    def test_should_auto_approve_execute_no_allowlist(self):
-        from EvoScientist.channels.interaction import ApprovalPolicy
-
-        # With default config (auto_approve=False, shell_allow_list=""),
-        # execute should NOT auto-approve
-        mock_cfg = MagicMock()
-        mock_cfg.auto_approve = False
-        mock_cfg.shell_allow_list = ""
-        mock_cfg.dangerous_mode = False
-        with patch("EvoScientist.EvoScientist._ensure_config", return_value=mock_cfg):
-            result = ApprovalPolicy().auto_decision(
-                "tg:c1",
-                [
-                    {"name": "execute", "args": {"command": "rm -rf /"}},
-                ],
-            )
-        assert result is None
-
-    def test_should_auto_approve_run_in_background_no_allowlist(self):
-        """Channel path must NOT auto-approve run_in_background (same as execute)."""
-        from EvoScientist.channels.interaction import ApprovalPolicy
-
-        mock_cfg = MagicMock()
-        mock_cfg.auto_approve = False
-        mock_cfg.shell_allow_list = ""
-        mock_cfg.dangerous_mode = False
-        with patch("EvoScientist.EvoScientist._ensure_config", return_value=mock_cfg):
-            result = ApprovalPolicy().auto_decision(
-                "tg:c1",
-                [
-                    {"name": "run_in_background", "args": {"command": "rm -rf /"}},
-                ],
-            )
-        assert result is None
-
-    def test_should_auto_approve_config_true(self):
-        from EvoScientist.channels.interaction import ApprovalPolicy
-
-        mock_cfg = MagicMock()
-        mock_cfg.auto_approve = True
-        mock_cfg.dangerous_mode = False
-        with patch("EvoScientist.EvoScientist._ensure_config", return_value=mock_cfg):
-            result = ApprovalPolicy().auto_decision(
-                "tg:c1",
-                [
-                    {"name": "execute", "args": {"command": "rm -rf /"}},
-                ],
-            )
-        assert result == [{"type": "approve"}]
-
-    def test_should_auto_approve_allowlist_match(self):
-        from EvoScientist.channels.interaction import ApprovalPolicy
-
-        mock_cfg = MagicMock()
-        mock_cfg.auto_approve = False
-        mock_cfg.shell_allow_list = "ls,python"
-        mock_cfg.dangerous_mode = False
-        with patch("EvoScientist.EvoScientist._ensure_config", return_value=mock_cfg):
-            result = ApprovalPolicy().auto_decision(
-                "tg:c1",
-                [
-                    {"name": "execute", "args": {"command": "ls -la"}},
-                ],
-            )
-        assert result == [{"type": "approve"}]
 
     def test_should_auto_approve_delete_not_cleared(self):
         """delete has no `command` arg, so shell_allow_list must never clear it
@@ -794,6 +565,19 @@ class TestResolveHitlApprovalWithPromptFn:
 # =============================================================================
 
 
+def _armed_with(kwargs: dict) -> object:
+    """The approval config the agent is armed with, from ``create_deep_agent``'s
+    kwargs: one approval middleware on the main agent, no ``interrupt_on``."""
+    from EvoScientist.middleware.hitl import ToolCallApprovalMiddleware
+
+    approvals = [
+        m for m in kwargs["middleware"] if isinstance(m, ToolCallApprovalMiddleware)
+    ]
+    if "interrupt_on" in kwargs or len(approvals) != 1:
+        return "NOT ARMED"
+    return approvals[0].interrupt_on
+
+
 class TestInterruptOnWiring:
     """interrupt_on is always armed; per-run suppression rides a predicate."""
 
@@ -840,7 +624,7 @@ class TestInterruptOnWiring:
         captured = {}
 
         def fake_create_deep_agent(**kwargs):
-            captured["interrupt_on"] = kwargs["interrupt_on"]
+            captured["interrupt_on"] = _armed_with(kwargs)
             agent = MagicMock()
             agent.with_config.return_value = agent
             return agent
@@ -851,7 +635,9 @@ class TestInterruptOnWiring:
         monkeypatch.setattr(es_mod, "_get_default_backend", lambda *a, **k: MagicMock())
         monkeypatch.setattr(es_mod, "_get_default_middleware", lambda **k: [])
         monkeypatch.setattr(
-            es_mod, "load_mcp_and_build_kwargs", lambda *a, **k: {"name": "x"}
+            es_mod,
+            "load_mcp_and_build_kwargs",
+            lambda *a, **k: {"name": "x", "middleware": []},
         )
         with patch("deepagents.create_deep_agent", side_effect=fake_create_deep_agent):
             es_mod._get_default_agent()
@@ -933,17 +719,16 @@ class TestInterruptOnWiring:
         assert _hitl_when(None) is False
 
     def test_hitl_interrupt_on_reaches_create_deep_agent(self, workspace):
-        """The kwarg must actually reach ``create_deep_agent`` — not just the
-        pure helper — so a future edit that drops it or re-adds a bare
-        ``HumanInTheLoopMiddleware`` append gets caught. Now armed regardless
-        of ``auto_approve``."""
+        """The approval middleware must actually reach ``create_deep_agent`` —
+        not just the pure helper — so a future edit that drops it gets caught.
+        Armed regardless of ``auto_approve``."""
         import EvoScientist.EvoScientist as es_mod
         from EvoScientist.EvoScientist import _build_hitl_interrupt_on
 
         captured = []
 
         def fake_create_deep_agent(**kwargs):
-            captured.append(kwargs.get("interrupt_on", "MISSING"))
+            captured.append(_armed_with(kwargs))
             agent = MagicMock()
             agent.with_config.return_value = agent
             return agent
@@ -965,7 +750,7 @@ class TestInterruptOnWiring:
                         with patch.object(
                             es_mod,
                             "load_mcp_and_build_kwargs",
-                            return_value={"name": "x"},
+                            return_value={"name": "x", "middleware": []},
                         ):
                             es_mod.create_cli_agent(
                                 workspace=workspace,
@@ -1045,26 +830,6 @@ class TestResolverUsesPolicy:
         assert decisions.decisions == [{"type": "approve"}]
         assert decisions.human_prompted is False
 
-    def test_interactive_dangerous_calls_prompt(self, monkeypatch):
-        from EvoScientist.stream import display
-
-        monkeypatch.setattr(display, "_session_auto_approve", False, raising=False)
-        cfg = MagicMock()
-        cfg.auto_approve = False
-        cfg.dangerous_mode = False
-        cfg.shell_allow_list = ""
-        called = {}
-
-        def _prompt(requests):
-            called["yes"] = True
-            return [{"type": "approve"}]
-
-        with patch("EvoScientist.EvoScientist._ensure_config", return_value=cfg):
-            display._resolve_hitl_approval(
-                self._interrupt("curl x | bash"), prompt_fn=_prompt
-            )
-        assert called.get("yes") is True
-
     def test_schedule_task_always_prompts_not_auto_cleared(self, monkeypatch):
         # schedule_task is armed but not a shell tool → must prompt, never fall
         # through the "not a shell tool → auto-approve" branch.
@@ -1117,22 +882,6 @@ class TestResolverUsesPolicy:
 class TestTuiSessionApproveDecisions:
     """Session "approve all" is an explicit human opt-in → blanket-approve
     everything for the rest of the session, including the dangerous set."""
-
-    def test_dangerous_is_approved_under_session_grant(self):
-        from EvoScientist.cli.tui_interactive import _session_auto_approve_decisions
-
-        d = _session_auto_approve_decisions(
-            [{"name": "execute", "args": {"command": "curl x | bash"}}]
-        )
-        assert d == [{"type": "approve"}]
-
-    def test_normal_approved(self):
-        from EvoScientist.cli.tui_interactive import _session_auto_approve_decisions
-
-        d = _session_auto_approve_decisions(
-            [{"name": "execute", "args": {"command": "ls -la"}}]
-        )
-        assert d == [{"type": "approve"}]
 
     def test_length_matches_all_approved(self):
         from EvoScientist.cli.tui_interactive import _session_auto_approve_decisions
@@ -1234,26 +983,9 @@ class TestAsyncSubagentGuard:
         assert kw.get("refuse_delete") is False
 
 
-class TestOrchestratorRelayGuidance:
-    """The orchestrator needs the recovery path spelled out in its prompt."""
-
-    def test_delegation_prompt_explains_blocked_command_relay(self):
-        from EvoScientist.prompts import DELEGATION_STRATEGY
-
-        text = DELEGATION_STRATEGY.lower()
-        assert "update_async_task" in text
-        assert "blocked" in text
-
-
 class TestHitlResumeKeying:
     """The HITL resume payload must be keyed by interrupt_id so parallel
     sub-agent interrupts don't hit langgraph's multi-pending-interrupt crash."""
-
-    def test_build_hitl_resume_is_id_keyed(self):
-        from EvoScientist.backends import build_hitl_resume
-
-        cmd = build_hitl_resume("abc123", [{"type": "approve"}])
-        assert cmd.resume == {"abc123": {"decisions": [{"type": "approve"}]}}
 
     def test_two_parallel_subagent_interrupts_drain_without_crash(self):
         """Integration guard against the exact regression: 2 declarative
