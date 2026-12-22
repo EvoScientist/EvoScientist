@@ -324,6 +324,34 @@ async def test_a_call_carrying_the_field_where_it_is_not_offered_is_refused(
         assert launcher.extra == []
 
 
+@pytest.mark.parametrize("changed", [False, True])
+async def test_the_card_shows_where_a_link_leads_and_that_is_what_is_bound(
+    tmp_path, launcher, outside, changed
+):
+    (tmp_path / "ws").mkdir()
+    (tmp_path / "ws" / "docs").symlink_to(outside)
+    call = _call("c1", "execute", command="echo hi", extra_write_paths=["docs"])
+    agent = _agent(tmp_path, [AIMessage("", tool_calls=[call])])
+
+    parked = await agent.ainvoke({"messages": [("user", "go")]}, config=_config())
+    (request,) = parked["__interrupt__"][0].value["action_requests"]
+    assert request["args"]["extra_write_paths"] == [str(outside.resolve())]
+    if changed:
+        # The approved folder now leads elsewhere.
+        (tmp_path / "elsewhere").mkdir()
+        outside.rename(tmp_path / "outside-before")
+        outside.symlink_to(tmp_path / "elsewhere")
+    result = await agent.ainvoke(
+        _resume(parked["__interrupt__"][0], APPROVE), _config()
+    )
+
+    if changed:
+        assert "leads elsewhere than when it was approved" in _tool_text(result, "c1")
+        assert launcher.extra == []
+    else:
+        assert launcher.extra == [(str(outside.resolve()),)]
+
+
 async def test_paths_start_in_the_working_folder_and_at_home(
     monkeypatch, tmp_path, launcher
 ):

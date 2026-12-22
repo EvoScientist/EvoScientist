@@ -74,10 +74,10 @@ _BACKGROUND_REFUSAL = (
 
 class ExtraWritePathsState(AgentState):
     """The verdict on each call of the last model reply that carries the
-    field, by call id: its refusal, or None when it may run."""
+    field, by call id: its refusal, or the resolved paths it may write."""
 
     extra_write_paths_verdicts: NotRequired[
-        Annotated[dict[str, str | None], PrivateStateAttr]
+        Annotated[dict[str, str | list[str]], PrivateStateAttr]
     ]
 
 
@@ -148,10 +148,16 @@ def extra_write_paths_problem(value: Any, backend: Any) -> str | tuple[str, ...]
     return tuple(dict.fromkeys(resolved))
 
 
-def _refusal(tool_call: dict[str, Any], state: Any) -> str | None:
-    """The refusal kept for *tool_call* before the card, if any."""
+def _verdict(tool_call: dict[str, Any], state: Any) -> str | list[str] | None:
+    """The verdict kept for *tool_call* before the card, if any."""
     verdicts = (state or {}).get(VERDICTS_KEY) or {}
     return verdicts.get(tool_call.get("id") or "")
+
+
+def _refusal(tool_call: dict[str, Any], state: Any) -> str | None:
+    """The refusal kept for *tool_call* before the card, if any."""
+    verdict = _verdict(tool_call, state)
+    return verdict if isinstance(verdict, str) else None
 
 
 def approval_override(request: Any) -> bool | None:
@@ -250,23 +256,34 @@ class ExtraWritePathsMiddleware(AgentMiddleware):
 
     # -- the verdicts the approval rule reads ------------------------------ #
     def _verdicts(self, state: Any) -> dict[str, Any] | None:
+        """Each call's verdict. A call that may run shows its paths resolved
+        on the card, so the person sees the folders that will be bound."""
         messages = state.get("messages") or []
         last = messages[-1] if messages else None
-        verdicts: dict[str, str | None] = {}
+        verdicts: dict[str, str | list[str]] = {}
+        update: dict[str, Any] = {}
         if isinstance(last, AIMessage):
+            calls = []
             for call in last.tool_calls:
-                if not carries_extra_write_paths(call.get("args")):
-                    continue
-                if call.get("name") == _BACKGROUND:
-                    verdicts[call["id"]] = _BACKGROUND_REFUSAL
-                elif call.get("name") == _EXECUTE:
-                    found = extra_write_paths_problem(
-                        call["args"][EXTRA_WRITE_PATHS], self._backend
-                    )
-                    verdicts[call["id"]] = found if isinstance(found, str) else None
-        if not verdicts and not state.get(VERDICTS_KEY):
-            return None
-        return {VERDICTS_KEY: verdicts}
+                if carries_extra_write_paths(call.get("args")):
+                    if call.get("name") == _BACKGROUND:
+                        verdicts[call["id"]] = _BACKGROUND_REFUSAL
+                    elif call.get("name") == _EXECUTE:
+                        found = extra_write_paths_problem(
+                            call["args"][EXTRA_WRITE_PATHS], self._backend
+                        )
+                        if isinstance(found, str):
+                            verdicts[call["id"]] = found
+                        else:
+                            verdicts[call["id"]] = list(found)
+                            args = {**call["args"], EXTRA_WRITE_PATHS: list(found)}
+                            call = {**call, "args": args}
+                calls.append(call)
+            if calls != last.tool_calls:
+                update["messages"] = [last.model_copy(update={"tool_calls": calls})]
+        if verdicts or state.get(VERDICTS_KEY):
+            update[VERDICTS_KEY] = verdicts
+        return update or None
 
     def after_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
         return self._verdicts(state)
@@ -283,10 +300,20 @@ class ExtraWritePathsMiddleware(AgentMiddleware):
         if tool_call.get("name") == _BACKGROUND:
             found: str | tuple[str, ...] = _BACKGROUND_REFUSAL
         else:
+            named = tool_call["args"][EXTRA_WRITE_PATHS]
+            verdict = _verdict(tool_call, request.state)
             # Refused before the card: the call was never asked about.
             found = _refusal(tool_call, request.state) or extra_write_paths_problem(
-                tool_call["args"][EXTRA_WRITE_PATHS], self._backend
+                named, self._backend
             )
+            # The card showed these resolved paths; a link changed since then
+            # would bind another folder. A reviewer's edit is checked as is.
+            if named == verdict and isinstance(found, tuple) and list(found) != named:
+                found = (
+                    "The command did not run: a path in extra_write_paths "
+                    "leads elsewhere than when it was approved (a link changed). "
+                    "Ask again with the paths it needs now."
+                )
         if isinstance(found, str):
             return ToolMessage(
                 content=found,
