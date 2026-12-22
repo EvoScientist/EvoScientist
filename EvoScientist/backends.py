@@ -2403,12 +2403,17 @@ def _skills_tier_paths(
 
 
 def _skills_roots(skills_dir: str | Path | None) -> tuple[str, ...]:
-    """The skill tiers as configured and as resolved: the skills listing gives
-    resolved folders, so a command may name a skill by either spelling."""
-    tiers = [Path(tier) for tier in _skills_tier_paths(skills_dir) if tier is not None]
-    return tuple(
-        dict.fromkeys(str(t) for tier in tiers for t in (tier, tier.resolve()))
-    )
+    """The skill tiers a command may name a skill's real folder under. The
+    skills listing gives resolved folders, so the global and built-in tiers
+    count by either spelling; the workspace tier only as configured, since
+    where its link points is up to the agent (the workspace root is already
+    resolved)."""
+    workspace, *shared = _skills_tier_paths(skills_dir)
+    roots = [str(workspace)] if workspace is not None else []
+    for tier in shared:
+        if tier is not None:
+            roots += [str(tier), str(Path(tier).resolve())]
+    return tuple(dict.fromkeys(roots))
 
 
 def _is_windows() -> bool:
@@ -2533,6 +2538,8 @@ def _rewrite_quoted_path(
     media_dirs: tuple[Path, ...] = (),
     anchor: str | None = None,
     workspace_root: str | None = None,
+    *,
+    skills_roots: tuple[str, ...],
 ) -> str | None:
     """Return the shell-quoted replacement for *path* (the decoded
     content of a quoted ``"..."`` or ``'...'`` argument),
@@ -2562,7 +2569,7 @@ def _rewrite_quoted_path(
         return _guard_bare_absolute(resolved)  # already shlex.quoted
 
     # A skill's real folder, as the skills listing gives it.
-    if _under_any(path, _skills_roots(skills_dir)):
+    if _under_any(path, skills_roots):
         return None
 
     if workspace_root and _is_under_allowed_prefix(path, (workspace_root,)):
@@ -2636,6 +2643,7 @@ def _rewrite_path_word(
     workspace_root: str | None,
     workspace_name: str | None,
     skills_dir: str | Path | None,
+    skills_roots: tuple[str, ...],
     media_dirs: tuple[Path, ...],
     absolute: bool,
     attached: bool = False,
@@ -2656,9 +2664,9 @@ def _rewrite_path_word(
     path = raw
     if path in _PASSTHROUGH_DEVICE_PATHS:
         return None, False
-    # Skills, memories and media inside the workspace keep their host path,
-    # so validation still sees them as protected.
-    skills_roots = _skills_roots(skills_dir)
+    # Memories and media inside the workspace keep their host path, so
+    # validation still sees them as protected; skills too in the Windows
+    # branch, which runs before the skills check below.
     protected = (
         *skills_roots,
         str(paths.MEMORIES_DIR),
@@ -2730,6 +2738,7 @@ def _convert_command_paths(
     workspace_root: str | None = None,
     after_cd: bool = False,
     nested: bool = False,
+    skills_roots: tuple[str, ...] | None = None,
 ) -> tuple[str, bool]:
     """:func:`convert_virtual_paths_in_command`, plus whether the result uses
     the workspace's ``tmp/``; *after_cd* marks a substitution that runs after one,
@@ -2745,6 +2754,10 @@ def _convert_command_paths(
         "workspace_root": workspace_root,
         "workspace_name": workspace_name,
         "skills_dir": skills_dir,
+        # Once per command: resolving a tier costs a stat per folder in it.
+        "skills_roots": (
+            _skills_roots(skills_dir) if skills_roots is None else skills_roots
+        ),
         "media_dirs": media_dirs,
     }
     scripts = shell_syntax.shell_script_words(words.tokens)
@@ -2856,6 +2869,7 @@ def _convert_command_paths(
                     media_dirs,
                     anchor,
                     workspace_root,
+                    skills_roots=rules["skills_roots"],
                 )
                 if (
                     result is not None
@@ -3416,6 +3430,7 @@ def prepare_sandbox_command(
     if media_dir is not None:
         configured = Path(media_dir)
         media_dirs = tuple(dict.fromkeys((configured, configured.resolve())))
+    skills_roots = _skills_roots(skills_dir)
     uses_tmp = False
     if virtual_mode:
         # After SSH masking, so remote paths are never rewritten.
@@ -3425,11 +3440,13 @@ def prepare_sandbox_command(
             skills_dir=skills_dir,
             media_dirs=media_dirs,
             workspace_root=cwd_str,
+            skills_roots=skills_roots,
         )
-    # The rewrite injects absolute paths under these, and host paths under the
-    # workspace are real paths inside the sandbox.
+    # The rewrite injects absolute paths under these, the skills listing names
+    # skill folders under the skills roots, and host paths under the workspace
+    # are real paths inside the sandbox.
     allow_prefixes = (
-        *_skills_roots(skills_dir),
+        *skills_roots,
         *(
             str(prefix)
             for prefix in (
