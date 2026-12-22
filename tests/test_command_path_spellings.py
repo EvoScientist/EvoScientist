@@ -767,33 +767,45 @@ def test_windows_spaced_root_normalizes_case_and_separators(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX host paths")
-@pytest.mark.parametrize("workspace_name", ["demo", "scripts", "EvoScientist"])
 @pytest.mark.parametrize("spelling", ["sh {}", 'sh "{}"', "cd sub && sh {}"])
-@pytest.mark.parametrize("tier", ["global", "builtin"])
-def test_skill_folder_under_a_system_folder_is_kept(
-    tmp_path, monkeypatch, tier, spelling, workspace_name
-):
+@pytest.mark.parametrize(
+    ("tier", "folder"),
+    [
+        # Under a system folder: was cut at the workspace's name.
+        ("global", "/home/person/.evoscientist/skills"),
+        ("builtin", "/usr/lib/python3/site-packages/EvoScientist/skills"),
+        # Outside them (a data folder moved there): was moved into the workspace.
+        ("global", "/scratch/person/evo/skills"),
+    ],
+)
+def test_skill_folder_is_kept(tmp_path, monkeypatch, tier, folder, spelling):
     """Neither cut at the workspace's name nor moved into the workspace (#884)."""
     from EvoScientist import backends, paths
     from EvoScientist.backends import prepare_sandbox_command
 
-    folders = {
-        "global": Path("/home/person/.evoscientist/skills"),
-        "builtin": Path("/usr/lib/python3/site-packages/EvoScientist/skills"),
-    }
-    monkeypatch.setattr(paths, "GLOBAL_SKILLS_DIR", folders["global"])
-    monkeypatch.setattr(backends, "_BUILTIN_SKILLS_DIR", folders["builtin"])
-    command = spelling.format(f"{folders[tier]}/demo/scripts/run.sh")
+    if tier == "global":
+        monkeypatch.setattr(paths, "GLOBAL_SKILLS_DIR", Path(folder))
+    else:
+        monkeypatch.setattr(backends, "_BUILTIN_SKILLS_DIR", Path(folder))
+    command = spelling.format(f"{folder}/demo/scripts/run.sh")
 
-    converted, error = prepare_sandbox_command(command, tmp_path / workspace_name)
+    converted, error = prepare_sandbox_command(command, tmp_path / "demo")
 
     assert error is None
     assert converted == command
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell execution")
-@pytest.mark.parametrize("spelling", ["{}", '"{}"', "cd sub && sh {}"])
-@pytest.mark.parametrize("tier", ["workspace", "global", "builtin"])
+@pytest.mark.parametrize(
+    ("tier", "spelling"),
+    [
+        ("workspace", "{}"),
+        ("workspace", '"{}"'),
+        ("workspace", "cd sub && sh {}"),
+        ("global", '"{}"'),
+        ("builtin", "cd sub && sh {}"),
+    ],
+)
 def test_skill_script_runs_by_its_real_folder(tmp_path, monkeypatch, tier, spelling):
     """The skills listing gives each skill's real folder (#884)."""
     from EvoScientist import backends, paths

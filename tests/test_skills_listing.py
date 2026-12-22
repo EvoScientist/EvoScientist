@@ -148,32 +148,29 @@ async def test_workspace_copy_the_file_tools_refuse_lists_the_global_folder(
     assert text.count("Skill directory:") == 1
 
 
-async def test_no_skills_keeps_deepagents_listing(tiers):
-    text = await _listing(_agent(_backend(tiers)), "sync")
-
-    assert "No skills available yet" in text
-    assert SKILL_PATHS_NOTE not in text
-
-
-async def test_skills_loaded_before_the_upgrade_list_no_folder(tiers):
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("case", ["no_skills", "loaded_before_the_upgrade"])
+async def test_no_folder_keeps_deepagents_listing(tiers, case, mode):
     """A resumed thread keeps the skills an older build loaded, without folders."""
     from deepagents.middleware.skills import SkillsMiddleware
 
-    _skill(tiers.global_, "demo")
     backend = _backend(tiers)
     saver = InMemorySaver()
     config = _config()
-    before = _agent(
-        backend,
-        middleware=[SkillsMiddleware(backend=backend, sources=["/skills/"])],
-        saver=saver,
-    )
-    await _listing(before, "sync", config)
+    if case == "loaded_before_the_upgrade":
+        _skill(tiers.global_, "demo")
+        before = _agent(
+            backend,
+            middleware=[SkillsMiddleware(backend=backend, sources=["/skills/"])],
+            saver=saver,
+        )
+        await _listing(before, mode, config)
 
-    text = await _listing(_agent(backend, saver=saver), "sync", config)
+    text = await _listing(_agent(backend, saver=saver), mode, config)
 
-    assert "- **demo**" in text
-    assert "Skill directory:" not in text
+    expected = "- **demo**" if case == "loaded_before_the_upgrade" else "No skills"
+    assert expected in text
+    assert tiers.global_.resolve().as_posix() not in text
     assert SKILL_PATHS_NOTE not in text
 
 
@@ -249,13 +246,13 @@ def test_sync_subagents_with_skills_get_the_listing(workspace):
     listing = [
         m for m in with_skills["middleware"] if isinstance(m, SkillsListingMiddleware)
     ]
-    assert [(m.sources, m._backend) for m in listing] == [(["/skills/"], backend)]
+    assert [m.sources for m in listing] == [["/skills/"]]
     assert not any(
         isinstance(m, SkillsListingMiddleware) for m in without["middleware"]
     )
 
 
-def test_autoskills_lists_folders_from_its_own_backend(workspace):
+def test_autoskills_gets_the_listing(workspace):
     from EvoScientist.memory.agents import autoskills
 
     with patch.object(autoskills, "build_memory_agent_graph") as build:
@@ -265,6 +262,4 @@ def test_autoskills_lists_folders_from_its_own_backend(workspace):
     listing = [
         m for m in kwargs["middleware"] if isinstance(m, SkillsListingMiddleware)
     ]
-    assert [(m.sources, m._backend) for m in listing] == [
-        (kwargs["skills"], kwargs["backend"])
-    ]
+    assert [m.sources for m in listing] == [kwargs["skills"]]

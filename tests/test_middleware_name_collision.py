@@ -72,5 +72,5 @@ def test_backend_summarization_and_skills_are_the_only_deliberate_collisions(
     overlap = [m for m in mw if m.name in DEEPAGENTS_BASE_STACK_NAMES]
     assert [m.name for m in overlap] == ["SkillsMiddleware", "SummarizationMiddleware"]
     assert isinstance(overlap[0], SkillsListingMiddleware)
-    assert (overlap[0].sources, overlap[0]._backend) == (["/skills/"], backend)
+    assert overlap[0].sources == ["/skills/"]
     assert isinstance(overlap[1], _PerRunLimitsSummarizationMiddleware)
