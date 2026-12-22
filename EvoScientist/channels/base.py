@@ -987,7 +987,7 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         """Cancel the typing-indicator loop for *chat_id*."""
         await self._typing_manager.stop(chat_id)
 
-        # ── Mention gating ──────────────────────────────────────────────
+    # ── Mention gating ──────────────────────────────────────────────
 
     _mention_pattern: str | None = None
     _mention_strip_count: int = 0  # 0 = all occurrences, 1 = first only
