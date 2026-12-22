@@ -8,7 +8,7 @@ from typing import Any
 from deepagents.backends import CompositeBackend
 from deepagents.middleware.skills import SkillMetadata, SkillsMiddleware
 
-from ..backends import _routed_file_path
+from ..backends import MergedSkillsBackend, _routed_file_path
 
 SKILL_PATHS_NOTE = (
     "In commands, a skill's relative paths (`scripts/run.py`) resolve against "
@@ -25,7 +25,9 @@ class SkillsListingMiddleware(SkillsMiddleware):
     script by that real folder, which needs no rewrite of the virtual
     ``/skills/`` path; file tools keep reading through ``/skills/``, which is
     the only way they reach a global or built-in skill. The folder is found
-    when the skills load, off the event loop, and kept in each skill's
+    when the skills load, off the event loop, spelled under its tier's folder
+    as configured (not as resolved: a mapped network drive resolves to a
+    server path the commands cannot use), and kept in each skill's
     metadata under ``directory``; the listing only reads it. A skill without
     the key (a thread loaded before this middleware, or a folder that is not
     on disk) gets no folder line.
@@ -67,7 +69,11 @@ class SkillsListingMiddleware(SkillsMiddleware):
         if isinstance(backend, CompositeBackend):
             backend, key = backend._get_backend_and_key(skill_path)
         found = _routed_file_path(backend, key)
-        return found.parent.as_posix() if found is not None else None
+        if found is None:
+            return None
+        if isinstance(backend, MergedSkillsBackend):
+            found = backend.configured_path(found)
+        return found.parent.as_posix()
 
     def format_skills_list(self, skills: list[SkillMetadata]) -> str:
         if not any(skill.get("directory") for skill in skills):
