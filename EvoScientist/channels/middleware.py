@@ -863,7 +863,7 @@ class GroupHistoryMiddleware(InboundMiddleware):
             raw = dataclasses.replace(
                 raw,
                 text=history_context
-                + "\n\n[Current message - respond to this]\n"
+                + f"\n\n[Current message from: {raw.sender_id} - respond to this]\n"
                 + raw.text,
             )
         self._buffer.clear(raw.chat_id)

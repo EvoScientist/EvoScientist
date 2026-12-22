@@ -364,12 +364,12 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         self.debounce_step: float = 0.5
         self.max_debounce: float = 5.0
 
-        # Per-sender message buffers for debouncing
-        self._message_buffers: dict[str, list[str]] = {}
-        self._message_metadata: dict[str, dict] = {}
-        self._message_media: dict[str, list[str]] = {}
-        self._message_ids: dict[str, str] = {}
-        self._debounce_tasks: dict[str, asyncio.Task] = {}
+        # Message buffers for debouncing, keyed by (chat_id, sender_id)
+        self._message_buffers: dict[tuple[str, str], list[str]] = {}
+        self._message_metadata: dict[tuple[str, str], dict] = {}
+        self._message_media: dict[tuple[str, str], list[str]] = {}
+        self._message_ids: dict[tuple[str, str], str] = {}
+        self._debounce_tasks: dict[tuple[str, str], asyncio.Task] = {}
 
         # Mention gating: "always" | "group" | "off"
         self.require_mention: str = getattr(config, "require_mention", "group")
@@ -377,9 +377,9 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         # DM policy: "open" | "allowlist"
         self.dm_policy: str = getattr(config, "dm_policy", "allowlist")
 
-        # Per-sender is_group / was_mentioned for debounce merge
-        self._message_is_group: dict[str, bool] = {}
-        self._message_was_mentioned: dict[str, bool] = {}
+        # is_group / was_mentioned for debounce merge, same key
+        self._message_is_group: dict[tuple[str, str], bool] = {}
+        self._message_was_mentioned: dict[tuple[str, str], bool] = {}
 
         # Retry configuration (auto-resolved from channel name)
         from .retry import DEFAULT_RETRY, RETRY_PRESETS, RetryConfig
@@ -499,12 +499,12 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
                 _logger.debug(f"{self.name} debounce task shutdown error: {e}")
         self._debounce_tasks.clear()
 
-        for sender in list(self._message_buffers.keys()):
+        for key in list(self._message_buffers.keys()):
             try:
-                await self._process_buffered_messages(sender)
+                await self._process_buffered_messages(key)
             except Exception as e:
                 _logger.error(
-                    f"{self.name} failed to flush buffered messages for {sender}: {e}"
+                    f"{self.name} failed to flush buffered messages for {key}: {e}"
                 )
 
         await self._typing_manager.stop_all()
@@ -1185,6 +1185,7 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
     async def queue_message(self, msg: InboundMessage) -> None:
         """Buffer *msg* with debounce, then publish to bus."""
         sender = msg.sender_id
+        key = (msg.chat_id, sender)
 
         if self._on_activity:
             try:
@@ -1193,14 +1194,14 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
                 pass
 
         # Slash commands are control messages, not prompt fragments. Flush any
-        # prompt already waiting for this sender, then publish the command as
+        # prompt this sender has waiting in this chat, then publish the command as
         # its own message so either arrival order cannot newline-merge them.
         if is_slash_command(msg.content) and self._bus:
             # A flush removes itself from this mapping before awaiting the bus
             # publish.  Therefore a task still present here has not detached
             # its buffered payload yet and is safe to cancel; an in-flight,
             # backpressured publish is deliberately left alone.
-            debounce_task = self._debounce_tasks.pop(sender, None)
+            debounce_task = self._debounce_tasks.pop(key, None)
             if debounce_task is not None:
                 debounce_task.cancel()
                 try:
@@ -1213,61 +1214,62 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
                     if current is not None and current.cancelling() > 0:
                         raise
             try:
-                await self._process_buffered_messages(sender)
+                await self._process_buffered_messages(key)
             except Exception:
                 _logger.error(
-                    f"{self.name} buffered-prompt flush failed for {sender}; "
+                    f"{self.name} buffered-prompt flush failed for {key}; "
                     "publishing the command anyway",
                     exc_info=True,
                 )
             await self._bus.publish_inbound(msg)
             return
 
-        if sender not in self._message_buffers:
-            self._message_buffers[sender] = []
-            self._message_metadata[sender] = msg.metadata
-            self._message_media[sender] = []
-            self._message_is_group[sender] = msg.is_group
-            self._message_was_mentioned[sender] = msg.was_mentioned
-        self._message_buffers[sender].append(msg.content)
+        if key not in self._message_buffers:
+            self._message_buffers[key] = []
+            self._message_metadata[key] = msg.metadata
+            self._message_media[key] = []
+            self._message_is_group[key] = msg.is_group
+            self._message_was_mentioned[key] = msg.was_mentioned
+        self._message_buffers[key].append(msg.content)
         if msg.message_id:
-            self._message_ids[sender] = msg.message_id
+            self._message_ids[key] = msg.message_id
         if msg.media:
-            self._message_media[sender].extend(msg.media)
+            self._message_media[key].extend(msg.media)
 
-        if sender in self._debounce_tasks:
-            self._debounce_tasks[sender].cancel()
+        if key in self._debounce_tasks:
+            self._debounce_tasks[key].cancel()
 
-        msg_count = len(self._message_buffers[sender])
+        msg_count = len(self._message_buffers[key])
         wait = min(
             self.initial_debounce + (msg_count - 1) * self.debounce_step,
             self.max_debounce,
         )
-        _logger.debug(f"Debounce for {sender}: {wait:.1f}s (message #{msg_count})")
+        _logger.debug(f"Debounce for {key}: {wait:.1f}s (message #{msg_count})")
 
-        async def debounce_callback(_s=sender, _w=wait):
+        async def debounce_callback(_k=key, _w=wait):
             await asyncio.sleep(_w)
             try:
-                await self._process_buffered_messages(_s)
+                await self._process_buffered_messages(_k)
             except Exception:
                 _logger.error(
-                    f"{self.name} debounce flush error for {_s}", exc_info=True
+                    f"{self.name} debounce flush error for {_k}", exc_info=True
                 )
 
-        self._debounce_tasks[sender] = asyncio.create_task(debounce_callback())
+        self._debounce_tasks[key] = asyncio.create_task(debounce_callback())
 
-    async def _process_buffered_messages(self, sender: str) -> None:
-        """Flush buffered messages for *sender* and publish to bus."""
-        if sender not in self._message_buffers:
+    async def _process_buffered_messages(self, key: tuple[str, str]) -> None:
+        """Flush the messages buffered under *key*, ``(chat_id, sender_id)``."""
+        if key not in self._message_buffers:
             return
 
-        messages = self._message_buffers.pop(sender, [])
-        metadata = self._message_metadata.pop(sender, None)
-        media = self._message_media.pop(sender, [])
-        message_id = self._message_ids.pop(sender, "")
-        is_group = self._message_is_group.pop(sender, False)
-        was_mentioned = self._message_was_mentioned.pop(sender, True)
-        self._debounce_tasks.pop(sender, None)
+        chat_id, sender = key
+        messages = self._message_buffers.pop(key, [])
+        metadata = self._message_metadata.pop(key, None)
+        media = self._message_media.pop(key, [])
+        message_id = self._message_ids.pop(key, "")
+        is_group = self._message_is_group.pop(key, False)
+        was_mentioned = self._message_was_mentioned.pop(key, True)
+        self._debounce_tasks.pop(key, None)
         if not messages:
             return
 
@@ -1275,7 +1277,6 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         _logger.info(f"Processing {len(messages)} merged message(s) from {sender}")
 
         if self._bus:
-            chat_id = (metadata or {}).get("chat_id", sender)
             inbound = InboundMessage(
                 channel=self.name,
                 sender_id=sender,

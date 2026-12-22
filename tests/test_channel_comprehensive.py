@@ -37,6 +37,7 @@ from EvoScientist.channels.bus.events import (
     OutboundMessage as BusOutbound,
 )
 from EvoScientist.channels.bus.message_bus import MessageBus
+from EvoScientist.channels.capabilities import ChannelCapabilities
 from EvoScientist.channels.channel_manager import AccountManager, ChannelManager
 from EvoScientist.channels.consumer import InboundConsumer
 from EvoScientist.channels.formatter import convert_markdown
@@ -63,15 +64,16 @@ class ManualClock:
         self._now += seconds
 
 
-async def _flush_debounce(ch: StubChannel, sender: str) -> None:
-    task = ch._debounce_tasks.get(sender)
+async def _flush_debounce(ch: StubChannel, chat: str, sender: str) -> None:
+    key = (chat, sender)
+    task = ch._debounce_tasks.get(key)
     if task is not None:
         task.cancel()
         try:
             await task
         except asyncio.CancelledError:
             pass
-    await ch._process_buffered_messages(sender)
+    await ch._process_buffered_messages(key)
 
 
 async def _wait_for_async(predicate) -> None:
@@ -709,34 +711,66 @@ class TestInboundPipeline:
         assert msg.is_group is True
         assert msg.was_mentioned is True
 
+    async def test_group_history_names_every_sender(self):
+        class GroupChannel(StubChannel):
+            capabilities = ChannelCapabilities(groups=True, mentions=True)
+
+        ch = GroupChannel()
+        for sender, text, mentioned in [
+            ("u2", "chatter", False),
+            ("u1", "do it", True),
+        ]:
+            await ch._enqueue_raw(
+                RawIncoming(
+                    sender_id=sender,
+                    chat_id="c1",
+                    text=text,
+                    is_group=True,
+                    was_mentioned=mentioned,
+                )
+            )
+        content = (await ch._queue.get()).content
+        assert "[from: u2] chatter" in content
+        assert content.endswith("[Current message from: u1 - respond to this]\ndo it")
+
 
 class TestChannelDebounce:
     async def test_rapid_messages_merged(self):
-        """[B-05] Multiple rapid messages should be merged."""
+        """[B-05] Rapid messages merge per sender and chat, never across them."""
 
         bus = MessageBus()
         ch = StubChannel()
         ch.set_bus(bus)
-        ch.initial_debounce = 0.1
-        ch.max_debounce = 0.3
 
-        for i in range(3):
-            msg = InboundMessage(
-                channel="stub",
-                sender_id="u1",
-                chat_id="c1",
-                content=f"part{i}",
-                message_id=f"m{i}",
-                metadata={"chat_id": "c1"},
+        for i, (chat, sender) in enumerate(
+            [("c1", "u1"), ("dm", "u1"), ("c1", "u2"), ("c1", "u1"), ("dm", "u1")]
+        ):
+            await ch.queue_message(
+                InboundMessage(
+                    channel="stub",
+                    sender_id=sender,
+                    chat_id=chat,
+                    content=f"part{i}",
+                    message_id=f"m{i}",
+                    metadata={"chat_id": chat},
+                )
             )
-            await ch.queue_message(msg)
+        # A command flushes only its own chat.
+        await ch.queue_message(
+            InboundMessage(
+                channel="stub", sender_id="u1", chat_id="dm", content="/stop"
+            )
+        )
+        await _flush_debounce(ch, "c1", "u1")
+        await _flush_debounce(ch, "c1", "u2")
 
-        await _flush_debounce(ch, "u1")
-        assert bus.inbound.qsize() == 1
-        received = await bus.consume_inbound()
-        assert "part0" in received.content
-        assert "part1" in received.content
-        assert "part2" in received.content
+        received = [await bus.consume_inbound() for _ in range(bus.inbound.qsize())]
+        assert [(m.chat_id, m.sender_id, m.content) for m in received] == [
+            ("dm", "u1", "part1\npart4"),
+            ("dm", "u1", "/stop"),
+            ("c1", "u1", "part0\npart3"),
+            ("c1", "u2", "part2"),
+        ]
 
     async def test_command_flushes_pending_prompt_as_separate_message(self):
         bus = MessageBus()
@@ -793,11 +827,12 @@ class TestChannelDebounce:
                 message_id="m1",
             )
         )
-        flush_task = ch._debounce_tasks["u1"]
+        flush_task = ch._debounce_tasks["c1", "u1"]
         await asyncio.wait_for(
             _wait_for_async(
                 lambda: (
-                    "u1" not in ch._message_buffers and "u1" not in ch._debounce_tasks
+                    ("c1", "u1") not in ch._message_buffers
+                    and ("c1", "u1") not in ch._debounce_tasks
                 )
             ),
             timeout=1.0,
@@ -843,7 +878,7 @@ class TestChannelDebounce:
                 raise
 
         debounce_task = asyncio.create_task(slow_to_cancel())
-        ch._debounce_tasks["u1"] = debounce_task
+        ch._debounce_tasks["c1", "u1"] = debounce_task
         command_task = asyncio.create_task(
             ch.queue_message(
                 InboundMessage(
@@ -880,7 +915,7 @@ class TestChannelDebounce:
             )
         )
 
-        async def _boom(sender):
+        async def _boom(key):
             raise RuntimeError("flush broke")
 
         ch._process_buffered_messages = _boom
@@ -920,7 +955,7 @@ class TestChannelDebounce:
                 message_id="m2",
             )
         )
-        await _flush_debounce(ch, "u1")
+        await _flush_debounce(ch, "c1", "u1")
 
         first = await bus.consume_inbound()
         second = await bus.consume_inbound()
@@ -955,7 +990,7 @@ class TestChannelDebounce:
         )
         await ch.queue_message(msg1)
         await ch.queue_message(msg2)
-        await _flush_debounce(ch, "u1")
+        await _flush_debounce(ch, "c1", "u1")
 
         received = await bus.consume_inbound()
         # BUG: metadata is from msg1 only; msg2's metadata is lost
@@ -1712,66 +1747,33 @@ class TestInboundConsumer:
         msg = BusInbound(channel="tg", sender_id="u1", chat_id="c1", content="hi")
         assert msg.session_key == "tg:c1"
 
-    async def test_get_thread_id_creates_unique(self, tmp_path):
-        consumer = self._make_consumer(
-            tmp_path,
-            graph_gateway=FakeGraphGateway(
-                generated_thread_ids=["thread-a", "thread-b"]
-            ),
-        )
-        tid1 = await consumer._get_thread_id("stub:c1")
-        tid2 = await consumer._get_thread_id("other:c1")
-        assert tid1 != tid2
-
-    async def test_get_thread_id_returns_same_for_same_chat(self, tmp_path):
-        consumer = self._make_consumer(
-            tmp_path, graph_gateway=FakeGraphGateway(generated_thread_ids=["thread-a"])
-        )
-        tid1 = await consumer._get_thread_id("stub:c1")
-        tid2 = await consumer._get_thread_id("stub:c1")
-        assert tid1 == tid2
-
-    async def test_shared_thread_id_bug(self, tmp_path):
-        """[B-20] A non-empty thread_id gives chats unique IDs with a shared prefix."""
-        bus = MessageBus()
-        mgr = ChannelManager(bus, media_dir=tmp_path)
-        mgr.register(StubChannel())
-        consumer = InboundConsumer(
-            bus=bus,
-            manager=mgr,
-            agent=MagicMock(),
-            thread_id="shared_thread",  # Non-empty!
-            workspace=Workspace("/tmp/channel-project"),
-            graph_gateway=FakeGraphGateway(),
-        )
-        tid1 = await consumer._get_thread_id("stub:group-1")
-        tid2 = await consumer._get_thread_id("stub:dm-1")
-        assert tid1 != tid2
-        assert tid1 == "shared_thread:stub:group-1"
-        assert tid2 == "shared_thread:stub:dm-1"
-
     @pytest.mark.parametrize("prefix", ["", "shared_thread"])
     async def test_chat_threads_isolate_chats_and_share_group(self, tmp_path, prefix):
         group_started = asyncio.Event()
         release_group = asyncio.Event()
 
         async def stream(request):
-            if request.message == "group first":
+            if request.message.endswith("group first"):
                 group_started.set()
                 await release_group.wait()
             yield {"type": "done", "content": request.message}
 
         gateway = FakeGraphGateway(
-            stream=stream, generated_thread_ids=["thread-group", "thread-dm"]
+            stream=stream,
+            generated_thread_ids=["thread-group", "thread-dm", "thread-other"],
         )
         consumer = self._make_consumer(tmp_path, graph_gateway=gateway)
         consumer.thread_id = prefix
         task = asyncio.create_task(consumer.run())
 
-        async def send(sender, chat, content):
+        async def send(sender, chat, content, channel="stub"):
             await consumer.bus.publish_inbound(
                 BusInbound(
-                    channel="stub", sender_id=sender, chat_id=chat, content=content
+                    channel=channel,
+                    sender_id=sender,
+                    chat_id=chat,
+                    content=content,
+                    is_group=chat == "group-1",
                 )
             )
 
@@ -1784,22 +1786,38 @@ class TestInboundConsumer:
             await send("u1", "dm-1", "dm first")
             assert (await reply()).content == "dm first"
             release_group.set()
-            assert (await reply()).content == "group first"
+            assert (await reply()).content == "[from: u1] group first"
             await send("u2", "group-1", "group again")
-            assert (await reply()).content == "group again"
+            assert (await reply()).content == "[from: u2] group again"
+            # A skill command must reach the agent with its slash in front.
+            await send("u2", "group-1", "/my-skill go")
+            assert (await reply()).content == "/my-skill go"
             await send("u1", "dm-1", "dm again")
             assert (await reply()).content == "dm again"
+            await send("u1", "dm-1", "same id", channel="other")
+            assert (await reply()).content == "same id"
         finally:
             release_group.set()
             await consumer.stop()
             await task
 
-        group, dm = (
-            ("shared_thread:stub:group-1", "shared_thread:stub:dm-1")
+        group, dm, other = (
+            (
+                "shared_thread:stub:group-1",
+                "shared_thread:stub:dm-1",
+                "shared_thread:other:dm-1",
+            )
             if prefix
-            else ("thread-group", "thread-dm")
+            else ("thread-group", "thread-dm", "thread-other")
         )
-        assert [r.thread_id for r in gateway.requests] == [group, dm, group, dm]
+        assert [r.thread_id for r in gateway.requests] == [
+            group,
+            dm,
+            group,
+            group,
+            dm,
+            other,
+        ]
 
     @staticmethod
     def _busy_gateway(refusals: int) -> FakeGraphGateway:
@@ -2113,7 +2131,7 @@ class TestIntegration:
 
         # Now simulate the bus path via queue_message
         await ch.queue_message(inbound)
-        await _flush_debounce(ch, "user1")
+        await _flush_debounce(ch, "chat1", "user1")
         assert bus.inbound_size == 1
 
     async def test_outbound_dispatch_with_media(self, tmp_path):

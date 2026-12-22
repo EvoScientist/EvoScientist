@@ -37,6 +37,7 @@ from .interaction import (
     ApprovalPolicy,
     InteractionIO,
     PendingReplyRegistry,
+    is_slash_command,
     is_stop_command,
     resolve_approval,
     resolve_ask_user,
@@ -624,6 +625,10 @@ class InboundConsumer:
         caller can refeed it as a new agent turn after this one unwinds.
         """
         stream_input: GraphRunInput = msg.content
+        # People in a group share the thread, so name the sender. A slash
+        # command must keep its leading slash (``/skill-name`` pins a skill).
+        if msg.is_group and not is_slash_command(msg.content):
+            stream_input = f"[from: {msg.sender_id}] {msg.content}"
         # A reply to start a new turn once this one ends; lost if it fails.
         refeed_msg: InboundMessage | None = None
 
