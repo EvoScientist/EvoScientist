@@ -869,8 +869,7 @@ def test_windows_skill_folder_by_drive_path_is_kept(monkeypatch, uses_bash, pref
     word = prefix + "C:/Users/me/.evoscientist/skills/demo/scripts/run.bat"
     command = "call " + word + ('"' if prefix == '"' else "")
 
-    converted, _ = backends._convert_command_paths(
-        command, workspace_root=r"C:\Users\me\demo", workspace_name="demo"
-    )
+    converted, error = backends.prepare_sandbox_command(command, r"C:\Users\me\demo")
 
+    assert error is None
     assert converted == command
