@@ -153,6 +153,7 @@ def build_async_subagent_graph(
         chat_model=model,
         unattended=name == "scheduler",
         model_retry_honors_run_key=name != "scheduler",
+        skills=spec.get("skills"),
     )
 
     if name == "scheduler":
