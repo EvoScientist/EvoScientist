@@ -294,7 +294,9 @@ class ExtraWritePathsMiddleware(AgentMiddleware):
                 calls.append(call)
             if calls != last.tool_calls:
                 update["messages"] = [last.model_copy(update={"tool_calls": calls})]
-        if verdicts or state.get(VERDICTS_KEY):
+        # A reply whose calls carry the field replaces them all; another
+        # reply's calls never read them.
+        if verdicts:
             update[VERDICTS_KEY] = verdicts
         return update or None
 

@@ -402,7 +402,11 @@ async def test_paths_start_in_the_working_folder_and_at_home(
     monkeypatch.setenv("HOME", str(home))
     (tmp_path / "ws" / "runs" / "r1" / "sub").mkdir(parents=True)
     call = _call(
-        "c1", "execute", command="echo hi", extra_write_paths=["sub", "~/dotfiles"]
+        "c1",
+        "execute",
+        command="echo hi",
+        # The same folder twice is added once.
+        extra_write_paths=["sub", "~/dotfiles", "./sub/"],
     )
     agent = create_cli_agent(
         work_dir=tmp_path / "ws" / "runs" / "r1",
@@ -419,12 +423,13 @@ async def test_paths_start_in_the_working_folder_and_at_home(
     parked = await agent.ainvoke({"messages": [("user", "go")]}, config=_config())
     await agent.ainvoke(_resume(parked["__interrupt__"][0], APPROVE), _config())
 
-    assert launcher.extra == [
-        (
-            str((tmp_path / "ws" / "runs" / "r1" / "sub").resolve()),
-            str((home / "dotfiles").resolve()),
-        )
+    expected = [
+        str((tmp_path / "ws" / "runs" / "r1" / "sub").resolve()),
+        str((home / "dotfiles").resolve()),
     ]
+    (request,) = parked["__interrupt__"][0].value["action_requests"]
+    assert request["args"]["extra_write_paths"] == expected
+    assert launcher.extra == [tuple(expected)]
 
 
 # --------------------------------------------------------------------------- #

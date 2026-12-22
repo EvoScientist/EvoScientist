@@ -5055,7 +5055,8 @@ class TestRunNeverPauses:
 
     @pytest.mark.parametrize(
         ("never_pauses", "suppressed", "expected"),
-        [(True, False, True), (False, True, True), (False, False, False)],
+        # A graph built to never pause: tests/test_hitl.py, through execute.
+        [(False, True, True), (False, False, False)],
     )
     def test_the_graph_or_the_run(
         self, tmp_path, monkeypatch, never_pauses, suppressed, expected
