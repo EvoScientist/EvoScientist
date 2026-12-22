@@ -209,10 +209,11 @@ class ExtraWritePathsMiddleware(AgentMiddleware):
     # -- the model's schema ------------------------------------------------ #
     def _offered(self) -> bool:
         shell = _shell(self._backend)
+        # The sandbox first: without it the run's config is not read.
         return (
             shell is not None
-            and not shell.run_never_pauses()
             and shell.command_sandbox.state.on
+            and not shell.run_never_pauses()
         )
 
     def _with_field(self, request: ModelRequest, offered: bool) -> ModelRequest:
