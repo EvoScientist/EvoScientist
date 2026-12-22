@@ -247,6 +247,7 @@ def test_a_call_refused_before_the_card_stays_refused(tmp_path, launcher, outsid
     [
         ("/somewhere", "must be a list of paths"),
         ([""], "must be a list of paths"),
+        (["a\x00b"], "not a usable path"),
         (["config"], "EvoScientist's config folder"),
         (["data"], "EvoScientist's data folder"),
         (["data/sessions"], "EvoScientist's data folder"),
