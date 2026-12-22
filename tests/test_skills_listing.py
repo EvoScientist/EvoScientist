@@ -214,9 +214,15 @@ async def test_main_agent_and_sync_subagent_list_folders_once(tiers):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
-async def test_linked_tier_lists_folders_by_its_configured_path(tiers, tmp_path):
-    """Stands in for a mapped network drive, which resolves to a server path."""
+@pytest.mark.parametrize("target", ["outside", "inside_the_workspace_tier"])
+async def test_linked_tier_lists_folders_by_its_configured_path(
+    tiers, tmp_path, target
+):
+    """Stands in for a mapped network drive, which resolves to a server path;
+    a link into another tier still lists the tier that served the skill."""
     real = tmp_path / "real-global"
+    if target == "inside_the_workspace_tier":
+        real = tiers.workspace / "shared"
     _skill(real, "demo")
     tiers.global_ = tmp_path / "linked-global"
     tiers.global_.symlink_to(real)
