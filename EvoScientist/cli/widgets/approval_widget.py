@@ -109,14 +109,13 @@ class ApprovalWidget(AnswerList):
 
         for i, req in enumerate(self._action_requests, 1):
             name = req.get("name", "")
-            args = req.get("args")
-            target = approval_target(name, args)
+            target = approval_target(name, req.get("args"))
             if count > 1:
                 target = f"{i}. {name}: {target}"
             yield Static(
                 Text(target or name, style="bold #f59e0b"), classes="approval-command"
             )
-            for path in shown_extra_write_paths(args):
+            for path in shown_extra_write_paths(req):
                 yield Static(Text(f"extra write path: {path}"), classes="approval-path")
         if asks_a_person(self._action_requests):
             yield Static(

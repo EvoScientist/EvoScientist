@@ -267,14 +267,13 @@ def format_approval_prompt(
     lines = ["⚠️ Approval Required\n"]
     for i, req in enumerate(action_requests, 1):
         name = req.get("name", "")
-        args = req.get("args")
-        target = approval_target(name, args)
+        target = approval_target(name, req.get("args"))
         if target:
             lines.append(f"  {i}. {name}: {target}")
         else:
             lines.append(f"  {i}. {name}")
         lines.extend(
-            f"     extra write path: {path}" for path in shown_extra_write_paths(args)
+            f"     extra write path: {path}" for path in shown_extra_write_paths(req)
         )
     if asks_a_person(action_requests):
         lines.append('"Approve all" does not cover calls with extra write paths.')
@@ -387,7 +386,7 @@ def _resolve_one_action_request(req: dict, settings: ApprovalSettings) -> dict |
     ``auto_approve``. ``None`` covers PROMPT verdicts, always-prompt tools,
     and malformed requests.
     """
-    from ..backends import carries_extra_write_paths
+    from ..backends import is_extra_write_paths_call
     from ..config.settings import HITL_ALWAYS_PROMPT_TOOLS, HITL_SHELL_TOOLS
 
     if not isinstance(req, dict):
@@ -396,7 +395,7 @@ def _resolve_one_action_request(req: dict, settings: ApprovalSettings) -> dict |
     if not isinstance(name, str) or not name:
         return None
     # Only a person approves the paths a command may write beyond the sandbox.
-    if carries_extra_write_paths(req.get("args")):
+    if is_extra_write_paths_call(req):
         return None
     # dangerous_mode keeps its "trust everything" meaning: it must approve
     # ahead of the always-prompt set, or a --dangerous session is interrupted

@@ -35,6 +35,7 @@ from ..backends import (
     CustomSandboxBackend,
     carries_extra_write_paths,
     current_extra_write_paths,
+    is_extra_write_paths_call,
 )
 
 if TYPE_CHECKING:
@@ -168,7 +169,7 @@ def approval_override(request: Any) -> bool | None:
     carries ``extra_write_paths`` that may run), ``False`` when it must not
     (they were refused: the tool returns the refusal), ``None`` otherwise."""
     tool_call = getattr(request, "tool_call", None) or {}
-    if not carries_extra_write_paths(tool_call.get("args")):
+    if not is_extra_write_paths_call(tool_call):
         return None
     return _refusal(tool_call, getattr(request, "state", None)) is None
 

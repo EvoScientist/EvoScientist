@@ -130,6 +130,21 @@ class TestApprovalPolicyAutoDecision:
 
         assert policy.decision_snapshot("tg:c1", requests) == (None, {})
 
+    @pytest.mark.parametrize("answer", ["dangerous_mode", "session grant"])
+    def test_the_key_on_another_tool_is_not_the_field(self, monkeypatch, answer):
+        monkeypatch.setattr(
+            "EvoScientist.EvoScientist._ensure_config",
+            lambda: self._cfg(dangerous_mode=answer == "dangerous_mode"),
+        )
+        policy = self._policy()
+        if answer == "session grant":
+            policy.grant_session("tg:c1")
+        stray = {"file_path": "/f.txt", "extra_write_paths": ["~"]}
+
+        assert policy.auto_decision("tg:c1", [{"name": "delete", "args": stray}]) == [
+            {"type": "approve"}
+        ]
+
     def test_non_shell_tool_cleared(self, monkeypatch):
         monkeypatch.setattr(
             "EvoScientist.EvoScientist._ensure_config",

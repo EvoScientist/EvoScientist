@@ -2000,13 +2000,12 @@ def _prompt_hitl_approval(
     panel_text = Text()
     for i, req in enumerate(action_requests):
         name = req.get("name", "")
-        args = req.get("args")
-        target = approval_target(name, args)
+        target = approval_target(name, req.get("args"))
         desc = f"{name}: {target}" if target else name
         if panel_text.plain:
             panel_text.append("\n")
         panel_text.append(f"  {i + 1}. {desc}", style="yellow")
-        for path in shown_extra_write_paths(args):
+        for path in shown_extra_write_paths(req):
             panel_text.append(f"\n       extra write path: {path}", style="yellow")
     if asks_a_person(action_requests):
         panel_text.append(

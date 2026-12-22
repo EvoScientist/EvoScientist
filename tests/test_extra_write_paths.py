@@ -325,6 +325,21 @@ async def test_a_call_carrying_the_field_where_it_is_not_offered_is_refused(
         assert launcher.extra == []
 
 
+async def test_the_key_on_another_tool_does_not_park_a_run_that_never_pauses(
+    tmp_path, launcher
+):
+    (tmp_path / "ws").mkdir()
+    (tmp_path / "ws" / "f.txt").write_text("x")
+    call = _call("c1", "delete", file_path="/f.txt", extra_write_paths=["~"])
+    agent = _agent(tmp_path, [AIMessage("", tool_calls=[call])])
+
+    result = await agent.ainvoke(
+        {"messages": [("user", "go")]}, config=_config(suppressed=True)
+    )
+
+    assert not result.get("__interrupt__")
+
+
 @pytest.mark.parametrize("changed", [False, True])
 async def test_the_card_shows_where_a_link_leads_and_that_is_what_is_bound(
     tmp_path, launcher, outside, changed
