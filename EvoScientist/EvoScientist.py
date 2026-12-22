@@ -1214,11 +1214,14 @@ def _get_default_middleware(
             )
         )
 
-    # Main agent only: sync sub-agents never inherit skills_metadata, so each
-    # task call rescans anyway; /skill-name input only comes from the user.
+    # Main agent only: /skill-name input only comes from the user.
     if not for_async_subagent:
         mw.append(SkillPinMiddleware())
-        mw.append(SkillsReloadMiddleware())
+    # Every run rescans, async sub-agent threads included (continued with
+    # update_async_task), so the folders the skills listing names match the
+    # files read_file serves; sync sub-agents never inherit skills_metadata,
+    # so each task call rescans anyway.
+    mw.append(SkillsReloadMiddleware())
 
     # SummarizationMiddleware with per-run context limits (#466): deepagents
     # installs its own (frozen on the construction model's window) inside the
