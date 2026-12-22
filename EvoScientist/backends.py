@@ -384,6 +384,27 @@ def carries_extra_write_paths(args: Any) -> bool:
     )
 
 
+def shown_extra_write_paths(args: Any) -> list[str]:
+    """A call's ``extra_write_paths`` as an approval card shows them: in
+    full and as named, one per line; a malformed value as it came."""
+    if not carries_extra_write_paths(args):
+        return []
+    value = args[EXTRA_WRITE_PATHS]
+    if isinstance(value, list):
+        return [str(path) for path in value]
+    return [str(value)]
+
+
+def asks_a_person(action_requests: Any) -> bool:
+    """Whether an approval card holds a call that only a person may answer:
+    one that carries ``extra_write_paths``. No session grant, allow list or
+    ``auto_approve`` answers such a card."""
+    return isinstance(action_requests, list) and any(
+        isinstance(req, dict) and carries_extra_write_paths(req.get("args"))
+        for req in action_requests
+    )
+
+
 def is_hitl_suppressed(config=None) -> bool:
     """Whether the current run has HITL suppressed via ``configurable``.
 
