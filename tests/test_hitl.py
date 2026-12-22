@@ -431,21 +431,34 @@ async def _card_text(surface: str) -> str:
         return console.export_text()
     pytest.importorskip("textual")
     from textual.app import App
+    from textual.containers import VerticalScroll
     from textual.widgets import Static
 
     from EvoScientist.cli.widgets.approval_widget import ApprovalWidget
 
+    # More paths than the screen has rows, and a long one that wraps.
+    many = [f"~/folder-{n}" for n in range(25)]
+    card = [
+        _CARD[0],
+        {**_CARD[1], "args": {**_CARD[1]["args"], "extra_write_paths": [*_SHOWN[:2], "a\nb", *many]}},
+    ]  # fmt: skip
+
     class _Host(App):
         def compose(self):
-            yield ApprovalWidget(_CARD)
+            # As the TUI mounts it: in the scrolling chat.
+            with VerticalScroll():
+                yield ApprovalWidget(card)
 
     app = _Host()
-    # Narrow: the long path wraps.
-    async with app.run_test(size=(60, 40)):
+    async with app.run_test(size=(60, 24)) as pilot:
         widget = app.query_one(ApprovalWidget)
-        # The options stay on the card, whatever the paths take.
+        app.query_one(VerticalScroll).scroll_end(animate=False)
+        await pilot.pause()
+        # Every path and the options are on the card, and the chat reaches them.
+        for row in [*widget.query(".approval-path"), *widget.query(".approval-option")]:
+            assert widget.content_region.contains_region(row.region)
         for option in widget.query(".approval-option"):
-            assert widget.content_region.contains_region(option.region)
+            assert app.screen.region.contains_region(option.region)
         return "\n".join(
             str(s.render()).replace("\n", "")
             if "approval-path" in s.classes

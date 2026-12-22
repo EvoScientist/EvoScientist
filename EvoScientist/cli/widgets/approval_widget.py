@@ -38,14 +38,13 @@ class ApprovalWidget(Widget):
     DEFAULT_CSS = """
     ApprovalWidget {
         height: auto;
-        max-height: 12;
         margin: 1 0;
         padding: 0 1;
         background: $surface;
         border: solid $warning;
     }
-    ApprovalWidget.-extra-write-paths {
-        max-height: 100vh;
+    ApprovalWidget.-compact {
+        max-height: 12;
     }
     ApprovalWidget .approval-title {
         height: 1;
@@ -115,6 +114,10 @@ class ApprovalWidget(Widget):
         self._action_requests = action_requests
         self._selected = 0
         self._option_widgets: list[Static] = []
+        # A card with extra write paths shows every path in full, however
+        # many: no cap, so the chat scrolls to the options.
+        if not asks_a_person(action_requests):
+            self.add_class("-compact")
 
     @staticmethod
     def _extract_command(args: dict) -> str:
@@ -171,10 +174,6 @@ class ApprovalWidget(Widget):
         )
 
     def on_mount(self) -> None:
-        # The paths are shown in full and may wrap: no cap on such a card, so
-        # the options stay on screen whatever the terminal's width.
-        if asks_a_person(self._action_requests):
-            self.add_class("-extra-write-paths")
         self._update_options()
         self.focus()
 
