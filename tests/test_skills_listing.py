@@ -122,6 +122,9 @@ async def test_each_skill_lists_the_folder_it_is_served_from(tiers, mode):
     assert _line(only_global) in text
     assert _line(only_builtin) in text
     assert text.count(SKILL_PATHS_NOTE) == 1
+    # Reads stay on /skills/: read_file can't reach a global or built-in skill
+    # by its real folder.
+    assert "`read_file` under `/skills/<name>/`" in text
     folders = [
         line.split("`")[1] for line in text.splitlines() if "Skill directory:" in line
     ]
