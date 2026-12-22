@@ -125,6 +125,9 @@ def extra_write_paths_problem(value: Any, backend: Any) -> str | tuple[str, ...]
     }
     resolved: list[str] = []
     for named in value:
+        # The filesystem calls below raise on a NUL byte.
+        if "\0" in named:
+            return f"The command did not run: {named!r} is not a usable path."
         path = Path(os.path.realpath(shell.cwd / os.path.expanduser(named)))
         shown = named if named == str(path) else f"{named} ({path})"
         if path == Path(path.anchor):
