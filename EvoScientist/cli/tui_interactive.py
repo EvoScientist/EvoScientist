@@ -2920,7 +2920,12 @@ def run_textual_interactive(
                             # does, and it is checked before an answer is held
                             # so the loop cannot exit holding an unsent one.
                             # Only an answer produced by the grant carries it.
-                            if self._hitl_auto_approve:
+                            # It does not cover a card with extra_write_paths.
+                            from ..backends import asks_a_person
+
+                            if self._hitl_auto_approve and not asks_a_person(
+                                action_reqs
+                            ):
                                 if hitl_budget_stop(
                                     human_rounds=_human_rounds,
                                     total_rounds=_hitl_round,

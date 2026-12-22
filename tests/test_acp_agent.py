@@ -290,14 +290,19 @@ async def test_ask_mode_follows_the_allow_list_and_no_blanket_approval(
 
 
 @pytest.mark.parametrize(
-    ("tool", "grantable"),
-    [("execute", True), ("delete", False), ("schedule_task", False)],
+    ("tool", "args", "grantable"),
+    [
+        ("execute", {"paths": ["/x"]}, True),
+        ("delete", {"paths": ["/x"]}, False),
+        ("schedule_task", {"paths": ["/x"]}, False),
+        ("execute", {"command": "echo", "extra_write_paths": ["/x", "~/y"]}, False),
+    ],
 )
 async def test_permission_offers_a_session_grant_except_for_always_ask_tools(
-    monkeypatch, tmp_path, config, tool, grantable
+    monkeypatch, tmp_path, config, tool, args, grantable
 ):
     gateway = FakeGraphGateway(
-        stream=scripted_stream([[_approval(tool, {"paths": ["/x"]}), DONE], [DONE]])
+        stream=scripted_stream([[_approval(tool, args), DONE], [DONE]])
     )
     editor = FakeEditor("allow")
     agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
@@ -306,6 +311,30 @@ async def test_permission_offers_a_session_grant_except_for_always_ask_tools(
 
     kinds = {option.kind for option in editor.asked[0].options}
     assert ("allow_always" in kinds) is grantable
+    # The paths in full, also where only the title is shown (a folded call).
+    if "extra_write_paths" in args:
+        assert editor.asked[0].tool_call.title.endswith("(also writes /x, ~/y)")
+
+
+@pytest.mark.parametrize("answer", ["the grant", "auto mode"])
+async def test_no_automatic_answer_approves_extra_write_paths(
+    monkeypatch, tmp_path, config, answer
+):
+    field = {"command": "echo 2", "extra_write_paths": ["/x"]}
+    script = [[_approval(n=1), DONE], [DONE], [_approval("execute", field, n=2), DONE]]
+    gateway = FakeGraphGateway(stream=scripted_stream([*script, [DONE]]))
+    first = "allow-session" if answer == "the grant" else "allow"
+    editor = FakeEditor(first, "allow")
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+
+    await agent.prompt(session_id=sid, prompt=_text("first"))
+    if answer == "auto mode":
+        await agent.set_config_option(
+            config_id="mode", session_id=sid, value="auto-approve"
+        )
+    await agent.prompt(session_id=sid, prompt=_text("second"))
+
+    assert [a.tool_call.tool_call_id for a in editor.asked] == ["call-1", "call-2"]
 
 
 async def test_mode_switch_clears_grants_and_auto_mode_skips_approval(

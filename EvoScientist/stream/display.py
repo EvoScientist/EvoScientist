@@ -1644,7 +1644,10 @@ def _resolve_hitl_approval(
     # Session "approve all" is an explicit human opt-in → blanket-approve
     # everything (dangerous set included), unlike unattended auto_approve below.
     # Read here, before any prompt: the prompt is where the grant gets set.
-    if _session_auto_approve:
+    # The grant does not cover a card with extra_write_paths.
+    from ..backends import asks_a_person
+
+    if _session_auto_approve and not asks_a_person(action_requests):
         return _HitlResolution(
             [{"type": "approve"} for _ in action_requests],
             human_prompted=False,

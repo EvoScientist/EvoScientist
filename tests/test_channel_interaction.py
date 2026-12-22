@@ -110,6 +110,26 @@ class TestApprovalPolicyAutoDecision:
             {"type": "approve"}
         ]
 
+    @pytest.mark.parametrize(
+        "answer", ["dangerous_mode", "auto_approve", "allow list", "session grant"]
+    )
+    def test_extra_write_paths_are_left_to_a_person(self, monkeypatch, answer):
+        monkeypatch.setattr(
+            "EvoScientist.EvoScientist._ensure_config",
+            lambda: self._cfg(
+                dangerous_mode=answer == "dangerous_mode",
+                auto_approve=answer == "auto_approve",
+                allow="git" if answer == "allow list" else "",
+            ),
+        )
+        policy = self._policy()
+        if answer == "session grant":
+            policy.grant_session("tg:c1")
+        field = {"command": "git config --global user.x y", "extra_write_paths": ["~"]}
+        requests = [*self._reqs("git status"), {"name": "execute", "args": field}]
+
+        assert policy.decision_snapshot("tg:c1", requests) == (None, {})
+
     def test_non_shell_tool_cleared(self, monkeypatch):
         monkeypatch.setattr(
             "EvoScientist.EvoScientist._ensure_config",

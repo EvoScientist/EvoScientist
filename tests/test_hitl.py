@@ -256,6 +256,25 @@ class TestResolveHitlApproval:
         finally:
             disp._session_auto_approve = original
 
+    def test_rich_cli_session_grant_leaves_extra_write_paths_to_a_person(self):
+        import EvoScientist.stream.display as disp
+        from EvoScientist.stream.display import _resolve_hitl_approval
+
+        field = {"command": "git config --global user.x y", "extra_write_paths": ["~"]}
+        with (
+            patch.object(disp, "_session_auto_approve", True),
+            patch.object(
+                disp, "_prompt_hitl_approval", return_value=[{"type": "approve"}]
+            ) as prompt,
+        ):
+            result = _resolve_hitl_approval(
+                {"action_requests": [{"name": "execute", "args": field}]}
+            )
+
+        prompt.assert_called_once()
+        assert result.human_prompted is True
+        assert result.session_granted is False
+
     def test_rich_cli_approve_all_keeps_policy_reject(self):
         """A human "approve all" on a mixed batch (a prompt-needed delete plus a
         policy-rejected dangerous command) must keep the REJECT with its reason,
