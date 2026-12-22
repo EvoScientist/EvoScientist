@@ -90,11 +90,14 @@ class Bubblewrap:
             f"Commands run without the sandbox: {link} Then {RESTART}.",
         )
 
+    def refusal(self, scope: WriteScope) -> str | None:
+        return _replaceable_link(scope)
+
     def wrap(self, argv: list[str], scope: WriteScope, cwd: Path) -> Wrapped:
         # A link made after the session's check.
-        link = _replaceable_link(scope)
-        if link is not None:
-            raise SandboxRefused(f"The command did not run: {link}")
+        refused = self.refusal(scope)
+        if refused is not None:
+            raise SandboxRefused(f"The command did not run: {refused}")
         make_missing_folders((*scope.writable, *scope.reopened))
         scope = _without_missing(scope)
         read, write = os.pipe()
