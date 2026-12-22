@@ -1332,7 +1332,7 @@ def _hitl_when(request) -> bool:
 
 
 def _hitl_when_served(request) -> bool:
-    """``_hitl_when`` for the graph a server serves: only ``hitl_suppressed`` skips.
+    """``_hitl_when`` for the graph a server serves: no session grant.
 
     No server run has a use for the session grant (the server gateway drops
     it), so a client that sends the key anyway is still asked. A call with

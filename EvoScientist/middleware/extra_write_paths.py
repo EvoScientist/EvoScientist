@@ -59,7 +59,8 @@ _FIELD_DESCRIPTION = (
 _LINE = (
     "\n\nextra_write_paths: when a command must write outside the workspace, "
     "list the files or folders it writes there; a person approves each such "
-    "call, and the paths apply to that command only. A folder covers "
+    "call, and the paths apply to that command and the processes it starts, "
+    "not to later commands. A folder covers "
     "everything below it. A path must exist: when a program creates or "
     "replaces a file (git config --global writes ~/.gitconfig.lock), name its "
     "folder. Prefer writing in the workspace; a folder the user writes to "
@@ -165,9 +166,10 @@ def _refusal(tool_call: dict[str, Any], state: Any) -> str | None:
 
 
 def approval_override(request: Any) -> bool | None:
-    """For the approval rule: ``True`` when the call must be asked about (it
-    carries ``extra_write_paths`` that may run), ``False`` when it must not
-    (they were refused: the tool returns the refusal), ``None`` otherwise."""
+    """For the approval rule: ``True`` when the call must be asked about (an
+    ``execute`` call with ``extra_write_paths`` that may run), ``False`` when
+    it must not (they were refused: the tool returns the refusal), ``None``
+    for any other call, the key on another tool included."""
     tool_call = getattr(request, "tool_call", None) or {}
     if not is_extra_write_paths_call(tool_call):
         return None

@@ -24,12 +24,12 @@ Each editor session is an EvoScientist conversation in the folder the editor ope
 
 | Option | Values |
 |---|---|
-| Mode | **Ask**: the editor asks before shell commands, background processes, deletions and scheduled tasks. **Auto-approve**: they run without asking. |
+| Mode | **Ask**: the editor asks before shell commands, background processes, deletions and scheduled tasks. **Auto-approve**: they run without asking, except a shell command that asks to write paths outside the sandbox's scope (`extra_write_paths`), which always asks. |
 | Model | The models of every provider EvoScientist has credentials for. |
 
 A session starts in Auto-approve only when `auto_approve`, `auto_mode` or `dangerous_mode` is set in your config; otherwise it starts in Ask. Commands on your `shell_allow_list` run without asking in either mode. A turn that started in Auto-approve keeps running without asking: switching to Ask applies from your next prompt.
 
-When the editor asks, **Allow … for this conversation** covers later calls of the same tool in that session, also those of its sub-agents; for `execute` that is every shell command. It is not offered for deletions and scheduled tasks, and switching the mode withdraws it.
+When the editor asks, **Allow … for this conversation** covers later calls of the same tool in that session, also those of its sub-agents; for `execute` that is every shell command except one with `extra_write_paths`. It is not offered for deletions, scheduled tasks and such a command, and switching the mode withdraws it.
 
 **Reject** ends the turn, so your next prompt can say what to do instead. When the agent asked for several calls in one step and you allowed some of them, those run, the others are refused, and the turn carries on. A sub-agent's calls count on their own: rejecting all of them ends the turn. When another sub-agent is still working, the turn ends once it finishes and shows its result; stop the turn to cancel it instead.
 
