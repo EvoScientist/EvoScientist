@@ -11,17 +11,20 @@ from deepagents.middleware.skills import SkillMetadata, SkillsMiddleware
 from ..backends import _routed_file_path
 
 SKILL_PATHS_NOTE = (
-    "A skill's relative paths (`scripts/run.py`) resolve against its skill "
-    "directory above, not against `/skills/`. Run them from the workspace by "
-    "the full, quoted path, without `cd`."
+    "In commands, a skill's relative paths (`scripts/run.py`) resolve against "
+    "its skill directory above: run them from the workspace by the full, quoted "
+    "path, without `cd`. Read a skill's files with `read_file` under "
+    "`/skills/<name>/`."
 )
 
 
 class SkillsListingMiddleware(SkillsMiddleware):
     """deepagents' skills listing, plus the folder each skill is served from.
 
-    Skills name their scripts relative to their own folder, which the shell
-    cannot reach through the virtual ``/skills/`` path. The folder is found
+    Skills name their scripts relative to their own folder. Commands reach a
+    script by that real folder, which needs no rewrite of the virtual
+    ``/skills/`` path; file tools keep reading through ``/skills/``, which is
+    the only way they reach a global or built-in skill. The folder is found
     when the skills load, off the event loop, and kept in each skill's
     metadata under ``directory``; the listing only reads it. A skill without
     the key (a thread loaded before this middleware, or a folder that is not
