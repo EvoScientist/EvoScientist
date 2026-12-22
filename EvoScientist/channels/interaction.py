@@ -231,6 +231,8 @@ def format_approval_prompt(
     When *with_buttons* is True, the trailing "Reply: 1=Approve..."
     instruction is dropped — the buttons replace the textual cue.
     """
+    from ..backends import asks_a_person, shown_extra_write_paths
+
     lines = ["⚠️ Approval Required\n"]
     for i, req in enumerate(action_requests, 1):
         name = req.get("name", "")
@@ -246,6 +248,11 @@ def format_approval_prompt(
             lines.append(f"  {i}. {name}: {command}")
         else:
             lines.append(f"  {i}. {name}")
+        lines.extend(
+            f"     extra write path: {path}" for path in shown_extra_write_paths(args)
+        )
+    if asks_a_person(action_requests):
+        lines.append('"Approve all" does not cover calls with extra write paths.')
     if not with_buttons:
         lines.append("")
         lines.append("Reply: 1=Approve, 2=Reject, 3=Approve all")

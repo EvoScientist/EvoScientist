@@ -394,6 +394,70 @@ class TestInterruptEventParsing:
 # =============================================================================
 
 
+_LONG_PATH = "~/" + "/".join(["a-folder-with-a-long-name"] * 6)
+_CARD = [
+    {"name": "execute", "args": {"command": "ls"}},
+    {
+        "name": "execute",
+        "args": {
+            "command": "git config --global user.x y && " + "echo padding " * 10,
+            "extra_write_paths": ["~", _LONG_PATH],
+        },
+    },
+]
+
+
+async def _card_text(surface: str) -> str:
+    """The approval card for ``_CARD`` as *surface* shows it."""
+    if surface.startswith("channel"):
+        from EvoScientist.channels.interaction import format_approval_prompt
+
+        return format_approval_prompt(_CARD, with_buttons=surface.endswith("buttons"))
+    if surface == "Rich CLI":
+        from rich.console import Console
+
+        import EvoScientist.stream.display as disp
+
+        console = Console(record=True, width=400)
+        question = MagicMock()
+        question.ask.return_value = "Approve all 2"
+        with (
+            patch.object(disp, "console", console),
+            patch("questionary.select", return_value=question),
+        ):
+            disp._prompt_hitl_approval(_CARD)
+        return console.export_text()
+    pytest.importorskip("textual")
+    from textual.app import App
+    from textual.widgets import Static
+
+    from EvoScientist.cli.widgets.approval_widget import ApprovalWidget
+
+    class _Host(App):
+        def compose(self):
+            yield ApprovalWidget(_CARD)
+
+    app = _Host()
+    async with app.run_test(size=(100, 40)):
+        widget = app.query_one(ApprovalWidget)
+        # Room for both path rows and the note on top of the usual 12.
+        assert widget.styles.max_height.value == 15
+        return "\n".join(str(s.render()) for s in widget.query(Static))
+
+
+@pytest.mark.parametrize(
+    "surface", ["Rich CLI", "TUI", "channel text", "channel with buttons"]
+)
+async def test_an_approval_card_shows_extra_write_paths_in_full(surface):
+    text = await _card_text(surface)
+
+    # Each on a line of its own (a panel's border aside), not cut.
+    lines = [line.strip(" │") for line in text.splitlines()]
+    for path in ("~", _LONG_PATH):
+        assert f"extra write path: {path}" in lines
+    assert "does not cover calls with extra write paths" in text
+
+
 class TestConsumerHitlHelpers:
     def test_format_approval_prompt_multiple(self):
         from EvoScientist.channels.interaction import format_approval_prompt

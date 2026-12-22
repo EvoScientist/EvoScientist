@@ -8,11 +8,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from rich.text import Text
 from textual.binding import Binding, BindingType
 from textual.containers import Container  # type: ignore[import-untyped]
 from textual.message import Message  # type: ignore[import-untyped]
 from textual.widget import Widget  # type: ignore[import-untyped]
 from textual.widgets import Static  # type: ignore[import-untyped]
+
+from ...backends import asks_a_person, shown_extra_write_paths
 
 if TYPE_CHECKING:
     from textual import events
@@ -49,6 +52,10 @@ class ApprovalWidget(Widget):
     ApprovalWidget .approval-command {
         height: 1;
         margin: 0 0 0 2;
+    }
+    ApprovalWidget .approval-path {
+        height: auto;
+        margin: 0 0 0 4;
     }
     ApprovalWidget .approval-options {
         height: auto;
@@ -120,7 +127,8 @@ class ApprovalWidget(Widget):
             title = f">>> {count} Tool Calls Require Approval <<<"
         yield Static(title, classes="approval-title")
 
-        # Show each action request as a compact line
+        # Show each action request as a compact line, and the paths it may
+        # also write in full, one per row.
         for req in self._action_requests:
             name = req.get("name", "")
             args = req.get("args", {})
@@ -133,6 +141,14 @@ class ApprovalWidget(Widget):
             else:
                 label = f"[bold]{name}[/bold]"
             yield Static(label, classes="approval-command")
+            for path in shown_extra_write_paths(args):
+                yield Static(Text(f"extra write path: {path}"), classes="approval-path")
+        if asks_a_person(self._action_requests):
+            yield Static(
+                "Auto-approve for this session does not cover calls with "
+                "extra write paths.",
+                classes="approval-help",
+            )
 
         # Options as Static text (not buttons)
         with Container(classes="approval-options"):
@@ -147,6 +163,14 @@ class ApprovalWidget(Widget):
         )
 
     def on_mount(self) -> None:
+        # Room for the path rows and the note, on top of the usual card.
+        rows = sum(
+            len(shown_extra_write_paths(req.get("args")))
+            for req in self._action_requests
+        )
+        max_height = self.styles.max_height
+        if rows and max_height is not None:
+            self.styles.max_height = int(max_height.value) + rows + 1
         self._update_options()
         self.focus()
 

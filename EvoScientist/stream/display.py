@@ -1717,6 +1717,7 @@ def _prompt_hitl_approval(
 
     import questionary  # type: ignore[import-untyped]
 
+    from ..backends import asks_a_person, shown_extra_write_paths
     from ..cli.widgets.thread_selector import PICKER_STYLE as _PICKER_STYLE
 
     console.print()
@@ -1728,6 +1729,14 @@ def _prompt_hitl_approval(
         if panel_text.plain:
             panel_text.append("\n")
         panel_text.append(f"  {i + 1}. {desc}", style="yellow")
+        # In full, unlike the command: each is a path the person grants.
+        for path in shown_extra_write_paths(args):
+            panel_text.append(f"\n       extra write path: {path}", style="yellow")
+    if asks_a_person(action_requests):
+        panel_text.append(
+            '\n  "Approve all (session)" does not cover calls with extra write paths.',
+            style="dim",
+        )
 
     console.print(
         Panel(
