@@ -293,33 +293,57 @@ def test_every_agent_is_told_the_work_folders_real_path(
     assert "artifacts/" in sub
 
 
-def _grader(monkeypatch, work: Path) -> tuple[str, list]:
-    """The grader's system prompt and middleware."""
+# The reads each nested agent makes before it answers.
+_NESTED_READS = AIMessage(
+    "",
+    tool_calls=[
+        _call("read_file", "r1", file_path="/report.md"),
+        _call("read_file", "r2", file_path="report.md"),
+    ],
+)
+
+
+def _graded(work: Path) -> list[list]:
+    """The messages of each grader call, for one graded run on *work*."""
+    from langchain.agents import create_agent
+    from langchain_core.messages import HumanMessage
+
     from EvoScientist.EvoScientist import _get_default_backend
     from EvoScientist.middleware.rubric import create_rubric_middleware
+    from tests.fakes.rubric import PASS, MainModel, ScriptedGrader
 
-    rubric = create_rubric_middleware(
-        model=GenericFakeChatModel(messages=iter([])),
-        backend=_get_default_backend(Workspace(work)),
-        max_iterations=1,
+    grader = ScriptedGrader(verdicts=[PASS], preamble=[_NESTED_READS])
+    agent = create_agent(
+        model=MainModel(messages=iter([AIMessage("done")])),
+        tools=[],
+        middleware=[
+            create_rubric_middleware(
+                model=grader,
+                backend=_get_default_backend(Workspace(work)),
+                max_iterations=1,
+            )
+        ],
+        checkpointer=InMemorySaver(),
     )
-    return rubric._system_prompt, rubric._grader_middleware
+    agent.invoke(
+        {"messages": [HumanMessage("write the report")], "rubric": "- it exists"},
+        {"configurable": {"thread_id": "t"}},
+    )
+    return grader.seen
 
 
-def _drafter(monkeypatch, work: Path) -> tuple[str, list]:
-    """The goal drafter's system prompt and middleware."""
-    import langchain.agents
+def _drafted(work: Path) -> list[list]:
+    """The messages of each drafter call, for one goal draft on *work*."""
+    import asyncio
 
     from EvoScientist.EvoScientist import _get_default_backend
     from EvoScientist.middleware.goal import GoalDrafter
 
-    built = {}
-    monkeypatch.setattr(langchain.agents, "create_agent", lambda **kw: built.update(kw))
-    GoalDrafter(
-        model=GenericFakeChatModel(messages=iter([])),
-        backend=_get_default_backend(Workspace(work)),
-    )._ensure_agent()
-    return built["system_prompt"], built["middleware"]
+    CALLS.clear()
+    model = _Recording(messages=iter([_NESTED_READS, AIMessage("- the report exists")]))
+    drafter = GoalDrafter(model=model, backend=_get_default_backend(Workspace(work)))
+    asyncio.run(drafter.draft({"kind": "create", "objective": "write the report"}))
+    return list(CALLS)
 
 
 def _autoskills_prompt(monkeypatch, work: Path) -> str:
@@ -335,23 +359,27 @@ def _autoskills_prompt(monkeypatch, work: Path) -> str:
     return built["system_prompt"]
 
 
+@pytest.mark.usefixtures("no_mcp")
 @pytest.mark.parametrize("on", [True, False], ids=["sandboxed", "no sandbox"])
-@pytest.mark.parametrize("build", [_grader, _drafter], ids=["grader", "drafter"])
+@pytest.mark.parametrize("run", [_graded, _drafted], ids=["grader", "drafter"])
 def test_the_grader_and_the_drafter_name_and_check_the_workspaces_real_path(
-    request, monkeypatch, work, build, on
+    request, work, run, on
 ):
     if on:
         request.getfixturevalue("sandboxed")
+    (work / "report.md").write_text("a report\n")
     real = work.resolve().as_posix()
 
-    text, chain = build(monkeypatch, work)
+    first, second = run(work)[:2]
 
-    assert (f"rooted at the workspace `{real}`" in text) is on
-    assert ("rooted at the workspace (`/`)" in text) is not on
-    names = [m.name for m in chain]
-    at = names.index("sandboxed_file_paths")
-    assert names[at - 1] == "windows_file_paths"
-    assert (chain[at].paths is not None) is on
+    prompt = str(first[0].content)
+    assert (f"rooted at the workspace `{real}`" in prompt) is on
+    assert ("rooted at the workspace (`/`)" in prompt) is not on
+    reads = {m.tool_call_id: str(m.content) for m in second if m.type == "tool"}
+    # `/report.md` is the workspace's file without the sandbox, refused with it.
+    assert ("a report" in reads["r1"]) is not on
+    assert (f"outside the work folder {real}" in reads["r1"]) is on
+    assert "a report" in reads["r2"]
 
 
 @pytest.mark.parametrize("on", [True, False], ids=["sandboxed", "no sandbox"])
