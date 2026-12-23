@@ -4345,6 +4345,26 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         return response
 
 
+def sandboxed_shell(backend: Any) -> CustomSandboxBackend | None:
+    """*backend* itself, or the default of a composite *backend*, when it is
+    a sandbox backend whose run is sandboxed; else None.
+
+    Reads the sandbox state, so the first call (when an agent is built)
+    decides the mode for the process and folder set.
+    """
+    shell = getattr(backend, "default", backend)
+    if isinstance(shell, CustomSandboxBackend) and shell.sandboxed:
+        return shell
+    return None
+
+
+def sandboxed_work_dir(backend: Any) -> str | None:
+    """The work folder's real path on a sandboxed run (see
+    :func:`sandboxed_shell`), else None."""
+    shell = sandboxed_shell(backend)
+    return shell.cwd.as_posix() if shell is not None else None
+
+
 def _routed_file_path(
     backend: BackendProtocol, key: str, *, tool_name: str | None = None
 ) -> Path | None:

@@ -12,7 +12,7 @@ data-analysis-agent:
 
     Guidelines:
     - Do not invent numbers; compute from files or state what is missing.
-    - Save figures/tables under /artifacts/ (recommended) and reference paths.
+    - Save figures/tables under artifacts/ (recommended) and reference paths.
     - Summarize insights and provide 1-3 recommended next experiments.
     - If a relevant local skill exists (evaluation, logging, plotting), read its SKILL.md and follow it.
     - Report effect sizes and uncertainty (confidence intervals/error bars) when applicable.

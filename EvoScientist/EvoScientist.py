@@ -309,14 +309,32 @@ def _load_mcp_tools_cached(
 # =============================================================================
 
 
-def _configured_system_prompt(cfg, work_dir: str | Path) -> str:
+def _configured_system_prompt(
+    cfg, work_dir: str | Path, backend=None, workspace: Workspace | None = None
+) -> str:
+    from .backends import sandboxed_shell
+    from .prompts import SandboxedRun
+
     # In dangerous mode the agent works on the real filesystem; give it the real
     # cwd so it can use absolute paths instead of the virtual `/` workspace root.
     real_cwd = str(resolve_virtual_path(work_dir, "/")) if cfg.dangerous_mode else None
+    shell = sandboxed_shell(backend)
+    sandboxed = None
+    if shell is not None:
+        # The skills folders as configured, in the order /skills/ searches them.
+        workspace_skills = workspace.skills_dir if workspace is not None else None
+        skills = (workspace_skills, _paths_mod.GLOBAL_SKILLS_DIR, SKILLS_DIR)
+        sandboxed = SandboxedRun(
+            work_dir=shell.cwd.as_posix(),
+            skills_dirs=tuple(Path(d).as_posix() for d in skills if d is not None),
+            memories_dir=Path(_paths_mod.MEMORIES_DIR).as_posix(),
+            launcher=str(shell.command_sandbox.state.launcher),
+        )
     return get_system_prompt(
         dangerous=cfg.dangerous_mode,
         cwd=real_cwd,
         bash_on_windows=uses_bash(),
+        sandboxed=sandboxed,
     )
 
 
@@ -351,6 +369,7 @@ def _inject_subagent_middleware(
     then replaces the stock frozen-window instance in that subagent's
     core slot (#466).
     """
+    from .backends import sandboxed_work_dir
     from .middleware import (
         ConfigurableModelMiddleware,
         ContextOverflowMapperMiddleware,
@@ -377,6 +396,7 @@ def _inject_subagent_middleware(
     memory_controls = MemoryControls.from_config(cfg)
     memory_dir = str(_paths_mod.MEMORIES_DIR)
     memory_scheduler = default_memory_scheduler()
+    sandboxed_dir = sandboxed_work_dir(backend)
     for sa in subs:
         name = str(sa.get("name") or "sub-agent")
         source_type = MemorySourceType.SUBAGENT
@@ -421,7 +441,7 @@ def _inject_subagent_middleware(
             # ``chat_model`` on the pure path, else defer to the factory's
             # ``_ensure_chat_model()`` fallback (when ``chat_model=None``).
             create_context_editing_middleware(chat_model),
-            create_runtime_context_middleware(),
+            create_runtime_context_middleware(work_dir=sandboxed_dir),
             ToolErrorHandlerMiddleware(),
             TodoListMiddleware(),
             WindowsFilePathMiddleware(),
@@ -733,7 +753,9 @@ def _build_base_kwargs(
         "backend": base_backend,
         "subagents": subs,
         "middleware": base_middleware,
-        "system_prompt": _configured_system_prompt(cfg, work_dir),
+        "system_prompt": _configured_system_prompt(
+            cfg, work_dir, base_backend, workspace
+        ),
         "skills": list(DEFAULT_SKILL_SOURCES),
     }
 
@@ -834,7 +856,9 @@ def load_mcp_and_build_kwargs(
         "backend": base_backend,
         "subagents": subs,
         "middleware": base_middleware,
-        "system_prompt": _configured_system_prompt(cfg, work_dir),
+        "system_prompt": _configured_system_prompt(
+            cfg, work_dir, base_backend, workspace
+        ),
         "skills": list(DEFAULT_SKILL_SOURCES),
     }
 
@@ -1007,6 +1031,7 @@ def _get_default_middleware(
             ``create_deep_agent``; with a backend, the skills listing lists
             them (none: no listing).
     """
+    from .backends import sandboxed_work_dir
     from .middleware import (
         ConfigurableModelMiddleware,
         ContextOverflowMapperMiddleware,
@@ -1154,7 +1179,7 @@ def _get_default_middleware(
     ]
     if cfg.enable_scheduler and not for_async_subagent:
         mw.append(create_scheduler_middleware(workspace))
-    mw.append(create_runtime_context_middleware())
+    mw.append(create_runtime_context_middleware(work_dir=sandboxed_work_dir(backend)))
     if memory_controls.memory_enabled:
         mw.append(memory_middleware)
     if memory_controls.worker_needed(worker_target):

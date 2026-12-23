@@ -387,7 +387,7 @@ Take `best_description` from the JSON output and update the skill's SKILL.md fro
 Once the skill is ready, install it:
 
 ```
-skill_manager(action="install", source="/<skill-name>")
+skill_manager(action="install", source="./<skill-name>")
 ```
 
 ### Verify

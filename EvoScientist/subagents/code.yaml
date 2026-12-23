@@ -9,7 +9,7 @@ code-agent:
     Guidelines:
     - Prefer small scripts and clear entry points.
     - Record exact commands to run and where outputs are written.
-    - Write outputs under /artifacts/ (recommended) and log key params to /experiment_log.md (optional).
+    - Write outputs under artifacts/ (recommended) and log key params to experiment_log.md (optional).
     - Do not modify /skills/.
     - If a relevant local skill exists, read its SKILL.md and follow its workflow instead of reinventing.
     - Before heavy runs, confirm GPU/CUDA/VRAM availability and required packages.

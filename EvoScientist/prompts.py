@@ -22,6 +22,8 @@ Style notes
 3. Skill internals belong in ``SKILL.md`` — keep here only *which* skill, *when*.
 """
 
+from dataclasses import dataclass
+
 # =============================================================================
 # Identity
 # =============================================================================
@@ -290,6 +292,57 @@ When using the `execute` tool for shell commands:
 
 **Limits**: Commands default to a 300s timeout (a deployment may override this default) and 100 KB output. For a known long command (e.g. a download), pass `timeout` (up to 3600s): `execute(command="wget ...", timeout=600)`. For unbounded tasks, use background execution (below)."""
 
+# Sandboxed run: real paths for commands and file tools alike. ``{work_dir}``
+# is the work folder's real path (the run folder in --mode=run).
+_SHELL_GUIDELINES_SANDBOXED_HEADER = """# Shell Execution Guidelines
+
+**Paths**: Your work folder is `{work_dir}`. Commands and file tools take the same paths: a path in the work folder, written in full or relative to it (`report.md` and `{work_dir}/report.md` are the same file). File tools reach the work folder, `/skills/` and `/memories/`; reach any other file with commands.
+
+**Skills and memories in commands**: `/skills/` and `/memories/` exist only for the file tools. In commands, use the real folders: skills are in {skills_dirs} (the first that has a skill wins), memories in `{memories_dir}`.
+
+**Sandbox**: Commands run in a sandbox. They can read anywhere, but write only in the work folder and a few folders of EvoScientist's own. When a command must write elsewhere, write in the work folder instead, ask the user to add the folder to `sandbox_writable_paths` in their config, or, where a person approves commands, call `execute` again with `extra_write_paths`.{landlock}
+
+When using the `execute` tool for shell commands:
+
+**Sandbox limits**: Commands default to a 300s timeout (a deployment may override this default) and 100 KB output. For a known long command (e.g. a download), pass `timeout` (up to 3600s): `execute(command="wget ...", timeout=600)`. For unbounded tasks, use background execution (below)."""
+
+_SHELL_GUIDELINES_LANDLOCK = " `chmod` and `chown` are refused here."
+
+
+@dataclass(frozen=True)
+class SandboxedRun:
+    """What the prompt of a sandboxed run names: the work folder's real path,
+    the skills folders in the order they are searched, the memories folder,
+    and the launcher."""
+
+    work_dir: str
+    skills_dirs: tuple[str, ...]
+    memories_dir: str
+    launcher: str
+
+
+def _sandboxed_shell_guidelines(run: SandboxedRun) -> str:
+    header = _SHELL_GUIDELINES_SANDBOXED_HEADER.format(
+        work_dir=run.work_dir,
+        skills_dirs=", ".join(f"`{folder}`" for folder in run.skills_dirs),
+        memories_dir=run.memories_dir,
+        landlock=_SHELL_GUIDELINES_LANDLOCK if run.launcher == "landlock" else "",
+    )
+    body = _SHELL_GUIDELINES_CORE.format(log_path="./output.log")
+    return f"{header}\n\n{body}\n"
+
+
+def workspace_root_phrase(work_dir: str | None) -> str:
+    """How a nested agent's prompt names the root of its file tools: the
+    work folder's real path on a sandboxed run (*work_dir*), else ``/``."""
+    if work_dir is None:
+        return "the workspace (`/`)"
+    return (
+        f"the workspace `{work_dir}`: name a file by its full path or by its "
+        "path relative to the workspace"
+    )
+
+
 _SHELL_GUIDELINES_DANGEROUS_FOOTER = """
 
 **Still blocked even here**: privileged/system commands (`sudo`, `chmod`, `chown`, `mkfs`, `dd`, `shutdown`, `reboot`), killing by name or all at once (`pkill`, `killall`, `kill $(pgrep ...)`, `kill -9 -1`) and `rm -rf /` are rejected regardless of mode."""
@@ -477,6 +530,7 @@ def get_system_prompt(
     dangerous: bool = False,
     cwd: str | None = None,
     bash_on_windows: bool = False,
+    sandboxed: SandboxedRun | None = None,
 ) -> str:
     """Generate the complete static system prompt.
 
@@ -504,17 +558,21 @@ def get_system_prompt(
         bash_on_windows: The agent's commands run in Git Bash on Windows
             (:func:`EvoScientist.agent_shell.uses_bash`); the guidelines say
             so, and dangerous mode shows Windows paths with forward slashes.
+        sandboxed: Set on a sandboxed run, whose commands and file tools use
+            real paths: the guidelines name its folders instead of a virtual
+            ``/`` workspace.
 
     Returns:
         Combined static system prompt string.
     """
-    shell_guidelines = (
-        _build_shell_guidelines(
+    if sandboxed is not None:
+        shell_guidelines = _sandboxed_shell_guidelines(sandboxed)
+    elif dangerous or bash_on_windows:
+        shell_guidelines = _build_shell_guidelines(
             dangerous=dangerous, cwd=cwd, bash_on_windows=bash_on_windows
         )
-        if dangerous or bash_on_windows
-        else SHELL_GUIDELINES
-    )
+    else:
+        shell_guidelines = SHELL_GUIDELINES
     sections = [
         EVOSCIENTIST_IDENTITY,
         EXPERIMENT_WORKFLOW,
