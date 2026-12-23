@@ -623,7 +623,7 @@ class InboundConsumer:
         with unrecognized text, returns the intercepted inbound reply so the
         caller can refeed it as a new agent turn after this one unwinds.
         """
-        stream_input: GraphRunInput = msg.content
+        stream_input: GraphRunInput = msg.agent_content
         # A reply to start a new turn once this one ends; lost if it fails.
         refeed_msg: InboundMessage | None = None
 

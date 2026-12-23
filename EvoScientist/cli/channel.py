@@ -1224,7 +1224,7 @@ async def _handle_bus_message(bus, manager, msg) -> None:
     # Enqueue for main CLI thread to process with its own event loop
     cm = ChannelMessage(
         msg_id=str(uuid.uuid4()),
-        content=msg.content,
+        content=msg.agent_content,
         media=list(msg.media),
         sender=msg.sender_id,
         channel_type=msg.channel,

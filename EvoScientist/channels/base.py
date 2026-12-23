@@ -365,8 +365,7 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         self.max_debounce: float = 5.0
 
         # Per-sender message buffers for debouncing
-        self._message_buffers: dict[str, list[str]] = {}
-        self._message_metadata: dict[str, dict] = {}
+        self._message_buffers: dict[str, list[InboundMessage]] = {}
         self._message_media: dict[str, list[str]] = {}
         self._message_ids: dict[str, str] = {}
         self._debounce_tasks: dict[str, asyncio.Task] = {}
@@ -376,10 +375,6 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
 
         # DM policy: "open" | "allowlist"
         self.dm_policy: str = getattr(config, "dm_policy", "allowlist")
-
-        # Per-sender is_group / was_mentioned for debounce merge
-        self._message_is_group: dict[str, bool] = {}
-        self._message_was_mentioned: dict[str, bool] = {}
 
         # Retry configuration (auto-resolved from channel name)
         from .retry import DEFAULT_RETRY, RETRY_PRESETS, RetryConfig
@@ -422,7 +417,7 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         Middleware order:
         1. DedupMiddleware — drop duplicates early
         2. AllowListMiddleware — enforce sender/channel restrictions
-        3. GroupHistoryMiddleware — buffer/inject group history
+        3. GroupHistoryMiddleware — buffer group history for agent turns
         4. MentionGatingMiddleware — filter by mention policy
         """
         from .middleware import (
@@ -1053,7 +1048,10 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
             current = result
         if current is None:
             return None
-        return self._raw_to_inbound(current)
+        msg = self._raw_to_inbound(current)
+        if msg is not None:
+            msg.group_history = context.get("group_history")
+        return msg
 
     def _build_inbound(
         self,
@@ -1225,11 +1223,8 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
 
         if sender not in self._message_buffers:
             self._message_buffers[sender] = []
-            self._message_metadata[sender] = msg.metadata
             self._message_media[sender] = []
-            self._message_is_group[sender] = msg.is_group
-            self._message_was_mentioned[sender] = msg.was_mentioned
-        self._message_buffers[sender].append(msg.content)
+        self._message_buffers[sender].append(msg)
         if msg.message_id:
             self._message_ids[sender] = msg.message_id
         if msg.media:
@@ -1262,30 +1257,36 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
             return
 
         messages = self._message_buffers.pop(sender, [])
-        metadata = self._message_metadata.pop(sender, None)
         media = self._message_media.pop(sender, [])
         message_id = self._message_ids.pop(sender, "")
-        is_group = self._message_is_group.pop(sender, False)
-        was_mentioned = self._message_was_mentioned.pop(sender, True)
         self._debounce_tasks.pop(sender, None)
         if not messages:
             return
 
-        merged_content = "\n".join(messages)
+        first = messages[0]
+        merged_content = "\n".join(msg.content for msg in messages)
         _logger.info(f"Processing {len(messages)} merged message(s) from {sender}")
 
         if self._bus:
-            chat_id = (metadata or {}).get("chat_id", sender)
+            chat_id = (first.metadata or {}).get("chat_id", sender)
             inbound = InboundMessage(
                 channel=self.name,
                 sender_id=sender,
                 chat_id=str(chat_id),
                 content=merged_content,
                 media=media,
-                metadata=metadata or {},
+                metadata=first.metadata or {},
                 message_id=message_id,
-                is_group=is_group,
-                was_mentioned=was_mentioned,
+                is_group=first.is_group,
+                was_mentioned=first.was_mentioned,
+                group_history=next(
+                    (
+                        m.group_history
+                        for m in reversed(messages)
+                        if m.chat_id == first.chat_id
+                    ),
+                    None,
+                ),
             )
             await self._bus.publish_inbound(inbound)
 

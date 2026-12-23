@@ -9,9 +9,12 @@ import asyncio
 
 import pytest
 
+from EvoScientist.channels.base import RawIncoming
 from EvoScientist.channels.bus.events import InboundMessage
 from EvoScientist.channels.bus.message_bus import MessageBus
+from EvoScientist.channels.capabilities import ChannelCapabilities
 from EvoScientist.channels.channel_manager import ChannelManager
+from tests.fakes.common import FakeGraphGateway, StubChannel, stub_consumer
 from tests.fakes.common import QueueFakeChannel as FakeChannel
 
 
@@ -44,6 +47,84 @@ def clean_channel_state():
     _reset()
     yield
     _reset()
+
+
+class GroupChannel(StubChannel):
+    capabilities = ChannelCapabilities(groups=True, mentions=True)
+    _mention_pattern = r"@bot"
+
+    async def incoming(self, text, chat="c1"):
+        mentioned = text.startswith("@bot")
+        return await self._build_inbound_async(
+            RawIncoming(
+                sender_id="u1" if mentioned else "u2",
+                chat_id=chat,
+                text=text,
+                is_group=True,
+                was_mentioned=mentioned,
+            )
+        )
+
+
+@pytest.mark.parametrize("reply", ["1", "2", "A", "cancel", "/stop"])
+async def test_group_history_survives_prompt_reply(workspace, reply):
+    gateway = FakeGraphGateway(events=[{"type": "done", "content": "ok"}])
+    consumer = stub_consumer(workspace, gateway)
+    ch = GroupChannel()
+    ch.set_bus(consumer.bus)
+    ch.initial_debounce = 0
+    task = asyncio.create_task(consumer.run())
+    try:
+        pending = consumer._reply_registry.register("stub:c1")
+        assert await ch.incoming("lunch?") is None
+        await ch.queue_message(await ch.incoming(f"@bot {reply}"))
+        answer = await asyncio.wait_for(pending, timeout=2)
+        assert answer.content == reply
+
+        await ch.queue_message(await ch.incoming("@bot summarize"))
+        await asyncio.wait_for(consumer.bus.consume_outbound(), timeout=2)
+        (request,) = gateway.requests
+        assert "[from: u2] lunch?" in request.message
+        assert request.message.endswith("\nsummarize")
+    finally:
+        await consumer.stop()
+        await task
+
+
+async def test_group_history_only_reaches_the_next_prompt(tmp_path):
+    from EvoScientist.cli import channel
+
+    bus = MessageBus()
+    manager = ChannelManager(bus, media_dir=tmp_path)
+    ch = GroupChannel()
+    manager.register(ch)
+    ch.initial_debounce = 0
+    task = asyncio.create_task(channel._bus_inbound_consumer(bus, manager))
+
+    async def dispatch(message):
+        await ch.queue_message(message)
+        queued = await asyncio.to_thread(channel._message_queue.get, True, 2)
+        channel._set_channel_response(queued.msg_id, "ok")
+        await asyncio.wait_for(bus.consume_outbound(), timeout=2)
+        return queued.content
+
+    try:
+        assert await ch.incoming("other group", chat="c2") is None
+        assert await ch.incoming("before") is None
+        assert await dispatch(await ch.incoming("@bot /new")) == "/new"
+        prompt = await ch.incoming("@bot explain")
+        assert await ch.incoming("after") is None
+        first = await dispatch(prompt)
+        assert "[from: u2] before" in first
+        assert "after" not in first
+        assert "other group" not in first
+        second = await dispatch(await ch.incoming("@bot continue"))
+        assert "[from: u2] after" in second
+        assert "before" not in second
+        assert await dispatch(await ch.incoming("@bot done")) == "done"
+    finally:
+        task.cancel()
+        await task
 
 
 class TestBusInboundConsumer:

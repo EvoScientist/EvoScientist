@@ -17,6 +17,7 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from .base import RawIncoming
@@ -157,18 +158,19 @@ class GroupHistoryBuffer:
             self._buffers[chat_id] = deque(maxlen=self._max)
         self._buffers[chat_id].append(entry)
 
-    def get_recent(self, chat_id: str, limit: int = 20) -> list[HistoryEntry]:
-        """Get recent messages for context injection, excluding expired ones."""
+    def take_context(self, chat_id: str, before: float, limit: int = 20) -> str:
+        """Consume only chatter that preceded this mention, even after debounce."""
         buf = self._buffers.get(chat_id)
         if not buf:
-            return []
-        now = time.monotonic()
-        recent = [e for e in buf if now - e.timestamp < self._max_age]
-        return recent[-limit:]
-
-    def format_context(self, chat_id: str, limit: int = 20) -> str:
-        """Format recent messages as context block for the agent."""
-        entries = self.get_recent(chat_id, limit)
+            return ""
+        cutoff = time.perf_counter() - self._max_age
+        entries = deque(maxlen=limit)
+        while buf and buf[0].timestamp <= before:
+            entry = buf.popleft()
+            if entry.timestamp > cutoff:
+                entries.append(entry)
+        if not buf:
+            self._buffers.pop(chat_id)
         if not entries:
             return ""
         lines = ["[Chat messages since your last reply - for context]"]
@@ -176,10 +178,6 @@ class GroupHistoryBuffer:
             lines.append(f"[from: {e.sender_id}] {e.text}")
         lines.append("[/Chat context]")
         return "\n".join(lines)
-
-    def clear(self, chat_id: str) -> None:
-        """Clear history for a chat (e.g., after the bot replies)."""
-        self._buffers.pop(chat_id, None)
 
 
 # ── Typing indicator manager ─────────────────────────────────────────
@@ -815,7 +813,7 @@ class AllowListMiddleware(InboundMiddleware):
 
 
 class GroupHistoryMiddleware(InboundMiddleware):
-    """Buffer non-mentioned group messages, inject as context when mentioned."""
+    """Buffer group chatter for the next agent turn in the same chat."""
 
     def __init__(
         self,
@@ -835,8 +833,7 @@ class GroupHistoryMiddleware(InboundMiddleware):
         if not raw.is_group:
             return raw
 
-        # Use monotonic clock for consistent expiry calculation
-        ts = time.monotonic()
+        ts = time.perf_counter()
 
         if not raw.was_mentioned:
             self._buffer.add(
@@ -851,20 +848,7 @@ class GroupHistoryMiddleware(InboundMiddleware):
             # Don't drop here — let MentionGatingMiddleware handle that
             return raw
 
-        # Slash commands must remain the leading content so channel command
-        # dispatchers can recognize them. Keep buffered chatter for the next
-        # normal mentioned message instead of injecting it ahead of a command.
-        if is_slash_command(raw.text):
-            return raw
-
-        # Mentioned: inject history context
-        history_context = self._buffer.format_context(raw.chat_id)
-        if history_context:
-            raw = dataclasses.replace(
-                raw,
-                text=history_context
-                + "\n\n[Current message - respond to this]\n"
-                + raw.text,
-            )
-        self._buffer.clear(raw.chat_id)
+        # Only an agent turn should consume history. Reply and command
+        # routing still need the plain text after mention stripping.
+        context["group_history"] = partial(self._buffer.take_context, raw.chat_id, ts)
         return raw
