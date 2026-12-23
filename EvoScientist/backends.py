@@ -4389,6 +4389,18 @@ def sandboxed_shell(backend: Any) -> CustomSandboxBackend | None:
     return None
 
 
+def session_sandboxed(dirs: paths.SessionDirs, *, dangerous: bool) -> bool:
+    """Whether this process runs *dirs*' session sandboxed, for code that holds
+    no backend (a person's slash command): the state of the sandbox that a
+    :class:`CustomSandboxBackend` rooted at ``dirs.work_dir`` wraps commands in."""
+    return sandbox.for_session(
+        dirs.work_dir,
+        dirs.workspace.skills_dir,
+        dirs.sandbox_media_dir,
+        dangerous=dangerous,
+    ).state.on
+
+
 def route_folders(backend: Any) -> tuple[Path, ...]:
     """The resolved folders a file-tool route *backend* serves."""
     if isinstance(backend, MergedSkillsBackend):

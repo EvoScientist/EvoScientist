@@ -48,6 +48,7 @@ def build_async_subagent_graph(
     # at package import.
     from deepagents import create_deep_agent
 
+    from EvoScientist.backends import sandboxed_shell
     from EvoScientist.config import apply_config_to_env, get_effective_config
     from EvoScientist.EvoScientist import (
         SUBAGENTS_CONFIG,
@@ -67,10 +68,21 @@ def build_async_subagent_graph(
     cfg = get_effective_config()
     apply_config_to_env(cfg)
 
+    backend = _get_default_backend(
+        workspace,
+        work_dir=work_dir,
+        never_pauses=True,
+        refuse_delete=name in _GUARDED_ASYNC_SUBAGENTS,
+    )
+
     # Mirror the tool registry constructed in EvoScientist._build_base_kwargs.
     tool_registry = {
         "think_tool": think_tool,
-        "skill_manager": make_skill_manager_tool(workspace, work_dir=work_dir),
+        "skill_manager": make_skill_manager_tool(
+            workspace,
+            work_dir=work_dir,
+            sandboxed=sandboxed_shell(backend) is not None,
+        ),
     }
     if os.environ.get("TAVILY_API_KEY"):
         tool_registry["tavily_search"] = tavily_search
@@ -121,13 +133,6 @@ def build_async_subagent_graph(
     # size and run summaries on the main model instead (#466 review).
     model = (
         _ensure_auxiliary_chat_model() if name == "scheduler" else _ensure_chat_model()
-    )
-
-    backend = _get_default_backend(
-        workspace,
-        work_dir=work_dir,
-        never_pauses=True,
-        refuse_delete=name in _GUARDED_ASYNC_SUBAGENTS,
     )
 
     subagents = []

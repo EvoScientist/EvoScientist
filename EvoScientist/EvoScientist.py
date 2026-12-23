@@ -718,6 +718,7 @@ def _build_base_kwargs(
     chat_model=None,
 ):
     """Build agent kwargs *without* MCP (fast, no subprocess spawning)."""
+    from .backends import sandboxed_shell
     from .tools import make_skill_manager_tool, tavily_search, think_tool
     from .utils import load_subagents
 
@@ -726,7 +727,14 @@ def _build_base_kwargs(
     tool_registry = {"think_tool": think_tool}
     if os.environ.get("TAVILY_API_KEY"):
         tool_registry["tavily_search"] = tavily_search
-    base_tools = [think_tool, make_skill_manager_tool(workspace, work_dir=work_dir)]
+    base_tools = [
+        think_tool,
+        make_skill_manager_tool(
+            workspace,
+            work_dir=work_dir,
+            sandboxed=sandboxed_shell(base_backend) is not None,
+        ),
+    ]
 
     subs = load_subagents(
         SUBAGENTS_CONFIG,
@@ -789,6 +797,7 @@ def load_mcp_and_build_kwargs(
         chat_model: Explicit chat model to bind instead of
             ``_ensure_chat_model()`` (which would write module globals).
     """
+    from .backends import sandboxed_shell
     from .tools import make_skill_manager_tool, tavily_search, think_tool
     from .utils import load_subagents
 
@@ -811,7 +820,14 @@ def load_mcp_and_build_kwargs(
     tool_registry = {"think_tool": think_tool}
     if os.environ.get("TAVILY_API_KEY"):
         tool_registry["tavily_search"] = tavily_search
-    base_tools = [think_tool, make_skill_manager_tool(workspace, work_dir=work_dir)]
+    base_tools = [
+        think_tool,
+        make_skill_manager_tool(
+            workspace,
+            work_dir=work_dir,
+            sandboxed=sandboxed_shell(base_backend) is not None,
+        ),
+    ]
 
     # Fresh tool registry — start from base tools + MCP tools
     registry = dict(tool_registry)
