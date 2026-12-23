@@ -69,12 +69,20 @@ REFUSED = [
     "rm -rf ~/",
     "rm -rf $HOME",
     "bash -c 'sudo true'",
+    # The home and the work folder by their absolute paths, and a folder
+    # holding the work folder.
+    "rm -rf {home}",
+    "rm -rf {home}/",
+    "rm -rf {work}/*",
+    "rm -rf {work}/..",
 ]
 
 
 @COMMAND_PATHS
 @pytest.mark.parametrize("command", REFUSED)
 def test_the_always_refused_list_still_refuses(sandboxed, work, run, command):
+    command = command.format(home=Path.home(), work=work)
+
     assert run(work, command).startswith("Command blocked")
     assert sandboxed.commands == []
 
