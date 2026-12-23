@@ -452,7 +452,10 @@ async def _card_text(surface: str) -> str:
     app = _Host()
     async with app.run_test(size=(60, 24)) as pilot:
         widget = app.query_one(ApprovalWidget)
-        app.query_one(VerticalScroll).scroll_end(animate=False)
+        # Lay the card out before scrolling: a deferred scroll can land before
+        # the layout on a slow runner.
+        await pilot.pause()
+        app.query_one(VerticalScroll).scroll_end(animate=False, immediate=True)
         await pilot.pause()
         # Every path and the options are on the card, and the chat reaches them.
         for row in [*widget.query(".approval-path"), *widget.query(".approval-option")]:
