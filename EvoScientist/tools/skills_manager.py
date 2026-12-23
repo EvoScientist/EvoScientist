@@ -782,8 +782,10 @@ def _source_lookup(
             return found
         # An absolute path joined to a base is itself.
         bases = [Path.cwd(), work_dir] if from_cwd else [work_dir]
-        found = next((base / path for base in bases if (base / path).exists()), None)
-        return (found or work_dir / path).resolve()
+        for base in bases:
+            if (found := base / path).exists():
+                return found.resolve()
+        return (work_dir / path).resolve()
 
     return lookup
 

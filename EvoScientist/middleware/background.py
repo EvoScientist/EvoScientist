@@ -169,8 +169,9 @@ def _make_run_in_background(
         """
         cwd = str(Path(work_dir).resolve())
         launcher = session_sandbox.state.launcher
-        # Same path-rewriting + validation as execute (shared helper) so virtual paths
-        # resolve to the workspace and the command can't bypass the sandbox checks.
+        # The same preparation as execute's (shared helper): without the
+        # sandbox, virtual paths resolve to the workspace and the text checks
+        # run; on a sandboxed run, the command stays as written.
         command, error = prepare_sandbox_command(
             command,
             cwd,

@@ -50,10 +50,6 @@ def _background(work: Path, command: str) -> str:
     return "" if text.startswith("Started background process") else text
 
 
-COMMAND_PATHS = pytest.mark.parametrize(
-    "run", [_execute, _background], ids=["execute", "run_in_background"]
-)
-
 REFUSED = [
     "sudo true",
     "mkfs /dev/sda1",
@@ -78,8 +74,14 @@ REFUSED = [
 ]
 
 
-@COMMAND_PATHS
-@pytest.mark.parametrize("command", REFUSED)
+@pytest.mark.parametrize(
+    ("run", "command"),
+    [
+        *(pytest.param(_execute, command, id=command) for command in REFUSED),
+        # The list is one function; this row covers run_in_background's use.
+        pytest.param(_background, "sudo true", id="run_in_background"),
+    ],
+)
 def test_the_always_refused_list_still_refuses(sandboxed, work, run, command):
     command = command.format(home=Path.home(), work=work)
 
@@ -87,23 +89,32 @@ def test_the_always_refused_list_still_refuses(sandboxed, work, run, command):
     assert sandboxed.commands == []
 
 
-@COMMAND_PATHS
-@pytest.mark.parametrize("launcher", ["bubblewrap", "landlock"])
+PASSED = [
+    "chmod +x run.sh",
+    "chown 0 run.sh",
+    "dd if=/dev/zero of=./x count=1",
+    "rm -rf /scratch/me/run1",
+    "rm -rf {work}/build",
+    "rm -rf ~/old-run",
+    "cat /etc/hosts",
+    "ls ..",
+    "cd /tmp && ls",
+    "echo x > /tmp/y",
+    "python /skills/x/run.py",
+    "ssh host ls /data",
+]
+
+
 @pytest.mark.parametrize(
-    "command",
+    ("run", "launcher", "command"),
     [
-        "chmod +x run.sh",
-        "chown 0 run.sh",
-        "dd if=/dev/zero of=./x count=1",
-        "rm -rf /scratch/me/run1",
-        "rm -rf {work}/build",
-        "rm -rf ~/old-run",
-        "cat /etc/hosts",
-        "ls ..",
-        "cd /tmp && ls",
-        "echo x > /tmp/y",
-        "python /skills/x/run.py",
-        "ssh host ls /data",
+        *(pytest.param(_execute, "bubblewrap", c, id=c) for c in PASSED),
+        # Only these take another branch under Landlock.
+        *(
+            pytest.param(_execute, "landlock", c, id=f"landlock {c}")
+            for c in PASSED[:2]
+        ),
+        pytest.param(_background, "bubblewrap", "cat /etc/hosts", id="background"),
     ],
 )
 def test_other_commands_reach_the_sandbox_as_written(
@@ -282,7 +293,8 @@ def test_every_agent_is_told_the_work_folders_real_path(
     assert "artifacts/" in sub
 
 
-def _grader_prompt(monkeypatch, work: Path) -> str:
+def _grader(monkeypatch, work: Path) -> tuple[str, list]:
+    """The grader's system prompt and middleware."""
     from EvoScientist.EvoScientist import _get_default_backend
     from EvoScientist.middleware.rubric import create_rubric_middleware
 
@@ -291,10 +303,11 @@ def _grader_prompt(monkeypatch, work: Path) -> str:
         backend=_get_default_backend(Workspace(work)),
         max_iterations=1,
     )
-    return rubric._system_prompt
+    return rubric._system_prompt, rubric._grader_middleware
 
 
-def _drafter_prompt(monkeypatch, work: Path) -> str:
+def _drafter(monkeypatch, work: Path) -> tuple[str, list]:
+    """The goal drafter's system prompt and middleware."""
     import langchain.agents
 
     from EvoScientist.EvoScientist import _get_default_backend
@@ -306,7 +319,7 @@ def _drafter_prompt(monkeypatch, work: Path) -> str:
         model=GenericFakeChatModel(messages=iter([])),
         backend=_get_default_backend(Workspace(work)),
     )._ensure_agent()
-    return built["system_prompt"]
+    return built["system_prompt"], built["middleware"]
 
 
 def _autoskills_prompt(monkeypatch, work: Path) -> str:
@@ -323,20 +336,22 @@ def _autoskills_prompt(monkeypatch, work: Path) -> str:
 
 
 @pytest.mark.parametrize("on", [True, False], ids=["sandboxed", "no sandbox"])
-@pytest.mark.parametrize(
-    "prompt", [_grader_prompt, _drafter_prompt], ids=["grader", "drafter"]
-)
-def test_the_grader_and_the_drafter_name_the_workspaces_real_path(
-    request, monkeypatch, work, prompt, on
+@pytest.mark.parametrize("build", [_grader, _drafter], ids=["grader", "drafter"])
+def test_the_grader_and_the_drafter_name_and_check_the_workspaces_real_path(
+    request, monkeypatch, work, build, on
 ):
     if on:
         request.getfixturevalue("sandboxed")
     real = work.resolve().as_posix()
 
-    text = prompt(monkeypatch, work)
+    text, chain = build(monkeypatch, work)
 
     assert (f"rooted at the workspace `{real}`" in text) is on
     assert ("rooted at the workspace (`/`)" in text) is not on
+    names = [m.name for m in chain]
+    at = names.index("sandboxed_file_paths")
+    assert names[at - 1] == "windows_file_paths"
+    assert (chain[at].paths is not None) is on
 
 
 @pytest.mark.parametrize("on", [True, False], ids=["sandboxed", "no sandbox"])
@@ -578,35 +593,6 @@ def test_a_sub_agents_file_tools_are_checked_too(layout, work):
     assert any(
         f"{layout['ws']}/report.md" in text and "outside" in text for text in seen
     )
-
-
-@pytest.mark.parametrize("on", [True, False], ids=["sandboxed", "no sandbox"])
-def test_the_grader_and_the_drafter_check_their_file_tools(
-    request, monkeypatch, work, on
-):
-    import langchain.agents
-
-    from EvoScientist.EvoScientist import _get_default_backend
-    from EvoScientist.middleware.goal import GoalDrafter
-    from EvoScientist.middleware.rubric import create_rubric_middleware
-
-    if on:
-        request.getfixturevalue("sandboxed")
-    backend = _get_default_backend(Workspace(work))
-    built = {}
-    monkeypatch.setattr(langchain.agents, "create_agent", lambda **kw: built.update(kw))
-    GoalDrafter(
-        model=GenericFakeChatModel(messages=iter([])), backend=backend
-    )._ensure_agent()
-    grader = create_rubric_middleware(
-        model=GenericFakeChatModel(messages=iter([])), backend=backend, max_iterations=1
-    )
-
-    for chain in (built["middleware"], grader._grader_middleware):
-        names = [m.name for m in chain]
-        at = names.index("sandboxed_file_paths")
-        assert names[at - 1] == "windows_file_paths"
-        assert (chain[at].paths is not None) is on
 
 
 @pytest.mark.parametrize("spelling", ["as written", "through a link"])

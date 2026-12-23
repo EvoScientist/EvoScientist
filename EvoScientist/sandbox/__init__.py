@@ -354,8 +354,10 @@ class Sandbox:
 
     @functools.cached_property
     def state(self) -> SandboxState:
-        """Decided on first read: no git runs and no folder is created
-        before a command needs them."""
+        """Decided on first read, which is when an agent is built: the
+        state picks the run's mode (real paths or the rewritten ones), so
+        the git lookup, the commands' temporary folder and the launcher's
+        check run then, not at the first command."""
         if not _opted_in():
             return self._off(
                 Code.NOT_ENABLED,

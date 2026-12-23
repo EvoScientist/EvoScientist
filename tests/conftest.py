@@ -298,8 +298,9 @@ def _sandbox_off(monkeypatch):
 
 @pytest.fixture
 def sandboxed(monkeypatch, tmp_path):
-    """A sandboxed run: the sandbox is on with a stand-in launcher that runs
-    each command unconfined. Returns the launcher."""
+    """A sandboxed run: the sandbox is on with a stand-in launcher that
+    records each command and runs nothing in its place (see ``StandIn``).
+    Returns the launcher."""
     from tests.fakes.sandbox import StandIn, fresh_sandbox, use_launcher
 
     fresh = fresh_sandbox(monkeypatch, tmp_path)
