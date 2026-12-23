@@ -90,6 +90,8 @@ class FileToolPaths:
         no file, so it gives the same answer whenever it is asked."""
         if self._passes_as_written(value):
             return False
+        if value.startswith("~"):
+            return True
         path = posixpath.normpath(posixpath.join(self.work_dir.as_posix(), value))
         folders = (self.work_dir, *self.media_dirs)
         return not any(_under(path, folder.as_posix()) for folder in folders)
@@ -99,6 +101,10 @@ class FileToolPaths:
         refusal)``: why the path is refused. Resolves symlinks and case."""
         if self._passes_as_written(value):
             return value, None
+        if value.startswith("~"):
+            # The file tools do not expand it; joined to the work folder it
+            # would name a folder called `~` there.
+            return None, self.outside(value)
         written = Path(self.work_dir, value)
         try:
             if written.name in ("", ".", ".."):
@@ -139,7 +145,10 @@ class FileToolPaths:
         By the text first; then by file identity, for a spelling that
         ``normalize_path`` does not fold, such as another case on a
         case-insensitive filesystem (``/mnt/c`` under WSL): the nearest
-        parent that is one of the folders.
+        parent that is one of the folders. Identity only picks the folder the
+        path is rebuilt under, so a false match (inode numbers reused across
+        an overlay's layers or on a CIFS mount) cannot hand the tool a path
+        outside that folder.
         """
         folders = self._folders()
         for prefix, folder in folders:
@@ -160,12 +169,23 @@ class FileToolPaths:
         return None
 
     def outside(self, value: str) -> str:
-        """The refusal of *value*, a path outside the work folder."""
+        """The refusal of *value*, a path outside the work folder.
+
+        An absolute path gets the work folder's path of the same name, for a
+        model that still writes ``/report.md`` for a workspace file, unless it
+        starts with the work folder's own top folder: then it is a host path
+        written in full, and that name would glue one host path onto another.
+        Known limit: with the work folder under ``/tmp``, ``/tmp/x`` gets no
+        such hint either.
+        """
         work = self.work_dir.as_posix()
+        top = "/" + work.split("/")[1]
         same_name = (
             f" The work folder's path of the same name is "
             f"{posixpath.normpath(work + value)}."
             if value.startswith("/")
+            and value != top
+            and not value.startswith(top + "/")
             else ""
         )
         return (
@@ -205,9 +225,14 @@ class SandboxedFilePathMiddleware(AgentMiddleware):
         call = request.tool_call
         path, refusal = self.paths.check(value)
         if call["name"] == "delete" and self.paths.flagged(value):
-            # Its approval skipped the card for this text (``_hitl_when``):
-            # refuse every path it skipped, also one that resolves inside.
-            path, refusal = None, refusal or self.paths.outside(value)
+            # Its approval skipped the card for this text (``delete_when`` in
+            # ``_build_hitl_interrupt_on``): refuse every path it skipped,
+            # also one that resolves inside, naming the spelling to use.
+            refusal = refusal or (
+                f"Error: {value} is written outside the work folder; it is "
+                f"{path} there: delete that path."
+            )
+            path = None
         if refusal is not None:
             return ToolMessage(
                 refusal, name=call["name"], tool_call_id=call["id"], status="error"
