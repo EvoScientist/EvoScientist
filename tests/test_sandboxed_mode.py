@@ -136,9 +136,28 @@ def test_autoskills_commands_use_the_proposal_folders_real_path(sandboxed, tmp_p
     proposals.mkdir()
     command = "python -m py_compile /autoskill-proposals/x/a.py"
 
-    AutoskillProposalSandboxBackend(root_dir=str(proposals)).execute(command)
+    backend = AutoskillProposalSandboxBackend(root_dir=str(proposals))
+    (proposals / "x").mkdir()
+
+    backend.execute(command)
 
     assert sandboxed.commands == [command]
+    # Its file tools keep /autoskill-proposals/, which routes to this folder.
+    assert [e["path"] for e in backend.ls("/").entries] == ["/x/"]
+
+
+def test_a_listing_leaves_out_skills_configured_through_a_link(
+    sandboxed, tmp_path, work
+):
+    (work / "skills" / "demo").mkdir(parents=True)
+    (work / "report.md").write_text("")
+    link = tmp_path / "link"
+    link.symlink_to(work, target_is_directory=True)
+    backend = make_backend(link, skills_dir=link / "skills")
+
+    listed = [e["path"] for e in backend.ls(work.resolve().as_posix()).entries]
+
+    assert listed == [f"{work.resolve().as_posix()}/report.md"]
 
 
 def test_the_background_log_is_named_by_its_real_path(sandboxed, work):

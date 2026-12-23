@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import contextvars
 import errno
+import functools
 import logging
 import os
 import posixpath
@@ -4043,7 +4044,9 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         Dangerous mode: host paths with the Windows ``/C:/...`` alias. A
         sandboxed run: each workspace entry by its real path, leaving out the
         workspace's ``skills/`` and the memories folder, which the file tools
-        reach (and list) through their routes.
+        reach (and list) through their routes. AutoSkills keeps its own
+        vocabulary: its file tools reach its folder as
+        ``/autoskill-proposals/``.
         """
         if not items:
             return items
@@ -4051,20 +4054,27 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
             return [
                 {**item, "path": paths.file_tool_path(item["path"])} for item in items
             ]
-        if not self.sandboxed:
+        if not self.sandboxed or self._AUTOSKILL:
             return items
         root = self.cwd.as_posix()
-        routed = [
-            Path(folder).as_posix()
-            for folder in (self._skills_dir, paths.MEMORIES_DIR)
-            if folder is not None
-        ]
         shown = []
         for item in items:
             path = root + item["path"].rstrip("/")
-            if not any(path == f or path.startswith(f + "/") for f in routed):
+            if not any(
+                path == f or path.startswith(f + "/") for f in self._routed_folders
+            ):
                 shown.append({**item, "path": root + item["path"]})
         return shown
+
+    @functools.cached_property
+    def _routed_folders(self) -> tuple[str, ...]:
+        """The workspace's ``skills/`` and the memories folder, resolved as
+        the work folder is, for leaving them out of listings."""
+        return tuple(
+            Path(folder).resolve().as_posix()
+            for folder in (self._skills_dir, paths.MEMORIES_DIR)
+            if folder is not None
+        )
 
     def ls(self, path: str) -> LsResult:
         if self._in_media(path):
