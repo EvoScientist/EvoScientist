@@ -405,8 +405,11 @@ FILE_TOOL_CASES = [
     ("/memories/profile/note.md", None),
     ("/large_tool_results/r1", None),
     ("{link}/report.md", None),
-    ("/scratch/x", "{ws}/scratch/x"),
-    ("/tmp/x", "{ws}/tmp/x"),
+    # Whether these also name the work folder's path of the same name
+    # depends on the work folder's top folder (tmp_path is under /tmp on CI):
+    # test_a_refusal_names_only_a_path_that_holds covers that.
+    ("/scratch/x", "outside the work folder {ws}"),
+    ("/tmp/x", "outside the work folder {ws}"),
     ("/report.md", "{ws}/report.md"),
     ("/", "outside the work folder {ws}"),
     # Not expanded by the file tools: never a folder called `~` in the work folder.
@@ -532,6 +535,9 @@ def test_a_refusal_names_only_a_path_that_holds(tmp_path, layout, work):
         _call("delete", "c3", file_path=f"{link}/report.md"),
         # A pattern is not a path.
         _call("glob", "c4", pattern="/*.md"),
+        # The known limit: a short path under the work folder's own top
+        # folder (/tmp/x with the work folder under /tmp) gets no hint either.
+        _call("read_file", "c5", file_path="/" + ws.split("/")[1] + "/x"),
     ]
 
     texts = _tool_texts(_run(work, AIMessage("", tool_calls=calls)))
@@ -541,6 +547,8 @@ def test_a_refusal_names_only_a_path_that_holds(tmp_path, layout, work):
     assert "same name" not in texts["c2"]
     assert f"it is {ws}/report.md there: delete that path" in texts["c3"]
     assert "outside" not in texts["c4"]
+    assert "outside the work folder" in texts["c5"]
+    assert "same name" not in texts["c5"]
 
 
 @pytest.mark.usefixtures("no_mcp", "sandboxed")
