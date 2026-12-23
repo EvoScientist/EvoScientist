@@ -2267,6 +2267,71 @@ def _folder_removal_error(
     return None
 
 
+def _whole_system_removal_error(
+    commands: list[shell_syntax.SimpleCommand],
+) -> str | None:
+    """Why a recursive rm in *commands* is refused for removing the root, a
+    drive or the home folder itself, or None."""
+    for found in commands:
+        for operand, token in _recursive_rm_operands(found):
+            if _whole_system_target(operand, token):
+                return (
+                    f"Command blocked: rm would remove '{operand}', the root, a "
+                    f"drive or the home folder, which is refused in every mode."
+                )
+    return None
+
+
+def _blocked_command_error(
+    command: str,
+    commands: list[shell_syntax.SimpleCommand],
+    blocked: Collection[str],
+) -> str | None:
+    """Why *command* is refused for running one of *blocked* or a kill by
+    lookup (:func:`_kill_by_lookup`) wherever a command starts, or None."""
+    looks_up = any(found.name in _PROCESS_LOOKUP_COMMANDS for found in commands)
+    by_name = any(found.name in _NAME_LOOKUP_COMMANDS for found in commands)
+    looked_up = (
+        _looked_up_variables(command, commands, looks_up)
+        if any(found.name in _KILL_COMMANDS for found in commands)
+        else frozenset()
+    )
+    for found in commands:
+        if found.name in blocked:
+            hint = _BLOCKED_COMMAND_HINTS.get(
+                found.name, "Only standard development commands are permitted."
+            )
+            return (
+                f"Command blocked: '{found.name}' is not allowed in sandbox mode. "
+                f"{hint}"
+            )
+        if found.name in _KILL_COMMANDS and _kill_by_lookup(
+            found, looks_up, by_name, looked_up
+        ):
+            return _KILL_BY_LOOKUP_ERROR
+    return None
+
+
+def always_refused(command: str, *, launcher: str) -> str | None:
+    """Why a sandboxed run refuses *command* whatever the sandbox allows, or
+    None.
+
+    Matched as written, with nothing rewritten first: the commands of
+    :data:`BLOCKED_COMMANDS` that *launcher* does not confine, wherever a
+    command starts; a kill by lookup, of -1 or of 0; a recursive rm of the
+    root, a drive or the home folder itself. These are slips the sandbox does
+    not stop (signals are not confined) or cannot undo.
+    """
+    commands = shell_syntax.simple_commands(command)
+    if refusal := _whole_system_removal_error(commands):
+        return refusal
+    # The sandbox confines what these write, as any other command's; Landlock
+    # cannot restrict chmod and chown.
+    confined = {"dd"} if launcher == "landlock" else {"chmod", "chown", "dd"}
+    blocked = [name for name in BLOCKED_COMMANDS if name not in confined]
+    return _blocked_command_error(command, commands, blocked)
+
+
 def validate_command(
     command: str,
     allow_prefixes: tuple[str, ...] = (),
@@ -2391,36 +2456,12 @@ def validate_command(
             return refusal
 
     # Dangerous mode allows rm anywhere, but never of the whole system or home.
-    if dangerous:
-        for found in commands:
-            for operand, token in _recursive_rm_operands(found):
-                if _whole_system_target(operand, token):
-                    return (
-                        f"Command blocked: rm would remove '{operand}', the root, a "
-                        f"drive or the home folder, which is refused in every mode."
-                    )
+    if dangerous and (refusal := _whole_system_removal_error(commands)):
+        return refusal
 
     # Blocked commands and kills by lookup, wherever they run — always enforced.
-    looks_up = any(found.name in _PROCESS_LOOKUP_COMMANDS for found in commands)
-    by_name = any(found.name in _NAME_LOOKUP_COMMANDS for found in commands)
-    looked_up = (
-        _looked_up_variables(command, commands, looks_up)
-        if any(found.name in _KILL_COMMANDS for found in commands)
-        else frozenset()
-    )
-    for found in commands:
-        if found.name in BLOCKED_COMMANDS:
-            hint = _BLOCKED_COMMAND_HINTS.get(
-                found.name, "Only standard development commands are permitted."
-            )
-            return (
-                f"Command blocked: '{found.name}' is not allowed in sandbox mode. "
-                f"{hint}"
-            )
-        if found.name in _KILL_COMMANDS and _kill_by_lookup(
-            found, looks_up, by_name, looked_up
-        ):
-            return _KILL_BY_LOOKUP_ERROR
+    if refusal := _blocked_command_error(command, commands, BLOCKED_COMMANDS):
+        return refusal
 
     # Absolute-system-path check — skipped in dangerous mode.
     # Catches attacks like: python -c "os.remove('/Users/foo/file')"
@@ -3467,6 +3508,19 @@ class MergedSkillsBackend(BackendProtocol):
         return self._primary.upload_files(files)
 
 
+def _never_pauses_refusal(command: str) -> str | None:
+    """The refusal of a dangerous *command* on a run that never pauses for a
+    person (:func:`check_dangerous_command`), or None."""
+    reason = check_dangerous_command(command)
+    if reason is None:
+        return None
+    return (
+        f"Command blocked: {reason}. This run cannot pause for a person to "
+        "approve it: rewrite the command to avoid that, or report it to "
+        "whoever started this run, who can run it after approval."
+    )
+
+
 def prepare_sandbox_command(
     command: str,
     cwd: str | Path,
@@ -3476,6 +3530,7 @@ def prepare_sandbox_command(
     guard_dangerous: bool = False,
     skills_dir: str | Path | None = None,
     media_dir: str | Path | None = None,
+    sandbox_launcher: str | None = None,
 ) -> tuple[str, str | None]:
     """Normalize workspace paths in ``command`` and validate it for the sandbox.
 
@@ -3487,6 +3542,11 @@ def prepare_sandbox_command(
     is rejected (the caller must NOT run it), otherwise ``None``. An accepted command
     that uses ``/tmp`` gets the workspace's ``tmp/`` created, where the file tools put it.
 
+    ``sandbox_launcher`` names the launcher of a sandboxed run (the session's
+    ``Sandbox.state.launcher``). Its commands use real paths: they are not
+    rewritten and only :func:`always_refused` and the dangerous-command check
+    apply, so the command comes back as given.
+
     ``guard_dangerous`` (see :func:`check_dangerous_command`) does not see inside an SSH
     remote payload: a dangerous pipe *inside* a quoted ``ssh host '...'`` argument is not
     detected, because the quoted payload is a single opaque token. Piping *into* ``ssh``
@@ -3495,6 +3555,11 @@ def prepare_sandbox_command(
     token) does not blind it.
     """
     original_command = command
+    if sandbox_launcher is not None:
+        error = always_refused(command, launcher=sandbox_launcher)
+        if error is None and guard_dangerous:
+            error = _never_pauses_refusal(command)
+        return command, error
 
     ssh_error = _validate_ssh_remote_command_format(command)
     if ssh_error:
@@ -3545,14 +3610,8 @@ def prepare_sandbox_command(
     # The run never pauses for a person, so refuse the narrow dangerous set
     # with a reason the agent can act on rather than running it blind.
     if guard_dangerous and not dangerous:
-        dangerous_reason = check_dangerous_command(original_command)
-        if dangerous_reason:
-            return _restore_spans(command, ssh_replacements), (
-                f"Command blocked: {dangerous_reason}. This run cannot pause for "
-                "a person to approve it: rewrite the command to avoid that, or "
-                "report it to whoever started this run, who can run it after "
-                "approval."
-            )
+        if refusal := _never_pauses_refusal(original_command):
+            return _restore_spans(command, ssh_replacements), refusal
 
     if uses_tmp:
         # `/tmp` maps to the workspace's tmp/, as in the file tools; if it
@@ -4050,6 +4109,7 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
             guard_dangerous=self.run_never_pauses(),
             skills_dir=self._skills_dir,
             media_dir=self._media_dir,
+            sandbox_launcher=self._sandbox.state.launcher,
         )
         if error:
             return ExecuteResponse(output=error, exit_code=1, truncated=False)
@@ -4060,6 +4120,14 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
     def command_sandbox(self) -> sandbox.Sandbox:
         """The session's sandbox, shared with its ``run_in_background``."""
         return self._sandbox
+
+    @property
+    def sandboxed(self) -> bool:
+        """Whether this is a sandboxed run: commands and file tools use real
+        paths, and nothing is rewritten. Read from the sandbox that wraps the
+        commands, whose state is decided once per process and folder set, so
+        the first read (when the agent is built) fixes it for the session."""
+        return self._sandbox.state.on
 
     def run_never_pauses(self) -> bool:
         """Whether the current call's run never pauses for a person.
@@ -4393,7 +4461,7 @@ class AutoskillProposalSandboxBackend(CustomSandboxBackend):
         )
 
     def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
-        return super().execute(
-            self._rewrite_autoskill_mount(command),
-            timeout=timeout,
-        )
+        # A sandboxed run's commands use the proposal folder's real path.
+        if not self.sandboxed:
+            command = self._rewrite_autoskill_mount(command)
+        return super().execute(command, timeout=timeout)

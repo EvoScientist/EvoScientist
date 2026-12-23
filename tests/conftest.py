@@ -277,6 +277,38 @@ def _fresh_langgraph_dev_state(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _sandbox_off(monkeypatch):
+    """Every test starts with the sandbox off: no launcher is listed, and the
+    per-process launcher and session caches are empty before and after it,
+    so one test's state never reaches the next on the same worker. The
+    ``sandboxed`` fixture turns it on."""
+    from EvoScientist import sandbox
+    from EvoScientist.sandbox import launcher
+
+    def clear():
+        sandbox._opted_in.cache_clear()
+        launcher.pick.cache_clear()
+        sandbox._session_sandbox.cache_clear()
+
+    clear()
+    monkeypatch.setattr(launcher, "LAUNCHERS", {})
+    yield
+    clear()
+
+
+@pytest.fixture
+def sandboxed(monkeypatch, tmp_path):
+    """A sandboxed run: the sandbox is on with a stand-in launcher that runs
+    each command unconfined. Returns the launcher."""
+    from tests.fakes.sandbox import StandIn, fresh_sandbox, use_launcher
+
+    fresh = fresh_sandbox(monkeypatch, tmp_path)
+    next(fresh)
+    yield use_launcher(monkeypatch, StandIn())
+    next(fresh, None)
+
+
+@pytest.fixture(autouse=True)
 def _quickjs_snapshots_without_diffs(monkeypatch):
     """Store every QuickJS snapshot whole, as ``encode_snapshot`` itself does
     when a diff would not pay off. Diffing it against the previous turn's

@@ -168,6 +168,7 @@ def _make_run_in_background(
             name: Optional short label to recognize the process later.
         """
         cwd = str(Path(work_dir).resolve())
+        launcher = session_sandbox.state.launcher
         # Same path-rewriting + validation as execute (shared helper) so virtual paths
         # resolve to the workspace and the command can't bypass the sandbox checks.
         command, error = prepare_sandbox_command(
@@ -178,6 +179,7 @@ def _make_run_in_background(
             guard_dangerous=guard_dangerous or is_hitl_suppressed(),
             skills_dir=skills_dir,
             media_dir=media_dir,
+            sandbox_launcher=launcher,
         )
         if error:
             return error
@@ -189,11 +191,11 @@ def _make_run_in_background(
         except (agent_shell.BashMissingError, sandbox.SandboxRefused) as exc:
             return str(exc)
         label = f" (name={name!r})" if name else ""
-        # In dangerous mode `/` is the real root, so advertise the real log path;
-        # in virtual mode `/.bg_processes/...` correctly maps to the workspace.
+        # In dangerous mode and on a sandboxed run paths are real, so advertise
+        # the real log path; otherwise `/.bg_processes/...` maps to the workspace.
         log_path = (
             f"{cwd}/.bg_processes/{process_id}.log"
-            if dangerous
+            if dangerous or launcher is not None
             else f"/.bg_processes/{process_id}.log"
         )
         text = (

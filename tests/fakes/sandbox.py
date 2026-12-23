@@ -56,6 +56,34 @@ def fresh_sandbox(monkeypatch, tmp_path: Path) -> Iterator[None]:
     sandbox._session_sandbox.cache_clear()
 
 
+class StandIn:
+    """A launcher under any name (all but ``landlock`` confine ``chmod``)
+    that records the shell command it was given and, in its place, runs
+    nothing: a command that should have been refused never reaches the host.
+    ``runs=True`` runs the command unconfined, for harmless commands only."""
+
+    def __init__(self, name: str = "stand-in", *, runs: bool = False):
+        self.name = name
+        self.runs = runs
+        self.commands: list[str] = []
+
+    def probe(self):
+        return None
+
+    def check(self, scope):
+        return ()
+
+    def refusal(self, scope):
+        return None
+
+    def wrap(self, argv, scope, cwd):
+        self.commands.append(argv[-1])
+        if not self.runs:
+            return sandbox.Wrapped([sys.executable, "-c", ""])
+        code = "import os, sys; os.execvp(sys.argv[1], sys.argv[1:])"
+        return sandbox.Wrapped([sys.executable, "-c", code, *argv])
+
+
 def use_launcher(monkeypatch, launcher):
     """Turn the sandbox on with ``launcher`` as this platform's only one."""
     monkeypatch.setenv(sandbox.OPT_IN, "1")
