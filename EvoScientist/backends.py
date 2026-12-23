@@ -2312,18 +2312,62 @@ def _blocked_command_error(
     return None
 
 
-def always_refused(command: str, *, launcher: str) -> str | None:
+def _home_or_work_removal_error(
+    commands: list[shell_syntax.SimpleCommand], work_dir: str | Path
+) -> str | None:
+    """Why a recursive rm in *commands* is refused for removing the home
+    folder or *work_dir*, or a folder that holds either, named by an absolute
+    path (``/home/u``, ``/home/u/``, ``/home/u/*``), or None.
+
+    Only a literal operand counts: one that takes its value from a variable
+    or a command substitution is not followed.
+    """
+    try:
+        kept = (paths.normalize_path(Path.home()), paths.normalize_path(work_dir))
+    except paths.PATH_ERRORS:
+        return None
+    for found in commands:
+        for operand, token in _recursive_rm_operands(found):
+            if token is None:  # glued to a substitution
+                continue
+            # A trailing `/`, `/.`, `/*` or `/.*` still names the folder.
+            target = re.sub(r"(/\.?\*?)+$", "", _removal_target(token))
+            if not target.startswith("/"):
+                continue
+            try:
+                real = paths.normalize_path(target)
+            except paths.PATH_ERRORS:
+                continue
+            if any(folder.is_relative_to(real) for folder in kept):
+                return (
+                    f"Command blocked: rm would remove '{operand}', the home "
+                    "folder or the work folder, or a folder that holds one. "
+                    "Remove the files or folders inside it instead."
+                )
+    return None
+
+
+def always_refused(command: str, *, launcher: str, work_dir: str | Path) -> str | None:
     """Why a sandboxed run refuses *command* whatever the sandbox allows, or
     None.
 
-    Matched as written, with nothing rewritten first: the commands of
-    :data:`BLOCKED_COMMANDS` that *launcher* does not confine, wherever a
-    command starts; a kill by lookup, of -1 or of 0; a recursive rm of the
-    root, a drive or the home folder itself. These are slips the sandbox does
-    not stop (signals are not confined) or cannot undo.
+    Matched as written, with nothing rewritten first:
+
+    - the commands of :data:`BLOCKED_COMMANDS` that *launcher* does not
+      confine, wherever a command starts;
+    - a kill by lookup, of -1 or of 0;
+    - a recursive rm of the root, a drive or the home folder (``~``,
+      ``$HOME``), and one whose literal absolute operand is the home folder,
+      *work_dir* or a folder holding either, once resolved.
+
+    These are slips the sandbox does not stop (signals are not confined) or
+    cannot undo: the work folder, and with a workspace at home the home
+    folder, are writable in the sandbox.
     """
     commands = shell_syntax.simple_commands(command)
     if refusal := _whole_system_removal_error(commands):
+        return refusal
+    if refusal := _home_or_work_removal_error(commands, work_dir):
         return refusal
     # The sandbox confines what these write, as any other command's; Landlock
     # cannot restrict chmod and chown.
@@ -3556,7 +3600,7 @@ def prepare_sandbox_command(
     """
     original_command = command
     if sandbox_launcher is not None:
-        error = always_refused(command, launcher=sandbox_launcher)
+        error = always_refused(command, launcher=sandbox_launcher, work_dir=cwd)
         if error is None and guard_dangerous:
             error = _never_pauses_refusal(command)
         return command, error
