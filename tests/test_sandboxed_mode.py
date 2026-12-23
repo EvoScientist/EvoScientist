@@ -451,6 +451,32 @@ def test_listings_name_workspace_files_by_their_real_path(layout, work):
 
 
 @pytest.mark.usefixtures("no_mcp", "sandboxed")
+def test_a_spelling_resolution_does_not_fold_is_found_by_file_identity(
+    monkeypatch, layout, work
+):
+    """As another case of a path on ``/mnt/c`` under WSL: the spelling does
+    not resolve to the work folder, but it is the same folder on disk."""
+    import os
+
+    ws, link = layout["ws"], layout["link"]
+    calls = [
+        _call("read_file", "c1", file_path=f"{link}/report.md"),
+        _call("read_file", "c2", file_path=f"{link}/skills/demo/SKILL.md"),
+    ]
+    agent = _agent(work, AIMessage("", tool_calls=calls))
+    # Once the agent is built: resolution keeps the link, as it keeps the case
+    # of a path on a case-insensitive filesystem.
+    monkeypatch.setattr(paths, "normalize_path", lambda p: Path(os.path.abspath(p)))
+
+    texts = _tool_texts(agent.invoke({"messages": [("user", "go")]}, UNATTENDED))
+
+    assert "a report" in texts["c1"]
+    # The workspace's skills/ found that way still goes by its route.
+    assert "use /skills/demo/SKILL.md" in texts["c2"]
+    assert ws not in texts["c2"]
+
+
+@pytest.mark.usefixtures("no_mcp", "sandboxed")
 async def test_the_check_runs_on_an_async_run(layout, work):
     calls = [
         _call("read_file", "c1", file_path="/report.md"),

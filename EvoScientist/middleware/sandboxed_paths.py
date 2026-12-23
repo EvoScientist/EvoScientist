@@ -16,6 +16,8 @@ middleware: there a path is still read as a path in the work folder.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
 import posixpath
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -106,20 +108,56 @@ class FileToolPaths:
                 real = paths.normalize_path(written.parent) / written.name
         except paths.PATH_ERRORS as exc:
             return None, f"Error: cannot read the path {value}: {exc}"
-        for prefix, folders in self.routes:
-            for folder in folders:
-                if real.is_relative_to(folder):
-                    inner = real.relative_to(folder).as_posix()
-                    route = prefix if inner == "." else prefix + inner
-                    return None, (
-                        f"Error: {value} is in a folder the file tools reach "
-                        f"as {prefix}: use {route}."
-                    )
-        if real.is_relative_to(self.work_dir):
-            return real.as_posix(), None
-        if any(real.is_relative_to(folder) for folder in self.media_dirs):
-            return value, None
-        return None, self.outside(value)
+        found = self._locate(real)
+        if found is None:
+            return None, self.outside(value)
+        prefix, folder, inner = found
+        if prefix is not None:
+            route = prefix if inner == "." else prefix + inner
+            return None, (
+                f"Error: {value} is in a folder the file tools reach "
+                f"as {prefix}: use {route}."
+            )
+        return (folder / inner).as_posix(), None
+
+    def _folders(self) -> list[tuple[str | None, Path]]:
+        """Each folder a path may lie in, with its route prefix (None for the
+        work folder and the media folder), routes first: a route wins."""
+        return [
+            *(
+                (prefix, folder)
+                for prefix, folders in self.routes
+                for folder in folders
+            ),
+            (None, self.work_dir),
+            *((None, folder) for folder in self.media_dirs),
+        ]
+
+    def _locate(self, real: Path) -> tuple[str | None, Path, str] | None:
+        """The folder *real* lies in, its route prefix and the path inside it.
+
+        By the text first; then by file identity, for a spelling that
+        ``normalize_path`` does not fold, such as another case on a
+        case-insensitive filesystem (``/mnt/c`` under WSL): the nearest
+        parent that is one of the folders.
+        """
+        folders = self._folders()
+        for prefix, folder in folders:
+            if real.is_relative_to(folder):
+                return prefix, folder, real.relative_to(folder).as_posix()
+        identities = {}
+        for prefix, folder in folders:
+            with contextlib.suppress(OSError):
+                stat = os.stat(folder)
+                identities.setdefault((stat.st_dev, stat.st_ino), (prefix, folder))
+        for parent in real.parents:
+            try:
+                stat = os.stat(parent)
+            except OSError:
+                continue
+            if (match := identities.get((stat.st_dev, stat.st_ino))) is not None:
+                return *match, real.relative_to(parent).as_posix()
+        return None
 
     def outside(self, value: str) -> str:
         """The refusal of *value*, a path outside the work folder."""
