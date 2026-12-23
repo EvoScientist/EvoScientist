@@ -41,6 +41,7 @@ from .message_timestamp import (
 from .model_fallback import ModelFallbackMiddleware
 from .proactive_mode import ProactiveModeMiddleware, create_proactive_mode_middleware
 from .runtime_context import RuntimeContextMiddleware, create_runtime_context_middleware
+from .sandboxed_paths import SandboxedFilePathMiddleware
 from .scheduler import (
     SchedulerMiddleware,
     create_scheduler_middleware,
@@ -75,6 +76,7 @@ __all__ = [
     "ProactiveModeMiddleware",
     "Question",
     "RuntimeContextMiddleware",
+    "SandboxedFilePathMiddleware",
     "SchedulerMiddleware",
     "SessionMCPMiddleware",
     "SkillPinMiddleware",

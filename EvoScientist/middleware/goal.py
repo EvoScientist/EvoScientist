@@ -386,12 +386,14 @@ class GoalDrafter:
         model_retry: AgentMiddleware | None = None,
     ) -> None:
         from ..backends import sandboxed_work_dir
+        from .sandboxed_paths import SandboxedFilePathMiddleware
 
         self._model = model
         self._backend = backend
         self._model_retry = model_retry
         # Read here, when the agent is built, not on the event loop later.
         self._prompt = goal_drafter_prompt(sandboxed_work_dir(backend))
+        self._paths = SandboxedFilePathMiddleware(backend)
         self._agent: Any = None
 
     def _ensure_agent(self) -> Any:
@@ -427,6 +429,7 @@ class GoalDrafter:
                 ToolErrorHandlerMiddleware(),
                 # The user's request can name files by their Windows host path.
                 WindowsFilePathMiddleware(),
+                self._paths,
                 _GraderCallBudget(
                     max_calls=GOAL_DRAFTER_MAX_CALLS,
                     who="goal drafter",

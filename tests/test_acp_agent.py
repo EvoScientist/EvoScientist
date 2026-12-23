@@ -1054,7 +1054,8 @@ async def test_prompt_starts_a_server_that_stopped(monkeypatch, tmp_path, config
 async def test_prompt_content_blocks_become_the_message(
     monkeypatch, tmp_path, config, dangerous
 ):
-    """In dangerous mode the file tools take real paths, and so do the links."""
+    """A link names the real path, which the file tools take with or without
+    the sandbox."""
     config = replace(config, dangerous_mode=dangerous)
     root = Workspace(tmp_path).root
     outside = root.parent / "outside.md"
@@ -1090,7 +1091,7 @@ async def test_prompt_content_blocks_become_the_message(
             prompt=[ImageContentBlock(type="image", data="", mime_type="image/png")],
         )
 
-    folder = file_tool_path(root) if dangerous else ""
+    folder = file_tool_path(root)
     assert gateway.requests[0].message.split("\n\n") == [
         "look at",
         f"{folder}/src/a b.py",

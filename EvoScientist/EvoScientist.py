@@ -377,6 +377,7 @@ def _inject_subagent_middleware(
         ExtraWritePathsMiddleware,
         FileDiffMiddleware,
         ModelRefusalDetectionMiddleware,
+        SandboxedFilePathMiddleware,
         SessionMCPMiddleware,
         SkillsListingMiddleware,
         SubagentMessageTimestampMiddleware,
@@ -446,7 +447,11 @@ def _inject_subagent_middleware(
             TodoListMiddleware(),
             WindowsFilePathMiddleware(),
             *(
-                [FileDiffMiddleware(backend), ExtraWritePathsMiddleware(backend)]
+                [
+                    SandboxedFilePathMiddleware(backend),
+                    FileDiffMiddleware(backend),
+                    ExtraWritePathsMiddleware(backend),
+                ]
                 if backend is not None
                 else []
             ),
@@ -1041,6 +1046,7 @@ def _get_default_middleware(
         MessageTimestampMiddleware,
         ModelFallbackMiddleware,
         ModelRefusalDetectionMiddleware,
+        SandboxedFilePathMiddleware,
         SessionMCPMiddleware,
         SkillPinMiddleware,
         SkillsListingMiddleware,
@@ -1155,6 +1161,9 @@ def _get_default_middleware(
         # EXPERIMENT_WORKFLOW planning and the todo UI pipeline require it.
         TodoListMiddleware(),
         WindowsFilePathMiddleware(),
+        # On a sandboxed run: refuses paths outside the work folder, before
+        # the file diff reads the file.
+        *([SandboxedFilePathMiddleware(backend)] if backend is not None else []),
         # Inside the path rewrite, so it reads the path the tool uses.
         *([FileDiffMiddleware(backend)] if backend is not None else []),
         # Inside the approval middleware, so it checks a reviewer's edit.

@@ -3994,10 +3994,33 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         return not self._dangerous and self._media_relative(file_path) is not None
 
     def _tool_paths(self, items: list | None) -> list | None:
-        """Spell dangerous-mode result paths the way the file tools accept them."""
-        if not self._dangerous or not items:
+        """Spell result paths the way the file tools accept them.
+
+        Dangerous mode: host paths with the Windows ``/C:/...`` alias. A
+        sandboxed run: each workspace entry by its real path, leaving out the
+        workspace's ``skills/`` and the memories folder, which the file tools
+        reach (and list) through their routes.
+        """
+        if not items:
             return items
-        return [{**item, "path": paths.file_tool_path(item["path"])} for item in items]
+        if self._dangerous:
+            return [
+                {**item, "path": paths.file_tool_path(item["path"])} for item in items
+            ]
+        if not self.sandboxed:
+            return items
+        root = self.cwd.as_posix()
+        routed = [
+            Path(folder).as_posix()
+            for folder in (self._skills_dir, paths.MEMORIES_DIR)
+            if folder is not None
+        ]
+        shown = []
+        for item in items:
+            path = root + item["path"].rstrip("/")
+            if not any(path == f or path.startswith(f + "/") for f in routed):
+                shown.append({**item, "path": root + item["path"]})
+        return shown
 
     def ls(self, path: str) -> LsResult:
         if self._in_media(path):
@@ -4120,6 +4143,14 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
     def command_sandbox(self) -> sandbox.Sandbox:
         """The session's sandbox, shared with its ``run_in_background``."""
         return self._sandbox
+
+    @property
+    def media_dirs(self) -> tuple[Path, ...]:
+        """The run's media folder as configured and as resolved; none outside
+        ``--mode=run``."""
+        if self._media_dir is None:
+            return ()
+        return tuple(dict.fromkeys((self._media_dir, self._media_real)))
 
     @property
     def sandboxed(self) -> bool:
@@ -4358,6 +4389,15 @@ def sandboxed_shell(backend: Any) -> CustomSandboxBackend | None:
     return None
 
 
+def route_folders(backend: Any) -> tuple[Path, ...]:
+    """The resolved folders a file-tool route *backend* serves."""
+    if isinstance(backend, MergedSkillsBackend):
+        return tuple(tier.cwd for tier in backend._backends())
+    if isinstance(backend, FilesystemBackend):
+        return (backend.cwd,)
+    return ()
+
+
 def sandboxed_work_dir(backend: Any) -> str | None:
     """The work folder's real path on a sandboxed run (see
     :func:`sandboxed_shell`), else None."""
@@ -4422,13 +4462,22 @@ def sandbox_file_path(
     try:
         resolved = backend._resolve_path(path)
     except (ValueError, OSError):
-        return None
+        resolved = None
     if dangerous:
         return resolved
     roots = [backend.cwd]
     if media_dir is not None:
         roots.append(Path(media_dir).resolve())
-    real = resolved.resolve()
+    real = resolved.resolve() if resolved is not None else None
+    if (real is None or not real.exists()) and Path(path).is_absolute():
+        # A sandboxed run hands the tool the resolved spelling of a path
+        # written through a link or in another case, which the mapping above
+        # reads as a workspace path of that name: the file is there instead.
+        with contextlib.suppress(*paths.PATH_ERRORS):
+            if (normalized := paths.normalize_path(path)).exists():
+                real = normalized
+    if real is None:
+        return None
     return real if any(real.is_relative_to(root) for root in roots) else None
 
 

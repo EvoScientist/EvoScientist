@@ -936,6 +936,7 @@ def create_rubric_middleware(
     from EvoScientist.backends import sandboxed_work_dir
 
     from .model_retry import ModelCallBoundaryMiddleware
+    from .sandboxed_paths import SandboxedFilePathMiddleware
     from .tool_error_handler import ToolErrorHandlerMiddleware
     from .windows_paths import WindowsFilePathMiddleware
 
@@ -963,6 +964,7 @@ def create_rubric_middleware(
                 ToolErrorHandlerMiddleware(),
                 # The transcript can name files by their Windows host path.
                 WindowsFilePathMiddleware(),
+                SandboxedFilePathMiddleware(backend),
                 _GraderCallBudget(max_calls=GRADER_MAX_CALLS),
                 # create_agent does not add it; after every middleware that
                 # edits the request, so it sees the final one.

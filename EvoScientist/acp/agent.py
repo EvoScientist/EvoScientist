@@ -174,12 +174,11 @@ def _tool_path(uri: str, work_dir: Path, *, dangerous: bool) -> str:
     path = normalize_path(
         host_file_tool_path(f"//{host}{location}" if host else location)
     )
-    if dangerous:
-        tool_path = file_tool_path(path)
-    elif path.is_relative_to(work_dir):
-        tool_path = "/" + path.relative_to(work_dir).as_posix()
-    else:
+    if not dangerous and not path.is_relative_to(work_dir):
         return uri
+    # The real path: file tools and commands take it with or without the
+    # sandbox (``/rel`` would be refused on a sandboxed run).
+    tool_path = file_tool_path(path)
     return f"{tool_path} ({parsed.fragment})" if parsed.fragment else tool_path
 
 
