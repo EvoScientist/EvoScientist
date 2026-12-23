@@ -522,7 +522,7 @@ def work(monkeypatch, tmp_path, home):
 
 
 def _run(work: Path, body: str, **kwargs):
-    # From a file: execute's checks refuse absolute paths in the command.
+    # As a script the agent wrote and runs.
     (work / "probe.sh").write_text(body)
     backend = make_backend(work, **kwargs)
     # A row that only expects success passes with the sandbox off too.
@@ -602,6 +602,33 @@ def test_writes_land_only_in_the_scope(
     else:
         assert result.exit_code != 0
         assert "Read-only file system" in result.output
+
+
+@pytest.mark.parametrize(
+    ("command", "writes"),
+    [
+        ("cat /etc/hosts > /dev/null", True),
+        ("ls .. > /dev/null", True),
+        ("cd /tmp && ls > /dev/null", True),
+        ("touch {work}/written.txt", True),
+        ("printf 'echo ok' > run.sh && chmod +x run.sh && ./run.sh", True),
+        ("rm -rf {outside}", False),
+        ("touch /tmp/evo-sandbox-probe-$$", False),
+    ],
+)
+def test_a_sandboxed_run_passes_commands_as_written(tmp_path, work, command, writes):
+    """No rewrite and no text check: the sandbox decides what is written."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    result = make_backend(work).execute(command.format(work=work, outside=outside))
+
+    if writes:
+        assert result.exit_code == 0, result.output
+    else:
+        assert "Read-only file system" in result.output
+    assert outside.exists()
+    assert not (work / "tmp").exists()
 
 
 @pytest.mark.skipif(
