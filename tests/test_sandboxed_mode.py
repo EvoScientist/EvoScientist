@@ -591,3 +591,80 @@ def test_a_delete_refused_on_its_text_gets_no_card(request, tmp_path, work, on):
     assert "outside the work folder" in texts["d2"]
     assert (work / "report.md").exists()
     assert not (work / "old.md").exists()
+
+
+# --------------------------------------------------------------------------- #
+# Installing a skill
+# --------------------------------------------------------------------------- #
+def _skill(folder: Path, marker: str) -> None:
+    """A skill named ``my-skill`` in *folder*, told apart by *marker*."""
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text("---\nname: my-skill\ndescription: d\n---\n")
+    (folder / marker).write_text("")
+
+
+@pytest.fixture
+def two_skills(monkeypatch, tmp_path, work) -> Path:
+    """``my-skill`` in the work folder and in the process's own folder; the
+    installed copy's folder."""
+    _skill(work / "my-skill", "from-work")
+    elsewhere = tmp_path / "elsewhere"
+    _skill(elsewhere / "my-skill", "from-cwd")
+    monkeypatch.chdir(elsewhere)
+    return Path(paths.GLOBAL_SKILLS_DIR, "my-skill")
+
+
+@pytest.mark.usefixtures("no_mcp")
+@pytest.mark.parametrize("on", [True, False], ids=["sandboxed", "no sandbox"])
+def test_the_agent_installs_a_skill_by_real_paths_on_a_sandboxed_run(
+    request, work, two_skills, on
+):
+    if on:
+        request.getfixturevalue("sandboxed")
+    sources = {"c1": "/my-skill", "c3": (work / "my-skill").as_posix()}
+    # One install a reply: two installs of one skill at once collide.
+    replies = [
+        AIMessage(
+            "", tool_calls=[_call("skill_manager", i, action="install", source=s)]
+        )
+        for i, s in [*sources.items(), ("c2", "./my-skill")]
+    ]
+
+    texts = _tool_texts(_run(work, *replies))
+
+    assert "Successfully installed" in texts["c3"]
+    if on:
+        assert "Path does not exist: /my-skill" in texts["c1"]
+        # The work folder's, not the one in the process's folder.
+        assert (two_skills / "from-work").exists()
+    else:
+        # As today: `/my-skill` is the workspace's, `./my-skill` the process's.
+        assert "Successfully installed" in texts["c1"]
+        assert (two_skills / "from-cwd").exists()
+
+
+@pytest.mark.parametrize("on", [True, False], ids=["sandboxed", "no sandbox"])
+async def test_install_skill_reads_a_persons_paths_as_real_on_a_sandboxed_run(
+    request, work, two_skills, on
+):
+    from unittest.mock import MagicMock
+
+    from EvoScientist.commands.base import CommandContext
+    from EvoScientist.commands.implementation.skills import InstallSkill
+    from EvoScientist.paths import SessionDirs
+
+    if on:
+        request.getfixturevalue("sandboxed")
+    ui = MagicMock()
+    ctx = CommandContext(
+        agent=None, thread_id="t", ui=ui, dirs=SessionDirs(Workspace(work))
+    )
+
+    await InstallSkill().execute(ctx, ["/my-skill"])
+    absolute = " ".join(str(c.args[0]) for c in ui.append_system.call_args_list)
+    ui.reset_mock()
+    await InstallSkill().execute(ctx, ["./my-skill"])
+
+    assert ("Path does not exist: /my-skill" in absolute) is on
+    # A person's relative path starts in their own folder, in both modes.
+    assert (two_skills / "from-cwd").exists()

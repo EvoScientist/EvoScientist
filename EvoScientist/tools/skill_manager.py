@@ -9,12 +9,18 @@ from ..paths import Workspace
 
 
 def make_skill_manager_tool(
-    workspace: Workspace, *, work_dir: str | Path | None = None
+    workspace: Workspace,
+    *,
+    work_dir: str | Path | None = None,
+    sandboxed: bool = False,
 ) -> BaseTool:
     """Build the ``skill_manager`` tool for one workspace.
 
-    ``work_dir`` is where the agent works (virtual source paths resolve
-    against it); it defaults to the workspace root.
+    ``work_dir`` is where the agent works (relative and virtual source paths
+    resolve against it); it defaults to the workspace root. ``sandboxed``:
+    the agent's run is sandboxed, so an absolute source is a real path and
+    a relative one is found in ``work_dir`` only, never in the process's
+    folder (on the server, unrelated to the workspace).
     """
 
     @tool(parse_docstring=True)
@@ -83,7 +89,13 @@ def make_skill_manager_tool(
                     "Provide a GitHub shorthand (e.g. source='owner/repo@skill-name'), "
                     "a GitHub URL, or a local directory path."
                 )
-            result = install_skill(source, workspace=workspace, work_dir=work_dir)
+            result = install_skill(
+                source,
+                workspace=workspace,
+                work_dir=work_dir,
+                sandboxed=sandboxed,
+                from_cwd=False,
+            )
             if not result["success"]:
                 # ``_batch_install_local`` returns ``{"success": False, "batch":
                 # True, "installed": [], "failed": [...]}`` with no top-level
