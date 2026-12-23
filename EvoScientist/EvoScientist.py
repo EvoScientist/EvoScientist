@@ -1384,7 +1384,7 @@ def _hitl_when_served(request) -> bool:
 
 
 def _build_hitl_interrupt_on(
-    *, honor_approve_all: bool
+    *, honor_approve_all: bool, file_paths=None
 ) -> dict[str, "InterruptOnConfig"]:
     """Return the always-armed HITL config for the approval middleware.
 
@@ -1396,13 +1396,26 @@ def _build_hitl_interrupt_on(
     would silently disable HITL for a later attended session on the same
     shared server. :func:`_with_approvals` arms the main agent and each
     declarative sub-agent with it.
+
+    *file_paths* (the agent's ``FileToolPaths`` on a sandboxed run): a
+    ``delete`` whose path the file-tool check refuses on its text gets no
+    card, since the tool would refuse it anyway. That stage reads no file,
+    so it is safe on the event loop and answers the same on resume.
     """
     from langchain.agents.middleware import InterruptOnConfig
+
+    when = _hitl_when if honor_approve_all else _hitl_when_served
+
+    def delete_when(request) -> bool:
+        value = (request.tool_call.get("args") or {}).get("file_path")
+        if isinstance(value, str) and file_paths.flagged(value):
+            return False
+        return when(request)
 
     return {
         tool: InterruptOnConfig(
             allowed_decisions=["approve", "edit", "reject", "respond"],
-            when=_hitl_when if honor_approve_all else _hitl_when_served,
+            when=delete_when if tool == "delete" and file_paths is not None else when,
         )
         for tool in HITL_INTERRUPT_ON
     }
@@ -1417,10 +1430,8 @@ def _with_approvals(kwargs: dict, *, honor_approve_all: bool) -> dict:
     sub-agents get none, as with ``interrupt_on``: an async agent's pause has
     nobody to answer it.
     """
-    from .middleware import WindowsFilePathMiddleware
+    from .middleware import SandboxedFilePathMiddleware, WindowsFilePathMiddleware
     from .middleware.hitl import ToolCallApprovalMiddleware
-
-    interrupt_on = _build_hitl_interrupt_on(honor_approve_all=honor_approve_all)
 
     def with_approval(middleware) -> list:
         # Outside the path rewrite and the file diff, so both see a reviewer's
@@ -1430,6 +1441,13 @@ def _with_approvals(kwargs: dict, *, honor_approve_all: bool) -> dict:
         at = next(
             (i for i, m in enumerate(mw) if m.name == WindowsFilePathMiddleware.name),
             len(mw),
+        )
+        # The agent's own file-tool check, which a sub-agent may not have.
+        file_paths = next(
+            (m.paths for m in mw if m.name == SandboxedFilePathMiddleware.name), None
+        )
+        interrupt_on = _build_hitl_interrupt_on(
+            honor_approve_all=honor_approve_all, file_paths=file_paths
         )
         mw.insert(at, ToolCallApprovalMiddleware(interrupt_on=interrupt_on))
         return mw

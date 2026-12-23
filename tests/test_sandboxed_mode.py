@@ -548,3 +548,46 @@ def test_a_file_written_by_its_real_path_is_found_for_forwarding(
     found = sandbox_file_path(f"{folder.as_posix()}/plot.png", work)
 
     assert found == plot.resolve()
+
+
+# --------------------------------------------------------------------------- #
+# delete and its approval
+# --------------------------------------------------------------------------- #
+@pytest.mark.usefixtures("no_mcp")
+@pytest.mark.parametrize("on", [True, False], ids=["sandboxed", "no sandbox"])
+def test_a_delete_refused_on_its_text_gets_no_card(request, tmp_path, work, on):
+    from langgraph.types import Command
+
+    if on:
+        request.getfixturevalue("sandboxed")
+    (work / "report.md").write_text("a report\n")
+    (work / "old.md").write_text("old\n")
+    link = tmp_path / "link"
+    link.symlink_to(work, target_is_directory=True)
+    deletes = [
+        _call("delete", "d1", file_path="/report.md"),
+        # Through a link: it resolves inside, but its text is refused.
+        _call("delete", "d2", file_path=f"{link.as_posix()}/report.md"),
+        _call("delete", "d3", file_path="old.md"),
+    ]
+    agent = _agent(work, AIMessage("", tool_calls=deletes))
+    config = {"configurable": {"thread_id": "t"}}
+
+    paused = agent.invoke({"messages": [("user", "go")]}, config)
+    (interrupt,) = paused["__interrupt__"]
+    asked = [r["tool_call_id"] for r in interrupt.value["action_requests"]]
+    approve = [{"type": "approve"}] * len(asked)
+    result = agent.invoke(
+        Command(resume={interrupt.id: {"decisions": approve}}), config
+    )
+
+    if not on:
+        assert asked == ["d1", "d2", "d3"]
+        return
+    # The resume asks the same rule again and gets the same answer.
+    assert asked == ["d3"]
+    texts = _tool_texts(result)
+    assert "outside the work folder" in texts["d1"]
+    assert "outside the work folder" in texts["d2"]
+    assert (work / "report.md").exists()
+    assert not (work / "old.md").exists()
