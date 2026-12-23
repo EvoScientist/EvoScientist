@@ -367,6 +367,9 @@ FILE_TOOL_CASES = [
     ("/tmp/x", "{ws}/tmp/x"),
     ("/report.md", "{ws}/report.md"),
     ("/", "outside the work folder {ws}"),
+    # Not expanded by the file tools: never a folder called `~` in the work folder.
+    ("~/x", "outside the work folder {ws}"),
+    ("../x", "outside the work folder {ws}"),
     ("{global}/gdemo/SKILL.md", "use /skills/gdemo/SKILL.md"),
     ("{memories}/profile/note.md", "use /memories/profile/note.md"),
     ("{ws}/skills/demo/SKILL.md", "use /skills/demo/SKILL.md"),
@@ -474,6 +477,28 @@ def test_a_spelling_resolution_does_not_fold_is_found_by_file_identity(
     # The workspace's skills/ found that way still goes by its route.
     assert "use /skills/demo/SKILL.md" in texts["c2"]
     assert ws not in texts["c2"]
+
+
+@pytest.mark.usefixtures("no_mcp", "sandboxed")
+def test_a_refusal_names_only_a_path_that_holds(tmp_path, layout, work):
+    ws, link = layout["ws"], layout["link"]
+    elsewhere = f"{tmp_path.resolve().as_posix()}/elsewhere/x.md"
+    calls = [
+        _call("read_file", "c1", file_path="/report.md"),
+        # A host path written in full: its "same name" would nest two paths.
+        _call("read_file", "c2", file_path=elsewhere),
+        _call("delete", "c3", file_path=f"{link}/report.md"),
+        # A pattern is not a path.
+        _call("glob", "c4", pattern="/*.md"),
+    ]
+
+    texts = _tool_texts(_run(work, AIMessage("", tool_calls=calls)))
+
+    assert f"The work folder's path of the same name is {ws}/report.md" in texts["c1"]
+    assert "outside the work folder" in texts["c2"]
+    assert "same name" not in texts["c2"]
+    assert f"it is {ws}/report.md there: delete that path" in texts["c3"]
+    assert "outside" not in texts["c4"]
 
 
 @pytest.mark.usefixtures("no_mcp", "sandboxed")
@@ -595,6 +620,7 @@ def test_a_delete_refused_on_its_text_gets_no_card(request, tmp_path, work, on):
         # Through a link: it resolves inside, but its text is refused.
         _call("delete", "d2", file_path=f"{link.as_posix()}/report.md"),
         _call("delete", "d3", file_path="old.md"),
+        _call("delete", "d4", file_path="~/old.md"),
     ]
     agent = _agent(work, AIMessage("", tool_calls=deletes))
     config = {"configurable": {"thread_id": "t"}}
@@ -608,13 +634,13 @@ def test_a_delete_refused_on_its_text_gets_no_card(request, tmp_path, work, on):
     )
 
     if not on:
-        assert asked == ["d1", "d2", "d3"]
+        assert asked == ["d1", "d2", "d3", "d4"]
         return
     # The resume asks the same rule again and gets the same answer.
     assert asked == ["d3"]
     texts = _tool_texts(result)
-    assert "outside the work folder" in texts["d1"]
-    assert "outside the work folder" in texts["d2"]
+    for refused in ("d1", "d2", "d4"):
+        assert "outside the work folder" in texts[refused]
     assert (work / "report.md").exists()
     assert not (work / "old.md").exists()
 
