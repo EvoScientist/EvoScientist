@@ -77,7 +77,14 @@ class FileToolPaths:
         )
 
     def _passes_as_written(self, value: str) -> bool:
-        """A route or deepagents' internal folder: not a host path."""
+        """A route or deepagents' internal folder: not a host path. A path
+        written under the work folder is the work folder's, also when the
+        work folder's real path starts like a route (``/skills/project``)."""
+        if _under(posixpath.normpath(value), self.work_dir.as_posix()):
+            return False
+        return self._routed(value)
+
+    def _routed(self, value: str) -> bool:
         prefixes = (*(prefix for prefix, _ in self.routes), *_INTERNAL)
         return any(
             value == prefix.rstrip("/") or value.startswith(prefix)
@@ -124,7 +131,12 @@ class FileToolPaths:
                 f"Error: {value} is in a folder the file tools reach "
                 f"as {prefix}: use {route}."
             )
-        return (folder / inner).as_posix(), None
+        spelled = (folder / inner).as_posix()
+        if folder == self.work_dir and self._routed(spelled):
+            # The tools' routing would hand this spelling to the route; the
+            # work folder's backend reads `/rel` as its own path.
+            return ("/" if inner == "." else f"/{inner}"), None
+        return spelled, None
 
     def _folders(self) -> list[tuple[str | None, Path]]:
         """Each folder a path may lie in, with its route prefix (None for the

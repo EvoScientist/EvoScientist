@@ -64,6 +64,7 @@ from .options import (
     provider_ready,
 )
 from .translate import (
+    _MOUNTS,
     ChildSessions,
     Translator,
     agent_message,
@@ -179,6 +180,10 @@ def _tool_path(uri: str, work_dir: Path, *, dangerous: bool) -> str:
     # The real path: file tools and commands take it with or without the
     # sandbox (``/rel`` would be refused on a sandboxed run).
     tool_path = file_tool_path(path)
+    if not dangerous and f"{tool_path}/".startswith(_MOUNTS):
+        # A work folder whose real path starts like a route (/skills/...):
+        # the route would take that spelling, so name it as before.
+        tool_path = "/" + path.relative_to(work_dir).as_posix()
     return f"{tool_path} ({parsed.fragment})" if parsed.fragment else tool_path
 
 

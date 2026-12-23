@@ -525,6 +525,36 @@ def test_a_spelling_resolution_does_not_fold_is_found_by_file_identity(
 
 
 @pytest.mark.usefixtures("no_mcp", "sandboxed")
+def test_a_work_folder_whose_real_path_starts_like_a_route_keeps_its_files(
+    monkeypatch, work
+):
+    """As a work folder at ``/skills/project``: the work folder's own top
+    folder is made a route prefix here, since no test can write there."""
+    import EvoScientist.EvoScientist as evo
+
+    (work / "report.md").write_text("a report\n")
+    ws = work.resolve().as_posix()
+    top = "/" + ws.split("/")[1] + "/"
+    routes = evo.file_tool_routes
+    monkeypatch.setattr(
+        evo,
+        "file_tool_routes",
+        lambda workspace: {top: routes(workspace)["/memories/"], **routes(workspace)},
+    )
+    calls = [
+        _call("read_file", "c1", file_path="report.md"),
+        _call("read_file", "c2", file_path=f"{ws}/report.md"),
+        _call("ls", "c3", path="."),
+    ]
+
+    texts = _tool_texts(_run(work, AIMessage("", tool_calls=calls)))
+
+    assert "a report" in texts["c1"]
+    assert "a report" in texts["c2"]
+    assert "report.md" in texts["c3"]
+
+
+@pytest.mark.usefixtures("no_mcp", "sandboxed")
 def test_a_refusal_names_only_a_path_that_holds(tmp_path, layout, work):
     ws, link = layout["ws"], layout["link"]
     elsewhere = f"{tmp_path.resolve().as_posix()}/elsewhere/x.md"
