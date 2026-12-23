@@ -150,47 +150,61 @@ def test_the_background_log_is_named_by_its_real_path(sandboxed, work):
 # --------------------------------------------------------------------------- #
 # The prompts
 # --------------------------------------------------------------------------- #
-# The system prompt of each model call, in order.
-PROMPTS: list[str] = []
+# The messages of each model call, in order.
+CALLS: list[list] = []
 
 
 class _Recording(GenericFakeChatModel):
-    """Replies from a script and records the system prompt of each call."""
+    """Replies from a script and records the messages of each call."""
 
     def bind_tools(self, tools, **kwargs):
         return self
 
     def _generate(self, messages, *args, **kwargs):
-        PROMPTS.append(str(messages[0].content))
+        CALLS.append(list(messages))
         return super()._generate(messages, *args, **kwargs)
+
+
+def _call(name: str, call_id: str = "c1", **args) -> dict:
+    return {"name": name, "args": args, "id": call_id, "type": "tool_call"}
+
+
+def _agent(work: Path, *replies: AIMessage, run_dir: Path | None = None):
+    """The real agent for *work* (working in *run_dir* when given), whose
+    model gives *replies*, then ``done``."""
+    CALLS.clear()
+    return create_cli_agent(
+        workspace=Workspace(work),
+        work_dir=run_dir,
+        config=EvoScientistConfig(
+            enable_async_subagents=False, memory_workers_enabled=False
+        ),
+        chat_model=_Recording(messages=iter([*replies, *[AIMessage("done")] * 4])),
+        checkpointer=InMemorySaver(),
+    )
+
+
+# A run that never pauses for a person.
+UNATTENDED = {"configurable": {"thread_id": "t", "hitl_suppressed": True}}
+
+
+def _run(work: Path, *replies: AIMessage, run_dir: Path | None = None) -> dict:
+    agent = _agent(work, *replies, run_dir=run_dir)
+    return agent.invoke({"messages": [("user", "go")]}, UNATTENDED)
+
+
+def _tool_texts(result: dict) -> dict[str, str]:
+    return {
+        m.tool_call_id: str(m.content) for m in result["messages"] if m.type == "tool"
+    }
 
 
 def _main_and_subagent_prompts(work: Path) -> tuple[str, str]:
     """The system prompts of the main agent and of a sync sub-agent it
     delegates to, from one run of the real agent."""
-    delegate = AIMessage(
-        "",
-        tool_calls=[
-            {
-                "name": "task",
-                "args": {"description": "plot it", "subagent_type": "code-agent"},
-                "id": "c1",
-                "type": "tool_call",
-            }
-        ],
-    )
-    model = _Recording(messages=iter([delegate, *[AIMessage("done")] * 4]))
-    PROMPTS.clear()
-    agent = create_cli_agent(
-        workspace=Workspace(work),
-        config=EvoScientistConfig(
-            enable_async_subagents=False, memory_workers_enabled=False
-        ),
-        chat_model=model,
-        checkpointer=InMemorySaver(),
-    )
-    agent.invoke({"messages": [("user", "go")]}, {"configurable": {"thread_id": "t"}})
-    main, sub = PROMPTS[:2]
+    task = _call("task", description="plot it", subagent_type="code-agent")
+    _run(work, AIMessage("", tool_calls=[task]))
+    main, sub = (str(messages[0].content) for messages in CALLS[:2])
     return main, sub
 
 
@@ -310,3 +324,227 @@ def test_autoskills_is_told_its_proposal_folders_real_path(
 
     assert (f"proposal folder `{proposals}" in text) is on
     assert ("Do not shell into `/skills`" in text) is not on
+
+
+# --------------------------------------------------------------------------- #
+# The file tools
+# --------------------------------------------------------------------------- #
+REFUSED_MARKS = ("outside the work folder", "the file tools reach as")
+
+
+@pytest.fixture
+def layout(tmp_path, work) -> dict[str, str]:
+    """A workspace with a file and a skill, a global skill, a memory, and a
+    link to the workspace; the spellings the cases use."""
+    (work / "report.md").write_text("a report\n")
+    (work / "skills" / "demo").mkdir(parents=True)
+    (work / "skills" / "demo" / "SKILL.md").write_text("---\nname: demo\n---\n")
+    global_skill = Path(paths.GLOBAL_SKILLS_DIR, "gdemo")
+    global_skill.mkdir(parents=True, exist_ok=True)
+    (global_skill / "SKILL.md").write_text("---\nname: gdemo\n---\n")
+    note = Path(paths.MEMORIES_DIR, "profile", "note.md")
+    note.parent.mkdir(parents=True, exist_ok=True)
+    note.write_text("a note\n")
+    link = tmp_path / "link"
+    link.symlink_to(work, target_is_directory=True)
+    return {
+        "ws": work.resolve().as_posix(),
+        "link": link.as_posix(),
+        "global": Path(paths.GLOBAL_SKILLS_DIR).as_posix(),
+        "memories": Path(paths.MEMORIES_DIR).as_posix(),
+    }
+
+
+# (the path as written, what a refusal names or None when it is accepted)
+FILE_TOOL_CASES = [
+    ("{ws}/report.md", None),
+    ("report.md", None),
+    ("/skills/demo/SKILL.md", None),
+    ("/memories/profile/note.md", None),
+    ("/large_tool_results/r1", None),
+    ("{link}/report.md", None),
+    ("/scratch/x", "{ws}/scratch/x"),
+    ("/tmp/x", "{ws}/tmp/x"),
+    ("/report.md", "{ws}/report.md"),
+    ("/", "outside the work folder {ws}"),
+    ("{global}/gdemo/SKILL.md", "use /skills/gdemo/SKILL.md"),
+    ("{memories}/profile/note.md", "use /memories/profile/note.md"),
+    ("{ws}/skills/demo/SKILL.md", "use /skills/demo/SKILL.md"),
+]
+
+
+def _args(tool: str, path: str) -> dict:
+    return {
+        "read_file": {"file_path": path},
+        "write_file": {"file_path": path, "content": "x"},
+        "edit_file": {"file_path": path, "old_string": "a", "new_string": "b"},
+        "delete": {"file_path": path},
+        "ls": {"path": path},
+        "glob": {"pattern": "*", "path": path},
+        "grep": {"pattern": "a", "path": path},
+    }[tool]
+
+
+@pytest.mark.usefixtures("no_mcp", "sandboxed")
+@pytest.mark.parametrize(
+    "tool",
+    ["read_file", "write_file", "edit_file", "delete", "ls", "glob", "grep"],
+)
+def test_file_tools_take_the_work_folder_and_the_routes_only(layout, work, tool):
+    cases = [(path.format(**layout), named) for path, named in FILE_TOOL_CASES]
+    calls = [
+        {"name": tool, "args": _args(tool, path), "id": f"c{i}", "type": "tool_call"}
+        for i, (path, _) in enumerate(cases)
+    ]
+    # deepagents reads `report.md` and `/report.md` as one path and refuses
+    # a second change to it in the same reply: send that one on its own.
+    later = [call for call in calls if call["args"].get("file_path") == "/report.md"]
+    first = [call for call in calls if call not in later]
+
+    result = _run(
+        work, AIMessage("", tool_calls=first), AIMessage("", tool_calls=later)
+    )
+
+    texts = {
+        m.tool_call_id: str(m.content) for m in result["messages"] if m.type == "tool"
+    }
+    for i, (path, named) in enumerate(cases):
+        text = texts[f"c{i}"]
+        if tool == "delete" and path.startswith(layout["link"]):
+            # A delete is refused on its text, which skips the approval card.
+            named = "outside the work folder"
+        if named is None:
+            assert not any(mark in text for mark in REFUSED_MARKS), (path, text)
+        else:
+            assert named.format(**layout) in text, (path, text)
+            assert text.startswith("Error:"), (path, text)
+
+
+@pytest.mark.usefixtures("no_mcp", "sandboxed")
+def test_listings_name_workspace_files_by_their_real_path(layout, work):
+    ws = layout["ws"]
+    calls = [
+        _call("ls", "c1", path=ws),
+        _call("glob", "c2", pattern="**/SKILL.md"),
+        _call("grep", "c3", pattern="a report"),
+        _call("write_file", "c4", file_path="notes.md", content="x"),
+    ]
+    listed = f"{ws}/report.md"
+
+    texts = _tool_texts(
+        _run(
+            work,
+            AIMessage("", tool_calls=calls),
+            # The path a listing returned is taken by the next call.
+            AIMessage("", tool_calls=[_call("read_file", "c5", file_path=listed)]),
+        )
+    )
+
+    assert listed in texts["c1"]
+    # The workspace's skills/ is listed by its route only.
+    assert f"{ws}/skills" not in texts["c1"] + texts["c2"]
+    assert texts["c2"].count("/skills/demo/SKILL.md") == 1
+    assert listed in texts["c3"]
+    # deepagents' own result names the path it was handed.
+    assert f"{ws}/notes.md" in texts["c4"]
+    assert "a report" in texts["c5"]
+
+
+@pytest.mark.usefixtures("no_mcp", "sandboxed")
+async def test_the_check_runs_on_an_async_run(layout, work):
+    calls = [
+        _call("read_file", "c1", file_path="/report.md"),
+        _call("read_file", "c2", file_path="report.md"),
+    ]
+    agent = _agent(work, AIMessage("", tool_calls=calls))
+
+    texts = _tool_texts(await agent.ainvoke({"messages": [("user", "go")]}, UNATTENDED))
+
+    assert f"{layout['ws']}/report.md" in texts["c1"]
+    assert "outside the work folder" in texts["c1"]
+    assert "a report" in texts["c2"]
+
+
+@pytest.mark.usefixtures("no_mcp", "sandboxed")
+def test_a_run_folder_reaches_the_projects_media_only(work):
+    run = work / "runs" / "r1"
+    run.mkdir(parents=True)
+    (work / "media").mkdir()
+    (work / "media" / "photo.txt").write_text("an attachment\n")
+    (work / "report.md").write_text("a report\n")
+    media = (work / "media" / "photo.txt").as_posix()
+    calls = [
+        _call("read_file", "c1", file_path=media),
+        _call("write_file", "c2", file_path=media, content="x"),
+        _call("read_file", "c3", file_path=(work / "report.md").as_posix()),
+        _call("write_file", "c4", file_path="out.md", content="x"),
+    ]
+
+    texts = _tool_texts(_run(work, AIMessage("", tool_calls=calls), run_dir=run))
+
+    assert "an attachment" in texts["c1"]
+    assert "media folder holds channel attachments" in texts["c2"]
+    assert f"outside the work folder {run.resolve().as_posix()}" in texts["c3"]
+    assert (run / "out.md").read_text() == "x"
+
+
+@pytest.mark.usefixtures("no_mcp", "sandboxed")
+def test_a_sub_agents_file_tools_are_checked_too(layout, work):
+    task = _call("task", description="read it", subagent_type="code-agent")
+    read = _call("read_file", "s1", file_path="/report.md")
+
+    _run(work, AIMessage("", tool_calls=[task]), AIMessage("", tool_calls=[read]))
+
+    # The sub-agent's second call sees its read refused.
+    seen = [str(m.content) for messages in CALLS for m in messages if m.type == "tool"]
+    assert any(
+        f"{layout['ws']}/report.md" in text and "outside" in text for text in seen
+    )
+
+
+@pytest.mark.parametrize("on", [True, False], ids=["sandboxed", "no sandbox"])
+def test_the_grader_and_the_drafter_check_their_file_tools(
+    request, monkeypatch, work, on
+):
+    import langchain.agents
+
+    from EvoScientist.EvoScientist import _get_default_backend
+    from EvoScientist.middleware.goal import GoalDrafter
+    from EvoScientist.middleware.rubric import create_rubric_middleware
+
+    if on:
+        request.getfixturevalue("sandboxed")
+    backend = _get_default_backend(Workspace(work))
+    built = {}
+    monkeypatch.setattr(langchain.agents, "create_agent", lambda **kw: built.update(kw))
+    GoalDrafter(
+        model=GenericFakeChatModel(messages=iter([])), backend=backend
+    )._ensure_agent()
+    grader = create_rubric_middleware(
+        model=GenericFakeChatModel(messages=iter([])), backend=backend, max_iterations=1
+    )
+
+    for chain in (built["middleware"], grader._grader_middleware):
+        names = [m.name for m in chain]
+        at = names.index("sandboxed_file_paths")
+        assert names[at - 1] == "windows_file_paths"
+        assert (chain[at].paths is not None) is on
+
+
+@pytest.mark.parametrize("spelling", ["as written", "through a link"])
+def test_a_file_written_by_its_real_path_is_found_for_forwarding(
+    tmp_path, work, spelling
+):
+    """Media forwarding and ACP's locations read the model's path; a sandboxed
+    run wrote the file at its resolved spelling."""
+    from EvoScientist.backends import sandbox_file_path
+
+    plot = work / "plot.png"
+    plot.write_bytes(b"png")
+    link = tmp_path / "link"
+    link.symlink_to(work, target_is_directory=True)
+    folder = work if spelling == "as written" else link
+
+    found = sandbox_file_path(f"{folder.as_posix()}/plot.png", work)
+
+    assert found == plot.resolve()
