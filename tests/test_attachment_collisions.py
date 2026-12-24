@@ -229,18 +229,20 @@ async def test_same_named_attachments_keep_their_bytes(
     )
     assert all(p.parent == media_dir for p in paths)
     if channel_name not in {"signal_unnamed", "dingtalk_unnamed"}:
-        assert all(p.suffix == ".jpeg" for p in paths)
+        assert all(p.name.endswith("_image.jpeg") for p in paths)
 
 
-@pytest.mark.parametrize("filename", ["image.jpeg", r"..\image.jpeg", "../image.jpeg"])
+@pytest.mark.parametrize(
+    "filename",
+    ["image.jpeg", r"..\image.jpeg", "../image.jpeg", 'a:b*c?"<d>|\n\0.jpeg'],
+)
 def test_attachment_filename_is_safe_and_keeps_suffix(filename):
     from EvoScientist.channels.base import attachment_filename
 
     first = attachment_filename(filename, "sender/a", 0)
     assert first != attachment_filename(filename, "sender_a", 0)
     assert first != attachment_filename(filename, "sender/a", 1)
-    assert "/" not in first
-    assert "\\" not in first
+    assert not set(first) & set('\\/:*?"<>|\n\0')
     assert Path(first).suffix == ".jpeg"
 
 
