@@ -22,6 +22,13 @@ from typing import ClassVar
 _PLACEHOLDER_PREFIX = "\x00BLOCK"
 _INLINE_PREFIX = "\x00INLINE"
 
+# Inline code spans. A span must not swallow a code block placeholder left
+# between stray backticks, or the block is lost and never restored; other
+# NUL characters are still valid inside inline code.
+_INLINE_CODE_RE = re.compile(
+    rf"`((?:(?!{re.escape(_PLACEHOLDER_PREFIX)}\d+\x00)[^`])+)`"
+)
+
 # A formatting rule: (regex_pattern, replacement)
 InlineRule = tuple[str, str]
 
@@ -85,9 +92,7 @@ def convert_markdown(
         inline_codes.append(formatted)
         return f"{_INLINE_PREFIX}{idx}\x00"
 
-    # A span must not swallow a code block placeholder left between stray
-    # backticks, or the block is lost and the placeholder is never restored.
-    text = re.sub(r"`([^`\x00]+)`", _save_inline, text)
+    text = _INLINE_CODE_RE.sub(_save_inline, text)
 
     # 3. Optional escaping of remaining text
     if escape_fn is not None:
