@@ -431,8 +431,32 @@ def _run_owned_questionary_prompt(
     runtime: AsyncRuntime,
     cancel_scope: str | None,
 ) -> Any:
-    """Run a terminal prompt as owned async work so stop can cancel it."""
+    """Run a terminal prompt as owned async work so stop can cancel it.
+
+    A turn that a background task starts can ask while the input prompt is
+    open. The input prompt then steps aside until the question is answered:
+    two prompts reading the terminal would each get some of the keys.
+    """
+    from prompt_toolkit.application import (  # type: ignore[import-untyped]
+        get_app_or_none,
+        in_terminal,
+    )
+
+    input_prompt = get_app_or_none()
+    input_loop = input_prompt.loop if input_prompt is not None else None
     prompt_handle: RuntimeHandle[Any] | None = None
+
+    async def _ask_in_terminal() -> Any:
+        async with in_terminal():
+            return await question.ask_async()
+
+    async def _ask() -> Any:
+        if input_loop is None:
+            return await question.ask_async()
+        # in_terminal() only works on the input prompt's own loop.
+        return await asyncio.wrap_future(
+            asyncio.run_coroutine_threadsafe(_ask_in_terminal(), input_loop)
+        )
 
     def _register(handle: RuntimeHandle[Any]) -> None:
         nonlocal prompt_handle
@@ -440,7 +464,7 @@ def _run_owned_questionary_prompt(
         _register_stream_cancel_handle(cancel_scope, handle)
 
     try:
-        return runtime.run_sync(question.ask_async, on_submitted=_register)
+        return runtime.run_sync(_ask, on_submitted=_register)
     except concurrent.futures.CancelledError as exc:
         if is_stream_cancel_requested(cancel_scope):
             raise _StreamPromptCancelled from exc
