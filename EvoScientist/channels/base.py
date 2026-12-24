@@ -13,7 +13,7 @@ from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from collections.abc import Callable as CallableABC
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -1236,21 +1236,14 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         if not messages or not self._bus:
             return
 
-        chat_id, sender = key
-        first = messages[0]
-        _logger.info(f"Processing {len(messages)} merged message(s) from {sender}")
-        inbound = InboundMessage(
-            channel=self.name,
-            sender_id=sender,
-            chat_id=chat_id,
+        _logger.info(f"Processing {len(messages)} merged message(s) from {key[1]}")
+        inbound = replace(
+            messages[0],
             content="\n".join(m.content for m in messages if m.content),
             media=[path for m in messages for path in m.media],
-            metadata=first.metadata or {},
             message_id=next(
                 (m.message_id for m in reversed(messages) if m.message_id), ""
             ),
-            is_group=first.is_group,
-            was_mentioned=first.was_mentioned,
             group_history=messages[-1].group_history,
         )
         await self._bus.publish_inbound(inbound)

@@ -759,7 +759,9 @@ class TestChannelDebounce:
                     chat_id=chat,
                     content=f"part{i}",
                     message_id=f"m{i}",
+                    media=[f"f{i}"],
                     metadata={"chat_id": chat},
+                    is_group=chat == "c1",
                 )
             )
         # A command flushes only its own chat.
@@ -772,11 +774,14 @@ class TestChannelDebounce:
         await _flush_debounce(ch, "c1", "u2")
 
         received = [await bus.consume_inbound() for _ in range(bus.inbound.qsize())]
-        assert [(m.chat_id, m.sender_id, m.content) for m in received] == [
-            ("dm", "u1", "part1\npart4"),
-            ("dm", "u1", "/stop"),
-            ("c1", "u1", "part0\npart3"),
-            ("c1", "u2", "part2"),
+        assert [
+            (m.chat_id, m.is_group, m.sender_id, m.content, m.media, m.message_id)
+            for m in received
+        ] == [
+            ("dm", False, "u1", "part1\npart4", ["f1", "f4"], "m4"),
+            ("dm", False, "u1", "/stop", [], ""),
+            ("c1", True, "u1", "part0\npart3", ["f0", "f3"], "m3"),
+            ("c1", True, "u2", "part2", ["f2"], "m2"),
         ]
 
     async def test_command_flushes_pending_prompt_as_separate_message(self):
@@ -1794,8 +1799,8 @@ class TestInboundConsumer:
             assert (await reply()).content == "dm first"
             release_group.set()
             assert (await reply()).content == "[from: u1] group first"
-            await send("u2", "group-1", "group again")
-            assert (await reply()).content == "[from: u2] group again"
+            await send("u2", "group-1", "/data/run.csv is empty")
+            assert (await reply()).content == "[from: u2] /data/run.csv is empty"
             # A skill command must reach the agent with its slash in front.
             await send("u2", "group-1", "/my-skill go")
             assert (await reply()).content == "/my-skill go"

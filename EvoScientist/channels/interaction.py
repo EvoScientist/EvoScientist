@@ -13,6 +13,8 @@ import asyncio
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
+from ..message_meta import parse_skill_slashes
+
 if TYPE_CHECKING:
     from .capabilities import ChannelCapabilities
 
@@ -71,11 +73,11 @@ def agent_message_text(content: str, sender_id: str, *, is_group: bool) -> str:
     """The text a channel message starts an agent turn with.
 
     People in a group share a conversation, so a group message names its
-    sender. Two kinds stay as they are: a slash command, which must keep its
-    leading slash (``/skill-name`` pins a skill), and a message behind group
+    sender. Two kinds stay as they are: one that starts with ``/skill-name``
+    words, which pin skills only at the front, and a message behind group
     history, whose label already names the sender.
     """
-    if not is_group or is_slash_command(content):
+    if not is_group or parse_skill_slashes(content):
         return content
     if (
         content.startswith(GROUP_HISTORY_HEADER)

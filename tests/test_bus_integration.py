@@ -118,7 +118,9 @@ async def test_group_history_survives_prompt_reply(workspace, monkeypatch, reply
                 {"type": "approve"}
             ]
         assert await receive() == "ok"
-        assert "[from: u2] lunch?" in gateway.requests[-1].message
+        prompt = gateway.requests[-1].message
+        assert prompt.startswith("[from: u1] [Chat messages since your last reply")
+        assert "[from: u2] lunch?" in prompt
 
         # The first mention has already claimed the duplicate's history.
         turns = len(gateway.requests)
@@ -197,7 +199,8 @@ async def test_group_history_only_reaches_the_next_prompt(tmp_path):
         assert await ch.incoming("after") is None
         first = await dispatch(prompt)
         assert not pending.done()
-        channel._reply_registry.discard("stub:c1")
+        await ch.queue_message(await ch.incoming("@bot 1"))
+        assert (await asyncio.wait_for(pending, timeout=2)).content == "1"
         assert "[from: u2] before" in first
         assert "after" not in first
         assert "other group" not in first
