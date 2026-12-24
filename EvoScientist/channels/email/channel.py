@@ -80,6 +80,8 @@ class EmailChannel(Channel, PollingMixin):
         "credential",
     )
 
+    _imap_timeout: float = 30
+
     def __init__(self, config: EmailConfig):
         super().__init__(config)
         self._imap: imaplib.IMAP4_SSL | imaplib.IMAP4 | None = None
@@ -107,29 +109,54 @@ class EmailChannel(Channel, PollingMixin):
             self._imap = None
         logger.info("Email channel stopped")
 
+    def _discard_imap(
+        self, conn: imaplib.IMAP4_SSL | imaplib.IMAP4 | None = None
+    ) -> None:
+        target = conn if conn is not None else self._imap
+        if target is self._imap:
+            self._imap = None
+        if target is not None:
+            try:
+                target.shutdown()
+            except Exception:
+                pass
+
     def _connect_imap(self) -> None:
         cfg = self.config
+        conn: imaplib.IMAP4_SSL | imaplib.IMAP4 | None = None
         try:
             if cfg.imap_use_ssl:
-                self._imap = imaplib.IMAP4_SSL(
+                conn = imaplib.IMAP4_SSL(
                     cfg.imap_host,
                     cfg.imap_port,
                     ssl_context=ssl.create_default_context(),
+                    timeout=self._imap_timeout,
                 )
             else:
-                self._imap = imaplib.IMAP4(cfg.imap_host, cfg.imap_port)
-            self._imap.login(cfg.imap_username, cfg.imap_password)
-            self._imap.select(cfg.imap_mailbox)
+                conn = imaplib.IMAP4(
+                    cfg.imap_host,
+                    cfg.imap_port,
+                    timeout=self._imap_timeout,
+                )
+            conn.login(cfg.imap_username, cfg.imap_password)
+            status, data = conn.select(cfg.imap_mailbox)
+            if status != "OK":
+                raise imaplib.IMAP4.error(f"SELECT {cfg.imap_mailbox} failed: {data}")
+            self._imap = conn
         except Exception as e:
+            self._discard_imap(conn)
+            self._imap = None
             raise ChannelError(f"IMAP failed: {e}") from e
 
     def _reconnect_imap(self) -> None:
-        try:
-            if self._imap:
-                self._imap.noop()
-                return
-        except Exception:
-            pass
+        if self._imap is not None:
+            try:
+                status, _ = self._imap.noop()
+                if status == "OK":
+                    return
+            except Exception:
+                pass
+            self._discard_imap()
         self._connect_imap()
 
     async def _poll_once(self) -> None:
@@ -218,6 +245,9 @@ class EmailChannel(Channel, PollingMixin):
                         "attachments": attachments,
                     }
                 )
+        except (OSError, EOFError, imaplib.IMAP4.error) as e:
+            logger.error(f"IMAP fetch: {e}")
+            self._discard_imap()
         except Exception as e:
             logger.error(f"IMAP fetch: {e}")
         return results
