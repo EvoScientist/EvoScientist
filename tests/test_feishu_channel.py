@@ -197,34 +197,33 @@ class TestFeishuWebhookEvent:
         assert raw.was_mentioned is True
         assert channel._mention_names == ["@_user_1"]
 
-    async def test_group_mention_of_someone_else_is_not_the_bots(self):
+    @pytest.mark.parametrize(
+        ("text", "open_ids", "delivered"),
+        [
+            ("@_user_1 1", ["ou_bot"], ["1"]),
+            ("@_user_1 hello", ["ou_alice"], []),
+            ("@_user_2 ask @_user_1", ["ou_alice", "ou_bot"], ["ask @_user_1"]),
+            (
+                "@_user_1 ask @_user_10",
+                ["ou_bot"] + ["ou_alice"] * 9,
+                ["ask @_user_10"],
+            ),
+        ],
+        ids=["bot", "someone-else", "both", "longer-placeholder"],
+    )
+    async def test_group_mention_reaches_the_agent(self, text, open_ids, delivered):
         channel = self._make_channel()
-        alice = {"key": "@_user_1", "id": {"open_id": "ou_alice"}}
-        await channel._on_message(self._group_event("@_user_1 hello", [alice]))
-        raw = channel._enqueue_raw.call_args[0][0]
-        assert raw.was_mentioned is False
-        assert channel._strip_mention(raw.text) == "@_user_1 hello"
-
-    async def test_group_message_strips_only_the_bots_placeholder(self):
-        channel = self._make_channel()
-        alice = {"key": "@_user_1", "id": {"open_id": "ou_alice"}}
-        bot = {"key": "@_user_2", "id": {"open_id": "ou_bot"}}
-        await channel._on_message(
-            self._group_event("@_user_2 ask @_user_1", [alice, bot])
-        )
-        raw = channel._enqueue_raw.call_args[0][0]
-        assert raw.was_mentioned is True
-        assert channel._strip_mention(raw.text) == "ask @_user_1"
-
-    async def test_group_message_keeps_a_longer_placeholder(self):
-        channel = self._make_channel()
-        bot = {"key": "@_user_1", "id": {"open_id": "ou_bot"}}
-        alice = {"key": "@_user_10", "id": {"open_id": "ou_alice"}}
-        await channel._on_message(
-            self._group_event("@_user_1 ask @_user_10", [bot, alice])
-        )
-        raw = channel._enqueue_raw.call_args[0][0]
-        assert channel._strip_mention(raw.text) == "ask @_user_10"
+        del channel._enqueue_raw  # run the real inbound pipeline
+        channel._http_client.post = AsyncMock()
+        mentions = [
+            {"key": f"@_user_{i}", "id": {"open_id": open_id}}
+            for i, open_id in enumerate(open_ids, 1)
+        ]
+        await channel._on_message(self._group_event(text, mentions))
+        received = []
+        while not channel._queue.empty():
+            received.append(channel._queue.get_nowait().content)
+        assert received == delivered
 
     async def test_group_placeholder_is_not_kept_for_the_next_message(self):
         channel = self._make_channel()
