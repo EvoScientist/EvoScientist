@@ -548,6 +548,7 @@ class TestWebhookSignatureBypass:
         )
         assert resp.status == 200
         channel._safe_process_message.assert_called_once()
+        assert channel._safe_process_message.call_args.args[0]["Content"] == "forged"
 
         # The same channel confirms its callback URL: WeCom signs an encrypted
         # echo, an Official Account signs only the token, timestamp and nonce.
