@@ -24,7 +24,7 @@ Each editor session is an EvoScientist conversation in the folder the editor ope
 
 | Option | Values |
 |---|---|
-| Mode | **Ask**: the editor asks before shell commands, background processes, deletions and scheduled tasks. **Auto-approve**: they run without asking. |
+| Mode | **Ask**: the editor asks before shell commands, background processes, background agents, deletions and scheduled tasks. **Auto-approve**: they run without asking. |
 | Model | The models of every provider EvoScientist has credentials for. |
 
 A session starts in Auto-approve only when `auto_approve`, `auto_mode` or `dangerous_mode` is set in your config; otherwise it starts in Ask. Commands on your `shell_allow_list` run without asking in either mode. A turn that started in Auto-approve keeps running without asking: switching to Ask applies from your next prompt.

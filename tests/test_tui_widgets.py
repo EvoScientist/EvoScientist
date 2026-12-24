@@ -289,28 +289,35 @@ class TestToolCallWidget(unittest.TestCase):
         assert w._result_summary() == "done"
 
 
-@unittest.skipUnless(_has_textual, "textual not installed")
-class TestApprovalWidgetCommandExtraction(unittest.TestCase):
-    """ApprovalWidget's compact-line command extraction.
+@pytest.mark.skipif(not _has_textual, reason="textual not installed")
+@pytest.mark.parametrize(
+    ("name", "args", "shown"),
+    [
+        ("execute", {"command": "ls [a-z]*"}, "ls [a-z]*"),
+        ("delete", {"file_path": "/results/run-3"}, "/results/run-3"),
+        (
+            "start_async_task",
+            {"subagent_type": "a", "description": "# Task\nCite [/p]\n" + "x " * 99},
+            "a: # Task Cite [/p] " + "x " * 99,
+        ),
+    ],
+)
+async def test_approval_widget_shows_what_is_approved(name, args, shown):
+    from textual.app import App
+    from textual.widgets import Static
 
-    ``compose()`` itself needs a mounted App (it opens a Container context
-    manager), so — per the widget's existing style of unit-testing its
-    private helpers directly (see TestToolCallWidget) — these exercise the
-    extraction helper `compose()` calls rather than the full render.
-    """
+    from EvoScientist.cli.widgets.approval_widget import ApprovalWidget
 
-    def test_extract_command_falls_back_to_file_path(self):
-        # deepagents 0.7.0's `delete` tool uses `file_path`, not `command`/
-        # `path` — without this fallback the approval prompt shows only the
-        # tool name and hides the deletion target.
-        from EvoScientist.cli.widgets.approval_widget import ApprovalWidget
+    class Host(App):
+        def compose(self):
+            yield ApprovalWidget([{"name": name, "args": args}])
 
-        assert (
-            ApprovalWidget._extract_command({"file_path": "/results/run-3"})
-            == "/results/run-3"
-        )
-        assert ApprovalWidget._extract_command({"path": "/out.txt"}) == "/out.txt"
-        assert ApprovalWidget._extract_command({"command": "ls", "path": "/x"}) == "ls"
+    app = Host()
+    async with app.run_test():
+        line = app.query_one(".approval-command", Static)
+        # What is on screen: a clipped or cut-off line would miss some of it.
+        rows = [line.render_line(y).text for y in range(line.region.height)]
+        assert " ".join(rows).split() == shown.split()
 
 
 @unittest.skipUnless(_has_textual, "textual not installed")

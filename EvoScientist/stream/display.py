@@ -38,10 +38,12 @@ from .state import (
     _parse_todo_items,
 )
 from .utils import (
+    BACKGROUND_AGENT_TOOLS,
     EXECUTE_STATUS,
     DisplayLimits,
     ToolStatus,
     _tool_path_arg,
+    approval_target,
     failure_summary,
     format_tool_compact,
     format_tool_compact_with_result,
@@ -1721,7 +1723,11 @@ def _prompt_hitl_approval(
     for i, req in enumerate(action_requests):
         name = req.get("name", "")
         args = req.get("args", {})
-        desc = format_tool_compact(name, args if isinstance(args, dict) else {})
+        args = args if isinstance(args, dict) else {}
+        if name in BACKGROUND_AGENT_TOOLS:
+            desc = f"{name}: {approval_target(name, args)}"
+        else:
+            desc = format_tool_compact(name, args)
         if panel_text.plain:
             panel_text.append("\n")
         panel_text.append(f"  {i + 1}. {desc}", style="yellow")

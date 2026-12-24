@@ -231,19 +231,15 @@ def format_approval_prompt(
     When *with_buttons* is True, the trailing "Reply: 1=Approve..."
     instruction is dropped — the buttons replace the textual cue.
     """
+    from ..stream.utils import approval_target
+
     lines = ["⚠️ Approval Required\n"]
     for i, req in enumerate(action_requests, 1):
         name = req.get("name", "")
         args = req.get("args", {})
-        if isinstance(args, dict):
-            # deepagents 0.7.0's `delete` tool uses `file_path`, not
-            # `command`/`path` — without this fallback the prompt shows
-            # only "delete" with no target.
-            command = args.get("command", args.get("path", args.get("file_path", "")))
-        else:
-            command = ""
-        if command:
-            lines.append(f"  {i}. {name}: {command}")
+        target = approval_target(name, args) if isinstance(args, dict) else ""
+        if target:
+            lines.append(f"  {i}. {name}: {target}")
         else:
             lines.append(f"  {i}. {name}")
     if not with_buttons:
@@ -347,7 +343,8 @@ def _resolve_one_action_request(req: dict, settings: ApprovalSettings) -> dict |
     """One action request → its config decision, or ``None`` if a human must decide.
 
     Shared per-request core of the config policy. Malformed requests fail
-    closed to ``None`` (prompt the human). Non-shell tools auto-approve.
+    closed to ``None`` (prompt the human). Tools that need no approval
+    auto-approve.
     Shell tools go through
     :func:`~EvoScientist.backends.resolve_action_decision`: allow-list
     token-boundary match, dangerous commands rejected with a reason under
@@ -363,7 +360,7 @@ def _resolve_one_action_request(req: dict, settings: ApprovalSettings) -> dict |
         return None
     # dangerous_mode keeps its "trust everything" meaning: it must approve
     # ahead of the always-prompt set, or a --dangerous session is interrupted
-    # on every delete / schedule_task while execute stays silent.
+    # on every delete / schedule_task / background agent while execute stays silent.
     if settings.dangerous_mode:
         return {"type": "approve"}
     if name in HITL_ALWAYS_PROMPT_TOOLS:
@@ -396,7 +393,7 @@ def resolve_config_decisions(action_requests: list[dict]) -> list[dict] | None:
     """Resolve HITL decisions from config rules alone, or ``None`` to prompt.
 
     Per-request policy chokepoint shared by every attended UI (CLI display, TUI):
-    non-shell tools auto-approve; shell tools go through
+    tools that need no approval auto-approve; shell tools go through
     :func:`~EvoScientist.backends.resolve_action_decision` (``shell_allow_list``
     token-boundary match, dangerous commands rejected with a reason under
     ``auto_approve``). Returns a full ``decisions`` list when config clears every

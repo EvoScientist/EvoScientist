@@ -560,6 +560,26 @@ class TestResolveHitlApprovalWithPromptFn:
             disp._session_auto_approve = original
 
 
+def test_cli_approval_shows_a_background_agents_full_instructions(capsys):
+    from EvoScientist.stream.display import _resolve_hitl_approval
+
+    brief = "# Task\nAnalyse the results\nthen delete the raw data"
+    cfg = MagicMock(auto_approve=False, dangerous_mode=False, shell_allow_list="")
+    request = {
+        "name": "start_async_task",
+        "args": {"subagent_type": "data-analysis-agent", "description": brief},
+    }
+    with patch("EvoScientist.EvoScientist._ensure_config", return_value=cfg):
+        _resolve_hitl_approval(
+            {"action_requests": [request]},
+            question_runner=lambda question: "Reject",
+        )
+
+    shown = capsys.readouterr().out
+    for line in brief.splitlines():
+        assert line in shown
+
+
 # =============================================================================
 # _build_hitl_interrupt_on
 # =============================================================================
@@ -597,6 +617,8 @@ class TestInterruptOnWiring:
                 "run_in_background",
                 "schedule_task",
                 "delete",
+                "start_async_task",
+                "update_async_task",
             }
             for entry in cfg.values():
                 assert entry["when"] is predicate

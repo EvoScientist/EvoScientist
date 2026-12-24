@@ -215,6 +215,26 @@ def _text_arg(args: dict, key: str, default: str = "") -> str:
     return default if value is None else str(value)
 
 
+# Calls whose approval covers everything the background agent then does: a
+# prompt shows their instructions in full.
+BACKGROUND_AGENT_TOOLS = ("start_async_task", "update_async_task")
+
+
+def approval_target(name: str, args: dict) -> str:
+    """What a call that needs approval acts on: a command, a path, or a
+    background agent's instructions. Empty when it has none of them."""
+    # By tool name: an extra ``path`` argument must not hide the instructions.
+    if name == "start_async_task":
+        agent = _text_arg(args, "subagent_type")
+        return f"{agent}: {_text_arg(args, 'description')}"
+    if name == "update_async_task":
+        return f"{_text_arg(args, 'message')} (task {_text_arg(args, 'task_id')})"
+    for key in ("command", "path", "file_path"):
+        if key in args:
+            return _text_arg(args, key)
+    return ""
+
+
 def _is_memory_path(path: str) -> bool:
     """Return True when a virtual path targets the global memories directory."""
     normalized = (path or "").strip()
@@ -321,6 +341,13 @@ def format_tool_compact(name: str, args: dict | None) -> str:
                     task_desc = task_desc[:47] + "\u2026"
                 return f"Cooking with {sa_type} — {task_desc}"
             return f"Cooking with {sa_type}"
+
+    # Background agents: the start of the instructions
+    if name_lower in BACKGROUND_AGENT_TOOLS:
+        target = approval_target(name_lower, args).split("\n")[0]
+        if len(target) > 60:
+            target = target[:57] + "\u2026"
+        return f"{name}({target})"
 
     # Web search
     if name_lower in ("tavily_search", "internet_search"):

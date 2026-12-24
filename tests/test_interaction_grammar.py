@@ -250,6 +250,26 @@ class TestApprovalPromptFormat:
         assert "delete" in got
         assert "/results/run-3" in got
 
+    @pytest.mark.parametrize(
+        ("name", "args", "shown"),
+        [
+            (
+                "start_async_task",
+                # The tool ignores the extra argument; the prompt must too.
+                {"description": "Draft it", "subagent_type": "a", "path": "/x"},
+                "a: Draft it",
+            ),
+            (
+                "update_async_task",
+                {"task_id": "t-1", "message": "Run the tests"},
+                "Run the tests (task t-1)",
+            ),
+        ],
+    )
+    def test_background_agent_shows_its_instructions(self, name, args, shown):
+        got = I.format_approval_prompt([{"name": name, "args": args}])
+        assert f"{name}: {shown}" in got
+
     def test_metadata_no_buttons(self):
         assert I.approval_prompt_metadata({"k": "v"}, with_buttons=False) == {"k": "v"}
 

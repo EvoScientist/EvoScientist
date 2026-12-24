@@ -79,7 +79,10 @@ def tool_title(name: str, args: Mapping[str, Any]) -> str:
         return str(args["command"])
     if name == "task" and args.get("subagent_type"):
         return f"task: {args['subagent_type']}"
-    if args and tool_kind(name) in ("search", "fetch"):
+    if args and (
+        tool_kind(name) in ("search", "fetch")
+        or name in ("start_async_task", "update_async_task")
+    ):
         from ..stream.utils import format_tool_compact
 
         return format_tool_compact(name, dict(args))
