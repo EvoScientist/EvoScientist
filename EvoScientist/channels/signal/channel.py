@@ -78,6 +78,13 @@ class SignalChannel(Channel):
         if self._listen_task:
             self._listen_task.cancel()
             self._listen_task = None
+        # Background RPCs write to the writer, so stop them before closing it.
+        background = list(self._background_tasks)
+        for task in background:
+            task.cancel()
+        if background:
+            await asyncio.gather(*background, return_exceptions=True)
+        self._background_tasks.clear()
         # Cancel any pending RPC futures
         for fut in self._pending_rpcs.values():
             if not fut.done():
@@ -440,7 +447,8 @@ class SignalChannel(Channel):
         self, method: str, params: dict, timeout: float = 10.0
     ) -> dict | None:
         """Send a JSON RPC call to signal-cli and wait for the response."""
-        if not self._writer:
+        writer = self._writer
+        if not writer:
             return None
 
         self._rpc_id += 1
@@ -458,15 +466,23 @@ class SignalChannel(Channel):
         self._pending_rpcs[rpc_id] = fut
 
         line = json.dumps(request) + "\n"
-        self._writer.write(line.encode())
-        await self._writer.drain()
+
+        async def _exchange() -> dict | None:
+            # The write and drain share the timeout: a peer that stops
+            # reading must not leave this call waiting forever.
+            writer.write(line.encode())
+            await writer.drain()
+            return await fut
 
         try:
-            return await asyncio.wait_for(fut, timeout=timeout)
+            return await asyncio.wait_for(_exchange(), timeout=timeout)
         except TimeoutError:
-            self._pending_rpcs.pop(rpc_id, None)
             logger.warning(f"Signal RPC '{method}' timed out after {timeout}s")
             return None
+        finally:
+            # Drop the future after a timeout, a failed write, or a cancelled
+            # caller too. The listen loop may already have removed it.
+            self._pending_rpcs.pop(rpc_id, None)
 
     async def _send_chunk(
         self,

@@ -3,6 +3,8 @@
 import asyncio
 import json
 
+import pytest
+
 from EvoScientist.channels.signal.channel import SignalChannel, SignalConfig
 
 
@@ -94,3 +96,106 @@ class TestSignalChannelAckReaction:
                 except Exception:
                     pass
             server.close()
+
+
+class _StalledWriter:
+    """Socket writer whose drain never finishes, as when the peer stops reading."""
+
+    def __init__(self) -> None:
+        self.writes: list[bytes] = []
+        self.closed = False
+        self.drain_started = asyncio.Event()
+
+    def write(self, data: bytes) -> None:
+        self.writes.append(data)
+
+    async def drain(self) -> None:
+        self.drain_started.set()
+        await asyncio.Event().wait()
+
+    def is_closing(self) -> bool:
+        return self.closed
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        return None
+
+
+class _FailingWriter(_StalledWriter):
+    async def drain(self) -> None:
+        raise ConnectionResetError("socket closed")
+
+
+class _TrackingWriter(_StalledWriter):
+    def __init__(self) -> None:
+        super().__init__()
+        self.channel: SignalChannel | None = None
+        self.pending_tasks_at_close: list[asyncio.Task] = []
+
+    def close(self) -> None:
+        if self.channel is not None:
+            self.pending_tasks_at_close = [
+                task for task in self.channel._background_tasks if not task.done()
+            ]
+        super().close()
+
+
+async def test_rpc_call_times_out_during_drain_and_clears_pending():
+    channel = SignalChannel(SignalConfig(phone_number="+15550001111"))
+    writer = _StalledWriter()
+    channel._writer = writer
+
+    result = await asyncio.wait_for(
+        channel._rpc_call("sendReaction", {"emoji": "eyes"}, timeout=0.05),
+        timeout=1.0,
+    )
+
+    assert result is None
+    assert len(writer.writes) == 1
+    assert channel._pending_rpcs == {}
+
+
+async def test_rpc_call_drops_pending_future_when_drain_fails():
+    channel = SignalChannel(SignalConfig(phone_number="+15550001111"))
+    channel._writer = _FailingWriter()
+
+    with pytest.raises(ConnectionResetError):
+        await channel._rpc_call("sendReaction", {})
+
+    assert channel._pending_rpcs == {}
+
+
+async def test_rpc_call_drops_pending_future_when_cancelled():
+    channel = SignalChannel(SignalConfig(phone_number="+15550001111"))
+    writer = _StalledWriter()
+    channel._writer = writer
+
+    task = asyncio.create_task(channel._rpc_call("sendReaction", {}))
+    await writer.drain_started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert channel._pending_rpcs == {}
+
+
+async def test_cleanup_cancels_ack_tasks_before_closing_writer():
+    channel = SignalChannel(SignalConfig(phone_number="+15550001111"))
+    writer = _TrackingWriter()
+    writer.channel = channel
+    channel._writer = writer
+    channel._cache_msg_sender("1700000000000", "+15559990000")
+
+    await channel._send_ack_reaction("+15559990000", "1700000000000")
+    await writer.drain_started.wait()
+    tasks = list(channel._background_tasks)
+    assert len(tasks) == 1
+
+    await channel._cleanup()
+
+    assert tasks[0].done()
+    assert writer.pending_tasks_at_close == []
+    assert writer.closed
+    assert channel._background_tasks == set()
