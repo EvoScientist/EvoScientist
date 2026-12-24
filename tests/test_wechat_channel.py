@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from EvoScientist.channels.base import ChannelError
+from EvoScientist.channels.base import ChannelError, OutboundMessage
 from EvoScientist.channels.wechat.channel import (
     WeChatChannel,
     WeChatMPConfig,
@@ -22,6 +22,18 @@ from EvoScientist.channels.wechat.crypto import (
     _pkcs7_unpad,
     parse_xml,
 )
+
+
+@pytest.fixture
+def mp_channel():
+    """An Official Account channel that is ready to send, with the API mocked."""
+    channel = WeChatChannel(WeChatMPConfig(), backend="wechatmp")
+    channel._http_client = MagicMock()
+    channel._access_token = "token"
+    channel._token_expires = float("inf")
+    channel._post_api = AsyncMock()  # type: ignore[method-assign]
+    return channel
+
 
 # ── Channel init / lifecycle tests ────────────────────────────────
 
@@ -100,8 +112,6 @@ class TestWeChatChannelInit:
         await channel.stop()  # Should not raise
 
     async def test_send_returns_false_without_client(self):
-        from EvoScientist.channels.base import OutboundMessage
-
         config = WeComConfig(corp_id="c", agent_id="1", secret="s")
         channel = WeChatChannel(config, backend="wecom")
         msg = OutboundMessage(
@@ -113,36 +123,23 @@ class TestWeChatChannelInit:
         result = await channel.send(msg)
         assert result is False
 
-    async def test_send_skips_text_that_strips_to_nothing(self):
-        from EvoScientist.channels.base import OutboundMessage
-
-        channel = WeChatChannel(WeChatMPConfig(), backend="wechatmp")
-        channel._http_client = MagicMock()
-        channel._access_token = "token"
-        channel._token_expires = float("inf")
-        channel._post_api = AsyncMock()  # type: ignore[method-assign]
-
+    async def test_send_skips_text_that_strips_to_nothing(self, mp_channel):
         for content in ("```python\n```", "```python\nprint(1)\n```"):
             msg = OutboundMessage(channel="wechat", chat_id="openid", content=content)
-            assert await channel.send(msg) is True
-        channel._post_api.assert_awaited_once()
-        assert channel._post_api.await_args.args[1]["text"]["content"] == "print(1)"
+            assert await mp_channel.send(msg) is True
+        mp_channel._post_api.assert_awaited_once()
+        assert mp_channel._post_api.await_args.args[1]["text"]["content"] == "print(1)"
 
-    async def test_send_media_skips_caption_that_strips_to_nothing(self):
-        channel = WeChatChannel(WeChatMPConfig(), backend="wechatmp")
-        channel._http_client = MagicMock()
-        channel._access_token = "token"
-        channel._token_expires = float("inf")
-        channel._upload_media = AsyncMock(return_value="media")  # type: ignore[method-assign]
-        channel._post_api = AsyncMock()  # type: ignore[method-assign]
+    async def test_send_media_skips_caption_that_strips_to_nothing(self, mp_channel):
+        mp_channel._upload_media = AsyncMock(return_value="media")  # type: ignore[method-assign]
 
-        assert await channel.send_media("openid", "a.png", "```python\n```") is True
-        channel._post_api.assert_awaited_once()
+        assert await mp_channel.send_media("openid", "a.png", "```python\n```") is True
+        mp_channel._post_api.assert_awaited_once()
 
-        channel._post_api.reset_mock()
-        assert await channel.send_media("openid", "a.png", "**look**") is True
-        assert channel._post_api.await_count == 2
-        assert channel._post_api.await_args.args[1]["text"]["content"] == "look"
+        mp_channel._post_api.reset_mock()
+        assert await mp_channel.send_media("openid", "a.png", "**look**") is True
+        assert mp_channel._post_api.await_count == 2
+        assert mp_channel._post_api.await_args.args[1]["text"]["content"] == "look"
 
 
 # ── Markdown stripping tests ──────────────────────────────────────
@@ -198,6 +195,36 @@ class TestStripMarkdown:
     )
     def test_strip_markdown_removes_code_fences(self, text, expected):
         assert _strip_markdown(text) == expected
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            pytest.param(
+                "**Run** `a**2` or `f(_b_)`:\n```sh\n# a\n- b\n```\n- ok",
+                "Run a**2 or f(_b_):\n# a\n- b\n• ok",
+                id="fence",
+            ),
+            pytest.param(
+                "Run ```a**2 + b**2```", "Run a**2 + b**2", id="one-line-fence"
+            ),
+            pytest.param("- `a**2 + b**2`", "• a**2 + b**2", id="inline"),
+            pytest.param("``a `_b_` ``", "a `_b_` ", id="double-backtick"),
+            pytest.param(
+                "The ` key\n- **Run** `f(_a_)`",
+                "The ` key\n• Run f(_a_)",
+                id="stray-backtick",
+            ),
+            pytest.param(
+                "The ` key: ```f(_a_)``` or `f(_b_)`",
+                "The ` key: f(_a_) or f(_b_)",
+                id="stray-backtick-before-fence",
+            ),
+        ],
+    )
+    async def test_send_keeps_code_unchanged(self, mp_channel, text, expected):
+        msg = OutboundMessage(channel="wechat", chat_id="openid", content=text)
+        assert await mp_channel.send(msg) is True
+        assert mp_channel._post_api.await_args.args[1]["text"]["content"] == expected
 
 
 # ── XML parsing tests ─────────────────────────────────────────────
