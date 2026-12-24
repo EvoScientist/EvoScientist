@@ -22,7 +22,7 @@ from typing import Any
 from .base import RawIncoming
 from .bus.events import InboundMessage, OutboundMessage
 from .debug import emit_debug_event_if
-from .interaction import is_slash_command
+from .interaction import GROUP_HISTORY_HEADER, is_slash_command
 
 _logger = logging.getLogger(__name__)
 
@@ -186,7 +186,7 @@ class GroupHistoryBuffer:
                 buf.popleft()
             if not buf and self._buffers.get(chat_id) is buf:
                 self._buffers.pop(chat_id)
-            lines = ["[Chat messages since your last reply - for context]"]
+            lines = [GROUP_HISTORY_HEADER]
             lines.extend(f"[from: {e.sender_id}] {e.text}" for e in entries[-limit:])
             lines.append("[/Chat context]")
             return "\n".join(lines)
