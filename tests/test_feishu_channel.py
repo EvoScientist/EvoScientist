@@ -216,6 +216,16 @@ class TestFeishuWebhookEvent:
         assert raw.was_mentioned is True
         assert channel._strip_mention(raw.text) == "ask @_user_1"
 
+    async def test_group_message_keeps_a_longer_placeholder(self):
+        channel = self._make_channel()
+        bot = {"key": "@_user_1", "id": {"open_id": "ou_bot"}}
+        alice = {"key": "@_user_10", "id": {"open_id": "ou_alice"}}
+        await channel._on_message(
+            self._group_event("@_user_1 ask @_user_10", [bot, alice])
+        )
+        raw = channel._enqueue_raw.call_args[0][0]
+        assert channel._strip_mention(raw.text) == "ask @_user_10"
+
     async def test_group_placeholder_is_not_kept_for_the_next_message(self):
         channel = self._make_channel()
         bot = {"key": "@_user_1", "id": {"open_id": "ou_bot"}}

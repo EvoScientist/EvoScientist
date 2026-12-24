@@ -836,7 +836,8 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         """
         result = text
         for key in self._mention_names:
-            result = result.replace(key, "")
+            # "@_user_1" also starts "@_user_10", which is someone else
+            result = re.sub(rf"{re.escape(key)}(?!\d)", "", result)
         # Clean up extra whitespace left behind
         return re.sub(r"  +", " ", result).strip()
 
