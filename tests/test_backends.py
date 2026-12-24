@@ -3256,9 +3256,8 @@ class TestOwnFoldersInWorkspace:
         monkeypatch.setattr(paths, "MEMORIES_DIR", home / "moved-memories")
         return home
 
-    @pytest.mark.parametrize(
-        ("exists", "spell"), [(True, str), (False, str), (False, str.upper)]
-    )
+    @pytest.mark.parametrize("exists", [True, False])
+    @pytest.mark.parametrize("spell", [str, str.upper])
     @pytest.mark.parametrize(
         "path",
         [
@@ -3299,6 +3298,8 @@ class TestOwnFoldersInWorkspace:
             assert backend.write(path, "new").error
             assert backend.edit(path, "old", "new").error
         assert dotfile.read_text() == "old"
+        dotfile.unlink()
+        assert backend.write(f"/dotfiles/{name}", "new").error
 
     def test_other_files_stay_writable(self, home):
         backend = CustomSandboxBackend(root_dir=str(home))
@@ -3315,10 +3316,11 @@ class TestOwnFoldersInWorkspace:
         backend = CustomSandboxBackend(root_dir=str(home / "EvoScientist"))
         assert backend.write("/notes.md", "hi").error is None
 
-    def test_workspace_inside_the_data_folder_stays_writable(self, home):
-        workspace = paths.DATA_DIR / "projects" / "a"
-        backend = CustomSandboxBackend(root_dir=str(workspace))
-        assert backend.write("/notes.md", "hi").error is None
+    def test_only_a_workspace_inside_the_data_folder_stays_writable(self, home):
+        inside = CustomSandboxBackend(root_dir=str(paths.DATA_DIR / "projects" / "a"))
+        assert inside.write("/notes.md", "hi").error is None
+        itself = CustomSandboxBackend(root_dir=str(paths.DATA_DIR))
+        assert itself.write("/notes.md", "hi").error
 
     def test_dangerous_mode_changes_own_folders(self, home):
         backend = CustomSandboxBackend(root_dir=str(home), dangerous=True)

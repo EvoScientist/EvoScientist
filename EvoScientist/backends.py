@@ -3854,8 +3854,8 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         "Blocked: this path belongs to EvoScientist itself (its settings, global "
         "skills, memories and data), which file tools do not change. Ask the "
         "user to change settings with `EvoSci config set` and MCP servers with "
-        "`EvoSci mcp add`. Reach skills and memories through /skills/ and "
-        "/memories/."
+        "`EvoSci mcp add`. Profile notes can be edited under /memories/profile/. "
+        "Writes under /skills/ go to the workspace's own skills folder."
     )
 
     def _is_own_file(self, file_path: str) -> bool:
