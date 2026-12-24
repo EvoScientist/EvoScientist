@@ -324,9 +324,13 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
 
         if not echostr:
             return web.Response(status=400, text="missing echostr")
+        # Confirming the URL of a channel that never started would hide that.
+        if not self._crypto:
+            logger.warning("WeChat verify rejected: the channel has not started")
+            return web.Response(status=403)
 
         # Encrypted mode: WeCom sends msg_signature and encrypted echostr
-        if self._crypto and request.query.get("msg_signature"):
+        if request.query.get("msg_signature"):
             # Verify signature first
             sig_ok = self._crypto.verify_signature(signature, timestamp, nonce, echostr)
             if not sig_ok:

@@ -546,9 +546,23 @@ class TestWebhookSignatureBypass:
                 },
             )
         )
-        await channel._cleanup()
         assert resp.status == 200
         channel._safe_process_message.assert_called_once()
+
+        # The same channel confirms its callback URL: WeCom signs an encrypted
+        # echo, an Official Account signs only the token, timestamp and nonce.
+        echo = WeChatCrypto("t", "a" * 43, "corp").encrypt("echo")
+        signed = hashlib.sha1("".join(sorted(["t", "1", "n", echo])).encode())
+        plain = hashlib.sha1("".join(sorted(["t", "1", "n"])).encode())
+        for query, status in (
+            ({"msg_signature": signed.hexdigest(), "echostr": echo}, 200),
+            ({"signature": plain.hexdigest(), "echostr": "echo"}, 200),
+            ({"signature": "wrong", "echostr": "echo"}, 403),
+        ):
+            query |= {"timestamp": "1", "nonce": "n"}
+            resp = await channel._handle_verify(_FakeWeChatRequest("", query=query))
+            assert (resp.status, resp.text == "echo") == (status, status == 200)
+        await channel._cleanup()
 
     async def test_message_rejected_before_the_channel_starts(self):
         """A shared webhook server serves the route even if start() never ran
@@ -561,6 +575,10 @@ class TestWebhookSignatureBypass:
         )
         assert resp.status == 403
         channel._safe_process_message.assert_not_called()
+        # Nor may it confirm the callback URL.
+        query = {"signature": "s", "timestamp": "1", "nonce": "n", "echostr": "e"}
+        resp = await channel._handle_verify(_FakeWeChatRequest("", query=query))
+        assert resp.status == 403
 
 
 # ── Registration test ─────────────────────────────────────────────

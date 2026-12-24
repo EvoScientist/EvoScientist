@@ -726,3 +726,7 @@ class TestFeishuWebhookSignatureBypass:
         resp = await channel._handle_event(_FakeFeishuRequest(event))
         assert resp.status == status
         assert channel._on_message.await_count == (status == 200)
+        challenge = {"type": "url_verification", "challenge": "c", "token": sent}
+        resp = await channel._handle_event(_FakeFeishuRequest(challenge))
+        assert resp.status == status
+        assert (resp.text == '{"challenge": "c"}') == (status == 200)

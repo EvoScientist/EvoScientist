@@ -890,6 +890,10 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
         # ── URL verification challenge ──
         if body.get("type") == "url_verification":
+            expected = self.config.verification_token
+            if expected and body.get("token", "") != expected:
+                logger.warning("Feishu URL verification token mismatch")
+                return web.Response(status=403)
             challenge = body.get("challenge", "")
             return web.json_response({"challenge": challenge})
 
