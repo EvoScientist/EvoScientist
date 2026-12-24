@@ -70,6 +70,11 @@ class TestSignalChannelAckReaction:
         monkeypatch.setattr(channel, "_connect", _connect_direct)
         await channel.start()
         try:
+            # start() can return before the server has accepted the connection.
+            for _ in range(200):
+                if clients:
+                    break
+                await asyncio.sleep(0.01)
             assert clients, "channel did not connect to the fake signal-cli"
             for index in range(2):
                 note = _receive_notification(index)
@@ -195,7 +200,7 @@ async def test_cleanup_cancels_ack_tasks_before_closing_writer():
 
     await channel._cleanup()
 
-    assert tasks[0].done()
+    assert tasks[0].cancelled()
     assert writer.pending_tasks_at_close == []
     assert writer.closed
     assert channel._background_tasks == set()
