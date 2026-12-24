@@ -519,6 +519,9 @@ class EvoScientistConfig:
     email_max_body_chars: int = 12000
     email_subject_prefix: str = "Re: "
     email_allowed_senders: str = ""
+    # The mail server whose Authentication-Results header is trusted to verify
+    # senders: "" picks it for known providers, "off" skips the check.
+    email_auth_server: str = ""
 
     # QQ Settings
     qq_app_id: str = ""
