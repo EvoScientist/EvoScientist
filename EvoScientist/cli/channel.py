@@ -34,6 +34,7 @@ from ..channels.interaction import (
     ApprovalPolicy,
     InteractionIO,
     PendingReplyRegistry,
+    agent_message_text,
     is_slash_command,
     is_stop_command,
     resolve_approval,
@@ -73,6 +74,12 @@ class ChannelMessage:
     chat_id: str = ""
     message_id: str | None = None
     media: list[str] = field(default_factory=list)
+    is_group: bool = False
+
+    @property
+    def agent_text(self) -> str:
+        """The text a turn sends to the agent; ``content`` is what is shown."""
+        return agent_message_text(self.content, self.sender, is_group=self.is_group)
 
 
 # Thread-safe queue: bus → main
@@ -1157,7 +1164,9 @@ async def _bus_inbound_consumer(bus, manager) -> None:
             # Reply interception sits ahead of normal enqueue — if a prompt
             # is waiting on this chat, the next message is its reply and
             # must NOT be enqueued as a fresh agent turn.
-            if _reply_registry.try_resolve(session_key, msg.content, context=msg):
+            if msg.content and _reply_registry.try_resolve(
+                session_key, msg.content, context=msg
+            ):
                 _channel_logger.info(
                     f"[bus] interaction reply from {msg.channel}:{msg.sender_id}: "
                     f"{msg.content[:60]}"
@@ -1215,6 +1224,9 @@ async def _handle_bus_message(bus, manager, msg) -> None:
                 )
         return
 
+    content = msg.agent_content
+    if not content and not msg.media:
+        return
     channel = manager.get_channel(msg.channel)
     typing_active = False
     if channel:
@@ -1224,7 +1236,7 @@ async def _handle_bus_message(bus, manager, msg) -> None:
     # Enqueue for main CLI thread to process with its own event loop
     cm = ChannelMessage(
         msg_id=str(uuid.uuid4()),
-        content=msg.content,
+        content=content,
         media=list(msg.media),
         sender=msg.sender_id,
         channel_type=msg.channel,
@@ -1233,6 +1245,7 @@ async def _handle_bus_message(bus, manager, msg) -> None:
         bus_ref=bus,
         chat_id=msg.chat_id,
         message_id=msg.message_id,
+        is_group=msg.is_group,
     )
     response_waiter = _enqueue_channel_message(cm)
 

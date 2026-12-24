@@ -1246,7 +1246,7 @@ def cmd_interactive(
                         response = await run_streaming_async(
                             ui_backend=state["ui_backend"],
                             agent=ready_agent,
-                            message=msg.content,
+                            message=msg.agent_text,
                             thread_id=state["thread_id"],
                             show_thinking=show_thinking,
                             interactive=True,

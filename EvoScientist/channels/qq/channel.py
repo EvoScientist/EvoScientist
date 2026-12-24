@@ -245,8 +245,8 @@ class QQChannel(Channel):
         through ``parse_approval_reply`` exactly like a typed reply.
 
         The click runs through inbound middleware (Dedup suppresses QQ
-        retries) but is published directly to the bus so the per-sender
-        debounce buffer doesn't merge the click value with subsequent text.
+        retries) but is published directly to the bus so the debounce
+        buffer doesn't merge the click value with subsequent text.
         Group-scope clicks are ignored (DM-only by design).
         """
         # ACK first — QQ requires a response within ~5s or the button UI

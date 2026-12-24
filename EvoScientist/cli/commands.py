@@ -2074,7 +2074,7 @@ def _serve_process_message(
             response = run_streaming(
                 ui_backend="cli",
                 agent=runtime_state.agent,
-                message=msg.content,
+                message=msg.agent_text,
                 thread_id=runtime_state.thread_id,
                 show_thinking=show_thinking,
                 interactive=True,

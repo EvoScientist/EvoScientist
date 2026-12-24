@@ -3707,7 +3707,7 @@ def run_textual_interactive(
                 response = ""
                 try:
                     response = await self._stream_with_widgets(
-                        msg.content,
+                        msg.agent_text,
                         on_thinking_cb=_send_thinking
                         if self._channel_send_thinking
                         else None,
