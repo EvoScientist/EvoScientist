@@ -350,6 +350,15 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         else:
             await self._start_webhook_mode()
 
+    async def stop(self) -> None:
+        # Channel.stop() sets _running and then awaits debounce and typing
+        # cleanup before _cleanup() runs. The consumer exits once _running is
+        # False and its queue is empty, so refuse new events before that
+        # window opens; accepted events keep draining from the consumer's own
+        # queue reference.
+        self._ws_event_queue = None
+        await super().stop()
+
     async def _start_webhook_mode(self) -> None:
         try:
             import httpx  # noqa: F401

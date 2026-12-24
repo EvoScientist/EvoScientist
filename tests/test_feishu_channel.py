@@ -988,3 +988,37 @@ class TestFeishuWebhookEventQueue:
         assert processed == ["om_one", "om_two"]
         assert channel._ws_consumer_task is None
         assert channel._ws_event_queue is None
+
+    async def test_stop_refuses_events_while_waiting_before_cleanup(self):
+        channel = FeishuChannel(
+            FeishuConfig(app_id="test-app", app_secret="test-secret")
+        )
+        in_stop = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_typing_stop() -> None:
+            in_stop.set()
+            await release.wait()
+
+        with (
+            patch.object(channel, "_start_webhook_server", new=AsyncMock()),
+            patch.object(channel, "_refresh_token", new=AsyncMock()),
+            patch.object(channel, "_ensure_bot_open_id", new=AsyncMock()),
+            patch.object(channel, "_stop_webhook_server", new=AsyncMock()),
+            patch.object(channel._typing_manager, "stop_all", new=slow_typing_stop),
+        ):
+            await channel._start_webhook_mode()
+            channel._on_message = AsyncMock()  # type: ignore[method-assign]
+            stop = asyncio.create_task(channel.stop())
+            await asyncio.wait_for(in_stop.wait(), timeout=2.0)
+            # _running is already False and the idle consumer has exited,
+            # but _cleanup() has not run yet.
+            await asyncio.sleep(0.1)
+            refused = await channel._handle_event(
+                _FakeFeishuRequest(_v2_envelope("om_late"))
+            )
+            assert refused.status == 503
+            release.set()
+            await asyncio.wait_for(stop, timeout=2.0)
+        channel._on_message.assert_not_called()
+        assert channel._ws_consumer_task is None
