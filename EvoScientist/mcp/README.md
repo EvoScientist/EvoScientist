@@ -86,7 +86,7 @@ EvoSci mcp edit fs --tools none
 
 ### Persistent Cross-Session Memory (Optional)
 
-Add [Claude-Mem](https://github.com/thedotmack/claude-mem) over local `stdio` for persistent cross-session recall (`search` -> `timeline` -> `get_observations`) with zero API keys required for local SQLite/FTS5 reads (requires Node `20.19+` or `22.12+` and Bun `>=1.2.16`):
+Add [Claude-Mem](https://github.com/thedotmack/claude-mem) over local `stdio` for persistent cross-session recall (`search` -> `timeline` -> `get_observations`) with zero API keys required for local SQLite/FTS5 reads (requires Node.js `^20.19.0 || >=22.12.0` — i.e., `20.19` or later within the Node 20 series, or `22.12` or later, excluding Node 21 and early Node 22 — and Bun `>=1.2.16`):
 
 ```bash
 # Terminal (outside a session)
