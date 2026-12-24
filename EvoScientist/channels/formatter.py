@@ -85,7 +85,8 @@ def convert_markdown(
         inline_codes.append(formatted)
         return f"{_INLINE_PREFIX}{idx}\x00"
 
-    text = re.sub(r"`([^`]+)`", _save_inline, text)
+    # Exclude \x00 so a span can't swallow a code-block placeholder when a stray backtick precedes it.
+    text = re.sub(r"`([^`\x00]+)`", _save_inline, text)
 
     # 3. Optional escaping of remaining text
     if escape_fn is not None:
