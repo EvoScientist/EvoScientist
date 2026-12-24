@@ -664,10 +664,17 @@ class TestInboundPipeline:
         [
             ([("c1", "1"), ("c1", "1")], 1),
             ([("c1", "1"), ("c2", "1"), ("c1", "1")], 2),  # per-chat numbering
+            ([("c1", "1"), ("c1", "2"), ("c1", "1")], 2),
             ([("a", "b:c"), ("a:b", "c")], 2),
             ([("c1", ""), ("c1", "")], 2),
         ],
-        ids=["redelivery", "other-chat", "colon-in-id", "no-message-id"],
+        ids=[
+            "redelivery",
+            "other-chat",
+            "same-chat-new-id",
+            "colon-in-id",
+            "no-message-id",
+        ],
     )
     async def test_pipeline_dedup(self, ids, queued):
         """A redelivery is dropped; the same ID in another chat is not."""
