@@ -13,7 +13,7 @@ import os
 import re
 import threading
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar
@@ -425,6 +425,28 @@ def _unregister_stream_cancel_handle(
             _stream_cancel_handles.pop(scope_key, None)
 
 
+@asynccontextmanager
+async def _input_prompt_aside() -> AsyncIterator[None]:
+    """``in_terminal()`` that a stop can't leave half entered.
+
+    Cancelled while it waits for its turn, ``in_terminal()`` never gives the
+    terminal back, and the input prompt hangs when the user submits it. So
+    entering always finishes, and leaving always follows.
+    """
+    from prompt_toolkit.application import (  # type: ignore[import-untyped]
+        in_terminal,
+    )
+
+    terminal = in_terminal()
+    entering = asyncio.ensure_future(terminal.__aenter__())
+    try:
+        await asyncio.shield(entering)
+        yield
+    finally:
+        await entering
+        await terminal.__aexit__(None, None, None)
+
+
 def _run_owned_questionary_prompt(
     question: Any,
     *,
@@ -439,23 +461,22 @@ def _run_owned_questionary_prompt(
     """
     from prompt_toolkit.application import (  # type: ignore[import-untyped]
         get_app_or_none,
-        in_terminal,
     )
 
     input_prompt = get_app_or_none()
     input_loop = input_prompt.loop if input_prompt is not None else None
     prompt_handle: RuntimeHandle[Any] | None = None
 
-    async def _ask_in_terminal() -> Any:
-        async with in_terminal():
+    async def _ask_over_input_prompt() -> Any:
+        async with _input_prompt_aside():
             return await question.ask_async()
 
     async def _ask() -> Any:
         if input_loop is None:
             return await question.ask_async()
-        # in_terminal() only works on the input prompt's own loop.
+        # The input prompt can only step aside on its own loop.
         return await asyncio.wrap_future(
-            asyncio.run_coroutine_threadsafe(_ask_in_terminal(), input_loop)
+            asyncio.run_coroutine_threadsafe(_ask_over_input_prompt(), input_loop)
         )
 
     def _register(handle: RuntimeHandle[Any]) -> None:

@@ -7,7 +7,7 @@ import asyncio
 import pytest
 import questionary
 from prompt_toolkit import PromptSession
-from prompt_toolkit.application import create_app_session
+from prompt_toolkit.application import create_app_session, in_terminal
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
@@ -97,6 +97,37 @@ async def test_stop_ends_the_question_and_gives_the_input_prompt_back(
     terminal.send_text("next" + ENTER)
     async with asyncio.timeout(10):
         assert await typed == "next"
+
+
+async def test_stop_before_the_question_shows_does_not_hang_the_input_prompt(
+    runtime, terminal
+):
+    session = PromptSession()
+    typed = asyncio.create_task(session.prompt_async("> "))
+    await _until(lambda: session.app.is_running)
+
+    # Something else holds the terminal, so the question has to wait for it.
+    release = asyncio.Event()
+
+    async def _hold_terminal() -> None:
+        async with in_terminal():
+            await release.wait()
+
+    holder = asyncio.create_task(_hold_terminal())
+    await asyncio.sleep(0.05)
+    question, answer = _ask(runtime)
+    await asyncio.sleep(0.2)
+    assert not question.is_running
+    display_mod.request_stream_cancel(SCOPE)
+    with pytest.raises(display_mod._StreamPromptCancelled):
+        await answer
+    release.set()
+    await holder
+
+    terminal.send_text("next" + ENTER)
+    async with asyncio.timeout(10):
+        assert await typed == "next"
+    assert not question.is_running
 
 
 async def test_question_without_an_input_prompt(runtime, terminal):
