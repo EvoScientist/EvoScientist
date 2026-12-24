@@ -2994,6 +2994,15 @@ def _file_mutation_lock(
         return _FILE_MUTATION_LOCKS.setdefault(key, threading.Lock())
 
 
+def _same_path(a: Path, b: Path) -> bool:
+    """Whether two resolved paths name one file. When one does not exist yet
+    they compare without case, since the disk may ignore it."""
+    try:
+        return a.samefile(b)
+    except OSError:
+        return str(a).casefold() == str(b).casefold()
+
+
 class _EncodableTextMixin:
     """Refuse text UTF-8 cannot store before deepagents opens the file:
     its ``FilesystemBackend`` truncates first, so the file would be left empty.
@@ -3841,6 +3850,41 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
     def _in_media(self, file_path: str) -> bool:
         return not self._dangerous and self._media_relative(file_path) is not None
 
+    _OWN_FILES_ERROR = (
+        "Blocked: this path belongs to EvoScientist itself (its settings, global "
+        "skills, memories and data), which file tools do not change. Ask the "
+        "user to change settings with `EvoSci config set` and MCP servers with "
+        "`EvoSci mcp add`. Reach skills and memories through /skills/ and "
+        "/memories/."
+    )
+
+    def _is_own_file(self, file_path: str) -> bool:
+        """Whether *file_path* is in EvoScientist's config, data or memories
+        folder, which a workspace such as the home folder can contain.
+
+        Writes there need no approval, yet ``config.yaml`` can turn approvals
+        off and ``mcp.yaml`` names commands EvoScientist runs.
+        """
+        if self._dangerous:
+            return False
+        try:
+            target = self._resolve_path(file_path)
+        except (OSError, RuntimeError, ValueError):
+            # The write or edit reports the path itself.
+            return False
+        # Either file may be a link to one elsewhere in the workspace.
+        for name in ("config.yaml", "mcp.yaml"):
+            if _same_path(target, sandbox.resolved(paths.CONFIG_DIR / name)):
+                return True
+        for folder in (paths.CONFIG_DIR, paths.DATA_DIR, paths.MEMORIES_DIR):
+            own = sandbox.resolved(folder)
+            # A workspace inside one of these folders reaches only its own files.
+            if any(_same_path(parent, own) for parent in self.cwd.parents):
+                continue
+            if any(_same_path(p, own) for p in (target, *target.parents)):
+                return True
+        return False
+
     def _tool_paths(self, items: list | None) -> list | None:
         """Spell dangerous-mode result paths the way the file tools accept them."""
         if not self._dangerous or not items:
@@ -3894,6 +3938,8 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
     def write(self, file_path: str, content: str) -> WriteResult:
         if self._in_media(file_path):
             return WriteResult(error=self._MEDIA_READ_ONLY_ERROR)
+        if self._is_own_file(file_path):
+            return WriteResult(error=self._OWN_FILES_ERROR)
         return super().write(file_path, content)
 
     def edit(
@@ -3905,6 +3951,8 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
     ) -> EditResult:
         if self._in_media(file_path):
             return EditResult(error=self._MEDIA_READ_ONLY_ERROR)
+        if self._is_own_file(file_path):
+            return EditResult(error=self._OWN_FILES_ERROR)
         return super().edit(file_path, old_string, new_string, replace_all)
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:

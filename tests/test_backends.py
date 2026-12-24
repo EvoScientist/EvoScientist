@@ -3244,6 +3244,88 @@ class TestFileToolsMatchCommands:
         assert not Path(tmp_workspace, "notes.md").exists()
 
 
+class TestOwnFoldersInWorkspace:
+    """A workspace that contains EvoScientist's folders, such as the home folder."""
+
+    @pytest.fixture
+    def home(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setattr(paths, "CONFIG_DIR", home / ".config" / "evoscientist")
+        monkeypatch.setattr(paths, "DATA_DIR", home / ".evoscientist")
+        monkeypatch.setattr(paths, "MEMORIES_DIR", home / "moved-memories")
+        return home
+
+    @pytest.mark.parametrize(
+        ("exists", "spell"), [(True, str), (False, str), (False, str.upper)]
+    )
+    @pytest.mark.parametrize(
+        "path",
+        [
+            ".config/evoscientist/config.yaml",
+            ".config/evoscientist/other.yaml",
+            ".evoscientist/skills/x/SKILL.md",
+            "moved-memories/profile/user.md",
+        ],
+    )
+    def test_file_tools_refuse_to_change_own_folders(self, home, path, exists, spell):
+        target = home / path
+        if exists:
+            target.parent.mkdir(parents=True)
+            target.write_text("old")
+        backend = CustomSandboxBackend(root_dir=str(home))
+
+        assert "EvoSci config set" in backend.write(spell(f"/{path}"), "new").error
+        assert (
+            "EvoSci config set" in backend.edit(spell(f"/{path}"), "old", "new").error
+        )
+        assert target.exists() is exists
+        if exists:
+            assert target.read_text() == "old"
+
+    @pytest.mark.parametrize("name", ["config.yaml", "mcp.yaml"])
+    def test_file_tools_refuse_the_file_a_config_link_names(self, home, name):
+        dotfile = home / "dotfiles" / name
+        dotfile.parent.mkdir()
+        dotfile.write_text("old")
+        paths.CONFIG_DIR.mkdir(parents=True)
+        try:
+            (paths.CONFIG_DIR / name).symlink_to(dotfile)
+        except OSError:
+            pytest.skip("this system does not allow symlinks")
+        backend = CustomSandboxBackend(root_dir=str(home))
+
+        for path in (f"/.config/evoscientist/{name}", f"/dotfiles/{name}"):
+            assert backend.write(path, "new").error
+            assert backend.edit(path, "old", "new").error
+        assert dotfile.read_text() == "old"
+
+    def test_other_files_stay_writable(self, home):
+        backend = CustomSandboxBackend(root_dir=str(home))
+        assert backend.write("/.config/other/config.yaml", "old").error is None
+        assert backend.edit("/.config/other/config.yaml", "old", "new").error is None
+
+    def test_folder_differing_only_in_case_stays_writable(self, home, monkeypatch):
+        monkeypatch.setattr(paths, "DATA_DIR", home / "evoscientist")
+        paths.DATA_DIR.mkdir()
+        try:
+            (home / "EvoScientist").mkdir()
+        except FileExistsError:
+            pytest.skip("this disk ignores case")
+        backend = CustomSandboxBackend(root_dir=str(home / "EvoScientist"))
+        assert backend.write("/notes.md", "hi").error is None
+
+    def test_workspace_inside_the_data_folder_stays_writable(self, home):
+        workspace = paths.DATA_DIR / "projects" / "a"
+        backend = CustomSandboxBackend(root_dir=str(workspace))
+        assert backend.write("/notes.md", "hi").error is None
+
+    def test_dangerous_mode_changes_own_folders(self, home):
+        backend = CustomSandboxBackend(root_dir=str(home), dangerous=True)
+        target = paths.CONFIG_DIR / "config.yaml"
+        assert backend.write(paths.file_tool_path(target), "new").error is None
+
+
 class TestResolvePathDangerous:
     """Dangerous mode passes real absolute paths through unmangled."""
 
