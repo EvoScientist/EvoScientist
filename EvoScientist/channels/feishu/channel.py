@@ -408,6 +408,7 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             self.config.app_secret,
             event_handler=handler,
             log_level=lark.LogLevel.WARNING,
+            domain=self.config.feishu_domain,
         )
 
         def _run_ws():
