@@ -411,7 +411,7 @@ async def test_the_consumer_closes_a_declined_sub_agent_command(tmp_path, monkey
     await consumer.stop()
     await runner
 
-    position, results = await _results(agent, await consumer._get_thread_id("u1"))
+    position, results = await _results(agent, await consumer._get_thread_id("stub:c1"))
     assert position == ()
     assert close_result(results["t1"]) == NOT_FINISHED
     assert _files(work) == ["a0.txt"]
@@ -658,7 +658,7 @@ async def test_the_consumer_runs_an_approved_sub_agent_command_once(
     consumer, bus, _send = _channel_consumer(agent, tmp_path)
 
     async def _closed() -> tuple[tuple, dict[str, str]]:
-        thread_id = await consumer._get_thread_id("u1")
+        thread_id = await consumer._get_thread_id("stub:c1")
         for _ in range(1000):
             position, results = await _results(agent, thread_id)
             if position == () and "t1" in results:
@@ -797,7 +797,7 @@ async def test_the_consumer_runs_a_command_asked_beside_two_questions_once(
                 await _send("yes")
             elif "main done" in out.content:
                 break
-        thread_id = await consumer._get_thread_id("u1")
+        thread_id = await consumer._get_thread_id("stub:c1")
         position, results = await _results(agent, thread_id)
     finally:
         await consumer.stop()

@@ -13,6 +13,8 @@ import asyncio
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
+from ..message_meta import parse_skill_slashes
+
 if TYPE_CHECKING:
     from .capabilities import ChannelCapabilities
 
@@ -55,6 +57,34 @@ def is_stop_command(content: str | None) -> bool:
 def is_cancel_reply(content: str | None) -> bool:
     """Whether a reply is the literal ``cancel`` sentinel (case-insensitive)."""
     return (content or "").strip().lower() == "cancel"
+
+
+# ── sender names in group chats ────────────────────────────────────────
+
+GROUP_HISTORY_HEADER = "[Chat messages since your last reply - for context]"
+
+
+def current_message_label(sender_id: str) -> str:
+    """The line between injected group history and the message it precedes."""
+    return f"[Current message from: {sender_id} - respond to this]"
+
+
+def agent_message_text(content: str, sender_id: str, *, is_group: bool) -> str:
+    """The text a channel message starts an agent turn with.
+
+    People in a group share a conversation, so a group message names its
+    sender. Two kinds stay as they are: one that starts with ``/skill-name``
+    words, which pin skills only at the front, and a message behind group
+    history, whose label already names the sender.
+    """
+    if not is_group or parse_skill_slashes(content):
+        return content
+    if (
+        content.startswith(GROUP_HISTORY_HEADER)
+        and current_message_label(sender_id) in content
+    ):
+        return content
+    return f"[from: {sender_id}] {content}"
 
 
 # ── approval reply grammar ─────────────────────────────────────────────
