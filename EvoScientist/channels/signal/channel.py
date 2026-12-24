@@ -50,6 +50,7 @@ class SignalChannel(Channel):
         self._msg_senders: dict[str, str] = {}
         self._msg_senders_order: deque = deque(maxlen=200)
         self._listen_task: asyncio.Task | None = None
+        self._background_tasks: set[asyncio.Task] = set()
 
     async def start(self) -> None:
         if not self.config.phone_number:
@@ -362,7 +363,13 @@ class SignalChannel(Channel):
     async def _send_ack_reaction(
         self, chat_id: str, message_id: str, emoji: str = "👀"
     ) -> None:
-        """Send an acknowledgment reaction via signal-cli sendReaction."""
+        """Send an acknowledgment reaction via signal-cli sendReaction.
+
+        The RPC reply is read by ``_listen_loop``, which is the task awaiting
+        this call, so awaiting the reply here would stall the receive loop
+        until the RPC timeout and delay every later message. Send the call in
+        the background instead and let the message be queued at once.
+        """
         target_author = self._msg_senders.get(message_id, "")
         if not target_author:
             return  # cannot send reaction without knowing the original sender
@@ -373,13 +380,23 @@ class SignalChannel(Channel):
                 "targetAuthor": target_author,
                 "targetTimestamp": int(message_id),
             }
-            if self._is_group_id(chat_id):
-                params["groupId"] = chat_id
-            else:
-                params["recipient"] = [chat_id]
-            await self._rpc_call("sendReaction", params)
-        except Exception as e:
+        except (TypeError, ValueError) as e:
             logger.debug(f"Signal ack reaction failed: {e}")
+            return
+        if self._is_group_id(chat_id):
+            params["groupId"] = chat_id
+        else:
+            params["recipient"] = [chat_id]
+
+        async def _call() -> None:
+            try:
+                await self._rpc_call("sendReaction", params)
+            except Exception as e:
+                logger.debug(f"Signal ack reaction failed: {e}")
+
+        task = asyncio.create_task(_call())
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
 
     async def _remove_ack_reaction(
         self, chat_id: str, message_id: str, emoji: str = "👀"
