@@ -422,6 +422,13 @@ class TestMarkdownUtils:
         )
         assert isinstance(result, str)
 
+    def test_inline_code_does_not_swallow_code_block_placeholder(self):
+        text = "Set ``timeout`` first:\n```py\nx = 1\n```\nThen call `run()`."
+        result = self._html_converter(text)
+        assert "\x00" not in result
+        assert "<pre>x = 1" in result
+        assert "<code>run()</code>" in result
+
 
 class TestUnifiedFormatterLinks:
     @pytest.mark.parametrize(
@@ -453,6 +460,14 @@ class TestUnifiedFormatterLinks:
     def test_unclosed_url_does_not_run_on_to_a_later_paren(self, fmt):
         text = "[a](https://a.example/y_(z) then\n1) next"
         assert UnifiedFormatter(fmt).format(text).endswith(" then\n1) next")
+
+    @pytest.mark.parametrize("fmt", ["html", "slack_mrkdwn", "discord", "plain"])
+    def test_code_block_after_stray_backtick_is_kept(self, fmt):
+        reply = "Set ``timeout`` first:\n```py\nx = 1\n```\nThen call `run()`."
+        result = UnifiedFormatter(fmt).format(reply)
+        assert "\x00" not in result
+        assert "x = 1" in result
+        assert "run()" in result
 
 
 # ═══════════════════════════════════════════════════════════════════
