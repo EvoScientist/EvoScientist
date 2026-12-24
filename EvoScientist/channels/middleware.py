@@ -17,7 +17,6 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from functools import partial
 from typing import Any
 
 from .base import RawIncoming
@@ -142,6 +141,7 @@ class HistoryEntry:
     text: str
     timestamp: float
     message_id: str = ""
+    consumed: bool = False
 
 
 class GroupHistoryBuffer:
@@ -158,26 +158,40 @@ class GroupHistoryBuffer:
             self._buffers[chat_id] = deque(maxlen=self._max)
         self._buffers[chat_id].append(entry)
 
-    def take_context(self, chat_id: str, before: float, limit: int = 20) -> str:
-        """Consume only chatter that preceded this mention, even after debounce."""
+    def pending_context(
+        self, chat_id: str, limit: int = 20
+    ) -> Callable[[], str] | None:
+        """Defer consumption until an agent turn claims the chatter at this mention."""
         buf = self._buffers.get(chat_id)
         if not buf:
-            return ""
+            return None
         cutoff = time.perf_counter() - self._max_age
-        entries = deque(maxlen=limit)
-        while buf and buf[0].timestamp <= before:
-            entry = buf.popleft()
-            if entry.timestamp > cutoff:
-                entries.append(entry)
+        while buf and buf[0].timestamp <= cutoff:
+            buf.popleft()
         if not buf:
             self._buffers.pop(chat_id)
-        if not entries:
-            return ""
-        lines = ["[Chat messages since your last reply - for context]"]
-        for e in entries:
-            lines.append(f"[from: {e.sender_id}] {e.text}")
-        lines.append("[/Chat context]")
-        return "\n".join(lines)
+            return None
+
+        # Keep references across buffer rollover. Overlapping mentions share
+        # the entries, so only the first turn to claim each one can use it.
+        snapshot = tuple(buf)
+
+        def take() -> str:
+            entries = [e for e in snapshot if not e.consumed]
+            if not entries:
+                return ""
+            for entry in entries:
+                entry.consumed = True
+            while buf and buf[0].consumed:
+                buf.popleft()
+            if not buf and self._buffers.get(chat_id) is buf:
+                self._buffers.pop(chat_id)
+            lines = ["[Chat messages since your last reply - for context]"]
+            lines.extend(f"[from: {e.sender_id}] {e.text}" for e in entries[-limit:])
+            lines.append("[/Chat context]")
+            return "\n".join(lines)
+
+        return take
 
 
 # ── Typing indicator manager ─────────────────────────────────────────
@@ -833,15 +847,13 @@ class GroupHistoryMiddleware(InboundMiddleware):
         if not raw.is_group:
             return raw
 
-        ts = time.perf_counter()
-
         if not raw.was_mentioned:
             self._buffer.add(
                 raw.chat_id,
                 HistoryEntry(
                     sender_id=raw.sender_id,
                     text=raw.text,
-                    timestamp=ts,
+                    timestamp=time.perf_counter(),
                     message_id=raw.message_id,
                 ),
             )
@@ -850,5 +862,5 @@ class GroupHistoryMiddleware(InboundMiddleware):
 
         # Only an agent turn should consume history. Reply and command
         # routing still need the plain text after mention stripping.
-        context["group_history"] = partial(self._buffer.take_context, raw.chat_id, ts)
+        context["group_history"] = self._buffer.pending_context(raw.chat_id)
         return raw

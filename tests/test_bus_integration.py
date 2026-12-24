@@ -14,7 +14,13 @@ from EvoScientist.channels.bus.events import InboundMessage
 from EvoScientist.channels.bus.message_bus import MessageBus
 from EvoScientist.channels.capabilities import ChannelCapabilities
 from EvoScientist.channels.channel_manager import ChannelManager
-from tests.fakes.common import FakeGraphGateway, StubChannel, stub_consumer
+from tests.fakes.common import (
+    FakeGraphGateway,
+    StubChannel,
+    interrupt_event,
+    no_config_rule,
+    stub_consumer,
+)
 from tests.fakes.common import QueueFakeChannel as FakeChannel
 
 
@@ -66,29 +72,100 @@ class GroupChannel(StubChannel):
         )
 
 
-@pytest.mark.parametrize("reply", ["1", "2", "A", "cancel", "/stop"])
-async def test_group_history_survives_prompt_reply(workspace, reply):
-    gateway = FakeGraphGateway(events=[{"type": "done", "content": "ok"}])
+@pytest.mark.parametrize("reply", ["1", "/stop"])
+async def test_group_history_survives_prompt_reply(workspace, monkeypatch, reply):
+    from EvoScientist.channels.interaction import APPROVED_FEEDBACK
+
+    no_config_rule(monkeypatch)
+
+    async def stream(request):
+        if len(gateway.requests) == 1:
+            yield interrupt_event(1)
+        else:
+            yield {"type": "done", "content": "ok"}
+
+    gateway = FakeGraphGateway(stream=stream)
     consumer = stub_consumer(workspace, gateway)
     ch = GroupChannel()
     ch.set_bus(consumer.bus)
     ch.initial_debounce = 0
+
+    async def receive():
+        return (
+            await asyncio.wait_for(consumer.bus.consume_outbound(), timeout=5)
+        ).content
+
     task = asyncio.create_task(consumer.run())
     try:
-        pending = consumer._reply_registry.register("stub:c1")
+        assert await ch.incoming("@bot") is None
+        await ch.queue_message(await ch.incoming("@bot run"))
+        assert "Approval Required" in await receive()
         assert await ch.incoming("lunch?") is None
-        await ch.queue_message(await ch.incoming(f"@bot {reply}"))
-        answer = await asyncio.wait_for(pending, timeout=2)
-        assert answer.content == reply
+        mention = await ch.incoming("@bot")
+        duplicate = await ch.incoming("@bot")
+        assert mention is not None
+        assert duplicate is not None
+        assert mention.content == ""
 
-        await ch.queue_message(await ch.incoming("@bot summarize"))
-        await asyncio.wait_for(consumer.bus.consume_outbound(), timeout=2)
-        (request,) = gateway.requests
-        assert "[from: u2] lunch?" in request.message
-        assert request.message.endswith("\nsummarize")
+        # A bare mention waits for its own turn. Only the typed reply
+        # should reach the approval prompt that currently holds the chat.
+        await consumer.bus.publish_inbound(mention)
+        await ch.queue_message(await ch.incoming(f"@bot {reply}"))
+        if reply == "1":
+            assert await receive() == APPROVED_FEEDBACK
+            assert await receive() == "ok"
+            assert gateway.requests[1].message.resume["i1"]["decisions"] == [
+                {"type": "approve"}
+            ]
+        assert await receive() == "ok"
+        assert "[from: u2] lunch?" in gateway.requests[-1].message
+
+        # The first mention has already claimed the duplicate's history.
+        turns = len(gateway.requests)
+        await consumer.bus.publish_inbound(duplicate)
+        await ch.queue_message(await ch.incoming("@bot next"))
+        assert await receive() == "ok"
+        assert [r.message for r in gateway.requests[turns:]] == ["next"]
     finally:
         await consumer.stop()
         await task
+
+
+async def test_group_history_debounce_includes_chatter_between_mentions():
+    bus = MessageBus()
+    ch = GroupChannel()
+    ch.set_bus(bus)
+    assert await ch.incoming("before") is None
+    await ch.queue_message(await ch.incoming("@bot a"))
+    assert await ch.incoming("between") is None
+    await ch.queue_message(await ch.incoming("@bot b"))
+    await ch.stop()
+
+    assert bus.inbound_size == 1
+    prompt = (await bus.consume_inbound()).agent_content
+    assert "[from: u2] before" in prompt
+    assert "[from: u2] between" in prompt
+    assert prompt.endswith("\na\nb")
+
+
+async def test_group_history_bare_mention_does_not_absorb_another_chat():
+    bus = MessageBus()
+    ch = GroupChannel()
+    ch.set_bus(bus)
+    await ch.incoming("first group")
+    await ch.queue_message(await ch.incoming("@bot"))
+    await ch.queue_message(await ch.incoming("@bot separate", chat="c2"))
+    # Roll the live buffer over before the queued mention reaches the agent.
+    for i in range(50):
+        await ch.incoming(f"later {i}")
+    await ch.stop()
+
+    assert bus.inbound_size == 2
+    first, second = await bus.consume_inbound(), await bus.consume_inbound()
+    assert first.chat_id == "c1"
+    assert first.content == ""
+    assert "[from: u2] first group" in first.agent_content
+    assert (second.chat_id, second.agent_content) == ("c2", "separate")
 
 
 async def test_group_history_only_reaches_the_next_prompt(tmp_path):
@@ -112,12 +189,19 @@ async def test_group_history_only_reaches_the_next_prompt(tmp_path):
         assert await ch.incoming("other group", chat="c2") is None
         assert await ch.incoming("before") is None
         assert await dispatch(await ch.incoming("@bot /new")) == "/new"
-        prompt = await ch.incoming("@bot explain")
+        pending = channel._reply_registry.register("stub:c1")
+        prompt = await ch.incoming("@bot")
+        duplicate = await ch.incoming("@bot")
+        assert prompt is not None
+        assert duplicate is not None
         assert await ch.incoming("after") is None
         first = await dispatch(prompt)
+        assert not pending.done()
+        channel._reply_registry.discard("stub:c1")
         assert "[from: u2] before" in first
         assert "after" not in first
         assert "other group" not in first
+        await bus.publish_inbound(duplicate)
         second = await dispatch(await ch.incoming("@bot continue"))
         assert "[from: u2] after" in second
         assert "before" not in second

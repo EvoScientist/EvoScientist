@@ -37,6 +37,8 @@ class InboundMessage:
         if self.group_history and not is_slash_command(self.content):
             history = self.group_history()
             if history:
+                if not self.content:
+                    return history
                 return (
                     f"{history}\n\n[Current message - respond to this]\n{self.content}"
                 )
