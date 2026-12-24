@@ -3019,8 +3019,33 @@ class _EncodableTextMixin:
             return super().edit(file_path, old_string, new_string, replace_all)
 
 
+def _named_link(resolve: Callable[[str], Path], file_path: str) -> Path | None:
+    """The link that the last part of *file_path* names, or None if it is none.
+
+    ``_resolve_path`` follows that link, so only its folder is resolved.
+    """
+    path = Path(paths.host_file_tool_path(file_path))
+    try:
+        link = resolve(path.parent.as_posix()) / path.name
+        return link if link.is_symlink() else None
+    except (OSError, RuntimeError, ValueError):
+        # Resolving the path itself reports what is wrong with it.
+        return None
+
+
 class WritableFilesystemBackend(_EncodableTextMixin, FilesystemBackend):
     """``FilesystemBackend`` for agent-writable folders."""
+
+    def delete(self, file_path: str) -> DeleteResult:
+        """Delete a file or folder, but of a link only the link itself."""
+        link = _named_link(self._resolve_path, file_path)
+        if link is None:
+            return super().delete(file_path)
+        try:
+            link.unlink()
+        except OSError as e:
+            return DeleteResult(error=f"Error deleting '{file_path}': {e}")
+        return DeleteResult(path=file_path)
 
 
 class ReadOnlyFilesystemBackend(FilesystemBackend):
@@ -3792,10 +3817,18 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         # name the workspace root if a folder named like it went away in
         # between. A ValueError (path traversal) is raised, as the parent's
         # delete raises it.
+        error: Exception | None = None
         try:
             resolved = self._resolve_path(file_path)
-        except (OSError, RuntimeError) as e:
-            return DeleteResult(error=f"Error deleting '{file_path}': {e}")
+        except (OSError, RuntimeError, ValueError) as e:
+            resolved, error = None, e
+        # A link is removed itself, also one that did not resolve because it
+        # loops or leaves the workspace.
+        resolved = _named_link(self._resolve_path, file_path) or resolved
+        if resolved is None:
+            if isinstance(error, ValueError):
+                raise error
+            return DeleteResult(error=f"Error deleting '{file_path}': {error}")
         if self._is_workspace_or_above(resolved):
             return DeleteResult(error=self._DELETE_ROOT_ERROR)
         # FilesystemBackend.delete's body, on the path resolved above.

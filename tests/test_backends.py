@@ -21,6 +21,7 @@ from EvoScientist.backends import (
     MemoryFilesystemBackend,
     MergedSkillsBackend,
     ReadOnlyFilesystemBackend,
+    WritableFilesystemBackend,
     convert_virtual_paths_in_command,
     prepare_sandbox_command,
     validate_command,
@@ -2889,6 +2890,25 @@ class TestDeleteBlocked:
         result = backend.delete(str(link / "ws"))
         assert "workspace root" in result.error
         assert (real / "ws" / "f.txt").exists()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+    @pytest.mark.parametrize("target", ["results", "../outside"])
+    @pytest.mark.parametrize(
+        "backend_class", [CustomSandboxBackend, WritableFilesystemBackend]
+    )
+    def test_delete_removes_a_link_and_keeps_its_target(
+        self, tmp_path, backend_class, target
+    ):
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        (ws / target).mkdir()
+        (ws / target / "a.csv").write_text("x")
+        (ws / "latest").symlink_to(target)
+        backend = backend_class(root_dir=str(ws), virtual_mode=True)
+        result = backend.delete("/latest")
+        assert result.error is None
+        assert not (ws / "latest").is_symlink()
+        assert (ws / target / "a.csv").exists()
 
     def test_sandbox_backend_raises_on_traversal_like_the_parent(self, tmp_path):
         ws = tmp_path / "myproj"
