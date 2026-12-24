@@ -17,6 +17,13 @@ from ..config import BaseChannelConfig
 logger = logging.getLogger(__name__)
 
 
+class SignalRPCError(ChannelError):
+    """signal-cli did not accept or answer an RPC call.
+
+    The request may already have reached signal-cli when this is raised.
+    """
+
+
 @dataclass
 class SignalConfig(BaseChannelConfig):
     phone_number: str = ""
@@ -37,6 +44,7 @@ class SignalChannel(Channel):
         "unregistered",
         "auth",
     )
+    _rpc_timeout: float = 10.0
 
     def __init__(self, config: SignalConfig):
         super().__init__(config)
@@ -185,7 +193,7 @@ class SignalChannel(Channel):
                     if not fut.done():
                         if "error" in data:
                             fut.set_exception(
-                                RuntimeError(f"signal-cli RPC error: {data['error']}")
+                                SignalRPCError(f"signal-cli RPC error: {data['error']}")
                             )
                         else:
                             fut.set_result(data.get("result"))
@@ -443,13 +451,32 @@ class SignalChannel(Channel):
     def _is_ready(self) -> bool:
         return self._writer is not None and not self._writer.is_closing()
 
-    async def _rpc_call(
-        self, method: str, params: dict, timeout: float = 10.0
-    ) -> dict | None:
-        """Send a JSON RPC call to signal-cli and wait for the response."""
-        writer = self._writer
-        if not writer:
+    def _extract_retry_after(self, exc: Exception) -> float | None:
+        """Signal does not retry a send RPC that failed.
+
+        The request may already have been written before the failure, so an
+        automatic retry could deliver the same message twice. The failure is
+        reported to the caller instead.
+        """
+        if isinstance(exc, SignalRPCError):
             return None
+        return super()._extract_retry_after(exc)
+
+    async def _rpc_call(
+        self, method: str, params: dict, timeout: float | None = None
+    ) -> Any:
+        """Send a JSON RPC call to signal-cli and wait for the response.
+
+        Raises:
+            SignalRPCError: If the channel is not connected, the request
+                could not be written, signal-cli answered with an error, or
+                no reply arrived within *timeout* (``_rpc_timeout`` by
+                default).
+        """
+        timeout = self._rpc_timeout if timeout is None else timeout
+        writer = self._writer
+        if not writer or writer.is_closing():
+            raise SignalRPCError(f"Signal RPC '{method}' failed: not connected")
 
         self._rpc_id += 1
         rpc_id = self._rpc_id
@@ -467,7 +494,7 @@ class SignalChannel(Channel):
 
         line = json.dumps(request) + "\n"
 
-        async def _exchange() -> dict | None:
+        async def _exchange() -> Any:
             # The write and drain share the timeout: a peer that stops
             # reading must not leave this call waiting forever.
             writer.write(line.encode())
@@ -478,7 +505,11 @@ class SignalChannel(Channel):
             return await asyncio.wait_for(_exchange(), timeout=timeout)
         except TimeoutError:
             logger.warning(f"Signal RPC '{method}' timed out after {timeout}s")
-            return None
+            raise SignalRPCError(
+                f"Signal RPC '{method}' timed out after {timeout}s"
+            ) from None
+        except (OSError, RuntimeError) as e:
+            raise SignalRPCError(f"Signal RPC '{method}' failed: {e}") from e
         finally:
             # Drop the future after a timeout, a failed write, or a cancelled
             # caller too. The listen loop may already have removed it.
