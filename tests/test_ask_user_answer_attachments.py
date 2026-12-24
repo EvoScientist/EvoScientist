@@ -166,6 +166,7 @@ async def _rich_handler(monkeypatch, workspace, msg, gateway):
     import queue
     import threading
     from contextlib import asynccontextmanager, nullcontext
+    from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
 
     from EvoScientist.cli import interactive as interactive_mod
@@ -211,6 +212,10 @@ async def _rich_handler(monkeypatch, workspace, msg, gateway):
         lambda *_args, **_kwargs: RuntimeGateways(
             thread_store=gateway.thread_store, graph_gateway=gateway
         ),
+    )
+    monkeypatch.setattr(
+        "EvoScientist.cli.status_bar._get_default_chat_model",
+        lambda: SimpleNamespace(model_name="test-model"),
     )
     monkeypatch.setattr(
         interactive_mod,
