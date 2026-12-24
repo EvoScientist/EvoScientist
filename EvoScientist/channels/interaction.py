@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from ..message_meta import parse_skill_slashes
+from .formatter import code_fence
 
 if TYPE_CHECKING:
     from .capabilities import ChannelCapabilities
@@ -276,9 +277,11 @@ def format_approval_prompt(
             # Channels convert Markdown before sending, so the command goes in a
             # code block that the conversion keeps as written. A plain line
             # loses characters the conversion reads as markup: on Telegram
-            # `rm -rf results/_old_/` reads `rm -rf results/old/`.
+            # `rm -rf results/_old_/` reads `rm -rf results/old/`. The fence
+            # grows when the command itself contains backticks.
+            fence = code_fence(command)
             lines.append(f"  {i}. {name}:")
-            lines.append(f"```\n{command}\n```")
+            lines.append(f"{fence}\n{command}\n{fence}")
         else:
             lines.append(f"  {i}. {name}")
     if not with_buttons:
