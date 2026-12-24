@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 
 import pytest
 import questionary
@@ -100,23 +101,36 @@ async def test_stop_ends_the_question_and_gives_the_input_prompt_back(
 
 
 async def test_stop_before_the_question_shows_does_not_hang_the_input_prompt(
-    runtime, terminal
+    runtime, terminal, monkeypatch
 ):
     session = PromptSession()
     typed = asyncio.create_task(session.prompt_async("> "))
     await _until(lambda: session.app.is_running)
 
     # Something else holds the terminal, so the question has to wait for it.
-    release = asyncio.Event()
+    held, waiting, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def _hold_terminal() -> None:
         async with in_terminal():
+            held.set()
             await release.wait()
 
+    @asynccontextmanager
+    async def _in_terminal_after_signal():
+        # Runs on this loop, and set() wakes the test only at the next await:
+        # by then in_terminal() waits for its turn.
+        waiting.set()
+        async with in_terminal():
+            yield
+
     holder = asyncio.create_task(_hold_terminal())
-    await asyncio.sleep(0.05)
+    await held.wait()
+    monkeypatch.setattr(
+        "prompt_toolkit.application.in_terminal", _in_terminal_after_signal
+    )
     question, answer = _ask(runtime)
-    await asyncio.sleep(0.2)
+    async with asyncio.timeout(10):
+        await waiting.wait()
     assert not question.is_running
     display_mod.request_stream_cancel(SCOPE)
     with pytest.raises(display_mod._StreamPromptCancelled):
