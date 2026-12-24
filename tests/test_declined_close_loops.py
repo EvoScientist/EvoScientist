@@ -812,8 +812,7 @@ class TestConsumerClosesAtADecline:
     async def test_a_declined_close_names_only_the_declined_pause(
         self, tmp_path, declined, guarded
     ):
-        """The sender's other chat shares the thread and may have moved it on:
-        the server leaves a pause the close does not name."""
+        """The server leaves a pause the close does not name."""
 
         async def _stream(_request):
             yield {**interrupt_event(1), "interrupt_id": declined}
