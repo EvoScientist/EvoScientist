@@ -1729,6 +1729,57 @@ class TestStepChannels:
         assert result["channel_enabled"] == "discord"
         assert result["discord_bot_token"] == "discord-token"
 
+    def test_feishu_manual_entry_asks_region_and_saves_domain(self):
+        """Manual Feishu entry must ask the region, not keep the default.
+
+        The region question used to run only before a QR scan, so a
+        Lark app entered by hand kept ``feishu_domain`` at
+        ``https://open.feishu.cn`` and received nothing in WebSocket
+        mode.
+        """
+        from EvoScientist.config.onboard.channels import _step_channels
+
+        config = EvoScientistConfig()
+
+        _real_import = (
+            __builtins__.__import__
+            if hasattr(__builtins__, "__import__")
+            else __import__
+        )
+
+        def _fake_import(name, *args, **kwargs):
+            if name == "aiohttp":
+                return  # pretend installed
+            return _real_import(name, *args, **kwargs)
+
+        with (
+            patch("EvoScientist.config.onboard.channels.questionary") as mock_q,
+            patch("EvoScientist.config.onboard.channels._probe_channel"),
+            patch("builtins.__import__", side_effect=_fake_import),
+        ):
+            mock_q.checkbox.return_value.ask.return_value = ["feishu"]
+            # Configure Feishu / Lark, Region, Subscription mode,
+            # then the common thinking-panel question.
+            mock_q.select.return_value.ask.side_effect = [
+                "manual",
+                "lark",
+                "webhook",
+                True,
+            ]
+            # App ID, then allowed senders. App Secret is a secret,
+            # so it is prompted via questionary.password.
+            mock_q.text.return_value.ask.side_effect = ["cli_a123", ""]
+            mock_q.password.return_value.ask.side_effect = ["app-secret", "", ""]
+            result = _step_channels(config)
+
+        assert result["channel_enabled"] == "feishu"
+        assert result["feishu_app_id"] == "cli_a123"
+        assert result["feishu_domain"] == "https://open.larksuite.com"
+        # The Region question defaults to the configured domain.
+        region_call = mock_q.select.call_args_list[1]
+        assert region_call.args[0] == "Region:"
+        assert region_call.kwargs["default"] == "feishu"
+
 
 class TestStepMcpServersNpxFailure:
     def _make_test_servers(self):

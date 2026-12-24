@@ -461,7 +461,9 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
                 logger.exception(
                     "Feishu WebSocket SDK thread exited unexpectedly. "
                     "The channel will no longer receive messages. "
-                    "Check app_id/app_secret and connection limits."
+                    "Check app_id/app_secret, feishu_domain (%s) and "
+                    "connection limits.",
+                    self.config.feishu_domain,
                 )
 
         self._lark_ws_thread = threading.Thread(target=_run_ws, daemon=True)
