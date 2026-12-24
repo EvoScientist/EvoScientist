@@ -1,7 +1,8 @@
 """Tests for HITL (Human-in-the-Loop) approval mechanism."""
 
 import asyncio
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from langgraph.types import Interrupt
 
@@ -560,20 +561,38 @@ class TestResolveHitlApprovalWithPromptFn:
             disp._session_auto_approve = original
 
 
-def test_cli_approval_shows_a_background_agents_full_instructions(capsys):
-    from EvoScientist.stream.display import _resolve_hitl_approval
+def test_cli_approval_shows_a_background_agents_full_instructions(monkeypatch, capsys):
+    from EvoScientist.cli.tui_runtime import run_streaming
+    from tests.fakes.common import FakeGraphGateway, no_config_rule
+    from tests.fakes.tui import scripted_stream
 
     brief = "# Task\nAnalyse the results\nthen delete the raw data"
-    cfg = MagicMock(auto_approve=False, dangerous_mode=False, shell_allow_list="")
     request = {
         "name": "start_async_task",
         "args": {"subagent_type": "data-analysis-agent", "description": brief},
     }
-    with patch("EvoScientist.EvoScientist._ensure_config", return_value=cfg):
-        _resolve_hitl_approval(
-            {"action_requests": [request]},
-            question_runner=lambda question: "Reject",
-        )
+    approval = {
+        "type": "interrupt",
+        "interrupt_id": "i1",
+        "action_requests": [request],
+    }
+    no_config_rule(monkeypatch)
+    monkeypatch.setattr("EvoScientist.stream.display._session_auto_approve", False)
+    # A real prompt needs a terminal, which Windows CI does not have.
+    prompt = SimpleNamespace(ask_async=AsyncMock(return_value="Approve"))
+    monkeypatch.setattr("questionary.select", lambda *args, **kwargs: prompt)
+
+    run_streaming(
+        ui_backend="cli",
+        agent=None,
+        message="hello",
+        thread_id="t1",
+        show_thinking=False,
+        interactive=True,
+        gateway=FakeGraphGateway(
+            stream=scripted_stream([[approval], [{"type": "done", "content": "ok"}]])
+        ),
+    )
 
     shown = capsys.readouterr().out
     for line in brief.splitlines():
