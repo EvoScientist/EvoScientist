@@ -38,7 +38,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 if TYPE_CHECKING:
     from aiohttp import web
 
-from ..base import Channel, ChannelError, RawIncoming
+from ..base import Channel, ChannelError, RawIncoming, attachment_filename
 from ..capabilities import FEISHU as FEISHU_CAPS
 from ..config import BaseChannelConfig
 from ..formatter import MARKDOWN_LINK
@@ -654,10 +654,13 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         message_id: str,
         file_key: str,
         msg_type: str,
+        file_name: str | None = None,
     ) -> str | None:
         """Download an image or file attachment from Feishu.
 
         Returns the local file path on success, or None on failure.
+        A file message keeps its name and extension, so tools that pick a
+        reader by extension can open it.
         """
         token = await self._ensure_token()
         resource_type = "image" if msg_type == "image" else "file"
@@ -698,8 +701,12 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
                 "image/webp": ".webp",
                 "image/bmp": ".bmp",
             }
-            ext = ext_map.get(content_type, ".bin")
-            local_path = self._media_path(f"feishu_{message_id}_{file_key}{ext}")
+            if file_name:
+                saved_name = attachment_filename(file_name, message_id, 0)
+            else:
+                ext = ext_map.get(content_type, ".bin")
+                saved_name = f"feishu_{message_id}_{file_key}{ext}"
+            local_path = self._media_path(saved_name)
             local_path.write_bytes(resp.content)
             return str(local_path)
         except Exception as e:
@@ -1005,7 +1012,12 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             file_key = content_data.get("file_key", "")
             file_name = content_data.get("file_name", "unknown")
             if file_key:
-                local = await self._download_media(message_id, file_key, "file")
+                local = await self._download_media(
+                    message_id,
+                    file_key,
+                    "file",
+                    file_name=content_data.get("file_name") or None,
+                )
                 if local:
                     media_paths.append(local)
                     annotations.append(f"[attachment: {local}]")
@@ -1018,7 +1030,12 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             media_label = "voice" if msg_type == "audio" else msg_type
             file_key = content_data.get("file_key", "")
             if file_key:
-                local = await self._download_media(message_id, file_key, "file")
+                local = await self._download_media(
+                    message_id,
+                    file_key,
+                    "file",
+                    file_name=content_data.get("file_name") or None,
+                )
                 if local:
                     media_paths.append(local)
                     annotations.append(f"[{media_label}: {local}]")

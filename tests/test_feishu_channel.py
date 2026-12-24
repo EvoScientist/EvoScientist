@@ -2,13 +2,18 @@
 
 import asyncio
 import json
+import pathlib
 import sys
 from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from EvoScientist.channels.base import ChannelError, OutboundMessage
+from EvoScientist.channels.base import (
+    ChannelError,
+    OutboundMessage,
+    attachment_filename,
+)
 from EvoScientist.channels.feishu.channel import (
     FeishuChannel,
     FeishuConfig,
@@ -776,3 +781,115 @@ class TestFeishuWebhookSignatureBypass:
         resp = await channel._handle_event(_FakeFeishuRequest(self.FORGED_V2_EVENT))
         assert resp.status == 200
         channel._on_message.assert_called_once()
+
+
+class TestFeishuReceivedFileNames:
+    """A received file keeps its own name and extension on disk."""
+
+    @staticmethod
+    def _make_channel(tmp_path):
+        config = FeishuConfig(app_id="test-app", app_secret="test-secret")
+        channel = FeishuChannel(config)
+        channel._running = True
+        channel._http_client = MagicMock()
+        channel._access_token = "fake-token"
+        channel._token_expires = 9999999999
+        channel._bot_open_id = "ou_bot"
+        channel.set_media_dir(tmp_path)
+        channel._enqueue_raw = AsyncMock()
+        return channel
+
+    @staticmethod
+    def _event(message_type, content, message_id="msg_file"):
+        return {
+            "sender": {
+                "sender_id": {"open_id": "ou_sender"},
+                "sender_type": "user",
+            },
+            "message": {
+                "chat_id": "oc_chat",
+                "message_type": message_type,
+                "message_id": message_id,
+                "chat_type": "p2p",
+                "content": json.dumps(content),
+                "create_time": "1700000000000",
+            },
+        }
+
+    @staticmethod
+    def _stub_download(channel, body, content_type):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.headers = {"content-type": content_type}
+        resp.content = body
+        channel._http_client.get = AsyncMock(return_value=resp)
+
+    async def test_file_message_is_saved_under_its_own_name(self, tmp_path):
+        channel = self._make_channel(tmp_path)
+        self._stub_download(channel, b"%PDF-1.4 sample", "application/octet-stream")
+        await channel._on_message(
+            self._event(
+                "file",
+                {"file_key": "file_v3_key", "file_name": "quarterly report.pdf"},
+            )
+        )
+        channel._enqueue_raw.assert_called_once()
+        raw = channel._enqueue_raw.call_args[0][0]
+        assert raw.media_files == [
+            str(tmp_path / attachment_filename("quarterly report.pdf", "msg_file", 0))
+        ]
+        saved = pathlib.Path(raw.media_files[0])
+        assert saved.read_bytes() == b"%PDF-1.4 sample"
+        assert str(saved) in raw.content_annotations[0]
+
+    async def test_media_message_is_saved_with_its_video_extension(self, tmp_path):
+        channel = self._make_channel(tmp_path)
+        self._stub_download(channel, b"video-bytes", "application/octet-stream")
+        await channel._on_message(
+            self._event(
+                "media",
+                {
+                    "file_key": "file_video_key",
+                    "file_name": "demo run.mp4",
+                    "image_key": "img_thumb",
+                },
+                message_id="msg_video",
+            )
+        )
+        raw = channel._enqueue_raw.call_args[0][0]
+        saved = pathlib.Path(raw.media_files[0])
+        assert saved.name == attachment_filename("demo run.mp4", "msg_video", 0)
+
+    async def test_file_name_with_path_separators_stays_in_media_dir(self, tmp_path):
+        channel = self._make_channel(tmp_path)
+        self._stub_download(channel, b"data", "application/octet-stream")
+        await channel._on_message(
+            self._event(
+                "file",
+                {"file_key": "file_v3_key", "file_name": "../../outside.pdf"},
+                message_id="msg_traversal",
+            )
+        )
+        raw = channel._enqueue_raw.call_args[0][0]
+        saved = pathlib.Path(raw.media_files[0])
+        assert saved.parent == tmp_path
+        assert saved.name == attachment_filename(
+            "../../outside.pdf", "msg_traversal", 0
+        )
+        assert "/" not in saved.name
+        assert "\\" not in saved.name
+
+    async def test_audio_without_file_name_keeps_the_fallback_name(self, tmp_path):
+        channel = self._make_channel(tmp_path)
+        self._stub_download(channel, b"audio", "audio/ogg")
+        await channel._on_message(
+            self._event(
+                "audio",
+                {"file_key": "file_voice_key", "duration": 1200},
+                message_id="msg_voice",
+            )
+        )
+        raw = channel._enqueue_raw.call_args[0][0]
+        saved = pathlib.Path(raw.media_files[0])
+        assert saved.parent == tmp_path
+        assert saved.name == "feishu_msg_voice_file_voice_key.bin"
