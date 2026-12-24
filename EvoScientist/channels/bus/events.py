@@ -6,7 +6,7 @@ from datetime import datetime
 from functools import cached_property
 from typing import Any
 
-from ..interaction import is_slash_command
+from ..interaction import current_message_label, is_slash_command
 
 
 @dataclass
@@ -39,9 +39,8 @@ class InboundMessage:
             if history:
                 if not self.content:
                     return history
-                return (
-                    f"{history}\n\n[Current message - respond to this]\n{self.content}"
-                )
+                label = current_message_label(self.sender_id)
+                return f"{history}\n\n{label}\n{self.content}"
         return self.content
 
     @property
