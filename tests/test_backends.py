@@ -2910,6 +2910,35 @@ class TestDeleteBlocked:
         assert not (ws / "latest").is_symlink()
         assert (ws / target / "a.csv").exists()
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+    @pytest.mark.parametrize(
+        "path", ["/myproj/latest", "/Users/me/myproj/latest", "{ws}/latest"]
+    )
+    def test_sandbox_backend_removes_a_link_named_through_the_workspace(
+        self, tmp_path, path
+    ):
+        ws = tmp_path / "myproj"
+        (ws / "results").mkdir(parents=True)
+        (ws / "myproj").write_text("a file, so /myproj/latest is still /latest")
+        (ws / "latest").symlink_to("results")
+        backend = CustomSandboxBackend(root_dir=str(ws), virtual_mode=True)
+        result = backend.delete(path.format(ws=ws))
+        assert result.error is None
+        assert not (ws / "latest").is_symlink()
+        assert (ws / "results").exists()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+    def test_sandbox_backend_keeps_a_link_nested_like_a_workspace_path(self, tmp_path):
+        """/Users/me/myproj names the workspace, not the link at that place in it."""
+        ws = tmp_path / "myproj"
+        (ws / "Users" / "me").mkdir(parents=True)
+        nested = ws / "Users" / "me" / "myproj"
+        nested.symlink_to(ws / "Users")
+        backend = CustomSandboxBackend(root_dir=str(ws), virtual_mode=True)
+        result = backend.delete("/Users/me/myproj")
+        assert "workspace root" in result.error
+        assert nested.is_symlink()
+
     def test_sandbox_backend_raises_on_traversal_like_the_parent(self, tmp_path):
         ws = tmp_path / "myproj"
         ws.mkdir()
