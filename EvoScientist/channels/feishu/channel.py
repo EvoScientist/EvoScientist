@@ -556,33 +556,23 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             except Exception:
                 logger.exception("Feishu event processing error")
 
-    async def _stop_consumer(self, timeout: float = 10.0) -> None:
-        """Let the consumer finish accepted events, then cancel it on overrun."""
+    async def _stop_consumer(self) -> None:
+        """Wait for the consumer to handle every event it already accepted."""
         task = self._ws_consumer_task
         if not task:
             return
         self._ws_consumer_task = None
-        if not task.done():
-            try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
-            except TimeoutError:
-                logger.warning(
-                    "Feishu event consumer did not finish queued events within %ss",
-                    timeout,
-                )
-            except asyncio.CancelledError:
-                task.cancel()
-                raise
-        if not task.done():
+        try:
+            await task
+        except asyncio.CancelledError:
             task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+            raise
 
     async def _cleanup(self) -> None:
-        # Refuse new events first. The consumer keeps its own reference to
-        # the queue, so events that were already accepted still get handled.
+        # Stop the consumer loop and refuse new events first. The consumer
+        # keeps its own reference to the queue, so events that were already
+        # accepted still get handled.
+        self._running = False
         self._ws_event_queue = None
         if self.config.subscription_mode == "websocket":
             await self._stop_consumer()
