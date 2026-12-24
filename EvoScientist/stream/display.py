@@ -740,7 +740,15 @@ def _render_subagent_section(sa: "SubAgentState", compact: bool = False) -> list
     # --- Compact mode: 1-line summary for completed sub-agents ---
     if compact:
         line = Text()
-        if not sa.is_active:
+        if sa.detached:
+            line.append("\u25b6 ", style="cyan")
+            line.append(display_name, style="cyan")
+            line.append(" (continues in the background)", style="dim")
+        elif sa.cut:
+            line.append("\u2717 ", style="red")
+            line.append(display_name, style="red dim")
+            line.append(" (did not finish)", style="dim")
+        elif not sa.is_active:
             line.append("\u2713 ", style="green")
             line.append(display_name, style="green dim")
             total = len(valid_calls)
@@ -1914,6 +1922,7 @@ def _run_streaming(
     cancel_scope: str | None = None,
     *,
     hitl_outcome_fn: Callable[[list, bool], "ApprovalOutcome"] | None = None,
+    queue_close_only: bool = False,
     gateway: GraphGateway,
     received_files: ReceivedFiles | None = None,
     runtime: AsyncRuntime | None = None,
@@ -1991,6 +2000,7 @@ def _run_streaming(
                 ask_user_prompt_fn=ask_user_prompt_fn,
                 cancel_scope=cancel_scope,
                 hitl_outcome_fn=hitl_outcome_fn,
+                queue_close_only=queue_close_only,
                 gateway=gateway,
                 received_files=received_files,
                 runtime=owned_runtime,
@@ -2143,10 +2153,14 @@ def _run_streaming(
         partial response gathered so far. At the round limit (issue #469) a
         notice is printed, and channel callers (``hitl_outcome_fn``) also get
         it in the returned text, because the console line never reaches them.
-        A decline (``"rejected"``, not *stopped*) waits for the other
-        tasks of the step, a channel turn only the short time; its notices go
-        to the console and to the chat of a channel turn as they happen. A
-        stop during the wait cancels them.
+        A decline or an unanswered pause (not *stopped*) is closed by a run
+        queued behind the paused one, and the turn waits for it, so a
+        single-shot run exits on a settled thread: the other tasks of the step
+        finish first, and the sub-agents left running then show how they
+        ended. A stop during the wait cancels them. A channel turn, or an
+        ``EvoSci serve`` notification turn (*queue_close_only*), leaves the
+        close to the server and ends at once; the chat is told when other
+        tasks still run.
         """
         # Stops made before the close begins must not cancel it; only a stop
         # made while it runs does.
@@ -2166,47 +2180,96 @@ def _run_streaming(
             )
             console.print(f"[yellow]{HITL_BUDGET_STOP_NOTICE}[/yellow]")
             _logger.warning("HITL loop reached max rounds (%d), stopping", limit)
+        from ..backends import (
+            QUEUED_CLOSE_NOTICE,
+            QUEUED_CLOSE_REASONS,
+            REJECT_WAIT_NOTICE,
+            is_interrupt_id,
+        )
+
+        # A pseudo id (no LangGraph id) leaves nothing to match: no guard.
+        pause_ids = [
+            pause.get("interrupt_id")
+            for pause in (state.pending_interrupt, state.pending_ask_user)
+            if pause is not None
+        ]
+        guard = (
+            pause_ids if pause_ids and all(map(is_interrupt_id, pause_ids)) else None
+        )
         state.pending_interrupt = None
         state.pending_ask_user = None
-        from ..backends import (
-            REJECT_WAIT_GAVE_UP_NOTICE,
-            REJECT_WAIT_NOTICE,
-            REJECT_WAIT_SECONDS,
-        )
-        from ..gateway.types import ThreadBusyError
-
-        declined = reason == "rejected" and not stopped
-        # A channel turn runs on a loop that serves every chat one message at
-        # a time: it keeps the short wait.
-        wait_seconds = (
-            REJECT_WAIT_SECONDS if declined and hitl_outcome_fn is None else None
-        )
+        queued = reason in QUEUED_CLOSE_REASONS and not stopped
+        joined = queued and hitl_outcome_fn is None and not queue_close_only
         target = _graph_target_for_local_agent(agent, metadata)
-
-        def _tell_wait(notice: str) -> None:
-            console.print(f"[yellow]{notice}[/yellow]")
-            if hitl_outcome_fn is not None:
-                from ..cli.channel import publish_to_channel_origin
-
-                publish_to_channel_origin(thread_id, notice)
+        detached = {
+            sa.parent_tool_call_id: sa
+            for sa in state.subagents
+            if sa.detached and sa.parent_tool_call_id
+        }
+        late: list[dict] = []
+        # Once the close has run, a stop cuts only the results read: the
+        # thread may already run another client's turn.
+        closed = False
 
         async def _show_wait_notice() -> None:
-            _tell_wait(REJECT_WAIT_NOTICE)
+            console.print(f"[yellow]{REJECT_WAIT_NOTICE}[/yellow]")
+
+        async def _tell_chat() -> None:
+            from ..cli.channel import publish_to_channel_origin
+
+            console.print(f"[yellow]{QUEUED_CLOSE_NOTICE}[/yellow]")
+            publish_to_channel_origin(thread_id, QUEUED_CLOSE_NOTICE)
 
         async def _run_close() -> None:
-            from ..backends import close_parked_checkpoint, close_stopped_pause
+            nonlocal closed
+            from ..backends import (
+                close_parked_checkpoint,
+                close_stopped_pause,
+                queue_pause_close,
+            )
+            from .replay import late_results
 
             if stopped:
                 await close_stopped_pause(gateway, target, thread_id, reason=reason)
+                return
+            if queued and not joined:
+                await queue_pause_close(
+                    gateway,
+                    target,
+                    thread_id,
+                    reason=reason,
+                    interrupt_ids=guard,
+                    on_busy=_tell_chat,
+                )
                 return
             await close_parked_checkpoint(
                 gateway,
                 target,
                 thread_id,
                 reason=reason,
-                wait_seconds=wait_seconds,
-                on_busy=_show_wait_notice if declined else None,
+                on_busy=_show_wait_notice if joined else None,
+                interrupt_ids=guard if joined else None,
+                queued=joined,
             )
+            closed = True
+            if joined and detached:
+                late.extend(
+                    await late_results(gateway, target, thread_id, set(detached))
+                )
+
+        def _show_detached_ends(*, cut: bool) -> None:
+            """How the sub-agents left running ended: their results after the
+            close, or cut by a stop. Nothing redraws the turn's frame now."""
+            for event in late:
+                if event["type"] == "tool_result" and event["id"] in detached:
+                    state.handle_event(event)
+            for sa in detached.values():
+                if sa.detached and cut:
+                    sa.detached = False
+                    sa.cut = True
+                if not sa.detached:
+                    for elem in _render_subagent_section(sa, compact=True):
+                        console.print(elem)
 
         close_handle: RuntimeHandle[None] | None = None
 
@@ -2219,18 +2282,20 @@ def _run_streaming(
 
         try:
             runtime.run_sync(_run_close, on_submitted=_register_close)
+            if joined:
+                _show_detached_ends(cut=False)
         except concurrent.futures.CancelledError:
             if not is_stream_cancel_requested(cancel_scope):
                 raise
             _stopped_response()
-            if declined:
+            if queued and not closed:
                 from ..backends import stop_thread_runs
 
                 runtime.run_sync(lambda: stop_thread_runs(gateway, target, thread_id))
-        except Exception as exc:
-            if declined and isinstance(exc, ThreadBusyError):
-                _tell_wait(REJECT_WAIT_GAVE_UP_NOTICE)
-            # The close has logged why; the turn ends either way.
+                _show_detached_ends(cut=True)
+        except Exception:
+            # The close logged why (a close run on the server logs it there);
+            # the turn ends either way.
             _logger.debug(
                 "Parked HITL checkpoint close failed on thread %s",
                 thread_id,

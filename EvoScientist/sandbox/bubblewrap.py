@@ -1,0 +1,319 @@
+"""The Linux launcher: commands run under the system's bubblewrap (``bwrap``).
+
+A command sees the whole filesystem read-only, with the write scope's folders
+bound writable on top, a minimal ``/dev`` with the GPU nodes added, and the
+host's ``/proc`` and ``/dev/shm``. The network, IPC and the process table stay
+the host's, so ``ps``, ``kill`` and ``nohup`` behave as without the sandbox.
+bubblewrap stays the shell's parent, in its process group (no
+``--new-session``, no ``--die-with-parent``), so stopping that group stops
+the command.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import logging
+import os
+import subprocess
+from collections.abc import Iterable, Sequence
+from pathlib import Path
+
+from ._linux import (
+    EVO_ROLES,
+    failed_start,
+    gpu_nodes,
+    make_missing_folders,
+    read_report,
+)
+from .launcher import SandboxRefused, Wrapped
+from .scope import Entry, WriteScope, resolved
+from .state import RESTART, Code, Reason
+
+logger = logging.getLogger(__name__)
+
+# The system's own copies only: a bwrap in a writable folder could be replaced
+# by a command, and Ubuntu's AppArmor profile names /usr/bin/bwrap.
+BWRAP_PATHS = (
+    "/usr/bin/bwrap",
+    "/bin/bwrap",
+    "/usr/local/bin/bwrap",
+    "/run/current-system/sw/bin/bwrap",  # NixOS
+)
+CONTAINER_MARKERS = ("/.dockerenv", "/run/.containerenv")
+APPARMOR_SYSCTL = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+
+# The host's /proc is bound writable: the NVIDIA library writes
+# /proc/self/task/<tid>/comm and fails without it. Without its own bind,
+# /dev/shm would be a private tmpfs the host does not see.
+_BASE = (
+    "--ro-bind", "/", "/",
+    "--dev", "/dev",
+    "--bind", "/proc", "/proc",
+    "--bind-try", "/dev/shm", "/dev/shm",
+)  # fmt: skip
+_SHM = Path("/dev/shm")
+# Both are needed: --unshare-user lets a root without CAP_SYS_ADMIN start
+# bubblewrap, and --cap-drop ALL keeps root from remounting a read-only path.
+_PRIVILEGE = ("--unshare-user", "--cap-drop", "ALL")
+_PROBE_TIMEOUT = 10.0
+_PID_TIMEOUT = 10.0
+
+
+class Bubblewrap:
+    """The launcher for Linux (see :class:`~.launcher.Launcher`)."""
+
+    name = "bubblewrap"
+
+    def __init__(self) -> None:
+        self.bwrap = ""
+
+    def probe(self) -> Reason | None:
+        bwrap = next((p for p in BWRAP_PATHS if os.access(p, os.X_OK)), None)
+        if bwrap is None:
+            return Reason(
+                Code.BWRAP_MISSING,
+                "bubblewrap is not installed. Install bubblewrap with your "
+                f"package manager, then {RESTART}.",
+            )
+        failure = _try_start(bwrap)
+        if failure is None:
+            self.bwrap = bwrap
+            return None
+        return _failure_reason(failure)
+
+    def check(self, scope: WriteScope) -> Reason | tuple[str, ...]:
+        link = _replaceable_link(scope)
+        if link is None:
+            return ()
+        return Reason(
+            Code.PROTECTED_LINK,
+            f"Commands run without the sandbox: {link} Then {RESTART}.",
+        )
+
+    def wrap(self, argv: list[str], scope: WriteScope, cwd: Path) -> Wrapped:
+        # A link made after the session's check.
+        link = _replaceable_link(scope)
+        if link is not None:
+            raise SandboxRefused(f"The command did not run: {link}")
+        make_missing_folders((*scope.writable, *scope.reopened))
+        scope = _without_missing(scope)
+        read, write = os.pipe()
+        # The shell runs only once bubblewrap's setup succeeded: it reports
+        # its pid, then becomes the command. dash rejects a two-digit fd in a
+        # redirection, so it writes through /dev/fd and the command keeps the
+        # unused write end.
+        report = [
+            "/bin/sh",
+            "-c",
+            f'printf "%s\\n" "$$" > /dev/fd/{write} || exit 125; exec "$@"',
+            "sh",
+        ]
+        released = False
+
+        def release() -> None:
+            nonlocal released
+            if not released:
+                released = True
+                os.close(read)
+
+        return Wrapped(
+            argv=[
+                self.bwrap,
+                *arguments([*report, *argv], scope, gpu_nodes()),
+            ],
+            pass_fds=(write,),
+            shell_pid=lambda popen: _read_pid(read, popen),
+            release=release,
+        )
+
+
+def arguments(
+    argv: Sequence[str], scope: WriteScope, devices: Iterable[str]
+) -> list[str]:
+    """bubblewrap's options that run ``argv`` confined to ``scope``.
+
+    bubblewrap applies mounts in order and a later one covers an earlier one:
+    the base, the GPU ``devices``, then the writable folders, the not-writable
+    paths inside them, the writable entries inside those, ``scope.extra``,
+    and after an extra path EvoScientist's own folders read-only again. A
+    not-writable path that neither lies in nor holds a writable mount needs
+    no mount: the read-only root covers it.
+    """
+    mounts = _mounts(scope)
+    args = list(_BASE)
+    for device in devices:
+        args += ["--dev-bind-try", device, device]
+    writable = {e.path for e in scope.writable}
+    for entry in scope.writable:
+        # One inside another is writable already; a mount of its own would
+        # refuse removing or renaming it (EBUSY).
+        if writable.isdisjoint(entry.path.parents):
+            args += _bind("--bind-try", entry)
+    args += _protect(scope.protected, mounts)
+    for entry in scope.reopened:
+        args += _bind("--bind-try", entry)
+    if scope.extra:
+        for entry in scope.extra:
+            args += _bind("--bind", entry)
+        evo = [e for e in scope.protected if e.role in EVO_ROLES]
+        args += _protect(evo, mounts)
+        for entry in scope.reopened:
+            if _inside(entry.path, [e.path for e in evo]):
+                args += _bind("--bind-try", entry)
+    return [*args, *_PRIVILEGE, "--", *argv]
+
+
+def _protect(entries: Sequence[Entry], mounts: list[Path]) -> list[str]:
+    """Read-only mounts for the not-writable ``entries``.
+
+    One inside a writable mount, or one that holds a writable mount (so that
+    it still covers that mount), is bound read-only when it exists. A missing
+    one holds nothing to protect, so it is left out rather than made.
+    """
+    return [
+        arg
+        for entry in entries
+        if _inside(entry.path, mounts) or any(_inside(m, [entry.path]) for m in mounts)
+        for arg in _bind("--ro-bind-try", entry)
+    ]
+
+
+def _bind(option: str, entry: Entry) -> list[str]:
+    return [option, str(entry.path), str(entry.path)]
+
+
+def _mounts(scope: WriteScope) -> list[Path]:
+    """The writable mounts: the scope's, and the base's ``/dev/shm``, so a
+    not-writable path placed there is bound read-only too."""
+    return [_SHM, *(e.path for e in (*scope.writable, *scope.reopened, *scope.extra))]
+
+
+def _inside(path: Path, roots: Iterable[Path]) -> bool:
+    return any(path == root or root in path.parents for root in roots)
+
+
+def _try_start(bwrap: str) -> str | None:
+    """None when ``/bin/sh`` runs under the flags a command gets, else what
+    happened, for the reason's text. Every command needs ``/bin/sh``, which
+    systems without ``/bin/true`` (NixOS) still have."""
+    try:
+        result = subprocess.run(
+            [bwrap, *_BASE, *_PRIVILEGE, "--", "/bin/sh", "-c", ":"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=_PROBE_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return f"it did not start /bin/sh within {_PROBE_TIMEOUT:g} s"
+    except OSError as exc:
+        return f"it could not be run: {exc}"
+    if result.returncode == 0:
+        return None
+    # The message differs by cause, so it is logged, not parsed.
+    message = result.stderr.decode("utf-8", errors="replace").strip()
+    logger.debug(f"{bwrap} failed its start probe: {message}")
+    return f"it exits {result.returncode} at start"
+
+
+def _failure_reason(failure: str) -> Reason:
+    """Why bubblewrap cannot start, named from the machine, not its message."""
+    if any(os.path.exists(marker) for marker in CONTAINER_MARKERS):
+        return Reason(
+            Code.IN_CONTAINER,
+            f"EvoScientist runs inside a container where bubblewrap cannot "
+            f"start ({failure}).",
+        )
+    try:
+        restricted = Path(APPARMOR_SYSCTL).read_text().strip() == "1"
+    except OSError:
+        restricted = False
+    if restricted:
+        return Reason(
+            Code.USERNS_BLOCKED,
+            f"Ubuntu's AppArmor restriction on user namespaces blocks "
+            f"bubblewrap ({failure}). An "
+            "administrator can allow it once with an AppArmor profile for "
+            f"/usr/bin/bwrap that grants userns; then {RESTART}.",
+        )
+    return Reason(
+        Code.USERNS_BLOCKED,
+        f"bubblewrap cannot start on this machine ({failure}); user namespaces "
+        "may be turned off.",
+    )
+
+
+def _replaceable_link(scope: WriteScope) -> str | None:
+    """Why and how to fix it, when a link on the way to a not-writable path
+    lies in a folder commands may write: bubblewrap cannot mount on a link,
+    so a command could replace it and the path would lead to a file of its
+    own."""
+    for entry in scope.protected:
+        if entry.link is None:
+            continue
+        parts = entry.link.parts
+        for i in range(2, len(parts) + 1):
+            part = Path(*parts[:i])
+            if os.path.islink(part) and _writable(resolved(part.parent), scope):
+                return (
+                    f"{part} is a link in a folder commands may write, so a "
+                    f"command could replace it and change {entry.link}, which "
+                    "must stay read-only. Replace the link with what it points "
+                    f"to ({resolved(part)}), or work in a folder that does not "
+                    "hold it."
+                )
+    return None
+
+
+def _writable(folder: Path, scope: WriteScope) -> bool:
+    """Whether commands may write in ``folder``: the last of the scope's
+    mounts over it decides, and the read-only root covers the rest."""
+    mounts = arguments([], scope, [])[len(_BASE) : -len(_PRIVILEGE) - 1]
+    writable = _inside(folder, [_SHM])  # the base binds it writable
+    for option, target in zip(mounts[::3], mounts[2::3], strict=True):
+        if _inside(folder, [Path(target)]):
+            writable = option != "--ro-bind-try"
+    return writable
+
+
+def _without_missing(scope: WriteScope) -> WriteScope:
+    """The scope without the writable entries still missing: bubblewrap skips
+    a ``--bind-try`` source only when its lookup fails with ``ENOENT``, and
+    one under a file (``ENOTDIR``) would refuse every command."""
+
+    def present(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:
+        return tuple(e for e in entries if os.path.exists(e.path))
+
+    return dataclasses.replace(
+        scope, writable=present(scope.writable), reopened=present(scope.reopened)
+    )
+
+
+def _read_pid(fd: int, popen: subprocess.Popen) -> int:
+    """The shell's pid from its report, or :class:`SandboxRefused` when the
+    report never comes: bubblewrap's setup failed, or it took too long."""
+    data = read_report(fd, _PID_TIMEOUT, "bubblewrap", line=True)
+    line = data.split(b"\n", 1)[0].strip()
+    if line.isdigit():
+        return int(line)
+    raise failed_start(
+        popen,
+        "bubblewrap",
+        "bubblewrap could not set up the sandbox",
+        _last_stderr_line(popen),
+    )
+
+
+def _last_stderr_line(popen: subprocess.Popen) -> str:
+    """bubblewrap's last line on stderr when that is a pipe (``execute``),
+    read without waiting; a background job's stderr is its log file, which
+    ``background.launch`` reads."""
+    if popen.stderr is None:
+        return ""
+    try:
+        fd = popen.stderr.fileno()
+        os.set_blocking(fd, False)
+        data = os.read(fd, 4096)
+    except (OSError, ValueError):
+        return ""
+    lines = data.decode("utf-8", errors="replace").strip().splitlines()
+    return lines[-1].strip() if lines else ""

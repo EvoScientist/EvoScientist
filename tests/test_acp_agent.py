@@ -32,7 +32,10 @@ from acp.schema import (
 
 from EvoScientist.acp.agent import EvoScientistAgent
 from EvoScientist.acp.questions import OTHER
-from EvoScientist.backends import HITL_SUPPRESSED_KEY, REJECT_WAIT_SECONDS
+from EvoScientist.backends import (
+    HITL_SUPPRESSED_KEY,
+    REJECT_WAIT_NOTICE_GRACE_SECONDS,
+)
 from EvoScientist.config.settings import EvoScientistConfig
 from EvoScientist.langgraph_dev.manager import (
     ServerRecord,
@@ -423,7 +426,9 @@ async def test_reject_closes_the_pause_without_resuming(
 
     assert response.stop_reason == "end_turn"
     assert len(gateway.requests) == 1
-    assert gateway.idle_waits[-1][1] == REJECT_WAIT_SECONDS
+    # The turn waits for its close, queued behind the paused run.
+    assert gateway.queued_closes == [(sid, "rejected", None)]
+    assert gateway.joined_runs == ["close-1"]
     written = [
         m.content
         for values, _ in agent_state.updates
@@ -546,7 +551,8 @@ async def test_questions_end_the_turn_as_a_message(monkeypatch, tmp_path, config
     # The question was sent, so its call is done.
     assert _call_states(editor, sid) == [("call-1", "completed")]
     assert "Which dataset? (A / B)" in editor.messages()
-    assert gateway.idle_waits[-1][1] == REJECT_WAIT_SECONDS
+    assert gateway.queued_closes == [(sid, "unanswered", None)]
+    assert gateway.joined_runs == ["close-1"]
     written = [
         m.content
         for values, _ in agent_state.updates
@@ -778,7 +784,7 @@ async def test_editor_gone_while_streaming_stops_the_thread(
             raise ConnectionError("Connection closed")
 
     async def busy(*_args, timeout, **_kwargs):
-        return timeout != 0
+        return timeout > REJECT_WAIT_NOTICE_GRACE_SECONDS
 
     editor.session_update = gone
     gateway.wait_until_idle = busy
@@ -1793,7 +1799,12 @@ _INNER = {
     "id": "in-1",
     "instance_id": "i1",
 }
-_END = {"type": "subagent_end", "name": "research", "instance_id": "i1"}
+_END = {
+    "type": "subagent_end",
+    "name": "research",
+    "instance_id": "i1",
+    "tool_call_id": "task-1",
+}
 
 
 def _second(event: dict) -> dict:
@@ -1855,8 +1866,8 @@ async def test_subagent_work_goes_to_its_child_session(monkeypatch, tmp_path, co
                 "instance_id": "i1",
                 "file_change": {"path": "/a.txt", "created": True, "diff": ""},
             },
-            _task_result(),
             _END,
+            _task_result(),
             DONE,
         ]
     ]
@@ -1961,9 +1972,12 @@ async def test_a_turn_waiting_for_late_results_ends_and_stops_no_run(
             await asyncio.Event().wait()
 
     if stop is None:
-        monkeypatch.setattr("EvoScientist.acp.agent._LATE_RESULTS_SECONDS", 0.01)
-    gateway = Gateway(stream=scripted_stream([[_TASK, DONE]]))
-    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, FakeEditor())
+        monkeypatch.setattr("EvoScientist.stream.replay._LATE_RESULTS_SECONDS", 0.01)
+    # A declined approval closes the pause without a run to bring the result.
+    gateway = Gateway(stream=scripted_stream([[_TASK, _approval(), DONE]]))
+    agent, sid = await _session(
+        monkeypatch, tmp_path, config, gateway, FakeEditor("reject")
+    )
     turn = asyncio.create_task(agent.prompt(session_id=sid, prompt=_text("go")))
     await asyncio.wait_for(reading.wait(), 5)
 
@@ -1978,6 +1992,32 @@ async def test_a_turn_waiting_for_late_results_ends_and_stops_no_run(
         assert ended.stop_reason == "cancelled"
 
 
+async def test_a_server_that_does_not_answer_after_the_close_ends_the_turn(
+    monkeypatch, tmp_path, config
+):
+    """Getting the gateway back counts in the late-results bound too."""
+    monkeypatch.setattr("EvoScientist.stream.replay._LATE_RESULTS_SECONDS", 0.01)
+    gateway = FakeGraphGateway(stream=scripted_stream([[_TASK, _approval(), DONE]]))
+    agent, sid = await _session(
+        monkeypatch, tmp_path, config, gateway, FakeEditor("reject")
+    )
+    ready = agent._ready_gateway
+
+    async def hangs_after_the_close():
+        if gateway.joined_runs:
+            await asyncio.Event().wait()
+        return await ready()
+
+    agent._ready_gateway = hangs_after_the_close
+
+    response = await asyncio.wait_for(
+        agent.prompt(session_id=sid, prompt=_text("go")), 5
+    )
+
+    assert response.stop_reason == "end_turn"
+    assert gateway.joined_runs == ["close-1"]
+
+
 async def test_rejected_subagent_call_ends_in_its_child_session(
     monkeypatch, tmp_path, config
 ):
@@ -1988,7 +2028,7 @@ async def test_rejected_subagent_call_ends_in_its_child_session(
     batch["action_requests"] += _approval(n=2)["action_requests"]
     gateway = FakeGraphGateway(
         stream=scripted_stream(
-            [[_TASK, _START, *calls, batch, DONE], [_task_result(), _END, DONE]]
+            [[_TASK, _START, *calls, batch, DONE], [_END, _task_result(), DONE]]
         )
     )
     editor = FakeEditor("allow", "reject")
@@ -2005,40 +2045,37 @@ async def test_rejected_subagent_call_ends_in_its_child_session(
     ]
 
 
-@pytest.mark.parametrize(
-    ("stored", "ended", "last"),
-    [
-        ("success", "completed", ("idle", "end_turn")),
-        ("error", "failed", ("idle", "error")),
-        ("closed", "failed", ("idle", "cancelled")),
-        ("unreadable", None, ("unknown", None)),
-    ],
-)
-async def test_subagent_working_at_anothers_pause_ends_by_its_own_result(
-    monkeypatch, tmp_path, config, stored, ended, last
-):
-    """The stream stops at the first sub-agent's approval: what the second one
-    does is unknown until the thread holds the result of its ``task``."""
-    from langchain_core.messages import HumanMessage, ToolMessage
-
+def _at_anothers_pause() -> list[dict]:
+    """Two sub-agents work; the first asks, the second is left working."""
     both = [event for e in (_TASK, _START, _INNER) for event in (e, _second(e))]
     approval = {**_approval(), "instance_id": "i1", "subagent": "research"}
     approval["action_requests"][0]["tool_call_id"] = "in-1"
-    first = [*both, approval, {**_END, "paused": True}, _second(_END), DONE]
-    gateway = FakeGraphGateway(
-        stream=scripted_stream([first, [_task_result(), _END, DONE]])
-    )
+    return [
+        *both,
+        approval,
+        {**_END, "paused": True},
+        {**_second(_END), "detached": True},
+        DONE,
+    ]
 
-    def result(status: str) -> ToolMessage:
-        return ToolMessage("ok", name="task", tool_call_id="task-2", status=status)
 
-    if stored == "unreadable":
-        gateway.state_error = ConnectionError()
-    else:
-        # Some providers use the same call ids again in every turn.
-        earlier = result("error" if stored == "success" else "success")
-        own = _closed("task", "task-2") if stored == "closed" else result(stored)
-        gateway.state_values = {"messages": [earlier, HumanMessage("go"), own]}
+@pytest.mark.parametrize(
+    ("success", "ended", "last"),
+    [
+        (True, "completed", ("idle", "end_turn")),
+        (False, "failed", ("idle", "error")),
+        # The gateway could not read it.
+        (None, None, ("unknown", None)),
+    ],
+)
+async def test_subagent_working_at_anothers_pause_ends_by_its_own_result(
+    monkeypatch, tmp_path, config, success, ended, last
+):
+    """The stream stops at the first sub-agent's approval: what the second one
+    does is unknown until the resumed turn brings the result of its ``task``."""
+    late = [] if success is None else [{**_second(_task_result("ok", success=success))}]
+    resumed = [_START, _END, _task_result(), *late, DONE]
+    gateway = FakeGraphGateway(stream=scripted_stream([_at_anothers_pause(), resumed]))
     editor = FakeEditor("allow")
     agent, sid = await _session(
         monkeypatch, tmp_path, config, gateway, editor, subagents=True
@@ -2053,48 +2090,93 @@ async def test_subagent_working_at_anothers_pause_ends_by_its_own_result(
         ("running", None),
         ("requires_action", None),
         ("running", None),
+        ("running", None),
         ("idle", "end_turn"),
     ]
     working = [s[1:] for s in states if s[0] == two]
-    assert working[:2] == [("running", None), ("unknown", None)]
-    assert working[-1] == last
+    assert working == [("running", None), ("unknown", None), last]
     assert _call_states(editor, two) == ([("in-2", ended)] if ended else [])
-    assert ("task-2", ended or "failed") in _call_states(editor, sid)
+    assert [c for c in _call_states(editor, sid) if c[0] == "task-2"] == [
+        ("task-2", ended or "failed")
+    ]
 
 
-async def test_results_from_the_wait_for_an_approval_are_shown_after_it(
+@pytest.mark.parametrize(
+    ("stored", "ended", "last"),
+    [
+        ("success", "completed", ("idle", "end_turn")),
+        ("closed", "failed", ("idle", "cancelled")),
+        ("unreadable", None, ("unknown", None)),
+    ],
+)
+async def test_subagent_working_at_a_declined_pause_ends_by_its_stored_result(
+    monkeypatch, tmp_path, config, stored, ended, last
+):
+    """A declined approval is closed without a run: the thread holds how the
+    sub-agent left working there ended."""
+    from langchain_core.messages import HumanMessage, ToolMessage
+
+    gateway = FakeGraphGateway(stream=scripted_stream([_at_anothers_pause()]))
+
+    def result(status: str) -> ToolMessage:
+        return ToolMessage("ok", name="task", tool_call_id="task-2", status=status)
+
+    if stored == "unreadable":
+        gateway.state_error = ConnectionError()
+    else:
+        # Some providers use the same call ids again in every turn.
+        earlier = result("error")
+        own = _closed("task", "task-2") if stored == "closed" else result(stored)
+        gateway.state_values = {"messages": [earlier, HumanMessage("go"), own]}
+    editor = FakeEditor("reject")
+    agent, sid = await _session(
+        monkeypatch, tmp_path, config, gateway, editor, subagents=True
+    )
+
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    two = f"{sid}/i2"
+    working = [s[1:] for s in _child_states(editor, sid) if s[0] == two]
+    assert working == [("running", None), ("unknown", None), last]
+    assert _call_states(editor, two) == ([("in-2", ended)] if ended else [])
+    assert [c for c in _call_states(editor, sid) if c[0] == "task-2"] == [
+        ("task-2", ended or "failed")
+    ]
+
+
+async def test_results_from_the_wait_for_a_declined_approval_are_shown_after_it(
     monkeypatch, tmp_path, config
 ):
-    """The stream stops at the approval, so a call that ran beside it has its
-    result only in the thread."""
+    """The stream stops at the approval and the decline closes it without a
+    run, so a call that ran beside it has its result only in the thread."""
     from langchain_core.messages import ToolMessage
 
     write = {"type": "tool_call", "name": "write_file", "args": {}, "id": "w-1"}
     ls = {**write, "name": "execute", "id": "call-1"}
-    ran = {"type": "tool_result", "name": "execute", "content": "a", "id": "call-1"}
-    gateway = FakeGraphGateway(
-        stream=scripted_stream(
-            [[write, ls, _approval(), DONE], [{**ran, "success": True}, DONE]]
-        )
-    )
+    gateway = FakeGraphGateway(stream=scripted_stream([[write, ls, _approval(), DONE]]))
     change = {"path": "/a.txt", "created": True, "diff": ""}
     gateway.state_values = {
         "messages": [
             ToolMessage("ok", name="write_file", tool_call_id="w-1", artifact=change),
-            ToolMessage("a", name="execute", tool_call_id="call-1"),
         ]
     }
-    editor = FakeEditor("allow")
+    editor = FakeEditor("reject")
     agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
 
     await agent.prompt(session_id=sid, prompt=_text("go"))
 
-    assert _call_states(editor, sid) == [("call-1", "completed"), ("w-1", "completed")]
-    assert "Created empty file" in editor.sent_to(sid)[-1].content[-1].content.text
+    assert _call_states(editor, sid) == [("call-1", "failed"), ("w-1", "completed")]
+    assert any(
+        u.session_update == "tool_call_update"
+        and u.tool_call_id == "w-1"
+        and u.content
+        and "Created empty file" in u.content[-1].content.text
+        for u in editor.sent_to(sid)
+    )
 
 
 async def test_failed_subagent_is_reported_as_failed(monkeypatch, tmp_path, config):
-    script = [[_TASK, _START, _task_result("401 bad key", success=False), _END, DONE]]
+    script = [[_TASK, _START, _END, _task_result("401 bad key", success=False), DONE]]
     editor = FakeEditor()
     agent, sid = await _session(
         monkeypatch,
@@ -2164,7 +2246,7 @@ async def test_subagents_of_a_script_stay_on_its_call(monkeypatch, tmp_path, con
     """One ``code_interpreter`` call can start several sub-agents, which the
     stream reports under one id."""
     script_call = {**_TASK, "name": "code_interpreter"}
-    script = [[script_call, _START, _INNER, _task_result(), _END, DONE]]
+    script = [[script_call, _START, _INNER, _END, _task_result(), DONE]]
     editor = FakeEditor()
     agent, sid = await _session(
         monkeypatch,

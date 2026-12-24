@@ -22,7 +22,7 @@ from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import Any, TypeVar
 
 from langchain.agents.middleware.types import (
     AgentMiddleware,
@@ -33,6 +33,7 @@ from langgraph.config import get_config
 from langgraph.errors import GraphBubbleUp
 
 logger = logging.getLogger(__name__)
+_Result = TypeVar("_Result")
 
 INTERACTIVE_CAP_SECONDS = 10.0
 UNATTENDED_CAP_SECONDS = 120.0
@@ -530,20 +531,19 @@ class ModelRetryMiddleware(AgentMiddleware):
         _spend_run(run)
         return True
 
-    async def awrap_model_call(
-        self,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
-    ) -> ModelResponse:
+    async def arun_with_retry(
+        self, request: ModelRequest, operation: Callable[[], Awaitable[_Result]]
+    ) -> _Result:
+        """Run one async operation under this run's model retry policy."""
         run = self._run_marker()
         tier = self._effective_tier(run)
         if tier.wait_budget_seconds <= 0:
-            return self._check_response(await handler(request))
+            return await operation()
         deadline: float | None = None
         attempt = 1
         while True:
             try:
-                return self._check_response(await handler(request))
+                return await operation()
             except Exception as exc:
                 if deadline is None:
                     deadline = self._clock() + tier.wait_budget_seconds
@@ -557,20 +557,19 @@ class ModelRetryMiddleware(AgentMiddleware):
                     raise
                 attempt += 1
 
-    def wrap_model_call(
-        self,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], ModelResponse],
-    ) -> ModelResponse:
+    def run_with_retry(
+        self, request: ModelRequest, operation: Callable[[], _Result]
+    ) -> _Result:
+        """Run one sync operation under this run's model retry policy."""
         run = self._run_marker()
         tier = self._effective_tier(run)
         if tier.wait_budget_seconds <= 0:
-            return self._check_response(handler(request))
+            return operation()
         deadline: float | None = None
         attempt = 1
         while True:
             try:
-                return self._check_response(handler(request))
+                return operation()
             except Exception as exc:
                 if deadline is None:
                     deadline = self._clock() + tier.wait_budget_seconds
@@ -583,6 +582,25 @@ class ModelRetryMiddleware(AgentMiddleware):
                 if self._overran(event["reason"], tier, deadline, run):
                     raise
                 attempt += 1
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        async def call() -> ModelResponse:
+            return self._check_response(await handler(request))
+
+        return await self.arun_with_retry(request, call)
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], ModelResponse],
+    ) -> ModelResponse:
+        return self.run_with_retry(
+            request, lambda: self._check_response(handler(request))
+        )
 
 
 class ModelCallBoundaryMiddleware(AgentMiddleware):

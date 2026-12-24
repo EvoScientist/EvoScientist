@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +22,7 @@ from .types import (
 if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
 
+    from ..backends import ParkedCloseReason
     from ..middleware.events import SessionEvents
     from ..runtime import AsyncRuntime
 
@@ -212,6 +213,29 @@ class LocalGraphGateway:
         timeout: float,
     ) -> bool:
         return True
+
+    async def queue_close(
+        self,
+        target: GraphTarget,
+        thread_id: str,
+        *,
+        reason: ParkedCloseReason,
+        interrupt_ids: Collection[str] | None = None,
+    ) -> str | None:
+        from ..backends import close_parked_checkpoint
+
+        await close_parked_checkpoint(
+            self,
+            target,
+            thread_id,
+            reason=reason,
+            wait_seconds=0,
+            interrupt_ids=interrupt_ids,
+        )
+        return None
+
+    async def join_run(self, target: GraphTarget, thread_id: str, run_id: str) -> str:
+        raise NotImplementedError("The local backend queues no runs")
 
     async def cancel(self, target: GraphTarget, thread_id: str) -> None:
         from ..backends import close_parked_checkpoint

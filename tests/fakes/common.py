@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 from langgraph_sdk.client import LangGraphClient
 
+from EvoScientist.backends import REJECT_WAIT_NOTICE_GRACE_SECONDS
 from EvoScientist.channels.base import Channel
 from EvoScientist.channels.bus.events import InboundMessage, OutboundMessage
 from EvoScientist.commands.base import CommandUI
@@ -374,12 +375,24 @@ class FakeGraphGateway(GraphGateway):
         self.process_status_calls: list[str] = []
         self.checkpoint = checkpoint
         # What ``wait_until_idle`` answers, and its calls. ``busy_until_waited``:
-        # busy when looked at (``timeout=0``), idle at the end of any wait.
+        # still busy after the wait notice's grace, idle at the end of a
+        # longer wait.
         self.idle = True
         self.busy_until_waited = False
         self.idle_waits: list[tuple[str, float]] = []
         # The threads ``cancel`` was called for.
         self.cancelled: list[str] = []
+        # ``queue_close`` calls as (thread_id, reason, interrupt_ids), and the
+        # runs ``join_run`` waited for. A queued close closes the checkpoint
+        # at once, as the server does on an idle thread; with ``hold_close``
+        # it closes only when the event is set, at the end of its join.
+        # ``close_status`` is how the close run ends; a close whose recovery
+        # fails ends ``error``, as the server's close run does.
+        self.queued_closes: list[tuple[str, str, list[str] | None]] = []
+        self.joined_runs: list[str] = []
+        self.hold_close: asyncio.Event | None = None
+        self.close_status = "success"
+        self.failed_closes: set[str] = set()
         self.requests: list[RunRequest] = []
         self.clone_calls: list[
             tuple[str, dict[str, Any] | None, GraphTarget | None]
@@ -530,11 +543,59 @@ class FakeGraphGateway(GraphGateway):
     ) -> bool:
         self.idle_waits.append((thread_id, timeout))
         if self.busy_until_waited:
-            return timeout > 0
+            return timeout > REJECT_WAIT_NOTICE_GRACE_SECONDS
         return self.idle
 
     async def cancel(self, target: GraphTarget, thread_id: str) -> None:
         self.cancelled.append(thread_id)
+
+    async def queue_close(
+        self,
+        target: GraphTarget,
+        thread_id: str,
+        *,
+        reason: Any,
+        interrupt_ids: Any = None,
+    ) -> str | None:
+        ids = None if interrupt_ids is None else list(interrupt_ids)
+        self.queued_closes.append((thread_id, reason, ids))
+        run_id = f"close-{len(self.queued_closes)}"
+        if self.hold_close is None and self.close_status == "success":
+            if not await self._close_now(target, thread_id, reason, ids):
+                self.failed_closes.add(run_id)
+        return run_id
+
+    async def join_run(self, target: GraphTarget, thread_id: str, run_id: str) -> str:
+        self.joined_runs.append(run_id)
+        if self.hold_close is not None:
+            await self.hold_close.wait()
+            if self.close_status == "success":
+                _tid, reason, ids = self.queued_closes[int(run_id.split("-")[1]) - 1]
+                if not await self._close_now(target, thread_id, reason, ids):
+                    self.failed_closes.add(run_id)
+        return "error" if run_id in self.failed_closes else self.close_status
+
+    async def _close_now(
+        self, target: GraphTarget, thread_id: str, reason: Any, ids: Any
+    ) -> bool:
+        """What the server's close run does (``main_graph._close_pause``):
+        False when the close fails, which fails the server's run."""
+        from EvoScientist.stream.events import (
+            _GatewayCheckpointOps,
+            _recover_interrupted_graph_state,
+            _snapshot_interrupt_ids,
+        )
+
+        ops = _GatewayCheckpointOps(self, target, thread_id)
+        pending = _snapshot_interrupt_ids(await ops.aget_state({}))
+        if ids is not None and pending.isdisjoint(ids):
+            return True
+        return await _recover_interrupted_graph_state(
+            ops,
+            {"configurable": {"thread_id": thread_id}},
+            close_interrupts=True,
+            close_reason=reason,
+        )
 
     async def get_run_status(
         self,
@@ -639,6 +700,9 @@ class FakeLangGraphRunModule:
         self.starts: list[dict[str, Any]] = []
         self.responds: list[dict[str, Any]] = []
         self.runs: list[dict[str, Any]] = []
+        # Runs from before this fake, oldest first: listed and read like
+        # ``runs``, and not counted in the ids of new ones.
+        self.earlier_runs: list[dict[str, Any]] = []
         # Set to an error envelope to refuse the next ``input.respond``.
         self.respond_reply: dict[str, Any] | None = None
         # Set to an error envelope to refuse the next ``run.start``.
@@ -871,6 +935,8 @@ class FakeLangGraphThreadsClient:
         # its input one), and its calls.
         self.run_states: dict[tuple[str, str], dict[str, Any]] = {}
         self.input_states: dict[tuple[str, str], dict[str, Any]] = {}
+        # A subgraph's last state by checkpoint namespace (a sub-agent's).
+        self.subgraph_states: dict[tuple[str, str], dict[str, Any]] = {}
         self.history_gets: list[tuple[str, int, dict[str, Any] | None]] = []
         self.searches: list[dict[str, Any]] = []
         self.stream_calls: list[tuple[str, str]] = []
@@ -988,15 +1054,21 @@ class FakeLangGraphThreadsClient:
         *,
         limit: int = 10,
         metadata: dict[str, Any] | None = None,
+        checkpoint: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """The thread's state, or with a ``run_id`` filter that run's last
         checkpoint from ``run_states``, with ``source: "input"`` its input
-        checkpoint from ``input_states`` (none: an empty list)."""
+        checkpoint from ``input_states`` (none: an empty list). With a
+        ``checkpoint`` namespace, that subgraph's last state from
+        ``subgraph_states``."""
         from langgraph_sdk.errors import NotFoundError
 
         self.history_gets.append((thread_id, limit, metadata))
         if thread_id not in self.states:
             raise NotFoundError("not found", response=_not_found_response(), body=None)
+        if checkpoint is not None:
+            state = self.subgraph_states.get((thread_id, checkpoint["checkpoint_ns"]))
+            return [state][:limit] if state is not None else []
         run_id = (metadata or {}).get("run_id")
         if run_id is None:
             return [self.states[thread_id]][:limit]
@@ -1091,7 +1163,10 @@ class _FakeLangGraphRunsClient:
 
         self.gets.append((thread_id, run_id))
         stream = self.threads.streams.get(thread_id)
-        for run in stream.run.runs if stream is not None else []:
+        runs = (
+            [*stream.run.earlier_runs, *stream.run.runs] if stream is not None else []
+        )
+        for run in runs:
             if run["run_id"] == run_id:
                 return run
         raise NotFoundError("not found", response=_not_found_response(), body=None)
@@ -1109,7 +1184,11 @@ class _FakeLangGraphRunsClient:
         select: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         stream = self.threads.streams.get(thread_id)
-        runs = list(reversed(stream.run.runs)) if stream is not None else []
+        runs = (
+            list(reversed([*stream.run.earlier_runs, *stream.run.runs]))
+            if stream is not None
+            else []
+        )
         if status is not None:
             runs = [run for run in runs if run["status"] == status]
         if select is not None:

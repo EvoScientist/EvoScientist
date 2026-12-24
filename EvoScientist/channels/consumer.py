@@ -51,9 +51,13 @@ logger = logging.getLogger(__name__)
 # A message that finds the conversation's thread busy with an earlier run is
 # sent again once the run ends, for at most this long.
 BUSY_THREAD_RETRY_SECONDS = 600.0
-# A declined close on an idle thread ends within this; only a longer one
-# gets the busy notice.
-_CLOSE_SETTLE_SECONDS = 5.0
+# An answer sent while the step's other tasks still run is queued behind them
+# on the server: its run gets this long to start, instead of the idle timeout.
+RESUME_WAIT_SECONDS = 3600.0
+RESUME_WAIT_NOTICE = (
+    "The other tasks of this step are still running; your answer is applied "
+    "when they finish."
+)
 BUSY_THREAD_WAIT_NOTICE = (
     "An earlier task is still running in this conversation. "
     "Your message will be sent when it finishes."
@@ -86,13 +90,16 @@ class ConsumerMetrics:
 async def _timeout_aiter(
     agen: AsyncIterator[T],
     idle_timeout: float,
+    *,
+    first_timeout: float | None = None,
 ) -> AsyncIterator[T]:
     """Wrap an async iterator with a per-yield idle timeout.
 
     If ``__anext__()`` does not produce a value within *idle_timeout*
     seconds, :class:`asyncio.TimeoutError` is raised.  Continuous
     yielding resets the timer each time, so only a truly stalled
-    generator will trigger the timeout.
+    generator will trigger the timeout.  *first_timeout*, when given, is
+    the time allowed for the first value only.
 
     The timeout uses :func:`asyncio.timeout` rather than
     :func:`asyncio.wait_for`: before Python 3.12 ``wait_for`` runs the
@@ -100,13 +107,15 @@ async def _timeout_aiter(
     different task and context than the one that later closes it.
     """
     ait = agen.__aiter__()
+    timeout = idle_timeout if first_timeout is None else first_timeout
     try:
         while True:
             try:
-                async with asyncio.timeout(idle_timeout):
+                async with asyncio.timeout(timeout):
                     item = await ait.__anext__()
             except StopAsyncIteration:
                 return
+            timeout = idle_timeout
             yield item
     finally:
         if hasattr(ait, "aclose"):
@@ -353,9 +362,6 @@ class InboundConsumer:
         # the ask_user and HITL flows via ``channels.interaction``.
         self._reply_registry = PendingReplyRegistry()
         self._approval_policy = ApprovalPolicy()
-        # thread_id -> the close of a declined approval, still waiting for
-        # the other tasks of its step after the turn ended.
-        self._declined_closes: dict[str, asyncio.Task[None]] = {}
 
     async def _get_thread_id(self, sender_id: str) -> str:
         """Get or create a thread ID for the given sender.
@@ -449,16 +455,6 @@ class InboundConsumer:
                 f"{pending_count} were pending"
             )
         self._workers.clear()
-        # Declined closes get the same drain time as the workers; a pause one
-        # leaves open is closed by the thread's next message.
-        closes = list(self._declined_closes.values())
-        if closes:
-            _done, still_waiting = await asyncio.wait(
-                closes, timeout=self._drain_timeout
-            )
-            for task in still_waiting:
-                task.cancel()
-            await asyncio.gather(*still_waiting, return_exceptions=True)
 
     # ── workers ──
 
@@ -509,11 +505,7 @@ class InboundConsumer:
             # Under the lock: the turn before may have dropped the sender's
             # thread (a pause it could not close).
             thread_id = await self._get_thread_id(msg.sender_id)
-            refeed = None
-            if await self._wait_for_close(msg, thread_id):
-                refeed = await self._stream_with_hitl(
-                    msg, channel, thread_id, session_key
-                )
+            refeed = await self._stream_with_hitl(msg, channel, thread_id, session_key)
 
         # An unrecognized reply to a pending approval rejects the action and
         # then becomes a new agent turn. The lock was released above, so the
@@ -529,8 +521,6 @@ class InboundConsumer:
                     self._evict_chat_locks()
             async with self._chat_locks[session_key]:
                 thread_id = await self._get_thread_id(refeed.sender_id)
-                if not await self._wait_for_close(refeed, thread_id):
-                    break
                 refeed = await self._stream_with_hitl(
                     refeed, channel, thread_id, session_key
                 )
@@ -564,39 +554,42 @@ class InboundConsumer:
         thread_id: str,
         reason: ParkedCloseReason,
         *,
-        declined: bool = False,
         stopped: bool = False,
         pauses: Collection[Any] = (),
     ) -> None:
         """Close the pause this turn ends at; the turn ends the same if that fails.
 
-        A decline waits for the other tasks of the step in the background,
-        so the turn ends at once and gives up its chat lock and worker; the
-        thread's next turn waits for that close (``_wait_for_close``). It
-        closes only *pauses* (the turn's interrupt ids): the sender's other
-        chat shares the thread and may have moved it on meanwhile. A stop
-        does not wait: it cancels the other tasks.
+        A decline or an unanswered pause is closed by the server once the
+        other tasks of the step finish (``queue_pause_close``): the turn ends
+        at once, and the thread's next message waits while the thread is
+        busy. That close covers only *pauses* (the turn's interrupt ids): the
+        sender's other chat shares the thread and may have moved it on
+        meanwhile. A stop does not wait: it cancels the other tasks.
         """
         from ..backends import (
+            QUEUED_CLOSE_NOTICE,
+            QUEUED_CLOSE_REASONS,
             close_parked_checkpoint,
             close_stopped_pause,
             is_interrupt_id,
+            queue_pause_close,
         )
 
-        if declined:
+        if reason in QUEUED_CLOSE_REASONS and not stopped:
+
+            async def _notify() -> None:
+                await self._reply(msg, QUEUED_CLOSE_NOTICE)
+
             # A pseudo id (no LangGraph id) leaves nothing to match: no guard.
             ids = list(pauses)
-            interrupt_ids = ids if ids and all(map(is_interrupt_id, ids)) else None
-            task = asyncio.create_task(
-                self._close_declined(msg, thread_id, interrupt_ids)
+            await queue_pause_close(
+                self.graph_gateway,
+                self._target,
+                thread_id,
+                reason=reason,
+                interrupt_ids=ids if ids and all(map(is_interrupt_id, ids)) else None,
+                on_busy=_notify,
             )
-            self._declined_closes[thread_id] = task
-
-            def _forget(done: asyncio.Task[None]) -> None:
-                if self._declined_closes.get(thread_id) is done:
-                    del self._declined_closes[thread_id]
-
-            task.add_done_callback(_forget)
             return
         try:
             if stopped:
@@ -614,65 +607,6 @@ class InboundConsumer:
                 thread_id,
                 exc_info=True,
             )
-
-    async def _close_declined(
-        self,
-        msg: InboundMessage,
-        thread_id: str,
-        interrupt_ids: Collection[str] | None,
-    ) -> None:
-        """Wait for the other tasks of the step, then close the pause as rejected.
-
-        A ``/stop`` cannot reach this wait, so the chat's notice offers none.
-        """
-        from ..backends import (
-            REJECT_WAIT_GAVE_UP_NOTICE,
-            REJECT_WAIT_NOTICE_NO_STOP,
-            REJECT_WAIT_SECONDS,
-            close_parked_checkpoint,
-        )
-
-        async def _notify() -> None:
-            await self._reply(msg, REJECT_WAIT_NOTICE_NO_STOP)
-
-        try:
-            await close_parked_checkpoint(
-                self.graph_gateway,
-                self._target,
-                thread_id,
-                reason="rejected",
-                wait_seconds=REJECT_WAIT_SECONDS,
-                on_busy=_notify,
-                interrupt_ids=interrupt_ids,
-            )
-        except ThreadBusyError:
-            await self._reply(msg, REJECT_WAIT_GAVE_UP_NOTICE)
-        except Exception:
-            # The close has logged why.
-            logger.debug(
-                "Parked HITL checkpoint close failed on thread %s",
-                thread_id,
-                exc_info=True,
-            )
-
-    async def _wait_for_close(self, msg: InboundMessage, thread_id: str) -> bool:
-        """Let a declined close on *thread_id* finish before a new turn starts.
-
-        Otherwise the close could take the new run's pause for its own. Like a
-        busy thread, the wait is bounded; ``False`` when it gave up.
-        """
-        task = self._declined_closes.get(thread_id)
-        if task is None or task.done():
-            return True
-        done, _ = await asyncio.wait({task}, timeout=_CLOSE_SETTLE_SECONDS)
-        if done:
-            return True
-        await self._reply(msg, BUSY_THREAD_WAIT_NOTICE)
-        done, _ = await asyncio.wait({task}, timeout=BUSY_THREAD_RETRY_SECONDS)
-        if done:
-            return True
-        await self._reply(msg, BUSY_THREAD_GAVE_UP_NOTICE)
-        return False
 
     async def _stream_with_hitl(
         self,
@@ -716,6 +650,10 @@ class InboundConsumer:
 
             # Which calls carry this chat's grant: see ``_hitl_when``.
             approve_all_carry = self._approval_policy.is_session_granted(session_key)
+
+            # Longer than the idle timeout for an answer queued behind the
+            # step's other tasks.
+            first_event_timeout: float | None = None
 
             from ..EvoScientist import file_tool_routes
             from ..stream.display import (
@@ -785,6 +723,7 @@ class InboundConsumer:
                             )
                         ),
                         self._inference_timeout,
+                        first_timeout=first_event_timeout,
                     )
                 ) as events:
                     async for event in events:
@@ -877,7 +816,6 @@ class InboundConsumer:
                         msg,
                         thread_id,
                         ending,
-                        declined=ending == "rejected" and not stopped,
                         stopped=stopped,
                         pauses=pauses,
                     )
@@ -927,6 +865,7 @@ class InboundConsumer:
                 # waiter), then answer them all with one resume.
                 answers: dict[Any, Any] = {}
                 carry = True
+                person_answered = False
                 for interrupt_id, pause in pauses.items():
                     if answers and not (
                         is_interrupt_id(interrupt_id)
@@ -961,6 +900,9 @@ class InboundConsumer:
                             stopped = True
                             break
                         answers[interrupt_id] = answer
+                        person_answered = (
+                            person_answered or answer.get("status") == "answered"
+                        )
                         carry = carry and self._approval_policy.is_session_granted(
                             session_key
                         )
@@ -1015,6 +957,7 @@ class InboundConsumer:
                             stopped = True
                         break
                     answers[interrupt_id] = {"decisions": outcome.decisions}
+                    person_answered = person_answered or outcome.prompted
                     carry = carry and answer_keeps_grant(
                         outcome.session_granted, outcome.decisions
                     )
@@ -1026,13 +969,22 @@ class InboundConsumer:
                         msg,
                         thread_id,
                         ending,
-                        declined=ending == "rejected" and not stopped,
                         stopped=stopped,
                         pauses=pauses,
                     )
                     return refeed_msg
                 stream_input = build_combined_resume(answers)
                 approve_all_carry = carry and not resume_declines(stream_input)
+                # Sent at once also when the step's other tasks still run: the
+                # server queues it behind them, ahead of any later message, and
+                # it gets no event until its run starts.
+                first_event_timeout = None
+                if not await self.graph_gateway.wait_until_idle(
+                    self._target, thread_id, timeout=0
+                ):
+                    first_event_timeout = RESUME_WAIT_SECONDS
+                    if person_answered:
+                        await self._reply(msg, RESUME_WAIT_NOTICE)
                 # continue to next HITL round
 
             # Round budget exhausted. Close the parked checkpoint without

@@ -53,7 +53,7 @@ silently or splitting execution back across two live executors.
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection
 from contextlib import aclosing
 from typing import TYPE_CHECKING, Any
 
@@ -67,6 +67,7 @@ from .types import (
 )
 
 if TYPE_CHECKING:
+    from ..backends import ParkedCloseReason
     from ..middleware.events import SessionEvents
     from .types import GraphGateway
 
@@ -191,6 +192,33 @@ class CompositeGraphGateway:
     async def cancel(self, target: GraphTarget, thread_id: str) -> None:
         if _is_uuid(thread_id):
             await self._execute.cancel(target, thread_id)
+
+    async def queue_close(
+        self,
+        target: GraphTarget,
+        thread_id: str,
+        *,
+        reason: ParkedCloseReason,
+        interrupt_ids: Collection[str] | None = None,
+    ) -> str | None:
+        if _is_uuid(thread_id):
+            return await self._execute.queue_close(
+                target, thread_id, reason=reason, interrupt_ids=interrupt_ids
+            )
+        from ..backends import close_parked_checkpoint
+
+        await close_parked_checkpoint(
+            self,
+            target,
+            thread_id,
+            reason=reason,
+            wait_seconds=0,
+            interrupt_ids=interrupt_ids,
+        )
+        return None
+
+    async def join_run(self, target: GraphTarget, thread_id: str, run_id: str) -> str:
+        return await self._execute.join_run(target, thread_id, run_id)
 
     async def thread_exists(
         self,

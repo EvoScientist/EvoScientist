@@ -1892,6 +1892,8 @@ def run_textual_interactive(
             todo_w: TodoWidget | None = None
             tool_widgets: dict[str, ToolCallWidget] = {}
             subagent_widgets: dict[str, SubAgentWidget] = {}
+            # Sub-agents left running at a pause another agent raised, by ``task`` call.
+            detached_boxes: dict[str, SubAgentWidget] = {}
             panel_widgets: dict[str, PanelWidget] = {}
 
             @dataclass
@@ -2112,75 +2114,107 @@ def run_textual_interactive(
                 A stopped turn does not wait for a paused run that is still
                 busy: this turn's stop cancels its runs, while on quit the
                 next message that finds the thread idle closes it.
-                A decline waits for the other tasks of the step; a stop during
-                that wait (Ctrl+C) cancels them. A channel turn waits only the
-                short time: a chat's ``/stop`` does not end its wait, so the
-                chat is told without the stop hint; a ``/stop`` made during it
-                cancels them when the wait gives up.
+                A decline or an unanswered pause is closed by a run queued
+                behind the paused one, and the turn waits for it: the other
+                tasks of the step finish first, then the sub-agents left
+                running show their results. A stop during that wait (Ctrl+C)
+                cancels them. A channel turn leaves the close to the server
+                and ends at once; a chat ``/stop`` that lands before the
+                busy notice cancels them.
                 """
                 from ..backends import (
-                    REJECT_WAIT_GAVE_UP_NOTICE,
+                    QUEUED_CLOSE_NOTICE,
+                    QUEUED_CLOSE_REASONS,
                     REJECT_WAIT_NOTICE,
-                    REJECT_WAIT_NOTICE_NO_STOP,
-                    REJECT_WAIT_SECONDS,
                     close_parked_checkpoint,
+                    queue_pause_close,
                     stop_thread_runs,
                 )
+                from ..stream.replay import late_results
 
                 _tid = thread_id_override or self._conversation_tid
                 _target = GraphTarget(local_graph=agent, **self._dirs.metadata())
-                declined = reason == "rejected" and not stopped
+                queued = reason in QUEUED_CLOSE_REASONS and not stopped
                 _channel_turn = (
                     channel_hitl_fn is not None or channel_ask_user_fn is not None
                 )
 
-                def _tell_wait(notice: str, chat_notice: str) -> None:
-                    self._append_system(notice, style="yellow")
-                    if _channel_turn:
-                        _ch_mod.publish_to_channel_origin(_tid, chat_notice)
+                async def _stop_runs() -> None:
+                    # This also cancels the sub-agents left running at the pause.
+                    for sa_w in detached_boxes.values():
+                        sa_w.finalize()
+                    detached_boxes.clear()
+                    await stop_thread_runs(graph_gateway, _target, _tid)
 
                 async def _show_wait_notice() -> None:
-                    _tell_wait(REJECT_WAIT_NOTICE, REJECT_WAIT_NOTICE_NO_STOP)
+                    self._append_system(REJECT_WAIT_NOTICE, style="yellow")
 
+                async def _tell_chat() -> None:
+                    if is_stream_cancel_requested(cancel_scope):
+                        await _stop_runs()
+                        return
+                    self._append_system(QUEUED_CLOSE_NOTICE, style="yellow")
+                    _ch_mod.publish_to_channel_origin(_tid, QUEUED_CLOSE_NOTICE)
+
+                # A pseudo id (no LangGraph id) leaves nothing to match: no guard.
+                _ids = list(_pause_ids)
+                _guard = _ids if _ids and all(map(is_interrupt_id, _ids)) else None
+                # Once the close has run, a cancel stops only the results
+                # read: the thread may already run another client's turn.
+                _closed = False
                 try:
+                    if queued and _channel_turn:
+                        await queue_pause_close(
+                            graph_gateway,
+                            _target,
+                            _tid,
+                            reason=reason,
+                            interrupt_ids=_guard,
+                            on_busy=_tell_chat,
+                        )
+                        return
                     await close_parked_checkpoint(
                         graph_gateway,
                         _target,
                         _tid,
                         reason=reason,
-                        # A channel turn holds the app, and its chat's /stop
-                        # acts only when the wait ends: it keeps the short one.
-                        wait_seconds=(
-                            0
-                            if stopped
-                            else REJECT_WAIT_SECONDS
-                            if declined and not _channel_turn
-                            else None
-                        ),
-                        on_busy=_show_wait_notice if declined else None,
+                        wait_seconds=0 if stopped else None,
+                        on_busy=_show_wait_notice if queued else None,
+                        interrupt_ids=_guard if queued else None,
+                        queued=queued,
                     )
+                    _closed = True
+                    if queued and detached_boxes:
+                        for event in await late_results(
+                            graph_gateway, _target, _tid, set(detached_boxes)
+                        ):
+                            if event["type"] != "tool_result":
+                                continue
+                            sa_w = detached_boxes.pop(event["id"], None)
+                            if sa_w is not None:
+                                sa_w.finish_detached(event.get("success", True))
                 except asyncio.CancelledError:
                     # Only this turn's stop (Ctrl+C sets the scope of the turn
                     # it cancels) cancels the other tasks; on quit the pause is
                     # left for the next message.
-                    if declined and is_stream_cancel_requested(cancel_scope):
-                        await stop_thread_runs(graph_gateway, _target, _tid)
+                    if (
+                        queued
+                        and not _closed
+                        and is_stream_cancel_requested(cancel_scope)
+                    ):
+                        await _stop_runs()
                     raise
                 except Exception as exc:
-                    busy = isinstance(exc, ThreadBusyError)
                     # Read at the failure, not from *stopped*: quit sets no
                     # stop, and a chat's /stop may land after the close began.
                     if (
-                        busy
+                        isinstance(exc, ThreadBusyError)
                         and reason in ("rejected", "stopped")
                         and is_stream_cancel_requested(cancel_scope)
                     ):
-                        await stop_thread_runs(graph_gateway, _target, _tid)
-                    elif declined and busy:
-                        _tell_wait(
-                            REJECT_WAIT_GAVE_UP_NOTICE, REJECT_WAIT_GAVE_UP_NOTICE
-                        )
-                    # The close has logged why; the turn ends either way.
+                        await _stop_runs()
+                    # The close logged why (a close run on the server logs it there);
+                    # the turn ends either way.
                     _channel_logger.debug(
                         "Parked HITL checkpoint close failed on thread %s",
                         _tid,
@@ -2198,6 +2232,9 @@ def run_textual_interactive(
             _turn_cancelled = False
             # Sub-agents at a pause in this round of the stream.
             _paused_boxes: set[str] = set()
+            # The interrupt ids of this round's pauses: a queued close leaves
+            # a thread another client moved on (``queue_close``).
+            _pause_ids: list[Any] = []
 
             _hitl_round = 0
             _human_rounds = 0
@@ -2286,6 +2323,7 @@ def run_textual_interactive(
                 _answers_carry = True
                 # A resumed stream says again which sub-agents are at a pause.
                 _paused_boxes.clear()
+                _pause_ids.clear()
                 # Reset per-round widgets so resumed streams get fresh ones
                 if _hitl_round > 0:
                     thinking_w = None
@@ -2530,6 +2568,9 @@ def run_textual_interactive(
                             result_content = event.get("content", "")
                             result_success = event.get("success", True)
                             matched_tid = event["id"]
+                            detached_w = detached_boxes.pop(matched_tid, None)
+                            if detached_w is not None:
+                                detached_w.finish_detached(result_success)
                             tw = tool_widgets.get(matched_tid)
                             if tw is not None and tw._status == "running":
                                 if result_success:
@@ -2614,7 +2655,11 @@ def run_textual_interactive(
                             # ended; the end of the round settles its box.
                             if event.get("paused"):
                                 _paused_boxes.add(instance_id)
-                            if sa_w is not None and not event.get("paused"):
+                            elif event.get("detached"):
+                                if sa_w is not None:
+                                    sa_w.detach()
+                                    detached_boxes[event["tool_call_id"]] = sa_w
+                            elif sa_w is not None:
                                 # After a decline an end with open calls is
                                 # a pause the stream could not mark as one.
                                 sa_w.finalize(rejected=_hitl_declined is not None)
@@ -2785,6 +2830,7 @@ def run_textual_interactive(
                                 )
 
                         elif event_type == "ask_user":
+                            _pause_ids.append(event.get("interrupt_id"))
                             if (
                                 _hitl_declined is not None
                                 or _hitl_budget_exhausted
@@ -2850,6 +2896,7 @@ def run_textual_interactive(
                                 )
 
                         elif event_type == "interrupt":
+                            _pause_ids.append(event.get("interrupt_id"))
                             action_reqs = event.get("action_requests", [])
                             # The sub-agent that asks is at a pause; its paused
                             # end usually comes after the approval.

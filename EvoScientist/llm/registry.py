@@ -141,6 +141,7 @@ _MODEL_ENTRIES: list[tuple[str, str, str]] = [
     ("mistral-large-2512", "mistral-large-2512", "opper"),
     # Google GenAI
     ("gemini-4-hydrogen", "gemini-4-hydrogen", "google-genai"),
+    ("gemini-helium", "gemini-helium", "google-genai"),
     ("gemini-4-carbon", "gemini-4-carbon", "google-genai"),
     ("gemini-3.8-flash", "gemini-3.8-flash", "google-genai"),
     ("gemini-3.7-flash", "gemini-3.7-flash", "google-genai"),
@@ -188,6 +189,7 @@ _MODEL_ENTRIES: list[tuple[str, str, str]] = [
     ("gpt-6.1-sol", "openai/gpt-6.1-sol", "openrouter"),
     ("gpt-6-astra", "openai/gpt-6-astra", "openrouter"),
     ("gpt-6-luna", "openai/gpt-6-luna", "openrouter"),
+    ("gemini-helium", "google/gemini-helium", "openrouter"),
     ("gemini-4-neon", "google/gemini-4-neon", "openrouter"),
     ("gemini-4-hydrogen", "google/gemini-4-hydrogen", "openrouter"),
     ("gemini-4-carbon", "google/gemini-4-carbon", "openrouter"),
@@ -214,8 +216,10 @@ _MODEL_ENTRIES: list[tuple[str, str, str]] = [
     ("qwen3.8-max", "qwen/qwen3.8-max-0902", "openrouter"),
     ("qwen3.8-flash", "qwen/qwen3.8-flash", "openrouter"),
     ("qwen3.7-max", "qwen/qwen3.7-max", "openrouter"),
+    ("deepseek-v4.1-flash-1214", "deepseek/deepseek-v4.1-flash-1214", "openrouter"),
     ("deepseek-v4-pro-0813", "deepseek/deepseek-v4-pro-0813", "openrouter"),
     ("deepseek-flash", "~deepseek/deepseek-flash-latest", "openrouter"),
+    ("mistral-5-flash", "mistralai/mistral-5-flash", "openrouter"),
     ("muse-wonder", "meta/muse-wonder", "openrouter"),
     ("muse-spark-open", "meta/muse-spark-open", "openrouter"),
     # Volcengine Coding Plan (火山引擎代码计划 — coding-only endpoint)
