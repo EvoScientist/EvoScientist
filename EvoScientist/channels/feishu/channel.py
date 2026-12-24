@@ -323,7 +323,21 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         else:
             await self._start_webhook_mode()
 
+    def _can_verify_events(self) -> bool:
+        return bool(self.config.encrypt_key or self.config.verification_token)
+
     async def _start_webhook_mode(self) -> None:
+        if not self._can_verify_events():
+            raise ChannelError(
+                "Feishu webhook mode needs an Encrypt Key or a Verification Token, "
+                "or anyone who finds the webhook URL could send the agent messages. "
+                "Copy one from the app's Encryption Strategy page (under Events & "
+                "Callbacks), then run `EvoSci config set feishu_encrypt_key <key>` or "
+                "`EvoSci config set feishu_verification_token <token>`. Or switch to "
+                "the long connection, which needs neither: "
+                "`EvoSci config set feishu_subscription_mode websocket`."
+            )
+
         try:
             import httpx  # noqa: F401
             from aiohttp import web  # noqa: F401
@@ -842,6 +856,13 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
     async def _handle_event(self, request) -> web.Response:
         """Handle POST /webhook/event from Feishu."""
         from aiohttp import web
+
+        # On a shared webhook server the route stays up when start() refuses.
+        if not self._can_verify_events():
+            logger.warning(
+                "Feishu event rejected: no Encrypt Key or Verification Token is set"
+            )
+            return web.Response(status=403)
 
         try:
             body = await request.json()

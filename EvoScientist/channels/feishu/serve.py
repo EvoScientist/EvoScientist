@@ -6,15 +6,17 @@ Usage:
     python -m EvoScientist.channels.feishu.serve --app-id ID --app-secret SECRET [OPTIONS]
 
 Examples:
-    # Basic setup
-    python -m EvoScientist.channels.feishu.serve --app-id ID --app-secret SECRET
+    # Long connection (no public URL)
+    python -m EvoScientist.channels.feishu.serve --app-id ID --app-secret SECRET \\
+        --mode websocket
 
-    # With verification token and custom port
+    # Webhook (needs --verification-token or --encrypt-key), custom port
     python -m EvoScientist.channels.feishu.serve --app-id ID --app-secret SECRET \\
         --verification-token TOKEN --webhook-port 9000
 
     # With agent and thinking
-    python -m EvoScientist.channels.feishu.serve --app-id ID --app-secret SECRET --agent --thinking
+    python -m EvoScientist.channels.feishu.serve --app-id ID --app-secret SECRET \\
+        --mode websocket --agent --thinking
 """
 
 import argparse

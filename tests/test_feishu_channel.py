@@ -32,6 +32,21 @@ class TestFeishuChannel:
         with pytest.raises(ChannelError, match="app_secret"):
             await channel.start()
 
+    async def test_start_refuses_webhook_without_verification(self):
+        channel = FeishuChannel(FeishuConfig(app_id="id", app_secret="secret"))
+        with pytest.raises(ChannelError, match="config set feishu_encrypt_key"):
+            await channel.start()
+
+    @pytest.mark.parametrize("key", ["encrypt_key", "verification_token"])
+    async def test_start_accepts_webhook_with_either_key(self, key):
+        channel = FeishuChannel(
+            FeishuConfig(app_id="id", app_secret="secret", **{key: "k"})
+        )
+        channel._start_webhook_server = AsyncMock()  # type: ignore[method-assign]
+        channel._refresh_token = AsyncMock()  # type: ignore[method-assign]
+        await channel.start()
+        assert channel._running is True
+
     async def test_stop_when_not_running(self):
         config = FeishuConfig(app_id="test-id", app_secret="test-secret")
         channel = FeishuChannel(config)
@@ -642,8 +657,12 @@ class TestFeishuWebhookSignatureBypass:
         channel._on_message = AsyncMock()  # type: ignore[assignment]
         return channel
 
-    def _make_channel_without_encrypt_key(self) -> FeishuChannel:
-        config = FeishuConfig(app_id="id", app_secret="secret")
+    def _make_channel_without_encrypt_key(
+        self, verification_token: str = ""
+    ) -> FeishuChannel:
+        config = FeishuConfig(
+            app_id="id", app_secret="secret", verification_token=verification_token
+        )
         channel = FeishuChannel(config)
         channel._running = True
         channel._http_client = MagicMock()
@@ -680,9 +699,21 @@ class TestFeishuWebhookSignatureBypass:
         assert resp.status == 200
         channel._on_message.assert_called_once()
 
-    async def test_plaintext_accepted_when_encrypt_key_not_configured(self):
-        """No-regression: plaintext mode keeps working when no encrypt_key."""
-        channel = self._make_channel_without_encrypt_key()
-        resp = await channel._handle_event(_FakeFeishuRequest(self.FORGED_V2_EVENT))
-        assert resp.status == 200
-        channel._on_message.assert_called_once()
+    @pytest.mark.parametrize(
+        ("configured", "sent", "status"),
+        [("tok", "tok", 200), ("tok", "other", 403), ("", "", 403)],
+        ids=["matching token", "wrong token", "nothing to check against"],
+    )
+    async def test_plaintext_needs_a_matching_verification_token(
+        self, configured, sent, status
+    ):
+        """A shared webhook server serves the route even if start() refused
+        the config, so the handler refuses too."""
+        channel = self._make_channel_without_encrypt_key(configured)
+        event = {
+            **self.FORGED_V2_EVENT,
+            "header": {**self.FORGED_V2_EVENT["header"], "token": sent},
+        }
+        resp = await channel._handle_event(_FakeFeishuRequest(event))
+        assert resp.status == status
+        assert channel._on_message.await_count == (status == 200)

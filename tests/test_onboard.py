@@ -1698,6 +1698,51 @@ class TestStepChannels:
         assert result["channel_enabled"] == "telegram"
         assert result["telegram_bot_token"] == "test-token"
 
+    @pytest.mark.parametrize(
+        ("channel", "choice", "passwords", "saved"),
+        [
+            (
+                "wechat",
+                "wecom",
+                ["secret", "", "tok", "", "key"],
+                {"wechat_wecom_token": "tok", "wechat_wecom_encoding_aes_key": "key"},
+            ),
+            (
+                "wechat",
+                "wechatmp",
+                ["secret", "", "tok", "", "key"],
+                {"wechat_mp_token": "tok", "wechat_mp_encoding_aes_key": "key"},
+            ),
+            (
+                "feishu",
+                "webhook",
+                ["secret", "", "", "", "key"],
+                {"feishu_verification_token": "", "feishu_encrypt_key": "key"},
+            ),
+        ],
+    )
+    def test_webhook_channel_asks_again_for_missing_keys(
+        self, channel, choice, passwords, saved
+    ):
+        """These channels refuse to start without the keys, so blanks are not
+        accepted."""
+        from EvoScientist.config.onboard.channels import _step_channels
+
+        with (
+            patch("EvoScientist.config.onboard.channels.questionary") as mock_q,
+            patch("EvoScientist.config.onboard.channels._probe_channel"),
+        ):
+            mock_q.checkbox.return_value.ask.return_value = [channel]
+            # Feishu first asks how to sign in; WeChat only for the backend.
+            mock_q.select.return_value.ask.side_effect = (
+                ["manual", choice] if channel == "feishu" else [choice]
+            ) + [True]  # then whether to forward the model's thinking
+            mock_q.password.return_value.ask.side_effect = passwords
+            mock_q.text.return_value.ask.return_value = "id"
+            result = _step_channels(EvoScientistConfig())
+
+        assert saved.items() <= result.items()
+
     def test_discord_channel_selected(self):
         """Test channels step handles Discord selection."""
         from EvoScientist.config.onboard.channels import _step_channels

@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import time
 import xml.etree.ElementTree as ET
+from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -48,6 +49,37 @@ class TestWeChatChannelInit:
         config = WeChatMPConfig(app_id="", app_secret="s")
         channel = WeChatChannel(config, backend="wechatmp")
         with pytest.raises(ChannelError, match="app_id"):
+            await channel.start()
+
+    @pytest.mark.parametrize(
+        ("backend", "config", "setting"),
+        [
+            (
+                "wecom",
+                WeComConfig(corp_id="c", agent_id="1", secret="s"),
+                "wechat_wecom_token",
+            ),
+            (
+                "wechatmp",
+                WeChatMPConfig(app_id="a", app_secret="s"),
+                "wechat_mp_token",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("keys", [{}, {"token": "t"}, {"encoding_aes_key": "k"}])
+    async def test_start_refuses_unverifiable_messages(
+        self, backend, config, setting, keys
+    ):
+        channel = WeChatChannel(replace(config, **keys), backend=backend)
+        with pytest.raises(ChannelError, match=f"config set {setting}"):
+            await channel.start()
+
+    async def test_start_refuses_a_mistyped_aes_key(self):
+        config = WeComConfig(
+            corp_id="c", agent_id="1", secret="s", token="t", encoding_aes_key="a" * 42
+        )
+        channel = WeChatChannel(config, backend="wecom")
+        with pytest.raises(ChannelError, match="must be 43 characters long, not 42"):
             await channel.start()
 
     async def test_stop_when_not_running(self):
@@ -453,13 +485,6 @@ class TestWebhookSignatureBypass:
         channel._safe_process_message = AsyncMock()  # type: ignore[assignment]
         return channel
 
-    def _make_channel_without_crypto(self) -> WeChatChannel:
-        config = WeComConfig(corp_id="corp", agent_id="1", secret="s")
-        channel = WeChatChannel(config, backend="wecom")
-        # _crypto stays None (plaintext mode)
-        channel._safe_process_message = AsyncMock()  # type: ignore[assignment]
-        return channel
-
     async def test_plaintext_rejected_when_crypto_configured(self):
         """An unsigned POST on an encryption-configured channel must 403."""
         channel = self._make_channel_with_crypto()
@@ -495,38 +520,47 @@ class TestWebhookSignatureBypass:
         assert resp.status == 403
         channel._safe_process_message.assert_not_called()
 
-    async def test_valid_signature_decrypts_and_processes(self):
-        """Encrypted body with valid signature → 200, agent reached."""
-        channel = self._make_channel_with_crypto()
-        channel._crypto.verify_signature.return_value = True
-        channel._crypto.decrypt.return_value = (
-            "<xml><MsgType><![CDATA[text]]></MsgType>"
-            "<Content><![CDATA[legit]]></Content>"
-            "<FromUserName><![CDATA[user1]]></FromUserName></xml>",
-            "user1",
+    async def test_started_channel_processes_a_signed_message(self):
+        pytest.importorskip("Crypto")
+        config = WeComConfig(
+            corp_id="corp",
+            agent_id="1",
+            secret="s",
+            token="t",
+            encoding_aes_key="a" * 43,
         )
-        body = "<xml><Encrypt><![CDATA[ok]]></Encrypt></xml>"
+        channel = WeChatChannel(config, backend="wecom")
+        channel._shared_webhook_server = True  # no server of its own
+        channel._refresh_token = AsyncMock()  # type: ignore[method-assign]
+        channel._safe_process_message = AsyncMock()  # type: ignore[assignment]
+        await channel.start()
+        encrypt = WeChatCrypto("t", "a" * 43, "corp").encrypt(self.PLAINTEXT_FORGED_XML)
+        signature = hashlib.sha1("".join(sorted(["t", "1", "n", encrypt])).encode())
         resp = await channel._handle_message(
             _FakeWeChatRequest(
-                body,
+                f"<xml><Encrypt><![CDATA[{encrypt}]]></Encrypt></xml>",
                 query={
-                    "msg_signature": "right",
+                    "msg_signature": signature.hexdigest(),
                     "timestamp": "1",
                     "nonce": "n",
                 },
             )
         )
+        await channel._cleanup()
         assert resp.status == 200
         channel._safe_process_message.assert_called_once()
 
-    async def test_plaintext_accepted_when_crypto_not_configured(self):
-        """No-regression: plaintext mode (no crypto) keeps working."""
-        channel = self._make_channel_without_crypto()
+    async def test_message_rejected_before_the_channel_starts(self):
+        """A shared webhook server serves the route even if start() never ran
+        or refused the config."""
+        config = WeComConfig(corp_id="corp", agent_id="1", secret="s")
+        channel = WeChatChannel(config, backend="wecom")
+        channel._safe_process_message = AsyncMock()  # type: ignore[assignment]
         resp = await channel._handle_message(
             _FakeWeChatRequest(self.PLAINTEXT_FORGED_XML)
         )
-        assert resp.status == 200
-        channel._safe_process_message.assert_called_once()
+        assert resp.status == 403
+        channel._safe_process_message.assert_not_called()
 
 
 # ── Registration test ─────────────────────────────────────────────

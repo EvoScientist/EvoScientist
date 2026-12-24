@@ -512,22 +512,27 @@ def _step_channels(
                 raise KeyboardInterrupt()
             updates["wechat_backend"] = wechat_backend
 
-            # Both WeCom and WeChat MP need the same non-empty-required
-            # treatment as the generic required_fields loop below — newly
-            # enabling either with blank credentials would leave the channel
-            # half-configured and only fail at first message.
-            wechat_newly_enabled = "wechat" not in _currently_enabled
+            # Neither backend starts with one of these blank, so each is asked
+            # until it has a value.
             wechat_fields_for_backend: list[tuple[str, str, bool]] = []
             if wechat_backend == "wecom":
                 wechat_fields_for_backend = [
                     ("wechat_wecom_corp_id", "WeCom Corp ID", False),
                     ("wechat_wecom_agent_id", "WeCom Agent ID", False),
                     ("wechat_wecom_secret", "WeCom Secret", True),
+                    ("wechat_wecom_token", "WeCom Token", True),
+                    ("wechat_wecom_encoding_aes_key", "WeCom EncodingAESKey", True),
                 ]
             elif wechat_backend == "wechatmp":
                 wechat_fields_for_backend = [
                     ("wechat_mp_app_id", "Official Account App ID", False),
                     ("wechat_mp_app_secret", "Official Account App Secret", True),
+                    ("wechat_mp_token", "Official Account Token", True),
+                    (
+                        "wechat_mp_encoding_aes_key",
+                        "Official Account EncodingAESKey",
+                        True,
+                    ),
                 ]
 
             if wechat_backend in ("wecom", "wechatmp"):
@@ -555,7 +560,7 @@ def _step_channels(
                         value = value.strip()
                         if not value and current:
                             break  # keep existing
-                        if not value and wechat_newly_enabled:
+                        if not value:
                             console.print(
                                 f"  [yellow]{prompt_label} is required to "
                                 "enable WeChat. Press Ctrl+C to cancel.[/yellow]"
@@ -745,30 +750,37 @@ def _step_channels(
                                 '"lark-oapi>=1.4.0"'
                             )
             else:
-                # Webhook mode: prompt optional verification/encryption fields.
-                # Both are credentials — use password() so they don't echo.
+                # Webhook mode refuses to start without one of these. Both are
+                # credentials, so use password(): they must not echo.
                 console.print(
-                    "  [dim]The following fields are optional"
-                    " (press Enter to skip):[/dim]"
+                    "  [dim]Webhook mode needs one of these to check that messages"
+                    " come from Feishu (press Enter to skip the other):[/dim]"
                 )
-                for field_name, prompt_label in [
-                    ("feishu_verification_token", "Verification Token (optional)"),
-                    ("feishu_encrypt_key", "Encrypt Key (optional)"),
-                ]:
-                    current = getattr(config, field_name, "")
-                    masked_hint = f" (current: ***{current[-4:]})" if current else ""
-                    value = questionary.password(
-                        f"{prompt_label}{masked_hint}:",
-                        style=WIZARD_STYLE,
-                        qmark=f"  {QMARK}",
-                    ).ask()
-                    if value is None:
-                        raise KeyboardInterrupt()
-                    value = value.strip()
-                    if not value and current:
-                        # Keep existing value when user just presses Enter.
-                        continue
-                    updates[field_name] = value
+                verification_fields = [
+                    ("feishu_verification_token", "Verification Token"),
+                    ("feishu_encrypt_key", "Encrypt Key"),
+                ]
+                while True:
+                    for field_name, prompt_label in verification_fields:
+                        current = getattr(config, field_name, "")
+                        masked_hint = (
+                            f" (current: ***{current[-4:]})" if current else ""
+                        )
+                        value = questionary.password(
+                            f"{prompt_label}{masked_hint}:",
+                            style=WIZARD_STYLE,
+                            qmark=f"  {QMARK}",
+                        ).ask()
+                        if value is None:
+                            raise KeyboardInterrupt()
+                        # Enter keeps an existing value.
+                        updates[field_name] = value.strip() or current
+                    if any(updates[name] for name, _ in verification_fields):
+                        break
+                    console.print(
+                        "  [yellow]A Verification Token or an Encrypt Key is"
+                        " required for webhook mode. Press Ctrl+C to cancel.[/yellow]"
+                    )
 
         # Allowed senders (common for all channels)
         senders_field = f"{ch_name}_allowed_senders"
