@@ -36,6 +36,7 @@ class SignalChannel(Channel):
         *Channel._non_retryable_patterns,
         "unregistered",
         "auth",
+        "channel stopped",
     )
 
     def __init__(self, config: SignalConfig):
@@ -77,10 +78,12 @@ class SignalChannel(Channel):
         if self._listen_task:
             self._listen_task.cancel()
             self._listen_task = None
-        # Cancel any pending RPC futures
+        # End any pending RPC futures with an error rather than cancelling them:
+        # a CancelledError would pass through send() and stop the outbound
+        # dispatcher, which serves every channel.
         for fut in self._pending_rpcs.values():
             if not fut.done():
-                fut.cancel()
+                fut.set_exception(ChannelError("Signal channel stopped"))
         self._pending_rpcs.clear()
         if self._writer:
             self._writer.close()
