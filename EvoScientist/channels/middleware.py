@@ -77,7 +77,7 @@ class DedupCache:
         ttl_seconds: float = _DEDUP_TTL,
         clock: Callable[[], float] | None = None,
     ) -> None:
-        self._seen: OrderedDict[str, float] = OrderedDict()
+        self._seen: OrderedDict[str | tuple[str, str], float] = OrderedDict()
         self._max = max_size
         self._trim = trim_to
         self._ttl = ttl_seconds
@@ -85,7 +85,7 @@ class DedupCache:
 
     # ── public API ──────────────────────────────────────────────────
 
-    def is_duplicate(self, msg_id: str) -> bool:
+    def is_duplicate(self, msg_id: str | tuple[str, str]) -> bool:
         """Return ``True`` if *msg_id* has been seen before.
 
         First-time IDs are recorded and ``False`` is returned.
@@ -371,9 +371,7 @@ class DedupMiddleware(InboundMiddleware):
         raw: RawIncoming,
         context: dict[str, Any],
     ) -> RawIncoming | None:
-        if raw.message_id and self._cache.is_duplicate(
-            f"{raw.chat_id}:{raw.message_id}"
-        ):
+        if raw.message_id and self._cache.is_duplicate((raw.chat_id, raw.message_id)):
             _trace_context_event(
                 context,
                 "middleware_dedup_drop",

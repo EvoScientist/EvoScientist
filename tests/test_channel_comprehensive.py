@@ -680,6 +680,21 @@ class TestInboundPipeline:
             )
         assert ch._queue.qsize() == 2
 
+    async def test_pipeline_dedup_keeps_chat_and_message_id_apart(self):
+        """IDs with a colon can't be confused with another chat's."""
+
+        ch = StubChannel()
+        for chat_id, message_id in (("a", "b:c"), ("a:b", "c")):
+            await ch._enqueue_raw(
+                RawIncoming(
+                    sender_id="u1",
+                    chat_id=chat_id,
+                    text="hello",
+                    message_id=message_id,
+                )
+            )
+        assert ch._queue.qsize() == 2
+
     async def test_pipeline_dedup_lets_messages_without_an_id_through(self):
         ch = StubChannel()
         raw = RawIncoming(sender_id="u1", chat_id="c1", text="hello")
