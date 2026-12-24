@@ -406,15 +406,25 @@ class EmailChannel(Channel, PollingMixin):
         metadata: dict | None = None,
     ) -> bool:
         """Send a file as an email attachment via SMTP."""
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(
-            None,
-            self._smtp_send_attachment,
-            recipient,
-            file_path,
-            caption,
-            metadata or {},
-        )
+        from ...stream.display import MediaSnapshot
+
+        def send() -> None:
+            # Cancelling an await does not stop a running SMTP worker. Claim
+            # the copy here, or skip it if the caller already released it.
+            cleanup = None
+            if isinstance(file_path, MediaSnapshot):
+                cleanup = file_path.take_cleanup()
+                if cleanup is None:
+                    return
+            try:
+                self._smtp_send_attachment(
+                    recipient, file_path, caption, metadata or {}
+                )
+            finally:
+                if cleanup is not None:
+                    cleanup()
+
+        await asyncio.get_running_loop().run_in_executor(None, send)
         return True
 
     def _smtp_send_attachment(

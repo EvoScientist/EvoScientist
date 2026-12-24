@@ -738,6 +738,10 @@ class ChannelManager:
                 break
             channel = self._channels.get(msg.channel)
             if not channel:
+                from ..stream.display import release_media_snapshot
+
+                for path in msg.media:
+                    release_media_snapshot(path)
                 continue
             delivery_failed = False
             if msg.content:
@@ -940,6 +944,10 @@ class ChannelManager:
 
             if not channel:
                 logger.warning(f"Unknown channel: {msg.channel}")
+                from ..stream.display import release_media_snapshot
+
+                for path in msg.media:
+                    release_media_snapshot(path)
                 continue
 
             try:

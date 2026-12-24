@@ -3586,11 +3586,18 @@ def run_textual_interactive(
                 )
 
                 # Build channel callbacks (fire-and-forget to avoid blocking UI)
-                def _send_to_channel(coro, label: str) -> None:
+                def _send_to_channel(coro, label: str, on_discard=None) -> None:
                     loop = _ch_mod._bus_loop
-                    if not loop:
+                    try:
+                        if loop is None:
+                            raise RuntimeError("Channel loop is unavailable")
+                        future = asyncio.run_coroutine_threadsafe(coro, loop)
+                    except RuntimeError as exc:
+                        coro.close()
+                        if on_discard is not None:
+                            on_discard()
+                        _channel_logger.debug("%s send failed: %s", label, exc)
                         return
-                    future = asyncio.run_coroutine_threadsafe(coro, loop)
                     future.add_done_callback(
                         lambda f: (
                             _channel_logger.debug(
@@ -3641,6 +3648,7 @@ def run_textual_interactive(
                             metadata=msg.metadata,
                         ),
                         "Media",
+                        on_discard=lambda: release_media_snapshot(file_path),
                     )
 
                 def _channel_hitl_prompt(action_requests: list, **kwargs):

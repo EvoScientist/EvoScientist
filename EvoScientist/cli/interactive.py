@@ -1126,7 +1126,7 @@ def cmd_interactive(
                             release_media_snapshot(file_path)
                             return
 
-                        _send_to_channel(
+                        pending_channel_sends.submit(
                             channel_ref.send_media(
                                 recipient=msg.chat_id,
                                 file_path=file_path,
@@ -1134,6 +1134,7 @@ def cmd_interactive(
                             ),
                             "Media",
                             timeout=30,
+                            on_discard=lambda: release_media_snapshot(file_path),
                         )
 
                     def _channel_hitl_outcome(

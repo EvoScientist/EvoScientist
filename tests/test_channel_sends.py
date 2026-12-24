@@ -73,3 +73,42 @@ async def test_async_settlement_waits_for_every_scheduled_send() -> None:
     await asyncio.wait_for(settle, timeout=1)
 
     assert events == ["first-started", "first-finished", "second-finished"]
+
+
+@pytest.mark.parametrize("mode", ["missing", "closed", "waiting", "started"])
+async def test_on_discard_only_for_unstarted_sends(mode):
+    from unittest.mock import Mock
+
+    loop = None if mode == "missing" else asyncio.get_running_loop()
+    if mode == "closed":
+        loop = asyncio.new_event_loop()
+        loop.close()
+    sends = PendingChannelSends(loop, logging.getLogger(__name__))
+    discard = Mock()
+    blocker = asyncio.Event()
+    started = asyncio.Event()
+
+    async def send():
+        started.set()
+        await blocker.wait()
+
+    if mode == "waiting":
+        sends.submit(blocker.wait(), "Thinking")
+    sends.submit(send(), "Media", on_discard=discard)
+    if mode in ("waiting", "started"):
+        settle = asyncio.create_task(sends.settle_async())
+        if mode == "started":
+            await asyncio.wait_for(started.wait(), timeout=2)
+        else:
+            await asyncio.sleep(0)
+        settle.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await settle
+        async with asyncio.timeout(2):
+            while mode == "waiting" and not discard.called:
+                await asyncio.sleep(0)
+    if mode == "started":
+        discard.assert_not_called()
+    else:
+        assert not started.is_set()
+        discard.assert_called_once_with()

@@ -216,3 +216,77 @@ async def test_standalone_releases_unstarted_files(tmp_path, monkeypatch):
         await _deliver_outbound(channel, msg)
     assert all(not Path(c).exists() for c in copies)
     assert src.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_email_worker_keeps_snapshot_until_done(tmp_path, monkeypatch, cancel):
+    import threading
+
+    from EvoScientist.channels.email.channel import EmailChannel, EmailConfig
+
+    channel = EmailChannel(EmailConfig(smtp_host="offline.invalid"))
+    src = tmp_path / "plot.svg"
+    src.write_bytes(b"first")
+    copy = display._snapshot_media_file(str(src))
+    assert copy is not None
+    src.write_bytes(b"second")
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    resume = threading.Event()
+    seen = []
+
+    def send(_recipient, path, _caption, _meta):
+        loop.call_soon_threadsafe(started.set)
+        assert resume.wait(5)
+        seen.append(Path(path).read_bytes())
+
+    monkeypatch.setattr(channel, "_smtp_send_attachment", send)
+    task = asyncio.create_task(channel.send_media("local", copy))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert Path(copy).is_file()
+    finally:
+        resume.set()
+    if not cancel:
+        assert await task
+    async with asyncio.timeout(5):
+        while Path(copy).exists():
+            await asyncio.sleep(0.01)
+    assert seen == [b"first"]
+    assert src.read_bytes() == b"second"
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_unregistered_channel_releases_queued_copy(tmp_path, shutdown):
+    from EvoScientist.channels.bus.events import OutboundMessage
+    from EvoScientist.channels.bus.message_bus import MessageBus
+    from EvoScientist.channels.channel_manager import ChannelManager
+
+    bus = MessageBus()
+    manager = ChannelManager(bus, media_dir=tmp_path)
+    src = tmp_path / "plot.svg"
+    src.write_bytes(b"first")
+    copy = display._snapshot_media_file(str(src))
+    assert copy is not None
+    await bus.publish_outbound(
+        OutboundMessage(
+            channel="gone", chat_id="local", content="", media=[copy, str(src)]
+        )
+    )
+    if shutdown:
+        await manager.stop_all()
+    else:
+        task = asyncio.create_task(manager._dispatch_outbound())
+        try:
+            async with asyncio.timeout(3):
+                while Path(copy).exists():
+                    await asyncio.sleep(0.01)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert not Path(copy).exists()
+    assert src.read_bytes() == b"first"

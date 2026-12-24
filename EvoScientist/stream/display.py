@@ -90,15 +90,26 @@ class MediaSnapshot(str):
     """
 
     source: str
-    cleanup: Callable[[], None]
+    _cleanup: Callable[[], None] | None
 
     def __new__(
         cls, path: str, source: str, cleanup: Callable[[], None]
     ) -> "MediaSnapshot":
         instance = super().__new__(cls, path)
         instance.source = source
-        instance.cleanup = cleanup
+        instance._cleanup = cleanup
         return instance
+
+    def take_cleanup(self) -> Callable[[], None] | None:
+        """Let a worker or its cancelling caller claim the copy exactly once."""
+        with _snapshot_lock:
+            cleanup, self._cleanup = self._cleanup, None
+        return cleanup
+
+    def cleanup(self) -> None:
+        cleanup = self.take_cleanup()
+        if cleanup is not None:
+            cleanup()
 
 
 def release_media_snapshot(path: str) -> None:
