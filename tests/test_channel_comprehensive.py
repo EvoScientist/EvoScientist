@@ -39,7 +39,7 @@ from EvoScientist.channels.bus.events import (
 from EvoScientist.channels.bus.message_bus import MessageBus
 from EvoScientist.channels.channel_manager import AccountManager, ChannelManager
 from EvoScientist.channels.consumer import InboundConsumer
-from EvoScientist.channels.formatter import convert_markdown
+from EvoScientist.channels.formatter import UnifiedFormatter, convert_markdown
 from EvoScientist.channels.middleware import DedupCache, MentionGatingMiddleware
 from EvoScientist.channels.retry import RetryConfig, RetryInfo, retry_async
 from EvoScientist.paths import Workspace
@@ -418,6 +418,38 @@ class TestMarkdownUtils:
             inline_rules=[],
         )
         assert isinstance(result, str)
+
+
+class TestUnifiedFormatterLinks:
+    @pytest.mark.parametrize(
+        ("fmt", "expected"),
+        [
+            pytest.param(
+                "html",
+                'See <a href="https://en.wikipedia.org/wiki/Python_(programming_language)">Python</a> for details.',
+                id="html",
+            ),
+            pytest.param(
+                "slack_mrkdwn",
+                "See <https://en.wikipedia.org/wiki/Python_(programming_language)|Python> for details.",
+                id="slack",
+            ),
+        ],
+    )
+    def test_url_with_parentheses_is_kept_whole(self, fmt, expected):
+        text = "See [Python](https://en.wikipedia.org/wiki/Python_(programming_language)) for details."
+        assert UnifiedFormatter(fmt).format(text) == expected
+
+    def test_url_without_parentheses_and_two_links_on_one_line(self):
+        text = "[a](https://a.example/x) and [b](https://b.example/y_(z))"
+        assert UnifiedFormatter("slack_mrkdwn").format(text) == (
+            "<https://a.example/x|a> and <https://b.example/y_(z)|b>"
+        )
+
+    @pytest.mark.parametrize("fmt", ["html", "slack_mrkdwn"])
+    def test_unclosed_url_does_not_run_on_to_a_later_paren(self, fmt):
+        text = "[a](https://a.example/y_(z) then\n1) next"
+        assert UnifiedFormatter(fmt).format(text).endswith(" then\n1) next")
 
 
 # ═══════════════════════════════════════════════════════════════════
