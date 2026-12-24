@@ -889,3 +889,102 @@ class TestFeishuWebhookEventQueue:
             with patch.object(channel, "_stop_webhook_server", new=AsyncMock()):
                 await channel._cleanup()
         assert channel._ws_consumer_task is None
+
+    async def test_webhook_returns_503_when_channel_is_not_accepting(self):
+        channel = FeishuChannel(
+            FeishuConfig(app_id="test-app", app_secret="test-secret")
+        )
+        channel._ws_event_queue = None
+        channel._on_message = AsyncMock()  # type: ignore[method-assign]
+        resp = await channel._handle_event(
+            _FakeFeishuRequest(_v2_envelope("om_refused"))
+        )
+        assert resp.status == 503
+        channel._on_message.assert_not_called()
+
+    async def test_restart_keeps_events_that_arrive_during_token_fetch(self):
+        channel = FeishuChannel(
+            FeishuConfig(app_id="test-app", app_secret="test-secret")
+        )
+        channel._ws_event_queue = None  # state after a previous stop
+        channel._on_message = AsyncMock()  # type: ignore[method-assign]
+        refresh_started = asyncio.Event()
+        finish_refresh = asyncio.Event()
+
+        async def slow_refresh() -> None:
+            refresh_started.set()
+            await finish_refresh.wait()
+
+        with (
+            patch.object(channel, "_start_webhook_server", new=AsyncMock()),
+            patch.object(channel, "_refresh_token", new=slow_refresh),
+            patch.object(channel, "_ensure_bot_open_id", new=AsyncMock()),
+            patch.object(channel, "_stop_webhook_server", new=AsyncMock()),
+        ):
+            start = asyncio.create_task(channel._start_webhook_mode())
+            try:
+                await asyncio.wait_for(refresh_started.wait(), timeout=2.0)
+                resp = await channel._handle_event(
+                    _FakeFeishuRequest(_v2_envelope("om_early"))
+                )
+                assert resp.status == 200
+                finish_refresh.set()
+                await asyncio.wait_for(start, timeout=2.0)
+                for _ in range(100):
+                    if channel._on_message.await_count:
+                        break
+                    await asyncio.sleep(0.02)
+                channel._on_message.assert_awaited_once()
+            finally:
+                finish_refresh.set()
+                if not start.done():
+                    try:
+                        await asyncio.wait_for(start, timeout=2.0)
+                    except Exception:
+                        pass
+                await channel._cleanup()
+
+    async def test_stop_finishes_events_accepted_before_shutdown(self):
+        channel = FeishuChannel(
+            FeishuConfig(app_id="test-app", app_secret="test-secret")
+        )
+        started = asyncio.Event()
+        release = asyncio.Event()
+        processed: list[str] = []
+
+        async def on_message(event: dict) -> None:
+            processed.append(event["message"]["message_id"])
+            if len(processed) == 1:
+                started.set()
+                await release.wait()
+
+        with (
+            patch.object(channel, "_start_webhook_server", new=AsyncMock()),
+            patch.object(channel, "_refresh_token", new=AsyncMock()),
+            patch.object(channel, "_ensure_bot_open_id", new=AsyncMock()),
+            patch.object(channel, "_stop_webhook_server", new=AsyncMock()),
+        ):
+            await channel._start_webhook_mode()
+            channel._on_message = on_message  # type: ignore[method-assign]
+            for mid in ("om_one", "om_two"):
+                resp = await channel._handle_event(
+                    _FakeFeishuRequest(_v2_envelope(mid))
+                )
+                assert resp.status == 200
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+
+            # stop() clears _running before it calls _cleanup().
+            channel._running = False
+            cleanup = asyncio.create_task(channel._cleanup())
+            await asyncio.sleep(0.05)
+            refused = await channel._handle_event(
+                _FakeFeishuRequest(_v2_envelope("om_three"))
+            )
+            assert refused.status == 503
+            assert not cleanup.done()
+
+            release.set()
+            await asyncio.wait_for(cleanup, timeout=2.0)
+        assert processed == ["om_one", "om_two"]
+        assert channel._ws_consumer_task is None
+        assert channel._ws_event_queue is None
