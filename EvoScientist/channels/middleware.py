@@ -22,7 +22,7 @@ from typing import Any
 from .base import RawIncoming
 from .bus.events import InboundMessage, OutboundMessage
 from .debug import emit_debug_event_if
-from .interaction import is_slash_command
+from .interaction import GROUP_HISTORY_HEADER, is_slash_command
 
 _logger = logging.getLogger(__name__)
 
@@ -77,7 +77,7 @@ class DedupCache:
         ttl_seconds: float = _DEDUP_TTL,
         clock: Callable[[], float] | None = None,
     ) -> None:
-        self._seen: OrderedDict[str, float] = OrderedDict()
+        self._seen: OrderedDict[str | tuple[str, str], float] = OrderedDict()
         self._max = max_size
         self._trim = trim_to
         self._ttl = ttl_seconds
@@ -85,7 +85,7 @@ class DedupCache:
 
     # ── public API ──────────────────────────────────────────────────
 
-    def is_duplicate(self, msg_id: str) -> bool:
+    def is_duplicate(self, msg_id: str | tuple[str, str]) -> bool:
         """Return ``True`` if *msg_id* has been seen before.
 
         First-time IDs are recorded and ``False`` is returned.
@@ -141,6 +141,7 @@ class HistoryEntry:
     text: str
     timestamp: float
     message_id: str = ""
+    consumed: bool = False
 
 
 class GroupHistoryBuffer:
@@ -157,29 +158,40 @@ class GroupHistoryBuffer:
             self._buffers[chat_id] = deque(maxlen=self._max)
         self._buffers[chat_id].append(entry)
 
-    def get_recent(self, chat_id: str, limit: int = 20) -> list[HistoryEntry]:
-        """Get recent messages for context injection, excluding expired ones."""
+    def pending_context(
+        self, chat_id: str, limit: int = 20
+    ) -> Callable[[], str] | None:
+        """Defer consumption until an agent turn claims the chatter at this mention."""
         buf = self._buffers.get(chat_id)
         if not buf:
-            return []
-        now = time.monotonic()
-        recent = [e for e in buf if now - e.timestamp < self._max_age]
-        return recent[-limit:]
+            return None
+        cutoff = time.perf_counter() - self._max_age
+        while buf and buf[0].timestamp <= cutoff:
+            buf.popleft()
+        if not buf:
+            self._buffers.pop(chat_id)
+            return None
 
-    def format_context(self, chat_id: str, limit: int = 20) -> str:
-        """Format recent messages as context block for the agent."""
-        entries = self.get_recent(chat_id, limit)
-        if not entries:
-            return ""
-        lines = ["[Chat messages since your last reply - for context]"]
-        for e in entries:
-            lines.append(f"[from: {e.sender_id}] {e.text}")
-        lines.append("[/Chat context]")
-        return "\n".join(lines)
+        # Keep references across buffer rollover. Overlapping mentions share
+        # the entries, so only the first turn to claim each one can use it.
+        snapshot = tuple(buf)
 
-    def clear(self, chat_id: str) -> None:
-        """Clear history for a chat (e.g., after the bot replies)."""
-        self._buffers.pop(chat_id, None)
+        def take() -> str:
+            entries = [e for e in snapshot if not e.consumed]
+            if not entries:
+                return ""
+            for entry in entries:
+                entry.consumed = True
+            while buf and buf[0].consumed:
+                buf.popleft()
+            if not buf and self._buffers.get(chat_id) is buf:
+                self._buffers.pop(chat_id)
+            lines = [GROUP_HISTORY_HEADER]
+            lines.extend(f"[from: {e.sender_id}] {e.text}" for e in entries[-limit:])
+            lines.append("[/Chat context]")
+            return "\n".join(lines)
+
+        return take
 
 
 # ── Typing indicator manager ─────────────────────────────────────────
@@ -334,7 +346,11 @@ def _trace_named_event(
 
 
 class DedupMiddleware(InboundMiddleware):
-    """Message deduplication using a bounded TTL cache."""
+    """Message deduplication using a bounded TTL cache.
+
+    A message is identified by its chat and its ID: on Telegram an ID is
+    unique only within one chat.
+    """
 
     def __init__(
         self,
@@ -355,7 +371,7 @@ class DedupMiddleware(InboundMiddleware):
         raw: RawIncoming,
         context: dict[str, Any],
     ) -> RawIncoming | None:
-        if raw.message_id and self._cache.is_duplicate(raw.message_id):
+        if raw.message_id and self._cache.is_duplicate((raw.chat_id, raw.message_id)):
             _trace_context_event(
                 context,
                 "middleware_dedup_drop",
@@ -815,7 +831,7 @@ class AllowListMiddleware(InboundMiddleware):
 
 
 class GroupHistoryMiddleware(InboundMiddleware):
-    """Buffer non-mentioned group messages, inject as context when mentioned."""
+    """Buffer group chatter for the next agent turn in the same chat."""
 
     def __init__(
         self,
@@ -835,36 +851,20 @@ class GroupHistoryMiddleware(InboundMiddleware):
         if not raw.is_group:
             return raw
 
-        # Use monotonic clock for consistent expiry calculation
-        ts = time.monotonic()
-
         if not raw.was_mentioned:
             self._buffer.add(
                 raw.chat_id,
                 HistoryEntry(
                     sender_id=raw.sender_id,
                     text=raw.text,
-                    timestamp=ts,
+                    timestamp=time.perf_counter(),
                     message_id=raw.message_id,
                 ),
             )
             # Don't drop here — let MentionGatingMiddleware handle that
             return raw
 
-        # Slash commands must remain the leading content so channel command
-        # dispatchers can recognize them. Keep buffered chatter for the next
-        # normal mentioned message instead of injecting it ahead of a command.
-        if is_slash_command(raw.text):
-            return raw
-
-        # Mentioned: inject history context
-        history_context = self._buffer.format_context(raw.chat_id)
-        if history_context:
-            raw = dataclasses.replace(
-                raw,
-                text=history_context
-                + "\n\n[Current message - respond to this]\n"
-                + raw.text,
-            )
-        self._buffer.clear(raw.chat_id)
+        # Only an agent turn should consume history. Reply and command
+        # routing still need the plain text after mention stripping.
+        context["group_history"] = self._buffer.pending_context(raw.chat_id)
         return raw

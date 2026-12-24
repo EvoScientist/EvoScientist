@@ -11,6 +11,7 @@ import io
 import re
 from types import SimpleNamespace
 
+import pytest
 import typer
 from rich.console import Console
 from typer.testing import CliRunner
@@ -28,12 +29,6 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 def _plain(result) -> str:
     """Strip ANSI escapes (Rich color codes break literal substring lookups)."""
     return _ANSI_RE.sub("", result.stdout + (result.stderr or ""))
-
-
-def _plain_help() -> str:
-    result = runner.invoke(app, ["--help"])
-    assert result.exit_code == 0
-    return _ANSI_RE.sub("", result.stdout)
 
 
 def test_prompt_file_blank_errors(monkeypatch, tmp_path):
@@ -56,24 +51,16 @@ def test_prompt_file_invalid_utf8_errors(tmp_path):
     assert "UTF-8" in _plain(result)
 
 
-def test_prompt_file_flag_listed_in_help():
-    assert "--prompt-file" in _plain_help()
+@pytest.mark.parametrize("name", ["no-such-prompt.txt", ""], ids=["missing", "empty"])
+def test_prompt_file_missing_path_errors(monkeypatch, tmp_path, name):
+    """A nonexistent or empty --prompt-file path fails fast with a clear message."""
 
-
-def test_prompt_file_missing_path_errors(tmp_path):
-    """A nonexistent --prompt-file path fails fast with a clear message."""
-    missing = tmp_path / "no-such-prompt.txt"
-    result = runner.invoke(app, ["--prompt-file", str(missing)])
-    assert result.exit_code != 0
-    assert "--prompt-file not found" in _plain(result)
-
-
-def test_empty_prompt_file_path_errors(monkeypatch):
     def _stop(_rubric, *, prompt):
         raise typer.Exit()
 
     monkeypatch.setattr(commands, "_resolve_rubric_option", _stop)
-    result = runner.invoke(app, ["--prompt-file", ""])
+    path = str(tmp_path / name) if name else ""
+    result = runner.invoke(app, ["--prompt-file", path])
     assert result.exit_code != 0
     assert "--prompt-file not found" in _plain(result)
 

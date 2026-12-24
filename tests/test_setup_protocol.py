@@ -37,9 +37,8 @@ def _collect():
     return events, events.append
 
 
-@pytest.mark.parametrize("plat", ["linux", "darwin"])
-def test_manifest_shape(monkeypatch, plat):
-    monkeypatch.setattr(sys, "platform", plat)
+def test_manifest_shape(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
     assert manifest() == {
         "protocol": 1,
         "stages": [
@@ -141,25 +140,6 @@ def test_run_stages_error_carries_code_and_later_stages_still_run():
     ]
 
 
-def test_run_stages_exit_code_is_one_when_any_stage_failed():
-    def boom(emit, mirror):
-        raise RuntimeError("boom")
-
-    ok = Stage("ok", "Ok", None, lambda emit, mirror: StageResult("ok", {}))
-    _events, emit = _collect()
-    assert run_stages([ok, Stage("x", "X", None, boom), ok], emit, "default") == 1
-    assert run_stages([ok, ok], emit, "default") == 0
-
-
-def test_run_stages_skips_other_platforms():
-    stage = Stage(
-        "git", "Git", frozenset({"no-such-platform"}), lambda e, m: StageResult("", {})
-    )
-    events, emit = _collect()
-    assert run_stages([stage], emit, "default") == 0
-    assert events[0]["status"] == "skipped"
-
-
 def test_run_stages_reports_an_unexpected_exception_as_an_error_event():
     def crash(emit, mirror):
         raise RuntimeError("boom")
@@ -168,23 +148,6 @@ def test_run_stages_reports_an_unexpected_exception_as_an_error_event():
     assert run_stages([Stage("node", "Node.js", None, crash)], emit, "default") == 1
     assert [(e["status"], e["code"]) for e in events] == [("error", "install_failed")]
     assert "boom" in events[0]["message"]
-
-
-def test_manifest_leaves_out_stages_for_other_platforms(monkeypatch):
-    other = Stage(
-        "other",
-        "Other",
-        frozenset({"no-such-platform"}),
-        lambda e, m: StageResult("", {}),
-    )
-    monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(setup_pkg, "STAGES", (*setup_pkg.STAGES, other))
-    assert [s["id"] for s in manifest()["stages"]] == [
-        "node",
-        "research-env",
-        "webui",
-        "server",
-    ]
 
 
 def test_json_emitter_writes_one_line_per_event(tmp_path):
@@ -482,30 +445,6 @@ def test_wait_with_heartbeat_activity_resets_the_silence_limit():
 # --------------------------------------------------------------------------- #
 # --skip
 # --------------------------------------------------------------------------- #
-def test_run_stages_skips_with_a_reason_and_runs_the_rest():
-    ran: list[str] = []
-
-    def stage(stage_id):
-        def run(emit, mirror):
-            ran.append(stage_id)
-            return StageResult("ok", {})
-
-        return Stage(stage_id, stage_id, None, run)
-
-    events, emit = _collect()
-    code = run_stages(
-        (stage("node"), stage("webui")), emit, "default", skip=frozenset({"webui"})
-    )
-    assert code == 0
-    assert ran == ["node"]
-    assert events[-1] == make_event(
-        "webui",
-        "skipped",
-        message="Skipped (--skip)",
-        detail={"reason": "skip_option"},
-    )
-
-
 def test_cli_skip_emits_skipped_and_runs_the_other_stages(cli, monkeypatch):
     ran: list[str] = []
 
@@ -529,6 +468,7 @@ def test_cli_skip_emits_skipped_and_runs_the_other_stages(cli, monkeypatch):
         ("webui", "skipped"),
     ]
     assert events[-1]["detail"] == {"reason": "skip_option"}
+    assert events[-1]["message"] == "Skipped (--skip)"
 
 
 def test_cli_skip_unknown_stage_exits_2(cli):

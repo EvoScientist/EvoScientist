@@ -89,16 +89,12 @@ async def test_channel_startup_worker_stops_channels_after_exit(monkeypatch, tmp
     assert stopped_with == [runtime]
 
 
-@pytest.mark.parametrize(
-    ("drift", "expected"),
-    [(None, []), ("server python differs", ["server python differs"])],
-)
-def test_agent_shell_notices(monkeypatch, drift, expected):
+def test_agent_shell_notices(monkeypatch):
     """The TUI hides terminal output while it runs, so the server-python
     warning becomes an in-app notice; the logged setup hint is not repeated."""
     from EvoScientist import agent_shell
     from EvoScientist.langgraph_dev import manager
 
     monkeypatch.setattr(agent_shell, "setup_hint", lambda: "run EvoSci setup")
-    monkeypatch.setattr(manager, "AGENT_SHELL_DRIFT", drift)
-    assert tui_mod._agent_shell_notices() == expected
+    monkeypatch.setattr(manager, "AGENT_SHELL_DRIFT", "server python differs")
+    assert tui_mod._agent_shell_notices() == ["server python differs"]

@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 from ..base import Channel, ChannelError, RawIncoming
 from ..capabilities import FEISHU as FEISHU_CAPS
 from ..config import BaseChannelConfig
+from ..formatter import MARKDOWN_LINK
 from ..mixins import TokenMixin, WebhookMixin
 
 logger = logging.getLogger(__name__)
@@ -60,7 +61,7 @@ def _parse_inline_text(text: str) -> list[dict]:
         r"`([^`]+)`"  # inline code
         r"|\*\*(.+?)\*\*"  # bold
         r"|~~(.+?)~~"  # strikethrough
-        r"|\[([^\]]+)\]\(([^)]+)\)"  # link
+        rf"|{MARKDOWN_LINK}"  # link
         r"|_(.+?)_"  # italic
     )
     pos = 0
@@ -271,6 +272,7 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
     def __init__(self, config: FeishuConfig):
         super().__init__(config)
         self._mention_names: list[str] = []  # bot mention keys from events
+        self._bot_open_id = ""  # tells the bot's mentions from other people's
         self._main_loop: asyncio.AbstractEventLoop | None = None
         self._lark_ws_thread: threading.Thread | None = None
         self._ws_event_queue: queue.Queue | None = None
@@ -302,6 +304,29 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         if data.get("code") != 0:
             raise ChannelError(f"Feishu auth error: {data.get('msg', 'unknown')}")
         return data["tenant_access_token"], data.get("expire", 7200)
+
+    # ── Bot identity ──────────────────────────────────────────────
+
+    async def _ensure_bot_open_id(self) -> str:
+        """Return the bot's own open_id, or "" while it can't be read.
+
+        A failure is logged and not cached, so the next group mention tries again.
+        """
+        if self._bot_open_id:
+            return self._bot_open_id
+        url = f"{self.config.feishu_domain}/open-apis/bot/v3/info"
+        try:
+            token = await self._ensure_token()
+            resp = await self._http_client.get(
+                url, headers={"Authorization": f"Bearer {token}"}
+            )
+            data = resp.json()
+            if data.get("code") != 0:
+                raise ChannelError(data.get("msg", "unknown error"))
+            self._bot_open_id = (data.get("bot") or {}).get("open_id") or ""
+        except Exception as e:
+            logger.warning(f"Could not read the Feishu bot's open_id: {e}")
+        return self._bot_open_id
 
     # ── Lifecycle ─────────────────────────────────────────────────
 
@@ -338,6 +363,7 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
         # Verify credentials by fetching initial token
         await self._refresh_token()
+        await self._ensure_bot_open_id()
 
         self._running = True
         logger.info(
@@ -359,6 +385,7 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
         # Verify credentials by fetching initial token
         await self._refresh_token()
+        await self._ensure_bot_open_id()
 
         self._main_loop = asyncio.get_running_loop()
 
@@ -533,14 +560,22 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
     # ── Send (template method overrides) ──────────────────────────
 
-    async def _feishu_send(self, url: str, body: dict, headers: dict) -> bool:
-        """POST to Feishu API and return True if code==0."""
-        try:
-            resp = await self._http_client.post(url, json=body, headers=headers)
-            return resp.json().get("code") == 0
-        except Exception as e:
-            logger.warning(f"Feishu send error: {e}")
-            return False
+    async def _feishu_send(self, url: str, body: dict, headers: dict) -> None:
+        """POST to the Feishu API, raising if the reply's ``code`` is not 0.
+
+        The error names Feishu's code and message, so the retry patterns
+        above can tell a permission error or a rate limit from a transient
+        failure.
+        """
+        resp = await self._http_client.post(url, json=body, headers=headers)
+        data = resp.json()
+        code = data.get("code")
+        if code != 0:
+            raise RuntimeError(f"Feishu send failed ({code}): {data.get('msg', '')}")
+
+    def _fallback_may_help(self, exc: RuntimeError) -> bool:
+        """False for a non-retryable or rate-limit error; a fallback would fail too."""
+        return self._extract_retry_after(exc) not in (None, self._rate_limit_delay)
 
     async def _send_chunk(
         self,
@@ -566,8 +601,13 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
                     "msg_type": "text",
                     "content": json.dumps({"text": formatted_text}),
                 }
-            if await self._feishu_send(reply_url, body, headers):
+            try:
+                await self._feishu_send(reply_url, body, headers)
                 return
+            except RuntimeError as e:
+                if not self._fallback_may_help(e):
+                    raise
+                logger.warning(f"Feishu reply failed, sending as a new message: {e}")
 
         # Normal send (non-reply or reply fallback)
         url = (
@@ -582,8 +622,13 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
                 "msg_type": "post",
                 "content": json.dumps(post_content),
             }
-            if await self._feishu_send(url, body, headers):
+            try:
+                await self._feishu_send(url, body, headers)
                 return
+            except RuntimeError as e:
+                if not self._fallback_may_help(e):
+                    raise
+                logger.warning(f"Feishu rich-text send failed, sending plain text: {e}")
 
         # Fallback: plain text
         body = {
@@ -591,8 +636,7 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             "msg_type": "text",
             "content": json.dumps({"text": formatted_text}),
         }
-        if not await self._feishu_send(url, body, headers):
-            raise RuntimeError("Feishu send failed")
+        await self._feishu_send(url, body, headers)
 
     # ── Media helpers ──────────────────────────────────────────────
 
@@ -738,8 +782,7 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
                 "content": json.dumps({"file_key": data["file_key"]}),
             }
 
-        if not await self._feishu_send(send_url, body, headers):
-            return False
+        await self._feishu_send(send_url, body, headers)
 
         # Send caption as a separate text message if provided
         if caption:
@@ -748,7 +791,10 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
                 "msg_type": "text",
                 "content": json.dumps({"text": caption}),
             }
-            await self._feishu_send(send_url, cap_body, headers)
+            try:
+                await self._feishu_send(send_url, cap_body, headers)
+            except Exception as e:
+                logger.warning(f"Feishu caption send failed: {e}")
 
         return True
 
@@ -790,7 +836,8 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         """
         result = text
         for key in self._mention_names:
-            result = result.replace(key, "")
+            # "@_user_1" also starts "@_user_10", which is someone else
+            result = re.sub(rf"{re.escape(key)}(?!\d)", "", result)
         # Clean up extra whitespace left behind
         return re.sub(r"  +", " ", result).strip()
 
@@ -913,20 +960,20 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         chat_type = message.get("chat_type", "")
         is_group = chat_type == "group"
         was_mentioned = True
+        bot_keys: list[str] = []
         if is_group:
-            mentions = message.get("mentions", [])
-            was_mentioned = bool(mentions)
-            # Cache bot mention keys — bot mentions have empty user IDs
-            bot_keys = []
-            for m in mentions:
-                m_id = m.get("id", {})
-                # Bot/app mentions have no open_id / user_id
-                if not m_id.get("open_id") and not m_id.get("user_id"):
-                    key = m.get("key", "")
-                    if key:
-                        bot_keys.append(key)
-            if bot_keys:
-                self._mention_names = bot_keys
+            mentions = message.get("mentions") or []
+            bot_open_id = await self._ensure_bot_open_id() if mentions else ""
+            bot_mentions = [
+                m
+                for m in mentions
+                if bot_open_id and (m.get("id") or {}).get("open_id") == bot_open_id
+            ]
+            # Without the bot's open_id, any mention counts, so the bot still answers
+            was_mentioned = bool(bot_mentions if bot_open_id else mentions)
+            bot_keys = [m["key"] for m in bot_mentions if m.get("key")]
+        # Placeholders are numbered per message, so never keep the last message's
+        self._mention_names = bot_keys
 
         # Parse content JSON
         content_str = message.get("content", "{}")

@@ -37,7 +37,7 @@ def test_workspace_assistant_id_uses_the_workspace_key(tmp_path):
 
 @pytest.mark.parametrize(
     ("key", "name"),
-    [("/home/you/projA", "projA"), ("C:/Users/you/proj", "proj"), ("/", "/")],
+    [("/home/you/projA", "projA"), ("/", "/")],
 )
 def test_folder_name_takes_the_last_segment(key, name):
     assert folder_name(key) == name

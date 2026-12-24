@@ -2015,6 +2015,96 @@ class TestSandboxCommandChecks:
             f"cat {ws}/skills/my\\ x.md", ws, skills_dir=skills
         ) == (f"cat {expected}/skills/my\\ x.md", None)
 
+    @pytest.mark.parametrize(
+        ("command", "in_cmd", "in_bash"),
+        [
+            ("rd /s /q skills", "rd /s /q skills", "rd ./s ./q skills"),
+            ("@RD /S/Q out", "@RD /S/Q out", "@RD ./S/Q out"),
+            (
+                'if "%x%"=="1" rd /s /q b',
+                'if "%x%"=="1" rd /s /q b',
+                'if "%x%"=="1" rd ./s ./q b',
+            ),
+            # Words the tokenizer joins, and a redirection before the switches.
+            (
+                r"if exist b\ rmdir /s /q b",
+                r"if exist b\ rmdir /s /q b",
+                r"if exist b\ rmdir ./s ./q b",
+            ),
+            (
+                r'if exist "b\" (rd "b\" /s /q)',
+                r'if exist "b\" (rd "b\" /s /q)',
+                r'if exist "b\" (rd "b\" ./s ./q)',
+            ),
+            ("rd/s /q b", "rd/s /q b", "rd/s ./q b"),
+            ("rd 2>nul /s /q b", "rd 2>nul /s /q b", "rd 2>nul ./s ./q b"),
+            # A redirection's file name is a path, and `>&2` doesn't end the command.
+            ("rd 2>nul /s b > /x", "rd 2>nul /s b > ./x", "rd 2>nul ./s b > ./x"),
+            ("rd /s b >&2 /q", "rd /s b >&2 /q", "rd ./s b >&2 ./q"),
+            # The next line is another command.
+            ("rd /s b\ntype /x", "rd /s b\ntype ./x", "rd ./s b\ntype ./x"),
+            # `cmd /c` runs its payload as a command of its own, and cmd.exe
+            # reads `&>` as `&` and `>`.
+            ("cmd /c rd /s b", "cmd /c rd /s b", "cmd ./c rd ./s b"),
+            ("xcopy /c /e a b", "xcopy /c /e a b", "xcopy ./c ./e a b"),
+            (
+                r"if exist b\ cmd /k python g.py /x",
+                r"if exist b\ cmd /k python g.py ./x",
+                r"if exist b\ cmd ./k python g.py ./x",
+            ),
+            (
+                "cmd /c python g.py /x",
+                "cmd /c python g.py ./x",
+                "cmd ./c python g.py ./x",
+            ),
+            (
+                "cmd /d/c python g.py /x",
+                "cmd /d/c python g.py ./x",
+                "cmd ./d/c python g.py ./x",
+            ),
+            (
+                "dir /b &>nul python g.py /x",
+                "dir /b &>nul python g.py ./x",
+                "dir ./b &>nul python g.py ./x",
+            ),
+            ("erase /q /a-r b", "erase /q /a-r b", "erase ./q ./a-r b"),
+            ("dir /a:d /o:-d /?", "dir /a:d /o:-d /?", "dir ./a:d ./o:-d ./?"),
+            ("dir /a:rd /ahs /o-d", "dir /a:rd /ahs /o-d", "dir ./a:rd ./ahs ./o-d"),
+            ("cd x && rd /s y", "cd x && rd /s y", "cd x && rd C:/W/s y"),
+            (
+                "dir /b /tmp/a /data/raw",
+                "dir /b ./tmp/a ./data/raw",
+                "dir ./b ./tmp/a ./data/raw",
+            ),
+            # Words of other commands still map under cmd.exe: a later command,
+            # a plain argument named like a command, a POSIX shell's script.
+            ("cat /x && del /q y", "cat ./x && del /q y", "cat ./x && del ./q y"),
+            (
+                "del /q y && cat a/del delta /x",
+                "del /q y && cat a/del delta ./x",
+                "del ./q y && cat a/del delta ./x",
+            ),
+            ("python x.py dir /x", "python x.py dir ./x", "python x.py dir ./x"),
+            ('sh -c "rd /s x"', 'sh -c "rd ./s x"', 'sh -c "rd ./s x"'),
+        ],
+    )
+    @pytest.mark.parametrize("bash", [False, True])
+    def test_cmd_switches_are_not_mapped_as_paths(
+        self, monkeypatch, tmp_path, bash, command, in_cmd, in_bash
+    ):
+        # As `./s`, cmd.exe reads `.` plus `/s`: `rd ./s ./q y` empties the
+        # folder, and after a cd `rd C:\W/s` the workspace (#836).
+        from EvoScientist import agent_shell
+
+        monkeypatch.setattr(backends, "_is_windows", lambda: True)
+        monkeypatch.setattr(
+            agent_shell, "agent_bash", lambda: object() if bash else None
+        )
+        # Mapping `/tmp` creates <cwd>/tmp, so that case runs in tmp_path.
+        cwd = str(tmp_path) if "/tmp" in command else r"C:\W"
+        expected = in_bash if bash else in_cmd
+        assert prepare_sandbox_command(command, cwd) == (expected, None)
+
     def test_protected_folders_inside_the_workspace_keep_their_host_path(
         self, tmp_workspace
     ):
@@ -2808,6 +2898,110 @@ class TestDeleteBlocked:
         with pytest.raises(ValueError, match="traversal"):
             backend.delete("/../outside.txt")
         assert (tmp_path / "outside.txt").exists()
+
+
+# === Parallel file mutations ===
+
+
+class TestParallelFileMutations:
+    @pytest.mark.parametrize(
+        ("first", "second", "waits", "final"),
+        [
+            pytest.param(
+                ("edit", "/a.txt", "alpha", "ALPHA"),
+                ("edit", "/workspace/a.txt", "beta", "BETA"),
+                True,
+                "ALPHA\nBETA\n",
+                id="two-spellings",
+            ),
+            pytest.param(
+                ("write", "/new.txt", "one"),
+                ("edit", "/workspace/new.txt", "one", "two"),
+                True,
+                "two",
+                id="a-file-the-first-created",
+            ),
+            # One file on a disk that ignores case.
+            pytest.param(
+                ("write", "/new.txt", "one"),
+                ("write", "/workspace/NEW.txt", "two"),
+                True,
+                "two",
+                id="another-case",
+            ),
+            # Dangerous mode takes host paths and keeps their links.
+            pytest.param(
+                ("edit", "{ws}/a.txt", "alpha", "ALPHA"),
+                ("edit", "{ws}-link/a.txt", "beta", "BETA"),
+                True,
+                "ALPHA\nBETA\n",
+                id="through-a-link",
+                marks=pytest.mark.skipif(
+                    sys.platform == "win32", reason="POSIX symlinks"
+                ),
+            ),
+            pytest.param(
+                ("write", "/new.txt", "one"),
+                ("write", "/other.txt", "two"),
+                False,
+                "two",
+                id="another-file",
+            ),
+        ],
+    )
+    def test_a_call_waits_only_for_one_on_the_same_file(
+        self, tmp_workspace, monkeypatch, first, second, waits, final
+    ):
+        """The second call, on a backend of its own, starts while the first is
+        held: an edit between its read and its write, a write once the file
+        exists."""
+        from deepagents.backends import filesystem
+
+        Path(tmp_workspace, "a.txt").write_text("alpha\nbeta\n")
+        dangerous = "{ws}" in first[1]
+        if dangerous:
+            Path(f"{tmp_workspace}-link").symlink_to(tmp_workspace)
+
+        def mutation(method, path, *args):
+            backend = CustomSandboxBackend(root_dir=tmp_workspace, dangerous=dangerous)
+            return lambda: getattr(backend, method)(
+                path.format(ws=tmp_workspace), *args
+            )
+
+        run_first, run_second = mutation(*first), mutation(*second)
+        started, entered, waited, results = threading.Event(), threading.Event(), [], []
+
+        def call_second():
+            started.set()
+            results.append(run_second())
+
+        other = threading.Thread(target=call_second, daemon=True)
+
+        def hold_the_first(func):
+            def wrapper(*args):
+                if threading.current_thread() is other:
+                    entered.set()
+                    return func(*args)
+                result = func(*args)
+                other.start()
+                started.wait(timeout=5)
+                waited.append(not entered.wait(timeout=0.2 if waits else 5))
+                return result
+
+            return wrapper
+
+        for owner, name in (
+            (filesystem, "perform_string_replacement"),
+            (filesystem.FilesystemBackend, "write"),
+        ):
+            monkeypatch.setattr(owner, name, hold_the_first(getattr(owner, name)))
+
+        results.append(run_first())
+        other.join(timeout=5)
+
+        assert waited == [waits]
+        assert [result.error for result in results] == [None, None]
+        assert Path(tmp_workspace, Path(second[1]).name).read_text() == final
 
 
 # === CustomSandboxBackend._resolve_path ===
@@ -4395,6 +4589,68 @@ async def test_write_with_an_unpaired_surrogate_leaves_the_file(
     assert disk.read_bytes() == "x\U0001f600y".encode()
 
 
+@pytest.mark.parametrize("route", _AGENT_FILE_ROUTES)
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_grep_tool_honours_ignore_case(
+    route, use_async, tmp_path, workspace, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from deepagents.middleware.filesystem import FilesystemMiddleware
+
+    backend, file_path, _disk = _agent_file_route(
+        route, tmp_path, workspace, monkeypatch
+    )
+    grep = {t.name: t for t in FilesystemMiddleware(backend=backend).tools}["grep"]
+    runtime = SimpleNamespace(tool_call_id="c", state={})
+
+    # Search the file's own folder, so a file under a mounted route is found
+    # only through that route.
+    folder = file_path.rsplit("/", 1)[0] or "/"
+
+    async def found(**args) -> bool:
+        if use_async:
+            out = await grep.coroutine(
+                runtime=runtime, pattern="HELLO", path=folder, **args
+            )
+        else:
+            out = grep.func(runtime=runtime, pattern="HELLO", path=folder, **args)
+        return file_path in str(out.content)
+
+    assert await found(ignore_case=True)
+    assert not await found()
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_skills_root_skill_md_does_not_hide_the_other_skills(
+    use_async, workspace
+):
+    from deepagents.middleware.skills import SkillsMiddleware
+
+    import EvoScientist.EvoScientist as es_mod
+
+    for folder, name in (
+        (workspace.skills_dir / "alpha", "alpha"),
+        (workspace.skills_dir, "stray"),
+    ):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: The {name} skill.\n---\n"
+        )
+    skills = SkillsMiddleware(
+        backend=es_mod._get_default_backend(workspace), sources=["/skills/"]
+    )
+
+    if use_async:
+        loaded = await skills.abefore_agent({}, None, {})
+    else:
+        loaded = skills.before_agent({}, None, {})
+
+    names = {skill["name"] for skill in loaded["skills_metadata"]}
+    assert "alpha" in names
+    assert "stray" not in names
+
+
 def test_memory_worker_excludes_delete_tool():
     from EvoScientist.memory.agents.memory_worker import _MEMORY_WORKER_EXCLUDED_TOOLS
 
@@ -4616,6 +4872,68 @@ class TestResumeDeclines:
         from EvoScientist.backends import resume_declines
 
         assert resume_declines(Command(resume=resume))
+
+
+class TestBuildCombinedResume:
+    """#629: one resume for every pause of a stopped run."""
+
+    _A = "a" * 32
+
+    def test_one_answer_is_keyed_only_by_an_interrupt_id(self):
+        from EvoScientist.backends import build_combined_resume
+
+        answer = {"answers": ["red"], "status": "answered"}
+        assert build_combined_resume({self._A: answer}).resume == {self._A: answer}
+        for interrupt_id in ("default", ""):
+            assert build_combined_resume({interrupt_id: answer}).resume == answer
+
+    @pytest.mark.parametrize("stray", ["default", "A" * 32])
+    def test_several_answers_with_a_non_id_key_raise(self, stray):
+        from EvoScientist.backends import build_combined_resume
+
+        with pytest.raises(ValueError, match="non-interrupt ids"):
+            build_combined_resume({self._A: {"decisions": []}, stray: {}})
+
+    def test_no_answer_raises(self):
+        from EvoScientist.backends import build_combined_resume
+
+        with pytest.raises(ValueError, match="at least one"):
+            build_combined_resume({})
+
+    def test_langgraph_resumes_every_paused_task_in_one_run(self):
+        """The combined map answers both parallel pauses, each with its own answer."""
+        import operator
+        from typing import Annotated, TypedDict
+
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import START, StateGraph
+        from langgraph.types import interrupt
+
+        from EvoScientist.backends import build_combined_resume, is_interrupt_id
+
+        class State(TypedDict):
+            got: Annotated[list, operator.add]
+
+        def node(name):
+            return lambda state: {"got": [(name, interrupt(name))]}
+
+        builder = StateGraph(State)
+        for name in ("a", "b"):
+            builder.add_node(name, node(name))
+            builder.add_edge(START, name)
+        graph = builder.compile(checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "t"}}
+
+        paused = graph.invoke({"got": []}, config)["__interrupt__"]
+        ids = {i.value: i.id for i in paused}
+        # Real interrupt ids pass the check the builder and the gateway use.
+        assert all(map(is_interrupt_id, ids.values()))
+        final = graph.invoke(
+            build_combined_resume({ids["a"]: "for a", ids["b"]: "for b"}), config
+        )
+
+        assert sorted(final["got"]) == [("a", "for a"), ("b", "for b")]
+        assert "__interrupt__" not in final
 
 
 class TestIsHitlApproveAll:

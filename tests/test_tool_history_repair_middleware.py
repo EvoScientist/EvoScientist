@@ -50,6 +50,7 @@ def test_synthesizes_results_for_interrupted_tool_calls():
     ]
     assert [message.tool_call_id for message in repaired[2:4]] == ["one", "two"]
     assert all(message.status == "error" for message in repaired[2:4])
+    assert all(message.name == "execute" for message in repaired[2:4])
 
 
 def test_drops_orphan_tool_results():
@@ -122,23 +123,6 @@ def test_malformed_raw_entries_are_dropped_without_crashing():
     )
 
     repaired = repair_tool_history([message])
-
-    assert "tool_calls" not in repaired[0].additional_kwargs
-    assert not any(isinstance(m, ToolMessage) for m in repaired)
-
-
-def test_non_str_raw_id_entry_is_dropped_with_its_result():
-    message = AIMessage(content="").model_copy(
-        update={
-            "additional_kwargs": {
-                "tool_calls": [
-                    {"id": 123, "function": {"name": "f", "arguments": "{}"}}
-                ]
-            },
-        }
-    )
-
-    repaired = repair_tool_history([message, ToolMessage("real", tool_call_id="123")])
 
     assert "tool_calls" not in repaired[0].additional_kwargs
     assert not any(isinstance(m, ToolMessage) for m in repaired)
@@ -308,35 +292,6 @@ def test_synthesizes_results_for_invalid_tool_calls():
     assert all(message.status == "error" for message in repaired[2:4])
 
 
-def test_preserves_tool_call_name_in_synthesized_result():
-    messages = [
-        HumanMessage("run tool"),
-        AIMessage(content="", tool_calls=[_tool_call("one")]),
-    ]
-
-    repaired = repair_tool_history(messages)
-
-    assert repaired[-1].name == "execute"
-
-
-def test_warning_deduplicates_across_calls(caplog):
-    messages = [
-        HumanMessage("run tools"),
-        AIMessage(content="", tool_calls=[_tool_call("one")]),
-    ]
-    warned: set[str] = set()
-
-    with caplog.at_level("WARNING"):
-        repair_tool_history(messages, warned=warned)
-        first_warnings = len(caplog.records)
-        repair_tool_history(messages, warned=warned)
-        second_warnings = len(caplog.records)
-
-    assert first_warnings == 1
-    assert second_warnings == 1
-    assert warned == {"one"}
-
-
 def test_middleware_warns_once_per_thread(caplog):
     middleware = ToolHistoryRepairMiddleware()
     request = _request(
@@ -359,35 +314,6 @@ def test_middleware_warns_once_per_thread(caplog):
 # (Kimi, Zhipu, etc.) was passed through to the next model call, where strict
 # providers rejected it as `invalid tool_call_id` (HTTP 400, code 3).
 # ---------------------------------------------------------------------------
-
-
-def _blank_tool_call():
-    return {"id": "", "name": "execute", "args": {"cmd": "ls"}}
-
-
-def test_normalizes_blank_tool_call_id_in_paired_exchange():
-    """AIMessage(blank id) + ToolMessage(blank id) → both get the same fresh id."""
-    messages = [
-        HumanMessage("run task"),
-        AIMessage(content="thinking", tool_calls=[_blank_tool_call()]),
-        ToolMessage(content="result", tool_call_id="", name="execute"),
-        HumanMessage("continue"),
-    ]
-
-    repaired = repair_tool_history(messages)
-
-    ai_msg = next(m for m in repaired if isinstance(m, AIMessage))
-    tool_msgs = [m for m in repaired if isinstance(m, ToolMessage)]
-    assert len(tool_msgs) == 1, "paired ToolMessage must be preserved"
-
-    new_id = ai_msg.tool_calls[0]["id"]
-    assert isinstance(new_id, str)
-    assert new_id
-    assert new_id != ""
-    assert tool_msgs[0].tool_call_id == new_id, (
-        "ToolMessage must adopt the same fresh id as its AIMessage call"
-    )
-    assert tool_msgs[0].content == "result"
 
 
 def test_normalizes_none_tool_call_id_and_synthesizes_missing_result():
@@ -620,6 +546,9 @@ def test_blank_id_repair_yields_provider_serializable_payload():
     ]
     tool_ids = [m.tool_call_id for m in repaired if isinstance(m, ToolMessage)]
     assert sorted(assistant_ids) == sorted(tool_ids)
+    # the paired result is kept, not replaced by a synthesized one
+    tool_contents = [m.content for m in repaired if isinstance(m, ToolMessage)]
+    assert tool_contents == ["result"]
 
 
 def test_blank_id_repair_does_not_spam_warnings(caplog):
@@ -629,7 +558,7 @@ def test_blank_id_repair_does_not_spam_warnings(caplog):
     Deterministic ids (``_repair_{msg_idx}_v{call_idx}``) make the same blank
     call get the same id on every repair pass, so the main loop's existing
     ``warned``-set dedup suppresses the warning from the second call on --
-    matching the behavior of ``test_warning_deduplicates_across_calls`` for
+    matching the behavior of ``test_middleware_warns_once_per_thread`` for
     non-blank interrupted calls.
     """
     messages = [

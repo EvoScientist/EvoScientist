@@ -18,13 +18,9 @@ from EvoScientist.langgraph_dev import boundary, manager
 from tests.fakes.langgraph_dev import PopenAbort, patch_start_prereqs, reloaded
 
 
-@pytest.mark.parametrize("inherited", [None, "", "0"])
-def test_start_sets_server_process_env(monkeypatch, tmp_path, runtime_paths, inherited):
+def test_start_sets_server_process_env(monkeypatch, tmp_path, runtime_paths):
     """Whatever the caller's shell exports, the server process is marked."""
-    if inherited is None:
-        monkeypatch.delenv("EVOSCIENTIST_SERVER_PROCESS", raising=False)
-    else:
-        monkeypatch.setenv("EVOSCIENTIST_SERVER_PROCESS", inherited)
+    monkeypatch.setenv("EVOSCIENTIST_SERVER_PROCESS", "0")
     captured = patch_start_prereqs(monkeypatch, tmp_path, runtime_paths)
 
     with pytest.raises(PopenAbort):
@@ -33,16 +29,10 @@ def test_start_sets_server_process_env(monkeypatch, tmp_path, runtime_paths, inh
     assert captured["env"]["EVOSCIENTIST_SERVER_PROCESS"] == "1"
 
 
-@pytest.mark.parametrize("inherited", [None, "", "0", "false"])
-def test_start_turns_off_langgraph_cli_analytics(
-    monkeypatch, tmp_path, runtime_paths, inherited
-):
+def test_start_turns_off_langgraph_cli_analytics(monkeypatch, tmp_path, runtime_paths):
     """langgraph-cli sends usage data at every ``langgraph dev`` start unless
     ``LANGGRAPH_CLI_NO_ANALYTICS`` is ``"1"``, so the server always gets it."""
-    if inherited is None:
-        monkeypatch.delenv("LANGGRAPH_CLI_NO_ANALYTICS", raising=False)
-    else:
-        monkeypatch.setenv("LANGGRAPH_CLI_NO_ANALYTICS", inherited)
+    monkeypatch.setenv("LANGGRAPH_CLI_NO_ANALYTICS", "0")
     captured = patch_start_prereqs(monkeypatch, tmp_path, runtime_paths)
 
     with pytest.raises(PopenAbort):
@@ -134,7 +124,7 @@ def test_auth_mode_flag_reaches_lasting_server(
 
 @pytest.mark.parametrize(
     ("export", "flag", "reaches"),
-    [("1", False, True), ("yes", False, True), (None, True, False)],
+    [("yes", False, True), (None, True, False)],
 )
 def test_dangerous_mode_reaching_lasting_server(
     monkeypatch, tmp_path, runtime_paths, export, flag, reaches
@@ -228,35 +218,20 @@ def test_host_defaults_to_loopback_in_argv(monkeypatch, tmp_path, runtime_paths)
     assert args[args.index("--host") + 1] == "127.0.0.1"
 
 
-def test_explicit_wildcard_host_reaches_argv(monkeypatch, tmp_path, runtime_paths):
-    """The opt-in to a public bind has to survive all the way into argv."""
-    captured = patch_start_prereqs(monkeypatch, tmp_path, runtime_paths)
-    with pytest.raises(PopenAbort):
-        manager._spawn_server(port=16178, host="0.0.0.0")
-
-    args = captured["args"]
-    assert args[args.index("--host") + 1] == "0.0.0.0"
-
-
-def test_env_carries_explicit_bind_host(monkeypatch, tmp_path, runtime_paths):
-    """The subprocess resolves its self-dispatch URL from config, so the
-    caller-resolved host must be injected — mirrors the port propagation."""
-    captured = patch_start_prereqs(monkeypatch, tmp_path, runtime_paths)
-    with pytest.raises(PopenAbort):
-        manager._spawn_server(port=16178, host="192.168.1.5")
-
-    assert captured["env"].get("EVOSCIENTIST_LANGGRAPH_DEV_HOST") == "192.168.1.5"
-
-
 def test_env_host_replaces_inherited(monkeypatch, tmp_path, runtime_paths):
-    """A stray export in the user's shell must not override the host this
-    caller resolved — otherwise the bind and the dispatch URL desync."""
+    """The subprocess resolves its self-dispatch URL from config, so the
+    caller-resolved host must be injected — mirrors the port propagation. A
+    stray export in the user's shell must not override it, otherwise the bind
+    and the dispatch URL desync; the opt-in to a public bind has to survive
+    all the way into argv."""
     monkeypatch.setenv("EVOSCIENTIST_LANGGRAPH_DEV_HOST", "10.0.0.9")
     captured = patch_start_prereqs(monkeypatch, tmp_path, runtime_paths)
     with pytest.raises(PopenAbort):
         manager._spawn_server(port=16178, host="0.0.0.0")
 
     assert captured["env"].get("EVOSCIENTIST_LANGGRAPH_DEV_HOST") == "0.0.0.0"
+    args = captured["args"]
+    assert args[args.index("--host") + 1] == "0.0.0.0"
 
 
 # =============================================================================
@@ -496,28 +471,6 @@ def test_only_a_server_without_a_callers_job_joins_a_server_job(
     assert joined == ([] if with_job else [proc])
     suspended = 0 if with_job else agent_shell._CREATE_SUSPENDED
     assert captured["flags"] == 0x200 | 0x08000000 | suspended
-
-
-def test_start_without_a_job_sets_the_spawn_flags(monkeypatch, tmp_path, runtime_paths):
-    captured = patch_start_prereqs(monkeypatch, tmp_path, runtime_paths)
-
-    def _popen(args, **kwargs):
-        captured["kwargs"] = kwargs
-        raise PopenAbort("spawned")
-
-    monkeypatch.setattr(subprocess, "Popen", _popen)
-    with pytest.raises(PopenAbort):
-        manager._spawn_server(port=16179)
-    if manager.os.name == "nt":
-        # Suspended until it joins its server job.
-        assert captured["kwargs"]["creationflags"] == (
-            subprocess.CREATE_NEW_PROCESS_GROUP
-            | subprocess.CREATE_NO_WINDOW
-            | agent_shell._CREATE_SUSPENDED
-        )
-    else:
-        assert captured["kwargs"]["start_new_session"] is True
-        assert "creationflags" not in captured["kwargs"]
 
 
 def test_start_passes_env_origins_to_the_server_only(

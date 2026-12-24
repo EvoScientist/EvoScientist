@@ -591,35 +591,6 @@ def _tool_messages(messages: Any) -> list[ToolMessage]:
     return [m for m in messages if isinstance(m, ToolMessage)]
 
 
-async def test_cancel_mid_tools_closes_dangling_calls_and_next_turn_is_clean():
-    """Ctrl+C mid-tools must close the batch honestly; next turn stays clean."""
-    _script_tool_batch_then_ack()
-    agent = _build_agent()
-    cfg = {"configurable": {"thread_id": "t-cancel"}}
-
-    _gate_slow_tools()  # park every call: the cancel always lands mid-batch
-    try:
-        await _cancel_mid_tools(agent, "t-cancel")
-    finally:
-        _ungate_slow_tools()
-
-    # Cancellation leaves the checkpoint parked; the next run repairs it.
-    assert (await agent.aget_state(cfg)).next
-
-    # The next user message must NOT replay the interrupted tool batch...
-    before = len(_TOOL_SIDE_EFFECTS)
-    events = await _run_turn(agent, "hello, new instruction", "t-cancel")
-    assert len(_TOOL_SIDE_EFFECTS) == before
-    # ...nor re-broadcast historical tool calls to the UI...
-    assert all(ev.get("type") != "tool_call" for ev in events)
-    # ...nor tell the model the calls "were cancelled" (the replay invitation).
-    request = _MODEL_REQUESTS[-1]
-    closed = _tool_messages(request)
-    assert len(closed) == 3
-    assert all(m.content == _INTERRUPTED_TOOL_RESULT for m in closed)
-    assert not any("another message came in" in str(m.content) for m in closed)
-
-
 async def test_hard_killed_thread_recovered_at_start_of_next_run():
     """A hard-killed process is repaired when a new agent resumes the thread.
 

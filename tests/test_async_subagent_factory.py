@@ -123,7 +123,7 @@ def test_factory_requests_async_safe_middleware(
 @patch("EvoScientist.utils.load_subagents")
 @patch("EvoScientist.config.apply_config_to_env")
 @patch("EvoScientist.config.get_effective_config")
-def test_factory_never_arms_hitl_interrupt_on(
+def test_factory_never_arms_approvals(
     mock_get_cfg,
     mock_apply_env,
     mock_load_subs,
@@ -134,7 +134,7 @@ def test_factory_never_arms_hitl_interrupt_on(
     mock_create,
     workspace,
 ):
-    """Async sub-agent graphs must NEVER pass ``interrupt_on``.
+    """Async sub-agent graphs must NEVER be armed for approvals.
 
     The main graph is always armed (``_build_hitl_interrupt_on``), but an armed
     async sub-agent would hang on its first ``execute`` — the parent holds only
@@ -153,11 +153,23 @@ def test_factory_never_arms_hitl_interrupt_on(
     ]
     mock_create.return_value.with_config.return_value = MagicMock()
 
+    from langchain.agents.middleware import HumanInTheLoopMiddleware
+
     from EvoScientist.subagents._factory import build_async_subagent_graph
 
     build_async_subagent_graph("writing-agent", workspace=workspace)
 
-    assert "interrupt_on" not in mock_create.call_args.kwargs
+    kwargs = mock_create.call_args.kwargs
+    assert "interrupt_on" not in kwargs
+    # deepagents arms a sub-agent spec that carries its own ``interrupt_on``.
+    assert not any(spec.get("interrupt_on") for spec in kwargs.get("subagents", ()))
+    stacks = [
+        kwargs.get("middleware", ()),
+        *(spec.get("middleware", ()) for spec in kwargs.get("subagents", ())),
+    ]
+    assert not any(
+        isinstance(m, HumanInTheLoopMiddleware) for stack in stacks for m in stack
+    )
 
 
 @patch("EvoScientist.EvoScientist._ensure_chat_model")

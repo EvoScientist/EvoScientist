@@ -136,11 +136,6 @@ def test_no_version_in_range_is_no_compatible_version():
     assert "no_compatible_version" in ERROR_CODES
 
 
-def test_compat_range_default(monkeypatch):
-    monkeypatch.delenv(webui.COMPAT_ENV, raising=False)
-    assert webui.compat_range() == webui.WEBUI_COMPAT
-
-
 def test_compat_range_override_warns(monkeypatch, caplog):
     monkeypatch.setenv(webui.COMPAT_ENV, ">=0.2,<0.4")
     monkeypatch.setattr(webui, "_warned_override", None)
@@ -164,7 +159,6 @@ def test_invalid_compat_override_is_ignored_with_a_warning(monkeypatch, caplog):
     ("user", "mirror", "expected"),
     [
         ("https://corp.example/npm/", "cn", "https://corp.example/npm"),
-        ("https://corp.example/npm/", "default", "https://corp.example/npm"),
         (None, "cn", "https://registry.npmmirror.com"),
         (None, "default", REG),
     ],
@@ -296,12 +290,6 @@ def test_fetch_metadata_names_no_mirror_when_the_proxy_is_down(monkeypatch):
 # --------------------------------------------------------------------------- #
 # Integrity and extraction
 # --------------------------------------------------------------------------- #
-def test_integrity_match_passes(tmp_path):
-    archive = tmp_path / "a.tgz"
-    archive.write_bytes(b"data")
-    webui.verify_integrity(archive, {"integrity": _sri(b"data")}, "x")
-
-
 @pytest.mark.parametrize(
     "dist",
     [

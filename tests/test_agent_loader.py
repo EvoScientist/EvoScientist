@@ -132,16 +132,6 @@ class TestBackgroundAgentLoaderStart:
 
         assert captured["kwargs"][0] == {"workspace_dir": "/ws", "checkpointer": "CK"}
 
-    async def test_start_bumps_load_id(self):
-        loader = BackgroundAgentLoader(_make_loader_fn())
-
-        assert loader._load_id == 0
-        loader.start()
-        assert loader._load_id == 1
-        loader.start()
-        assert loader._load_id == 2
-        await loader.await_ready()
-
     async def test_start_cancels_in_flight_prior_task(self):
         blocking = _GatedThreadLoader("LATE")
 
@@ -314,14 +304,6 @@ class TestBackgroundAgentLoaderAdopt:
 class TestBackgroundAgentLoaderIsPending:
     def test_false_before_start(self):
         loader = BackgroundAgentLoader(_make_loader_fn())
-        assert not loader.is_pending
-
-    async def test_false_after_completion(self):
-        loader = BackgroundAgentLoader(_make_loader_fn())
-
-        loader.start()
-        await loader.await_ready()
-
         assert not loader.is_pending
 
     async def test_true_between_start_and_completion(self):

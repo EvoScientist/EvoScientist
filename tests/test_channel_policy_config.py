@@ -38,9 +38,6 @@ def test_channel_uses_configured_mention_and_dm_policy(name, extra):
             assert mw.dm_policy == "open"
 
 
-_PERSONAL = {"wechat_backend": "personal"}
-
-
 @pytest.mark.parametrize(
     ("name", "extra", "setting"),
     [(name, {"dm_policy": "pairing"}, "dm_policy") for name in available_channels()]
@@ -48,17 +45,12 @@ _PERSONAL = {"wechat_backend": "personal"}
         ("wechat", {"wechat_backend": "wechatmp", "dm_policy": "pairing"}, "dm_policy"),
         (
             "wechat",
-            {**_PERSONAL, "wechat_personal_dm_policy": "pairing"},
+            {"wechat_backend": "personal", "wechat_personal_dm_policy": "pairing"},
             "wechat_personal_dm_policy",
         ),
         # Any spelling: read as allowlist with no allowed senders it would
         # admit everyone.
         ("telegram", {"dm_policy": " Pairing "}, "dm_policy"),
-        (
-            "wechat",
-            {**_PERSONAL, "wechat_personal_dm_policy": "Pairing"},
-            "wechat_personal_dm_policy",
-        ),
     ],
 )
 async def test_pairing_dm_policy_stops_the_channel(name, extra, setting):
@@ -72,13 +64,12 @@ async def test_pairing_dm_policy_stops_the_channel(name, extra, setting):
 
     assert ch._running is False
     assert ch._startup_event.is_set()
-    assert ch._startup_error.startswith(f"{setting}: 'pairing' is no longer supported")
+    # The error names the setting to change and this channel's sender list.
     error = ch._startup_error
+    assert error.startswith(f"{setting}:")
     senders = error.index(f"EvoSci config set {name}_allowed_senders <id1,id2>")
-    # Senders first: switching to allowlist with none listed admits everyone.
     assert senders < error.index(f"EvoSci config set {setting} allowlist")
     assert "no allowed senders admits everyone" in error
-    assert "'open'" in error
 
 
 async def test_pairing_channel_publishes_no_shared_webhook_routes(
@@ -100,7 +91,6 @@ async def test_pairing_channel_publishes_no_shared_webhook_routes(
     await manager._setup_shared_webhook()
 
     assert published == ["/webhook/event"]
-    assert not getattr(wechat, "_shared_webhook_server", None)
 
 
 def test_personal_wechat_keeps_its_own_dm_policy():

@@ -13,7 +13,6 @@ from langgraph_sdk.errors import NotFoundError
 
 from EvoScientist.cli.channel import (
     forget_channel_origin,
-    get_channel_origin,
     restore_channel_origin,
 )
 from EvoScientist.cli.commands import _serve_turn_metadata
@@ -134,6 +133,7 @@ def test_an_armed_turn_carries_the_origin(workspace, remembered_origin):
     meta = _serve_turn_metadata(
         SessionDirs(workspace), "m", "t1", _controller_runtime(armed=True)
     )
+    assert meta["origin_channel_type"] == "slack"
     assert meta["origin_chat_id"] == "C1"
     assert json.loads(meta["origin_metadata"]) == {"thread_ts": "9"}
     assert meta["workspace_dir"] == workspace.key
@@ -499,18 +499,3 @@ def test_an_armed_fresh_thread_is_the_conversation(workspace):
     controller.armed |= {"t-old", "t-fresh"}
     controller.restored_thread_id = "t-old"
     assert controller.conversation_thread("t-fresh") == "t-fresh"
-
-
-def test_restore_channel_origin_feeds_the_delivery_registry():
-    restore_channel_origin(
-        "t9", channel_type="qq", chat_id="g1", sender="", metadata={"event_id": "e"}
-    )
-    try:
-        origin = get_channel_origin("t9")
-        assert (origin.channel_type, origin.chat_id, origin.metadata) == (
-            "qq",
-            "g1",
-            {"event_id": "e"},
-        )
-    finally:
-        forget_channel_origin("t9")

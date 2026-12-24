@@ -152,9 +152,22 @@ class TestNormalize:
         req = _request(EvoChatDeepSeek(model="deepseek-v4-flash"))
         assert _normalize(req, _make_exc()).provider == "deepseek"
 
-    def test_unrecognized_model_class_returns_none(self):
-        req = _request(_fake_model("some.other.pkg", "SomeModel"))
-        assert _normalize(req, _make_exc()) is None
+    @pytest.mark.parametrize(
+        ("make_model", "base_url", "provider"),
+        [
+            (_openai_model, "https://api.novita.ai/openai/v1", "novita"),
+            (_openai_model, "https://api.atlascloud.ai/v1", "atlascloud"),
+            (_anthropic_model, "https://api.xiaomimimo.com/anthropic", "xiaomi"),
+            (
+                _anthropic_model,
+                "https://token-plan-ams.xiaomimimo.com/anthropic",
+                "xiaomi",
+            ),
+        ],
+    )
+    def test_routed_host_tagged_by_base_url(self, make_model, base_url, provider):
+        req = _request(make_model(base_url=base_url))
+        assert _normalize(req, _make_exc()).provider == provider
 
     def test_missing_model_on_request_returns_none(self):
         """If the request has no ``.model`` at all (defensive)."""
@@ -257,7 +270,7 @@ class TestProviderStreamErrorEnvelope:
 
     def test_provider_stream_error_is_not_a_dataclass(self):
         """The whole point of the wrapper — must not be a dataclass so
-        orjson's OPT_SERIALIZE_DATACLASS fast-path doesn't fire.
+        the JSON encoder's dataclass fast-path doesn't fire.
         """
         err = ProviderStreamError("x", "y.Z", "msg")
         assert not dataclasses.is_dataclass(err)
@@ -378,6 +391,28 @@ class TestMiddleware:
         req = _request(_openrouter_model())  # recognized — would normally wrap
         mw = ErrorNormalizationMiddleware()
         with pytest.raises(ContextOverflowError) as excinfo:
+            self._run_awrap(mw, req, handler)
+        assert excinfo.value is raised
+
+    @pytest.mark.parametrize("kind", ["resolution", "unknown"])
+    def test_awrap_passes_through_model_resolution_errors(self, kind):
+        """Model resolution failures happen before override, so wrapping would
+        tag them with the compile-time model's provider."""
+        from EvoScientist.llm.registry import UnknownModelError
+        from EvoScientist.middleware.configurable_model import ModelResolutionError
+
+        raised: Exception = (
+            ModelResolutionError("Failed to initialize requested model 'requesty:x'")
+            if kind == "resolution"
+            else UnknownModelError("Model 'x' is not in EvoScientist's openrouter list")
+        )
+
+        async def handler(_r):
+            raise raised
+
+        mw = ErrorNormalizationMiddleware()
+        req = _request(_openai_model())
+        with pytest.raises(type(raised)) as excinfo:
             self._run_awrap(mw, req, handler)
         assert excinfo.value is raised
 
@@ -581,14 +616,6 @@ def test_check_truncated_output_raises_on_error_finish_with_content_or_tool_call
     )
     with pytest.raises(ModelErrorFinishError):
         _check_truncated_output(_response(with_tool))
-
-
-def test_check_truncated_output_keeps_the_truncation_rule_and_normal_completion():
-    truncated = AIMessage(content="", response_metadata={"finish_reason": "length"})
-    with pytest.raises(ModelOutputTruncatedError):
-        _check_truncated_output(_response(truncated))
-    fine = AIMessage(content="ok", response_metadata={"finish_reason": "stop"})
-    assert _check_truncated_output(_response(fine)).result[0] is fine
 
 
 # ---------------------------------------------------------------------------

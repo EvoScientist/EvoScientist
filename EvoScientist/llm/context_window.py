@@ -48,6 +48,8 @@ _KNOWN_MODEL_FAMILIES: list[tuple[str, int]] = [
     ("gemini-3", 1_050_000),
     # Google Gemini 4 family — argon, future variants (1M).
     ("gemini-4", 1_048_576),
+    # Google Gemini Helium (1M); the name carries no version number.
+    ("gemini-helium", 1_048_576),
     # Moonshot Kimi K3 family — 1M context; covers ``kimi-k3`` / ``kimi-k3.1-pro``
     # (native Moonshot), OpenRouter ``moonshotai/...`` and dated slugs.
     ("kimi-k3", 1_048_576),
@@ -66,6 +68,8 @@ _KNOWN_MODEL_FAMILIES: list[tuple[str, int]] = [
     ("mimo-v2.6", 1_048_576),
     # Xiaomi MiMo v2.5 family — base, pro, future variants
     ("mimo-v2.5", 1_050_000),
+    # Mistral 5 family — flash, nano (1M).
+    ("mistral-5", 1_048_576),
     # Meta Muse Spark family — 1.1/1.2/1.3 (OpenRouter ``meta/muse-spark-*``, 1M).
     ("muse-spark", 1_048_576),
     # Meta Muse Wonder (OpenRouter ``meta/muse-wonder``, 1M).

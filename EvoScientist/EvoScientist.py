@@ -354,7 +354,9 @@ def _inject_subagent_middleware(
         ConfigurableModelMiddleware,
         ContextOverflowMapperMiddleware,
         ErrorNormalizationMiddleware,
+        FileDiffMiddleware,
         ModelRefusalDetectionMiddleware,
+        SessionMCPMiddleware,
         SubagentMessageTimestampMiddleware,
         ToolErrorHandlerMiddleware,
         ToolHistoryRepairMiddleware,
@@ -387,11 +389,12 @@ def _inject_subagent_middleware(
             ),
             memory_scheduler=memory_scheduler,
         )
+        model_retry = _model_retry_middleware(
+            cfg, unattended=unattended, honor_run_key=model_retry_honors_run_key
+        )
         middleware = [
             # Retries transient provider failures around everything below.
-            _model_retry_middleware(
-                cfg, unattended=unattended, honor_run_key=model_retry_honors_run_key
-            ),
+            model_retry,
             # Right inside the retry layer — catches provider-SDK exceptions
             # from the model call (including inner middlewares) and
             # normalizes them into a non-dataclass envelope wrapper before
@@ -417,8 +420,10 @@ def _inject_subagent_middleware(
             create_context_editing_middleware(chat_model),
             create_runtime_context_middleware(),
             ToolErrorHandlerMiddleware(),
-            WindowsFilePathMiddleware(),
             TodoListMiddleware(),
+            WindowsFilePathMiddleware(),
+            *([FileDiffMiddleware(backend)] if backend is not None else []),
+            SessionMCPMiddleware(),
             ContextOverflowMapperMiddleware(),
             # Inside the retry layer: marks each provider call for the
             # stream decoder.
@@ -443,7 +448,9 @@ def _inject_subagent_middleware(
                 chat_model if chat_model is not None else _ensure_chat_model()
             )
             middleware.append(
-                create_per_run_summarization_middleware(summarization_model, backend)
+                create_per_run_summarization_middleware(
+                    summarization_model, backend, model_retry=model_retry
+                )
             )
         sa.setdefault("middleware", []).extend(middleware)
 
@@ -969,8 +976,8 @@ def _get_default_middleware(
             the parent only holds a ``task_id`` and has no UI path to surface
             (or resume) an interrupt — the sub-agent would hang forever the
             first time it called ``ask_user``. This mirrors the same reason
-            ``subagents/_factory.py`` deliberately skips ``interrupt_on=`` on
-            the deepagents level. Defaults to False (full middleware list)
+            ``subagents/_factory.py`` deliberately gives async sub-agents no
+            approval middleware. Defaults to False (full middleware list)
             for the CLI's in-process agent.
         cfg: Explicit config to use instead of the cached ``_config``.
         chat_model: Explicit model to bind instead of ``_ensure_chat_model()``
@@ -995,9 +1002,11 @@ def _get_default_middleware(
         ConfigurableModelMiddleware,
         ContextOverflowMapperMiddleware,
         ErrorNormalizationMiddleware,
+        FileDiffMiddleware,
         MessageTimestampMiddleware,
         ModelFallbackMiddleware,
         ModelRefusalDetectionMiddleware,
+        SessionMCPMiddleware,
         SkillPinMiddleware,
         SkillsReloadMiddleware,
         ToolErrorHandlerMiddleware,
@@ -1085,12 +1094,12 @@ def _get_default_middleware(
             from .llm import get_chat_model
 
             tool_selector_model = get_chat_model(model=aux_model, provider=aux_provider)
+    model_retry = _model_retry_middleware(
+        cfg, unattended=unattended, honor_run_key=model_retry_honors_run_key
+    )
     mw = [
-        # Retries transient provider failures around everything below: one
-        # attempt is the primary model plus the fallback chain.
-        _model_retry_middleware(
-            cfg, unattended=unattended, honor_run_key=model_retry_honors_run_key
-        ),
+        # Retries transient provider failures around everything below.
+        model_retry,
         # Right inside the retry layer — catches provider-SDK exceptions
         # from the model call (including exceptions surfaced through inner
         # middlewares) and normalizes them into a non-dataclass envelope
@@ -1106,10 +1115,15 @@ def _get_default_middleware(
         ModelFallbackMiddleware(events=events),
         ContextOverflowMapperMiddleware(),
         ToolErrorHandlerMiddleware(),
-        WindowsFilePathMiddleware(),
         # deepagents 0.7.0 dropped TodoListMiddleware from its defaults;
         # EXPERIMENT_WORKFLOW planning and the todo UI pipeline require it.
         TodoListMiddleware(),
+        WindowsFilePathMiddleware(),
+        # Inside the path rewrite, so it reads the path the tool uses.
+        *([FileDiffMiddleware(backend)] if backend is not None else []),
+        # Before the tool selector, so an editor's tools count toward its
+        # threshold.
+        SessionMCPMiddleware(),
         *create_tool_selector_middleware(
             model=tool_selector_model,
             events=events,
@@ -1206,7 +1220,11 @@ def _get_default_middleware(
     # leave the stock built-in (tests that build the middleware list with
     # no agent backend).
     if backend is not None:
-        mw.append(create_per_run_summarization_middleware(model, backend))
+        mw.append(
+            create_per_run_summarization_middleware(
+                model, backend, model_retry=model_retry
+            )
+        )
 
     # Last on purpose: after_agent hooks run in reverse order, so a revision
     # jumps back to the model before the memory worker launches or the code
@@ -1301,7 +1319,7 @@ def _hitl_when_served(request) -> bool:
 def _build_hitl_interrupt_on(
     *, honor_approve_all: bool
 ) -> dict[str, "InterruptOnConfig"]:
-    """Return the always-armed HITL config for ``create_deep_agent``.
+    """Return the always-armed HITL config for the approval middleware.
 
     The main graph is *always* armed; per-run suppression is left to the
     ``when`` predicate rather than keyed on ``auto_approve`` at construction:
@@ -1309,9 +1327,8 @@ def _build_hitl_interrupt_on(
     the session grant, :func:`_hitl_when_served` (a served graph) only under
     ``hitl_suppressed``. Otherwise a graph built once for an unattended session
     would silently disable HITL for a later attended session on the same
-    shared server. Passing it to ``create_deep_agent`` (not ``HumanInTheLoopMiddleware``)
-    lets declarative sub-agents inherit it while ``AsyncSubAgent`` specs do not —
-    so async agents can't hang on an approval nobody can deliver.
+    shared server. :func:`_with_approvals` arms the main agent and each
+    declarative sub-agent with it.
     """
     from langchain.agents.middleware import InterruptOnConfig
 
@@ -1321,6 +1338,47 @@ def _build_hitl_interrupt_on(
             when=_hitl_when if honor_approve_all else _hitl_when_served,
         )
         for tool in HITL_INTERRUPT_ON
+    }
+
+
+def _with_approvals(kwargs: dict, *, honor_approve_all: bool) -> dict:
+    """*kwargs* for ``create_deep_agent`` with the approval middleware added to
+    the main agent and to each declarative sub-agent.
+
+    Not passed as ``interrupt_on``: deepagents would build LangChain's own
+    middleware, whose requests do not name their tool call. Async and compiled
+    sub-agents get none, as with ``interrupt_on``: an async agent's pause has
+    nobody to answer it.
+    """
+    from .middleware import WindowsFilePathMiddleware
+    from .middleware.hitl import ToolCallApprovalMiddleware
+
+    interrupt_on = _build_hitl_interrupt_on(honor_approve_all=honor_approve_all)
+
+    def with_approval(middleware) -> list:
+        # Outside the path rewrite and the file diff, so both see a reviewer's
+        # edit. After TodoListMiddleware: a thread parked at the approval still
+        # has that one's after_model hook to run.
+        mw = list(middleware)
+        at = next(
+            (i for i, m in enumerate(mw) if m.name == WindowsFilePathMiddleware.name),
+            len(mw),
+        )
+        mw.insert(at, ToolCallApprovalMiddleware(interrupt_on=interrupt_on))
+        return mw
+
+    def armed(spec: dict) -> dict:
+        if "graph_id" in spec or "runnable" in spec:
+            return spec
+        return {
+            **spec,
+            "middleware": with_approval(spec.get("middleware", ())),
+        }
+
+    return {
+        **kwargs,
+        "subagents": [armed(spec) for spec in kwargs.get("subagents", ())],
+        "middleware": with_approval(kwargs.get("middleware", ())),
     }
 
 
@@ -1352,8 +1410,7 @@ def build_main_graph(workspace: Workspace, *, work_dir: str | Path):
     mw = _get_default_middleware(workspace=workspace, work_dir=work_dir, backend=be)
     kwargs = load_mcp_and_build_kwargs(be, mw, workspace=workspace, work_dir=work_dir)
     return create_deep_agent(
-        **kwargs,
-        interrupt_on=_build_hitl_interrupt_on(honor_approve_all=False),
+        **_with_approvals(kwargs, honor_approve_all=False),
     ).with_config({"recursion_limit": cfg.recursion_limit})
 
 
@@ -1481,7 +1538,6 @@ def create_cli_agent(
     )
 
     return create_deep_agent(
-        **kwargs,
+        **_with_approvals(kwargs, honor_approve_all=True),
         checkpointer=checkpointer,
-        interrupt_on=_build_hitl_interrupt_on(honor_approve_all=True),
     ).with_config({"recursion_limit": cfg.recursion_limit})

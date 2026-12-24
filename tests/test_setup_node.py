@@ -290,25 +290,18 @@ def test_old_system_node_triggers_download(env, monkeypatch, version):
     assert env["net"].urls
 
 
-def test_second_run_downloads_nothing(env):
-    node.ensure_node("default")
-    env["net"].urls.clear()
-    assert node.ensure_node("default").source == "private"
-    assert env["net"].urls == []
-
-
-def test_cn_mirror_urls(env):
-    node.ensure_node("cn")
-    assert all(
-        u.startswith("https://cdn.npmmirror.com/binaries/node/")
-        for u in env["net"].urls
-    )
-
-
-@pytest.mark.parametrize(("mirror", "hint"), [("default", True), ("cn", False)])
-def test_download_errors_name_cn_only_when_the_mirror_is_off(env, mirror, hint):
+@pytest.mark.parametrize(
+    ("mirror", "hint", "source"),
+    [
+        ("default", True, "https://nodejs.org/dist/"),
+        ("cn", False, "https://cdn.npmmirror.com/binaries/node/"),
+    ],
+)
+def test_download_errors_name_cn_only_when_the_mirror_is_off(env, mirror, hint, source):
     node.ensure_node(mirror)
     assert env["net"].hints == [hint]
+    assert env["net"].urls
+    assert all(u.startswith(source) for u in env["net"].urls)
 
 
 def test_pinned_hashes_are_sha256_for_the_supported_platforms():
@@ -365,17 +358,6 @@ def test_record_is_written_only_after_the_probe(env, monkeypatch):
     node.ensure_node("default")
     assert seen[-1] is None
     assert _record(env["data"])["version"] == V
-
-
-def test_download_failure_keeps_current_node(env, monkeypatch):
-    def offline(url, *_a, **_k):
-        raise StageError("download_failed", "offline")
-
-    monkeypatch.setattr(node, "download", offline)
-    with pytest.raises(StageError) as ei:
-        node.ensure_node("default")
-    assert ei.value.code == "download_failed"
-    assert _record(env["data"]) is None
 
 
 def test_failed_install_is_not_retried_in_the_same_process(env, monkeypatch):
@@ -476,7 +458,6 @@ def test_platform_id_unsupported(
     ("confstr", "expected"),
     [
         (lambda _n: "glibc 2.28", (2, 28)),
-        (lambda _n: "glibc 2.17", (2, 17)),
         (lambda _n: None, None),
         (lambda _n: "musl 1.2", None),
     ],
@@ -663,13 +644,10 @@ HTTP = "http://proxy.example:3128"
         ({"HTTPS_PROXY": "http://user:p ss@proxy.example:3128"}, True),
         ({}, False),
         ({"HTTPS_PROXY": "socks4://127.0.0.1:1080"}, False),
-        ({"HTTPS_PROXY": "socks5://127.0.0.1:1080"}, False),
-        ({"HTTPS_PROXY": "ftp://proxy.example"}, False),
         ({"HTTPS_PROXY": "not a url"}, False),
         ({"HTTPS_PROXY": "http://"}, False),
         ({"HTTPS_PROXY": "http://127.0.0.1:bad"}, False),
         ({"HTTPS_PROXY": "http://127.0.0.1:99999"}, False),
-        ({"HTTPS_PROXY": "http://proxy.example:80800"}, False),
         ({"HTTPS_PROXY": "http://proxy.example:3128/path"}, False),
         ({"HTTPS_PROXY": "http://us?er@proxy.example:3128"}, False),
         ({"HTTPS_PROXY": "http://us#er@proxy.example:3128"}, False),

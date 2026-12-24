@@ -134,4 +134,9 @@ async def test_the_next_typed_message_is_an_ordinary_turn(tmp_path, screen):
     text, asked = await _turn(agent, message="hello")
     assert (text, asked) == ("working on it", [])
     assert model.calls["draft"] == 1
-    assert (await _values(agent)).get("goal_request") is None
+    values = await _values(agent)
+    assert values.get("goal_request") is None
+    assert [(m.type, str(m.content)) for m in values["messages"]] == [
+        ("human", "hello"),
+        ("ai", "working on it"),
+    ]
