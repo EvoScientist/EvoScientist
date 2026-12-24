@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 from ..base import Channel, ChannelError, RawIncoming
 from ..capabilities import FEISHU as FEISHU_CAPS
 from ..config import BaseChannelConfig
+from ..formatter import MARKDOWN_LINK
 from ..mixins import TokenMixin, WebhookMixin
 
 logger = logging.getLogger(__name__)
@@ -60,7 +61,7 @@ def _parse_inline_text(text: str) -> list[dict]:
         r"`([^`]+)`"  # inline code
         r"|\*\*(.+?)\*\*"  # bold
         r"|~~(.+?)~~"  # strikethrough
-        r"|\[([^\]]+)\]\(([^)]+)\)"  # link
+        rf"|{MARKDOWN_LINK}"  # link
         r"|_(.+?)_"  # italic
     )
     pos = 0

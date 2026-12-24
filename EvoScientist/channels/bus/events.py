@@ -1,8 +1,12 @@
 """Event types for the message bus."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import cached_property
 from typing import Any
+
+from ..interaction import is_slash_command
 
 
 @dataclass
@@ -23,6 +27,22 @@ class InboundMessage:
     metadata: dict[str, Any] = field(default_factory=dict)
     is_group: bool = False
     was_mentioned: bool = True
+    group_history: Callable[[], str] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    @cached_property
+    def agent_content(self) -> str:
+        """Attach context once, reusing the same prompt on a busy-thread retry."""
+        if self.group_history and not is_slash_command(self.content):
+            history = self.group_history()
+            if history:
+                if not self.content:
+                    return history
+                return (
+                    f"{history}\n\n[Current message - respond to this]\n{self.content}"
+                )
+        return self.content
 
     @property
     def sender(self) -> str:
