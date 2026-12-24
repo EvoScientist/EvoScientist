@@ -668,6 +668,25 @@ class TestInboundPipeline:
         await ch._enqueue_raw(raw)
         assert ch._queue.qsize() == 1
 
+    async def test_pipeline_dedup_is_per_chat(self):
+        """The same message ID in another chat is another message."""
+
+        ch = StubChannel()
+        for chat_id in ("c1", "c2", "c1"):
+            await ch._enqueue_raw(
+                RawIncoming(
+                    sender_id="u1", chat_id=chat_id, text="hello", message_id="1"
+                )
+            )
+        assert ch._queue.qsize() == 2
+
+    async def test_pipeline_dedup_lets_messages_without_an_id_through(self):
+        ch = StubChannel()
+        raw = RawIncoming(sender_id="u1", chat_id="c1", text="hello")
+        await ch._enqueue_raw(raw)
+        await ch._enqueue_raw(raw)
+        assert ch._queue.qsize() == 2
+
     async def test_pipeline_allowlist_blocks(self):
         """Non-allowed senders are blocked by the pipeline."""
 

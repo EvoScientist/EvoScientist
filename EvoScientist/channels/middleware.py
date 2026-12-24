@@ -346,7 +346,11 @@ def _trace_named_event(
 
 
 class DedupMiddleware(InboundMiddleware):
-    """Message deduplication using a bounded TTL cache."""
+    """Message deduplication using a bounded TTL cache.
+
+    A message is identified by its chat and its ID: on Telegram an ID is
+    unique only within one chat.
+    """
 
     def __init__(
         self,
@@ -367,7 +371,9 @@ class DedupMiddleware(InboundMiddleware):
         raw: RawIncoming,
         context: dict[str, Any],
     ) -> RawIncoming | None:
-        if raw.message_id and self._cache.is_duplicate(raw.message_id):
+        if raw.message_id and self._cache.is_duplicate(
+            f"{raw.chat_id}:{raw.message_id}"
+        ):
             _trace_context_event(
                 context,
                 "middleware_dedup_drop",
