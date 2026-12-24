@@ -128,8 +128,27 @@ class TestFeishuWebhookEvent:
         channel._http_client = MagicMock()
         channel._access_token = "fake-token"
         channel._token_expires = 9999999999
+        channel._bot_open_id = "ou_bot"
         channel._enqueue_raw = AsyncMock()
         return channel
+
+    @staticmethod
+    def _group_event(text: str, mentions: list[dict]) -> dict:
+        return {
+            "sender": {
+                "sender_id": {"open_id": "ou_sender"},
+                "sender_type": "user",
+            },
+            "message": {
+                "chat_id": "oc_group",
+                "message_type": "text",
+                "message_id": "msg_group",
+                "chat_type": "group",
+                "content": json.dumps({"text": text}),
+                "create_time": "1700000000000",
+                "mentions": mentions,
+            },
+        }
 
     async def test_text_message_v2(self):
         channel = self._make_channel()
@@ -169,7 +188,7 @@ class TestFeishuWebhookEvent:
                 "chat_type": "group",
                 "content": json.dumps({"text": "@_user_1 do something"}),
                 "create_time": "1700000000000",
-                "mentions": [{"key": "@_user_1", "id": {}}],
+                "mentions": [{"key": "@_user_1", "id": {"open_id": "ou_bot"}}],
             },
         }
         await channel._on_message(event)
@@ -177,6 +196,59 @@ class TestFeishuWebhookEvent:
         assert raw.is_group is True
         assert raw.was_mentioned is True
         assert channel._mention_names == ["@_user_1"]
+
+    async def test_group_mention_of_someone_else_is_not_the_bots(self):
+        channel = self._make_channel()
+        alice = {"key": "@_user_1", "id": {"open_id": "ou_alice"}}
+        await channel._on_message(self._group_event("@_user_1 hello", [alice]))
+        raw = channel._enqueue_raw.call_args[0][0]
+        assert raw.was_mentioned is False
+        assert channel._strip_mention(raw.text) == "@_user_1 hello"
+
+    async def test_group_message_strips_only_the_bots_placeholder(self):
+        channel = self._make_channel()
+        alice = {"key": "@_user_1", "id": {"open_id": "ou_alice"}}
+        bot = {"key": "@_user_2", "id": {"open_id": "ou_bot"}}
+        await channel._on_message(
+            self._group_event("@_user_2 ask @_user_1", [alice, bot])
+        )
+        raw = channel._enqueue_raw.call_args[0][0]
+        assert raw.was_mentioned is True
+        assert channel._strip_mention(raw.text) == "ask @_user_1"
+
+    async def test_group_placeholder_is_not_kept_for_the_next_message(self):
+        channel = self._make_channel()
+        bot = {"key": "@_user_1", "id": {"open_id": "ou_bot"}}
+        alice = {"key": "@_user_1", "id": {"open_id": "ou_alice"}}
+        await channel._on_message(self._group_event("@_user_1 1", [bot]))
+        await channel._on_message(self._group_event("@_user_1 hello", [alice]))
+        assert channel._strip_mention("@_user_1 hello") == "@_user_1 hello"
+
+    async def test_bot_open_id_is_read_once_from_bot_info(self):
+        channel = self._make_channel()
+        channel._bot_open_id = ""
+        resp = MagicMock()
+        resp.json.return_value = {"code": 0, "bot": {"open_id": "ou_bot"}}
+        channel._http_client.get = AsyncMock(return_value=resp)
+        bot = {"key": "@_user_1", "id": {"open_id": "ou_bot"}}
+        for _ in range(2):
+            await channel._on_message(self._group_event("@_user_1 1", [bot]))
+        raw = channel._enqueue_raw.call_args[0][0]
+        assert raw.was_mentioned is True
+        assert channel._strip_mention(raw.text) == "1"
+        channel._http_client.get.assert_awaited_once()
+        assert channel._http_client.get.call_args[0][0].endswith(
+            "/open-apis/bot/v3/info"
+        )
+
+    async def test_any_mention_counts_while_bot_open_id_is_unknown(self):
+        channel = self._make_channel()
+        channel._bot_open_id = ""
+        channel._http_client.get = AsyncMock(side_effect=OSError("offline"))
+        bot = {"key": "@_user_1", "id": {"open_id": "ou_bot"}}
+        await channel._on_message(self._group_event("@_user_1 1", [bot]))
+        raw = channel._enqueue_raw.call_args[0][0]
+        assert raw.was_mentioned is True
 
     async def test_group_message_no_mention(self):
         channel = self._make_channel()
