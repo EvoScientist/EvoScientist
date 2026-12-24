@@ -273,7 +273,12 @@ def format_approval_prompt(
         else:
             command = ""
         if command:
-            lines.append(f"  {i}. {name}: {command}")
+            # Channels convert Markdown before sending, so the command goes in a
+            # code block that the conversion keeps as written. A plain line
+            # loses characters the conversion reads as markup: on Telegram
+            # `rm -rf results/_old_/` reads `rm -rf results/old/`.
+            lines.append(f"  {i}. {name}:")
+            lines.append(f"```\n{command}\n```")
         else:
             lines.append(f"  {i}. {name}")
     if not with_buttons:

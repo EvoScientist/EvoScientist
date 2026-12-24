@@ -334,7 +334,7 @@ class TestResolveApproval:
         await I.resolve_approval(REQS, io, I.ApprovalPolicy(), "tg:c1")
         prompt, metadata = io.sent[0]
         # Button channels drop the textual "Reply: 1=..." cue, not the action.
-        assert "execute: rm -rf /tmp/x" in prompt
+        assert "execute:\n```\nrm -rf /tmp/x\n```" in prompt
         assert "Reply: 1=Approve" not in prompt
         assert metadata["buttons"] == [
             {"text": "Approve", "value": "1", "type": "primary"},

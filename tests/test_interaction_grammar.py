@@ -231,8 +231,8 @@ class TestApprovalPromptFormat:
                 {"name": "write_file", "args": {"path": "/out.txt"}},
             ]
         )
-        assert "execute: ls" in got
-        assert "write_file: /out.txt" in got
+        assert "execute:\n```\nls\n```" in got
+        assert "write_file:\n```\n/out.txt\n```" in got
         # The offered options must match what parse_approval_reply accepts.
         for option in ("1=Approve", "2=Reject", "3=Approve all"):
             assert option in got
@@ -249,6 +249,19 @@ class TestApprovalPromptFormat:
         )
         assert "delete" in got
         assert "/results/run-3" in got
+
+    @pytest.mark.parametrize("format_type", ["html", "plain"])
+    def test_command_shows_as_written_after_channel_formatting(self, format_type):
+        # Channels convert Markdown before sending, and a plain line loses
+        # the characters it reads as markup: on Telegram and in plain text
+        # `rm -rf results/_old_/` read `rm -rf results/old/` (#1060).
+        from EvoScientist.channels.formatter import UnifiedFormatter
+
+        got = I.format_approval_prompt(
+            [{"name": "execute", "args": {"command": "rm -rf results/_old_/"}}]
+        )
+        formatted = UnifiedFormatter(format_type).format(got)
+        assert "rm -rf results/_old_/" in formatted
 
     def test_metadata_no_buttons(self):
         assert I.approval_prompt_metadata({"k": "v"}, with_buttons=False) == {"k": "v"}
