@@ -45,24 +45,27 @@ logger = logging.getLogger(__name__)
 
 def _strip_markdown(text: str) -> str:
     """Strip Markdown formatting for plain-text WeChat messages."""
-    # Park fenced code behind placeholders so the inline rules below never
-    # rewrite it (``# x``, ``a**2``, ``foo(_a_)``, ``- item``).
-    code_blocks: list[str] = []
+    # Park code behind placeholders so the rules below never rewrite it
+    # (``# x``, ``a**2``, ``foo(_a_)``, ``- item``).
+    parked: list[str] = []
 
-    def _park_code_block(m: re.Match[str]) -> str:
-        code_blocks.append(m[2] if m[2] is not None else m[3].strip())
-        return f"\x00CODEBLOCK{len(code_blocks) - 1}\x00"
+    def _park(code: str) -> str:
+        parked.append(code)
+        return f"\x00CODE{len(parked) - 1}\x00"
 
     # A fence alone on its line (language tag allowed) closes at the next line
     # that ends in a fence at least as long; any other fence ends at the next ```.
     text = re.sub(
         r"(?m)^[ \t]*(`{3,})[^`\n]*\n([\s\S]*?)(?:\n[ \t]*)?\1`*[ \t]*\r?$"
         r"|```(?:[^`\n]*\n)?([\s\S]*?)```",
-        _park_code_block,
+        lambda m: _park(m[2] if m[2] is not None else m[3].strip()),
         text,
     )
-    # Remove inline code
-    text = re.sub(r"`([^`]+)`", r"\1", text)
+    # Inline code closes at a backtick run of the same length, on the same line
+    # and before any parked block, so a stray backtick can't swallow prose.
+    text = re.sub(
+        r"(?<!`)(`+)(?!`)([^\x00\n]+?)(?<!`)\1(?!`)", lambda m: _park(m[2]), text
+    )
     # Remove bold
     text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
     # Remove italic
@@ -75,10 +78,8 @@ def _strip_markdown(text: str) -> str:
     text = re.sub(r"^#{1,6}\s+", "", text, flags=re.MULTILINE)
     # Convert list items
     text = re.sub(r"^[\-\*]\s+", "• ", text, flags=re.MULTILINE)
-    # Restore the untouched code blocks
-    return re.sub(
-        r"\x00CODEBLOCK(\d+)\x00", lambda m: code_blocks[int(m.group(1))], text
-    )
+    # Restore the untouched code
+    return re.sub(r"\x00CODE(\d+)\x00", lambda m: parked[int(m[1])], text)
 
 
 # ── Config dataclasses ───────────────────────────────────────────

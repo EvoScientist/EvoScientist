@@ -155,18 +155,31 @@ class TestStripMarkdown:
     def test_strip_markdown_removes_code_fences(self, text, expected):
         assert _strip_markdown(text) == expected
 
-    def test_code_block_content_is_not_rewritten(self):
-        cases = [
-            ("```\n# install\n- not a list\n```", "# install\n- not a list"),
-            ("```\nc = a**2 + b**2\n```", "c = a**2 + b**2"),
-            ("```\nfoo(_a_)\n```", "foo(_a_)"),
-        ]
-        for text, expected in cases:
-            assert _strip_markdown(text) == expected
-
-    def test_text_outside_code_block_still_stripped(self):
-        result = _strip_markdown("**bold**\n```\n**keep**\n```\n- item")
-        assert result == "bold\n**keep**\n• item"
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            pytest.param(
+                "**Run**\n```sh\n# a\n- b\n```\n- ok", "Run\n# a\n- b\n• ok", id="fence"
+            ),
+            pytest.param(
+                "Run ```a**2 + b**2```", "Run a**2 + b**2", id="one-line-fence"
+            ),
+            pytest.param("- `a**2 + b**2`", "• a**2 + b**2", id="inline"),
+            pytest.param("``a `_b_` ``", "a `_b_` ", id="double-backtick"),
+            pytest.param(
+                "The ` key\n- **Run** `f(_a_)`",
+                "The ` key\n• Run f(_a_)",
+                id="stray-backtick",
+            ),
+            pytest.param(
+                "The ` key: ```f(_a_)``` or `f(_b_)`",
+                "The ` key: f(_a_) or f(_b_)",
+                id="stray-backtick-before-fence",
+            ),
+        ],
+    )
+    def test_strip_markdown_keeps_code_unchanged(self, text, expected):
+        assert _strip_markdown(text) == expected
 
 
 # ── XML parsing tests ─────────────────────────────────────────────
