@@ -84,6 +84,27 @@ EvoSci mcp edit fs --tools none
 /mcp add brave-search npx --env-ref BRAVE_API_KEY --expose-to research-agent -- -y @modelcontextprotocol/server-brave-search
 ```
 
+### Persistent Cross-Session Memory (Optional)
+
+Add [Claude-Mem](https://github.com/thedotmack/claude-mem) over local `stdio` for persistent cross-session recall (`search` -> `timeline` -> `get_observations`) with zero API keys required for local SQLite/FTS5 reads (requires Node `20.19+` or `22.12+` and Bun `>=1.2.16`):
+
+```bash
+# Terminal (outside a session)
+EvoSci mcp add claude-mem npx -- -y claude-mem@17.18.1 mcp
+
+# Inside a running EvoSci session (run /new afterwards to load it)
+/mcp add claude-mem npx -- -y claude-mem@17.18.1 mcp
+```
+
+Or add the entry directly to `~/.config/evoscientist/mcp.yaml`:
+
+```yaml
+claude-mem:
+  transport: stdio
+  command: npx
+  args: ["-y", "claude-mem@17.18.1", "mcp"]
+```
+
 ## Routing Tools to Specific Agents (`expose_to`)
 
 By default, MCP tools only go to `main`. Route specialized servers straight to the sub-agents that need them—no need to edit `EvoScientist/subagents/*.yaml`. Setting `expose_to` replaces the default, so list `main` too if the main agent should keep the tools (`-e main,research-agent`).
