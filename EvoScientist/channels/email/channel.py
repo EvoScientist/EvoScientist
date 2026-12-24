@@ -87,7 +87,12 @@ def _sender_verified(msg, auth_server: str) -> bool:
     server, checks = _parse_auth_results(header)
     if server != auth_server.lower():
         return False
-    domain = senders[0][1].rpartition("@")[2].lower()
+    address = senders[0][1]
+    # The allow list matches each part of an id split at "|", so an address
+    # quoted into the sender's own would count as that address.
+    if "|" in address:
+        return False
+    domain = address.rpartition("@")[2].lower()
     dmarc = [c for c in checks if c[0] == "dmarc" and c[1] in ("pass", "fail")]
     if dmarc:
         _, result, props = dmarc[0]
