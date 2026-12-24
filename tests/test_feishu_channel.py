@@ -216,6 +216,7 @@ class TestFeishuWebhookEvent:
         [
             (True, 200, "[attachment: {path}]"),
             (True, 404, "[image message - download failed]"),
+            (True, None, "[image message - download failed]"),  # no access token
             (False, 200, "[image message]"),
         ],
     )
@@ -229,6 +230,8 @@ class TestFeishuWebhookEvent:
         channel._http_client.get = AsyncMock(
             return_value=MagicMock(status_code=status, headers={}, content=b"png")
         )
+        if status is None:
+            channel._ensure_token = AsyncMock(side_effect=ChannelError("no token"))
         post_content = {
             "title": "Test",
             "content": [
@@ -256,6 +259,7 @@ class TestFeishuWebhookEvent:
         assert raw.content_annotations == [annotation.format(path=path)]
         downloaded = include_attachments and status == 200
         assert raw.media_files == ([str(path)] if downloaded else [])
+        assert path.exists() == downloaded
 
     async def test_unsupported_msg_type_annotation(self):
         channel = self._make_channel()
