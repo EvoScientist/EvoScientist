@@ -335,7 +335,7 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
             sig_ok = self._crypto.verify_signature(signature, timestamp, nonce, echostr)
             if not sig_ok:
                 logger.warning("WeChat verify: signature mismatch")
-            # Try to decrypt regardless — the decrypted echostr must be returned
+                return web.Response(status=403)
             try:
                 plain_echostr, _ = self._crypto.decrypt(echostr)
                 logger.info("WeChat verify: echostr decrypted successfully")

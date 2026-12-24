@@ -557,6 +557,7 @@ class TestWebhookSignatureBypass:
         plain = hashlib.sha1("".join(sorted(["t", "1", "n"])).encode())
         for query, status in (
             ({"msg_signature": signed.hexdigest(), "echostr": echo}, 200),
+            ({"msg_signature": "wrong", "echostr": echo}, 403),
             ({"signature": plain.hexdigest(), "echostr": "echo"}, 200),
             ({"signature": "wrong", "echostr": "echo"}, 403),
         ):
