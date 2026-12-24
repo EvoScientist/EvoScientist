@@ -99,10 +99,13 @@ class SlackChannel(Channel):
                 event_type = event.get("type", "")
                 if event_type == "message" and "subtype" not in event:
                     is_dm = event.get("channel_type") == "im"
+                    # A mention also arrives as an app_mention with the same ts,
+                    # in either order, and dedup keeps only the first of the two.
+                    mentions_bot = f"<@{self._bot_user_id}>" in event.get("text", "")
                     await self._on_message(
                         event,
                         is_group=not is_dm,
-                        was_mentioned=is_dm,
+                        was_mentioned=is_dm or mentions_bot,
                     )
                 elif event_type == "app_mention":
                     await self._on_message(
