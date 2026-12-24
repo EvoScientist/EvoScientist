@@ -96,14 +96,14 @@ Each block below shows the `config.yaml` keys. `EvoSci channel setup` asks for e
 - **Extra:** `feishu`
 - **Setup:** Create a custom app on [Feishu Open Platform](https://open.feishu.cn/app) (or [Lark](https://open.larksuite.com/app)), copy **App ID** and **App Secret**, enable event `im.message.receive_v1` and permission `im:message:send_as_bot`, and publish. Pick a subscription mode (the default is `webhook`):
   - **WebSocket mode (`feishu_subscription_mode: "websocket"`):** Select **Long Connection (长连接)** in Event Subscriptions—no public IP or tunnel needed. Easiest for most setups.
-  - **Webhook mode (`webhook`, default):** Point the callback URL to `http://<host>:9000/webhook/event` (use `ngrok`/`natapp` locally) and set `feishu_encrypt_key` or `feishu_verification_token` (or both) from the app's **Encryption Strategy** page. The bot refuses to start without one.
+  - **Webhook mode (`webhook`, default):** Set `feishu_verification_token`, plus `feishu_encrypt_key` if the app has an Encrypt Key (both are on the app's **Encryption Strategy** page); the bot refuses to start with neither. Once it runs, point the callback URL to `http://<host>:9000/webhook/event` (use `ngrok`/`natapp` locally).
   ```yaml
   channel_enabled: "feishu"
   feishu_app_id: "cli_..."
   feishu_app_secret: "..."
   feishu_subscription_mode: "websocket"   # default: "webhook"
-  feishu_verification_token: ""           # webhook mode: set this,
-  feishu_encrypt_key: ""                  # this, or both
+  feishu_verification_token: ""           # webhook mode only
+  feishu_encrypt_key: ""                  # webhook mode, if the app has one
   feishu_domain: "https://open.feishu.cn" # https://open.larksuite.com for Lark
   feishu_allowed_senders: ""              # open_id
   feishu_proxy: ""
@@ -124,7 +124,7 @@ Each block below shows the `config.yaml` keys. `EvoSci channel setup` asks for e
   wechat_personal_group_allowed: ""
   wechat_allowed_senders: ""
   ```
-- **WeCom (`wechat_backend: "wecom"`):** In the [WeCom Admin Console](https://work.weixin.qq.com) → **App Management**, create a custom app and copy the **Corp ID**, **AgentId**, and **Secret**. In the app's **Receive Messages → Set API Receive**, set the URL to `http://<host>:9000/wechat/callback` and copy the **Token** and **EncodingAESKey**; the bot refuses to start without them. **Add your server's public IP to Trusted IP** (otherwise calls fail with error `60020`).
+- **WeCom (`wechat_backend: "wecom"`):** In the [WeCom Admin Console](https://work.weixin.qq.com) → **App Management**, create a custom app and copy the **Corp ID**, **AgentId**, and **Secret**. In the app's **Receive Messages → Set API Receive**, set the URL to `http://<host>:9000/wechat/callback` and copy the **Token** and **EncodingAESKey**; the bot refuses to start without them, and has to be running when you save the page. **Add your server's public IP to Trusted IP** (otherwise calls fail with error `60020`).
   ```yaml
   channel_enabled: "wechat"
   wechat_backend: "wecom"
@@ -136,7 +136,7 @@ Each block below shows the `config.yaml` keys. `EvoSci channel setup` asks for e
   wechat_allowed_senders: ""
   wechat_proxy: ""
   ```
-- **Official Account (`wechat_backend: "wechatmp"`):** Requires a verified service account (plain-text replies only). On [mp.weixin.qq.com](https://mp.weixin.qq.com) → **Settings & Development → Basic Configuration**, copy the AppID and AppSecret into `wechat_mp_app_id` / `wechat_mp_app_secret`. Under **Server Configuration**, set the URL to `http://<host>:9000/wechat/callback`, choose a Token and EncodingAESKey for `wechat_mp_token` / `wechat_mp_encoding_aes_key`, and select **Safe Mode (安全模式)**. The bot refuses to start without the Token and EncodingAESKey.
+- **Official Account (`wechat_backend: "wechatmp"`):** Requires a verified service account (plain-text replies only). On the [WeChat Developer Platform](https://developers.weixin.qq.com/platform) → **My Business → Service Account → Basic Information**, copy the AppID and AppSecret into `wechat_mp_app_id` / `wechat_mp_app_secret`, and add your server's public IP to the API IP allow list (otherwise calls fail with error `40164`). Under **Domain & Message Push**, choose a Token and EncodingAESKey and put them in `wechat_mp_token` / `wechat_mp_encoding_aes_key`; the bot refuses to start without them. Once it runs, set the URL to `http://<host>/wechat/callback` (WeChat calls only port 80, or 443 for `https://`, so put a proxy or tunnel in front of port `9000`), select **Safe Mode (安全模式)** and save.
 
 ### DingTalk
 - **Extra:** None.

@@ -5,7 +5,7 @@ import hashlib
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import replace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -27,6 +27,18 @@ from EvoScientist.channels.wechat.crypto import (
 
 
 class TestWeChatChannelInit:
+    async def test_start_refuses_without_an_aes_package(self):
+        config = WeComConfig(
+            corp_id="c", agent_id="1", secret="s", token="t", encoding_aes_key="a" * 43
+        )
+        channel = WeChatChannel(config, backend="wecom")
+        with (
+            patch("EvoScientist.channels.wechat.crypto._HAS_PYCRYPTO", False),
+            patch.dict("sys.modules", {"pyaes": None}),
+            pytest.raises(ChannelError, match="pip install pycryptodome"),
+        ):
+            await channel.start()
+
     async def test_start_raises_without_corp_id(self):
         config = WeComConfig(corp_id="", agent_id="1", secret="s")
         channel = WeChatChannel(config, backend="wecom")
@@ -520,16 +532,17 @@ class TestWebhookSignatureBypass:
         assert resp.status == 403
         channel._safe_process_message.assert_not_called()
 
-    async def test_started_channel_processes_a_signed_message(self):
+    @pytest.mark.parametrize(
+        ("backend", "config"),
+        [
+            ("wecom", WeComConfig(corp_id="corp", agent_id="1", secret="s")),
+            ("wechatmp", WeChatMPConfig(app_id="corp", app_secret="s")),
+        ],
+    )
+    async def test_started_channel_processes_a_signed_message(self, backend, config):
         pytest.importorskip("Crypto")
-        config = WeComConfig(
-            corp_id="corp",
-            agent_id="1",
-            secret="s",
-            token="t",
-            encoding_aes_key="a" * 43,
-        )
-        channel = WeChatChannel(config, backend="wecom")
+        config = replace(config, token="t", encoding_aes_key="a" * 43)
+        channel = WeChatChannel(config, backend=backend)
         channel._shared_webhook_server = True  # no server of its own
         channel._refresh_token = AsyncMock()  # type: ignore[method-assign]
         channel._safe_process_message = AsyncMock()  # type: ignore[assignment]
@@ -573,7 +586,7 @@ class TestWebhookSignatureBypass:
         channel = WeChatChannel(config, backend="wecom")
         channel._safe_process_message = AsyncMock()  # type: ignore[assignment]
         resp = await channel._handle_message(
-            _FakeWeChatRequest(self.PLAINTEXT_FORGED_XML)
+            _FakeWeChatRequest("<xml><Encrypt>x</Encrypt></xml>")
         )
         assert resp.status == 403
         channel._safe_process_message.assert_not_called()

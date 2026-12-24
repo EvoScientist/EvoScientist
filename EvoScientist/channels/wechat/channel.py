@@ -164,12 +164,15 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
                 encoding_aes_key=self.config.encoding_aes_key,
                 app_id=self._get_app_id(),
             )
+            self._crypto.encrypt("")  # every message needs the AES package
         except ValueError as e:
             prefix = "wechat_wecom" if self._backend == "wecom" else "wechat_mp"
             raise ChannelError(
                 f"The WeChat EncodingAESKey is not valid: {e}. Copy it again and run "
                 f"`EvoSci config set {prefix}_encoding_aes_key <key>`."
             ) from None
+        except ImportError as e:
+            raise ChannelError(str(e)) from None
 
         import httpx
 
@@ -241,7 +244,7 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
             page = "the app's Receive Messages page (Set API Receive)"
         else:
             name, prefix = "WeChat Official Account", "wechat_mp"
-            page = "the account's Server Configuration page, with Safe Mode selected"
+            page = "the account's Domain & Message Push page, with Safe Mode selected"
         raise ChannelError(
             f"{name} needs a Token and an EncodingAESKey, or anyone who finds the "
             f"callback URL could send the agent messages. Copy both from {page}, "
@@ -376,8 +379,8 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
         encrypt = xml_data.get("Encrypt", "")
         if not self._crypto or not encrypt:
             logger.warning(
-                "WeChat POST rejected: the message is not encrypted, or the "
-                "channel has not started"
+                "WeChat POST rejected: the channel has not started, or the message "
+                "is not encrypted (set an Official Account to Safe Mode)"
             )
             return web.Response(status=403)
 

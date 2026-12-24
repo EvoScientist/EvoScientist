@@ -354,13 +354,14 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
     async def _start_webhook_mode(self) -> None:
         if not self._can_verify_events():
             raise ChannelError(
-                "Feishu webhook mode needs an Encrypt Key or a Verification Token, "
+                "Feishu webhook mode needs a Verification Token or an Encrypt Key, "
                 "or anyone who finds the webhook URL could send the agent messages. "
-                "Copy one from the app's Encryption Strategy page (under Events & "
-                "Callbacks), then run `EvoSci config set feishu_encrypt_key <key>` or "
-                "`EvoSci config set feishu_verification_token <token>`. Or switch to "
-                "the long connection, which needs neither: "
-                "`EvoSci config set feishu_subscription_mode websocket`."
+                "Copy the token from the app's Encryption Strategy page (under Events "
+                "& Callbacks), then run `EvoSci config set feishu_verification_token "
+                "<token>`. If the app has an Encrypt Key, also run `EvoSci config set "
+                "feishu_encrypt_key <key>`. Or use the long connection, which needs "
+                "neither: run `EvoSci config set feishu_subscription_mode websocket`, "
+                "restart, then select it for the app's events in the Feishu console."
             )
 
         try:
@@ -915,26 +916,37 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
                 logger.exception("Feishu event decryption failed")
                 return web.Response(status=400)
 
+        # A v2 event has the token in its header, a URL check or v1 event in the body.
+        expected = self.config.verification_token
+        if expected and (body.get("header") or body).get("token") != expected:
+            logger.warning(
+                "Feishu event rejected: its token does not match, or it is encrypted "
+                "and feishu_encrypt_key is not set"
+            )
+            return web.Response(status=403)
+
         # ── URL verification challenge ──
         if body.get("type") == "url_verification":
-            expected = self.config.verification_token
-            if expected and body.get("token", "") != expected:
-                logger.warning("Feishu URL verification token mismatch")
-                return web.Response(status=403)
             challenge = body.get("challenge", "")
             return web.json_response({"challenge": challenge})
+
+        # With an Encrypt Key set, Feishu signs all other requests.
+        if self.config.encrypt_key:
+            headers = request.headers
+            signed = (
+                headers.get("X-Lark-Request-Timestamp", "")
+                + headers.get("X-Lark-Request-Nonce", "")
+                + self.config.encrypt_key
+            )
+            digest = hashlib.sha256(signed.encode() + await request.read()).hexdigest()
+            if digest != headers.get("X-Lark-Signature"):
+                logger.warning("Feishu event signature mismatch")
+                return web.Response(status=403)
 
         # ── v2 event schema ──
         schema = body.get("schema")
         if schema == "2.0":
             header = body.get("header", {})
-
-            # Verify token if configured
-            if self.config.verification_token:
-                token = header.get("token", "")
-                if token != self.config.verification_token:
-                    logger.warning("Feishu event token mismatch")
-                    return web.Response(status=403)
 
             event_type = header.get("event_type", "")
             logger.info(f"Feishu v2 event received: {event_type}")
@@ -946,12 +958,6 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
         # ── v1 event schema (legacy) ──
         elif "event" in body:
-            if self.config.verification_token:
-                token = body.get("token", "")
-                if token != self.config.verification_token:
-                    logger.warning("Feishu event token mismatch (v1)")
-                    return web.Response(status=403)
-
             event = body["event"]
             msg_type = event.get("type", "")
             logger.info(f"Feishu v1 event received: type={msg_type}")

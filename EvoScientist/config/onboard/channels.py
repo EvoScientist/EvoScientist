@@ -512,8 +512,7 @@ def _step_channels(
                 raise KeyboardInterrupt()
             updates["wechat_backend"] = wechat_backend
 
-            # Neither backend starts with one of these blank, so each is asked
-            # until it has a value.
+            # Neither backend starts with one of these blank.
             wechat_fields_for_backend: list[tuple[str, str, bool]] = []
             if wechat_backend == "wecom":
                 wechat_fields_for_backend = [
@@ -524,6 +523,10 @@ def _step_channels(
                     ("wechat_wecom_encoding_aes_key", "WeCom EncodingAESKey", True),
                 ]
             elif wechat_backend == "wechatmp":
+                console.print(
+                    "  [dim]On the account's Domain & Message Push page, select Safe"
+                    " Mode: messages sent in Plaintext Mode are refused.[/dim]"
+                )
                 wechat_fields_for_backend = [
                     ("wechat_mp_app_id", "Official Account App ID", False),
                     ("wechat_mp_app_secret", "Official Account App Secret", True),
@@ -560,7 +563,7 @@ def _step_channels(
                         value = value.strip()
                         if not value and current:
                             break  # keep existing
-                        if not value:
+                        if not value and "wechat" not in _currently_enabled:
                             console.print(
                                 f"  [yellow]{prompt_label} is required to "
                                 "enable WeChat. Press Ctrl+C to cancel.[/yellow]"
@@ -714,13 +717,50 @@ def _step_channels(
             sub_mode = questionary.select(
                 "Subscription mode:",
                 choices=mode_choices,
-                default="webhook",
+                default=(
+                    "websocket"
+                    if config.feishu_subscription_mode == "websocket"
+                    else "webhook"
+                ),
                 style=WIZARD_STYLE,
                 qmark=f"  {QMARK}",
                 use_indicator=True,
             ).ask()
             if sub_mode is None:
                 raise KeyboardInterrupt()
+            if sub_mode == "webhook":
+                # Webhook mode refuses to start without one of these. Both are
+                # credentials, so use password(): they must not echo.
+                console.print(
+                    "  [dim]The Verification Token and the Encrypt Key are on the"
+                    " app's Encryption Strategy page. With neither, the bot uses"
+                    " WebSocket mode:[/dim]"
+                )
+                for field_name, prompt_label in [
+                    ("feishu_verification_token", "Verification Token"),
+                    ("feishu_encrypt_key", "Encrypt Key (if the app has one)"),
+                ]:
+                    current = getattr(config, field_name, "")
+                    masked_hint = f" (current: ***{current[-4:]})" if current else ""
+                    value = questionary.password(
+                        f"{prompt_label}{masked_hint}:",
+                        style=WIZARD_STYLE,
+                        qmark=f"  {QMARK}",
+                    ).ask()
+                    if value is None:
+                        raise KeyboardInterrupt()
+                    # Enter keeps an existing value.
+                    updates[field_name] = value.strip() or current
+                if not (
+                    updates["feishu_verification_token"]
+                    or updates["feishu_encrypt_key"]
+                ):
+                    console.print(
+                        "  [yellow]No key given: using WebSocket mode. Once the bot"
+                        " runs, select the long connection for the app's events in"
+                        " the Feishu console.[/yellow]"
+                    )
+                    sub_mode = "websocket"
             updates["feishu_subscription_mode"] = sub_mode
 
             if sub_mode == "websocket":
@@ -749,38 +789,6 @@ def _step_channels(
                                 f"  [dim]Run manually:[/dim] {pip_install_hint()} "
                                 '"lark-oapi>=1.4.0"'
                             )
-            else:
-                # Webhook mode refuses to start without one of these. Both are
-                # credentials, so use password(): they must not echo.
-                console.print(
-                    "  [dim]Webhook mode needs one of these to check that messages"
-                    " come from Feishu (press Enter to skip the other):[/dim]"
-                )
-                verification_fields = [
-                    ("feishu_verification_token", "Verification Token"),
-                    ("feishu_encrypt_key", "Encrypt Key"),
-                ]
-                while True:
-                    for field_name, prompt_label in verification_fields:
-                        current = getattr(config, field_name, "")
-                        masked_hint = (
-                            f" (current: ***{current[-4:]})" if current else ""
-                        )
-                        value = questionary.password(
-                            f"{prompt_label}{masked_hint}:",
-                            style=WIZARD_STYLE,
-                            qmark=f"  {QMARK}",
-                        ).ask()
-                        if value is None:
-                            raise KeyboardInterrupt()
-                        # Enter keeps an existing value.
-                        updates[field_name] = value.strip() or current
-                    if any(updates[name] for name, _ in verification_fields):
-                        break
-                    console.print(
-                        "  [yellow]A Verification Token or an Encrypt Key is"
-                        " required for webhook mode. Press Ctrl+C to cancel.[/yellow]"
-                    )
 
         # Allowed senders (common for all channels)
         senders_field = f"{ch_name}_allowed_senders"
