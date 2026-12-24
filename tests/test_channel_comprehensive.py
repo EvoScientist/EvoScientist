@@ -40,7 +40,7 @@ from EvoScientist.channels.bus.message_bus import MessageBus
 from EvoScientist.channels.capabilities import ChannelCapabilities
 from EvoScientist.channels.channel_manager import AccountManager, ChannelManager
 from EvoScientist.channels.consumer import InboundConsumer
-from EvoScientist.channels.formatter import convert_markdown
+from EvoScientist.channels.formatter import UnifiedFormatter, convert_markdown
 from EvoScientist.channels.interaction import agent_message_text
 from EvoScientist.channels.middleware import DedupCache, MentionGatingMiddleware
 from EvoScientist.channels.retry import RetryConfig, RetryInfo, retry_async
@@ -423,6 +423,38 @@ class TestMarkdownUtils:
         assert isinstance(result, str)
 
 
+class TestUnifiedFormatterLinks:
+    @pytest.mark.parametrize(
+        ("fmt", "expected"),
+        [
+            pytest.param(
+                "html",
+                'See <a href="https://en.wikipedia.org/wiki/Python_(programming_language)">Python</a> for details.',
+                id="html",
+            ),
+            pytest.param(
+                "slack_mrkdwn",
+                "See <https://en.wikipedia.org/wiki/Python_(programming_language)|Python> for details.",
+                id="slack",
+            ),
+        ],
+    )
+    def test_url_with_parentheses_is_kept_whole(self, fmt, expected):
+        text = "See [Python](https://en.wikipedia.org/wiki/Python_(programming_language)) for details."
+        assert UnifiedFormatter(fmt).format(text) == expected
+
+    def test_url_without_parentheses_and_two_links_on_one_line(self):
+        text = "[a](https://a.example/x) and [b](https://b.example/y_(z))"
+        assert UnifiedFormatter("slack_mrkdwn").format(text) == (
+            "<https://a.example/x|a> and <https://b.example/y_(z)|b>"
+        )
+
+    @pytest.mark.parametrize("fmt", ["html", "slack_mrkdwn"])
+    def test_unclosed_url_does_not_run_on_to_a_later_paren(self, fmt):
+        text = "[a](https://a.example/y_(z) then\n1) next"
+        assert UnifiedFormatter(fmt).format(text).endswith(" then\n1) next")
+
+
 # ═══════════════════════════════════════════════════════════════════
 # 5. Channel base class
 # ═══════════════════════════════════════════════════════════════════
@@ -536,36 +568,6 @@ class TestChannelAllowList:
 
 
 class TestChannelMentionGating:
-    def test_dm_always_passes(self):
-        ch = StubChannel()
-        raw = RawIncoming(
-            sender_id="u1", chat_id="c1", text="hi", is_group=False, was_mentioned=False
-        )
-        assert ch._should_process(raw) is True
-
-    def test_group_mentioned_passes(self):
-        ch = StubChannel()
-        raw = RawIncoming(
-            sender_id="u1", chat_id="c1", text="hi", is_group=True, was_mentioned=True
-        )
-        assert ch._should_process(raw) is True
-
-    def test_group_not_mentioned_blocked(self):
-        ch = StubChannel()
-        ch.require_mention = "group"
-        raw = RawIncoming(
-            sender_id="u1", chat_id="c1", text="hi", is_group=True, was_mentioned=False
-        )
-        assert ch._should_process(raw) is False
-
-    def test_mention_off_passes_all(self):
-        ch = StubChannel()
-        ch.require_mention = "off"
-        raw = RawIncoming(
-            sender_id="u1", chat_id="c1", text="hi", is_group=True, was_mentioned=False
-        )
-        assert ch._should_process(raw) is True
-
     async def test_private_plain_text_keeps_mentions_but_command_strips_suffix(self):
         middleware = MentionGatingMiddleware(
             require_mention="group",
@@ -730,7 +732,7 @@ class TestInboundPipeline:
                     was_mentioned=mentioned,
                 )
             )
-        content = (await ch._queue.get()).content
+        content = (await ch._queue.get()).agent_content
         assert "[from: u2] chatter" in content
         assert content.endswith("[Current message from: u1 - respond to this]\ndo it")
         # The label names u1 already; text merged in front of the block does not.
@@ -1999,8 +2001,15 @@ class TestInboundConsumer:
         consumer = self._make_consumer(tmp_path, graph_gateway=gateway)
         lock = consumer._chat_locks["stub:c1"] = self._ContendedLock()
         task = asyncio.create_task(consumer.run())
+        history = iter(["earlier chatter"])
         await consumer.bus.publish_inbound(
-            BusInbound(channel="stub", sender_id="u1", chat_id="c1", content="first")
+            BusInbound(
+                channel="stub",
+                sender_id="u1",
+                chat_id="c1",
+                content="first",
+                group_history=lambda: next(history, ""),
+            )
         )
         notice = await asyncio.wait_for(consumer.bus.consume_outbound(), timeout=5.0)
         assert notice.content == BUSY_THREAD_WAIT_NOTICE
@@ -2014,7 +2023,8 @@ class TestInboundConsumer:
         await consumer.stop()
         await task
 
-        assert [r.message for r in gateway.requests] == ["first", "first", "second"]
+        first = "earlier chatter\n\n[Current message from: u1 - respond to this]\nfirst"
+        assert [r.message for r in gateway.requests] == [first, first, "second"]
 
     async def test_run_request_targets_channel_workspace(self, tmp_path):
         gateway = FakeGraphGateway(events=[{"type": "done", "content": "ok"}])

@@ -365,7 +365,6 @@ class TestPatch:
             "signal_cli_path",
             "dm_policy",
             "require_mention",
-            "allowed_channels",
             "discord_allowed_channels",
             "slack_allowed_channels",
             "wechat_personal_dm_policy",

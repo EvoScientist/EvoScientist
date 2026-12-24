@@ -496,7 +496,9 @@ class InboundConsumer:
         # of starting a fresh agent turn.  The engine parses it (stop /
         # cancel / choice / approval grammar), so the registry only routes
         # text plus the original inbound context — one path for both flows.
-        if self._reply_registry.try_resolve(session_key, msg.content, context=msg):
+        if msg.content and self._reply_registry.try_resolve(
+            session_key, msg.content, context=msg
+        ):
             return
 
         # Resolved only for real agent turns — a consumed prompt reply must
@@ -504,6 +506,9 @@ class InboundConsumer:
         channel = self._get_channel(msg.channel)
 
         async with self._chat_locks[session_key]:
+            # An earlier turn may have claimed all of a bare mention's history.
+            if not msg.content and not msg.media and not msg.agent_content:
+                return
             # Under the lock: the turn before may have dropped the chat's
             # thread (a pause it could not close).
             thread_id = await self._get_thread_id(session_key)
@@ -625,7 +630,7 @@ class InboundConsumer:
         caller can refeed it as a new agent turn after this one unwinds.
         """
         stream_input: GraphRunInput = agent_message_text(
-            msg.content, msg.sender_id, is_group=msg.is_group
+            msg.agent_content, msg.sender_id, is_group=msg.is_group
         )
         # A reply to start a new turn once this one ends; lost if it fails.
         refeed_msg: InboundMessage | None = None
