@@ -1919,8 +1919,15 @@ class TestInboundConsumer:
         consumer = self._make_consumer(tmp_path, graph_gateway=gateway)
         lock = consumer._chat_locks["stub:c1"] = self._ContendedLock()
         task = asyncio.create_task(consumer.run())
+        history = iter(["earlier chatter"])
         await consumer.bus.publish_inbound(
-            BusInbound(channel="stub", sender_id="u1", chat_id="c1", content="first")
+            BusInbound(
+                channel="stub",
+                sender_id="u1",
+                chat_id="c1",
+                content="first",
+                group_history=lambda: next(history, ""),
+            )
         )
         notice = await asyncio.wait_for(consumer.bus.consume_outbound(), timeout=5.0)
         assert notice.content == BUSY_THREAD_WAIT_NOTICE
@@ -1934,7 +1941,8 @@ class TestInboundConsumer:
         await consumer.stop()
         await task
 
-        assert [r.message for r in gateway.requests] == ["first", "first", "second"]
+        first = "earlier chatter\n\n[Current message - respond to this]\nfirst"
+        assert [r.message for r in gateway.requests] == [first, first, "second"]
 
     async def test_run_request_targets_channel_workspace(self, tmp_path):
         gateway = FakeGraphGateway(events=[{"type": "done", "content": "ok"}])
