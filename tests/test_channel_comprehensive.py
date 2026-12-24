@@ -659,48 +659,26 @@ class TestChannelBuildInbound:
 class TestInboundPipeline:
     """Tests for the new middleware-based inbound pipeline in _enqueue_raw()."""
 
-    async def test_pipeline_dedup(self):
-        """Duplicate messages are dropped by the pipeline."""
-
+    @pytest.mark.parametrize(
+        ("ids", "queued"),
+        [
+            ([("c1", "1"), ("c1", "1")], 1),
+            ([("c1", "1"), ("c2", "1"), ("c1", "1")], 2),  # per-chat numbering
+            ([("a", "b:c"), ("a:b", "c")], 2),
+            ([("c1", ""), ("c1", "")], 2),
+        ],
+        ids=["redelivery", "other-chat", "colon-in-id", "no-message-id"],
+    )
+    async def test_pipeline_dedup(self, ids, queued):
+        """A redelivery is dropped; the same ID in another chat is not."""
         ch = StubChannel()
-        raw = RawIncoming(sender_id="u1", chat_id="c1", text="hello", message_id="m1")
-        await ch._enqueue_raw(raw)
-        await ch._enqueue_raw(raw)
-        assert ch._queue.qsize() == 1
-
-    async def test_pipeline_dedup_is_per_chat(self):
-        """The same message ID in another chat is another message."""
-
-        ch = StubChannel()
-        for chat_id in ("c1", "c2", "c1"):
+        for chat_id, message_id in ids:
             await ch._enqueue_raw(
                 RawIncoming(
-                    sender_id="u1", chat_id=chat_id, text="hello", message_id="1"
+                    sender_id="u1", chat_id=chat_id, text="hello", message_id=message_id
                 )
             )
-        assert ch._queue.qsize() == 2
-
-    async def test_pipeline_dedup_keeps_chat_and_message_id_apart(self):
-        """IDs with a colon can't be confused with another chat's."""
-
-        ch = StubChannel()
-        for chat_id, message_id in (("a", "b:c"), ("a:b", "c")):
-            await ch._enqueue_raw(
-                RawIncoming(
-                    sender_id="u1",
-                    chat_id=chat_id,
-                    text="hello",
-                    message_id=message_id,
-                )
-            )
-        assert ch._queue.qsize() == 2
-
-    async def test_pipeline_dedup_lets_messages_without_an_id_through(self):
-        ch = StubChannel()
-        raw = RawIncoming(sender_id="u1", chat_id="c1", text="hello")
-        await ch._enqueue_raw(raw)
-        await ch._enqueue_raw(raw)
-        assert ch._queue.qsize() == 2
+        assert ch._queue.qsize() == queued
 
     async def test_pipeline_allowlist_blocks(self):
         """Non-allowed senders are blocked by the pipeline."""
