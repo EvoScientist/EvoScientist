@@ -156,7 +156,9 @@ class TestStripMarkdown:
         ("text", "expected"),
         [
             pytest.param(
-                "**Run**\n```sh\n# a\n- b\n```\n- ok", "Run\n# a\n- b\n• ok", id="fence"
+                "**Run** `a**2` or `f(_b_)`:\n```sh\n# a\n- b\n```\n- ok",
+                "Run a**2 or f(_b_):\n# a\n- b\n• ok",
+                id="fence",
             ),
             pytest.param(
                 "Run ```a**2 + b**2```", "Run a**2 + b**2", id="one-line-fence"
