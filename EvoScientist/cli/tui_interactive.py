@@ -3432,7 +3432,7 @@ def run_textual_interactive(
                 graph_gateway, _close_target, _close_tid
             )
             await self._acknowledge_rubric(_close_tid)
-            return response
+            return state.with_media_notice(response)
 
         async def _run_turn(
             self,

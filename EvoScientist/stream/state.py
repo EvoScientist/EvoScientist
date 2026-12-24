@@ -104,6 +104,8 @@ class StreamState:
         self.response_text = ""
         self.tool_calls = []
         self.tool_results = []
+        # A later read or write can retry a failed copy in the same turn.
+        self.failed_media_copies: set[str] = set()
         self.is_thinking = False
         self.is_responding = False
         self.is_processing = False
@@ -144,6 +146,17 @@ class StreamState:
         # Cached Markdown object for Rich CLI display (avoids O(n²) re-parsing)
         self._cached_md_text: str = ""
         self._cached_md: object | None = None
+
+    def with_media_notice(self, text: str) -> str:
+        """Report outstanding copy failures once, without exposing local paths."""
+        if not self.failed_media_copies:
+            return text
+        notice = (
+            "An attachment was not sent because it could not be copied."
+            if len(self.failed_media_copies) == 1
+            else "Some attachments were not sent because they could not be copied."
+        )
+        return f"{text}\n\n{notice}" if text.strip() else notice
 
     def get_response_markdown(self):
         """Return cached Markdown object, only re-parsing when text changes."""

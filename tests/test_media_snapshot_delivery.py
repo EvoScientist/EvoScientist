@@ -30,11 +30,6 @@ def _result_event(state: display.StreamState, path: str) -> dict:
     return result
 
 
-def _cleanup(path: str) -> None:
-    cleanup = getattr(path, "cleanup", None)
-    cleanup()
-
-
 def test_snapshot_is_sent_and_cleanup_removes_it(tmp_path):
     original = tmp_path / "fig.png"
     original.write_bytes(b"original")
@@ -45,6 +40,8 @@ def test_snapshot_is_sent_and_cleanup_removes_it(tmp_path):
     display.forward_media_result(state, result, set(), sent.append, tmp_path)
     assert len(sent) == 1
     snapshot = Path(sent[0])
+    assert snapshot != original
+    assert snapshot.name == "fig.png"
     assert snapshot.read_bytes() == b"original"
 
     # A later write or delete in the same turn cannot change what is delivered.
@@ -53,31 +50,8 @@ def test_snapshot_is_sent_and_cleanup_removes_it(tmp_path):
     original.unlink()
     assert snapshot.read_bytes() == b"original"
 
-    _cleanup(sent[0])
+    display.release_media_snapshot(sent[0])
     assert not snapshot.exists()
-
-
-def test_snapshot_is_not_queued_when_the_file_is_already_gone(tmp_path):
-    missing = tmp_path / "gone.png"
-    state = display.StreamState()
-    result = _result_event(state, str(missing))
-    sent: list[str] = []
-
-    display.forward_media_result(state, result, set(), sent.append, tmp_path)
-    assert sent == []
-
-
-def test_a_snapshot_keeps_the_file_suffix(tmp_path):
-    original = tmp_path / "report.pdf"
-    original.write_bytes(b"pdf")
-    state = display.StreamState()
-    result = _result_event(state, str(original))
-    sent: list[str] = []
-
-    display.forward_media_result(state, result, set(), sent.append, tmp_path)
-    assert Path(sent[0]) != original
-    assert Path(sent[0]).name == "report.pdf"
-    _cleanup(sent[0])
 
 
 @pytest.mark.parametrize(
@@ -169,6 +143,44 @@ def test_copy_failure_does_not_abort_or_mark_as_sent(
     assert set(root.iterdir()) == before
     assert "Could not copy media file" in caplog.text
     assert src.read_bytes() == b"original"
+    assert state.with_media_notice("") == (
+        "An attachment was not sent because it could not be copied."
+    )
+
+    # A successful retry in this turn must clear the warning.
+    display.forward_media_result(state, event, seen, queued.append, tmp_path)
+    (copy,) = queued
+    try:
+        assert state.with_media_notice("done") == "done"
+    finally:
+        display.release_media_snapshot(copy)
+
+
+def test_one_notice_for_remaining_failures_after_retry(tmp_path, monkeypatch):
+    state = display.StreamState()
+    seen = set()
+    queued = []
+    with monkeypatch.context() as m:
+        m.setattr(display, "_snapshot_media_file", lambda _path: None)
+        for name in ("private.png", "other.png", "private.png"):
+            (tmp_path / name).write_bytes(b"data")
+            event = _result_event(state, "/" + name)
+            display.forward_media_result(state, event, seen, queued.append, tmp_path)
+    assert not queued
+    assert state.with_media_notice("done") == (
+        "done\n\nSome attachments were not sent because they could not be copied."
+    )
+
+    # Different spellings of the same file should clear the same failure.
+    retry = _result_event(state, "private.png")
+    display.forward_media_result(state, retry, seen, queued.append, tmp_path)
+    (copy,) = queued
+    try:
+        assert state.with_media_notice("done") == (
+            "done\n\nAn attachment was not sent because it could not be copied."
+        )
+    finally:
+        display.release_media_snapshot(copy)
 
 
 def test_snapshot_left_in_queue_is_deleted_on_exit(tmp_path, monkeypatch):

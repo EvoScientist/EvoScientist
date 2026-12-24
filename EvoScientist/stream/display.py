@@ -309,7 +309,9 @@ def forward_media_result(
             return
     snapshot = _snapshot_media_file(real_path)
     if snapshot is None:
+        state.failed_media_copies.add(real_path)
         return
+    state.failed_media_copies.discard(real_path)
     media_sent.add(path)
     send_fn(snapshot)
 
@@ -2033,7 +2035,7 @@ def _run_streaming(
         on_todo: Optional sync callback receiving todo items list.
             Called at most once per round, at the first successful
             write_todos result that leaves a non-empty list.
-        on_file_write: Optional sync callback receiving the real filesystem path
+        on_file_write: Optional sync callback receiving the path of a temporary copy
             when the agent or a sub-agent writes or reads a media file
             (image/pdf/audio/video) via write_file or read_file.
         work_dir: The folder the agent works in; virtual paths in tool calls
@@ -2108,7 +2110,7 @@ def _run_streaming(
     def _stopped_response() -> str:
         _, final_text = build_stopped_response_text(state.response_text)
         state.response_text = final_text
-        return final_text
+        return state.with_media_notice(final_text)
 
     from ..backends import approve_all_configurable_extra
     from ..rubric_session import merge_configurable_extra
@@ -2384,7 +2386,7 @@ def _run_streaming(
         finally:
             if close_handle is not None:
                 _unregister_stream_cancel_handle(cancel_scope, close_handle)
-        text = (state.response_text or "").strip()
+        text = state.with_media_notice((state.response_text or "").strip())
         if not at_limit or hitl_outcome_fn is None:
             return text
         from ..channels.hitl_budget import channel_response_with_budget_stop
@@ -2611,7 +2613,7 @@ def _run_streaming(
             # Everything (tools, thinking, todos, response) is already on screen
             # from Live's final frame (transient=False). No need to re-print.
 
-            return (state.response_text or "").strip()
+            return state.with_media_notice((state.response_text or "").strip())
     finally:
         discard_stream_cancel(cancel_scope)
 
