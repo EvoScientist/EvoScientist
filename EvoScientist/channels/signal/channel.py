@@ -443,16 +443,21 @@ class SignalChannel(Channel):
         fut: asyncio.Future = loop.create_future()
         self._pending_rpcs[rpc_id] = fut
 
-        line = json.dumps(request) + "\n"
-        self._writer.write(line.encode())
-        await self._writer.drain()
-
         try:
+            line = json.dumps(request) + "\n"
+            self._writer.write(line.encode())
+            await self._writer.drain()
             return await asyncio.wait_for(fut, timeout=timeout)
         except TimeoutError:
-            self._pending_rpcs.pop(rpc_id, None)
             logger.warning(f"Signal RPC '{method}' timed out after {timeout}s")
             return None
+        finally:
+            self._pending_rpcs.pop(rpc_id, None)
+            if fut.done() and not fut.cancelled():
+                # Stop can end the future, or the response can arrive, before
+                # this call reaches the wait (write or drain raised): retrieve
+                # the error so asyncio does not log it as never retrieved.
+                fut.exception()
 
     async def _send_chunk(
         self,
