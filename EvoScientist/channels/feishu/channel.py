@@ -659,15 +659,15 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
         Returns the local file path on success, or None on failure.
         """
-        token = await self._ensure_token()
         resource_type = "image" if msg_type == "image" else "file"
         url = (
             f"{self.config.feishu_domain}"
             f"/open-apis/im/v1/messages/{message_id}"
             f"/resources/{file_key}?type={resource_type}"
         )
-        headers = {"Authorization": f"Bearer {token}"}
         try:
+            token = await self._ensure_token()
+            headers = {"Authorization": f"Bearer {token}"}
             resp = await self._http_client.get(url, headers=headers, timeout=30)
             if resp.status_code != 200:
                 logger.warning(f"Feishu media download failed: HTTP {resp.status_code}")

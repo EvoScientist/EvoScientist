@@ -359,6 +359,40 @@ class TestFeishuWebhookEvent:
             "[attachment: /tmp/feishu_pic2.jpg]",
         ]
 
+    async def test_post_message_keeps_text_when_token_refresh_fails(self):
+        channel = self._make_channel()
+        channel._access_token = None
+        channel._token_expires = 0
+        channel._http_client.post = AsyncMock(side_effect=RuntimeError("network down"))
+        post_content = {
+            "title": "Look",
+            "content": [
+                [
+                    {"tag": "text", "text": "See this"},
+                    {"tag": "img", "image_key": "img_1"},
+                ]
+            ],
+        }
+        event = {
+            "sender": {
+                "sender_id": {"open_id": "ou_test"},
+                "sender_type": "user",
+            },
+            "message": {
+                "chat_id": "oc_chat",
+                "message_type": "post",
+                "message_id": "msg_post_token",
+                "chat_type": "p2p",
+                "content": json.dumps(post_content),
+                "create_time": "1700000000000",
+            },
+        }
+        await channel._on_message(event)
+        raw = channel._enqueue_raw.call_args[0][0]
+        assert raw.text == "Look\nSee this"
+        assert raw.media_files == []
+        assert raw.content_annotations == ["[image in post - download failed]"]
+
     async def test_post_message_with_only_image_keeps_message(self):
         channel = self._make_channel()
         channel._download_media = AsyncMock()
