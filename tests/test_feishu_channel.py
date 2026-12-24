@@ -747,6 +747,7 @@ class TestFeishuWebhookSignatureBypass:
         channel = self._make_channel_with_encrypt_key()
         resp = await channel._handle_event(_FakeFeishuRequest(self.FORGED_V2_EVENT))
         assert resp.status == 403
+        assert channel._ws_event_queue.empty()
         channel._on_message.assert_not_called()
 
     async def test_non_dict_body_rejected_when_encrypt_key_configured(self):
@@ -755,10 +756,11 @@ class TestFeishuWebhookSignatureBypass:
         for junk in ([1, 2, 3], "string-body", 42):
             resp = await channel._handle_event(_FakeFeishuRequest(junk))
             assert resp.status == 403, f"body={junk!r} should be rejected"
+        assert channel._ws_event_queue.empty()
         channel._on_message.assert_not_called()
 
-    async def test_encrypted_body_decrypts_and_processes(self):
-        """A valid encrypted body → 200, agent reached (no behavior change)."""
+    async def test_encrypted_body_decrypts_and_queues(self):
+        """A valid encrypted body → 200, event queued for the consumer."""
         channel = self._make_channel_with_encrypt_key()
         decrypted_event = self.FORGED_V2_EVENT
         with patch.object(
@@ -768,11 +770,122 @@ class TestFeishuWebhookSignatureBypass:
                 _FakeFeishuRequest({"encrypt": "encrypted-blob"})
             )
         assert resp.status == 200
-        channel._on_message.assert_called_once()
+        queued = channel._ws_event_queue.get_nowait()
+        assert queued["message"]["message_id"] == "om_msg"
+        channel._on_message.assert_not_called()
 
     async def test_plaintext_accepted_when_encrypt_key_not_configured(self):
         """No-regression: plaintext mode keeps working when no encrypt_key."""
         channel = self._make_channel_without_encrypt_key()
         resp = await channel._handle_event(_FakeFeishuRequest(self.FORGED_V2_EVENT))
         assert resp.status == 200
-        channel._on_message.assert_called_once()
+        queued = channel._ws_event_queue.get_nowait()
+        assert queued["message"]["message_id"] == "om_msg"
+        channel._on_message.assert_not_called()
+
+
+def _v2_envelope(message_id: str, text: str = "hi") -> dict:
+    return {
+        "schema": "2.0",
+        "header": {"event_type": "im.message.receive_v1", "token": ""},
+        "event": {
+            "sender": {"sender_id": {"open_id": "ou_user"}, "sender_type": "user"},
+            "message": {
+                "chat_id": "oc_chat",
+                "message_type": "text",
+                "message_id": message_id,
+                "chat_type": "p2p",
+                "content": json.dumps({"text": text}),
+                "create_time": "1700000000000",
+            },
+        },
+    }
+
+
+class TestFeishuWebhookEventQueue:
+    """Regression tests for issue #1057: the webhook answers 200 at once
+    and the consumer handles events one at a time, in arrival order."""
+
+    async def test_webhook_answers_before_slow_message_is_processed(self):
+        channel = FeishuChannel(
+            FeishuConfig(app_id="test-app", app_secret="test-secret")
+        )
+        channel._running = True
+        channel._http_client = MagicMock()
+        channel._access_token = "fake-token"
+        channel._token_expires = 9999999999
+        started = asyncio.Event()
+        release = asyncio.Event()
+        processed: list[str] = []
+
+        async def slow_on_message(event: dict) -> None:
+            processed.append(event["message"]["message_id"])
+            if len(processed) == 1:
+                started.set()
+                await release.wait()
+
+        channel._on_message = slow_on_message  # type: ignore[method-assign]
+        consumer = asyncio.create_task(channel._consume_ws_events())
+        try:
+            resp = await asyncio.wait_for(
+                channel._handle_event(
+                    _FakeFeishuRequest(_v2_envelope("om_first", "picture"))
+                ),
+                timeout=2.0,
+            )
+            assert resp.status == 200
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+
+            resp = await asyncio.wait_for(
+                channel._handle_event(
+                    _FakeFeishuRequest(_v2_envelope("om_second", "question"))
+                ),
+                timeout=2.0,
+            )
+            assert resp.status == 200
+            assert processed == ["om_first"]
+
+            release.set()
+            for _ in range(100):
+                if len(processed) == 2:
+                    break
+                await asyncio.sleep(0.02)
+            assert processed == ["om_first", "om_second"]
+        finally:
+            release.set()
+            channel._running = False
+            consumer.cancel()
+            try:
+                await consumer
+            except asyncio.CancelledError:
+                pass
+
+    async def test_webhook_mode_starts_and_stops_consumer(self):
+        channel = FeishuChannel(
+            FeishuConfig(app_id="test-app", app_secret="test-secret")
+        )
+        with (
+            patch.object(channel, "_start_webhook_server", new=AsyncMock()),
+            patch.object(channel, "_refresh_token", new=AsyncMock()),
+            patch.object(channel, "_ensure_bot_open_id", new=AsyncMock()),
+        ):
+            await channel._start_webhook_mode()
+        try:
+            assert channel._running is True
+            assert channel._ws_consumer_task is not None
+            assert not channel._ws_consumer_task.done()
+
+            channel._on_message = AsyncMock()  # type: ignore[method-assign]
+            resp = await channel._handle_event(
+                _FakeFeishuRequest(_v2_envelope("om_started"))
+            )
+            assert resp.status == 200
+            for _ in range(100):
+                if channel._on_message.await_count:
+                    break
+                await asyncio.sleep(0.02)
+            channel._on_message.assert_awaited_once()
+        finally:
+            with patch.object(channel, "_stop_webhook_server", new=AsyncMock()):
+                await channel._cleanup()
+        assert channel._ws_consumer_task is None
