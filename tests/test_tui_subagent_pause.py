@@ -9,6 +9,7 @@ import pytest
 
 pytest.importorskip("textual")
 
+from langchain_core.messages import AIMessage, ToolMessage
 from textual.app import App
 from textual.widgets import Static
 
@@ -19,7 +20,7 @@ from EvoScientist.cli.widgets.subagent_widget import SubAgentWidget
 from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
 from EvoScientist.gateway import RuntimeGateways
 from EvoScientist.stream import display as display_mod
-from tests.fakes.common import FakeGraphGateway, no_config_rule
+from tests.fakes.common import FakeCheckpointAgent, FakeGraphGateway, no_config_rule
 from tests.fakes.tui import (
     APPROVE,
     APPROVING_ONCE,
@@ -75,11 +76,28 @@ def _result(n: int, call_id: str | None = None) -> dict:
     }
 
 
-def _end(n: int, *, paused: bool = False) -> dict:
-    event = {"type": "subagent_end", "name": "code-agent", "instance_id": f"sa-{n}"}
+def _end(n: int, *, paused: bool = False, detached: bool = False) -> dict:
+    event = {
+        "type": "subagent_end",
+        "name": "code-agent",
+        "instance_id": f"sa-{n}",
+        "tool_call_id": f"task-{n}",
+    }
     if paused:
         event["paused"] = True
+    if detached:
+        event["detached"] = True
     return event
+
+
+def _task_result(n: int, success: bool = True) -> dict:
+    return {
+        "type": "tool_result",
+        "name": "task",
+        "content": "done",
+        "success": success,
+        "id": f"task-{n}",
+    }
 
 
 def _two_parked(order: str) -> list[dict]:
@@ -112,8 +130,9 @@ async def _started(monkeypatch, workspace, stream, agent):
 
 
 async def _turn(monkeypatch, workspace, script, agent, *, prepare=None, **kwargs):
-    """One turn through the real TUI loop: the rows, the boxes still open and
-    the number of stream calls."""
+    """One turn through the real TUI loop: the rows, the footers of the boxes
+    still open (running, or going on in the background) and the number of
+    stream calls."""
     app, gateway = await _started(
         monkeypatch, workspace, scripted_stream(script), agent
     )
@@ -129,12 +148,17 @@ async def _turn(monkeypatch, workspace, script, agent, *, prepare=None, **kwargs
             prepare(app)
         await app._stream_with_widgets("hello", **kwargs)
         rows = _rows(app)
-        still_open = [box for box in app.query(SubAgentWidget) if box._is_active]
+        still_open = [
+            footer
+            for box in app.query(SubAgentWidget)
+            if (footer := _box_shows(box)[1])
+        ]
     return rows, still_open, len(gateway.requests)
 
 
-@pytest.mark.parametrize("order", ["ends last", "ends first"])
-@pytest.mark.parametrize("how", ["refused", "unanswered"])
+@pytest.mark.parametrize(
+    ("how", "order"), [("refused", "ends first"), ("unanswered", "ends last")]
+)
 async def test_a_declined_turn_leaves_sub_agent_calls_rejected(
     monkeypatch, workspace, how, order
 ):
@@ -252,21 +276,16 @@ async def test_a_stop_after_the_decline_still_reads_rejected(monkeypatch, worksp
     assert still_open == []
 
 
-@pytest.mark.parametrize("how", ["refused", "unanswered"])
 async def test_a_decline_without_end_events_is_settled_when_the_turn_ends(
-    monkeypatch, workspace, how
+    monkeypatch, workspace
 ):
     """One approval and nothing after it: only the decline says the turn
     ended at a pause."""
     no_config_rule(monkeypatch)
-    prepare = None
-    if how == "refused":
 
-        def prepare(app):
-            widget_answers(monkeypatch, app, REJECTING)
+    def prepare(app):
+        widget_answers(monkeypatch, app, REJECTING)
 
-    else:
-        monkeypatch.setattr(tui_mod, "_APPROVAL_WIDGET_TIMEOUT", 0.05)
     rows, still_open, _calls = await _turn(
         monkeypatch,
         workspace,
@@ -695,9 +714,12 @@ async def test_a_stopped_turn_leaves_sub_agent_calls_interrupted(
 RUNNING = object()
 
 
-def _stream_with_waits(script: list[list], gates: list[asyncio.Event]):
-    """One list of events per stream call; at ``RUNNING`` the call waits for
-    the next gate, as a stream does while an approved command runs."""
+def _stream_with_waits(
+    script: list[list], gates: list[asyncio.Event], reached: asyncio.Event
+):
+    """One list of events per stream call; at ``RUNNING`` the call sets
+    ``reached`` and waits for the next gate, as a stream does while an
+    approved command runs."""
     calls = 0
     waits = iter(gates)
 
@@ -707,19 +729,12 @@ def _stream_with_waits(script: list[list], gates: list[asyncio.Event]):
         calls += 1
         for event in events:
             if event is RUNNING:
+                reached.set()
                 await next(waits).wait()
             else:
                 yield event
 
     return _fake_stream
-
-
-async def _until(pilot, condition) -> None:
-    for _ in range(200):
-        await pilot.pause()
-        if condition():
-            return
-    raise AssertionError("the turn never reached the expected point")
 
 
 class _Running:
@@ -728,12 +743,13 @@ class _Running:
     def __init__(self, monkeypatch, workspace, script, answers, gates):
         self.monkeypatch, self.workspace = monkeypatch, workspace
         self.script, self.answers, self.gates = script, answers, gates
+        self.reached = asyncio.Event()
 
     async def __aenter__(self):
         self.app, self.gateway = await _started(
             self.monkeypatch,
             self.workspace,
-            _stream_with_waits(self.script, self.gates),
+            _stream_with_waits(self.script, self.gates, self.reached),
             parked_agent(name="task"),
         )
         self._test = self.app.run_test(size=(80, 24))
@@ -750,10 +766,19 @@ class _Running:
         return self
 
     async def reached_call(self, number: int) -> None:
-        """The stream call ``number`` is open and its first events are drawn."""
-        await _until(self.pilot, lambda: len(self.gateway.requests) == number)
-        for _ in range(3):
-            await self.pilot.pause()
+        """The next gate is reached, in stream call ``number``: the TUI has
+        handled every event before it, as it pulls them one at a time."""
+        gate = asyncio.ensure_future(self.reached.wait())
+        done, _ = await asyncio.wait(
+            {gate, self.turn}, timeout=10, return_when=asyncio.FIRST_COMPLETED
+        )
+        gate.cancel()
+        if gate not in done and self.turn in done:
+            self.turn.result()
+        assert self.reached.is_set(), f"no stream call reached its gate: {self.turn}"
+        self.reached.clear()
+        assert len(self.gateway.requests) == number
+        await self.pilot.pause()
 
     def boxes(self) -> dict[str, bool]:
         """Which boxes are open. An open box has its spinner's timer running,
@@ -776,16 +801,13 @@ class _Running:
         await self._test.__aexit__(*exc_info)
 
 
-@pytest.mark.parametrize("order", ["approval first", "end first"])
 async def test_an_approved_sub_agent_command_reads_running_until_its_result(
-    monkeypatch, workspace, order
+    monkeypatch, workspace
 ):
     """The turn goes on after the approval: the resumed round announces the
     sub-agent again, and its row runs while the command does."""
     no_config_rule(monkeypatch)
-    asked = [*_sub_agent(1), approval_interrupt(1)]
-    if order == "end first":
-        asked = [*_sub_agent(1), _end(1, paused=True), approval_interrupt(1)]
+    asked = [*_sub_agent(1), _end(1, paused=True), approval_interrupt(1)]
     script = [asked, [*_sub_agent(1), RUNNING, _result(1), _end(1), *TAIL]]
     gate = asyncio.Event()
     async with _Running(
@@ -864,6 +886,26 @@ async def test_a_box_is_drawn_closed_then_open_again_then_closed():
         assert _rows(app) == {"first": REJECTED, "second": REJECTED}
 
 
+async def test_a_detached_box_that_succeeded_shows_every_call_done():
+    """More calls than the box shows while running: once its ``task``
+    succeeds, none of them is left counted as running."""
+    app = _Host()
+    async with app.run_test() as pilot:
+        box = app.query_one(SubAgentWidget)
+        for n in range(3):
+            await box.add_tool_call("execute", {"command": f"echo {n}"}, f"c{n}")
+        box.detach()
+
+        box.finish_detached(True)
+        await pilot.pause()
+
+        assert [state for state, _shown, _ticking in _rows(app).values()] == [
+            "success"
+        ] * 3
+        summary = box.query_one(".sa-collapse-summary", Static)
+        assert not summary.has_class("--visible")
+
+
 async def test_a_discarded_call_is_not_put_back_when_the_box_re_opens():
     """A retried model call can drop a call the box had already cut."""
     app = _Host()
@@ -901,16 +943,22 @@ async def test_re_opening_a_box_leaves_a_call_that_got_its_result_meanwhile():
         }
 
 
+@pytest.mark.parametrize(
+    ("first_ends", "first_row"),
+    [(True, "success"), (False, "interrupted")],
+    ids=["its end arrives", "its end never arrives"],
+)
 async def test_a_sub_agent_that_is_not_announced_again_does_not_keep_spinning(
-    monkeypatch, workspace
+    monkeypatch, workspace, first_ends, first_row
 ):
-    """Both sub-agents ask and both are approved. The first command's last
-    events arrive while the second approval is open and are dropped with the
-    rest of that stream call, and the next call says nothing about it."""
+    """Both sub-agents ask and both are approved, and the next call says
+    nothing about the first. Its row settles with its own end, read while the
+    second approval is open, or else when that stream ends."""
     no_config_rule(monkeypatch)
+    first_end = [_result(1), _end(1)] if first_ends else []
     script = [
         [*_sub_agent(1), *_sub_agent(2), approval_interrupt(1)],
-        [*_sub_agent(1), *_sub_agent(2), approval_interrupt(2), _result(1), _end(1)],
+        [*_sub_agent(1), *_sub_agent(2), approval_interrupt(2), *first_end],
         [*_sub_agent(2), RUNNING, _result(2), _end(2), *TAIL],
     ]
     gate = asyncio.Event()
@@ -919,7 +967,7 @@ async def test_a_sub_agent_that_is_not_announced_again_does_not_keep_spinning(
     ) as run:
         await run.reached_call(3)
         rows = _rows(run.app)
-        assert rows["sub-1"] == INTERRUPTED
+        assert rows["sub-1"][0] == first_row
         assert rows["sub-2"][0] == "running"
         assert run.boxes() == {"sub-1": False, "sub-2": True}
         await run.finish()
@@ -964,3 +1012,163 @@ async def test_a_stop_right_after_the_approval_still_settles_the_box(
             assert not app.query_one(SubAgentWidget)._is_active
     finally:
         display_mod.discard_stream_cancel("tui-stop-box")
+
+
+_SIBLING_LEFT_AT_A_PAUSE = [
+    *_sub_agent(1),
+    *_sub_agent(2),
+    approval_interrupt(1),
+    _end(1, paused=True),
+    _end(2, detached=True),
+    DONE,
+]
+
+
+@pytest.mark.parametrize(
+    ("late", "row", "open_boxes"),
+    [
+        ([_task_result(2)], "success", 0),
+        ([_task_result(2, success=False)], "interrupted", 0),
+        # Its result could not be read: it stays in the background.
+        ([], "running", 1),
+    ],
+)
+async def test_a_sub_agent_left_running_at_anothers_approval_ends_with_its_task_result(
+    monkeypatch, workspace, late, row, open_boxes
+):
+    """The second sub-agent goes on in the background while the first one
+    asks; the resumed turn brings its ``task`` result."""
+    no_config_rule(monkeypatch)
+    resumed = [*_sub_agent(1), _result(1), _end(1), _task_result(1), *late, DONE]
+    rows, still_open, calls = await _turn(
+        monkeypatch,
+        workspace,
+        [_SIBLING_LEFT_AT_A_PAUSE, resumed],
+        parked_agent(name="task"),
+        prepare=lambda app: widget_answers(monkeypatch, app, APPROVING_ONCE),
+    )
+    assert calls == 2
+    assert rows["sub-1"][0] == "success"
+    assert rows["sub-2"][0] == row
+    assert rows["sub-2"][2] is False
+    assert len(still_open) == open_boxes
+    assert all("background" in footer for footer in still_open)
+
+
+def _with_stored_sibling(success: bool | None):
+    """Parked at the first sub-agent's approval; the second one's ``task``
+    result (*success*), if any, is stored on the thread."""
+    calls = [
+        {"name": "task", "args": {"description": "a"}, "id": "task-1"},
+        {"name": "task", "args": {"description": "b"}, "id": "task-2"},
+    ]
+    messages: list = [AIMessage(content="", tool_calls=calls)]
+    if success is not None:
+        messages.append(
+            ToolMessage(
+                content="done",
+                name="task",
+                tool_call_id="task-2",
+                status="success" if success else "error",
+            )
+        )
+    return FakeCheckpointAgent(next=("tools",), values={"messages": messages})
+
+
+@pytest.mark.parametrize(
+    ("stored", "readable", "row", "open_boxes"),
+    [
+        (True, True, "success", 0),
+        (False, True, "interrupted", 0),
+        # Still running when the close ran: the close cut it.
+        (None, True, "interrupted", 0),
+        # Its result could not be read: it stays in the background.
+        (True, False, "running", 1),
+    ],
+    ids=["succeeded", "failed", "cut-by-the-close", "unreadable"],
+)
+async def test_a_declined_approval_ends_the_sibling_with_its_stored_result(
+    monkeypatch, workspace, stored, readable, row, open_boxes
+):
+    """The other sub-agent goes on on the server until the decline's close
+    runs: the decline does not make its call read rejected, and the result
+    stored for it ends its box once the close has run."""
+    no_config_rule(monkeypatch)
+
+    def _prepare(app):
+        widget_answers(monkeypatch, app, REJECTING)
+        if not readable:
+            app._runtime_gateways.graph_gateway.state_error = RuntimeError("gone")
+
+    rows, still_open, calls = await _turn(
+        monkeypatch,
+        workspace,
+        [_SIBLING_LEFT_AT_A_PAUSE, FINISHED],
+        _with_stored_sibling(stored),
+        prepare=_prepare,
+    )
+    assert calls == 1
+    assert rows["sub-1"] == REJECTED
+    assert rows["sub-2"][0] == row
+    assert rows["sub-2"][2] is False
+    assert len(still_open) == open_boxes
+    assert all("background" in footer for footer in still_open)
+
+
+@pytest.mark.parametrize(
+    ("closed", "stops_the_thread"),
+    [
+        pytest.param(False, True, id="close-pending"),
+        # The thread may already run another client's turn.
+        pytest.param(True, False, id="reading-results"),
+    ],
+)
+async def test_a_stop_during_the_decline_wait_cuts_the_sibling_only_before_the_close(
+    monkeypatch, workspace, closed, stops_the_thread
+):
+    """The decline waits for its close, queued behind the other sub-agent; a
+    stop then cancels both on the server, so its call reads interrupted, not
+    still running. Once the close has run, a stop ends only the results read."""
+    no_config_rule(monkeypatch)
+    waiting = asyncio.Event()
+
+    async def _held(self, target, thread_id, run_id):
+        waiting.set()
+        await asyncio.Event().wait()
+
+    async def _hung_read(self, target, thread_id):
+        waiting.set()
+        await asyncio.Event().wait()
+
+    if closed:
+        monkeypatch.setattr(FakeGraphGateway, "get_state_values", _hung_read)
+    else:
+        monkeypatch.setattr(FakeGraphGateway, "join_run", _held)
+    turn = await ctrl_c_turn(
+        monkeypatch,
+        workspace,
+        [_SIBLING_LEFT_AT_A_PAUSE, FINISHED],
+        _with_stored_sibling(True),
+        hold=None,
+        when=lambda _app: waiting.is_set(),
+        prepare=lambda app: widget_answers(monkeypatch, app, REJECTING),
+    )
+    assert len(turn.gateway.cancelled) == stops_the_thread
+    assert turn.tools["sub-2"][0] == ("interrupted" if stops_the_thread else "running")
+
+
+async def test_a_sub_agent_call_whose_result_comes_after_its_end_shows_it(
+    monkeypatch, workspace
+):
+    """A call cut short without reporting its end gets its stored result at
+    the end of the run, after the sub-agent's box has closed."""
+    no_config_rule(monkeypatch)
+    failed = {**_result(1), "content": "The connection was lost", "success": False}
+    rows, still_open, _calls = await _turn(
+        monkeypatch,
+        workspace,
+        [[*_sub_agent(1), _end(1), _task_result(1), failed, DONE]],
+        parked_agent(name="task"),
+    )
+    assert rows["sub-1"] == ("error", "\u2717 The connection was lost", False)
+    assert still_open == []

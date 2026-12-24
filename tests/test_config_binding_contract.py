@@ -42,8 +42,6 @@ from EvoScientist.langgraph_dev.manager import (
 #: Channel justification for each explicitly excluded field.
 FIELD_CHANNELS: dict[str, str] = {
     "require_mention": "channel stack policy (CLI process)",
-    "text_chunk_limit": "channel stack policy (CLI process)",
-    "allowed_channels": "channel stack policy (CLI process)",
     "dm_policy": "channel stack policy (CLI process)",
     "shared_webhook_port": "channel stack policy (CLI process)",
     "show_thinking": "UI display flag (client-side rendering)",
@@ -175,11 +173,6 @@ class TestExclusionTable:
 
 class TestFingerprintCoverage:
     """Fingerprint-covered fields drive the hash; excluded ones never do."""
-
-    def test_baseline_fingerprint_is_deterministic(self):
-        assert _server_config_fingerprint(
-            EvoScientistConfig()
-        ) == _server_config_fingerprint(EvoScientistConfig())
 
     def test_covered_fields_change_fingerprint(self):
         baseline = _server_config_fingerprint(EvoScientistConfig())

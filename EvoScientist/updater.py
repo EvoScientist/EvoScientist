@@ -57,8 +57,6 @@ INSTALL_COMMAND_WINDOWS = (
     "irm https://raw.githubusercontent.com/EvoScientist/EvoScientist/"
     "main/scripts/install.ps1 | iex"
 )
-# The Docker image's /opt/venv: built by uv sync, without pip or a receipt.
-DOCKER_MARKER = ".evoscientist-managed"
 _LOOKUP_TIMEOUT = 30
 
 
@@ -156,7 +154,7 @@ def read_tool_receipt() -> uv_tool.Receipt | None:
                 f"about what it cannot keep: {install_command()}"
             ) from exc
         return receipt
-    if (Path(sys.prefix) / DOCKER_MARKER).is_file():
+    if uv_tool.docker_image():
         return None  # the Docker image; its message needs the target version
     if _is_editable_install():
         raise _manual(
@@ -731,7 +729,7 @@ def _update(
     receipt = read_tool_receipt()
     if receipt is None:
         url = constraints_url(target, mirror)
-        if (Path(sys.prefix) / DOCKER_MARKER).is_file():
+        if uv_tool.docker_image():
             raise _manual(
                 f"This is the EvoScientist Docker image: pull the new image "
                 f"(docker pull ghcr.io/evoscientist/evoscientist:{target}, or "

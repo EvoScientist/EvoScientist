@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import errno
+import logging
 import os
 import posixpath
 import re
@@ -14,7 +15,8 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+import weakref
+from collections.abc import Awaitable, Callable, Collection, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PureWindowsPath
@@ -34,8 +36,9 @@ from deepagents.backends.protocol import (
     WriteResult,
 )
 
-from . import paths, shell_syntax
+from . import paths, sandbox, shell_syntax
 from .cancellation import bind_cancel_event, current_cancel_event
+from .sandbox import SandboxRefused
 
 if TYPE_CHECKING:
     from langgraph.types import Command
@@ -555,7 +558,14 @@ def resolve_action_decision(
 # straight back to the model. Surfaces call ``close_parked_checkpoint`` so the
 # clear → patch → clear → verify sequence is shared with crash recovery, and
 # say why the turn ended.
-ParkedCloseReason = Literal["round_limit", "rejected", "unanswered"]
+ParkedCloseReason = Literal["round_limit", "rejected", "unanswered", "stopped"]
+
+# Reserved run ``configurable`` key: a run that carries it, with no input,
+# closes the thread's pause instead of running the agent. Queued behind the
+# paused run, it closes once the other tasks of the step finish
+# (``GraphGateway.queue_close``). It can only refuse calls, never approve one.
+CLOSE_PAUSE_KEY = "evoscientist_close_pause"
+QUEUED_CLOSE_REASONS: tuple[ParkedCloseReason, ...] = ("rejected", "unanswered")
 
 HITL_ROUND_LIMIT_REJECT_MESSAGE = "approval round limit reached"
 
@@ -582,6 +592,11 @@ _ASKED_RESULT: dict[ParkedCloseReason, str] = {
         f"({HITL_ROUND_LIMIT_REJECT_MESSAGE}). The tool was not executed. "
         f"{_NO_RETRY}"
     ),
+    "stopped": (
+        "The approval request for the tool call `{name}` with id {call_id} was "
+        "withdrawn when the user stopped the turn. The tool was not executed. "
+        f"{_NO_RETRY}"
+    ),
 }
 # How the turn ended, for a call that did not run or did not finish: no retry ban.
 _TURN_ENDED: dict[ParkedCloseReason, str] = {
@@ -590,6 +605,7 @@ _TURN_ENDED: dict[ParkedCloseReason, str] = {
         "the turn ended with an approval request or question left unanswered"
     ),
     "round_limit": HITL_ROUND_LIMIT_REJECT_MESSAGE,
+    "stopped": "the turn ended when the user stopped it",
 }
 
 
@@ -651,14 +667,16 @@ def abandoned_tool_messages(
     rest were simply not executed; anywhere else a valid call had started.
     A malformed call never runs.
     """
-    from langchain_core.messages import ToolMessage
+    from langchain_core.messages import ToolMessage, add_notification_metadata
 
     from .EvoScientist import HITL_INTERRUPT_ON
+    from .message_meta import TURN_CLOSED_SOURCE
 
     results = []
     for call, invalid in _unanswered_calls(messages) or ():
         call_id = call["id"]
         name = call.get("name") or "tool"
+        asked = False
         if invalid or (parked_before_tools and name not in HITL_INTERRUPT_ON):
             content = (
                 f"The tool call for `{name}` with id {call_id} was not executed: "
@@ -666,17 +684,50 @@ def abandoned_tool_messages(
             )
         elif parked_before_tools:
             content = _ASKED_RESULT[reason].format(name=name, call_id=call_id)
+            asked = True
         else:
             content = (
                 f"The tool call for `{name}` with id {call_id} did not finish "
                 f"({_TURN_ENDED[reason]}). {_MAY_HAVE_RUN}"
             )
-        results.append(
-            ToolMessage(
-                content=content, name=name, tool_call_id=call_id, status="error"
-            )
+        result = ToolMessage(
+            content=content, name=name, tool_call_id=call_id, status="error"
         )
+        if asked and reason == "rejected":
+            # Tagged as HumanInTheLoopMiddleware tags a reject it resumes with.
+            result = add_notification_metadata(
+                result, source="hitl_interrupt_decision", data={"decision": "reject"}
+            )
+        else:
+            # Lets a replay tell this result from a tool that failed.
+            result = add_notification_metadata(
+                result, source=TURN_CLOSED_SOURCE, data={"asked": asked}
+            )
+        results.append(result)
     return results
+
+
+# How long a close at the end of a turn waits for the paused run to stop
+# working on the other tasks of its step: the server refuses state writes
+# while it runs. The close is best effort: a pause left open is closed when
+# the next new message finds the thread idle.
+PAUSE_CLOSE_WAIT_SECONDS = 10.0
+# A decline or an unanswered pause that an interactive turn closes is queued
+# behind the paused run (``close_parked_checkpoint(queued=True)``): the turn
+# stays open until the other tasks of the step finish and the close has run.
+# The turn's stream ends at the pause, while the server is still saving the
+# paused run: the thread reads busy for up to about a second even when no
+# other task runs. The wait notice shows only for a run still busy after this.
+REJECT_WAIT_NOTICE_GRACE_SECONDS = 3.0
+REJECT_WAIT_NOTICE = (
+    "Waiting for the other tasks of this step to finish before ending the turn "
+    "(stop to cancel them)."
+)
+# A turn that leaves the close to the server (a channel's) ends at once.
+QUEUED_CLOSE_NOTICE = (
+    "The other tasks of this step are still running; this conversation takes a "
+    "new message once they finish."
+)
 
 
 async def close_parked_checkpoint(
@@ -685,6 +736,10 @@ async def close_parked_checkpoint(
     thread_id: str,
     *,
     reason: ParkedCloseReason,
+    wait_seconds: float | None = None,
+    on_busy: Callable[[], Awaitable[None]] | None = None,
+    interrupt_ids: Collection[str] | None = None,
+    queued: bool = False,
 ) -> None:
     """End a parked HITL/ask_user turn without another model step.
 
@@ -697,13 +752,86 @@ async def close_parked_checkpoint(
     Finished sibling writes (``ask_user`` beside another tool) stay in
     history; unanswered calls get results worded for ``reason``. A rejecting
     resume is not used: that resumes the agent. Raises when the thread is not
-    left closed with every call answered.
-    """
-    from .stream.events import _GatewayCheckpointOps, _recover_interrupted_graph_state
+    left closed with every call answered, and raises ``ThreadBusyError``
+    when the paused run is still working after *wait_seconds* (by default
+    ``PAUSE_CLOSE_WAIT_SECONDS``). With *interrupt_ids*, a thread no longer
+    parked at any of them has moved on and is left as it is.
 
+    *queued* (a reason of ``QUEUED_CLOSE_REASONS``) closes through a run
+    queued behind the paused one (``GraphGateway.queue_close``) and waits
+    for it instead: the other tasks of the step finish first, with no time
+    limit. *on_busy* is awaited once when the paused run is still working
+    after ``REJECT_WAIT_NOTICE_GRACE_SECONDS``. A stop cancels that run with
+    the thread's other runs, and the stop closes the pause; that is no
+    failure here.
+    """
+    from .gateway.types import ThreadBusyError
+    from .stream.events import (
+        _GatewayCheckpointOps,
+        _recover_interrupted_graph_state,
+        _snapshot_interrupt_ids,
+    )
+
+    if wait_seconds is None:
+        wait_seconds = PAUSE_CLOSE_WAIT_SECONDS
+    if queued:
+        if on_busy is not None and not await gateway.wait_until_idle(
+            target, thread_id, timeout=REJECT_WAIT_NOTICE_GRACE_SECONDS
+        ):
+            await on_busy()
+        run_id = await gateway.queue_close(
+            target, thread_id, reason=reason, interrupt_ids=interrupt_ids
+        )
+        if run_id is None:
+            return
+        status = await gateway.join_run(target, thread_id, run_id)
+        if status == "interrupted":
+            logging.getLogger(__name__).info(
+                "The close of the pause on thread %s was stopped before it ran",
+                thread_id,
+            )
+        elif status != "success":
+            raise RuntimeError(
+                f"Could not close the pause on thread {thread_id}: its close "
+                f"run ended {status}"
+            )
+        return
+    if not await gateway.wait_until_idle(target, thread_id, timeout=wait_seconds):
+        message = (
+            f"Thread {thread_id} still has a run in flight after "
+            f"{wait_seconds:g} s; its pause was not closed"
+        )
+        if wait_seconds:
+            logging.getLogger(__name__).warning(message)
+        raise ThreadBusyError(message)
+    ops = _GatewayCheckpointOps(gateway, target, thread_id)
+    config = {"configurable": {"thread_id": thread_id}}
+    snapshot = None
+    if interrupt_ids is not None:
+        try:
+            snapshot = await ops.aget_state(config)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Could not read the state of thread %s; its declined pause "
+                "was left open",
+                thread_id,
+                exc_info=True,
+            )
+            raise
+        pending = _snapshot_interrupt_ids(snapshot)
+        if pending.isdisjoint(interrupt_ids):
+            logging.getLogger(__name__).info(
+                "Thread %s is no longer parked at the declined pause (%s; "
+                "pending: %s); it is left as it is",
+                thread_id,
+                ", ".join(sorted(interrupt_ids)),
+                ", ".join(sorted(pending)) or "none",
+            )
+            return
     ok = await _recover_interrupted_graph_state(
-        _GatewayCheckpointOps(gateway, target, thread_id),
-        {"configurable": {"thread_id": thread_id}},
+        ops,
+        config,
+        snapshot=snapshot,
         close_interrupts=True,
         close_reason=reason,
     )
@@ -711,6 +839,77 @@ async def close_parked_checkpoint(
         raise RuntimeError(
             f"Could not close parked HITL checkpoint on thread {thread_id}"
         )
+
+
+async def queue_pause_close(
+    gateway,
+    target,
+    thread_id: str,
+    *,
+    reason: ParkedCloseReason,
+    interrupt_ids: Collection[str] | None = None,
+    on_busy: Callable[[], Awaitable[None]] | None = None,
+) -> None:
+    """Leave the pause's close to the server, for a turn that ends at once
+    (a channel's): it runs once the other tasks of the step finish
+    (``GraphGateway.queue_close``), and the thread reads busy until then.
+    *on_busy* is awaited once when the thread is still busy
+    ``REJECT_WAIT_NOTICE_GRACE_SECONDS`` after the close was queued: the
+    paused run's save and a close with nothing to wait for end within it. A
+    failure is logged, not raised: the next message closes the pause.
+    """
+    try:
+        await gateway.queue_close(
+            target, thread_id, reason=reason, interrupt_ids=interrupt_ids
+        )
+        if on_busy is not None and not await gateway.wait_until_idle(
+            target, thread_id, timeout=REJECT_WAIT_NOTICE_GRACE_SECONDS
+        ):
+            await on_busy()
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "Could not queue the close of the pause on thread %s; the next "
+            "message closes it",
+            thread_id,
+            exc_info=True,
+        )
+
+
+async def stop_thread_runs(gateway, target, thread_id: str) -> None:
+    """Cancel the thread's runs and close its pause (``GraphGateway.cancel``).
+
+    A failure is logged, not raised: the turn ends either way.
+    """
+    try:
+        await gateway.cancel(target, thread_id)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "Could not stop the runs on thread %s or close its pause; the "
+            "next message closes it once the thread is idle",
+            thread_id,
+            exc_info=True,
+        )
+
+
+async def close_stopped_pause(
+    gateway, target, thread_id: str, *, reason: ParkedCloseReason = "rejected"
+) -> None:
+    """Close the pause a stop left open, without waiting.
+
+    A stop at an approval refuses it (``rejected``); one at a question
+    withdraws it (``stopped``). When another task of the step is still
+    running, the thread's runs are stopped instead (``stop_thread_runs``),
+    which closes the pause as stopped. Other close failures raise, as
+    ``close_parked_checkpoint``'s do.
+    """
+    from .gateway.types import ThreadBusyError
+
+    try:
+        await close_parked_checkpoint(
+            gateway, target, thread_id, reason=reason, wait_seconds=0
+        )
+    except ThreadBusyError:
+        await stop_thread_runs(gateway, target, thread_id)
 
 
 def build_hitl_resume(interrupt_id: str, decisions: list[dict]) -> "Command":
@@ -721,7 +920,9 @@ def build_hitl_resume(interrupt_id: str, decisions: list[dict]) -> "Command":
     call ``execute`` do exactly that, and a flat resume raises
     ``RuntimeError: When there are multiple pending interrupts …``. Resuming a
     single id resolves that interrupt and re-parks the rest (they re-emit on the
-    next stream), so callers drain them one at a time. Safe for N=1 too.
+    next stream), so the Rich CLI drains them one at a time; the TUI and the
+    channels consumer answer them all with ``build_combined_resume``. Safe for
+    N=1 too.
     """
     from langgraph.types import Command
 
@@ -740,13 +941,54 @@ def build_ask_user_resume(interrupt_id: str | None, payload: dict) -> "Command":
     both interrupts are pending at once and a flat resume raises
     ``RuntimeError: When there are multiple pending interrupts …``. The
     keyed resume answers the interrupt the client displayed and re-parks the
-    rest, which re-emit on the next stream and are drained one at a time.
+    rest, which re-emit on the next stream and are drained one at a time (the
+    Rich CLI; the TUI and the consumer use ``build_combined_resume``).
     """
     from langgraph.types import Command
 
     if not interrupt_id or interrupt_id == "default":
         return Command(resume=payload)  # single unkeyed interrupt
     return Command(resume={interrupt_id: payload})
+
+
+_INTERRUPT_ID_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def is_interrupt_id(key: object) -> bool:
+    """Whether *key* has the shape LangGraph gives an interrupt id (xxh3-128 hex)."""
+    return isinstance(key, str) and _INTERRUPT_ID_RE.fullmatch(key) is not None
+
+
+def build_combined_resume(answers: dict[str, Any]) -> "Command":
+    """One resume for every pause of a stopped run, keyed by interrupt id.
+
+    *answers* maps each interrupt id to its answer (``{"decisions": [...]}``
+    for an approval, the ask_user payload for a question). Paused tasks that
+    are not in the map stay parked; tasks still running when a pause was
+    answered are re-run by the resume, so the resume goes out only once the
+    run has stopped.
+
+    One answer resumes exactly as ``build_hitl_resume`` /
+    ``build_ask_user_resume`` do. With more than one, LangGraph reads
+    ``resume`` as an id map only when every key is an interrupt id, so a
+    stray key (the stream decoders' ``"default"``) would hand the whole map
+    to one node as its answer: that raises instead.
+    """
+    from langgraph.types import Command
+
+    if not answers:
+        raise ValueError("build_combined_resume needs at least one answer")
+    if len(answers) == 1:
+        ((interrupt_id, answer),) = answers.items()
+        if not interrupt_id or interrupt_id == "default":
+            return Command(resume=answer)
+        return Command(resume={interrupt_id: answer})
+    if bad := [key for key in answers if not is_interrupt_id(key)]:
+        raise ValueError(
+            f"Cannot combine answers keyed by non-interrupt ids {bad!r}; "
+            "only one such answer can be resumed at a time"
+        )
+    return Command(resume=dict(answers))
 
 
 _SSH_OPTIONS_WITH_VALUE = {
@@ -1362,13 +1604,18 @@ def _is_home_word(raw: str) -> bool:
     return raw.startswith("~") or bool(_HOME_VARIABLE_RE.match(raw.lstrip('"')))
 
 
-def _bare_cd_goes_home() -> bool:
-    """A bare ``cd`` goes home, except in cmd.exe, where it prints the folder."""
+def _runs_in_cmd() -> bool:
+    """Whether the agent's commands run in cmd.exe (Windows without Git Bash)."""
     if not _is_windows():
-        return True
+        return False
     from . import agent_shell
 
-    return agent_shell.uses_bash()
+    return not agent_shell.uses_bash()
+
+
+def _bare_cd_goes_home() -> bool:
+    """A bare ``cd`` goes home, except in cmd.exe, where it prints the folder."""
+    return not _runs_in_cmd()
 
 
 def _folder_target(
@@ -2350,6 +2597,22 @@ def _is_system_path(path: str) -> bool:
 
 _DRIVE_PATH_RE = re.compile(r"[A-Za-z]:([\\/]|$)")
 
+# cmd.exe switches, alone or run together: /s, /s/q, /-y, /?, /ad, /a:d, /o:-d.
+# Names of one or two characters, so a path like /data/raw still maps, or the
+# attribute and sort lists of del and dir: /a-r, /ahs, /o-d.
+_CMD_SWITCHES_RE = re.compile(
+    r"(?:/(?:a[-adhilors]{2,}|o[-degns]{2,}|-?[a-z0-9?]{1,2})(?::[^/\s]*)?)+",
+    re.IGNORECASE,
+)
+# cmd.exe commands whose switches are left as written. Mapped to `./s`, cmd
+# reads `.` plus `/s`, so `rd ./s ./q x` empties the current folder (#836).
+# They count wherever they appear (`if "%x%"=="1" rd`, `start cmd /c rd`); `dir`,
+# which changes nothing and is a common word, only as the command itself.
+# Searched, as the tokenizer joins `x\ rd` and `rd/s` into one word.
+_CMD_SWITCH_COMMAND_RE = re.compile(
+    r"(?:^|[\s(@])(rd|rmdir|del|erase|copy|move|xcopy|cmd)(?![\w.-])"
+)
+
 
 def _windows_workspace_rest(word: str, workspace_root: str | None) -> str | None:
     """The ``/...`` rest of a word that starts with the workspace root, written
@@ -2464,9 +2727,12 @@ def _convert_command_paths(
     media_dirs: tuple[Path, ...] = (),
     workspace_root: str | None = None,
     after_cd: bool = False,
+    nested: bool = False,
 ) -> tuple[str, bool]:
     """:func:`convert_virtual_paths_in_command`, plus whether the result uses
-    the workspace's ``tmp/``; *after_cd* marks a substitution that runs after one."""
+    the workspace's ``tmp/``; *after_cd* marks a substitution that runs after one,
+    and *nested* the script of ``sh -c`` or a quoted substitution, which a POSIX
+    shell runs, so cmd.exe switches don't apply."""
     words = shell_syntax.parse(command)
     cd_starts = [
         int(token["start"])
@@ -2480,6 +2746,44 @@ def _convert_command_paths(
         "media_dirs": media_dirs,
     }
     scripts = shell_syntax.shell_script_words(words.tokens)
+    switch_words: set[int] = set()
+    if not nested and _runs_in_cmd():
+        # From one of these commands to the next command; `dir` as a plain
+        # argument (`python x.py dir /x`) is not one, so its words are paths.
+        in_switch_command = False
+        redirect_target = False
+        # After `cmd /c` or `/k`, the next word is a command of its own.
+        cmd_shell = payload_next = False
+        for token, is_command_name in zip(words.tokens, words.name_flags, strict=True):
+            word = str(token["value"]).lstrip("@").lower().removesuffix(".exe")
+            if token["type"] != "word":
+                # A redirection (`rd 2>nul /s x`) doesn't end the command, but
+                # the word after it is a file name: `dir > /x` writes to `\x`.
+                # The `&` of `>&2` is part of the redirection, not a new command.
+                if token["value"] == "&" and redirect_target:
+                    continue
+                # cmd.exe reads `&>` as `&`, a new command, then `>`.
+                if token["value"] in shell_syntax.COMMAND_START_OPS or (
+                    token["value"] == "&>"
+                ):
+                    in_switch_command = payload_next = False
+                redirect_target = any(sign in str(token["value"]) for sign in "<>")
+                continue
+            if redirect_target:
+                redirect_target = False
+                continue
+            match = _CMD_SWITCH_COMMAND_RE.search(word)
+            if match or ((is_command_name or payload_next) and word == "dir"):
+                in_switch_command = True
+                cmd_shell = bool(match) and match[1] == "cmd"
+            elif is_command_name or payload_next:
+                # Another command, such as the next line's, ends the range.
+                in_switch_command = False
+            elif in_switch_command:
+                switch_words.add(int(token["start"]))
+                payload_next = cmd_shell and word.endswith(("/c", "/k"))
+                continue
+            payload_next = False
     # A variable can be read after a cd or in another folder, so its value names
     # the workspace path, unless that path needs quoting ($VAR would split).
     anchor_values = (
@@ -2504,7 +2808,9 @@ def _convert_command_paths(
             and raw[0] not in script.replace('\\"', "")
         ):
             # The script of `sh -c` runs as a command line of its own.
-            converted, tmp = _convert_command_paths(script, **rules, after_cd=absolute)
+            converted, tmp = _convert_command_paths(
+                script, **rules, after_cd=absolute, nested=True
+            )
             uses_tmp = uses_tmp or tmp
             replacement = (
                 raw
@@ -2517,7 +2823,7 @@ def _convert_command_paths(
             replacement, tmp = shell_syntax.rewrite_substitutions(
                 raw,
                 lambda inner, absolute=absolute: _convert_command_paths(
-                    inner, **rules, after_cd=absolute
+                    inner, **rules, after_cd=absolute, nested=True
                 ),
             )
             uses_tmp = uses_tmp or tmp
@@ -2564,7 +2870,7 @@ def _convert_command_paths(
             replacement, tmp = shell_syntax.rewrite_substitutions(
                 replacement,
                 lambda inner, absolute=absolute: _convert_command_paths(
-                    inner, **rules, after_cd=absolute
+                    inner, **rules, after_cd=absolute, nested=True
                 ),
             )
             uses_tmp = uses_tmp or tmp
@@ -2585,6 +2891,8 @@ def _convert_command_paths(
                         rewritten += "/"
                     replacement = prefix + rewritten + path_word[head.end() :]
                     uses_tmp = uses_tmp or tmp
+        elif start in switch_words and _CMD_SWITCHES_RE.fullmatch(raw):
+            continue
         elif (
             raw.startswith("/")
             or _windows_workspace_rest(raw, workspace_root) is not None
@@ -2609,7 +2917,9 @@ def _convert_command_paths(
         body = command[body_start:body_end]
         converted, tmp = shell_syntax.rewrite_substitutions(
             body,
-            lambda inner: _convert_command_paths(inner, **rules, after_cd=after_cd),
+            lambda inner: _convert_command_paths(
+                inner, **rules, after_cd=after_cd, nested=True
+            ),
             heredoc=True,
         )
         if converted != body:
@@ -2645,6 +2955,72 @@ def convert_virtual_paths_in_command(
     return _convert_command_paths(
         command, workspace_name, skills_dir, media_dirs, workspace_root
     )[0]
+
+
+def _unencodable_text_error(text: str, argument: str) -> str | None:
+    """Why UTF-8 cannot store ``text`` (an unpaired surrogate), else None."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        return (
+            f"{argument} has an unpaired surrogate ({text[exc.start]!r} at index "
+            f"{exc.start}) that UTF-8 cannot store, so the file was not changed. "
+            "Write the character itself instead of a \\u escape."
+        )
+    return None
+
+
+# One lock per file being written or edited in this process. The parallel-mutation
+# guard compares path strings within one reply, so it misses a second spelling of
+# a file and another sub-agent or session. Per file, so an open that blocks (a
+# named pipe, a hung mount) does not hold up the rest.
+_FILE_MUTATION_LOCKS: weakref.WeakValueDictionary[str, threading.Lock] = (
+    weakref.WeakValueDictionary()
+)
+_FILE_MUTATION_LOCKS_GUARD = threading.Lock()
+
+
+def _file_mutation_lock(
+    resolve: Callable[[str], Path], file_path: str
+) -> contextlib.AbstractContextManager:
+    try:
+        # Dangerous mode keeps the links in an absolute path, and the disk may
+        # ignore case.
+        key = os.path.realpath(resolve(file_path)).casefold()
+    except (OSError, RuntimeError, ValueError):
+        # The write or edit deals with the path itself.
+        return contextlib.nullcontext()
+    with _FILE_MUTATION_LOCKS_GUARD:
+        return _FILE_MUTATION_LOCKS.setdefault(key, threading.Lock())
+
+
+class _EncodableTextMixin:
+    """Refuse text UTF-8 cannot store before deepagents opens the file:
+    its ``FilesystemBackend`` truncates first, so the file would be left empty.
+
+    Also serialise writes and edits of one file."""
+
+    def write(self, file_path: str, content: str) -> WriteResult:
+        if error := _unencodable_text_error(content, "content"):
+            return WriteResult(error=f"Error writing file '{file_path}': {error}")
+        with _file_mutation_lock(self._resolve_path, file_path):
+            return super().write(file_path, content)
+
+    def edit(
+        self,
+        file_path: str,
+        old_string: str,
+        new_string: str,
+        replace_all: bool = False,
+    ) -> EditResult:
+        if error := _unencodable_text_error(new_string, "new_string"):
+            return EditResult(error=f"Error editing file '{file_path}': {error}")
+        with _file_mutation_lock(self._resolve_path, file_path):
+            return super().edit(file_path, old_string, new_string, replace_all)
+
+
+class WritableFilesystemBackend(_EncodableTextMixin, FilesystemBackend):
+    """``FilesystemBackend`` for agent-writable folders."""
 
 
 class ReadOnlyFilesystemBackend(FilesystemBackend):
@@ -2687,7 +3063,7 @@ class ReadOnlyFilesystemBackend(FilesystemBackend):
         )
 
 
-class MemoryFilesystemBackend(FilesystemBackend):
+class MemoryFilesystemBackend(WritableFilesystemBackend):
     """Filesystem backend for memory files with structured-write enforcement.
 
     Agents may read memory files and edit existing profile notes, but raw file
@@ -2745,7 +3121,9 @@ def build_memory_agent_backend(
     from deepagents.backends import CompositeBackend
 
     return CompositeBackend(
-        default=FilesystemBackend(root_dir=str(workspace_dir), virtual_mode=True),
+        default=WritableFilesystemBackend(
+            root_dir=str(workspace_dir), virtual_mode=True
+        ),
         routes={
             "/memories/": MemoryFilesystemBackend(
                 root_dir=str(memory_dir),
@@ -2818,7 +3196,7 @@ def build_autoskill_agent_backend(
                 secondary_dir=str(_BUILTIN_SKILLS_DIR),
                 writable_primary=False,
             ),
-            "/autoskill-proposals/": FilesystemBackend(
+            "/autoskill-proposals/": WritableFilesystemBackend(
                 root_dir=str(proposals_dir),
                 virtual_mode=True,
             ),
@@ -2847,7 +3225,7 @@ class MergedSkillsBackend(BackendProtocol):
         writable_primary: bool = True,
     ):
         primary_backend = (
-            FilesystemBackend if writable_primary else ReadOnlyFilesystemBackend
+            WritableFilesystemBackend if writable_primary else ReadOnlyFilesystemBackend
         )
         self._primary = primary_backend(root_dir=primary_dir, virtual_mode=True)
         self._global = (
@@ -2923,17 +3301,25 @@ class MergedSkillsBackend(BackendProtocol):
             result = backend.ls(path)
             for item in result.entries or []:
                 merged[item["path"]] = item
+        if not path.strip("/"):
+            # deepagents loads a source whose root holds SKILL.md as that one skill.
+            merged.pop("/SKILL.md", None)
         return LsResult(entries=sorted(merged.values(), key=lambda x: x["path"]))
 
     # -- grep: search all tiers --
 
     def grep(
-        self, pattern: str, path: str | None = None, glob: str | None = None
+        self,
+        pattern: str,
+        path: str | None = None,
+        glob: str | None = None,
+        *,
+        ignore_case: bool = False,
     ) -> GrepResult:
         matches = []
         for backend in self._backends():
             try:
-                result = backend.grep(pattern, path, glob)
+                result = backend.grep(pattern, path, glob, ignore_case=ignore_case)
                 matches.extend(result.matches or [])
             except Exception:
                 pass
@@ -3120,7 +3506,7 @@ class _ExecuteCancelEvent(threading.Event):
         return super().is_set() or (self._parent is not None and self._parent.is_set())
 
 
-class CustomSandboxBackend(LocalShellBackend):
+class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
     """
     Custom sandbox backend - inherits LocalShellBackend with added safety.
 
@@ -3129,8 +3515,11 @@ class CustomSandboxBackend(LocalShellBackend):
     - Inherits shell command execution with output truncation and timeout
     - Adds command validation to prevent directory traversal and dangerous operations
     - Adds path sanitization to auto-correct common LLM path mistakes
-    - Compatible with LangGraph checkpointer (no thread locks)
+    - Compatible with LangGraph checkpointer (no locks on the instance)
     """
+
+    # AutoSkills' backend works in its proposal folder (see EvoScientist.sandbox).
+    _AUTOSKILL = False
 
     def __init__(
         self,
@@ -3214,6 +3603,15 @@ class CustomSandboxBackend(LocalShellBackend):
         # start folder would make `pwd` print the link instead, and absolute
         # paths built from it would miss the workspace.
         self._env = {**self._env, "PWD": str(self.cwd)}
+        # Built here so every builder's backend gets it; shared with this
+        # session's run_in_background.
+        self._sandbox = sandbox.for_session(
+            self.cwd,
+            skills_dir,
+            media_dir,
+            dangerous=dangerous,
+            autoskill=self._AUTOSKILL,
+        )
         # Override parent's "local-" prefix with our own
         self._sandbox_id = f"evosci-{uuid.uuid4().hex[:8]}"
         # Ensure working directory exists
@@ -3471,13 +3869,24 @@ class CustomSandboxBackend(LocalShellBackend):
         *,
         max_count: int | None = None,
         context_lines: int = 0,
+        ignore_case: bool = False,
     ) -> GrepResult:
         if path is not None and self._in_media(path):
             return self._media_view.grep(
-                pattern, path, glob, max_count=max_count, context_lines=context_lines
+                pattern,
+                path,
+                glob,
+                max_count=max_count,
+                context_lines=context_lines,
+                ignore_case=ignore_case,
             )
         result = super().grep(
-            pattern, path, glob, max_count=max_count, context_lines=context_lines
+            pattern,
+            path,
+            glob,
+            max_count=max_count,
+            context_lines=context_lines,
+            ignore_case=ignore_case,
         )
         result.matches = self._tool_paths(result.matches)
         return result
@@ -3597,6 +4006,7 @@ class CustomSandboxBackend(LocalShellBackend):
         launch: agent_shell.ShellLaunch | None = None
         try:
             launch = agent_shell.prepare(command, self._env)
+            launch = self._sandbox.wrap(launch)
             process_options: dict[str, object] = {}
             if os.name == "nt":
                 process_options["creationflags"] = (
@@ -3605,20 +4015,28 @@ class CustomSandboxBackend(LocalShellBackend):
             else:
                 process_options["start_new_session"] = True
 
-            process = subprocess.Popen(
-                launch.args,
-                shell=launch.shell,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,
-                text=True,
-                env=launch.env,
-                cwd=str(self.cwd),
-                **launch.text_options,
-                **process_options,
-            )
+            try:
+                process = subprocess.Popen(
+                    launch.args,
+                    shell=launch.shell,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    stdin=subprocess.DEVNULL,
+                    text=True,
+                    env=launch.env,
+                    cwd=str(self.cwd),
+                    pass_fds=launch.pass_fds,
+                    **launch.text_options,
+                    **process_options,
+                )
+            finally:
+                launch.close_pass_fds()
             launch.started(process)
             _register_shell_process(cancel_event, process)
+            # Unused here, but a launcher that reports the pid refuses the
+            # command when its start went wrong. After the registration, so a
+            # cancel while it waits stops the process and ends the wait.
+            launch.pid(process)
             deadline = time.monotonic() + effective_timeout
             drain_deadline: float | None = None
 
@@ -3708,8 +4126,19 @@ class CustomSandboxBackend(LocalShellBackend):
                     exit_code=process.returncode,
                     truncated=truncated,
                 )
-        except agent_shell.BashMissingError as exc:
-            response = ExecuteResponse(output=str(exc), exit_code=1, truncated=False)
+        except (agent_shell.BashMissingError, SandboxRefused) as exc:
+            if process is not None:
+                _terminate_process_tree(process)
+            # A cancel during the launcher's pid wait stops it, which fails
+            # the report: the command was cancelled, not refused.
+            if cancel_event is not None and cancel_event.is_set():
+                response = ExecuteResponse(
+                    output="Command cancelled.", exit_code=130, truncated=False
+                )
+            else:
+                response = ExecuteResponse(
+                    output=str(exc), exit_code=1, truncated=False
+                )
         except Exception as exc:
             if process is not None:
                 _terminate_process_tree(process)
@@ -3826,6 +4255,8 @@ class AutoskillProposalSandboxBackend(CustomSandboxBackend):
     to the proposal root so validation commands can inspect generated skill
     folders without executing in the user's project workspace.
     """
+
+    _AUTOSKILL = True
 
     _RAW_WRITE_ERROR = (
         "Raw workspace writes are blocked for AutoSkills. Write proposal files "

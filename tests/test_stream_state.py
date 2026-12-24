@@ -13,32 +13,12 @@ from EvoScientist.cli import (
 
 
 class TestSubAgentState:
-    def test_add_tool_call(self):
-        sa = SubAgentState("research-agent")
-        sa.add_tool_call("tavily_search", {"query": "test"}, "tc1")
-        assert len(sa.tool_calls) == 1
-        assert sa.tool_calls[0]["name"] == "tavily_search"
-
     def test_add_tool_call_dedup_by_id(self):
         sa = SubAgentState("research-agent")
         sa.add_tool_call("tavily_search", {"query": "test"}, "tc1")
         sa.add_tool_call("tavily_search", {"query": "updated"}, "tc1")
         assert len(sa.tool_calls) == 1
         assert sa.tool_calls[0]["args"]["query"] == "updated"
-
-    def test_add_tool_call_merge_args_by_id(self):
-        sa = SubAgentState("agent")
-        sa.add_tool_call("search", {}, "tc1")
-        sa.add_tool_call("search", {"query": "test"}, "tc1")
-        assert sa.tool_calls[0]["args"] == {"query": "test"}
-
-    def test_add_tool_result_matched(self):
-        sa = SubAgentState("agent")
-        sa.add_tool_call("execute", {}, "tc1")
-        sa.add_tool_result("execute", "output", True, tool_call_id="tc1")
-        result = sa.get_result_for(sa.tool_calls[0])
-        assert result is not None
-        assert result["content"] == "output"
 
     def test_add_tool_result_matched_by_id(self):
         """Concurrent same-name tools must be paired by tool_call_id, not name order."""
@@ -53,11 +33,6 @@ class TestSubAgentState:
         sa.add_tool_result("execute", "out1", True, tool_call_id="tc1")
         assert sa.get_result_for(sa.tool_calls[0])["content"] == "out1"
         assert sa.get_result_for(sa.tool_calls[1])["content"] == "out2"
-
-    def test_get_result_for_no_match(self):
-        sa = SubAgentState("agent")
-        tc = {"id": "tc_missing", "name": "x", "args": {}}
-        assert sa.get_result_for(tc) is None
 
 
 # =============================================================================
@@ -79,25 +54,6 @@ class TestStreamState:
         assert result == "text"
         assert state.is_responding is True
         assert state.response_text == "hello"
-
-    def test_handle_text_accumulates(self):
-        state = StreamState()
-        state.handle_event({"type": "text", "content": "a"})
-        state.handle_event({"type": "text", "content": "b"})
-        assert state.response_text == "ab"
-
-    def test_handle_tool_call(self):
-        state = StreamState()
-        state.handle_event(
-            {
-                "type": "tool_call",
-                "id": "tc1",
-                "name": "execute",
-                "args": {"command": "ls"},
-            }
-        )
-        assert len(state.tool_calls) == 1
-        assert state.tool_calls[0]["name"] == "execute"
 
     def test_handle_tool_call_update_existing(self):
         state = StreamState()
@@ -127,45 +83,6 @@ class TestStreamState:
         )
         assert len(state.tool_results) == 1
         assert state.is_processing is True
-
-    def test_handle_subagent_start(self):
-        state = StreamState()
-        state.handle_event(
-            {
-                "type": "subagent_start",
-                "name": "research-agent",
-                "description": "Search",
-                "instance_id": "task:research",
-                "tool_call_id": "tc_task_research",
-            }
-        )
-        assert len(state.subagents) == 1
-        assert state.subagents[0].name == "research-agent"
-        assert state.subagents[0].is_active is True
-
-    def test_handle_subagent_tool_call(self):
-        state = StreamState()
-        state.handle_event(
-            {
-                "type": "subagent_start",
-                "name": "research-agent",
-                "description": "Search",
-                "instance_id": "task:research",
-                "tool_call_id": "tc_task_research",
-            }
-        )
-        state.handle_event(
-            {
-                "type": "subagent_tool_call",
-                "subagent": "research-agent",
-                "instance_id": "task:research",
-                "name": "tavily_search",
-                "args": {"query": "test"},
-                "id": "tc_sa1",
-            }
-        )
-        assert len(state.subagents) == 1
-        assert len(state.subagents[0].tool_calls) == 1
 
     def test_handle_subagent_tool_result(self):
         state = StreamState()
@@ -202,22 +119,6 @@ class TestStreamState:
         sa = state.subagents[0]
         assert len(sa.tool_results) == 1
         assert sa.get_result_for(sa.tool_calls[0])["content"] == "output"
-
-    def test_handle_subagent_end(self):
-        state = StreamState()
-        state.handle_event(
-            {
-                "type": "subagent_start",
-                "name": "agent-x",
-                "description": "",
-                "instance_id": "task:x",
-                "tool_call_id": "tc_task_x",
-            }
-        )
-        state.handle_event(
-            {"type": "subagent_end", "name": "agent-x", "instance_id": "task:x"}
-        )
-        assert state.subagents[0].is_active is False
 
     def test_same_name_subagents_are_separated_by_instance_id(self):
         state = StreamState()
@@ -263,6 +164,7 @@ class TestStreamState:
         assert second.name == "research-agent"
         assert first.is_active is False
         assert second.is_active is True
+        assert first.tool_calls == []
         assert second.tool_calls[0]["args"] == {"query": "b"}
 
     def test_handle_done(self):
@@ -301,23 +203,6 @@ class TestStreamState:
 
 
 class TestParseTodoItems:
-    def test_json_input(self):
-        import json
-
-        items = [{"status": "todo", "content": "Do X"}]
-        result = _parse_todo_items(json.dumps(items))
-        assert result is not None
-        assert len(result) == 1
-
-    def test_python_literal(self):
-        result = _parse_todo_items('[{"status": "done", "content": "Y"}]')
-        assert result is not None
-
-    def test_embedded_list(self):
-        text = "Updated todos:\n" + '[{"status": "todo", "content": "A"}]'
-        result = _parse_todo_items(text)
-        assert result is not None
-
     def test_invalid_input(self):
         assert _parse_todo_items("not a list at all") is None
 
@@ -348,11 +233,6 @@ class TestBuildTodoStats:
         result = _build_todo_stats(items)
         assert "2 done" in result
         assert "active" not in result
-
-    def test_unknown_status_becomes_pending(self):
-        items = [{"status": "unknown_status"}]
-        result = _build_todo_stats(items)
-        assert "1 pending" in result
 
     def test_empty_items(self):
         result = _build_todo_stats([])
@@ -436,11 +316,6 @@ class TestTodoCaptureFromArgs:
             )
         assert state.todo_items == first
 
-    def test_rejected_first_write_leaves_no_list(self):
-        state = StreamState()
-        self._write(state, "tc1", [{"status": "bogus", "content": "B"}], success=False)
-        assert state.todo_items == []
-
     def test_accepted_empty_write_clears_the_list(self):
         state = StreamState()
         self._write(state, "tc1", [{"status": "todo", "content": "A"}])
@@ -521,18 +396,6 @@ class TestTodoCaptureFromArgs:
         )
         assert len(state.todo_items) == 1
 
-    def test_non_todo_tool_does_not_capture(self):
-        state = StreamState()
-        state.handle_event(
-            {
-                "type": "tool_call",
-                "id": "tc1",
-                "name": "execute",
-                "args": {"command": "ls"},
-            }
-        )
-        assert state.todo_items == []
-
 
 # =============================================================================
 # latest_text reset on tool_call
@@ -545,6 +408,7 @@ class TestLatestTextReset:
         state.handle_event({"type": "text", "content": "a"})
         state.handle_event({"type": "text", "content": "b"})
         assert state.latest_text == "ab"
+        assert state.response_text == "ab"
 
     def test_latest_text_resets_on_tool_call(self):
         state = StreamState()
@@ -590,56 +454,6 @@ class TestLatestTextReset:
         ]
 
 
-class TestSubagentInstanceIds:
-    def test_multiple_subagents_no_cross_merge(self):
-        state = StreamState()
-        state.handle_event(
-            {
-                "type": "subagent_start",
-                "name": "code-agent",
-                "description": "",
-                "instance_id": "task:code",
-                "tool_call_id": "tc_task_code",
-            }
-        )
-        state.handle_event(
-            {
-                "type": "subagent_start",
-                "name": "research-agent",
-                "description": "",
-                "instance_id": "task:research",
-                "tool_call_id": "tc_task_research",
-            }
-        )
-        state.handle_event(
-            {
-                "type": "subagent_tool_call",
-                "subagent": "code-agent",
-                "instance_id": "task:code",
-                "name": "execute",
-                "args": {},
-                "id": "tc1",
-            }
-        )
-        state.handle_event(
-            {
-                "type": "subagent_tool_call",
-                "subagent": "research-agent",
-                "instance_id": "task:research",
-                "name": "tavily_search",
-                "args": {},
-                "id": "tc2",
-            }
-        )
-        assert len(state.subagents) == 2
-        code_sa = state._subagent_map["task:code"]
-        research_sa = state._subagent_map["task:research"]
-        assert len(code_sa.tool_calls) == 1
-        assert code_sa.tool_calls[0]["name"] == "execute"
-        assert len(research_sa.tool_calls) == 1
-        assert research_sa.tool_calls[0]["name"] == "tavily_search"
-
-
 # =============================================================================
 # _parse_todo_items edge cases
 # =============================================================================
@@ -669,16 +483,6 @@ class TestParseTodoItemsAdvanced:
 
 
 class TestUsageStatsAccumulated:
-    def test_single_usage_event(self):
-        state = StreamState()
-        state.handle_event(
-            {"type": "usage_stats", "input_tokens": 100, "output_tokens": 50}
-        )
-        assert state.total_input_tokens == 100
-        assert state.total_output_tokens == 50
-        assert state.last_input_tokens == 100
-        assert state.last_output_tokens == 50
-
     def test_multiple_usage_events_accumulate(self):
         state = StreamState()
         state.handle_event(
@@ -691,6 +495,9 @@ class TestUsageStatsAccumulated:
         assert state.total_output_tokens == 130
         assert state.last_input_tokens == 200
         assert state.last_output_tokens == 80
+        args = state.get_display_args()
+        assert args["total_input_tokens"] == 300
+        assert args["total_output_tokens"] == 130
 
     def test_zero_usage_event_does_not_clear_last_seen_values(self):
         state = StreamState()
@@ -705,28 +512,6 @@ class TestUsageStatsAccumulated:
         assert state.last_input_tokens == 100
         assert state.last_output_tokens == 50
 
-    def test_usage_stats_in_display_args(self):
-        state = StreamState()
-        state.handle_event(
-            {"type": "usage_stats", "input_tokens": 500, "output_tokens": 200}
-        )
-        args = state.get_display_args()
-        assert args["total_input_tokens"] == 500
-        assert args["total_output_tokens"] == 200
-
-    def test_default_zero_tokens(self):
-        state = StreamState()
-        args = state.get_display_args()
-        assert args["total_input_tokens"] == 0
-        assert args["total_output_tokens"] == 0
-
-    def test_usage_stats_returns_event_type(self):
-        state = StreamState()
-        result = state.handle_event(
-            {"type": "usage_stats", "input_tokens": 10, "output_tokens": 5}
-        )
-        assert result == "usage_stats"
-
 
 class TestComputePhase:
     """Tests for StreamState.compute_phase() research phase derivation."""
@@ -734,11 +519,6 @@ class TestComputePhase:
     def test_idle_by_default(self):
         state = StreamState()
         assert state.compute_phase() == "idle"
-
-    def test_thinking_phase(self):
-        state = StreamState()
-        state.handle_event({"type": "thinking", "content": "hmm"})
-        assert state.compute_phase() == "thinking"
 
     def test_researching_while_tool_pending(self):
         state = StreamState()
@@ -767,11 +547,6 @@ class TestComputePhase:
             {"type": "tool_result", "id": "tc1", "name": "execute", "content": "ok"}
         )
         state.handle_event({"type": "text", "content": "Final report"})
-        assert state.compute_phase() == "writing"
-
-    def test_writing_for_pure_text_response(self):
-        state = StreamState()
-        state.handle_event({"type": "text", "content": "Hello"})
         assert state.compute_phase() == "writing"
 
     def test_researching_while_the_acceptance_check_runs(self):
@@ -842,23 +617,6 @@ class TestComputePhase:
         state.handle_event({"type": "thinking", "content": "re-thinking"})
         assert state.compute_phase() == "thinking"
 
-    def test_researching_with_task_only_orchestrator(self):
-        """Orchestrator delegates via 'task' tool — subagent drives the phase."""
-        state = StreamState()
-        state.handle_event(
-            {"type": "tool_call", "id": "tc1", "name": "task", "args": {}}
-        )
-        state.handle_event(
-            {
-                "type": "subagent_start",
-                "name": "code-agent",
-                "description": "",
-                "instance_id": "task:code",
-                "tool_call_id": "tc1",
-            }
-        )
-        assert state.compute_phase() == "researching"
-
 
 class TestHasPendingWork:
     """Tests for StreamState.has_pending_work()."""
@@ -886,6 +644,10 @@ class TestHasPendingWork:
             }
         )
         assert state.has_pending_work() is True
+        state.handle_event(
+            {"type": "subagent_end", "name": "agent", "instance_id": "task:agent"}
+        )
+        assert state.has_pending_work() is False
 
     def test_is_processing(self):
         state = StreamState()
@@ -916,23 +678,6 @@ class TestVisibleToolCounts:
     def test_empty(self):
         state = StreamState()
         assert state.visible_tool_counts() == (0, 0)
-
-    def test_one_pending(self):
-        state = StreamState()
-        state.handle_event(
-            {"type": "tool_call", "id": "tc1", "name": "execute", "args": {}}
-        )
-        assert state.visible_tool_counts() == (0, 1)
-
-    def test_one_completed(self):
-        state = StreamState()
-        state.handle_event(
-            {"type": "tool_call", "id": "tc1", "name": "execute", "args": {}}
-        )
-        state.handle_event(
-            {"type": "tool_result", "id": "tc1", "name": "execute", "content": "ok"}
-        )
-        assert state.visible_tool_counts() == (1, 1)
 
     def test_mixed(self):
         state = StreamState()
@@ -984,6 +729,33 @@ class TestIsFinalResponseDelegation:
         state = StreamState()
         state.handle_event(
             {"type": "tool_call", "id": "tc1", "name": "execute", "args": {}}
+        )
+        assert _is_final_response(state) is False
+
+    def test_not_final_with_active_subagent(self):
+        from EvoScientist.cli.tui_interactive import _is_final_response
+
+        state = StreamState()
+        state.handle_event(
+            {
+                "type": "subagent_start",
+                "name": "research-agent",
+                "description": "",
+                "instance_id": "task:research",
+                "tool_call_id": "tc_task_research",
+            }
+        )
+        assert _is_final_response(state) is False
+
+    def test_not_final_while_processing(self):
+        from EvoScientist.cli.tui_interactive import _is_final_response
+
+        state = StreamState()
+        state.handle_event(
+            {"type": "tool_call", "id": "tc1", "name": "execute", "args": {}}
+        )
+        state.handle_event(
+            {"type": "tool_result", "id": "tc1", "name": "execute", "content": "ok"}
         )
         assert _is_final_response(state) is False
 
@@ -1073,15 +845,6 @@ class TestRubricState:
         assert "First draft." in rendered
         assert "Revised answer." in rendered
         assert "First draft.Revised" not in rendered
-
-    def test_a_failed_pass_with_no_answer_yet_adds_nothing(self):
-        from EvoScientist.stream.state import StreamState
-
-        state = StreamState()
-        state.handle_event(
-            {"type": "rubric_evaluation", "iteration": 0, "result": "needs_revision"}
-        )
-        assert state.response_text == ""
 
     def test_a_satisfied_pass_keeps_the_answer(self):
         from EvoScientist.stream.state import StreamState

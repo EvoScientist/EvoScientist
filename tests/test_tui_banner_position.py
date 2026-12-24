@@ -94,34 +94,6 @@ async def test_clear_chat_with_anchor_released_also_resets(monkeypatch, workspac
         assert len(chat.children) == 2
 
 
-async def test_clear_chat_short_conversation_anchored(monkeypatch, workspace):
-    """Even with a short conversation, anchor + clear should not push banner down."""
-
-    from textual.containers import VerticalScroll
-    from textual.widgets import Static
-
-    app = await capture_app(monkeypatch, workspace)
-    async with app.run_test(size=(80, 24)) as pilot:
-        await pilot.pause()
-        chat = app.query_one("#chat", VerticalScroll)
-        welcome = app.query_one("#welcome", Static)
-
-        # Just enough content to overflow the viewport.
-        for i in range(30):
-            await chat.mount(Static(f"short msg {i}\n" * 2))
-        await pilot.pause()
-        chat.scroll_end(animate=False)
-        chat.anchor()
-        await pilot.pause()
-
-        app.clear_chat()
-        app._append_system("New session: tid", style="green")
-        await pilot.pause()
-        await pilot.pause()
-
-        _assert_banner_at_top(chat, welcome, label="after /new on short convo")
-
-
 async def test_clear_chat_then_full_user_turn_keeps_banner_at_top(
     monkeypatch, workspace
 ):

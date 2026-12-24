@@ -125,9 +125,6 @@ class TestWhenTheModelIsOfferedTheTool:
         await run(agent, message_input("hi"), mode=mode)
         return models.main.offered[-1]
 
-    async def test_with_an_active_goal(self, tmp_path):
-        assert await self._offered(tmp_path, status="active") == ["update_goal"]
-
     async def test_with_a_blocked_goal_the_run_does_not_unblock(self, tmp_path):
         """A call left in the conversation still has its tool beside it."""
         offered = await self._offered(tmp_path, mode="followup", status="blocked")
@@ -194,13 +191,6 @@ class TestWhenTheModelIsOfferedTheTool:
 
         request = SimpleNamespace(tools=[{"name": "web_search"}])
         assert _without_update_goal(request) is request
-
-    async def test_a_call_made_without_the_tool_on_offer_is_still_answered(
-        self, tmp_path
-    ):
-        agent, _ = goal_agent(tmp_path, replies=[_calls(BLOCKED), "ok"])
-        result = await run(agent, message_input("hi"))
-        assert "no goal" in _tool_replies(result)[0]
 
 
 def test_the_tool_selector_never_drops_the_tool():

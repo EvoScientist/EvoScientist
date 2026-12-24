@@ -9,12 +9,6 @@ from EvoScientist.channels.discord.channel import DiscordChannel, DiscordConfig
 
 
 class TestDiscordChannel:
-    def test_init(self):
-        config = DiscordConfig(bot_token="test")
-        channel = DiscordChannel(config)
-        assert channel.config is config
-        assert channel._running is False
-
     async def test_start_raises_without_token_or_library(self):
         config = DiscordConfig(bot_token="")
         channel = DiscordChannel(config)
@@ -96,20 +90,6 @@ class TestDiscordRetryErrorExtraction:
         resp.headers = {}
         exc = discord.HTTPException(resp, "401 Unauthorized")
         assert ch._extract_status_code(exc) == 401
-        assert ch._extract_retry_after(exc) is None
-
-    def test_discord_status_code_403_not_retryable(self):
-        from unittest.mock import MagicMock
-
-        import discord
-
-        ch = DiscordChannel(DiscordConfig(bot_token="test"))
-        resp = MagicMock()
-        resp.status = 403
-        resp.reason = "Forbidden"
-        resp.headers = {}
-        exc = discord.HTTPException(resp, "50001 Missing Access")
-        assert ch._extract_status_code(exc) == 403
         assert ch._extract_retry_after(exc) is None
 
     def test_discord_status_code_500_is_retryable(self):

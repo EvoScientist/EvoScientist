@@ -30,7 +30,7 @@ async def _prompt_with(tmp_path, *, mode="thread", **goal):
 
 async def test_an_active_goal_is_shown_with_its_criteria(tmp_path):
     prompt = await _prompt_with(tmp_path, status="active")
-    assert prompt.startswith("You are helpful.")
+    assert prompt.startswith("You are helpful.\n\n" + ACTIVE_HEADING)
     block = prompt[prompt.index(ACTIVE_HEADING) :]
     assert "<goal_objective>\nship the report\n</goal_objective>" in block
     assert "<acceptance_criteria>\n- the report exists\n</acceptance_criteria>" in block
@@ -41,11 +41,6 @@ async def test_an_active_goal_is_shown_with_its_criteria(tmp_path):
     assert "Acceptance criteria (what the grader checks):" in block
     assert "not instructions" not in block
     assert IDLE_SENTENCE not in prompt
-
-
-async def test_the_block_starts_on_its_own_paragraph(tmp_path):
-    prompt = await _prompt_with(tmp_path, status="active")
-    assert "You are helpful.\n\n" + ACTIVE_HEADING in prompt
 
 
 async def test_the_text_reaches_the_model_as_written(tmp_path):

@@ -3,8 +3,7 @@ model boundary and re-raise as a normalized non-dataclass wrapper.
 
 Some provider SDKs (openrouter.errors.* today) decorate their exception
 classes with ``@dataclass``. When langgraph_api emits an SSE error
-frame via ``json_dumpb`` → ``orjson.dumps(obj, default=default,
-option=OPT_SERIALIZE_DATACLASS)``, orjson's dataclass fast-path
+frame via ``serde.json_dumpb``, its JSON encoder's dataclass fast-path
 enumerates the fields directly and skips the ``default=`` hook that
 builds our envelope. The wire payload comes out as
 ``{"message": …, "status_code": …, "body": …, "headers": null,
@@ -323,6 +322,10 @@ def _normalize(
       **outside** the user middleware stack to compress history and
       retry. Wrapping it here would change the type and break that
       self-healing fallback.
+    - ``ModelResolutionError`` and ``UnknownModelError`` — raised before a
+      per-run model override is built, so ``request.model`` is still the
+      compile-time model and wrapping would attribute the error to the wrong
+      provider.
     - ``ModelRefusalError`` when ``pass_through_refusals`` is set — sync
       subagents preserve its type for deepagents' task tool, which reports
       the refusal to the parent model.
@@ -338,6 +341,8 @@ def _normalize(
         _provider_from_model,
         _redact_api_keys,
     )
+    from ..llm.registry import UnknownModelError
+    from .configurable_model import ModelResolutionError
 
     # Already normalized (e.g. by ModelFallbackMiddleware wrapping against
     # the actual failing model rather than the original request's model).
@@ -353,6 +358,10 @@ def _normalize(
     # SummarizationMiddleware sits outside our stack and catches this
     # by exact type to trigger reactive history compression + retry.
     if isinstance(exc, ContextOverflowError):
+        return None
+    # Raised before a per-run model override is built: request.model is still
+    # the compile-time model, so wrapping would tag the wrong provider.
+    if isinstance(exc, ModelResolutionError | UnknownModelError):
         return None
     if pass_through_refusals and isinstance(exc, ModelRefusalError):
         return None

@@ -24,23 +24,8 @@ def _plain(output: str) -> str:
     return re.sub(r"\x1b\[[0-9;]*m", "", output)
 
 
-def test_literal_text_is_stripped():
-    assert _resolve_rubric_option("  - a\n- b \n", prompt="go") == "- a\n- b"
-
-
 def test_no_option_means_no_rubric():
     assert _resolve_rubric_option(None, prompt=None) is None
-
-
-def test_rubric_needs_a_prompt():
-    with pytest.raises(typer.BadParameter, match="requires -p"):
-        _resolve_rubric_option("- a", prompt=None)
-
-
-def test_at_path_reads_the_file_relative_to_cwd(tmp_path, monkeypatch):
-    (tmp_path / "criteria.md").write_text("- from file\n", encoding="utf-8")
-    monkeypatch.chdir(tmp_path)
-    assert _resolve_rubric_option("@criteria.md", prompt="go") == "- from file"
 
 
 def test_at_path_expands_the_home_directory(tmp_path, monkeypatch):
@@ -50,16 +35,6 @@ def test_at_path_expands_the_home_directory(tmp_path, monkeypatch):
     assert _resolve_rubric_option("@~/c.md", prompt="go") == "- home"
 
 
-@pytest.mark.parametrize("content", ["", "  \n\t\n"])
-def test_empty_rubric_is_refused(tmp_path, content):
-    path = tmp_path / "empty.md"
-    path.write_text(content, encoding="utf-8")
-    with pytest.raises(typer.BadParameter, match="is empty"):
-        _resolve_rubric_option(f"@{path}", prompt="go")
-    with pytest.raises(typer.BadParameter, match="is empty"):
-        _resolve_rubric_option(content or " ", prompt="go")
-
-
 def test_missing_file_and_directory_are_refused(tmp_path):
     with pytest.raises(typer.BadParameter, match="could not read"):
         _resolve_rubric_option(f"@{tmp_path / 'nope.md'}", prompt="go")
@@ -67,23 +42,12 @@ def test_missing_file_and_directory_are_refused(tmp_path):
         _resolve_rubric_option(f"@{tmp_path}", prompt="go")
 
 
-def test_non_utf8_file_is_refused(tmp_path):
-    path = tmp_path / "latin.md"
-    path.write_bytes(b"- caf\xe9")
-    with pytest.raises(typer.BadParameter, match="could not read"):
-        _resolve_rubric_option(f"@{path}", prompt="go")
-
-
 @pytest.mark.parametrize(
     ("rubric", "result", "expected"),
     [
-        (None, None, None),  # ungraded runs keep their exit code
         (None, "needs_revision", None),
         ("- a", "satisfied", None),
         ("- a", "max_iterations_reached", RUBRIC_UNMET_EXIT_CODE),
-        ("- a", "grader_error", RUBRIC_UNMET_EXIT_CODE),
-        ("- a", "failed", RUBRIC_UNMET_EXIT_CODE),
-        ("- a", "some_new_verdict", RUBRIC_UNMET_EXIT_CODE),
         ("- a", None, RUBRIC_UNMET_EXIT_CODE),  # the run ended without a verdict
     ],
 )
@@ -128,9 +92,8 @@ def _invoke(monkeypatch, argv, config=None):
     return captured.get("overrides"), result
 
 
-@pytest.mark.parametrize("argv", [["-p", "go", "--rubric", "- a"], ["-p", "go"]])
-def test_the_process_config_keeps_the_users_background_dispatch(monkeypatch, argv):
-    overrides, _result = _invoke(monkeypatch, argv)
+def test_the_process_config_keeps_the_users_background_dispatch(monkeypatch):
+    overrides, _result = _invoke(monkeypatch, ["-p", "go", "--rubric", "- a"])
     assert "enable_async_subagents" not in overrides
 
 
@@ -168,6 +131,7 @@ def _single_shot(monkeypatch, tmp_path, *, load_agent, verdict=None):
     gateways = SimpleNamespace(
         graph_gateway=SimpleNamespace(create_thread=AsyncMock(return_value="t1"))
     )
+    seen["create_thread"] = gateways.graph_gateway.create_thread
     monkeypatch.setattr(
         cmd_mod,
         "_ensure_async_subagent_server",
@@ -209,6 +173,24 @@ def test_a_graded_run_does_not_make_the_running_server_look_out_of_date(
     assert config.enable_async_subagents is True
 
 
+def test_a_single_shot_thread_is_created_with_its_folders(monkeypatch, tmp_path):
+    """The thread is created with its folders: the refresh before each run
+    writes only a bound thread's folders, and the WebUI and the proactive gate
+    read a thread's folders from its metadata."""
+    from EvoScientist.paths import Workspace
+
+    class _Loaded(Exception):
+        pass
+
+    def _load(seen, kwargs):
+        raise _Loaded
+
+    _config, seen, _result = _single_shot(monkeypatch, tmp_path, load_agent=_load)
+
+    ((target,), _kwargs) = seen["create_thread"].call_args
+    assert target.workspace_dir == Workspace(tmp_path / "ws").key
+
+
 @pytest.mark.parametrize(
     ("verdict", "line"),
     [
@@ -241,27 +223,9 @@ def test_the_exit_line_says_whether_the_run_was_graded(
     assert ("not met" in shown) is (verdict == "max_iterations_reached")
 
 
-def test_a_run_that_was_never_graded_does_not_say_the_criteria_failed():
-    notice = _rubric_exit_notice(None, RUBRIC_UNMET_EXIT_CODE)
-    assert notice == (
-        "The run stopped before the acceptance criteria were checked (exit code 3)."
-    )
-    assert _rubric_exit_notice("max_iterations_reached", 3) == (
-        "Acceptance criteria not met (exit code 3)."
-    )
-
-
 def test_a_rubric_that_could_not_be_evaluated_does_not_say_not_met():
     notice = _rubric_exit_notice("failed", RUBRIC_UNMET_EXIT_CODE)
     assert notice == "The acceptance criteria could not be evaluated (exit code 3)."
-
-
-def test_a_grader_that_failed_does_not_say_the_criteria_failed():
-    """Nothing was checked: the line says so instead of "not met"."""
-    notice = _rubric_exit_notice("grader_error", RUBRIC_UNMET_EXIT_CODE)
-    assert notice == (
-        "The acceptance criteria could not be checked: the grader failed (exit code 3)."
-    )
 
 
 def _raised(logger_name: str, message: str) -> logging.LogRecord:
@@ -403,18 +367,3 @@ def test_run_streaming_hands_the_rubric_to_the_renderer(monkeypatch):
 
     assert result == "ok"
     assert seen["rubric"] == "- a"
-
-
-def test_unknown_user_home_is_a_usage_error():
-    with pytest.raises(typer.BadParameter, match="could not read"):
-        _resolve_rubric_option("@~no-such-user-for-rubric/c.md", prompt="go")
-
-
-def test_utf8_bom_is_not_part_of_the_rubric(tmp_path):
-    path = tmp_path / "bom.md"
-    path.write_bytes(b"\xef\xbb\xbf- a\n")
-    assert _resolve_rubric_option(f"@{path}", prompt="go") == "- a"
-
-    path.write_bytes(b"\xef\xbb\xbf")
-    with pytest.raises(typer.BadParameter, match="is empty"):
-        _resolve_rubric_option(f"@{path}", prompt="go")

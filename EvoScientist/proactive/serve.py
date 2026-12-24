@@ -860,8 +860,8 @@ def clear_post_append_next(
     That is: the head is still the checkpoint the append wrote, ``next`` is
     the node(s) after ``model``, and nothing is waiting on an interrupt.
     Anything else (a user turn, a real interrupt) is not ours to touch.
-    Stricter than ``_repair_stuck_thread_state``, which clears any non-empty
-    ``next`` without an interrupt.
+    Stricter than ``_repair_stuck_thread_state``, which closes out any thread
+    left with pending tasks and no interrupt.
     """
     from ..gateway.server import _state_interrupts
 

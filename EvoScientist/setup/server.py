@@ -5,7 +5,9 @@ The background agent server (and its ccproxy with Anthropic OAuth) outlives
 the sessions that use it, shared by every session in any project until
 ``EvoSci server stop``. The first setup after the upgrade says so,
 once. The stage also starts again the server ``EvoSci update`` stopped,
-which serves every registered project again.
+which serves every registered project again, after it moves MCP servers an
+older release installed into EvoScientist's environment into their own
+(:func:`~EvoScientist.mcp.registry.move_servers_out_of_tool_env`).
 """
 
 from __future__ import annotations
@@ -147,7 +149,12 @@ def _restart(emit: Emitter) -> tuple[str, bool] | None:
 
 
 def run_stage(emit: Emitter, _mirror: str) -> StageResult:
-    lines = []
+    from ..mcp.registry import move_servers_out_of_tool_env
+
+    # Before the restart, so the server starts on the new commands.
+    lines = move_servers_out_of_tool_env(
+        lambda message: emit(make_event("server", "running", message=message))
+    )
     told = _tell_once()
     if told:
         lines.append(LASTING_MESSAGE)

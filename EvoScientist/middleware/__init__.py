@@ -23,6 +23,7 @@ from .error_normalization import (
     ErrorNormalizationMiddleware,
     ModelRefusalDetectionMiddleware,
 )
+from .file_diffs import FileDiffMiddleware
 from .memory import (
     EvoMemoryMiddleware,
     create_memory_middleware,
@@ -43,6 +44,7 @@ from .scheduler import (
     SchedulerMiddleware,
     create_scheduler_middleware,
 )
+from .session_mcp import SessionMCPMiddleware
 from .skill_pin import SkillPinMiddleware
 from .skills_reload import SkillsReloadMiddleware
 from .summarization import create_per_run_summarization_middleware
@@ -63,6 +65,7 @@ __all__ = [
     "ErrorNormalizationMiddleware",
     "EvoMemoryLifecycleMiddleware",
     "EvoMemoryMiddleware",
+    "FileDiffMiddleware",
     "MessageTimestampMiddleware",
     "ModelFallbackMiddleware",
     "ModelRefusalDetectionMiddleware",
@@ -70,6 +73,7 @@ __all__ = [
     "Question",
     "RuntimeContextMiddleware",
     "SchedulerMiddleware",
+    "SessionMCPMiddleware",
     "SkillPinMiddleware",
     "SkillsReloadMiddleware",
     "SubagentMessageTimestampMiddleware",

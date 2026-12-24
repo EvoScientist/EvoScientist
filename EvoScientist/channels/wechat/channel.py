@@ -45,8 +45,14 @@ logger = logging.getLogger(__name__)
 
 def _strip_markdown(text: str) -> str:
     """Strip Markdown formatting for plain-text WeChat messages."""
-    # Remove code blocks
-    text = re.sub(r"```[\s\S]*?```", lambda m: m.group(0).strip("`").strip(), text)
+    # A fence alone on its line (language tag allowed) closes at the next line
+    # that ends in a fence at least as long; any other fence ends at the next ```.
+    text = re.sub(
+        r"(?m)^[ \t]*(`{3,})[^`\n]*\n([\s\S]*?)(?:\n[ \t]*)?\1`*[ \t]*\r?$"
+        r"|```(?:[^`\n]*\n)?([\s\S]*?)```",
+        lambda m: m[2] if m[2] is not None else m[3].strip(),
+        text,
+    )
     # Remove inline code
     text = re.sub(r"`([^`]+)`", r"\1", text)
     # Remove bold
@@ -574,6 +580,10 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
         reply_to,
         metadata,
     ):
+        # chunk_text can leave a chunk that is only an empty fence; WeChat
+        # rejects empty text.
+        if not _strip_markdown(raw_text).strip():
+            return
         token = await self._ensure_token()
 
         if self._backend == "wecom":
@@ -755,8 +765,8 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
 
         await self._post_api(url, body)
 
-        # Send caption separately if provided
-        if caption:
+        # Send caption separately if provided (skip one that strips to nothing)
+        if caption and _strip_markdown(caption).strip():
             if self._backend == "wecom":
                 if chat_id.startswith("wr"):
                     await self._wecom_send_group_text(token, chat_id, caption)

@@ -107,6 +107,7 @@ _MODEL_ENTRIES: list[tuple[str, str, str]] = [
     ("claude-sonnet-5-5", "claude-sonnet-5-5", "anthropic"),
     ("claude-haiku-5-5", "claude-haiku-5-5", "anthropic"),
     # OpenAI
+    ("gpt-6.3-astra", "gpt-6.3-astra", "openai"),
     ("gpt-6.2-sol", "gpt-6.2-sol", "openai"),
     ("gpt-6.2-astra", "gpt-6.2-astra", "openai"),
     ("gpt-6.1-terra", "gpt-6.1-terra", "openai"),
@@ -140,6 +141,7 @@ _MODEL_ENTRIES: list[tuple[str, str, str]] = [
     ("mistral-large-2512", "mistral-large-2512", "opper"),
     # Google GenAI
     ("gemini-4-hydrogen", "gemini-4-hydrogen", "google-genai"),
+    ("gemini-helium", "gemini-helium", "google-genai"),
     ("gemini-4-carbon", "gemini-4-carbon", "google-genai"),
     ("gemini-3.8-flash", "gemini-3.8-flash", "google-genai"),
     ("gemini-3.7-flash", "gemini-3.7-flash", "google-genai"),
@@ -158,6 +160,7 @@ _MODEL_ENTRIES: list[tuple[str, str, str]] = [
     ("gemini-2.5-flash-lite", "gemini-2.5-flash-lite", "google-genai"),
     ("gemini-2.5-pro", "gemini-2.5-pro", "google-genai"),
     # MiniMax (direct API — Anthropic-compatible; default: api.minimaxi.com, global: api.minimax.io)
+    ("minimax-m4", "MiniMax-M4", "minimax"),
     ("minimax-m3.1-flash", "MiniMax-M3.1-Flash", "minimax"),
     ("minimax-m3", "MiniMax-M3", "minimax"),
     # NVIDIA
@@ -179,12 +182,14 @@ _MODEL_ENTRIES: list[tuple[str, str, str]] = [
     ("claude-opus-5.5", "anthropic/claude-opus-5.5", "openrouter"),
     ("claude-sonnet-5.5", "anthropic/claude-sonnet-5.5", "openrouter"),
     ("claude-haiku-5.5", "anthropic/claude-haiku-5.5", "openrouter"),
+    ("gpt-6.3-astra", "openai/gpt-6.3-astra", "openrouter"),
     ("gpt-6.2-sol", "openai/gpt-6.2-sol", "openrouter"),
     ("gpt-6.2-astra", "openai/gpt-6.2-astra", "openrouter"),
     ("gpt-6.1-terra", "openai/gpt-6.1-terra", "openrouter"),
     ("gpt-6.1-sol", "openai/gpt-6.1-sol", "openrouter"),
     ("gpt-6-astra", "openai/gpt-6-astra", "openrouter"),
     ("gpt-6-luna", "openai/gpt-6-luna", "openrouter"),
+    ("gemini-helium", "google/gemini-helium", "openrouter"),
     ("gemini-4-neon", "google/gemini-4-neon", "openrouter"),
     ("gemini-4-hydrogen", "google/gemini-4-hydrogen", "openrouter"),
     ("gemini-4-carbon", "google/gemini-4-carbon", "openrouter"),
@@ -198,6 +203,7 @@ _MODEL_ENTRIES: list[tuple[str, str, str]] = [
     ("glm-5.3-flashx", "z-ai/glm-5.3-flashx", "openrouter"),
     ("glm-5.2", "z-ai/glm-5.2", "openrouter"),
     ("glm-5v-turbo", "z-ai/glm-5v-turbo", "openrouter"),
+    ("minimax-m4", "minimax/minimax-m4", "openrouter"),
     ("minimax-m3.1-flash", "minimax/minimax-m3.1-flash", "openrouter"),
     ("minimax-m3", "minimax/minimax-m3", "openrouter"),
     ("mimo-v2.6-pro", "xiaomi/mimo-v2.6-pro", "openrouter"),
@@ -210,8 +216,10 @@ _MODEL_ENTRIES: list[tuple[str, str, str]] = [
     ("qwen3.8-max", "qwen/qwen3.8-max-0902", "openrouter"),
     ("qwen3.8-flash", "qwen/qwen3.8-flash", "openrouter"),
     ("qwen3.7-max", "qwen/qwen3.7-max", "openrouter"),
+    ("deepseek-v4.1-flash-1214", "deepseek/deepseek-v4.1-flash-1214", "openrouter"),
     ("deepseek-v4-pro-0813", "deepseek/deepseek-v4-pro-0813", "openrouter"),
     ("deepseek-flash", "~deepseek/deepseek-flash-latest", "openrouter"),
+    ("mistral-5-flash", "mistralai/mistral-5-flash", "openrouter"),
     ("muse-wonder", "meta/muse-wonder", "openrouter"),
     ("muse-spark-open", "meta/muse-spark-open", "openrouter"),
     # Volcengine Coding Plan (火山引擎代码计划 — coding-only endpoint)

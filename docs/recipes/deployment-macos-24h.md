@@ -44,7 +44,7 @@ uv=$(sed -E 's/.*"path": *"([^"]*)".*/\1/' "${EVOSCIENTIST_DATA_DIR:-$HOME/.evos
 which EvoSci ccproxy && EvoSci --version
 ```
 
-*(`--with-executables-from` puts `ccproxy` on your `PATH` for step 2. Reinstalling over an existing install drops packages EvoScientist added for MCP servers or channels—re-add them afterwards.)*
+*(`--with-executables-from` puts `ccproxy` on your `PATH` for step 2. Reinstalling over an existing install drops packages EvoScientist added for channels—re-add them afterwards. For MCP servers from the marketplace, see [MCP servers across updates](../guides/install.md#mcp-servers-across-updates).)*
 
 *(Working from a source checkout instead? Run `uv sync --extra telegram --extra stt --extra oauth` and then `<clone>/.venv/bin/EvoSci setup` inside your clone (it installs the agent's Python environment and anything else the installer would), and use `<clone>/.venv/bin/EvoSci` and `<clone>/.venv/bin/ccproxy` wherever this recipe says `EvoSci` or `ccproxy`.)*
 
@@ -136,7 +136,7 @@ A LaunchAgent starts when you log in, not at boot. To come back on its own after
 ## Troubleshooting
 
 - **`zsh: no matches found`:** Quote package extras (`'EvoScientist[telegram,stt,oauth]'`).
-- **Claude OAuth token expired/missing:** Run `ccproxy auth login claude_api` and check `ccproxy auth status claude_api`. If `ccproxy` isn't found (`EvoSci update` doesn't keep it on your `PATH`), call it from next to `EvoSci`: `E=$(command -v EvoSci); "$(dirname "$(readlink "$E" || echo "$E")")/ccproxy" auth login claude_api`.
+- **Claude OAuth token expired/missing:** Run `ccproxy auth login claude_api` and check `ccproxy auth status claude_api`. If `ccproxy` isn't found (an `EvoSci update` from an older release removes it from your `PATH`), re-run the install step above, or call it from next to `EvoSci`: `E=$(command -v EvoSci); "$(dirname "$(readlink "$E" || echo "$E")")/ccproxy" auth login claude_api`.
 - **Voice messages arrive as `[voice: ...]` instead of text:** Confirm `stt_enabled` is `true` and `faster-whisper` is installed in the same environment as `EvoSci`.
 - **Agent asks for shell approval in Telegram:** Make sure `--auto-approve` is included in `ProgramArguments`.
 - **Workspace on an external `/Volumes/...` drive:** `KeepAlive: true` automatically retries until the drive mounts after reboot.
