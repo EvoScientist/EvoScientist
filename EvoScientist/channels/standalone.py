@@ -108,6 +108,8 @@ async def standalone_outbound_dispatcher(
                 error=str(e),
             )
             logger.error(f"Error sending outbound: {e}")
+        finally:
+            bus.outbound.task_done()
 
 
 async def _async_main(
@@ -199,17 +201,23 @@ async def _async_main(
         """Graceful shutdown: drain channel, stop consumer, flush outbound."""
         logger.info("Graceful shutdown initiated...")
         try:
-            # Stop the channel first so accepted inbound events drain into the
-            # bus while the consumer is still running. Stopping the consumer
-            # first can fill a bounded inbound bus and stall channel shutdown.
-            channel._running = False
-            await channel.stop()
             if consumer is not None:
                 from ..backends import cancel_active_shell_processes
 
                 turn_cancel.set()
                 cancel_active_shell_processes(turn_cancel)
+            channel._running = False
+            drain = getattr(type(channel), "drain_inbound", None)
+            if drain is not None and consumer is not None:
+                await drain(channel)
+                await bus.inbound.join()
                 await consumer.stop()
+                await bus.outbound.join()
+                await channel.stop()
+            else:
+                await channel.stop()
+                if consumer is not None:
+                    await consumer.stop()
             # Drain outbound queue before stopping the runner
             drained = 0
             while True:

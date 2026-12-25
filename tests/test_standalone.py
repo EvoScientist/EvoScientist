@@ -765,6 +765,7 @@ def test_standalone_shutdown_drains_accepted_events_with_bounded_queues(
     bus.inbound = asyncio.Queue(maxsize=1)
     handlers = {}
     processed: list[str] = []
+    delivered: list[str] = []
     consumer_stopped = False
 
     class _Consumer:
@@ -772,7 +773,8 @@ def test_standalone_shutdown_drains_accepted_events_with_bounded_queues(
             self.metrics = {}
 
         async def run(self):
-            while True:
+            self.reader = asyncio.current_task()
+            while not consumer_stopped:
                 msg = await bus.inbound.get()
                 processed.append(msg.content)
                 await bus.publish_outbound(
@@ -783,9 +785,12 @@ def test_standalone_shutdown_drains_accepted_events_with_bounded_queues(
                     )
                 )
 
+                bus.inbound.task_done()
+
         async def stop(self):
             nonlocal consumer_stopped
             consumer_stopped = True
+            self.reader.cancel()
 
     monkeypatch.setattr(standalone, "InboundConsumer", _Consumer)
     monkeypatch.setattr(standalone, "_create_standalone_agent", AsyncMock())
@@ -796,6 +801,11 @@ def test_standalone_shutdown_drains_accepted_events_with_bounded_queues(
     monkeypatch.setattr(ChannelManager, "stop_health", AsyncMock())
 
     class _BoundedFeishuChannel(FeishuChannel):
+        async def send(self, msg):
+            await asyncio.sleep(0)
+            delivered.append(msg.content)
+            return True
+
         async def run(self):
             await self.start()
             self._on_message = on_message  # type: ignore[method-assign]
@@ -840,6 +850,7 @@ def test_standalone_shutdown_drains_accepted_events_with_bounded_queues(
         patch.object(channel, "_ensure_bot_open_id", new=AsyncMock()),
         patch.object(channel, "_stop_webhook_server", new=AsyncMock()),
     ):
+
         async def _run():
             loop = asyncio.get_running_loop()
             original = loop.add_signal_handler
@@ -860,6 +871,7 @@ def test_standalone_shutdown_drains_accepted_events_with_bounded_queues(
 
     assert consumer_stopped
     assert sorted(processed) == ["om_one", "om_two"]
+    assert sorted(delivered) == ["reply:om_one", "reply:om_two"]
 
 
 def test_channel_exit_during_shutdown_does_not_force_exit(

@@ -356,20 +356,17 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         else:
             await self._start_webhook_mode()
 
-    async def stop(self) -> None:
-        # Refuse new events as soon as shutdown begins; the consumer keeps
-        # draining the events it already accepted from its own queue
-        # reference, and receive() keeps reading them until it finishes.
+    async def drain_inbound(self) -> None:
+        self._stop_unfinished = True
+        self._running = False
         self._ws_event_queue = None
-        await super().stop()
-        # Messages received after Channel.stop()'s debounce flush can still be
-        # buffered while receive() drains the inbound queue. Wait for that
-        # reader to finish, then publish its final buffer.
-        try:
-            await asyncio.wait_for(self._receive_exited.wait(), timeout=5.0)
-        except TimeoutError:
-            logger.warning("Feishu receive() did not finish during shutdown")
+        await self._stop_consumer()
+        await self._receive_exited.wait()
         await self._flush_debounce_buffers()
+
+    async def stop(self) -> None:
+        await self.drain_inbound()
+        await super().stop()
 
     async def receive(self) -> AsyncIterator[InboundMessage]:
         """Yield inbound messages while running or while accepted events drain.
@@ -382,7 +379,9 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         """
         self._receive_exited.clear()
         try:
-            while self._running or self._ws_consumer_active() or not self._queue.empty():
+            while (
+                self._running or self._ws_consumer_active() or not self._queue.empty()
+            ):
                 try:
                     msg = await asyncio.wait_for(self._queue.get(), timeout=0.1)
                     yield msg
