@@ -46,12 +46,21 @@ async def test_history_shows_tool_calls_with_their_results(monkeypatch, workspac
                     {"name": "execute", "args": {"command": "ls"}, "id": "c1"},
                     {"name": "read_file", "args": {"file_path": "/x"}, "id": "c2"},
                     {"name": "execute", "args": {"command": "pwd"}, "id": "c3"},
+                    {
+                        "name": "think_tool",
+                        "args": {"reflection": "Read x again."},
+                        "id": "c4",
+                    },
+                    # An MCP tool may have this name and another type of argument.
+                    {"name": "think_tool", "args": {"reflection": ["x"]}, "id": "c5"},
                 ],
             ),
             ToolMessage("a.txt", tool_call_id="c1", name="execute"),
             ToolMessage(
                 "Error: missing", tool_call_id="c2", name="read_file", status="error"
             ),
+            ToolMessage("Reflection recorded.", tool_call_id="c4", name="think_tool"),
+            ToolMessage("Saved.", tool_call_id="c5", name="think_tool"),
             AIMessage("Done."),
         ]
     )
@@ -69,8 +78,14 @@ async def test_history_shows_tool_calls_with_their_results(monkeypatch, workspac
             ("c1", "success"),
             ("c2", "error"),
             ("c3", "interrupted"),
+            ("c4", "success"),
+            ("c5", "success"),
         ]
         assert tools[0]._result_content == "a.txt"
+        # Its result only confirms it, so the text comes from the call.
+        reflection = tools[3].query_one(".tool-output")
+        assert reflection.display
+        assert str(reflection.render()) == "Read x again."
         assert [w._content for w in _chat(app, AssistantMessage)] == [
             "Looking.",
             "Done.",
