@@ -1,5 +1,6 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from langchain.agents.middleware.types import ModelRequest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -51,6 +52,62 @@ def test_synthesizes_results_for_interrupted_tool_calls():
     assert [message.tool_call_id for message in repaired[2:4]] == ["one", "two"]
     assert all(message.status == "error" for message in repaired[2:4])
     assert all(message.name == "execute" for message in repaired[2:4])
+
+
+_MODEL_ORDER = ["malformed", "ran", "interrupted", "rejected"]
+
+
+def _blocks(provider, kind, key="id", **extra):
+    ids = ["", *_MODEL_ORDER]  # a blank id belongs to no call
+    blocks = [{"type": kind, **extra, key: id_} for id_ in ids]
+    return {
+        "content": ["text", *blocks],
+        "response_metadata": {"model_provider": provider},
+    }
+
+
+@pytest.mark.parametrize(
+    ("fields", "order"),
+    [
+        # Chat Completions gets the message's own calls, the malformed ones last.
+        (_blocks("openai", "tool_call"), [*_MODEL_ORDER[1:], "malformed"]),
+        # The others get these fields.
+        (_blocks("openai", "function_call", "call_id", id="fc"), _MODEL_ORDER),
+        (_blocks("anthropic", "tool_call"), _MODEL_ORDER),
+        (
+            {
+                "content": ["text"],
+                "additional_kwargs": {
+                    "tool_calls": [
+                        {"id": id_, "function": {"name": "execute"}}
+                        for id_ in _MODEL_ORDER
+                    ]
+                },
+            },
+            _MODEL_ORDER,
+        ),
+    ],
+    ids=["chat completions", "responses", "anthropic", "nvidia"],
+)
+def test_results_follow_the_order_their_calls_are_sent_in(fields, order):
+    calls = [_tool_call("ran"), _tool_call("interrupted"), _tool_call("rejected")]
+    malformed = [_invalid_tool_call("malformed")]
+    messages = [
+        HumanMessage("run tools"),
+        AIMessage(**fields, tool_calls=calls, invalid_tool_calls=malformed),
+        # A call answered without a run has its result before the tools run.
+        ToolMessage("rejected", tool_call_id="rejected"),
+        ToolMessage("not parsed", tool_call_id="malformed"),
+        ToolMessage("done", tool_call_id="ran"),
+        ToolMessage("done twice", tool_call_id="ran"),
+    ]
+
+    results = repair_tool_history(messages)[2:]
+
+    assert [result.tool_call_id for result in results] == order
+    texts = {result.tool_call_id: result.text for result in results}
+    assert "interrupted" in texts.pop("interrupted")
+    assert texts == {"ran": "done", "rejected": "rejected", "malformed": "not parsed"}
 
 
 def test_drops_orphan_tool_results():

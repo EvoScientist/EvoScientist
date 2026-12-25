@@ -707,6 +707,38 @@ def _patch_openrouter_structured_output() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Patch (lazy, OpenRouter): keep the provider's own finish reason.
+#
+# For most models OpenRouter says "tool_calls" when the output limit cuts a reply
+# off inside a tool call; only ``native_finish_reason`` names the limit.
+# langchain-openrouter reads it, but the SDK's models lack the field and drop it.
+# ---------------------------------------------------------------------------
+@functools.cache
+def _patch_openrouter_native_finish_reason() -> None:
+    try:
+        from openrouter import components as sdk
+
+        class Choice(sdk.ChatChoice):
+            native_finish_reason: Any = None
+
+        class StreamChoice(sdk.ChatStreamChoice):
+            native_finish_reason: Any = None
+
+        class Result(sdk.ChatResult):
+            choices: list[Choice]
+
+        class StreamChunk(sdk.ChatStreamChunk):
+            choices: list[StreamChoice]
+
+        class StreamingResponse(sdk.ChatStreamingResponse):
+            data: StreamChunk
+
+        sdk.ChatResult, sdk.ChatStreamingResponse = Result, StreamingResponse
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
 # Patch (lazy, Anthropic protocol): default structured output to json_schema
 # for mandatory-thinking Kimi models (K3 / Kimi For Coding).
 #

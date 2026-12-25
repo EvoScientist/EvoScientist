@@ -30,6 +30,7 @@ from .patches import (
     _patch_anthropic_structured_output,
     _patch_anthropic_thinking_binding,
     _patch_openai_compat_content,
+    _patch_openrouter_native_finish_reason,
     _patch_openrouter_structured_output,
 )
 from .registry import (
@@ -662,6 +663,7 @@ def get_chat_model(
         if _app_categories:
             kwargs.setdefault("app_categories", _app_categories)
         _patch_openrouter_structured_output()
+        _patch_openrouter_native_finish_reason()
 
     # Anthropic-routed providers → route through Anthropic provider with base_url
     elif provider in _ANTHROPIC_ROUTED_PROVIDERS:
