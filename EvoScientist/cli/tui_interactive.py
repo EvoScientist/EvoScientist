@@ -2903,26 +2903,29 @@ def run_textual_interactive(
                                     await self._wait_for_typing_pause("A question")
                                     _prompt = self.query_one("#prompt", ChatTextArea)
                                     _prompt.disabled = True
-                                    await _remove_w(drafting_w)
-                                    drafting_w = None
-                                    if not loading_removed:
-                                        await loading.cleanup()
-                                        loading_removed = True
                                     ask_w = AskUserWidget(questions)
-                                    await container.mount(ask_w)
-                                    self.call_after_refresh(ask_w.focus_active)
-                                    # The question can be a turn's first
-                                    # content, when nothing follows the chat yet.
-                                    self.call_after_refresh(
-                                        container.scroll_end, animate=False
-                                    )
-                                    result = await self._wait_for_ask_user(ask_w)
                                     try:
+                                        await _remove_w(drafting_w)
+                                        drafting_w = None
+                                        if not loading_removed:
+                                            await loading.cleanup()
+                                            loading_removed = True
+                                        await container.mount(ask_w)
+                                        self.call_after_refresh(ask_w.focus_active)
+                                        # The question can be a turn's first
+                                        # content, when nothing follows the chat yet.
+                                        self.call_after_refresh(
+                                            container.scroll_end, animate=False
+                                        )
+                                        result = await self._wait_for_ask_user(ask_w)
                                         await ask_w.remove()
-                                    except Exception:
-                                        pass
-                                    _prompt.disabled = False
-                                    _prompt.focus()
+                                    finally:
+                                        # Also when Ctrl+C cuts the mount or the
+                                        # removal: no widget is left, the input is back.
+                                        if ask_w.is_attached:
+                                            ask_w.remove()
+                                        _prompt.disabled = False
+                                        _prompt.focus()
                                 if is_stream_cancel_requested(cancel_scope):
                                     response = await _mark_cancelled_response()
                                     break

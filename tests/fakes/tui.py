@@ -16,7 +16,6 @@ pytest.importorskip("textual")
 
 from langchain_core.messages import AIMessage
 
-from EvoScientist.cli.widgets.approval_widget import ApprovalWidget
 from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
 from EvoScientist.gateway import RuntimeGateways
 from EvoScientist.stream import display as display_mod
@@ -250,7 +249,7 @@ async def ctrl_c_turn(
             }
             input_off = app.query_one("#prompt").disabled
             input_title = app.query_one("#input-row").border_title
-            approvals_left = len(list(app.query(ApprovalWidget)))
+            dialogs_left = len(app.query("ApprovalWidget, AskUserWidget"))
             session_grant = app._hitl_auto_approve
     finally:
         display_mod.discard_stream_cancel()
@@ -261,7 +260,7 @@ async def ctrl_c_turn(
         cancel_requests=task.cancelling(),
         input_off=input_off,
         input_title=input_title,
-        approvals_left=approvals_left,
+        dialogs_left=dialogs_left,
         session_grant=session_grant,
     )
 
