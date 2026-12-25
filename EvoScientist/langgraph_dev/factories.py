@@ -149,7 +149,9 @@ class GraphCache:
     MCP tools loaded at build time, so the next access rebuilds lazily with
     the new file. A broken file is stamped without dropping existing graphs;
     builds first made against it bind no MCP tools and are cached until the
-    file is fixed.
+    file is fixed. Each access also retries the MCP servers that failed to load
+    and are due again; one that answers counts as an edit, and so does another
+    value of a ``${VAR}`` in the file, once a retry or a build reads it.
     """
 
     RUN_FOLDER_GRAPHS = 32
@@ -161,6 +163,8 @@ class GraphCache:
         # ``(mtime_ns, size, digest)`` of the ``mcp.yaml`` the cached graphs
         # were built against, or None when there is none.
         self._mcp_stamp: tuple[int, int, str] | None = None
+        # The ``ToolCache.version`` they were built with.
+        self._mcp_version: object = None
         # Bumped on every invalidation, so a build that overlapped an
         # ``mcp.yaml`` edit can tell its result is stale.
         self._generation = 0
@@ -181,7 +185,12 @@ class GraphCache:
         import yaml
 
         from ..mcp.client import USER_MCP_CONFIG
+        from ..mcp.tool_cache import ToolCache
 
+        if self._mcp_version is not ToolCache.version:
+            # Another build would get other tools: take the file for edited.
+            self._mcp_version = ToolCache.version
+            self._mcp_stamp = (-1, -1, "")
         try:
             stat = USER_MCP_CONFIG.stat()
         except OSError:
@@ -236,6 +245,9 @@ class GraphCache:
 
     def get(self, graph_id: str, dirs: SessionDirs) -> Any:
         """The graph for *dirs*, built on a miss. Blocking."""
+        from ..EvoScientist import retry_failed_mcp_servers
+
+        retry_failed_mcp_servers()
         if graph_id not in FOLDER_GRAPH_IDS:
             dirs = SessionDirs(dirs.workspace)
         run_dir = dirs.run_dir.as_posix() if dirs.run_dir is not None else None

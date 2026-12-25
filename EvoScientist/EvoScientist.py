@@ -16,7 +16,6 @@ Usage:
         ...
 """
 
-import json
 import logging
 import os
 from pathlib import Path
@@ -52,6 +51,7 @@ if TYPE_CHECKING:
     from langchain.agents.middleware import InterruptOnConfig
     from langgraph.graph.state import CompiledStateGraph
 
+    from .mcp.tool_cache import ToolCache
     from .middleware.events import MiddlewareEventSink
     from .runtime import AsyncRuntime
 
@@ -92,10 +92,9 @@ _chat_model_key: tuple[str | None, str | None] | None = None
 _auxiliary_chat_model = None
 _auxiliary_chat_model_key: tuple[str | None, str | None] | None = None
 
-# Cache MCP tools by the effective config signature to avoid reconnecting
-# to MCP servers on every `/new` when config is unchanged.
-_MCP_TOOLS_CACHE_KEY: str | None = None
-_MCP_TOOLS_CACHE_VALUE: dict[str, list] | None = None
+# The MCP tools of the last loaded config, to avoid reconnecting to MCP servers
+# on every `/new` when config is unchanged.
+_mcp_tools: "ToolCache | None" = None
 
 # Default agent (no checkpointer) — used by LangSmith / notebooks; the server
 # builds its graphs per project (``build_main_graph``).
@@ -254,20 +253,6 @@ def set_chat_model_instance(instance, key: tuple[str | None, str | None]) -> Non
 # =============================================================================
 
 
-def _load_mcp_config_once() -> tuple[str, dict]:
-    """Load MCP config and return ``(signature, config)``."""
-    from .mcp.client import load_mcp_config
-
-    cfg = load_mcp_config()
-    if not cfg:
-        return "", {}
-    try:
-        sig = json.dumps(cfg, sort_keys=True, ensure_ascii=True)
-    except TypeError:
-        sig = repr(cfg)
-    return sig, cfg
-
-
 def _load_mcp_tools_cached(
     on_progress=None,
     *,
@@ -277,30 +262,36 @@ def _load_mcp_tools_cached(
 
     Args:
         on_progress: Optional per-server progress callback forwarded to
-            :func:`EvoScientist.mcp.load_mcp_tools`.  Only invoked on a
-            cache miss — cached replays don't re-emit progress events.
+            the MCP loader.  Only invoked on a cache miss — cached replays
+            don't re-emit progress events.
     """
-    global _MCP_TOOLS_CACHE_KEY, _MCP_TOOLS_CACHE_VALUE
+    global _mcp_tools
 
-    from .mcp import load_mcp_tools
+    from .mcp.client import load_mcp_config, load_server_tools
+    from .mcp.tool_cache import ToolCache
 
-    cfg_key, cfg = _load_mcp_config_once()
-    if not cfg_key:
-        _MCP_TOOLS_CACHE_KEY = ""
-        _MCP_TOOLS_CACHE_VALUE = {}
-        return {}
+    config = load_mcp_config()
+    tools = _mcp_tools
+    if tools is None or tools.config != config:
+        if tools is not None:
+            tools.retire()
+            # Before the load: some servers can run only once at a time.
+            tools.close()
+        loaded = load_server_tools(config, on_progress=on_progress, runtime=runtime)
+        _mcp_tools = tools = ToolCache(config, loaded)
+    return tools.by_agent(config)
 
-    if _MCP_TOOLS_CACHE_KEY == cfg_key and _MCP_TOOLS_CACHE_VALUE is not None:
-        return {k: list(v) for k, v in _MCP_TOOLS_CACHE_VALUE.items()}
 
-    loaded = load_mcp_tools(
-        config=cfg,
-        on_progress=on_progress,
-        runtime=runtime,
-    )
-    _MCP_TOOLS_CACHE_KEY = cfg_key
-    _MCP_TOOLS_CACHE_VALUE = {k: list(v) for k, v in loaded.items()}
-    return {k: list(v) for k, v in loaded.items()}
+def retry_failed_mcp_servers() -> None:
+    """Retry, in the background, the MCP servers that failed to load and are due."""
+    if _mcp_tools is not None:
+        _mcp_tools.retry_due()
+
+
+def close_mcp_tools() -> None:
+    """Server shutdown: end the running retries of MCP servers, without waiting."""
+    if _mcp_tools is not None:
+        _mcp_tools.close(timeout=0)
 
 
 # =============================================================================
@@ -1435,6 +1426,7 @@ def create_cli_agent(
     chat_model=None,
     *,
     workspace: Workspace,
+    load_mcp: bool = True,
     on_mcp_progress=None,
     events: "MiddlewareEventSink | None" = None,
     runtime: "AsyncRuntime | None" = None,
@@ -1466,6 +1458,7 @@ def create_cli_agent(
         chat_model: Optional pre-built chat model.  Only triggers the pure
             path when ``config`` is also explicit; otherwise it is ignored in
             favor of the ``_ensure_chat_model()`` fallback.
+        load_mcp: Whether the agent gets the MCP tools.
         runtime: Optional application-scoped runtime for synchronous MCP tool
             discovery. Direct callers get a scoped runtime when omitted.
     """
@@ -1525,17 +1518,19 @@ def create_cli_agent(
         events=events,
     )
 
-    # Re-load MCP tools from current config (picks up /mcp add changes)
-    kwargs = load_mcp_and_build_kwargs(
-        be,
-        mw,
-        workspace=workspace,
-        work_dir=work_dir,
-        on_mcp_progress=on_mcp_progress,
-        cfg=cfg,
-        chat_model=chat_model,
-        runtime=runtime,
-    )
+    common = {
+        "workspace": workspace,
+        "work_dir": work_dir,
+        "cfg": cfg,
+        "chat_model": chat_model,
+    }
+    if load_mcp:
+        # Re-load MCP tools from current config (picks up /mcp add changes)
+        kwargs = load_mcp_and_build_kwargs(
+            be, mw, on_mcp_progress=on_mcp_progress, runtime=runtime, **common
+        )
+    else:
+        kwargs = _build_base_kwargs(be, mw, **common)
 
     return create_deep_agent(
         **_with_approvals(kwargs, honor_approve_all=True),

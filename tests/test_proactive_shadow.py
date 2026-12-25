@@ -315,12 +315,16 @@ def test_a_conversation_with_tool_calls_reaches_a_strict_provider_as_text():
 
 
 def test_the_real_shadow_stack_calls_the_model_without_tools(workspace, monkeypatch):
-    """No middleware of the real agent binds tools on a shadow turn."""
+    """No middleware of the real agent binds tools on a shadow turn, and no MCP
+    server is started for it."""
     import EvoScientist.EvoScientist as es_mod
     from EvoScientist.paths import SessionDirs
     from EvoScientist.proactive.shadow import build_shadow_graph
 
-    monkeypatch.setattr(es_mod, "_load_mcp_tools_cached", lambda **kwargs: {})
+    def load_mcp(**_kwargs):
+        pytest.fail("loaded the MCP servers")
+
+    monkeypatch.setattr(es_mod, "_load_mcp_tools_cached", load_mcp)
     binds = []
 
     class Recording(GenericFakeChatModel):

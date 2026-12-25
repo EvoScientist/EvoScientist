@@ -87,8 +87,8 @@ def _load_deps(previous: _Deps | None) -> _Deps:
 
     Blocking (reads config files): runs in a worker thread. Re-read every tick,
     so a change of model or of a proactive setting applies without a server
-    restart. Any other change (MCP servers, skills, middleware options) reaches
-    the cached shadow agents only with one of those, or on restart.
+    restart. Any other change (of a middleware option, say) may reach the cached
+    shadow agents only on restart.
     """
     from ..config.settings import get_effective_config
     from ..langgraph_dev.sdk import configured_langgraph_dev_url

@@ -749,8 +749,11 @@ async def _lifespan(_app: Starlette):
     try:
         yield
     finally:
+        from EvoScientist.EvoScientist import close_mcp_tools
         from EvoScientist.mcp import session_sets
 
+        # Not waited for: langgraph-api ends and saves the runs only after this.
+        close_mcp_tools()
         await session_sets.close_all()
         if server_ccproxy.needed():
             await asyncio.to_thread(server_ccproxy.request_stop)

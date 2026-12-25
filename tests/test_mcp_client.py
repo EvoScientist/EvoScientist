@@ -882,7 +882,7 @@ class TestCutOffStdioDiscoveryKillsServer:
 
         result = await asyncio.wait_for(load, timeout=15)
 
-        assert result == {"stubborn": []}
+        assert isinstance(result["stubborn"], TimeoutError)
         # The kill can still be finishing when ``_load_tools`` returns, so
         # wait for the process to go away rather than check it only once.
         pid = int(pidfile.read_text())
@@ -1511,7 +1511,8 @@ class TestLoadToolsProgressCallback:
 
         result = await _load_tools(config, on_progress=record)
 
-        assert result == {"srv": [], "ok_srv": ["a"]}
+        assert result["ok_srv"] == ["a"]
+        assert isinstance(result["srv"], ConnectionError)
         by_server: dict[str, list[tuple[str, str]]] = {}
         for event, name, detail in events:
             by_server.setdefault(name, []).append((event, detail))
@@ -1551,7 +1552,8 @@ class TestLoadToolsProgressCallback:
         )
 
         assert seen == ["srv"]
-        assert result == {"fs": [], "srv": ["tool1"]}
+        assert result["srv"] == ["tool1"]
+        assert isinstance(result["fs"], FileNotFoundError)
         assert events[:2] == [
             ("start", "fs", ""),
             (
@@ -1560,29 +1562,6 @@ class TestLoadToolsProgressCallback:
                 "npx was not found on PATH. Run 'EvoSci setup' to install Node.js",
             ),
         ]
-
-    async def test_unresolved_node_server_in_langgraph_dev_names_server_stop(
-        self, monkeypatch, tmp_path
-    ):
-        """The server keeps a failed load until it restarts, so EvoSci setup
-        alone does not bring the server's tools back."""
-        from EvoScientist.mcp import client as mcp_client
-
-        monkeypatch.setattr(paths, "SERVER_PROCESS", True)
-        monkeypatch.setattr(mcp_client, "_ensure_node_for_stdio", lambda _c: None)
-        monkeypatch.setattr(
-            mcp_client.sys, "executable", str(tmp_path / "nowhere" / "python")
-        )
-        monkeypatch.setenv("PATH", str(tmp_path / "empty"))
-        events: list[tuple[str, str, str]] = []
-
-        await mcp_client._load_tools(
-            {"fs": {"transport": "stdio", "command": "npx", "args": []}},
-            on_progress=lambda *e: events.append(e),
-        )
-
-        (failure,) = [e for e in events if e[0] == "error"]
-        assert "EvoSci server stop" in failure[2]
 
     async def test_unresolved_node_server_alone_returns_its_failure(
         self, monkeypatch, tmp_path
@@ -1595,7 +1574,8 @@ class TestLoadToolsProgressCallback:
         )
         monkeypatch.setenv("PATH", str(tmp_path / "empty"))
         config = {"fs": {"transport": "stdio", "command": "npx"}}
-        assert await mcp_client._load_tools(config) == {"fs": []}
+        result = await mcp_client._load_tools(config)
+        assert isinstance(result["fs"], FileNotFoundError)
 
     def test_node_server_with_its_own_path_is_resolved_there(
         self, monkeypatch, tmp_path
@@ -1722,7 +1702,8 @@ class TestLoadToolsProgressCallback:
             timeout=5,
         )
 
-        assert result == {"ok_srv": ["a"], "slow_srv": []}
+        assert result["ok_srv"] == ["a"]
+        assert isinstance(result["slow_srv"], TimeoutError)
         assert cancelled.is_set()
         by_server = {}
         for ev, name, detail in events:
@@ -1925,7 +1906,7 @@ class TestNetworkDiscoveryDeadline:
             timeout=1,
         )
 
-        assert result == {"hung": []}
+        assert isinstance(result["hung"], TimeoutError)
         assert ("error", "hung", "timed out after 0.02s") in events
 
     @pytest.mark.parametrize("sleep", ["asyncio", "anyio"])
