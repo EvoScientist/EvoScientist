@@ -593,6 +593,51 @@ class TestFeishuWebSocketMode:
             with pytest.raises(ChannelError, match="lark-oapi"):
                 await channel.start()
 
+    async def test_websocket_client_uses_configured_domain(self):
+        """The SDK must dial the saved region, not its Feishu default."""
+        config = FeishuConfig(
+            app_id="test-id",
+            app_secret="test-secret",
+            feishu_domain="https://open.larksuite.com",
+            subscription_mode="websocket",
+        )
+        channel = FeishuChannel(config)
+        channel._refresh_token = AsyncMock()
+        channel._ensure_bot_open_id = AsyncMock()
+        channel._consume_ws_events = AsyncMock()
+
+        fake_lark = MagicMock()
+        fake_exception_module = MagicMock()
+        fake_exception_module.EventException = type("EventException", (Exception,), {})
+        fake_httpx = MagicMock()
+        fake_httpx.AsyncClient.return_value.aclose = AsyncMock()
+
+        with (
+            patch.dict(
+                sys.modules,
+                {
+                    "httpx": fake_httpx,
+                    "lark_oapi": fake_lark,
+                    "lark_oapi.core.exception": fake_exception_module,
+                },
+            ),
+            patch(
+                "EvoScientist.channels.feishu.channel.threading.Thread"
+            ) as mock_thread,
+        ):
+            await channel._start_websocket_mode()
+
+        fake_lark.ws.Client.assert_called_once()
+        assert fake_lark.ws.Client.call_args.args == ("test-id", "test-secret")
+        assert (
+            fake_lark.ws.Client.call_args.kwargs["domain"]
+            == "https://open.larksuite.com"
+        )
+        mock_thread.return_value.start.assert_called_once()
+        channel._running = False
+        if channel._ws_consumer_task is not None:
+            channel._ws_consumer_task.cancel()
+
     async def test_invalid_subscription_mode_raises(self):
         config = FeishuConfig(
             app_id="test-id",
