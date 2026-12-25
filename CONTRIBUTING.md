@@ -56,7 +56,7 @@ git clone https://github.com/<your-username>/EvoScientist.git
 cd EvoScientist
 
 # 2. Install dev tools + optional channel dependencies (so channel tests run)
-uv sync --dev --extra all-channels
+uv sync --python 3.12 --dev --extra all-channels
 
 # 3. Install pre-commit hooks (optional but recommended)
 uv run pre-commit install

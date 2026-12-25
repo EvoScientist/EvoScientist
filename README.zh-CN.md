@@ -189,17 +189,17 @@ irm https://evoscientist.ai/install.ps1 | iex
 
 **`uv` 或 `pip`（需 Python 3.11–3.13）：**
 ```bash
-uv tool install EvoScientist                           # 独立 CLI 工具
-uv tool install 'EvoScientist[telegram,slack]'         # 附带渠道依赖（或 all-channels）
-uv tool install git+https://github.com/EvoScientist/EvoScientist.git  # 最新 main 分支
-pip install EvoScientist                               # 或安装到已有虚拟环境
+uv tool install --python 3.12 EvoScientist                     # 独立 CLI 工具
+uv tool install --python 3.12 "EvoScientist[telegram,slack]"   # 附带渠道依赖（或 all-channels）
+uv tool install --python 3.12 git+https://github.com/EvoScientist/EvoScientist.git  # 最新 main 分支
+pip install EvoScientist                                       # 或安装到已有虚拟环境
 ```
 *（`EvoSci channel setup` 也会自动为所选渠道安装缺失的依赖。）*
 
 **源码开发（贡献者）：**
 ```bash
 git clone https://github.com/EvoScientist/EvoScientist.git && cd EvoScientist
-uv sync --dev --extra all-channels
+uv sync --python 3.12 --dev --extra all-channels
 uv run EvoSci setup        # 按需安装 Node.js、智能体的 Python 环境、WebUI
 uv run pre-commit install
 ```

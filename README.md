@@ -183,17 +183,17 @@ For mainland China mirrors (`--cn`), proxies, corporate TLS certs, and clean uni
 
 **`uv` or `pip` (Python 3.11–3.13):**
 ```bash
-uv tool install EvoScientist                           # isolated CLI tool
-uv tool install 'EvoScientist[telegram,slack]'         # with channel extras (or all-channels)
-uv tool install git+https://github.com/EvoScientist/EvoScientist.git  # latest main
-pip install EvoScientist                               # into an existing venv instead
+uv tool install --python 3.12 EvoScientist                     # isolated CLI tool
+uv tool install --python 3.12 "EvoScientist[telegram,slack]"   # with channel extras (or all-channels)
+uv tool install --python 3.12 git+https://github.com/EvoScientist/EvoScientist.git  # latest main
+pip install EvoScientist                                       # into an existing venv instead
 ```
 *(`EvoSci channel setup` also installs a channel's missing extras for you.)*
 
 **From source (contributors):**
 ```bash
 git clone https://github.com/EvoScientist/EvoScientist.git && cd EvoScientist
-uv sync --dev --extra all-channels
+uv sync --python 3.12 --dev --extra all-channels
 uv run EvoSci setup        # Node.js, the agent's Python, WebUI: whatever is missing
 uv run pre-commit install
 ```

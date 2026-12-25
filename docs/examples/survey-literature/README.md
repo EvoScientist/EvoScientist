@@ -26,7 +26,7 @@ Any strong model and provider works.
 
 1. **Install and configure a provider:**
    ```bash
-   uv tool install EvoScientist
+   uv tool install --python 3.12 EvoScientist
    EvoSci onboard
    ```
    ![Onboard model selection](assets/model_selection.png)
