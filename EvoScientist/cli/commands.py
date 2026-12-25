@@ -68,6 +68,7 @@ from .channel import (
     _start_channels_bus_mode,
     channel_ask_user_prompt,
     channel_hitl_prompt,
+    channel_origin_message,
     channel_session_granted,
     dispatch_channel_slash_command,
     forget_channel_origin,
@@ -2163,6 +2164,15 @@ def _serve_drain_notifications(
         for line_text, line_style in format_notification_lines(notifs):
             console.print(line_text, style=line_style, markup=False)
         meta = _serve_turn_metadata(runtime_state.dirs, model, tid, channel_runtime)
+        # Approvals go to the chat the thread belongs to: nobody may be at
+        # serve's terminal.
+        chat = channel_origin_message(tid)
+
+        def _hitl_outcome(action_requests: list, human_budget_exhausted: bool):
+            return channel_hitl_prompt(
+                action_requests, chat, human_budget_exhausted=human_budget_exhausted
+            )
+
         try:
             response = run_streaming(
                 ui_backend="cli",
@@ -2177,6 +2187,8 @@ def _serve_drain_notifications(
                 configurable_extra=active_teams_configurable_extra(channel_runtime),
                 gateway=gateway,
                 runtime=runtime_state.async_runtime,
+                approve_all_at_start=chat is not None and channel_session_granted(chat),
+                hitl_outcome_fn=_hitl_outcome if chat is not None else None,
                 # Nobody can stop this turn, and no chat is served meanwhile.
                 queue_close_only=True,
             )

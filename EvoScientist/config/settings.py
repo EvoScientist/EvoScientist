@@ -31,9 +31,14 @@ logger = logging.getLogger(__name__)
 # `HITL_INTERRUPT_ON` in EvoScientist.py.
 HITL_SHELL_TOOLS = ("execute", "run_in_background")
 
-# Armed non-shell destructive tools must always prompt — no allow-list carve-outs
-# (their args carry paths, not commands). Keep aligned with HITL_INTERRUPT_ON.
-HITL_ALWAYS_PROMPT_TOOLS = ("delete", "schedule_task")
+# The other armed tools must always prompt: no allow-list carve-outs (their args
+# carry paths or instructions, not commands). Keep aligned with HITL_INTERRUPT_ON.
+HITL_ALWAYS_PROMPT_TOOLS = (
+    "delete",
+    "schedule_task",
+    "start_async_task",
+    "update_async_task",
+)
 
 
 class MemoryObservationTarget(StrEnum):

@@ -1796,3 +1796,34 @@ async def test_after_a_spent_budget_a_config_rule_approval_is_not_held(
     )
     assert len(turn.gateway.requests) == 1
     assert _closed(agent) == [ROUND_LIMIT]
+
+
+async def test_a_long_approval_opens_with_its_options_on_screen(monkeypatch, tmp_path):
+    """In a short chat the approval itself is what makes the chat scroll."""
+    no_config_rule(monkeypatch)
+    brief = "\n".join(f"Step {n}" for n in range(45))
+    args = {"subagent_type": "writing-agent", "description": brief}
+    call = {"id": "call-1", "name": "start_async_task", "args": args}
+    pause = {
+        "type": "interrupt",
+        "interrupt_id": "approval-1",
+        "action_requests": [{"name": call["name"], "args": args}],
+    }
+
+    def options_shown(app):
+        chat = app.query_one("#chat").region
+        options = list(app.query(".approval-option"))
+        return bool(options) and all(
+            option.region.height and chat.contains_region(option.region)
+            for option in options
+        )
+
+    await ctrl_c_turn(
+        monkeypatch,
+        tmp_path,
+        [[{"type": "tool_call", **call}, pause, DONE]],
+        None,
+        hold=None,
+        when=options_shown,
+        size=(120, 45),
+    )

@@ -291,7 +291,12 @@ async def test_ask_mode_follows_the_allow_list_and_no_blanket_approval(
 
 @pytest.mark.parametrize(
     ("tool", "grantable"),
-    [("execute", True), ("delete", False), ("schedule_task", False)],
+    [
+        ("execute", True),
+        ("delete", False),
+        ("schedule_task", False),
+        ("start_async_task", False),
+    ],
 )
 async def test_permission_offers_a_session_grant_except_for_always_ask_tools(
     monkeypatch, tmp_path, config, tool, grantable

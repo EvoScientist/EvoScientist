@@ -3055,6 +3055,12 @@ def run_textual_interactive(
                             approval_w = ApprovalWidget(action_reqs)
                             try:
                                 await container.mount(approval_w)
+                                if self._chat_following:
+                                    # A long approval can be what first fills
+                                    # the chat: keep its options on screen.
+                                    self.call_after_refresh(
+                                        self._anchor_chat, container
+                                    )
                                 decided_event = await self._wait_for_approval(
                                     approval_w
                                 )

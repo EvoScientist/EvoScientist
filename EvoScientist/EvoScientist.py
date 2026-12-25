@@ -70,6 +70,10 @@ HITL_INTERRUPT_ON: dict[str, bool] = {
     "run_in_background": True,
     "schedule_task": True,
     "delete": True,
+    # A background agent runs commands with nobody to ask, so the instructions
+    # it gets are what the user approves: at the start and at every follow-up.
+    "start_async_task": True,
+    "update_async_task": True,
 }
 
 # =============================================================================

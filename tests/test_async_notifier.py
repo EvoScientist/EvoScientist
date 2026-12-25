@@ -1,5 +1,6 @@
 """Tests for async sub-agent auto-notification."""
 
+import asyncio
 import json
 import queue
 from types import SimpleNamespace
@@ -518,6 +519,69 @@ def test_serve_keeps_notifications_while_the_thread_is_busy(monkeypatch, refused
     assert len(gateway.requests) == (1 if refused else 0)
     assert async_notifier.has_pending_notifications("tid")
     drain_notifications()
+
+
+def test_serve_asks_the_threads_chat_to_approve_a_chained_agent(monkeypatch):
+    """Nobody may be at serve's terminal when a finished task starts the next."""
+    from types import SimpleNamespace
+
+    from langgraph.types import Command
+
+    from EvoScientist.cli import channel as channel_mod
+    from EvoScientist.stream import display
+    from tests.fakes.common import BusLoopThread, no_config_rule
+    from tests.fakes.tui import scripted_stream
+
+    asked = []
+
+    class Bus:
+        async def publish_outbound(self, message):
+            asked.append((message.channel, message.chat_id, message.content))
+
+            async def approve():
+                while "telegram:c1" not in channel_mod._reply_registry:
+                    await asyncio.sleep(0.01)
+                channel_mod._reply_registry.try_resolve("telegram:c1", "1")
+
+            if len(asked) == 1:
+                self.reply = asyncio.create_task(approve())
+
+    start = {
+        "type": "interrupt",
+        "interrupt_id": "i1",
+        "action_requests": [
+            {
+                "name": "start_async_task",
+                "args": {"subagent_type": "writing-agent", "description": "Write it"},
+            }
+        ],
+    }
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[start], [{"type": "done", "content": "started"}]]),
+        state_values={"bg_processes": {"p1": {"status": "running"}}},
+    )
+    no_config_rule(monkeypatch)
+    monkeypatch.setattr(display, "_session_auto_approve", False)
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    manager = SimpleNamespace(
+        bus=Bus(), get_channel=lambda name: None, record_message=lambda *a: None
+    )
+    monkeypatch.setattr(channel_mod, "_manager", manager)
+    channel_mod.restore_channel_origin(
+        "tid", channel_type="telegram", chat_id="c1", sender="u1", metadata=None
+    )
+    _queue_exits("tid", with_agent=False)
+    try:
+        with BusLoopThread() as loop:
+            monkeypatch.setattr(channel_mod, "_bus_loop", loop)
+            _serve_drain(gateway)
+    finally:
+        channel_mod.forget_channel_origin("tid")
+
+    channel, chat, prompt = asked[0]
+    assert (channel, chat) == ("telegram", "c1")
+    assert "writing-agent: Write it" in prompt
+    assert isinstance(gateway.requests[1].message, Command)
 
 
 async def test_serve_idle_reader_retries_a_failed_notification_stream_only_once(

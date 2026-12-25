@@ -697,6 +697,24 @@ def get_channel_origin(thread_id: str | None) -> _ChannelOrigin | None:
         return _thread_channel_origins.get(thread_id)
 
 
+def channel_origin_message(thread_id: str | None) -> ChannelMessage | None:
+    """A message standing for the chat remembered for ``thread_id``, to ask it
+    for an approval in a turn no chat message started. ``None`` without one."""
+    origin = get_channel_origin(thread_id)
+    bus = getattr(_manager, "bus", None)
+    if origin is None or bus is None:
+        return None
+    return ChannelMessage(
+        msg_id=str(uuid.uuid4()),
+        content="",
+        sender=origin.sender,
+        channel_type=origin.channel_type,
+        metadata=origin.metadata,
+        bus_ref=bus,
+        chat_id=origin.chat_id,
+    )
+
+
 def forget_channel_origin(thread_id: str | None) -> None:
     """Drop the registry entry for ``thread_id`` (e.g. on ``/new`` rotation)."""
     if not thread_id:
