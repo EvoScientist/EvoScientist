@@ -445,7 +445,7 @@ class TestFeishuMarkdownConversion:
         )
 
     def test_underscores_inside_words_are_not_italic(self):
-        text = "Saved results_v2.csv, code in "
+        text = "Saved results_v2.csv, coef_ and _run_id, code in "
         url = "https://x.example/my_repo"
         assert _parse_inline_text(f"{text}[repo]({url}).") == [
             {"tag": "text", "text": text},
