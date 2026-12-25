@@ -43,6 +43,7 @@ from ..gateway import (
     ThreadBusyError,
     create_runtime_gateways_for_config,
 )
+from ..message_meta import encodable
 from ..paths import DATA_DIR, SessionDirs, Workspace
 from ..rubric_session import (
     acknowledge_applied,
@@ -3748,6 +3749,10 @@ def run_textual_interactive(
         def on_mouse_up(self, event: MouseUp) -> None:
             """Copy mouse-selected text to clipboard on release."""
             copy_selection_to_clipboard(self)
+
+        def copy_to_clipboard(self, text: str) -> None:
+            """Textual's own copy shortcut (Cmd+C in some terminals) calls this too."""
+            super().copy_to_clipboard(encodable(text))
 
         # ── Input handling ─────────────────────────────────────
 

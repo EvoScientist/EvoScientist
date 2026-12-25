@@ -1,4 +1,4 @@
-"""Helpers for harness-added messages and ``/skill-name`` input.
+"""Helpers for message text, harness-added messages and ``/skill-name`` input.
 
 Kept import-light: sessions, the gateway, memory and middleware use it.
 """
@@ -73,6 +73,24 @@ def message_text(content: Any) -> str:
             if isinstance(block, Mapping) and block.get("type") == "text"
         )
     return ""
+
+
+def encodable(value: Any) -> Any:
+    """Copy a message or JSON data without unpaired surrogates, which UTF-8 refuses.
+
+    Two halves of an emoji are joined; a lone one becomes U+FFFD.
+    """
+    if isinstance(value, str):
+        if value.isascii():
+            return value
+        return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    if isinstance(value, dict):
+        return {encodable(key): encodable(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [encodable(item) for item in value]
+    if hasattr(type(value), "model_copy"):
+        return value.model_copy(update=encodable(dict(value)))
+    return value
 
 
 def parse_skill_slashes(text: str) -> list[str]:
