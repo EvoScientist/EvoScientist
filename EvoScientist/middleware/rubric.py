@@ -37,6 +37,7 @@ from langgraph.errors import GraphBubbleUp
 from langgraph_sdk.errors import NotFoundError
 
 from ..message_meta import message_source
+from ..prompts import workspace_root_phrase
 from ..rubric_session import thread_goal
 
 if TYPE_CHECKING:
@@ -160,8 +161,8 @@ async def dev_server_reachable() -> bool:
 # Appended to the upstream grader prompt. Without it the grader either fails a
 # file criterion the transcript never mentions, or walks the whole workspace
 # looking for a missing file until the call budget ends the pass.
-GRADER_FILE_CHECK_PROMPT = (
-    "\n\nYou have read-only `ls` and `read_file` tools rooted at the workspace (`/`). "
+_GRADER_FILE_CHECK_PROMPT = (
+    "\n\nYou have read-only `ls` and `read_file` tools rooted at {root}. "
     "The transcript is bounded and can omit or shorten earlier messages, so when a "
     "criterion is about a file, check that file on disk before you decide it either "
     "way: do not fail it only because the transcript does not show the file, and do "
@@ -170,6 +171,15 @@ GRADER_FILE_CHECK_PROMPT = (
     "is missing: fail that criterion and return your verdict without looking through "
     "other files or directories."
 )
+
+
+def grader_file_check_prompt(work_dir: str | None) -> str:
+    """The grader's file-check note; *work_dir* is the work folder's real
+    path on a sandboxed run, None otherwise."""
+    return _GRADER_FILE_CHECK_PROMPT.format(root=workspace_root_phrase(work_dir))
+
+
+GRADER_FILE_CHECK_PROMPT = grader_file_check_prompt(None)
 
 # OpenRouter ids for which neither strategy yields a verdict (re-probed 2026-09-22,
 # sonnet-5.5 probed 2026-09-29, qwen3.8-flash and muse-wonder 2026-10-16,
@@ -923,7 +933,10 @@ def create_rubric_middleware(
     from deepagents.middleware import UnsupportedContentMiddleware
     from langchain_core._api import LangChainBetaWarning
 
+    from EvoScientist.backends import sandboxed_work_dir
+
     from .model_retry import ModelCallBoundaryMiddleware
+    from .sandboxed_paths import SandboxedFilePathMiddleware
     from .tool_error_handler import ToolErrorHandlerMiddleware
     from .windows_paths import WindowsFilePathMiddleware
 
@@ -940,7 +953,8 @@ def create_rubric_middleware(
         warnings.simplefilter("ignore", LangChainBetaWarning)
         return EvoRubricMiddleware(
             model=model,
-            system_prompt=GRADER_SYSTEM_PROMPT + GRADER_FILE_CHECK_PROMPT,
+            system_prompt=GRADER_SYSTEM_PROMPT
+            + grader_file_check_prompt(sandboxed_work_dir(backend)),
             grader_middleware=[
                 *([model_retry] if model_retry is not None else []),
                 grader_fs,
@@ -950,6 +964,7 @@ def create_rubric_middleware(
                 ToolErrorHandlerMiddleware(),
                 # The transcript can name files by their Windows host path.
                 WindowsFilePathMiddleware(),
+                SandboxedFilePathMiddleware(backend),
                 _GraderCallBudget(max_calls=GRADER_MAX_CALLS),
                 # create_agent does not add it; after every middleware that
                 # edits the request, so it sees the final one.

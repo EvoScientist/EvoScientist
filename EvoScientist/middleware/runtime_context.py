@@ -13,11 +13,17 @@ from langchain.agents.middleware.types import (
 
 RUNTIME_CONTEXT_TEMPLATE = """<runtime_context>
 Current date: {date}
-Local timezone: {timezone}
+Local timezone: {timezone}{work_folder}
 
 Use this context to resolve relative time references like today, yesterday, and
 next week.
 </runtime_context>"""
+
+# A sandboxed run's work folder: commands and file tools use real paths.
+WORK_FOLDER_LINE = (
+    "\nWork folder: {work_dir} (commands and file tools take a path in it "
+    "written in full or relative to it; `/` is not the work folder)"
+)
 
 
 def _format_timezone(now: datetime) -> str:
@@ -40,16 +46,31 @@ def _format_timezone(now: datetime) -> str:
 
 
 class RuntimeContextMiddleware(AgentMiddleware):
-    """Inject per-turn runtime context into model calls."""
+    """Inject per-turn runtime context into model calls.
 
-    def __init__(self, *, now_fn: Callable[[], datetime] | None = None) -> None:
+    ``work_dir`` is the work folder's real path on a sandboxed run, where
+    the agent is told it; None leaves it out.
+    """
+
+    def __init__(
+        self,
+        *,
+        now_fn: Callable[[], datetime] | None = None,
+        work_dir: str | None = None,
+    ) -> None:
         self._now_fn = now_fn or (lambda: datetime.now().astimezone())
+        self._work_dir = work_dir
 
     def _runtime_context(self) -> str:
         now = self._now_fn()
         return RUNTIME_CONTEXT_TEMPLATE.format(
             date=now.strftime("%Y-%m-%d"),
             timezone=_format_timezone(now),
+            work_folder=(
+                WORK_FOLDER_LINE.format(work_dir=self._work_dir)
+                if self._work_dir is not None
+                else ""
+            ),
         )
 
     def modify_request(self, request: ModelRequest) -> ModelRequest:
@@ -80,7 +101,9 @@ class RuntimeContextMiddleware(AgentMiddleware):
 
 
 def create_runtime_context_middleware(
-    *, now_fn: Callable[[], datetime] | None = None
+    *,
+    now_fn: Callable[[], datetime] | None = None,
+    work_dir: str | None = None,
 ) -> RuntimeContextMiddleware:
     """Build runtime-context middleware."""
-    return RuntimeContextMiddleware(now_fn=now_fn)
+    return RuntimeContextMiddleware(now_fn=now_fn, work_dir=work_dir)

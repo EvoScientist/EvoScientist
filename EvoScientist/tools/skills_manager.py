@@ -34,6 +34,7 @@ Usage:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -667,6 +668,8 @@ def install_skill(
     *,
     workspace: Workspace,
     work_dir: str | Path | None = None,
+    sandboxed: bool = False,
+    from_cwd: bool = True,
 ) -> dict:
     """Install a skill from a local path or GitHub URL.
 
@@ -677,8 +680,13 @@ def install_skill(
             (~/.evoscientist/skills/). If False, install to the workspace
             skills tier.
         workspace: The workspace whose skills tier receives a local install.
-        work_dir: Folder that virtual source paths (``/my-skill``) resolve
-            against. Defaults to the workspace root.
+        work_dir: Folder that relative and virtual source paths
+            (``/my-skill``) resolve against. Defaults to the workspace root.
+        sandboxed: The session is a sandboxed run, whose paths are real: an
+            absolute source is a host path, never a workspace one.
+        from_cwd: On a sandboxed run, look for a relative source in the
+            process's folder before the work folder: a person's command
+            does, the agent's tool does not.
 
     Returns:
         Dictionary with installation result:
@@ -693,7 +701,11 @@ def install_skill(
             dest_dir,
             global_install,
             workspace=workspace,
-            work_dir=Path(work_dir) if work_dir is not None else workspace.root,
+            lookup=_source_lookup(
+                Path(work_dir) if work_dir is not None else workspace.root,
+                sandboxed=sandboxed,
+                from_cwd=from_cwd,
+            ),
         )
     finally:
         _notify_skills_changed()
@@ -705,7 +717,7 @@ def _install_skill_impl(
     global_install: bool,
     *,
     workspace: Workspace,
-    work_dir: Path,
+    lookup: Callable[[str], Path],
 ) -> dict:
     dest_dir = dest_dir or (
         str(paths.GLOBAL_SKILLS_DIR) if global_install else str(workspace.skills_dir)
@@ -721,16 +733,7 @@ def _install_skill_impl(
     if _is_github_url(source):
         return _install_from_github(source, dest_dir)
     else:
-        # Check if local path exists
-        source_path = Path(source).expanduser().resolve()
-        if not source_path.exists():
-            # Fallback: try resolving as a virtual workspace path
-            try:
-                if resolve_virtual_path(work_dir, source).exists():
-                    return _install_from_local(source, dest_dir, work_dir=work_dir)
-            except Exception:
-                pass
-
+        if not lookup(source).exists():
             # If not local and not a GitHub URL, try remote lookup in EvoSkills
             # This handles /install-skill skill-name shorthand. A path-shaped
             # source can never match an index name, so a mistyped path goes
@@ -754,7 +757,37 @@ def _install_skill_impl(
                     # is the real cause; "Path does not exist" would hide it.
                     return {"success": False, "error": str(e)}
 
-        return _install_from_local(source, dest_dir, work_dir=work_dir)
+        return _install_from_local(source, dest_dir, lookup)
+
+
+def _source_lookup(
+    work_dir: Path, *, sandboxed: bool, from_cwd: bool
+) -> Callable[[str], Path]:
+    """How a local source names its folder.
+
+    Without the sandbox: from the process's folder, else as a workspace path
+    with ``/`` as the work folder (``/my-skill``). On a sandboxed run, whose
+    paths are real: an absolute source as it is; a relative one from the
+    process's folder when *from_cwd* (a person's command), then from the work
+    folder.
+    """
+
+    def lookup(source: str) -> Path:
+        path = Path(source).expanduser()
+        if not sandboxed:
+            found = path.resolve()
+            if not found.exists():
+                with contextlib.suppress(Exception):
+                    return resolve_virtual_path(work_dir, source)
+            return found
+        # An absolute path joined to a base is itself.
+        bases = [Path.cwd(), work_dir] if from_cwd else [work_dir]
+        for base in bases:
+            if (found := base / path).exists():
+                return found.resolve()
+        return (work_dir / path).resolve()
+
+    return lookup
 
 
 def _looks_like_path(source: str) -> bool:
@@ -763,18 +796,13 @@ def _looks_like_path(source: str) -> bool:
     return source.startswith((".", "~")) or "/" in source or os.sep in source
 
 
-def _install_from_local(source: str, dest_dir: str, *, work_dir: Path) -> dict:
+def _install_from_local(
+    source: str, dest_dir: str, lookup: Callable[[str], Path]
+) -> dict:
     """Install a skill from a local directory path."""
-    source_path = Path(source).expanduser().resolve()
-
+    source_path = lookup(source)
     if not source_path.exists():
-        # Fallback: try resolving as a virtual workspace path
-        try:
-            source_path = resolve_virtual_path(work_dir, source)
-        except Exception:
-            pass
-        if not source_path.exists():
-            return {"success": False, "error": f"Path does not exist: {source}"}
+        return {"success": False, "error": f"Path does not exist: {source}"}
 
     if not source_path.is_dir():
         return {"success": False, "error": f"Not a directory: {source}"}

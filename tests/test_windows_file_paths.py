@@ -488,16 +488,14 @@ async def test_dangerous_query_preserves_empty_results(monkeypatch, tool, items)
 @pytest.mark.parametrize("dangerous", [False, True])
 @pytest.mark.parametrize("path", ["/project/paper.txt", "/C:/project/paper.txt"])
 async def test_query_preserves_posix_and_virtual_paths(
-    monkeypatch, tool, dangerous, path
+    monkeypatch, tmp_path, tool, dangerous, path
 ):
     result = _query_result(tool, [{"path": path}])
     expected = asdict(result)
     monkeypatch.setattr(
         backends.LocalShellBackend, tool, lambda _self, *args, **kwargs: result
     )
-    backend = object.__new__(backends.CustomSandboxBackend)
-    backend._dangerous = dangerous
-    backend._media_dir = None
+    backend = backends.CustomSandboxBackend(str(tmp_path), dangerous=dangerous)
 
     assert await _query(backend, tool, False, "/project") is result
     assert asdict(result) == expected

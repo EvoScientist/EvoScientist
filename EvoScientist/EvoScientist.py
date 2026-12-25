@@ -309,14 +309,32 @@ def _load_mcp_tools_cached(
 # =============================================================================
 
 
-def _configured_system_prompt(cfg, work_dir: str | Path) -> str:
+def _configured_system_prompt(
+    cfg, work_dir: str | Path, backend=None, workspace: Workspace | None = None
+) -> str:
+    from .backends import sandboxed_shell
+    from .prompts import SandboxedRun
+
     # In dangerous mode the agent works on the real filesystem; give it the real
     # cwd so it can use absolute paths instead of the virtual `/` workspace root.
     real_cwd = str(resolve_virtual_path(work_dir, "/")) if cfg.dangerous_mode else None
+    shell = sandboxed_shell(backend)
+    sandboxed = None
+    if shell is not None:
+        # The skills folders as configured, in the order /skills/ searches them.
+        workspace_skills = workspace.skills_dir if workspace is not None else None
+        skills = (workspace_skills, _paths_mod.GLOBAL_SKILLS_DIR, SKILLS_DIR)
+        sandboxed = SandboxedRun(
+            work_dir=shell.cwd.as_posix(),
+            skills_dirs=tuple(Path(d).as_posix() for d in skills if d is not None),
+            memories_dir=Path(_paths_mod.MEMORIES_DIR).as_posix(),
+            launcher=str(shell.command_sandbox.state.launcher),
+        )
     return get_system_prompt(
         dangerous=cfg.dangerous_mode,
         cwd=real_cwd,
         bash_on_windows=uses_bash(),
+        sandboxed=sandboxed,
     )
 
 
@@ -351,6 +369,7 @@ def _inject_subagent_middleware(
     then replaces the stock frozen-window instance in that subagent's
     core slot (#466).
     """
+    from .backends import sandboxed_work_dir
     from .middleware import (
         ConfigurableModelMiddleware,
         ContextOverflowMapperMiddleware,
@@ -358,6 +377,7 @@ def _inject_subagent_middleware(
         ExtraWritePathsMiddleware,
         FileDiffMiddleware,
         ModelRefusalDetectionMiddleware,
+        SandboxedFilePathMiddleware,
         SessionMCPMiddleware,
         SkillsListingMiddleware,
         SubagentMessageTimestampMiddleware,
@@ -377,6 +397,7 @@ def _inject_subagent_middleware(
     memory_controls = MemoryControls.from_config(cfg)
     memory_dir = str(_paths_mod.MEMORIES_DIR)
     memory_scheduler = default_memory_scheduler()
+    sandboxed_dir = sandboxed_work_dir(backend)
     for sa in subs:
         name = str(sa.get("name") or "sub-agent")
         source_type = MemorySourceType.SUBAGENT
@@ -421,12 +442,16 @@ def _inject_subagent_middleware(
             # ``chat_model`` on the pure path, else defer to the factory's
             # ``_ensure_chat_model()`` fallback (when ``chat_model=None``).
             create_context_editing_middleware(chat_model),
-            create_runtime_context_middleware(),
+            create_runtime_context_middleware(work_dir=sandboxed_dir),
             ToolErrorHandlerMiddleware(),
             TodoListMiddleware(),
             WindowsFilePathMiddleware(),
             *(
-                [FileDiffMiddleware(backend), ExtraWritePathsMiddleware(backend)]
+                [
+                    SandboxedFilePathMiddleware(backend),
+                    FileDiffMiddleware(backend),
+                    ExtraWritePathsMiddleware(backend),
+                ]
                 if backend is not None
                 else []
             ),
@@ -693,6 +718,7 @@ def _build_base_kwargs(
     chat_model=None,
 ):
     """Build agent kwargs *without* MCP (fast, no subprocess spawning)."""
+    from .backends import sandboxed_shell
     from .tools import make_skill_manager_tool, tavily_search, think_tool
     from .utils import load_subagents
 
@@ -701,7 +727,14 @@ def _build_base_kwargs(
     tool_registry = {"think_tool": think_tool}
     if os.environ.get("TAVILY_API_KEY"):
         tool_registry["tavily_search"] = tavily_search
-    base_tools = [think_tool, make_skill_manager_tool(workspace, work_dir=work_dir)]
+    base_tools = [
+        think_tool,
+        make_skill_manager_tool(
+            workspace,
+            work_dir=work_dir,
+            sandboxed=sandboxed_shell(base_backend) is not None,
+        ),
+    ]
 
     subs = load_subagents(
         SUBAGENTS_CONFIG,
@@ -733,7 +766,9 @@ def _build_base_kwargs(
         "backend": base_backend,
         "subagents": subs,
         "middleware": base_middleware,
-        "system_prompt": _configured_system_prompt(cfg, work_dir),
+        "system_prompt": _configured_system_prompt(
+            cfg, work_dir, base_backend, workspace
+        ),
         "skills": list(DEFAULT_SKILL_SOURCES),
     }
 
@@ -762,6 +797,7 @@ def load_mcp_and_build_kwargs(
         chat_model: Explicit chat model to bind instead of
             ``_ensure_chat_model()`` (which would write module globals).
     """
+    from .backends import sandboxed_shell
     from .tools import make_skill_manager_tool, tavily_search, think_tool
     from .utils import load_subagents
 
@@ -784,7 +820,14 @@ def load_mcp_and_build_kwargs(
     tool_registry = {"think_tool": think_tool}
     if os.environ.get("TAVILY_API_KEY"):
         tool_registry["tavily_search"] = tavily_search
-    base_tools = [think_tool, make_skill_manager_tool(workspace, work_dir=work_dir)]
+    base_tools = [
+        think_tool,
+        make_skill_manager_tool(
+            workspace,
+            work_dir=work_dir,
+            sandboxed=sandboxed_shell(base_backend) is not None,
+        ),
+    ]
 
     # Fresh tool registry — start from base tools + MCP tools
     registry = dict(tool_registry)
@@ -834,7 +877,9 @@ def load_mcp_and_build_kwargs(
         "backend": base_backend,
         "subagents": subs,
         "middleware": base_middleware,
-        "system_prompt": _configured_system_prompt(cfg, work_dir),
+        "system_prompt": _configured_system_prompt(
+            cfg, work_dir, base_backend, workspace
+        ),
         "skills": list(DEFAULT_SKILL_SOURCES),
     }
 
@@ -1007,6 +1052,7 @@ def _get_default_middleware(
             ``create_deep_agent``; with a backend, the skills listing lists
             them (none: no listing).
     """
+    from .backends import sandboxed_work_dir
     from .middleware import (
         ConfigurableModelMiddleware,
         ContextOverflowMapperMiddleware,
@@ -1016,6 +1062,7 @@ def _get_default_middleware(
         MessageTimestampMiddleware,
         ModelFallbackMiddleware,
         ModelRefusalDetectionMiddleware,
+        SandboxedFilePathMiddleware,
         SessionMCPMiddleware,
         SkillPinMiddleware,
         SkillsListingMiddleware,
@@ -1130,6 +1177,9 @@ def _get_default_middleware(
         # EXPERIMENT_WORKFLOW planning and the todo UI pipeline require it.
         TodoListMiddleware(),
         WindowsFilePathMiddleware(),
+        # On a sandboxed run: refuses paths outside the work folder, before
+        # the file diff reads the file.
+        *([SandboxedFilePathMiddleware(backend)] if backend is not None else []),
         # Inside the path rewrite, so it reads the path the tool uses.
         *([FileDiffMiddleware(backend)] if backend is not None else []),
         # Inside the approval middleware, so it checks a reviewer's edit.
@@ -1154,7 +1204,7 @@ def _get_default_middleware(
     ]
     if cfg.enable_scheduler and not for_async_subagent:
         mw.append(create_scheduler_middleware(workspace))
-    mw.append(create_runtime_context_middleware())
+    mw.append(create_runtime_context_middleware(work_dir=sandboxed_work_dir(backend)))
     if memory_controls.memory_enabled:
         mw.append(memory_middleware)
     if memory_controls.worker_needed(worker_target):
@@ -1350,7 +1400,7 @@ def _hitl_when_served(request) -> bool:
 
 
 def _build_hitl_interrupt_on(
-    *, honor_approve_all: bool
+    *, honor_approve_all: bool, file_paths=None
 ) -> dict[str, "InterruptOnConfig"]:
     """Return the always-armed HITL config for the approval middleware.
 
@@ -1362,13 +1412,26 @@ def _build_hitl_interrupt_on(
     would silently disable HITL for a later attended session on the same
     shared server. :func:`_with_approvals` arms the main agent and each
     declarative sub-agent with it.
+
+    *file_paths* (the agent's ``FileToolPaths`` on a sandboxed run): a
+    ``delete`` whose path the file-tool check refuses on its text gets no
+    card, since the tool would refuse it anyway. That stage reads no file,
+    so it is safe on the event loop and answers the same on resume.
     """
     from langchain.agents.middleware import InterruptOnConfig
+
+    when = _hitl_when if honor_approve_all else _hitl_when_served
+
+    def delete_when(request) -> bool:
+        value = (request.tool_call.get("args") or {}).get("file_path")
+        if isinstance(value, str) and file_paths.flagged(value):
+            return False
+        return when(request)
 
     return {
         tool: InterruptOnConfig(
             allowed_decisions=["approve", "edit", "reject", "respond"],
-            when=_hitl_when if honor_approve_all else _hitl_when_served,
+            when=delete_when if tool == "delete" and file_paths is not None else when,
         )
         for tool in HITL_INTERRUPT_ON
     }
@@ -1383,10 +1446,8 @@ def _with_approvals(kwargs: dict, *, honor_approve_all: bool) -> dict:
     sub-agents get none, as with ``interrupt_on``: an async agent's pause has
     nobody to answer it.
     """
-    from .middleware import WindowsFilePathMiddleware
+    from .middleware import SandboxedFilePathMiddleware, WindowsFilePathMiddleware
     from .middleware.hitl import ToolCallApprovalMiddleware
-
-    interrupt_on = _build_hitl_interrupt_on(honor_approve_all=honor_approve_all)
 
     def with_approval(middleware) -> list:
         # Outside the path rewrite and the file diff, so both see a reviewer's
@@ -1396,6 +1457,13 @@ def _with_approvals(kwargs: dict, *, honor_approve_all: bool) -> dict:
         at = next(
             (i for i, m in enumerate(mw) if m.name == WindowsFilePathMiddleware.name),
             len(mw),
+        )
+        # The agent's own file-tool check, which a sub-agent may not have.
+        file_paths = next(
+            (m.paths for m in mw if m.name == SandboxedFilePathMiddleware.name), None
+        )
+        interrupt_on = _build_hitl_interrupt_on(
+            honor_approve_all=honor_approve_all, file_paths=file_paths
         )
         mw.insert(at, ToolCallApprovalMiddleware(interrupt_on=interrupt_on))
         return mw

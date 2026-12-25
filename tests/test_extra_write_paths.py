@@ -325,7 +325,7 @@ async def test_a_call_carrying_the_field_where_it_is_not_offered_is_refused(
         assert launcher.extra == []
 
 
-async def test_a_run_without_the_sandbox_reads_its_state_off_the_loop_once(
+async def test_a_run_without_the_sandbox_keeps_its_model_calls_on_the_loop(
     monkeypatch, tmp_path
 ):
     import EvoScientist.middleware.extra_write_paths as module
@@ -346,9 +346,9 @@ async def test_a_run_without_the_sandbox_reads_its_state_off_the_loop_once(
 
     await agent.ainvoke({"messages": [("user", "go")]}, config=_config(suppressed=True))
 
-    # The first model call decides the state; later calls and replies
-    # without the field stay on the loop.
-    assert hops == ["_offered"]
+    # Building the agent decided the state, so no model call leaves the loop
+    # for it, and replies without the field stay there too.
+    assert hops == []
 
 
 async def test_the_key_on_another_tool_does_not_park_a_run_that_never_pauses(

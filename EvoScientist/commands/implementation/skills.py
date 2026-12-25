@@ -122,11 +122,18 @@ class InstallSkill(Command):
             f"({'workspace' if local else 'global'})",
             style="dim",
         )
+        from ...backends import session_sandboxed
+        from ...config import get_effective_config
+
+        cfg = ctx.config if ctx.config is not None else get_effective_config()
         result = install_skill(
             source,
             global_install=not local,
             workspace=workspace,
             work_dir=ctx.work_dir,
+            # A person's relative path still starts in their own folder.
+            sandboxed=session_sandboxed(ctx.dirs, dangerous=cfg.dangerous_mode),
+            from_cwd=True,
         )
         if result.get("batch"):
             for item in result.get("installed", []):
