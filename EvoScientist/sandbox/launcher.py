@@ -77,6 +77,10 @@ class Launcher(Protocol):
         the state carries (paths it cannot protect, a kernel gap). Called
         once per session, with the scope at its start."""
 
+    def refusal(self, scope: WriteScope) -> str | None:
+        """Why a command with ``scope`` cannot be confined, or None: what
+        ``wrap`` would refuse, asked before a person approves extra paths."""
+
     def wrap(self, argv: list[str], scope: WriteScope, cwd: Path) -> Wrapped:
         """Confine ``argv`` to ``scope``. A launcher that can layer paths
         applies ``scope.writable``, ``scope.protected``, ``scope.reopened``,

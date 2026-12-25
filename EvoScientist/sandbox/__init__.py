@@ -411,6 +411,12 @@ class Sandbox:
             notes=tuple(checked),
         )
 
+    @property
+    def state_known(self) -> bool:
+        """Whether :attr:`state` was decided already, so reading it reads
+        nothing from the system."""
+        return "state" in self.__dict__
+
     def _scope(self, extra: Sequence[str] = ()) -> WriteScope:
         from .. import paths
         from ..setup.research_env import env_dir
@@ -429,6 +435,13 @@ class Sandbox:
             research_env=env_dir(),
             extra=extra,
         )
+
+    def refusal(self, extra_write_paths: Sequence[str]) -> str | None:
+        """Why the launcher would refuse a command given ``extra_write_paths``
+        (absolute paths), or None. Only for a sandbox that is on."""
+        session = self._session
+        assert session is not None
+        return session.launcher.refusal(self._scope(extra_write_paths))
 
     def wrap(
         self, launch: ShellLaunch, *, extra_write_paths: Sequence[str] = ()

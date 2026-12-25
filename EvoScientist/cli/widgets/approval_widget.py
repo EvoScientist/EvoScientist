@@ -8,11 +8,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from rich.text import Text
 from textual.binding import Binding, BindingType
 from textual.containers import Container  # type: ignore[import-untyped]
 from textual.message import Message  # type: ignore[import-untyped]
 from textual.widget import Widget  # type: ignore[import-untyped]
 from textual.widgets import Static  # type: ignore[import-untyped]
+
+from ...backends import asks_a_person, shown_extra_write_paths
 
 if TYPE_CHECKING:
     from textual import events
@@ -35,11 +38,13 @@ class ApprovalWidget(Widget):
     DEFAULT_CSS = """
     ApprovalWidget {
         height: auto;
-        max-height: 12;
         margin: 1 0;
         padding: 0 1;
         background: $surface;
         border: solid $warning;
+    }
+    ApprovalWidget.-compact {
+        max-height: 12;
     }
     ApprovalWidget .approval-title {
         height: 1;
@@ -49,6 +54,15 @@ class ApprovalWidget(Widget):
     ApprovalWidget .approval-command {
         height: 1;
         margin: 0 0 0 2;
+    }
+    ApprovalWidget .approval-path {
+        height: auto;
+        margin: 0 0 0 4;
+    }
+    ApprovalWidget .approval-note {
+        height: auto;
+        color: $text-muted;
+        text-style: italic;
     }
     ApprovalWidget .approval-options {
         height: auto;
@@ -100,6 +114,10 @@ class ApprovalWidget(Widget):
         self._action_requests = action_requests
         self._selected = 0
         self._option_widgets: list[Static] = []
+        # A card with extra write paths shows every path in full, however
+        # many: no cap, so the chat scrolls to the options.
+        if not asks_a_person(action_requests):
+            self.add_class("-compact")
 
     @staticmethod
     def _extract_command(args: dict) -> str:
@@ -120,7 +138,8 @@ class ApprovalWidget(Widget):
             title = f">>> {count} Tool Calls Require Approval <<<"
         yield Static(title, classes="approval-title")
 
-        # Show each action request as a compact line
+        # Show each action request as a compact line, and the paths it may
+        # also write in full, one per row.
         for req in self._action_requests:
             name = req.get("name", "")
             args = req.get("args", {})
@@ -133,6 +152,14 @@ class ApprovalWidget(Widget):
             else:
                 label = f"[bold]{name}[/bold]"
             yield Static(label, classes="approval-command")
+            for path in shown_extra_write_paths(req):
+                yield Static(Text(f"extra write path: {path}"), classes="approval-path")
+        if asks_a_person(self._action_requests):
+            yield Static(
+                "Auto-approve for this session does not cover calls with "
+                "extra write paths.",
+                classes="approval-note",
+            )
 
         # Options as Static text (not buttons)
         with Container(classes="approval-options"):

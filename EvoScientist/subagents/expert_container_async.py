@@ -358,7 +358,7 @@ def build_expert_container_async_graph(
     # (#466) — the replacement must also offload history to this backend.
     # Built before subagent injection so general-purpose (an explicit spec,
     # not deepagents' auto-GP) gets the same subclass and the same model.
-    backend = _get_default_backend(workspace, work_dir=work_dir)
+    backend = _get_default_backend(workspace, work_dir=work_dir, never_pauses=True)
     model = _ensure_chat_model()
     _ensure_general_purpose_subagent(subagents)
     _inject_subagent_middleware(

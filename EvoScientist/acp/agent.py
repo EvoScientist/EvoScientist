@@ -1180,6 +1180,7 @@ class EvoScientistAgent:
     ) -> list[dict[str, Any]] | None:
         """One decision per action of an approval; ``None`` when the user
         allowed none of the calls they were asked about."""
+        from ..backends import is_extra_write_paths_call
         from ..channels.interaction import config_policy_snapshot
 
         decisions: list[dict[str, Any]] = []
@@ -1193,7 +1194,10 @@ class EvoScientistAgent:
                 # Allowed or refused by the config rules; a refusal keeps its
                 # reason for the agent.
                 decision = decided[0]
-            elif session.mode == MODE_AUTO or name in session.grants:
+            elif (
+                session.mode == MODE_AUTO or name in session.grants
+            ) and not is_extra_write_paths_call(request):
+                # Only a person approves extra_write_paths.
                 decision = {"type": "approve"}
             else:
                 choice = await self._ask(session, translator, event, request)
@@ -1234,12 +1238,17 @@ class EvoScientistAgent:
         event: Mapping[str, Any],
         request: Mapping[str, Any],
     ) -> str:
+        from ..backends import shown_extra_write_paths
         from ..config.settings import HITL_ALWAYS_PROMPT_TOOLS
 
         assert self._conn is not None
         name = str(request.get("name") or "")
         args = request.get("args") if isinstance(request.get("args"), Mapping) else {}
+        extra = shown_extra_write_paths({"name": name, "args": dict(args)})
         title = tool_title(name, args)
+        if extra:
+            # Also on a sub-agent's call folded onto its task's card.
+            title += f" (also writes {', '.join(extra)})"
         # A sub-agent's call is asked in its child session, which showed it;
         # without child sessions it is shown on its ``task``, and only the
         # title changes, so the task card keeps its kind and input.
@@ -1264,7 +1273,7 @@ class EvoScientistAgent:
                 raw_input=dict(args),
             )
         options = [PermissionOption(option_id=_ALLOW, name="Allow", kind="allow_once")]
-        if name not in HITL_ALWAYS_PROMPT_TOOLS:
+        if name not in HITL_ALWAYS_PROMPT_TOOLS and not extra:
             options.append(
                 PermissionOption(
                     option_id=_ALLOW_SESSION,
