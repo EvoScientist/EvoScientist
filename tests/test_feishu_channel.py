@@ -3,6 +3,8 @@
 import asyncio
 import json
 import sys
+import threading
+from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -685,6 +687,77 @@ class TestFeishuWebSocketMode:
         assert channel._main_loop is None
         assert channel._ws_event_queue is None
         assert channel._access_token is None
+
+    @pytest.fixture
+    async def sdk(self, monkeypatch):
+        """The real SDK client, connecting to a local server that lists its connections."""
+        client = pytest.importorskip("lark_oapi.ws.client")
+        from websockets import serve
+
+        connections: list = []
+
+        async def handler(connection):
+            connections.append(connection)
+            await connection.wait_closed()
+
+        async with serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            url = f"ws://127.0.0.1:{port}/?device_id=1&service_id=1"
+            get_url = MagicMock(return_value=url)
+            monkeypatch.setattr(client.Client, "_get_conn_url", lambda _self: get_url())
+            yield SimpleNamespace(get_url=get_url, connections=connections)
+
+    @staticmethod
+    async def _start_websocket_channel() -> FeishuChannel:
+        channel = FeishuChannel(
+            FeishuConfig(
+                app_id="test-id",
+                app_secret="test-secret",
+                subscription_mode="websocket",
+            )
+        )
+        with (
+            patch.object(channel, "_refresh_token", AsyncMock()),
+            patch.object(channel, "_ensure_bot_open_id", AsyncMock()),
+        ):
+            await channel.start()
+        return channel
+
+    async def test_stop_closes_the_websocket_connection(self, sdk):
+        channel = await self._start_websocket_channel()
+        thread = channel._lark_ws_thread
+        async with asyncio.timeout(10):
+            while not sdk.connections:
+                await asyncio.sleep(0.01)
+
+        await channel.stop()
+
+        assert not thread.is_alive()
+        async with asyncio.timeout(5):
+            await sdk.connections[0].wait_closed()
+        assert sdk.connections[0].close_code == 1000
+        assert sdk.get_url.call_count == 1
+
+    async def test_stop_during_a_failing_connect_does_not_reconnect(self, sdk):
+        asked, answer = threading.Event(), threading.Event()
+
+        def fail(*_args):
+            asked.set()
+            answer.wait(10)
+            raise RuntimeError("offline test")
+
+        sdk.get_url.side_effect = fail
+        channel = await self._start_websocket_channel()
+        thread = channel._lark_ws_thread
+        assert await asyncio.to_thread(asked.wait, 10)
+
+        stopping = asyncio.create_task(channel.stop())
+        await asyncio.sleep(0.1)
+        answer.set()
+        await stopping
+
+        assert not thread.is_alive()
+        assert sdk.get_url.call_count == 1
 
 
 # ── Webhook signature bypass regression (issue #392) ──────────────
