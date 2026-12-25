@@ -3707,6 +3707,8 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         # workspace has its own <ws_name>: then the path is that folder, kept
         # out of the system path correction below (a workspace named "tmp").
         ws_prefix = f"/{ws_name}/"
+        if key == ws_prefix:
+            key = f"/{ws_name}"
         if key.startswith(ws_prefix):
             if (self.cwd / ws_name).is_dir():
                 return key
@@ -3736,8 +3738,8 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
 
         Compared as written, then resolved: the working folder is the resolved
         one, so a junction, a ``subst`` drive or an 8.3 short name of it only
-        matches once resolved. The last name is then kept as written if it can
-        be, so that ``delete`` still sees a link there.
+        matches once resolved. The folder is resolved first, so that ``delete``
+        still sees a link in the last name.
         """
         path = Path(drive_path)
         try:
@@ -3745,13 +3747,13 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         except ValueError:
             pass
         try:
-            relative = path.resolve().relative_to(self.cwd)
-        except (ValueError, OSError, RuntimeError):
-            return None
-        try:
             return (path.parent.resolve() / path.name).relative_to(self.cwd)
         except (ValueError, OSError, RuntimeError):
-            return relative
+            pass
+        try:
+            return path.resolve().relative_to(self.cwd)
+        except (ValueError, OSError, RuntimeError):
+            return None
 
     # Windows attachment references use a /C:/... file-tool alias so they
     # pass deepagents' validation before reaching this backend.

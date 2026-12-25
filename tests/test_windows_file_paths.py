@@ -374,12 +374,14 @@ def test_windows_junction_to_media_folder_is_read_only(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="real Windows junction")
+@pytest.mark.parametrize("target", ["workspace/results", "outside"])
 @pytest.mark.parametrize("through_alias", [False, True])
-def test_deleting_a_windows_junction_keeps_its_target(tmp_path, through_alias):
+def test_deleting_a_windows_junction_keeps_its_target(tmp_path, through_alias, target):
     ws = tmp_path / "workspace"
-    (ws / "results").mkdir(parents=True)
-    (ws / "results" / "a.csv").write_text("x", encoding="utf-8")
-    _make_junction(ws / "latest", ws / "results")
+    ws.mkdir()
+    (tmp_path / target).mkdir()
+    (tmp_path / target / "a.csv").write_text("x", encoding="utf-8")
+    _make_junction(ws / "latest", tmp_path / target)
     path = "/latest"
     if through_alias:
         # The workspace itself reached through a junction, as a drive path.
@@ -390,7 +392,7 @@ def test_deleting_a_windows_junction_keeps_its_target(tmp_path, through_alias):
 
     assert result.error is None
     assert not os.path.lexists(ws / "latest")
-    assert (ws / "results" / "a.csv").exists()
+    assert (tmp_path / target / "a.csv").exists()
 
 
 @pytest.mark.parametrize("key", ["/D:/", "/d:/"])

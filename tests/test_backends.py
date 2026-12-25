@@ -2922,14 +2922,15 @@ class TestDeleteBlocked:
         assert (ws / "results").exists()
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+    @pytest.mark.parametrize("path", ["/myproj", "/myproj/"])
     def test_sandbox_backend_removes_a_broken_link_named_like_the_workspace(
-        self, tmp_path
+        self, tmp_path, path
     ):
         ws = tmp_path / "myproj"
         ws.mkdir()
         (ws / "myproj").symlink_to("missing")
         backend = CustomSandboxBackend(root_dir=str(ws), virtual_mode=True)
-        result = backend.delete("/myproj")
+        result = backend.delete(path)
         assert result.error is None
         assert not (ws / "myproj").is_symlink()
 
