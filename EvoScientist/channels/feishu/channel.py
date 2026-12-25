@@ -572,14 +572,11 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
     async def _cleanup(self) -> None:
         if self.config.subscription_mode == "websocket":
-            # Close the connection first: the SDK confirms every message it
-            # still receives, and Feishu does not send a confirmed one again.
+            # Tell the SDK thread first: it confirms every message it still
+            # receives, and Feishu does not send a confirmed one again.
             if self._lark_ws_stop:
                 self._lark_ws_stop.set()
                 self._lark_ws_stop = None
-            if self._lark_ws_thread:
-                await asyncio.to_thread(self._lark_ws_thread.join, 5)
-                self._lark_ws_thread = None
             if self._ws_consumer_task:
                 self._ws_consumer_task.cancel()
                 try:
@@ -590,6 +587,9 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             if self._http_client:
                 await self._http_client.aclose()
                 self._http_client = None
+            if self._lark_ws_thread:
+                await asyncio.to_thread(self._lark_ws_thread.join, 5)
+                self._lark_ws_thread = None
             self._main_loop = None
             self._ws_event_queue = None
         else:

@@ -726,11 +726,12 @@ class TestFeishuWebSocketMode:
     async def test_stop_closes_the_websocket_connection(self, sdk):
         channel = await self._start_websocket_channel()
         thread = channel._lark_ws_thread
-        async with asyncio.timeout(10):
-            while not sdk.connections:
-                await asyncio.sleep(0.01)
-
-        await channel.stop()
+        try:
+            async with asyncio.timeout(10):
+                while not sdk.connections:
+                    await asyncio.sleep(0.01)
+        finally:
+            await channel.stop()
 
         assert not thread.is_alive()
         async with asyncio.timeout(5):
@@ -749,13 +750,13 @@ class TestFeishuWebSocketMode:
         sdk.get_url.side_effect = fail
         channel = await self._start_websocket_channel()
         thread = channel._lark_ws_thread
-        assert await asyncio.to_thread(asked.wait, 10)
+        connecting = await asyncio.to_thread(asked.wait, 10)
 
-        stopping = asyncio.create_task(channel.stop())
-        await asyncio.sleep(0.1)
-        answer.set()
-        await stopping
+        # The request fails while the channel is stopping.
+        asyncio.get_running_loop().call_later(0.1, answer.set)
+        await channel.stop()
 
+        assert connecting
         assert not thread.is_alive()
         assert sdk.get_url.call_count == 1
 
