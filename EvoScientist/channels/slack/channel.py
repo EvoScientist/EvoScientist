@@ -296,12 +296,14 @@ class SlackChannel(Channel):
             files = event.get("files", [])
             for file_info in files:
                 file_size = file_info.get("size", 0)
-                filename = file_info.get("name", "unknown")
+                filename = file_info.get("name") or "unknown"
 
-                url = file_info.get("url_private_download") or file_info.get(
-                    "url_private"
+                url = (
+                    file_info.get("url_private_download")
+                    or file_info.get("url_private")
+                    or ""
                 )
-                if url and self._web_client:
+                if url.startswith("https://files.slack.com/"):
                     headers = {"Authorization": f"Bearer {self.config.bot_token}"}
                     local_path, annotation = await self._download_attachment(
                         url,
@@ -313,6 +315,11 @@ class SlackChannel(Channel):
                         media_paths.append(local_path)
                     if annotation:
                         annotations.append(annotation)
+                else:
+                    # Kept outside Slack, or Slack gave no address for it.
+                    annotations.append(
+                        f"[attachment: {filename} - not downloaded: {url or 'no link'}]"
+                    )
 
         ts = event.get("ts", "")
         thread_ts = event.get("thread_ts") or ts

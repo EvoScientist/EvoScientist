@@ -2,9 +2,12 @@
 
 import asyncio
 import importlib.util
+from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from EvoScientist.channels.base import ChannelError
@@ -167,7 +170,7 @@ PROXY = "http://proxy.example:3128"
 
 
 @pytest.fixture
-async def slack(monkeypatch):
+async def slack(monkeypatch, tmp_path):
     """A started channel on stand-ins for the two slack_sdk clients."""
     pytest.importorskip("aiohttp")
     pytest.importorskip("slack_sdk")
@@ -188,6 +191,7 @@ async def slack(monkeypatch):
     channel = SlackChannel(
         SlackConfig(bot_token="xoxb-test", app_token="xapp-test", proxy=PROXY)
     )
+    channel.set_media_dir(tmp_path)
     await channel.start()
 
     async def deliver(event_type, ts, text, **fields):
@@ -222,6 +226,39 @@ async def test_channel_mention_is_answered_once_in_either_event_order(
 
     assert (await anext(slack.received)).content == "plot the loss"
     assert (await anext(slack.received)).content == "next"
+
+
+async def test_only_files_stored_on_slack_are_downloaded(slack, monkeypatch):
+    requested = []
+
+    def respond(request):
+        requested.append((str(request.url), request.headers.get("Authorization")))
+        return httpx.Response(200, content=b"png")
+
+    client = partial(httpx.AsyncClient, transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_: client())
+    upload = "https://files.slack.com/files-pri/T1-F1/plot.png"
+    link = "https://docs.example.com/d/F2"
+    files = [
+        {
+            "id": "F1",
+            "name": "plot.png",
+            "url_private": "https://files.slack.com/files-pri/T1-F1/view",
+            "url_private_download": upload,
+        },
+        {"id": "F2", "name": "notes", "url_private": link},
+        # Shared through Slack Connect: no name and no address.
+        {"id": "F3", "name": None, "file_access": "check_file_info"},
+    ]
+    await slack.deliver("app_mention", "1.0", "<@UBOT> compare", files=files)
+
+    message = await anext(slack.received)
+    [saved] = map(Path, message.media)
+    assert saved.name == "slack_F1_plot.png"
+    assert saved.read_bytes() == b"png"
+    assert f"notes - not downloaded: {link}" in message.content
+    assert "unknown - not downloaded: no link" in message.content
+    assert requested == [(upload, "Bearer xoxb-test")]
 
 
 async def test_editing_a_mention_does_not_answer_it_again(slack):
