@@ -111,7 +111,8 @@ class SlackChannel(Channel):
                         is_group=not is_dm,
                         was_mentioned=is_dm or mentions_bot,
                     )
-                elif event_type == "app_mention":
+                elif event_type == "app_mention" and "edited" not in event:
+                    # Editing a post sends its mention again.
                     await self._on_message(
                         event,
                         is_group=True,

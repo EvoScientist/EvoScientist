@@ -190,9 +190,9 @@ async def slack(monkeypatch):
     )
     await channel.start()
 
-    async def deliver(event_type, ts, text):
+    async def deliver(event_type, ts, text, **fields):
         event = {"type": event_type, "ts": ts, "text": text, "user": "U1"}
-        event |= {"channel": "C1", "channel_type": "channel"}
+        event |= {"channel": "C1", "channel_type": "channel"} | fields
         request = SimpleNamespace(
             type="events_api", envelope_id=ts, payload={"event": event}
         )
@@ -221,6 +221,14 @@ async def test_channel_mention_is_answered_once_in_either_event_order(
     await slack.deliver("app_mention", "3.0", "<@UBOT> next")
 
     assert (await anext(slack.received)).content == "plot the loss"
+    assert (await anext(slack.received)).content == "next"
+
+
+async def test_editing_a_mention_does_not_answer_it_again(slack):
+    # Dedup no longer knows the post, as after a restart.
+    await slack.deliver("app_mention", "1.0", "<@UBOT> plot it", edited={"ts": "2.0"})
+    await slack.deliver("app_mention", "3.0", "<@UBOT> next")
+
     assert (await anext(slack.received)).content == "next"
 
 
