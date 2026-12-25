@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import imaplib
 import socket
 import threading
 from email.message import EmailMessage
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -98,8 +100,12 @@ def _serve_session(
     fail_select: bool = False,
     silent_on_noop: bool = False,
     silent_on_search: bool = False,
+    silent_on_store: bool = False,
     drop_after_first_search: bool = False,
     message_body: str | None = None,
+    raw_message: bytes | None = None,
+    on_login: tuple[threading.Event, threading.Event] | None = None,
+    commands_seen: list[str] | None = None,
 ) -> None:
     conn.settimeout(2.0)
     conn.sendall(b"* OK local fake IMAP ready\r\n")
@@ -115,11 +121,17 @@ def _serve_session(
         parts = line.split(None, 2)
         tag = parts[0]
         cmd = parts[1].upper() if len(parts) > 1 else ""
+        if commands_seen is not None:
+            commands_seen.append(cmd)
 
         if cmd == "CAPABILITY":
             conn.sendall(b"* CAPABILITY IMAP4rev1\r\n")
             conn.sendall(f"{tag} OK CAPABILITY completed\r\n".encode())
         elif cmd == "LOGIN":
+            if on_login is not None:
+                entered, release = on_login
+                entered.set()
+                release.wait(timeout=5.0)
             if fail_login:
                 conn.sendall(f"{tag} NO Authentication temporarily failed\r\n".encode())
             else:
@@ -149,13 +161,19 @@ def _serve_session(
                 stop.wait(timeout=5.0)
                 return
             searches += 1
-            ids = b" 1" if message_body is not None else b""
+            ids = (
+                b" 1" if (message_body is not None or raw_message is not None) else b""
+            )
             conn.sendall(b"* SEARCH" + ids + b"\r\n")
             conn.sendall(f"{tag} OK SEARCH completed\r\n".encode())
             if drop_after_first_search and searches == 1:
                 return
         elif cmd == "FETCH":
-            raw = _sample_rfc822(message_body or "empty")
+            raw = (
+                raw_message
+                if raw_message is not None
+                else _sample_rfc822(message_body or "empty")
+            )
             conn.sendall(
                 f"* 1 FETCH (RFC822 {{{len(raw)}}}\r\n".encode()
                 + raw
@@ -163,6 +181,9 @@ def _serve_session(
                 + f"{tag} OK FETCH completed\r\n".encode()
             )
         elif cmd == "STORE":
+            if silent_on_store:
+                stop.wait(timeout=5.0)
+                return
             conn.sendall(f"{tag} OK STORE completed\r\n".encode())
         elif cmd == "LOGOUT":
             conn.sendall(b"* BYE logging out\r\n")
@@ -357,3 +378,175 @@ def test_connect_imap_shuts_down_failed_socket(monkeypatch):
 
     assert ch._imap is None
     fake_conn.shutdown.assert_called_once()
+
+
+def _sample_with_attachment() -> bytes:
+    msg = EmailMessage()
+    msg["From"] = "alice@example.com"
+    msg["To"] = "bot@example.com"
+    msg["Subject"] = "With File"
+    msg["Message-ID"] = "<att-1@example.com>"
+    msg.set_content("see attached")
+    msg.add_attachment(
+        b"file-bytes",
+        maintype="application",
+        subtype="octet-stream",
+        filename="report.bin",
+    )
+    return msg.as_bytes()
+
+
+def test_stop_during_reconnect_does_not_publish_or_mark_seen(monkeypatch):
+    """Stopping while a poll worker is mid-LOGIN must not install _imap or mark mail seen."""
+    login_entered = threading.Event()
+    release_login = threading.Event()
+    conn2_commands: list[str] = []
+
+    def conn1_drop_on_noop(c, s):
+        c.settimeout(2.0)
+        c.sendall(b"* OK ready\r\n")
+        while not s.is_set():
+            try:
+                line = _readline(c)
+            except OSError:
+                return
+            if not line:
+                return
+            parts = line.split(None, 2)
+            tag, cmd = parts[0], parts[1].upper()
+            if cmd == "CAPABILITY":
+                c.sendall(b"* CAPABILITY IMAP4rev1\r\n")
+                c.sendall(f"{tag} OK CAPABILITY completed\r\n".encode())
+            elif cmd == "LOGIN":
+                c.sendall(f"{tag} OK LOGIN completed\r\n".encode())
+            elif cmd == "SELECT":
+                c.sendall(b"* 1 EXISTS\r\n")
+                c.sendall(f"{tag} OK SELECT completed\r\n".encode())
+            elif cmd == "NOOP":
+                return  # force reconnect on first poll
+
+    server = _LocalIMAPServer(
+        [
+            conn1_drop_on_noop,
+            lambda c, s: _serve_session(
+                c,
+                s,
+                message_body="must not be consumed after stop",
+                on_login=(login_entered, release_login),
+                commands_seen=conn2_commands,
+            ),
+        ]
+    )
+
+    async def _run():
+        ch = EmailChannel(
+            EmailConfig(
+                imap_host=server.host,
+                imap_port=server.port,
+                imap_username="bot@example.com",
+                imap_password="secret",
+                imap_use_ssl=False,
+                poll_interval=0.05,
+                mark_seen=True,
+            )
+        )
+        await ch.start()
+        assert await asyncio.to_thread(login_entered.wait, 3.0)
+        await ch.stop()
+        release_login.set()
+        # Give any stray executor worker a moment to finish if not invalidated.
+        await asyncio.sleep(0.15)
+        assert ch._imap is None
+
+    try:
+        monkeypatch.setattr(EmailChannel, "_imap_timeout", 2.0)
+        asyncio.run(_run())
+        assert "SEARCH" not in conn2_commands
+        assert "STORE" not in conn2_commands
+    finally:
+        release_login.set()
+        server.close()
+
+
+def test_store_seen_timeout_still_returns_fetched_message_and_discards_conn(
+    monkeypatch,
+):
+    """A timeout on STORE \\Seen must still return the fetched message and discard _imap."""
+    server = _LocalIMAPServer(
+        [
+            lambda c, s: _serve_session(
+                c,
+                s,
+                message_body="important payload",
+                silent_on_store=True,
+            ),
+            lambda c, s: _serve_session(c, s, message_body="next poll ok"),
+        ]
+    )
+    try:
+        monkeypatch.setattr(EmailChannel, "_imap_timeout", 0.3)
+        ch = EmailChannel(
+            EmailConfig(
+                imap_host=server.host,
+                imap_port=server.port,
+                imap_username="bot@example.com",
+                imap_password="secret",
+                imap_use_ssl=False,
+                mark_seen=True,
+            )
+        )
+        ch._connect_imap()
+        msgs = ch._fetch_unseen()
+        assert len(msgs) == 1
+        assert msgs[0]["body"].strip() == "important payload"
+        assert ch._imap is None
+
+        # Next poll must reconnect cleanly.
+        msgs2 = ch._fetch_unseen()
+        assert len(msgs2) == 1
+        assert msgs2[0]["body"].strip() == "next poll ok"
+        assert server.connections == 2
+    finally:
+        server.close()
+
+
+def test_local_attachment_write_error_keeps_imap_session_and_unseen(
+    tmp_path, monkeypatch
+):
+    """Local disk OSError writing an attachment must not drop the IMAP session or mark \\Seen."""
+    commands_seen: list[str] = []
+    server = _LocalIMAPServer(
+        [
+            lambda c, s: _serve_session(
+                c,
+                s,
+                raw_message=_sample_with_attachment(),
+                commands_seen=commands_seen,
+            ),
+        ]
+    )
+    try:
+        ch = EmailChannel(
+            EmailConfig(
+                imap_host=server.host,
+                imap_port=server.port,
+                imap_username="bot@example.com",
+                imap_password="secret",
+                imap_use_ssl=False,
+                mark_seen=True,
+            )
+        )
+        ch.set_media_dir(tmp_path)
+        ch._connect_imap()
+        first_conn = ch._imap
+
+        def _fail_write(self, data):
+            raise PermissionError("disk full")
+
+        monkeypatch.setattr(Path, "write_bytes", _fail_write)
+        assert ch._fetch_unseen() == []
+        assert ch._imap is first_conn
+        assert "STORE" not in commands_seen
+        assert server.connections == 1
+    finally:
+        server.close()

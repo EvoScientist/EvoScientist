@@ -10,6 +10,7 @@ import logging
 import re
 import smtplib
 import ssl
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from email import encoders
@@ -27,6 +28,10 @@ from ..config import BaseChannelConfig
 from ..mixins import PollingMixin
 
 logger = logging.getLogger(__name__)
+
+
+class _LocalStorageError(Exception):
+    """Raised when saving an email attachment to local disk fails."""
 
 
 def _decode_hdr(raw: str) -> str:
@@ -85,13 +90,20 @@ class EmailChannel(Channel, PollingMixin):
     def __init__(self, config: EmailConfig):
         super().__init__(config)
         self._imap: imaplib.IMAP4_SSL | imaplib.IMAP4 | None = None
+        self._imap_lock = threading.Lock()
+        self._imap_generation: int = 0
+        self._pending_imap: imaplib.IMAP4_SSL | imaplib.IMAP4 | None = None
+        self._worker_state = threading.local()
 
     async def start(self) -> None:
         cfg = self.config
         if not cfg.imap_host or not cfg.imap_username:
             raise ChannelError("Email imap_host and imap_username are required")
+        gen = self._imap_generation
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, self._connect_imap)
+        await loop.run_in_executor(None, self._connect_imap_for, gen)
+        if self._imap_generation != gen:
+            return
         self._running = True
         logger.info(
             f"Email channel started (IMAP: {cfg.imap_host}, poll {cfg.poll_interval}s)"
@@ -100,29 +112,51 @@ class EmailChannel(Channel, PollingMixin):
 
     async def _cleanup(self) -> None:
         await self._stop_polling()
-        if self._imap:
+        with self._imap_lock:
+            self._imap_generation += 1
+            active, self._imap = self._imap, None
+            pending, self._pending_imap = self._pending_imap, None
+        if active is not None:
             try:
-                self._imap.close()
-                self._imap.logout()
+                active.close()
+                active.logout()
             except Exception:
-                pass
-            self._imap = None
+                self._discard_imap(active)
+        if pending is not None and pending is not active:
+            self._discard_imap(pending)
         logger.info("Email channel stopped")
 
     def _discard_imap(
         self, conn: imaplib.IMAP4_SSL | imaplib.IMAP4 | None = None
     ) -> None:
-        target = conn if conn is not None else self._imap
-        if target is self._imap:
-            self._imap = None
+        with self._imap_lock:
+            target = conn if conn is not None else self._imap
+            if target is self._imap:
+                self._imap = None
+            if target is self._pending_imap:
+                self._pending_imap = None
         if target is not None:
             try:
                 target.shutdown()
             except Exception:
                 pass
 
+    def _connect_imap_for(self, generation: int) -> None:
+        prev = getattr(self._worker_state, "generation", None)
+        self._worker_state.generation = generation
+        try:
+            self._connect_imap()
+        finally:
+            self._worker_state.generation = prev
+
     def _connect_imap(self) -> None:
         cfg = self.config
+        gen = getattr(self._worker_state, "generation", None)
+        with self._imap_lock:
+            if gen is None:
+                gen = self._imap_generation
+            elif self._imap_generation != gen:
+                return
         conn: imaplib.IMAP4_SSL | imaplib.IMAP4 | None = None
         try:
             if cfg.imap_use_ssl:
@@ -138,119 +172,181 @@ class EmailChannel(Channel, PollingMixin):
                     cfg.imap_port,
                     timeout=self._imap_timeout,
                 )
+            with self._imap_lock:
+                if self._imap_generation != gen:
+                    stale = True
+                else:
+                    self._pending_imap = conn
+                    stale = False
+            if stale:
+                self._discard_imap(conn)
+                return
             conn.login(cfg.imap_username, cfg.imap_password)
             status, data = conn.select(cfg.imap_mailbox)
             if status != "OK":
                 raise imaplib.IMAP4.error(f"SELECT {cfg.imap_mailbox} failed: {data}")
-            self._imap = conn
+            with self._imap_lock:
+                if self._pending_imap is conn:
+                    self._pending_imap = None
+                if self._imap_generation != gen:
+                    stale = True
+                else:
+                    self._imap = conn
+                    stale = False
+            if stale:
+                self._discard_imap(conn)
         except Exception as e:
+            with self._imap_lock:
+                was_stopped = self._imap_generation != gen
+                if self._pending_imap is conn:
+                    self._pending_imap = None
+                if self._imap is conn:
+                    self._imap = None
             self._discard_imap(conn)
-            self._imap = None
+            if was_stopped:
+                return
             raise ChannelError(f"IMAP failed: {e}") from e
 
     def _reconnect_imap(self) -> None:
-        if self._imap is not None:
+        gen = getattr(self._worker_state, "generation", None)
+        with self._imap_lock:
+            if gen is not None and self._imap_generation != gen:
+                return
+            conn = self._imap
+        if conn is not None:
             try:
-                status, _ = self._imap.noop()
+                status, _ = conn.noop()
                 if status == "OK":
                     return
             except Exception:
                 pass
-            self._discard_imap()
+            self._discard_imap(conn)
         self._connect_imap()
 
     async def _poll_once(self) -> None:
+        gen = self._imap_generation
         loop = asyncio.get_running_loop()
-        messages = await loop.run_in_executor(None, self._fetch_unseen)
+        messages = await loop.run_in_executor(None, self._fetch_unseen, gen)
+        if self._imap_generation != gen:
+            return
         for m in messages:
             await self._process_email(m)
 
-    def _fetch_unseen(self) -> list[dict]:
-        self._reconnect_imap()
-        results = []
-        try:
-            st, data = self._imap.search(None, "UNSEEN")
-            if st != "OK":
+    def _fetch_unseen(self, generation: int | None = None) -> list[dict]:
+        with self._imap_lock:
+            gen = self._imap_generation if generation is None else generation
+            if self._imap_generation != gen:
                 return []
-            for mid in data[0].split()[-20:]:
-                st, msg_data = self._imap.fetch(mid, "(RFC822)")
+        prev_gen = getattr(self._worker_state, "generation", None)
+        self._worker_state.generation = gen
+        try:
+            self._reconnect_imap()
+            with self._imap_lock:
+                if self._imap_generation != gen or self._imap is None:
+                    return []
+                conn = self._imap
+            results = []
+            try:
+                st, data = conn.search(None, "UNSEEN")
                 if st != "OK":
-                    continue
-                msg = email_lib.message_from_bytes(msg_data[0][1])
-                from_name, from_addr = parseaddr(msg.get("From", ""))
-                body = self._extract_body(msg)
-                if len(body) > self.config.max_body_chars:
-                    body = body[: self.config.max_body_chars] + "\n[...truncated]"
-                # Extract attachments and inline images
-                attachments = []
-                if msg.is_multipart():
-                    for index, part in enumerate(msg.walk()):
-                        content_disp = part.get("Content-Disposition") or ""
-                        content_type = part.get_content_type() or ""
-                        is_attachment = "attachment" in content_disp.lower()
-                        is_inline_image = (
-                            "inline" in content_disp.lower()
-                            and content_type.startswith("image/")
-                        )
-                        # Also detect non-text parts with a filename but no
-                        # Content-Disposition header (common for PDFs, docs,
-                        # etc. sent by some email clients).
-                        is_named_file = (
-                            not is_attachment
-                            and not is_inline_image
-                            and part.get_filename()
-                            and not content_type.startswith("multipart/")
-                            and not content_type.startswith("text/")
-                        )
-                        if is_attachment or is_inline_image or is_named_file:
-                            filename = part.get_filename() or "attachment"
-                            filename = _decode_hdr(filename)
-                            payload_data = part.get_payload(decode=True)
-                            if payload_data:
-                                from ..base import MAX_ATTACHMENT_BYTES
+                    return []
+                for mid in data[0].split()[-20:]:
+                    if self._imap_generation != gen:
+                        break
+                    st, msg_data = conn.fetch(mid, "(RFC822)")
+                    if st != "OK":
+                        continue
+                    msg = email_lib.message_from_bytes(msg_data[0][1])
+                    from_name, from_addr = parseaddr(msg.get("From", ""))
+                    body = self._extract_body(msg)
+                    if len(body) > self.config.max_body_chars:
+                        body = body[: self.config.max_body_chars] + "\n[...truncated]"
+                    # Extract attachments and inline images
+                    attachments = []
+                    if msg.is_multipart():
+                        for index, part in enumerate(msg.walk()):
+                            content_disp = part.get("Content-Disposition") or ""
+                            content_type = part.get_content_type() or ""
+                            is_attachment = "attachment" in content_disp.lower()
+                            is_inline_image = (
+                                "inline" in content_disp.lower()
+                                and content_type.startswith("image/")
+                            )
+                            # Also detect non-text parts with a filename but no
+                            # Content-Disposition header (common for PDFs, docs,
+                            # etc. sent by some email clients).
+                            is_named_file = (
+                                not is_attachment
+                                and not is_inline_image
+                                and part.get_filename()
+                                and not content_type.startswith("multipart/")
+                                and not content_type.startswith("text/")
+                            )
+                            if is_attachment or is_inline_image or is_named_file:
+                                filename = part.get_filename() or "attachment"
+                                filename = _decode_hdr(filename)
+                                payload_data = part.get_payload(decode=True)
+                                if payload_data:
+                                    from ..base import MAX_ATTACHMENT_BYTES
 
-                                if len(payload_data) > MAX_ATTACHMENT_BYTES:
-                                    attachments.append(
-                                        {
-                                            "annotation": f"[attachment: {filename} - too large ({len(payload_data)} bytes)]"
-                                        }
-                                    )
-                                else:
-                                    local_path = self._media_path(
-                                        f"email_{attachment_filename(filename, msg.get('Message-ID') or '', index)}"
-                                    )
-                                    local_path.write_bytes(payload_data)
-                                    label = (
-                                        "inline-image"
-                                        if is_inline_image
-                                        else "attachment"
-                                    )
-                                    attachments.append(
-                                        {
-                                            "path": str(local_path),
-                                            "annotation": f"[{label}: {local_path}]",
-                                        }
-                                    )
-                if self.config.mark_seen:
-                    self._imap.store(mid, "+FLAGS", "\\Seen")
-                results.append(
-                    {
-                        "from_addr": from_addr,
-                        "from_name": _decode_hdr(from_name),
-                        "subject": _decode_hdr(msg.get("Subject", "")),
-                        "body": body,
-                        "message_id": msg.get("Message-ID", ""),
-                        "date": msg.get("Date", ""),
-                        "references": msg.get("References", ""),
-                        "attachments": attachments,
-                    }
-                )
-        except (OSError, EOFError, imaplib.IMAP4.error) as e:
-            logger.error(f"IMAP fetch: {e}")
-            self._discard_imap()
-        except Exception as e:
-            logger.error(f"IMAP fetch: {e}")
-        return results
+                                    if len(payload_data) > MAX_ATTACHMENT_BYTES:
+                                        attachments.append(
+                                            {
+                                                "annotation": f"[attachment: {filename} - too large ({len(payload_data)} bytes)]"
+                                            }
+                                        )
+                                    else:
+                                        local_path = self._media_path(
+                                            f"email_{attachment_filename(filename, msg.get('Message-ID') or '', index)}"
+                                        )
+                                        try:
+                                            local_path.write_bytes(payload_data)
+                                        except OSError as e:
+                                            raise _LocalStorageError(
+                                                f"Failed to write attachment {local_path}: {e}"
+                                            ) from e
+                                        label = (
+                                            "inline-image"
+                                            if is_inline_image
+                                            else "attachment"
+                                        )
+                                        attachments.append(
+                                            {
+                                                "path": str(local_path),
+                                                "annotation": f"[{label}: {local_path}]",
+                                            }
+                                        )
+                    if self._imap_generation != gen:
+                        break
+                    results.append(
+                        {
+                            "from_addr": from_addr,
+                            "from_name": _decode_hdr(from_name),
+                            "subject": _decode_hdr(msg.get("Subject", "")),
+                            "body": body,
+                            "message_id": msg.get("Message-ID", ""),
+                            "date": msg.get("Date", ""),
+                            "references": msg.get("References", ""),
+                            "attachments": attachments,
+                        }
+                    )
+                    if self.config.mark_seen:
+                        try:
+                            conn.store(mid, "+FLAGS", "\\Seen")
+                        except (OSError, EOFError, imaplib.IMAP4.error) as e:
+                            logger.error(f"IMAP store \\Seen failed: {e}")
+                            self._discard_imap(conn)
+                            break
+            except _LocalStorageError as e:
+                logger.error(f"IMAP fetch: {e}")
+            except (OSError, EOFError, imaplib.IMAP4.error) as e:
+                logger.error(f"IMAP fetch: {e}")
+                self._discard_imap(conn)
+            except Exception as e:
+                logger.error(f"IMAP fetch: {e}")
+            return results
+        finally:
+            self._worker_state.generation = prev_gen
 
     def _extract_body(self, msg) -> str:
         if msg.is_multipart():
