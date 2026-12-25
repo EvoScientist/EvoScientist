@@ -748,6 +748,120 @@ def test_run_standalone_exits_nonzero_when_the_channel_cannot_start(
     assert exc_info.value.code == 1
 
 
+def test_standalone_shutdown_drains_accepted_events_with_bounded_queues(
+    monkeypatch, tmp_path
+):
+    """A full inbound bus must not stall channel shutdown while events drain."""
+    from datetime import datetime
+    from unittest.mock import AsyncMock, patch
+
+    from EvoScientist.channels.base import InboundMessage
+    from EvoScientist.channels.bus.events import OutboundMessage
+    from EvoScientist.channels.channel_manager import ChannelManager
+    from EvoScientist.channels.feishu.channel import FeishuChannel, FeishuConfig
+    from tests.test_feishu_channel import _FakeFeishuRequest, _v2_envelope
+
+    bus = MessageBus()
+    bus.inbound = asyncio.Queue(maxsize=1)
+    handlers = {}
+    processed: list[str] = []
+    consumer_stopped = False
+
+    class _Consumer:
+        def __init__(self, **_kwargs):
+            self.metrics = {}
+
+        async def run(self):
+            while True:
+                msg = await bus.inbound.get()
+                processed.append(msg.content)
+                await bus.publish_outbound(
+                    OutboundMessage(
+                        channel="feishu",
+                        chat_id=msg.chat_id,
+                        content=f"reply:{msg.content}",
+                    )
+                )
+
+        async def stop(self):
+            nonlocal consumer_stopped
+            consumer_stopped = True
+
+    monkeypatch.setattr(standalone, "InboundConsumer", _Consumer)
+    monkeypatch.setattr(standalone, "_create_standalone_agent", AsyncMock())
+    monkeypatch.setattr(
+        "EvoScientist.gateway.create_runtime_gateways_for_config",
+        lambda *a, **k: SimpleNamespace(graph_gateway=object()),
+    )
+    monkeypatch.setattr(ChannelManager, "stop_health", AsyncMock())
+
+    class _BoundedFeishuChannel(FeishuChannel):
+        async def run(self):
+            await self.start()
+            self._on_message = on_message  # type: ignore[method-assign]
+
+            async def _feed():
+                for mid in ("om_one", "om_two"):
+                    resp = await self._handle_event(
+                        _FakeFeishuRequest(_v2_envelope(mid))
+                    )
+                    assert resp.status == 200
+                handlers[signal.SIGINT]()
+
+            feed_task = asyncio.create_task(_feed())
+            async for msg in self.receive():
+                await self.queue_message(msg)
+            await feed_task
+
+    channel = _BoundedFeishuChannel(
+        FeishuConfig(app_id="test-app", app_secret="test-secret")
+    )
+    channel._queue = asyncio.Queue(maxsize=1)
+    channel.initial_debounce = 0.0
+    channel.max_debounce = 0.0
+
+    async def on_message(event: dict) -> None:
+        mid = event["message"]["message_id"]
+        await channel._queue.put(
+            InboundMessage(
+                channel="feishu",
+                sender_id=f"ou_{mid}",
+                chat_id="oc_chat",
+                content=mid,
+                timestamp=datetime.now(),
+                message_id=mid,
+                metadata={},
+            )
+        )
+
+    with (
+        patch.object(channel, "_start_webhook_server", new=AsyncMock()),
+        patch.object(channel, "_refresh_token", new=AsyncMock()),
+        patch.object(channel, "_ensure_bot_open_id", new=AsyncMock()),
+        patch.object(channel, "_stop_webhook_server", new=AsyncMock()),
+    ):
+        async def _run():
+            loop = asyncio.get_running_loop()
+            original = loop.add_signal_handler
+
+            def _add(sig, callback):
+                handlers[sig] = callback
+
+            monkeypatch.setattr(loop, "add_signal_handler", _add)
+            try:
+                async with asyncio.timeout(3.0):
+                    await standalone._async_main(
+                        channel, bus, True, False, workspace=Workspace(tmp_path)
+                    )
+            finally:
+                monkeypatch.setattr(loop, "add_signal_handler", original)
+
+        asyncio.run(_run())
+
+    assert consumer_stopped
+    assert sorted(processed) == ["om_one", "om_two"]
+
+
 def test_channel_exit_during_shutdown_does_not_force_exit(
     monkeypatch, tmp_path, caplog
 ):

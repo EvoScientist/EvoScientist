@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from EvoScientist.channels.base import ChannelError, InboundMessage, OutboundMessage
+from EvoScientist.channels.bus.message_bus import MessageBus
 from EvoScientist.channels.feishu.channel import (
     FeishuChannel,
     FeishuConfig,
@@ -1128,8 +1129,11 @@ class TestFeishuWebhookEventQueue:
                 _FakeFeishuRequest(_v2_envelope("om_pending"))
             )
             assert resp.status == 200
-            # The consumer task has not run yet when stop() starts.
-            await asyncio.wait_for(channel.stop(), timeout=2.0)
+            # Call stop() directly, not via wait_for/create_task, so it begins
+            # before the consumer task gets a turn to process the event.
+            channel._on_message.assert_not_called()
+            async with asyncio.timeout(2.0):
+                await channel.stop()
         channel._on_message.assert_awaited_once()
         assert channel._ws_consumer_task is None
 
@@ -1186,3 +1190,58 @@ class TestFeishuWebhookEventQueue:
         assert processed == ["om_one", "om_two"]
         assert received == ["om_one", "om_two"]
         assert channel._ws_consumer_task is None
+
+    async def test_receive_drains_queued_messages_after_consumer_and_stop_flushes(self):
+        channel = FeishuChannel(
+            FeishuConfig(app_id="test-app", app_secret="test-secret")
+        )
+        channel._queue = asyncio.Queue(maxsize=1)
+        bus = MessageBus()
+        channel.set_bus(bus)
+        # Long debounce so messages only reach the bus via the shutdown flush.
+        channel.initial_debounce = 30.0
+        channel.max_debounce = 30.0
+        processed: list[str] = []
+
+        async def on_message(event: dict) -> None:
+            mid = event["message"]["message_id"]
+            processed.append(mid)
+            await channel._queue.put(
+                InboundMessage(
+                    channel="feishu",
+                    sender_id=f"ou_{mid}",
+                    chat_id="oc_chat",
+                    content=mid,
+                    timestamp=datetime.now(),
+                    message_id=mid,
+                    metadata={},
+                )
+            )
+
+        with (
+            patch.object(channel, "_start_webhook_server", new=AsyncMock()),
+            patch.object(channel, "_refresh_token", new=AsyncMock()),
+            patch.object(channel, "_ensure_bot_open_id", new=AsyncMock()),
+            patch.object(channel, "_stop_webhook_server", new=AsyncMock()),
+        ):
+            await channel._start_webhook_mode()
+            channel._on_message = on_message  # type: ignore[method-assign]
+            for mid in ("om_one", "om_two"):
+                resp = await channel._handle_event(
+                    _FakeFeishuRequest(_v2_envelope(mid))
+                )
+                assert resp.status == 200
+            channel._running = False
+            stop = asyncio.create_task(channel.stop())
+            received: list[str] = []
+            async with asyncio.timeout(2.0):
+                async for msg in channel.receive():
+                    received.append(msg.content)
+                    await channel.queue_message(msg)
+                await stop
+        assert processed == ["om_one", "om_two"]
+        assert received == ["om_one", "om_two"]
+        delivered = []
+        while not bus.inbound.empty():
+            delivered.append(bus.inbound.get_nowait().content)
+        assert sorted(delivered) == ["om_one", "om_two"]

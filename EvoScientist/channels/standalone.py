@@ -196,16 +196,21 @@ async def _async_main(
     workers: list[asyncio.Task] = [asyncio.create_task(coro) for coro in tasks]
 
     async def _graceful_shutdown() -> None:
-        """Graceful shutdown: drain consumer, flush outbound, stop channel."""
+        """Graceful shutdown: drain channel, stop consumer, flush outbound."""
         logger.info("Graceful shutdown initiated...")
-        turn_cancel.set()
         try:
+            # Stop the channel first so accepted inbound events drain into the
+            # bus while the consumer is still running. Stopping the consumer
+            # first can fill a bounded inbound bus and stall channel shutdown.
+            channel._running = False
+            await channel.stop()
             if consumer is not None:
                 from ..backends import cancel_active_shell_processes
 
+                turn_cancel.set()
                 cancel_active_shell_processes(turn_cancel)
                 await consumer.stop()
-            # Drain outbound queue before stopping the channel
+            # Drain outbound queue before stopping the runner
             drained = 0
             while True:
                 try:
@@ -220,8 +225,6 @@ async def _async_main(
                     pass
             if drained:
                 logger.info(f"Outbound drain: {drained} sent")
-            channel._running = False
-            await channel.stop()
             await manager.stop_health()
         except Exception:
             # A failing stop step must never skip worker cancellation — that

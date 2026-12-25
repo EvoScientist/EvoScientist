@@ -281,6 +281,10 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         # channel is ready to accept events and again once stop() begins.
         self._ws_event_queue: queue.Queue | None = None
         self._ws_consumer_task: asyncio.Task | None = None
+        # Set while receive() is active, so stop() can wait for it to finish
+        # draining accepted events before the final debounce flush.
+        self._receive_exited = asyncio.Event()
+        self._receive_exited.set()
 
     # ── WebhookMixin overrides ────────────────────────────────────
 
@@ -358,21 +362,34 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         # reference, and receive() keeps reading them until it finishes.
         self._ws_event_queue = None
         await super().stop()
+        # Messages received after Channel.stop()'s debounce flush can still be
+        # buffered while receive() drains the inbound queue. Wait for that
+        # reader to finish, then publish its final buffer.
+        try:
+            await asyncio.wait_for(self._receive_exited.wait(), timeout=5.0)
+        except TimeoutError:
+            logger.warning("Feishu receive() did not finish during shutdown")
+        await self._flush_debounce_buffers()
 
     async def receive(self) -> AsyncIterator[InboundMessage]:
         """Yield inbound messages while running or while accepted events drain.
 
         Channel.stop() clears _running before the consumer has handled the
         events it accepted. Those messages still reach the inbound queue, so
-        keep reading it until the consumer is done; otherwise the queue fills
-        and the consumer waits for a reader that has stopped.
+        keep reading until the consumer is done and the queue is empty;
+        otherwise the queue fills and the consumer waits for a reader that
+        has stopped.
         """
-        while self._running or self._ws_consumer_active():
-            try:
-                msg = await asyncio.wait_for(self._queue.get(), timeout=0.1)
-                yield msg
-            except TimeoutError:
-                continue
+        self._receive_exited.clear()
+        try:
+            while self._running or self._ws_consumer_active() or not self._queue.empty():
+                try:
+                    msg = await asyncio.wait_for(self._queue.get(), timeout=0.1)
+                    yield msg
+                except TimeoutError:
+                    continue
+        finally:
+            self._receive_exited.set()
 
     def _ws_consumer_active(self) -> bool:
         task = self._ws_consumer_task

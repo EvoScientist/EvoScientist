@@ -478,8 +478,15 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         self._running = False
         self._stop_unfinished = True
 
-        # Cancel pending debounce timers, then flush buffered messages so they
-        # are not lost when stopping within the debounce window.
+        await self._typing_manager.stop_all()
+        await self._cleanup()
+        # Flush after cleanup so messages received while accepted work
+        # drained (e.g. from a transport reader) are not left buffered.
+        await self._flush_debounce_buffers()
+        self._stop_unfinished = False
+
+    async def _flush_debounce_buffers(self) -> None:
+        """Cancel pending debounce timers and flush all buffered messages."""
         pending_tasks = list(self._debounce_tasks.values())
         for task in pending_tasks:
             task.cancel()
@@ -499,10 +506,6 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
                 _logger.error(
                     f"{self.name} failed to flush buffered messages for {key}: {e}"
                 )
-
-        await self._typing_manager.stop_all()
-        await self._cleanup()
-        self._stop_unfinished = False
 
     async def _cleanup(self) -> None:
         """Channel-specific teardown. Override in subclasses."""
