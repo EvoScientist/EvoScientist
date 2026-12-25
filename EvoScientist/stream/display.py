@@ -11,9 +11,10 @@ import inspect
 import logging
 import os
 import re
+import sys
 import threading
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar
@@ -425,14 +426,64 @@ def _unregister_stream_cancel_handle(
             _stream_cancel_handles.pop(scope_key, None)
 
 
+@asynccontextmanager
+async def _input_prompt_aside() -> AsyncIterator[None]:
+    """``in_terminal()`` that a stop can't leave half entered.
+
+    Cancelled while it waits for its turn, ``in_terminal()`` never gives the
+    terminal back, and the input prompt hangs when the user submits it. So
+    entering always finishes, and leaving always follows.
+
+    ``patch_stdout`` holds output back for a moment after each write. What the
+    turn printed for the question, such as the command to approve, has to get
+    its turn first, or it stays hidden until the question is answered.
+    """
+    from prompt_toolkit.application import (  # type: ignore[import-untyped]
+        in_terminal,
+    )
+
+    await asyncio.sleep(2 * getattr(sys.stdout, "sleep_between_writes", 0))
+    terminal = in_terminal()
+    entering = asyncio.ensure_future(terminal.__aenter__())
+    try:
+        await asyncio.shield(entering)
+        yield
+    finally:
+        await entering
+        await terminal.__aexit__(None, None, None)
+
+
 def _run_owned_questionary_prompt(
     question: Any,
     *,
     runtime: AsyncRuntime,
     cancel_scope: str | None,
 ) -> Any:
-    """Run a terminal prompt as owned async work so stop can cancel it."""
+    """Run a terminal prompt as owned async work so stop can cancel it.
+
+    A turn that a background task starts can ask while the input prompt is
+    open. The input prompt then steps aside until the question is answered:
+    two prompts reading the terminal would each get some of the keys.
+    """
+    from prompt_toolkit.application import (  # type: ignore[import-untyped]
+        get_app_or_none,
+    )
+
+    input_prompt = get_app_or_none()
+    input_loop = input_prompt.loop if input_prompt is not None else None
     prompt_handle: RuntimeHandle[Any] | None = None
+
+    async def _ask_over_input_prompt() -> Any:
+        async with _input_prompt_aside():
+            return await question.ask_async()
+
+    async def _ask() -> Any:
+        if input_loop is None:
+            return await question.ask_async()
+        # The input prompt can only step aside on its own loop.
+        return await asyncio.wrap_future(
+            asyncio.run_coroutine_threadsafe(_ask_over_input_prompt(), input_loop)
+        )
 
     def _register(handle: RuntimeHandle[Any]) -> None:
         nonlocal prompt_handle
@@ -440,7 +491,7 @@ def _run_owned_questionary_prompt(
         _register_stream_cancel_handle(cancel_scope, handle)
 
     try:
-        return runtime.run_sync(question.ask_async, on_submitted=_register)
+        return runtime.run_sync(_ask, on_submitted=_register)
     except concurrent.futures.CancelledError as exc:
         if is_stream_cancel_requested(cancel_scope):
             raise _StreamPromptCancelled from exc
