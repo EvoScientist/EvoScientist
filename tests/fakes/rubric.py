@@ -50,12 +50,11 @@ class MainModel(GenericFakeChatModel):
 class ScriptedGrader(BaseChatModel):
     """Answers each grading pass with the next scripted verdict (or raises it).
 
-    ``preamble`` messages are replayed before the first verdict, so a script
-    can call a tool (``read_file``, ``ls``) and read its result before grading.
+    A message among the verdicts is sent as it is, so a script can call a tool
+    (``read_file``, ``ls``) and read its result before grading.
     """
 
     verdicts: list
-    preamble: list = Field(default_factory=list)
     calls: int = 0
     last_payload: str = ""
     seen: list = Field(default_factory=list)
@@ -69,10 +68,6 @@ class ScriptedGrader(BaseChatModel):
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
         self.seen.append(list(messages))
-        if self.preamble:
-            return ChatResult(
-                generations=[ChatGeneration(message=self.preamble.pop(0))]
-            )
         item = self.verdicts[min(self.calls, len(self.verdicts) - 1)]
         self.calls += 1
         self.last_payload = next(
@@ -80,6 +75,8 @@ class ScriptedGrader(BaseChatModel):
         )
         if isinstance(item, Exception):
             raise item
+        if isinstance(item, AIMessage):
+            return ChatResult(generations=[ChatGeneration(message=item)])
         msg = AIMessage(
             content="",
             tool_calls=[
