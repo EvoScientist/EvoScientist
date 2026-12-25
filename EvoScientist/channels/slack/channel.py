@@ -11,6 +11,9 @@ from ..config import BaseChannelConfig
 
 logger = logging.getLogger(__name__)
 
+# Seconds the typing hint may hold up the chat's next turn or a stop.
+_HINT_TIMEOUT = 3
+
 
 @dataclass
 class SlackConfig(BaseChannelConfig):
@@ -39,7 +42,7 @@ class SlackChannel(Channel):
         super().__init__(config)
         self._socket_client = None
         self._web_client = None
-        self._typing_message_ts: dict[str, str] = {}
+        self._typing_posts: dict[str, asyncio.Task] = {}
 
     async def start(self) -> None:
         if not self.config.bot_token:
@@ -136,39 +139,24 @@ class SlackChannel(Channel):
 
     # ── Typing indicator (override base) ────────────────────────────
 
-    async def _send_typing_action(self, chat_id: str) -> None:
-        """Send typing indicator via Slack.
-
-        Slack's Web API and Socket Mode do not expose a dedicated
-        typing-indicator endpoint for bot tokens. We approximate
-        the experience by posting a short-lived status message that
-        is deleted once the real reply is sent (handled by
-        ``stop_typing``).  When the status post fails we silently
-        fall back to no indicator.
-        """
-        if not self._web_client:
-            return
-        try:
-            resp = await self._web_client.chat_postMessage(
-                channel=chat_id,
-                text="\u2026",  # "…" ellipsis as minimal typing hint
+    async def start_typing(self, chat_id: str) -> None:
+        """Post one "…" as the typing hint: a post does not expire the way a
+        typing action does, so there is no loop."""
+        if self._web_client and chat_id not in self._typing_posts:
+            self._typing_posts[chat_id] = asyncio.create_task(
+                self._web_client.chat_postMessage(channel=chat_id, text="\u2026")
             )
-            ts = resp.get("ts")
-            if ts:
-                self._typing_message_ts[chat_id] = ts
-        except Exception:
-            pass
 
     async def stop_typing(self, chat_id: str) -> None:
-        """Cancel typing loop and clean up the status message."""
-        # Delete the ephemeral "…" message if we posted one
-        ts = self._typing_message_ts.pop(chat_id, None)
-        if ts and self._web_client:
+        """Delete the "…", also when its post is still on the way."""
+        post = self._typing_posts.pop(chat_id, None)
+        if post:
             try:
-                await self._web_client.chat_delete(channel=chat_id, ts=ts)
-            except Exception:
-                pass
-        await super().stop_typing(chat_id)
+                async with asyncio.timeout(_HINT_TIMEOUT):
+                    ts = (await post)["ts"]
+                    await self._web_client.chat_delete(channel=chat_id, ts=ts)
+            except Exception as e:
+                logger.debug(f"Slack typing hint failed: {type(e).__name__}: {e}")
 
     # ── Send (template method overrides) ──────────────────────────
 
