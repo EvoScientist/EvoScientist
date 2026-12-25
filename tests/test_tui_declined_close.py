@@ -14,6 +14,7 @@ import pytest
 pytest.importorskip("textual")
 
 from langchain_core.messages import AIMessage
+from textual.events import Paste
 
 import EvoScientist.cli.tui_interactive as tui_mod
 from EvoScientist.backends import (
@@ -23,6 +24,8 @@ from EvoScientist.backends import (
 )
 from EvoScientist.channels.hitl_budget import HITL_BUDGET_STOP_NOTICE
 from EvoScientist.channels.interaction import ApprovalOutcome
+from EvoScientist.cli.widgets.approval_widget import ApprovalWidget
+from EvoScientist.cli.widgets.ask_user_widget import AskUserWidget
 from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
 from EvoScientist.cli.widgets.usage_widget import UsageWidget
 from EvoScientist.gateway import RuntimeGateways
@@ -996,7 +999,7 @@ async def test_two_ctrl_c_at_once_on_the_widget_leave_no_widget_behind(
     )
     assert _closed(agent) == [REJECTED]
     assert turn.cancel_requests == 0
-    assert turn.approvals_left == 0
+    assert turn.dialogs_left == 0
     assert turn.input_off is False
 
 
@@ -1027,37 +1030,76 @@ async def test_approve_all_then_ctrl_c_at_once_grants_nothing(monkeypatch, works
     assert turn.session_grant is False
 
 
-async def test_ctrl_c_while_the_approval_widget_mounts_leaves_no_widget_behind(
-    monkeypatch, workspace
+# The pause, the call it is parked at, and how a Ctrl+C closes it.
+_APPROVAL = (approval_interrupt(1), {}, REJECTED)
+_QUESTION = (
+    ASK,
+    {"name": "ask_user", "next": ("tools",)},
+    ("did not finish", "stopped", False),
+)
+
+
+@pytest.mark.parametrize(
+    ("widget", "pause", "call", "expected"),
+    [(ApprovalWidget, *_APPROVAL), (AskUserWidget, *_QUESTION)],
+    ids=["approval", "question"],
+)
+async def test_ctrl_c_while_a_dialog_mounts_leaves_no_widget_behind(
+    monkeypatch, workspace, widget, pause, call, expected
 ):
     """The key lands before the wait for an answer has started, so it cancels
     the turn. The widget that was being mounted must not stay on screen."""
-    from EvoScientist.cli.widgets.approval_widget import ApprovalWidget
-
     no_config_rule(monkeypatch)
-    agent = parked_agent()
+    agent = parked_agent(**call)
     pressed: list[int] = []
-    on_mount = ApprovalWidget.on_mount
+    on_mount = widget.on_mount
 
     def _pressed_at_mount(self):
-        on_mount(self)
         pressed.append(1)
         self.app.action_request_quit()
+        return on_mount(self)
 
-    monkeypatch.setattr(ApprovalWidget, "on_mount", _pressed_at_mount)
+    monkeypatch.setattr(widget, "on_mount", _pressed_at_mount)
     turn = await ctrl_c_turn(
         monkeypatch,
         workspace,
-        [[approval_interrupt(1), DONE], FINISHED],
+        [[pause, DONE], FINISHED],
         agent,
         hold=None,
         when=lambda _app: bool(pressed),
         press=False,
     )
     assert turn.cancel_requests == 1
-    assert _closed(agent) == [REJECTED]
-    assert turn.approvals_left == 0
+    assert _closed(agent) == [expected]
+    assert turn.dialogs_left == 0
     assert turn.input_off is False
+
+
+@pytest.mark.parametrize(
+    ("pause", "call", "expected"), [_APPROVAL, _QUESTION], ids=["approval", "question"]
+)
+async def test_ctrl_c_while_a_dialog_waits_for_the_typing_to_stop(
+    monkeypatch, workspace, pause, call, expected
+):
+    no_config_rule(monkeypatch)
+    agent = parked_agent(**call)
+
+    def _paste(app):
+        monkeypatch.setattr(tui_mod, "_TYPING_PAUSE", 60)
+        app.post_message(Paste("next"))
+
+    turn = await ctrl_c_turn(
+        monkeypatch,
+        workspace,
+        [[pause, DONE], FINISHED],
+        agent,
+        hold=None,
+        when=lambda app: app.query_one("#input-row").border_title,
+        prepare=_paste,
+    )
+    assert len(turn.gateway.requests) == 1
+    assert _closed(agent) == [expected]
+    assert not turn.input_title
 
 
 async def test_a_second_ctrl_c_while_the_stream_shuts_down_still_closes(
@@ -1218,14 +1260,7 @@ async def test_ctrl_c_while_the_answer_is_finalized_still_closes(
 
 @pytest.mark.parametrize(
     ("pause", "parked", "closed"),
-    [
-        (approval_interrupt(1), {}, REJECTED),
-        (
-            ASK,
-            {"name": "ask_user", "next": ("tools",)},
-            ("did not finish", "stopped", False),
-        ),
-    ],
+    [_APPROVAL, _QUESTION],
     ids=["approval", "question"],
 )
 async def test_ctrl_c_while_the_answer_is_finalized_closes_the_pause(

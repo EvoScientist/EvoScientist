@@ -12,6 +12,7 @@ import queue
 import random
 import sys
 import threading
+import time
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -114,6 +115,10 @@ _channel_logger = logging.getLogger(__name__)
 # How long an approval widget waits for the user before the approval counts
 # as unanswered.
 _APPROVAL_WIDGET_TIMEOUT = 300.0
+
+# A dialog takes the keyboard, so it opens only after no key was pressed for
+# this long (seconds).
+_TYPING_PAUSE = 2.0
 
 
 def _shorten_path(path: str) -> str:
@@ -598,7 +603,7 @@ def run_textual_interactive(
         from textual.binding import Binding
         from textual.containers import Container, Horizontal, VerticalScroll
         from textual.css.query import NoMatches
-        from textual.events import MouseUp
+        from textual.events import Event, Key, MouseUp, Paste
         from textual.widget import Widget
         from textual.widgets import Static
 
@@ -657,6 +662,7 @@ def run_textual_interactive(
             min-height: 3;
             max-height: 10;
             border: solid #0284c7;
+            border-title-color: $warning;
             background: #1e1f26;
             padding: 0 1;
         }
@@ -765,6 +771,7 @@ def run_textual_interactive(
             self._approval_future: asyncio.Future | None = None
             self._approval_timed_out = False
             self._ask_user_future: asyncio.Future | None = None
+            self._last_typed = float("-inf")
             self._picker_future: asyncio.Future | None = None
             self._browser_future: asyncio.Future | None = None
             self._mcp_browser_future: asyncio.Future | None = None
@@ -1637,6 +1644,30 @@ def run_textual_interactive(
                     except Exception:
                         pass
 
+        async def on_event(self, event: Event) -> None:
+            # Every key counts, also one that only moves through the completions,
+            # but not one that answers a dialog.
+            if (
+                isinstance(event, (Key, Paste))
+                and self._approval_future is None
+                and self._ask_user_future is None
+            ):
+                self._last_typed = time.monotonic()
+            await super().on_event(event)
+
+        async def _wait_for_typing_pause(self, dialog: str) -> None:
+            """Hold *dialog* back while the user types: a key meant for the
+            input would answer it."""
+            row = self.query_one("#input-row")
+            row.border_title = f"{dialog} is waiting. It opens when you stop typing."
+            try:
+                while time.monotonic() - self._last_typed < _TYPING_PAUSE:
+                    await asyncio.sleep(0.1)
+            finally:
+                row.border_title = None
+            # The list would take the arrow keys, Tab and Escape from the dialog.
+            self._hide_completions()
+
         async def _wait_for_approval(self, approval_widget) -> Any:
             """Wait for user to interact with an ApprovalWidget.
 
@@ -1647,6 +1678,9 @@ def run_textual_interactive(
             """
             self._approval_future = asyncio.get_running_loop().create_future()
             self._approval_timed_out = False
+            # The widget has the keyboard, so it must be on screen.
+            chat = self.query_one("#chat", VerticalScroll)
+            self.call_after_refresh(chat.scroll_end, animate=False)
             try:
                 return await asyncio.wait_for(
                     self._approval_future, timeout=_APPROVAL_WIDGET_TIMEOUT
@@ -2866,27 +2900,32 @@ def run_textual_interactive(
                                     # Interactive TUI: display widget, collect via arrow keys
                                     from .widgets.ask_user_widget import AskUserWidget
 
+                                    await self._wait_for_typing_pause("A question")
                                     _prompt = self.query_one("#prompt", ChatTextArea)
                                     _prompt.disabled = True
-                                    await _remove_w(drafting_w)
-                                    drafting_w = None
-                                    if not loading_removed:
-                                        await loading.cleanup()
-                                        loading_removed = True
                                     ask_w = AskUserWidget(questions)
-                                    await container.mount(ask_w)
-                                    self.call_after_refresh(ask_w.focus_active)
-                                    # The question can be a turn's first
-                                    # content, when nothing follows the chat yet.
-                                    self.call_after_refresh(
-                                        container.scroll_end, animate=False
-                                    )
-                                    result = await self._wait_for_ask_user(ask_w)
                                     try:
+                                        await _remove_w(drafting_w)
+                                        drafting_w = None
+                                        if not loading_removed:
+                                            await loading.cleanup()
+                                            loading_removed = True
+                                        await container.mount(ask_w)
+                                        self.call_after_refresh(ask_w.focus_active)
+                                        # The question can be a turn's first
+                                        # content, when nothing follows the chat yet.
+                                        self.call_after_refresh(
+                                            container.scroll_end, animate=False
+                                        )
+                                        result = await self._wait_for_ask_user(ask_w)
                                         await ask_w.remove()
-                                    except Exception:
-                                        pass
-                                    _prompt.disabled = False
+                                    finally:
+                                        # Also when Ctrl+C cuts the mount or the
+                                        # removal: no widget is left, the input is back.
+                                        if ask_w.is_attached:
+                                            ask_w.remove()
+                                        _prompt.disabled = False
+                                        _prompt.focus()
                                 if is_stream_cancel_requested(cancel_scope):
                                     response = await _mark_cancelled_response()
                                     break
@@ -3049,6 +3088,7 @@ def run_textual_interactive(
                             # Interactive TUI: mount approval widget
                             # Disable main prompt so it can't steal focus
                             _human_rounds += 1  # a human answers the widget
+                            await self._wait_for_typing_pause("An approval")
                             _prompt = self.query_one("#prompt", ChatTextArea)
                             _prompt.disabled = True
                             from .widgets.approval_widget import ApprovalWidget
@@ -3079,6 +3119,7 @@ def run_textual_interactive(
                                 if approval_w.is_attached:
                                     approval_w.remove()
                                 _prompt.disabled = False
+                                _prompt.focus()
                             if _approved:
                                 # A stop that came with the choice refuses
                                 # the approval, so it grants nothing either.
@@ -3335,6 +3376,8 @@ def run_textual_interactive(
                         # if the user hasn't scrolled away.
                         if self._chat_following:
                             self._anchor_chat(container)
+                            # A dialog that just closed still counted as content.
+                            self.call_after_refresh(_normalize_chat_scroll, container)
                         self._new_content_below = False
                         _cleaned_up = True
                     finally:
@@ -4121,6 +4164,8 @@ def run_textual_interactive(
             if not (comp_widget.display and self._comp_items):
                 # Try to trigger completions from current input
                 prompt = self.query_one("#prompt", ChatTextArea)
+                if prompt.disabled:
+                    return
                 prompt.focus()
                 text = prompt.value
                 if text.startswith("/"):
