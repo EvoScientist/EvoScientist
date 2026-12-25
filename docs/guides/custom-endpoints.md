@@ -33,11 +33,11 @@ EvoSci config set model YOUR_MODEL_ID
 
 Most servers list their model IDs at `{base URL}/models` (`{base URL}/v1/models` for `custom-anthropic`). If your server needs no key, use `not-needed` as the key. `EvoSci onboard` and the Settings page of the WebUI and desktop app ask for the same values.
 
-The background server keeps the settings it started with, so run `EvoSci server stop` next; your next session starts it again. If the desktop app runs it, use **Restart now** on the app's Settings page instead. Then send a test message: `EvoSci -p "Say hello"`.
+The background server keeps the settings it started with, so run `EvoSci server stop` next; your next session starts it again. If `EvoSci deploy` runs it, restart that command; if the desktop app does, use **Restart now** on the app's Settings page. Then send a test message: `EvoSci -p "Say hello"`.
 
 An auxiliary model and fallbacks you set earlier stay as they are, so check `auxiliary_model`, `auxiliary_provider`, and `model_fallbacks` too.
 
-> **Precedence gotcha:** Exported environment variables (`CUSTOM_OPENAI_BASE_URL`, `CUSTOM_OPENAI_API_KEY`, `CUSTOM_ANTHROPIC_BASE_URL`, `CUSTOM_ANTHROPIC_API_KEY`) always beat `config.yaml`. An old one in your shell profile silently overrides `EvoSci config set`.
+> **Precedence gotcha:** Exported environment variables always beat `config.yaml`, so an old one in your shell profile silently overrides `EvoSci config set`. Examples: `CUSTOM_OPENAI_BASE_URL`, `CUSTOM_OPENAI_API_KEY`, `CUSTOM_ANTHROPIC_BASE_URL`, `CUSTOM_ANTHROPIC_API_KEY`, `EVOSCIENTIST_USE_RESPONSES_API`, `EVOSCIENTIST_REASONING_EFFORT`.
 
 ## What Your Server Needs
 
