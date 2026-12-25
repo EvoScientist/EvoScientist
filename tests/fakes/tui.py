@@ -249,6 +249,7 @@ async def ctrl_c_turn(
                 for widget in app.query(ToolCallWidget)
             }
             input_off = app.query_one("#prompt").disabled
+            input_title = app.query_one("#input-row").border_title
             approvals_left = len(list(app.query(ApprovalWidget)))
             session_grant = app._hitl_auto_approve
     finally:
@@ -259,6 +260,7 @@ async def ctrl_c_turn(
         cancelled=task.cancelled(),
         cancel_requests=task.cancelling(),
         input_off=input_off,
+        input_title=input_title,
         approvals_left=approvals_left,
         session_grant=session_grant,
     )

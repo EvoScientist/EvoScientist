@@ -14,6 +14,7 @@ import pytest
 pytest.importorskip("textual")
 
 from langchain_core.messages import AIMessage
+from textual.events import Paste
 
 import EvoScientist.cli.tui_interactive as tui_mod
 from EvoScientist.backends import (
@@ -1058,6 +1059,42 @@ async def test_ctrl_c_while_the_approval_widget_mounts_leaves_no_widget_behind(
     assert _closed(agent) == [REJECTED]
     assert turn.approvals_left == 0
     assert turn.input_off is False
+
+
+@pytest.mark.parametrize(
+    ("pause", "call", "expected"),
+    [
+        (approval_interrupt(1), {}, REJECTED),
+        (
+            ASK,
+            {"name": "ask_user", "next": ("tools",)},
+            ("did not finish", "stopped", False),
+        ),
+    ],
+    ids=["approval", "question"],
+)
+async def test_ctrl_c_while_a_dialog_waits_for_the_typing_to_stop(
+    monkeypatch, workspace, pause, call, expected
+):
+    no_config_rule(monkeypatch)
+    agent = parked_agent(**call)
+
+    def _paste(app):
+        monkeypatch.setattr(tui_mod, "_TYPING_PAUSE", 60)
+        app.post_message(Paste("next"))
+
+    turn = await ctrl_c_turn(
+        monkeypatch,
+        workspace,
+        [[pause, DONE], FINISHED],
+        agent,
+        hold=None,
+        when=lambda app: app.query_one("#input-row").border_title,
+        prepare=_paste,
+    )
+    assert len(turn.gateway.requests) == 1
+    assert _closed(agent) == [expected]
+    assert not turn.input_title
 
 
 async def test_a_second_ctrl_c_while_the_stream_shuts_down_still_closes(
