@@ -14,7 +14,6 @@ from importlib.metadata import version as _pkg_version
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
-import click
 import typer
 from rich.markup import escape
 from rich.table import Table
@@ -100,11 +99,11 @@ def _close_cli_async_runtime(runtime: AsyncRuntime) -> None:
     try:
         runtime.close()
     except TimeoutError as exc:
-        click.echo(
+        typer.echo(
             f"Error: Async runtime shutdown did not complete: {exc}",
             err=True,
         )
-        raise click.exceptions.Exit(1) from None
+        raise typer.Exit(1) from None
 
 
 def _get_cli_async_runtime(ctx: typer.Context) -> AsyncRuntime:
