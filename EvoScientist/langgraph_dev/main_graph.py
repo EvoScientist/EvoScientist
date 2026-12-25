@@ -15,8 +15,9 @@ into a full ~1.4 MB blob, which the WebUI then downloads. The subclass
 closes the gap without touching the middleware's write path, preserving
 cross-turn REPL persistence as ``langchain-ai/deepagents#3064`` shipped it.
 Its ``astream`` also repairs a thread an earlier run left mid-step before a
-run applies new input (``_repair_before_run``), and for a queued close
-(``CLOSE_PAUSE_KEY``) closes the thread's pause instead of running the agent.
+run applies new input (``_repair_before_run``), for a queued close
+(``CLOSE_PAUSE_KEY``) closes the thread's pause instead of running the agent,
+and keeps sub-graph checkpoints out of the ``debug`` stream.
 """
 
 import logging
@@ -351,8 +352,8 @@ class _EvoFilteredGraph(CompiledStateGraph):
     before yielding to endpoint handlers.
 
     **Known gap — streaming paths.** The filtering covers only ``get_state``
-    / ``get_state_history``; the ``astream`` override repairs, it does not
-    filter. On this compiled graph,
+    / ``get_state_history``; the ``astream`` override leaves the fields in.
+    On this compiled graph,
     ``self.output_channels`` correctly excludes ``_quickjs_snapshot_payload``
     (respects ``OmitFromSchema(output=True)``), but
     ``self.stream_channels_asis`` includes it alongside other private
@@ -396,6 +397,11 @@ class _EvoFilteredGraph(CompiledStateGraph):
             )
         async with aclosing(super().astream(input, config, **kw)) as stream:
             async for chunk in stream:
+                # langgraph-api < 0.19 reads a chat's status from the last checkpoint,
+                # even a finished sub-agent's, so a waiting chat would read idle.
+                match chunk:
+                    case ((_, *_), "debug", {"type": "checkpoint"}):
+                        continue
                 yield chunk
 
 
