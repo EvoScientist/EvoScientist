@@ -625,18 +625,21 @@ class TestFeishuWebSocketMode:
                 "EvoScientist.channels.feishu.channel.threading.Thread"
             ) as mock_thread,
         ):
-            await channel._start_websocket_mode()
+            try:
+                await channel.start()
 
-        fake_lark.ws.Client.assert_called_once()
-        assert fake_lark.ws.Client.call_args.args == ("test-id", "test-secret")
-        assert (
-            fake_lark.ws.Client.call_args.kwargs["domain"]
-            == "https://open.larksuite.com"
-        )
-        mock_thread.return_value.start.assert_called_once()
-        channel._running = False
-        if channel._ws_consumer_task is not None:
-            channel._ws_consumer_task.cancel()
+                fake_lark.ws.Client.assert_called_once()
+                assert fake_lark.ws.Client.call_args.args == (
+                    "test-id",
+                    "test-secret",
+                )
+                assert (
+                    fake_lark.ws.Client.call_args.kwargs["domain"]
+                    == "https://open.larksuite.com"
+                )
+                mock_thread.return_value.start.assert_called_once()
+            finally:
+                await channel.stop()
 
     async def test_invalid_subscription_mode_raises(self):
         config = FeishuConfig(
