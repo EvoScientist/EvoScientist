@@ -3028,25 +3028,16 @@ def _named_link(resolve: Callable[[str], Path], file_path: str) -> Path | None:
     path = Path(file_path)
     try:
         link = resolve(path.parent.as_posix()) / path.name
-        return link if link.is_symlink() else None
+        # Reads Windows junctions too; Path.is_junction needs Python 3.12.
+        os.readlink(link)
     except (OSError, RuntimeError, ValueError):
         # Resolving the path itself reports what is wrong with it.
         return None
+    return link
 
 
 class WritableFilesystemBackend(_EncodableTextMixin, FilesystemBackend):
     """``FilesystemBackend`` for agent-writable folders."""
-
-    def delete(self, file_path: str) -> DeleteResult:
-        """Delete a file or folder, but of a link only the link itself."""
-        link = _named_link(self._resolve_path, file_path)
-        if link is None:
-            return super().delete(file_path)
-        try:
-            link.unlink()
-        except OSError as e:
-            return DeleteResult(error=f"Error deleting '{file_path}': {e}")
-        return DeleteResult(path=file_path)
 
 
 class ReadOnlyFilesystemBackend(FilesystemBackend):
@@ -3721,7 +3712,7 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
                 return key
             key = key[len(ws_prefix) - 1 :]  # "/<ws>/main.py" → "/main.py"
         elif key == f"/{ws_name}":
-            if (self.cwd / ws_name).exists():
+            if os.path.lexists(self.cwd / ws_name):
                 return key
             key = "/"
 
@@ -3745,7 +3736,8 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
 
         Compared as written, then resolved: the working folder is the resolved
         one, so a junction, a ``subst`` drive or an 8.3 short name of it only
-        matches once resolved.
+        matches once resolved. The last name is then kept as written if it can
+        be, so that ``delete`` still sees a link there.
         """
         path = Path(drive_path)
         try:
@@ -3753,9 +3745,13 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         except ValueError:
             pass
         try:
-            return path.resolve().relative_to(self.cwd)
+            relative = path.resolve().relative_to(self.cwd)
         except (ValueError, OSError, RuntimeError):
             return None
+        try:
+            return (path.parent.resolve() / path.name).relative_to(self.cwd)
+        except (ValueError, OSError, RuntimeError):
+            return relative
 
     # Windows attachment references use a /C:/... file-tool alias so they
     # pass deepagents' validation before reaching this backend.
@@ -3824,8 +3820,12 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         # delete raises it. A link is removed itself, also one that would not
         # resolve because it loops or leaves the workspace.
         try:
-            link = _named_link(super()._resolve_path, self._workspace_key(file_path))
-            resolved = link or self._resolve_path(file_path)
+            key = self._workspace_key(file_path)
+            link = _named_link(super()._resolve_path, key)
+            if link is not None and not self._is_workspace_or_above(link):
+                link.unlink()
+                return DeleteResult(path=file_path)
+            resolved = super()._resolve_path(key)
         except (OSError, RuntimeError) as e:
             return DeleteResult(error=f"Error deleting '{file_path}': {e}")
         if self._is_workspace_or_above(resolved):

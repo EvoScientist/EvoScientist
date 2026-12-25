@@ -373,6 +373,26 @@ def test_windows_junction_to_media_folder_is_read_only(tmp_path):
     assert (media / "paper.txt").read_text(encoding="utf-8") == "hello"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="real Windows junction")
+@pytest.mark.parametrize("through_alias", [False, True])
+def test_deleting_a_windows_junction_keeps_its_target(tmp_path, through_alias):
+    ws = tmp_path / "workspace"
+    (ws / "results").mkdir(parents=True)
+    (ws / "results" / "a.csv").write_text("x", encoding="utf-8")
+    _make_junction(ws / "latest", ws / "results")
+    path = "/latest"
+    if through_alias:
+        # The workspace itself reached through a junction, as a drive path.
+        _make_junction(tmp_path / "alias", ws)
+        path = paths.file_tool_path(tmp_path / "alias" / "latest")
+
+    result = backends.CustomSandboxBackend(str(ws)).delete(path)
+
+    assert result.error is None
+    assert not os.path.lexists(ws / "latest")
+    assert (ws / "results" / "a.csv").exists()
+
+
 @pytest.mark.parametrize("key", ["/D:/", "/d:/"])
 def test_windows_drive_root_alias_is_decoded(monkeypatch, key):
     monkeypatch.setattr(paths, "os", SimpleNamespace(name="nt"))
