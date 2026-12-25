@@ -3028,6 +3028,23 @@ class _EncodableTextMixin:
             return super().edit(file_path, old_string, new_string, replace_all)
 
 
+def _named_link(resolve: Callable[[str], Path], file_path: str) -> Path | None:
+    """The link that the last part of *file_path* names, or None if it is none.
+
+    *resolve* follows that link, so only its folder is resolved. *file_path*
+    must not need any mapping, since its folder alone could map elsewhere.
+    """
+    path = Path(file_path)
+    try:
+        link = resolve(path.parent.as_posix()) / path.name
+        # Reads Windows junctions too; Path.is_junction needs Python 3.12.
+        os.readlink(link)
+    except (OSError, RuntimeError, ValueError):
+        # Resolving the path itself reports what is wrong with it.
+        return None
+    return link
+
+
 class WritableFilesystemBackend(_EncodableTextMixin, FilesystemBackend):
     """``FilesystemBackend`` for agent-writable folders."""
 
@@ -3649,17 +3666,21 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         alias or Git Bash path and let the parent resolve real absolute paths
         as-is.
         """
+        if not self._dangerous:
+            media_path = self._media_path(key)
+            if media_path is not None:
+                return media_path
+        return super()._resolve_path(self._workspace_key(key))
+
+    def _workspace_key(self, key: str) -> str:
+        """*key* mapped as ``_resolve_path`` describes, before links are followed."""
         key = paths.host_file_tool_path(key)
         drive_path = paths.git_bash_drive_path(key)
         if self._dangerous:
-            return super()._resolve_path(drive_path or key)
+            return drive_path or key
 
         if drive_path is not None and self._working_relative(drive_path) is not None:
             key = drive_path
-
-        media_path = self._media_path(key)
-        if media_path is not None:
-            return media_path
 
         cwd_str = self.cwd.as_posix().rstrip("/")
         ws_name = Path(cwd_str).name  # e.g. "workspace", "my-project"
@@ -3675,7 +3696,7 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
                 pass
             else:
                 virtual = relative.as_posix()
-                return super()._resolve_path("/" if virtual == "." else "/" + virtual)
+                return "/" if virtual == "." else "/" + virtual
 
         if _is_windows() and _DRIVE_PATH_RE.match(key):
             relative = self._working_relative(key)
@@ -3689,19 +3710,21 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
                     key,
                 )
             virtual = relative.as_posix()
-            return super()._resolve_path("/" if virtual == "." else "/" + virtual)
+            return "/" if virtual == "." else "/" + virtual
 
         # Auto-strip /<ws_name>/ prefix to prevent nesting, unless the
         # workspace has its own <ws_name>: then the path is that folder, kept
         # out of the system path correction below (a workspace named "tmp").
         ws_prefix = f"/{ws_name}/"
+        if key == ws_prefix:
+            key = f"/{ws_name}"
         if key.startswith(ws_prefix):
             if (self.cwd / ws_name).is_dir():
-                return super()._resolve_path(key)
+                return key
             key = key[len(ws_prefix) - 1 :]  # "/<ws>/main.py" → "/main.py"
         elif key == f"/{ws_name}":
-            if (self.cwd / ws_name).exists():
-                return super()._resolve_path(key)
+            if os.path.lexists(self.cwd / ws_name):
+                return key
             key = "/"
 
         # A host path that names the workspace by its folder name maps into it;
@@ -3717,19 +3740,24 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
             elif key.endswith(f"/{ws_name}"):
                 key = "/"
 
-        return super()._resolve_path(key)
+        return key
 
     def _working_relative(self, drive_path: str) -> Path | None:
         """A Windows *drive_path* relative to the working folder, or None.
 
         Compared as written, then resolved: the working folder is the resolved
         one, so a junction, a ``subst`` drive or an 8.3 short name of it only
-        matches once resolved.
+        matches once resolved. The folder is resolved first, so that ``delete``
+        still sees a link in the last name.
         """
         path = Path(drive_path)
         try:
             return path.relative_to(self.cwd)
         except ValueError:
+            pass
+        try:
+            return (path.parent.resolve() / path.name).relative_to(self.cwd)
+        except (ValueError, OSError, RuntimeError):
             pass
         try:
             return path.resolve().relative_to(self.cwd)
@@ -3800,9 +3828,15 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         # Resolve once and delete exactly that path: resolving again could
         # name the workspace root if a folder named like it went away in
         # between. A ValueError (path traversal) is raised, as the parent's
-        # delete raises it.
+        # delete raises it. A link is removed itself, also one that would not
+        # resolve because it loops or leaves the workspace.
         try:
-            resolved = self._resolve_path(file_path)
+            key = self._workspace_key(file_path)
+            link = _named_link(super()._resolve_path, key)
+            if link is not None and not self._is_workspace_or_above(link):
+                link.unlink()
+                return DeleteResult(path=file_path)
+            resolved = super()._resolve_path(key)
         except (OSError, RuntimeError) as e:
             return DeleteResult(error=f"Error deleting '{file_path}': {e}")
         if self._is_workspace_or_above(resolved):
