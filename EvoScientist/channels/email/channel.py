@@ -81,8 +81,15 @@ class EmailChannel(Channel, PollingMixin):
     )
 
     def __init__(self, config: EmailConfig):
+        if config.allowed_senders:
+            config.allowed_senders = {
+                s.strip().lower() for s in config.allowed_senders if s and s.strip()
+            }
         super().__init__(config)
         self._imap: imaplib.IMAP4_SSL | imaplib.IMAP4 | None = None
+
+    def is_allowed(self, sender: str) -> bool:
+        return super().is_allowed(str(sender).strip().lower())
 
     async def start(self) -> None:
         cfg = self.config
@@ -149,8 +156,26 @@ class EmailChannel(Channel, PollingMixin):
                 st, msg_data = self._imap.fetch(mid, "(RFC822)")
                 if st != "OK":
                     continue
-                msg = email_lib.message_from_bytes(msg_data[0][1])
+                raw_bytes = next(
+                    (
+                        item[1]
+                        for item in (msg_data or ())
+                        if isinstance(item, tuple)
+                        and len(item) >= 2
+                        and isinstance(item[1], (bytes, bytearray))
+                    ),
+                    None,
+                )
+                if raw_bytes is None:
+                    continue
+                msg = email_lib.message_from_bytes(raw_bytes)
+                auto_submitted = (msg.get("Auto-Submitted") or "").strip().lower()
+                if auto_submitted and auto_submitted != "no":
+                    if self.config.mark_seen:
+                        self._imap.store(mid, "+FLAGS", "\\Seen")
+                    continue
                 from_name, from_addr = parseaddr(msg.get("From", ""))
+                from_addr = from_addr.strip().lower()
                 body = self._extract_body(msg)
                 if len(body) > self.config.max_body_chars:
                     body = body[: self.config.max_body_chars] + "\n[...truncated]"
@@ -241,7 +266,10 @@ class EmailChannel(Channel, PollingMixin):
         if not payload:
             return ""
         charset = part.get_content_charset() or "utf-8"
-        return payload.decode(charset, errors="replace")
+        try:
+            return payload.decode(charset, errors="replace")
+        except LookupError:
+            return payload.decode("utf-8", errors="replace")
 
     async def _process_email(self, m: dict) -> None:
         subject = m["subject"]
@@ -355,6 +383,7 @@ class EmailChannel(Channel, PollingMixin):
         )
         msg["From"] = from_addr
         msg["To"] = to
+        msg["Auto-Submitted"] = "auto-replied"
         orig_id = meta.get("original_message_id", "")
         if orig_id:
             msg["In-Reply-To"] = orig_id
@@ -383,6 +412,7 @@ class EmailChannel(Channel, PollingMixin):
         )
         msg["From"] = from_addr
         msg["To"] = to
+        msg["Auto-Submitted"] = "auto-replied"
         orig_id = meta.get("original_message_id", "")
         if orig_id:
             msg["In-Reply-To"] = orig_id
@@ -433,6 +463,7 @@ class EmailChannel(Channel, PollingMixin):
         )
         msg["From"] = from_addr
         msg["To"] = to
+        msg["Auto-Submitted"] = "auto-replied"
         orig_id = meta.get("original_message_id", "")
         if orig_id:
             msg["In-Reply-To"] = orig_id
