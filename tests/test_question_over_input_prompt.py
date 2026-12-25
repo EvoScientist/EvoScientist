@@ -9,8 +9,10 @@ import pytest
 import questionary
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application import create_app_session, in_terminal
+from prompt_toolkit.application.current import get_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.patch_stdout import patch_stdout
 
 from EvoScientist.runtime import AsyncRuntime
 from EvoScientist.stream import display as display_mod
@@ -42,6 +44,15 @@ def terminal():
         yield keys
 
 
+def _input_prompt() -> PromptSession:
+    # With its own output, the prompt works the same whatever TERM is.
+    session = PromptSession(output=get_app_session().output)
+    # Half a second after a key, a prompt collects what is left of an escape
+    # sequence. The Windows pipe input would also give it the question's keys.
+    session.app.ttimeoutlen = 0
+    return session
+
+
 def _ask(runtime: AsyncRuntime):
     """Ask from a worker thread, as a turn of the classic CLI does."""
     question = questionary.select("Approval required", choices=["Approve", "Reject"])
@@ -59,7 +70,7 @@ def _ask(runtime: AsyncRuntime):
 async def test_question_gets_every_key_while_the_input_prompt_is_open(
     runtime, terminal
 ):
-    session = PromptSession()
+    session = _input_prompt()
     typed = asyncio.create_task(session.prompt_async("> "))
     await _until(lambda: session.app.is_running)
     terminal.send_text("dra")
@@ -84,7 +95,7 @@ async def test_question_gets_every_key_while_the_input_prompt_is_open(
 async def test_stop_ends_the_question_and_gives_the_input_prompt_back(
     runtime, terminal
 ):
-    session = PromptSession()
+    session = _input_prompt()
     typed = asyncio.create_task(session.prompt_async("> "))
     await _until(lambda: session.app.is_running)
 
@@ -103,7 +114,7 @@ async def test_stop_ends_the_question_and_gives_the_input_prompt_back(
 async def test_stop_before_the_question_shows_does_not_hang_the_input_prompt(
     runtime, terminal, monkeypatch
 ):
-    session = PromptSession()
+    session = _input_prompt()
     typed = asyncio.create_task(session.prompt_async("> "))
     await _until(lambda: session.app.is_running)
 
@@ -142,6 +153,52 @@ async def test_stop_before_the_question_shows_does_not_hang_the_input_prompt(
     async with asyncio.timeout(10):
         assert await typed == "next"
     assert not question.is_running
+
+
+class _SlowTerminal(DummyOutput):
+    """Keeps what is written, and is slow to say where the cursor is."""
+
+    responds_to_cpr = True
+
+    def __init__(self, keys) -> None:
+        self.keys = keys
+        self.text = ""
+
+    def write(self, data: str) -> None:
+        self.text += data
+
+    def get_rows_below_cursor_position(self) -> int:
+        raise NotImplementedError
+
+    def ask_for_cpr(self) -> None:
+        asyncio.get_running_loop().call_later(0.3, self.keys.send_text, "\x1b[1;1R")
+
+
+async def test_what_was_printed_before_the_question_shows_before_it(runtime):
+    with (
+        create_pipe_input() as keys,
+        create_app_session(input=keys, output=_SlowTerminal(keys)) as app_session,
+        patch_stdout(),
+    ):
+        session = _input_prompt()
+        typed = asyncio.create_task(session.prompt_async("> "))
+        await _until(lambda: session.app.is_running)
+        await session.app.renderer.wait_for_cpr_responses()
+        # What is printed right after this line is held back.
+        print("working")
+        await _until(lambda: "working" in app_session.output.text)
+        print("command to approve")
+
+        question, answer = _ask(runtime)
+        await _until(lambda: question.is_running)
+        assert "command to approve" in app_session.output.text
+
+        keys.send_text(DOWN + ENTER)
+        async with asyncio.timeout(10):
+            assert await answer == "Reject"
+        keys.send_text("next" + ENTER)
+        async with asyncio.timeout(10):
+            assert await typed == "next"
 
 
 async def test_question_without_an_input_prompt(runtime, terminal):

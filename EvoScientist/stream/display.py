@@ -11,6 +11,7 @@ import inspect
 import logging
 import os
 import re
+import sys
 import threading
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from contextlib import asynccontextmanager, contextmanager
@@ -432,11 +433,16 @@ async def _input_prompt_aside() -> AsyncIterator[None]:
     Cancelled while it waits for its turn, ``in_terminal()`` never gives the
     terminal back, and the input prompt hangs when the user submits it. So
     entering always finishes, and leaving always follows.
+
+    ``patch_stdout`` holds output back for a moment after each write. What the
+    turn printed for the question, such as the command to approve, has to get
+    its turn first, or it stays hidden until the question is answered.
     """
     from prompt_toolkit.application import (  # type: ignore[import-untyped]
         in_terminal,
     )
 
+    await asyncio.sleep(2 * getattr(sys.stdout, "sleep_between_writes", 0))
     terminal = in_terminal()
     entering = asyncio.ensure_future(terminal.__aenter__())
     try:
