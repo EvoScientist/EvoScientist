@@ -73,23 +73,23 @@ def _write_redirected_output_as_utf8() -> None:
     ``UnicodeEncodeError``. On Windows both streams are switched even when
     ``isatty()`` is true, since it is true for NUL as well and a console
     gets UTF-8 already (unless ``PYTHONLEGACYWINDOWSSTDIO`` is set);
-    elsewhere a terminal keeps its locale encoding. A ``PYTHONIOENCODING``
-    the user set is kept; Python ignores an empty one, so empty counts as
-    unset. Each stream keeps its error handler, which
-    ``reconfigure(encoding=...)`` would otherwise reset to ``strict``.
+    elsewhere a terminal keeps its locale encoding. The encoding a user set in
+    ``PYTHONIOENCODING`` is kept; Python ignores an empty one, so empty counts
+    as unset. Both streams escape what they cannot encode, such as half an
+    emoji in a tool call, as Python's stderr does.
     """
     import os
     import sys
 
-    if os.environ.get("PYTHONIOENCODING"):
-        return
+    chosen = os.environ.get("PYTHONIOENCODING")
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is None:
             continue
         try:
-            if sys.platform == "win32" or not stream.isatty():
-                reconfigure(encoding="utf-8", errors=stream.errors)
+            redirected = sys.platform == "win32" or not stream.isatty()
+            encoding = "utf-8" if redirected and not chosen else None
+            reconfigure(encoding=encoding, errors="backslashreplace")
         except (OSError, ValueError):
             pass
 

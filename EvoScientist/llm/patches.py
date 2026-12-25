@@ -11,6 +11,8 @@ Patches:
       applied at import)
     - _patch_langgraph_goto_none_crash: handle Command(goto=None)
       defensively in langgraph and langgraph-api (langgraph 1.2.9 workaround)
+    - _patch_langgraph_sanitise_objects: send a langgraph-api event whose
+      message or interrupt holds an unpaired surrogate
     - _patch_deepagents_bound_reasoning_claude_only: after a summary, drop
       kept ``anthropic``-tagged thinking for Claude only (installed by
       ``create_per_run_summarization_middleware``)
@@ -37,6 +39,8 @@ from contextvars import ContextVar
 from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage
+
+from ..message_meta import encodable
 
 
 # ---------------------------------------------------------------------------
@@ -650,9 +654,11 @@ def _patch_anthropic_strip_foreign_reasoning() -> None:
         # Forward extra args: langchain-anthropic 1.7.3 added a required `model=` kwarg.
         @functools.wraps(_orig)
         def _patched(messages: Sequence[BaseMessage], *args: Any, **kwargs: Any) -> Any:
-            return _orig(
+            system, formatted = _orig(
                 _normalize_anthropic_replay_messages(messages), *args, **kwargs
             )
+            # It reads a streamed call's arguments again, from their raw JSON.
+            return system, encodable(formatted)
 
         _mod._format_messages = _patched
         _anthropic_foreign_reasoning_patched = True
@@ -1436,6 +1442,36 @@ def _patch_langgraph_goto_none_crash() -> None:
 
 
 _patch_langgraph_goto_none_crash()
+
+
+# ---------------------------------------------------------------------------
+# Patch: langgraph-api puts ``?`` for an unpaired surrogate (half an emoji) only in
+# plain containers; one in a message or an interrupt ends the run with a TypeError.
+# ---------------------------------------------------------------------------
+def _patch_langgraph_sanitise_objects() -> None:
+    """Make ``_sanitise`` look inside the objects the encoder itself opens."""
+    try:
+        from langgraph_api import serde as _serde
+    except ImportError:
+        return
+
+    _orig = getattr(_serde, "_sanitise", None)
+    if _orig is None or hasattr(_orig, "_evosci_opens_objects"):
+        return
+
+    @functools.wraps(_orig)
+    def _patched(o: Any) -> Any:
+        if dataclasses.is_dataclass(type(o)):
+            o = {f.name: getattr(o, f.name) for f in dataclasses.fields(o)}
+        elif (opened := _serde.default(o)) is not None:
+            o = opened
+        return _orig(o)
+
+    _patched._evosci_opens_objects = True  # type: ignore[attr-defined]
+    _serde._sanitise = _patched
+
+
+_patch_langgraph_sanitise_objects()
 
 
 # ---------------------------------------------------------------------------

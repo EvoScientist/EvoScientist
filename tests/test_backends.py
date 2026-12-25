@@ -2847,15 +2847,15 @@ class TestDeleteBlocked:
         (ws / "myproj").mkdir(parents=True)
         (ws / "README.md").write_text("x")
         backend = CustomSandboxBackend(root_dir=str(ws), virtual_mode=True)
-        resolve = backend._resolve_path
+        map_path = backend._workspace_key
 
-        def resolve_then_remove(key):
-            resolved = resolve(key)
+        def map_then_remove(key):
+            mapped = map_path(key)
             if (ws / "myproj").exists():
                 (ws / "myproj").rmdir()
-            return resolved
+            return mapped
 
-        monkeypatch.setattr(backend, "_resolve_path", resolve_then_remove)
+        monkeypatch.setattr(backend, "_workspace_key", map_then_remove)
         result = backend.delete("/myproj")
         assert "not found" in result.error
         assert (ws / "README.md").exists()
@@ -2889,6 +2889,62 @@ class TestDeleteBlocked:
         result = backend.delete(str(link / "ws"))
         assert "workspace root" in result.error
         assert (real / "ws" / "f.txt").exists()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+    @pytest.mark.parametrize("target", ["results", "../outside"])
+    def test_delete_removes_a_link_and_keeps_its_target(self, tmp_path, target):
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        (ws / target).mkdir()
+        (ws / target / "a.csv").write_text("x")
+        (ws / "latest").symlink_to(target)
+        backend = CustomSandboxBackend(root_dir=str(ws), virtual_mode=True)
+        result = backend.delete("/latest")
+        assert result.error is None
+        assert not (ws / "latest").is_symlink()
+        assert (ws / target / "a.csv").exists()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+    @pytest.mark.parametrize(
+        "path", ["/myproj/latest", "/Users/me/myproj/latest", "{ws}/latest"]
+    )
+    def test_sandbox_backend_removes_a_link_named_through_the_workspace(
+        self, tmp_path, path
+    ):
+        ws = tmp_path / "myproj"
+        (ws / "results").mkdir(parents=True)
+        (ws / "myproj").write_text("a file, so /myproj/latest is still /latest")
+        (ws / "latest").symlink_to("results")
+        backend = CustomSandboxBackend(root_dir=str(ws), virtual_mode=True)
+        result = backend.delete(path.format(ws=ws))
+        assert result.error is None
+        assert not (ws / "latest").is_symlink()
+        assert (ws / "results").exists()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+    @pytest.mark.parametrize("path", ["/myproj", "/myproj/"])
+    def test_sandbox_backend_removes_a_broken_link_named_like_the_workspace(
+        self, tmp_path, path
+    ):
+        ws = tmp_path / "myproj"
+        ws.mkdir()
+        (ws / "myproj").symlink_to("missing")
+        backend = CustomSandboxBackend(root_dir=str(ws), virtual_mode=True)
+        result = backend.delete(path)
+        assert result.error is None
+        assert not (ws / "myproj").is_symlink()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+    def test_sandbox_backend_keeps_a_link_nested_like_a_workspace_path(self, tmp_path):
+        """/Users/me/myproj names the workspace, not the link at that place in it."""
+        ws = tmp_path / "myproj"
+        (ws / "Users" / "me").mkdir(parents=True)
+        nested = ws / "Users" / "me" / "myproj"
+        nested.symlink_to(ws / "Users")
+        backend = CustomSandboxBackend(root_dir=str(ws), virtual_mode=True)
+        result = backend.delete("/Users/me/myproj")
+        assert "workspace root" in result.error
+        assert nested.is_symlink()
 
     def test_sandbox_backend_raises_on_traversal_like_the_parent(self, tmp_path):
         ws = tmp_path / "myproj"
@@ -3242,6 +3298,90 @@ class TestFileToolsMatchCommands:
         assert Path(tmp_workspace, "tmp", "notes.md").read_text() == "tmp"
         assert Path(tmp_workspace, "Users", "n", "notes.md").read_text() == "home"
         assert not Path(tmp_workspace, "notes.md").exists()
+
+
+class TestOwnFoldersInWorkspace:
+    """A workspace that contains EvoScientist's folders, such as the home folder."""
+
+    @pytest.fixture
+    def home(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setattr(paths, "CONFIG_DIR", home / ".config" / "evoscientist")
+        monkeypatch.setattr(paths, "DATA_DIR", home / ".evoscientist")
+        monkeypatch.setattr(paths, "MEMORIES_DIR", home / "moved-memories")
+        return home
+
+    @pytest.mark.parametrize("exists", [True, False])
+    @pytest.mark.parametrize("spell", [str, str.upper])
+    @pytest.mark.parametrize(
+        "path",
+        [
+            ".config/evoscientist/config.yaml",
+            ".config/evoscientist/other.yaml",
+            ".evoscientist/skills/x/SKILL.md",
+            "moved-memories/profile/user.md",
+        ],
+    )
+    def test_file_tools_refuse_to_change_own_folders(self, home, path, exists, spell):
+        target = home / path
+        if exists:
+            target.parent.mkdir(parents=True)
+            target.write_text("old")
+        backend = CustomSandboxBackend(root_dir=str(home))
+
+        assert "EvoSci config set" in backend.write(spell(f"/{path}"), "new").error
+        assert (
+            "EvoSci config set" in backend.edit(spell(f"/{path}"), "old", "new").error
+        )
+        assert target.exists() is exists
+        if exists:
+            assert target.read_text() == "old"
+
+    @pytest.mark.parametrize("name", ["config.yaml", "mcp.yaml"])
+    def test_file_tools_refuse_the_file_a_config_link_names(self, home, name):
+        dotfile = home / "dotfiles" / name
+        dotfile.parent.mkdir()
+        dotfile.write_text("old")
+        paths.CONFIG_DIR.mkdir(parents=True)
+        try:
+            (paths.CONFIG_DIR / name).symlink_to(dotfile)
+        except OSError:
+            pytest.skip("this system does not allow symlinks")
+        backend = CustomSandboxBackend(root_dir=str(home))
+
+        for path in (f"/.config/evoscientist/{name}", f"/dotfiles/{name}"):
+            assert backend.write(path, "new").error
+            assert backend.edit(path, "old", "new").error
+        assert dotfile.read_text() == "old"
+        dotfile.unlink()
+        assert backend.write(f"/dotfiles/{name}", "new").error
+
+    def test_other_files_stay_writable(self, home):
+        backend = CustomSandboxBackend(root_dir=str(home))
+        assert backend.write("/.config/other/config.yaml", "old").error is None
+        assert backend.edit("/.config/other/config.yaml", "old", "new").error is None
+
+    def test_folder_differing_only_in_case_stays_writable(self, home, monkeypatch):
+        monkeypatch.setattr(paths, "DATA_DIR", home / "evoscientist")
+        paths.DATA_DIR.mkdir()
+        try:
+            (home / "EvoScientist").mkdir()
+        except FileExistsError:
+            pytest.skip("this disk ignores case")
+        backend = CustomSandboxBackend(root_dir=str(home / "EvoScientist"))
+        assert backend.write("/notes.md", "hi").error is None
+
+    def test_only_a_workspace_inside_the_data_folder_stays_writable(self, home):
+        inside = CustomSandboxBackend(root_dir=str(paths.DATA_DIR / "projects" / "a"))
+        assert inside.write("/notes.md", "hi").error is None
+        itself = CustomSandboxBackend(root_dir=str(paths.DATA_DIR))
+        assert itself.write("/notes.md", "hi").error
+
+    def test_dangerous_mode_changes_own_folders(self, home):
+        backend = CustomSandboxBackend(root_dir=str(home), dangerous=True)
+        target = paths.CONFIG_DIR / "config.yaml"
+        assert backend.write(paths.file_tool_path(target), "new").error is None
 
 
 class TestResolvePathDangerous:
