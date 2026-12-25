@@ -267,13 +267,11 @@ def _supports_openrouter_anthropic_prompt_cache(
 ) -> bool:
     """Return whether EvoScientist should declare Claude caching for a router.
 
-    OpenRouter and Requesty are OpenAI-compatible routers that forward an
-    Anthropic-style ``cache_control`` declaration through to Claude models
-    addressed as ``anthropic/...``. Opper takes the same top-level declaration,
-    but addresses Claude by bare pool id (``claude-sonnet-4-6``) or by a
-    route-pinned ``provider/claude-...`` id, so it matches on the short name.
-    Implicit caching is handled upstream for most providers, but Claude prompt
-    caching needs the explicit declaration.
+    On OpenRouter and Requesty this covers Claude ids under ``anthropic/`` or
+    ``~anthropic/``. Opper addresses Claude by bare pool id (``claude-sonnet-4-6``)
+    or by a route-pinned ``provider/claude-...`` id, so it matches on the short
+    name. Implicit caching is handled upstream for most providers, but Claude
+    prompt caching needs the explicit declaration.
     """
     if provider == "opper":
         return model_id.rsplit("/", 1)[-1].startswith("claude-")
@@ -309,9 +307,9 @@ def _apply_openrouter_anthropic_prompt_cache(
     """Declare router Claude prompt caching unless explicitly disabled.
 
     OpenRouter, Requesty and Opper handle implicit caching for most providers,
-    but Claude prompt caching needs an Anthropic-style cache-control
-    declaration. Each router honours its own opt-out env flag
-    (``EVOSCIENTIST_OPENROUTER_ANTHROPIC_PROMPT_CACHE`` /
+    but Claude prompt caching needs a declaration: ``requesty.auto_cache`` on
+    Requesty, ``cache_control`` on the other two. Each router honours its own
+    opt-out env flag (``EVOSCIENTIST_OPENROUTER_ANTHROPIC_PROMPT_CACHE`` /
     ``EVOSCIENTIST_REQUESTY_ANTHROPIC_PROMPT_CACHE`` /
     ``EVOSCIENTIST_OPPER_ANTHROPIC_PROMPT_CACHE``).
     """
@@ -326,9 +324,15 @@ def _apply_openrouter_anthropic_prompt_cache(
         return
     if not _supports_openrouter_anthropic_prompt_cache(provider, model_id):
         return
-    if _has_cache_control_override(kwargs):
-        return
-    kwargs.setdefault("model_kwargs", {})["cache_control"] = {"type": "ephemeral"}
+    # The OpenAI client rejects parameters it doesn't know, so these two go in the
+    # body, as documented at https://docs.requesty.ai/features/auto-caching and
+    # https://docs.opper.ai/build/gateway/prompt-caching.
+    if provider == "requesty":
+        kwargs.setdefault("extra_body", {})["requesty"] = {"auto_cache": True}
+    elif provider == "opper":
+        kwargs.setdefault("extra_body", {})["cache_control"] = {"type": "ephemeral"}
+    elif not _has_cache_control_override(kwargs):
+        kwargs.setdefault("model_kwargs", {})["cache_control"] = {"type": "ephemeral"}
 
 
 # Claude models from before adaptive thinking (4.6). A closed set, so any newer id,

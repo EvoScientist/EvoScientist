@@ -311,23 +311,74 @@ class TestThirdPartyRouting:
         # SiliconFlow should disable thinking
         assert call_kwargs["extra_body"]["enable_thinking"] is False
 
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_requesty_anthropic_prompt_cache_enabled_by_default(
-        self, mock_init, monkeypatch
+    @pytest.mark.parametrize(
+        ("provider", "model", "sent_model", "url", "declared"),
+        [
+            (
+                "requesty",
+                "anthropic/claude-sonnet-4-6",
+                "anthropic/claude-sonnet-4-6",
+                "https://router.requesty.ai/v1/chat/completions",
+                {"requesty": {"auto_cache": True}},
+            ),
+            (
+                "requesty",
+                "google/gemini-3.5-flash",
+                "google/gemini-3.5-flash",
+                "https://router.requesty.ai/v1/chat/completions",
+                {},
+            ),
+            (
+                "opper",
+                "claude-sonnet-5.5",
+                "claude-sonnet-5-5",
+                "https://api.opper.ai/v3/compat/chat/completions",
+                {"cache_control": {"type": "ephemeral"}},
+            ),
+            # A provider/claude-... id pins a route and is still a Claude model.
+            (
+                "opper",
+                "aws/claude-sonnet-4-6-eu",
+                "aws/claude-sonnet-4-6-eu",
+                "https://api.opper.ai/v3/compat/chat/completions",
+                {"cache_control": {"type": "ephemeral"}},
+            ),
+            (
+                "opper",
+                "gpt-5.5",
+                "gpt-5.5",
+                "https://api.opper.ai/v3/compat/chat/completions",
+                {},
+            ),
+        ],
+    )
+    def test_router_claude_prompt_cache_on_the_wire(
+        self, monkeypatch, provider, model, sent_model, url, declared
     ):
-        """Requesty Anthropic prompt caching should be opt-out."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("REQUESTY_API_KEY", "rq-key")
-        monkeypatch.delenv(
-            "EVOSCIENTIST_REQUESTY_ANTHROPIC_PROMPT_CACHE", raising=False
-        )
+        """Sent by default, not with the router's opt-out flag. Runs the real client:
+        it refuses unknown parameters, which a mocked init_chat_model cannot show."""
+        import json
 
-        get_chat_model("anthropic/claude-sonnet-4-6", provider="requesty")
+        import httpx
 
-        call_kwargs = mock_init.call_args[1]
-        assert call_kwargs["model_provider"] == "openai"
-        assert call_kwargs["base_url"] == "https://router.requesty.ai/v1"
-        assert call_kwargs["model_kwargs"]["cache_control"] == {"type": "ephemeral"}
+        monkeypatch.setenv(f"{provider.upper()}_API_KEY", "router-key")
+        sent = []
+
+        def respond(request):
+            body = json.loads(request.content)
+            cache = {k: body[k] for k in ("cache_control", "requesty") if k in body}
+            sent.append((str(request.url), body["model"], cache))
+            message = {"role": "assistant", "content": "ok"}
+            return httpx.Response(200, json={"choices": [{"message": message}]})
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            get_chat_model(model, provider=provider, http_client=client).invoke("hi")
+            monkeypatch.setenv(
+                f"EVOSCIENTIST_{provider.upper()}_ANTHROPIC_PROMPT_CACHE", "false"
+            )
+            get_chat_model(model, provider=provider, http_client=client).invoke("hi")
+
+        assert sent == [(url, sent_model, declared), (url, sent_model, {})]
 
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_opper_forwards_explicit_reasoning_effort(self, mock_init, monkeypatch):
@@ -352,49 +403,6 @@ class TestThirdPartyRouting:
         get_chat_model("claude-sonnet-5.5", provider="opper")
 
         assert "reasoning_effort" not in mock_init.call_args[1]
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_opper_anthropic_prompt_cache_enabled_by_default(
-        self, mock_init, monkeypatch
-    ):
-        """Opper takes the same top-level cache_control for Claude pool ids."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("OPPER_API_KEY", "op-key")
-        monkeypatch.delenv("EVOSCIENTIST_OPPER_ANTHROPIC_PROMPT_CACHE", raising=False)
-
-        get_chat_model("claude-sonnet-5.5", provider="opper")
-
-        call_kwargs = mock_init.call_args[1]
-        assert call_kwargs["model"] == "claude-sonnet-5-5"
-        assert call_kwargs["model_kwargs"]["cache_control"] == {"type": "ephemeral"}
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_opper_prompt_cache_covers_route_pinned_claude(
-        self, mock_init, monkeypatch
-    ):
-        """A provider/claude-... id pins a route and is still a Claude model."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("OPPER_API_KEY", "op-key")
-        monkeypatch.delenv("EVOSCIENTIST_OPPER_ANTHROPIC_PROMPT_CACHE", raising=False)
-
-        get_chat_model("aws/claude-sonnet-4-6-eu", provider="opper")
-
-        call_kwargs = mock_init.call_args[1]
-        assert call_kwargs["model"] == "aws/claude-sonnet-4-6-eu"
-        assert call_kwargs["model_kwargs"]["cache_control"] == {"type": "ephemeral"}
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_opper_prompt_cache_skips_non_claude(self, mock_init, monkeypatch):
-        """Opper caching should not touch non-Claude pools."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("OPPER_API_KEY", "op-key")
-        monkeypatch.delenv("EVOSCIENTIST_OPPER_ANTHROPIC_PROMPT_CACHE", raising=False)
-
-        get_chat_model("gpt-5.5", provider="opper")
-
-        call_kwargs = mock_init.call_args[1]
-        assert "cache_control" not in call_kwargs
-        assert "cache_control" not in call_kwargs.get("model_kwargs", {})
 
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_deepseek_uses_copy_safe_native_model(self, mock_init, monkeypatch):
@@ -896,39 +904,14 @@ class TestThirdPartyRouting:
 
         assert mock_init.call_args[1]["model"] == "anthropic/claude-sonnet-4.6"
 
-    @pytest.mark.parametrize(
-        ("provider", "key_env", "flag", "model"),
-        [
-            (
-                "openrouter",
-                "OPENROUTER_API_KEY",
-                "EVOSCIENTIST_OPENROUTER_ANTHROPIC_PROMPT_CACHE",
-                "claude-sonnet-5.5",
-            ),
-            (
-                "requesty",
-                "REQUESTY_API_KEY",
-                "EVOSCIENTIST_REQUESTY_ANTHROPIC_PROMPT_CACHE",
-                "anthropic/claude-sonnet-4-6",
-            ),
-            (
-                "opper",
-                "OPPER_API_KEY",
-                "EVOSCIENTIST_OPPER_ANTHROPIC_PROMPT_CACHE",
-                "claude-sonnet-5.5",
-            ),
-        ],
-    )
     @patch("EvoScientist.llm.models.init_chat_model")
-    def test_openrouter_anthropic_prompt_cache_opt_out(
-        self, mock_init, monkeypatch, provider, key_env, flag, model
-    ):
-        """The opt-out flag should skip caching for the router's Claude models."""
+    def test_openrouter_anthropic_prompt_cache_opt_out(self, mock_init, monkeypatch):
+        """The opt-out flag should skip caching for OpenRouter's Claude models."""
         mock_init.return_value = "mock_model"
-        monkeypatch.setenv(key_env, "router-key")
-        monkeypatch.setenv(flag, "false")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+        monkeypatch.setenv("EVOSCIENTIST_OPENROUTER_ANTHROPIC_PROMPT_CACHE", "false")
 
-        get_chat_model(model, provider=provider)
+        get_chat_model("claude-sonnet-5.5", provider="openrouter")
 
         call_kwargs = mock_init.call_args[1]
         assert "cache_control" not in call_kwargs
