@@ -257,6 +257,15 @@ async def test_parallel_writes_keep_the_first_three(tmp_path, monkeypatch, use_a
     }
 
 
+def test_a_cut_off_record_is_answered_in_its_place(tmp_path, monkeypatch):
+    cut_off = _ai(_record_call("a", "whole"), _record_call("b", "cut off"))
+    cut_off.response_metadata = {"finish_reason": "length"}
+    _, model = _run_worker(tmp_path, monkeypatch, [cut_off, _finish(), _end()])
+
+    assert len(_observation_files(tmp_path)) == 1
+    assert "output limit" in model.lasts[1]
+
+
 @SYNC_AND_ASYNC
 async def test_parallel_same_summary_writes_land_once(tmp_path, monkeypatch, use_async):
     calls = [
@@ -653,11 +662,17 @@ async def test_async_worker_writes_summaries_off_the_event_loop(tmp_path, monkey
 
 
 @SYNC_AND_ASYNC
-@pytest.mark.parametrize("blank", ["", "   "])
-async def test_wrap_up_retries_a_summary_the_tool_would_reject(
-    tmp_path, monkeypatch, caplog, use_async, blank
+@pytest.mark.parametrize(
+    ("summary", "finish_reason"),
+    [("", "stop"), ("   ", "stop"), ("half of the su", "length")],
+    ids=["empty", "blank", "cut off"],
+)
+async def test_wrap_up_retries_a_summary_that_would_not_be_saved(
+    tmp_path, monkeypatch, caplog, use_async, summary, finish_reason
 ):
-    scripts = [_search()] * (BUDGET - 1) + [_finish(blank), _finish("the summary")]
+    unsaved = _finish(summary)
+    unsaved.response_metadata = {"finish_reason": finish_reason}
+    scripts = [_search()] * (BUDGET - 1) + [unsaved, _finish("the summary")]
     graph, model = _build(tmp_path, monkeypatch, scripts)
     with caplog.at_level(logging.WARNING):
         await _run(graph, use_async=use_async)
