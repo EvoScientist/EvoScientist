@@ -6,7 +6,7 @@ import asyncio
 import concurrent.futures
 import logging
 import threading
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from typing import Any
 
 
@@ -30,13 +30,19 @@ class PendingChannelSends:
         self._tail: concurrent.futures.Future[Any] | None = None
 
     @staticmethod
-    def _close(coro: Coroutine[Any, Any, Any]) -> None:
+    def _close(
+        coro: Coroutine[Any, Any, Any],
+        on_discard: Callable[[], None] | None = None,
+    ) -> None:
         coro.close()
+        if on_discard is not None:
+            on_discard()
 
     async def _run_after(
         self,
         predecessor: concurrent.futures.Future[Any] | None,
         coro: Coroutine[Any, Any, Any],
+        on_discard: Callable[[], None] | None,
     ) -> Any:
         if predecessor is not None:
             try:
@@ -44,7 +50,7 @@ class PendingChannelSends:
             except asyncio.CancelledError:
                 task = asyncio.current_task()
                 if task is not None and task.cancelling():
-                    self._close(coro)
+                    self._close(coro, on_discard)
                     raise
             except Exception:
                 pass
@@ -55,18 +61,20 @@ class PendingChannelSends:
         coro: Coroutine[Any, Any, Any],
         label: str,
         timeout: int = 15,
+        *,
+        on_discard: Callable[[], None] | None = None,
     ) -> None:
-        """Schedule one send and return immediately."""
+        """Schedule one send. Only a send discarded before it starts needs on_discard."""
         if self._loop is None:
-            self._close(coro)
+            self._close(coro, on_discard)
             return
         with self._lock:
-            ordered_coro = self._run_after(self._tail, coro)
+            ordered_coro = self._run_after(self._tail, coro, on_discard)
             try:
                 future = asyncio.run_coroutine_threadsafe(ordered_coro, self._loop)
             except Exception as exc:
                 self._close(ordered_coro)
-                self._close(coro)
+                self._close(coro, on_discard)
                 self._logger.debug("%s send failed: %s", label, exc)
                 return
             self._tail = future

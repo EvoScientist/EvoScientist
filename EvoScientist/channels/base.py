@@ -721,13 +721,17 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         Returns:
             True if sent successfully, False otherwise.
         """
-        if not self._is_ready():
-            return False
+        from ..stream.display import release_media_snapshot
+
         try:
+            if not self._is_ready():
+                return False
             return await self._send_media_impl(recipient, file_path, caption, metadata)
         except Exception as e:
             _logger.error(f"{self.name} send_media error: {e}")
             return False
+        finally:
+            release_media_snapshot(file_path)
 
     async def _send_media_impl(
         self,

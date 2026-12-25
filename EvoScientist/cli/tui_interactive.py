@@ -3476,7 +3476,7 @@ def run_textual_interactive(
                 graph_gateway, _close_target, _close_tid
             )
             await self._acknowledge_rubric(_close_tid)
-            return response
+            return state.with_media_notice(response)
 
         async def _run_turn(
             self,
@@ -3630,11 +3630,18 @@ def run_textual_interactive(
                 )
 
                 # Build channel callbacks (fire-and-forget to avoid blocking UI)
-                def _send_to_channel(coro, label: str) -> None:
+                def _send_to_channel(coro, label: str, on_discard=None) -> None:
                     loop = _ch_mod._bus_loop
-                    if not loop:
+                    try:
+                        if loop is None:
+                            raise RuntimeError("Channel loop is unavailable")
+                        future = asyncio.run_coroutine_threadsafe(coro, loop)
+                    except RuntimeError as exc:
+                        coro.close()
+                        if on_discard is not None:
+                            on_discard()
+                        _channel_logger.debug("%s send failed: %s", label, exc)
                         return
-                    future = asyncio.run_coroutine_threadsafe(coro, loop)
                     future.add_done_callback(
                         lambda f: (
                             _channel_logger.debug(
@@ -3671,15 +3678,22 @@ def run_textual_interactive(
                         )
 
                 def _send_media(file_path: str) -> None:
-                    if msg.channel_ref:
-                        _send_to_channel(
-                            msg.channel_ref.send_media(
-                                recipient=msg.chat_id,
-                                file_path=file_path,
-                                metadata=msg.metadata,
-                            ),
-                            "Media",
-                        )
+                    from ..stream.display import release_media_snapshot
+
+                    channel_ref = msg.channel_ref
+                    if channel_ref is None:
+                        release_media_snapshot(file_path)
+                        return
+
+                    _send_to_channel(
+                        channel_ref.send_media(
+                            recipient=msg.chat_id,
+                            file_path=file_path,
+                            metadata=msg.metadata,
+                        ),
+                        "Media",
+                        on_discard=lambda: release_media_snapshot(file_path),
+                    )
 
                 def _channel_hitl_prompt(action_requests: list, **kwargs):
                     """Send HITL approval prompt to channel user and wait for reply.

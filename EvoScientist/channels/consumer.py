@@ -828,7 +828,9 @@ class InboundConsumer:
                         pauses=pauses,
                     )
                     # What the resumed work said (an approved sibling's result).
-                    said = final_content or _join_subagent_text(subagent_text_buffers)
+                    said = stream_state.with_media_notice(
+                        final_content or _join_subagent_text(subagent_text_buffers)
+                    )
                     if said.strip():
                         await self._reply(msg, said)
                     return refeed_msg
@@ -838,8 +840,9 @@ class InboundConsumer:
                     outbound = OutboundMessage(
                         channel=msg.channel,
                         chat_id=msg.chat_id,
-                        content=final_content
-                        or _join_subagent_text(subagent_text_buffers)
+                        content=stream_state.with_media_notice(
+                            final_content or _join_subagent_text(subagent_text_buffers)
+                        )
                         or "No response",
                         reply_to=msg.message_id or None,
                         metadata=msg.metadata,
@@ -1004,6 +1007,7 @@ class InboundConsumer:
                 "HITL round limit reached for %s in %s", msg.sender_id, session_key
             )
             io = _ConsumerIO(self, msg, session_key)
+            final_content = stream_state.with_media_notice(final_content)
             if final_content.strip():
                 await io.send(final_content)
             await io.send(HITL_BUDGET_STOP_NOTICE)
