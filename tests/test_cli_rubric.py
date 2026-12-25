@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import logging
 import re
-import sys
 
 import pytest
 import typer
 
 from EvoScientist.cli.commands import (
     RUBRIC_UNMET_EXIT_CODE,
-    _grader_failure_on_one_line,
     _resolve_rubric_option,
     _rubric_exit_code,
     _rubric_exit_notice,
@@ -228,96 +226,113 @@ def test_a_rubric_that_could_not_be_evaluated_does_not_say_not_met():
     assert notice == "The acceptance criteria could not be evaluated (exit code 3)."
 
 
-def _raised(logger_name: str, message: str) -> logging.LogRecord:
-    try:
-        raise RuntimeError("boom")
-    except RuntimeError:
-        return logging.LogRecord(
-            logger_name, logging.ERROR, __file__, 1, message, None, sys.exc_info()
-        )
-
-
-@pytest.mark.parametrize(
-    "message",
-    ["RubricMiddleware grader failed (m)", "RubricMiddleware coverage retry raised"],
-)
-def test_the_console_gets_a_one_line_copy_of_a_grader_failure(message):
-    record = _raised("deepagents.middleware.rubric", message)
-    short = _grader_failure_on_one_line(record)
-    assert short is not record
-    assert short.exc_info is None
-    assert short.getMessage() == f"{message}: RuntimeError: boom"
-    # The record other handlers see keeps its traceback.
-    assert record.exc_info is not None
-    assert record.getMessage() == message
-
-
-def test_other_records_reach_the_console_as_they_are():
-    elsewhere = _raised("EvoScientist.cli", "RubricMiddleware grader failed (m)")
-    another = _raised("deepagents.middleware.rubric", "on_evaluation callback raised")
-    plain = logging.LogRecord(
-        "deepagents.middleware.rubric",
-        logging.ERROR,
-        __file__,
-        1,
-        "grader failed",
-        None,
-        None,
-    )
-    for record in (elsewhere, another, plain):
-        assert _grader_failure_on_one_line(record) is record
+GRADER = "deepagents.middleware.rubric"
 
 
 @pytest.fixture
-def root_logging():
-    """Let a test install the CLI's handler, then put the root logger back."""
+def console_log(monkeypatch):
+    """Installs the CLI's log handler at a level; returns what it prints to."""
+    import io
+    from types import SimpleNamespace
+
+    from rich.console import Console
+
+    import EvoScientist.config as cfg_mod
+    from EvoScientist.cli import commands
+
     root = logging.getLogger()
     handlers, level = root.handlers[:], root.level
-    genai = logging.getLogger("langchain_google_genai._function_utils")
-    genai_level = genai.level
-    yield root
+
+    def install(log_level: str) -> io.StringIO:
+        printed = io.StringIO()
+        # rich ignores a width alone on a dumb terminal.
+        console = Console(file=printed, width=500, height=25)
+        config = SimpleNamespace(log_level=log_level)
+        monkeypatch.setattr(commands, "console", console)
+        monkeypatch.setattr(cfg_mod, "get_effective_config", lambda *_a: config)
+        commands._configure_logging()
+        return printed
+
+    yield install
     root.handlers[:] = handlers
     root.setLevel(level)
-    genai.setLevel(genai_level)
+
+
+def _log_failure(logger: str, message: str) -> None:
+    try:
+        raise RuntimeError("boom\n  in a second line")
+    except RuntimeError:
+        logging.getLogger(logger).exception(message)
+
+
+class UnreadableError(Exception):
+    def __str__(self):
+        raise AttributeError("status_code")
+
+
+def _fail_a_tool(exc: Exception) -> None:
+    from types import SimpleNamespace
+
+    from EvoScientist.middleware.tool_error_handler import ToolErrorHandlerMiddleware
+
+    def tool(_request):
+        raise exc
+
+    request = SimpleNamespace(tool_call={"name": "task", "args": {}, "id": "c1"})
+    ToolErrorHandlerMiddleware().wrap_tool_call(request, tool)
 
 
 @pytest.mark.parametrize(
-    ("log_level", "traceback_on_console"), [("WARNING", False), ("DEBUG", True)]
+    ("fail", "line"),
+    [
+        (
+            lambda: _log_failure(GRADER, "RubricMiddleware grader failed (m)"),
+            "RubricMiddleware grader failed (m): RuntimeError: boom in a second line",
+        ),
+        (
+            lambda: _log_failure(GRADER, "RubricMiddleware coverage retry raised"),
+            "RubricMiddleware coverage retry raised: RuntimeError: boom in a second line",
+        ),
+        (
+            lambda: _fail_a_tool(FileNotFoundError("my  notes.txt")),
+            "Tool 'task' raised an exception: FileNotFoundError: my  notes.txt",
+        ),
+        (
+            # Reading its text raises, which must not escape from the log call.
+            lambda: _fail_a_tool(UnreadableError()),
+            "Tool 'task' raised an exception: UnreadableError",
+        ),
+    ],
 )
-def test_only_the_console_loses_the_grader_traceback(
-    monkeypatch, root_logging, log_level, traceback_on_console
+def test_a_handled_failure_takes_one_line_on_the_console_only(
+    console_log, caplog, fail, line
 ):
-    from types import SimpleNamespace
+    printed = console_log("WARNING")
+    # First, so its formatting leaves the traceback's text on the record.
+    logging.getLogger().handlers.insert(0, caplog.handler)
+    fail()
+    assert _plain(printed.getvalue()).strip() == line
+    record = caplog.records[0]
+    assert line.startswith(f"{record.getMessage()}: ")
+    assert record.exc_info is not None
 
-    import EvoScientist.config as cfg_mod
-    from EvoScientist.cli.commands import _configure_logging
-    from EvoScientist.stream.console import console
 
-    monkeypatch.setattr(
-        cfg_mod,
-        "get_effective_config",
-        lambda *_a: SimpleNamespace(log_level=log_level),
-    )
-    _configure_logging()
-    kept: list[logging.LogRecord] = []
-
-    class _Keep(logging.Handler):
-        def emit(self, record):
-            kept.append(record)
-
-    root_logging.addHandler(_Keep())
-    upstream = logging.getLogger("deepagents.middleware.rubric")
-    with console.capture() as shown:
-        try:
-            raise RuntimeError("boom")
-        except RuntimeError:
-            upstream.exception("RubricMiddleware grader failed (m)")
-
-    printed = _plain(shown.get())
-    assert "RubricMiddleware grader" in printed
-    assert ("Traceback" in printed) is traceback_on_console
-    assert ("RuntimeError: boom" in printed) is True
-    assert kept[0].exc_info is not None
+@pytest.mark.parametrize(
+    ("log_level", "logger", "message"),
+    [
+        ("DEBUG", GRADER, "RubricMiddleware grader failed (m)"),
+        ("WARNING", GRADER, "on_evaluation callback raised"),
+        ("WARNING", "EvoScientist.cli", "RubricMiddleware grader failed (m)"),
+    ],
+)
+def test_the_console_keeps_every_other_traceback(
+    console_log, log_level, logger, message
+):
+    printed = console_log(log_level)
+    _log_failure(logger, message)
+    output = _plain(printed.getvalue())
+    assert message in output
+    assert "in _log_failure" in output
 
 
 def test_rubric_without_prompt_is_a_usage_error(monkeypatch):

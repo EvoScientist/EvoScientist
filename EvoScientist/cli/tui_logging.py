@@ -18,6 +18,21 @@ if TYPE_CHECKING:
     from textual.app import App
 
 
+def message_with_reason(record: logging.LogRecord) -> str:
+    """The record's message and its exception's type and text, without the traceback."""
+    message = record.getMessage()
+    exc = record.exc_info[1] if record.exc_info else None
+    if exc is not None:
+        try:
+            text = str(exc)
+        except Exception:  # a broken __str__ must not break the log call
+            text = ""
+        message = f"{message}: {type(exc).__name__}"
+        if text and text not in message:
+            message = f"{message}: {text}"
+    return message
+
+
 class TUIWarningHandler(logging.Handler):
     """Notify from any thread, remembering only the last 256 distinct messages."""
 
@@ -48,16 +63,7 @@ class TUIWarningHandler(logging.Handler):
             return False
         from textual.notifications import Notification, Notify
 
-        message = record.getMessage()
-        exc = record.exc_info[1] if record.exc_info else None
-        if exc is not None:
-            try:
-                text = str(exc)
-            except Exception:  # a broken __str__ must not break the log call
-                text = ""
-            message = f"{message}: {type(exc).__name__}"
-            if text and text not in message:
-                message = f"{message}: {text}"
+        message = message_with_reason(record)
         # Built without a formatter, so the root handlers' scrub never sees it.
         message = scrub_url_secrets(message)
         # Keyed by level too, so an earlier warning never hides the same error.
