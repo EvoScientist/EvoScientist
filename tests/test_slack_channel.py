@@ -163,6 +163,9 @@ class TestSlackRetryErrorExtraction:
         assert ch._extract_retry_after(exc) == ch._rate_limit_delay
 
 
+PROXY = "http://proxy.example:3128"
+
+
 @pytest.fixture
 async def slack(monkeypatch):
     """A started channel on stand-ins for the two slack_sdk clients."""
@@ -171,13 +174,20 @@ async def slack(monkeypatch):
     web_client = AsyncMock()
     web_client.auth_test.return_value = {"user_id": "UBOT"}
     socket_client = AsyncMock(socket_mode_request_listeners=[])
+    client_options = []
+
+    def stand_in(client):
+        return lambda **options: client_options.append(options) or client
+
     monkeypatch.setattr(
-        "slack_sdk.web.async_client.AsyncWebClient", lambda **_: web_client
+        "slack_sdk.web.async_client.AsyncWebClient", stand_in(web_client)
     )
     monkeypatch.setattr(
-        "slack_sdk.socket_mode.aiohttp.SocketModeClient", lambda **_: socket_client
+        "slack_sdk.socket_mode.aiohttp.SocketModeClient", stand_in(socket_client)
     )
-    channel = SlackChannel(SlackConfig(bot_token="xoxb-test", app_token="xapp-test"))
+    channel = SlackChannel(
+        SlackConfig(bot_token="xoxb-test", app_token="xapp-test", proxy=PROXY)
+    )
     await channel.start()
 
     async def deliver(event_type, ts, text):
@@ -192,6 +202,7 @@ async def slack(monkeypatch):
     yield SimpleNamespace(
         channel=channel,
         web_client=web_client,
+        client_options=client_options,
         deliver=deliver,
         received=channel.receive(),
     )
@@ -211,6 +222,10 @@ async def test_channel_mention_is_answered_once_in_either_event_order(
 
     assert (await anext(slack.received)).content == "plot the loss"
     assert (await anext(slack.received)).content == "next"
+
+
+async def test_proxy_carries_both_slack_connections(slack):
+    assert [options.get("proxy") for options in slack.client_options] == [PROXY] * 2
 
 
 @pytest.mark.parametrize("ticks", [1, 50], ids=["quick turn", "long turn"])

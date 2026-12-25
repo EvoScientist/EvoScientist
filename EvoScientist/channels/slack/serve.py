@@ -61,7 +61,7 @@ def parse_args():
     )
     parser.add_argument(
         "--proxy",
-        help="HTTP proxy URL for Slack API requests",
+        help="HTTP proxy URL for Slack",
     )
     parser.add_argument(
         "--agent",

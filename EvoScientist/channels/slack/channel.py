@@ -85,6 +85,7 @@ class SlackChannel(Channel):
         self._socket_client = SocketModeClient(
             app_token=self.config.app_token,
             web_client=self._web_client,
+            proxy=self._get_proxy(),
         )
 
         async def _event_handler(
@@ -126,8 +127,8 @@ class SlackChannel(Channel):
         except TimeoutError:
             raise ChannelError(
                 "Slack Socket Mode connection timed out — "
-                "check app token (must start with xapp-) and "
-                "ensure Socket Mode is enabled in your Slack app settings"
+                "check app token (must start with xapp-) and slack_proxy if set, "
+                "and ensure Socket Mode is enabled in your Slack app settings"
             ) from None
         self._running = True
         logger.info("Slack channel started (Socket Mode)")
