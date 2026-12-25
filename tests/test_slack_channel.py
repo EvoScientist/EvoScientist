@@ -242,7 +242,8 @@ async def test_only_files_stored_on_slack_are_downloaded(slack, monkeypatch):
     files = [
         {
             "id": "F1",
-            "name": "plot.png",
+            # Neither separator may end up in the name on disk.
+            "name": r"2025/q4\plot.png",
             "url_private": "https://files.slack.com/files-pri/T1-F1/view",
             "url_private_download": upload,
         },
@@ -254,7 +255,7 @@ async def test_only_files_stored_on_slack_are_downloaded(slack, monkeypatch):
 
     message = await anext(slack.received)
     [saved] = map(Path, message.media)
-    assert saved.name == "slack_F1_plot.png"
+    assert saved.name == "slack_F1_2025_q4_plot.png"
     assert saved.read_bytes() == b"png"
     assert f"notes - not downloaded: {link}" in message.content
     assert "unknown - not downloaded: no link" in message.content

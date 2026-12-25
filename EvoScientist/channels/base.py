@@ -157,7 +157,7 @@ def classify_media(ext: str) -> str | None:
 def media_path(media_dir: Path, filename: str) -> Path:
     """Ensure *media_dir* exists and return a path inside it."""
     media_dir.mkdir(parents=True, exist_ok=True)
-    return media_dir / filename
+    return media_dir / filename.replace("\\", "_").replace("/", "_")
 
 
 # Fixed allowance for prefixes added by current and future channel callers.
@@ -220,9 +220,8 @@ async def download_attachment(
     try:
         import httpx
 
-        safe_name = filename.replace("/", "_")
         prefix = f"{channel_name}_" if channel_name else ""
-        local_path = media_path(media_dir, f"{prefix}{safe_name}")
+        local_path = media_path(media_dir, f"{prefix}{filename}")
 
         async with httpx.AsyncClient(proxy=proxy) as client:
             async with client.stream(
