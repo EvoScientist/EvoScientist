@@ -249,6 +249,11 @@ def _without_pinned_skills(request: ModelRequest) -> ModelRequest:
     return request.override(messages=messages)
 
 
+# Error texts of a model that can't be forced to call a tool: most name the
+# parameter, OpenRouter also writes "does not support forced tool use".
+_FORCED_USE_REFUSALS = ("tool_choice", "forced tool use")
+
+
 class _ConditionalToolSelectorMiddleware(AgentMiddleware):
     """Wraps LLMToolSelectorMiddleware with a tool-count threshold.
 
@@ -312,7 +317,7 @@ class _ConditionalToolSelectorMiddleware(AgentMiddleware):
             self._auto_selector_factory is None
             or (self._auto_selector is not None and failed is self._auto_selector)
             or getattr(exc, "status_code", None) != 400
-            or "tool_choice" not in detail
+            or not any(text in detail for text in _FORCED_USE_REFUSALS)
         ):
             return False
         with self._switch_lock:
