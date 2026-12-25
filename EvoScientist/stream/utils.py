@@ -18,6 +18,10 @@ FAILURE_PREFIX = "[FAILED]"
 # How ToolErrorHandlerMiddleware starts the result of a tool that raised.
 TOOL_ERROR_PREFIX = "[TOOL ERROR]"
 
+# A dialog takes the keyboard, so it opens only after no key was pressed for
+# this long (seconds).
+TYPING_PAUSE = 2.0
+
 
 # === Tool status indicators ===
 class ToolStatus(StrEnum):
