@@ -18,7 +18,7 @@ import logging
 import time
 from typing import Any
 
-from .logging_caps import scrub_url_secrets
+from .logging_caps import register_secret, scrub_url_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +48,7 @@ class TokenMixin:
 
     async def _refresh_token(self) -> None:
         token, expire = await self._fetch_token()
+        register_secret(token, slot=self._secret_slot("access_token"))
         self._access_token = token
         self._token_expires = time.monotonic() + expire - 300
         logger.debug(

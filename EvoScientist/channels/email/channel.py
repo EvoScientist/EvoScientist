@@ -23,7 +23,7 @@ from pathlib import Path
 
 from ..base import Channel, ChannelError, RawIncoming, attachment_filename
 from ..capabilities import EMAIL as EMAIL_CAPS
-from ..config import BaseChannelConfig
+from ..config import BaseChannelConfig, secret_field
 from ..mixins import PollingMixin
 
 logger = logging.getLogger(__name__)
@@ -49,13 +49,13 @@ class EmailConfig(BaseChannelConfig):
     imap_host: str = ""
     imap_port: int = 993
     imap_username: str = ""
-    imap_password: str = ""
+    imap_password: str = secret_field()
     imap_mailbox: str = "INBOX"
     imap_use_ssl: bool = True
     smtp_host: str = ""
     smtp_port: int = 587
     smtp_username: str = ""
-    smtp_password: str = ""
+    smtp_password: str = secret_field()
     smtp_starttls: bool = (
         True  # True=STARTTLS (port 587), False=implicit SSL (port 465)
     )
