@@ -40,7 +40,13 @@ from EvoScientist.gateway import GraphTarget
 from EvoScientist.paths import SessionDirs
 from EvoScientist.stream import display as display_mod
 from tests.fakes.common import BusLoopThread, FakeGraphGateway, FakeThreadStore
-from tests.fakes.tui import NoHistory, capture_app, prepare_app, submit
+from tests.fakes.tui import (
+    NoHistory,
+    capture_app,
+    prepare_app,
+    submit,
+    system_lines,
+)
 
 NOTICE = "notice"
 
@@ -1290,3 +1296,31 @@ async def test_a_refused_turn_returns_the_refusal_as_is(
         response = await app._stream_with_widgets("hello")
 
     assert response == refusal
+
+
+@pytest.mark.parametrize(
+    ("message", "hint"),
+    [
+        (
+            "Error code: 401 - {'error': {'code': 'invalid_api_key'}}",
+            ["Run EvoSci onboard to set up your API key."],
+        ),
+        ("Connection error.", []),
+    ],
+)
+async def test_a_failed_turn_shows_its_message_and_for_a_key_the_hint(
+    monkeypatch, workspace, message, hint
+):
+    async def fail(_request):
+        raise RuntimeError(message)
+        yield
+
+    app = await capture_app(monkeypatch, workspace)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        prepare_app(app, workspace, FakeGraphGateway(stream=fail))
+        await app._stream_with_widgets("hello")
+        await pilot.pause()
+
+        lines = system_lines(app)
+        assert lines[lines.index(f"Error: {message}") + 1 :] == hint
