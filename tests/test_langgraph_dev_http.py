@@ -400,6 +400,23 @@ def test_post_policy_prompts_ordinary_command_when_attended(monkeypatch):
     assert resp.json()["decisions"] is None
 
 
+def test_post_policy_leaves_extra_write_paths_to_a_person(monkeypatch):
+    import EvoScientist.EvoScientist as evo_mod
+
+    monkeypatch.setattr(
+        evo_mod,
+        "_ensure_config",
+        lambda config=None: EvoScientistConfig(dangerous_mode=True),
+    )
+    request = _shell_req("git config --global user.x y")
+    request["args"]["extra_write_paths"] = ["~"]
+
+    resp = client.post("/api/policy", json={"action_requests": [request]})
+
+    assert resp.status_code == 200
+    assert resp.json()["decisions"] is None
+
+
 def test_post_policy_approves_non_shell_tool():
     resp = client.post(
         "/api/policy",

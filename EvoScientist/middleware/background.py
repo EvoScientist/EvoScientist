@@ -139,11 +139,12 @@ def _make_run_in_background(
 
     ``dangerous`` is captured from ``cfg.dangerous_mode`` at assembly (the agent is
     rebuilt when config changes, so the captured value never goes stale).
-    ``guard_dangerous`` mirrors ``execute``'s backstop and is a construction-time
-    floor; on top of it, a run with HITL suppressed (``auto_mode`` or attended
-    ``auto_approve``) is guarded per call, since the spawn interrupt is disarmed
-    there and the backend is the only gate. A plain attended run relies on the
-    interrupt + client policy instead.
+    ``guard_dangerous`` is a construction-time floor for the dangerous-command
+    check; on top of it, a run with HITL suppressed (``auto_mode`` or attended
+    ``auto_approve``) is checked per call, as ``execute`` is in a run that
+    never pauses (``CustomSandboxBackend.run_never_pauses``). The tool is the
+    main agent's only, so no graph-level flag applies. A plain attended run
+    relies on the interrupt + client policy instead.
     """
     # The same object the session's execute backend uses.
     session_sandbox = sandbox.for_session(

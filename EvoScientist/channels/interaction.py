@@ -261,6 +261,8 @@ def format_approval_prompt(
     When *with_buttons* is True, the trailing "Reply: 1=Approve..."
     instruction is dropped — the buttons replace the textual cue.
     """
+    from ..backends import asks_a_person, shown_extra_write_paths
+
     lines = ["⚠️ Approval Required\n"]
     for i, req in enumerate(action_requests, 1):
         name = req.get("name", "")
@@ -276,6 +278,11 @@ def format_approval_prompt(
             lines.append(f"  {i}. {name}: {command}")
         else:
             lines.append(f"  {i}. {name}")
+        lines.extend(
+            f"     extra write path: {path}" for path in shown_extra_write_paths(req)
+        )
+    if asks_a_person(action_requests):
+        lines.append('"Approve all" does not cover calls with extra write paths.')
     if not with_buttons:
         lines.append("")
         lines.append("Reply: 1=Approve, 2=Reject, 3=Approve all")
@@ -384,12 +391,16 @@ def _resolve_one_action_request(req: dict, settings: ApprovalSettings) -> dict |
     ``auto_approve``. ``None`` covers PROMPT verdicts, always-prompt tools,
     and malformed requests.
     """
+    from ..backends import is_extra_write_paths_call
     from ..config.settings import HITL_ALWAYS_PROMPT_TOOLS, HITL_SHELL_TOOLS
 
     if not isinstance(req, dict):
         return None
     name = req.get("name", "")
     if not isinstance(name, str) or not name:
+        return None
+    # Only a person approves the paths a command may write beyond the sandbox.
+    if is_extra_write_paths_call(req):
         return None
     # dangerous_mode keeps its "trust everything" meaning: it must approve
     # ahead of the always-prompt set, or a --dangerous session is interrupted
@@ -488,14 +499,20 @@ class ApprovalPolicy:
 
         A session grant approves everything with no rejections (an explicit
         interactive choice that never prompts, so its blanket semantics are
-        preserved). Empty requests return ``([], {})`` before the grant
+        preserved), except a card that holds ``extra_write_paths``. Empty requests return ``([], {})`` before the grant
         branch: :func:`approve_decisions` floors its length at 1, which
         would produce one decision for zero requests and trip
         ``HumanInTheLoopMiddleware``'s count check.
         """
+        from ..backends import asks_a_person
+
         if not action_requests:
             return [], {}
         if self.is_session_granted(session_key):
+            # The grant does not cover extra_write_paths: the person decides
+            # the whole card, as they did when they granted.
+            if asks_a_person(action_requests):
+                return None, {}
             return approve_decisions(action_requests), {}
         return config_policy_snapshot(action_requests, self.settings)
 

@@ -62,6 +62,24 @@ async def test_the_granting_answer_is_sent_unkeyed(monkeypatch, workspace):
     assert all("rubric_run" in extra for extra in extras)
 
 
+async def test_the_grant_leaves_a_card_with_extra_write_paths_to_the_widget(
+    monkeypatch, workspace
+):
+    interrupt = _interrupt(1)
+    interrupt["action_requests"][0]["args"]["extra_write_paths"] = ["~"]
+
+    def _prepare(app):
+        app._hitl_auto_approve = True
+        _widget_answers(monkeypatch, app, APPROVING_ONCE)
+
+    extras = await run_turn(
+        monkeypatch, workspace, [[interrupt], FINISHED_REPLY], prepare=_prepare
+    )
+
+    # The person's answer, not the grant's: it goes without the key.
+    assert _keyed(extras) == [True, False]
+
+
 async def test_a_config_rule_answer_is_not_keyed(monkeypatch, workspace):
     import EvoScientist.channels.interaction as interaction_mod
 

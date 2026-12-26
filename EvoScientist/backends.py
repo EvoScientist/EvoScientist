@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import contextvars
 import errno
 import logging
 import os
@@ -358,6 +359,65 @@ RUBRIC_RUN_KEY = "rubric_run"
 # included, share the one dict, so the retry layer also marks on it that a
 # call used its whole budget: later calls in the run are then not retried.
 MODEL_RETRY_RUN_KEY = "model_retry"
+
+# The ``execute`` field naming paths one command may write beyond the
+# sandbox's scope. A person decides on every call that carries it.
+EXTRA_WRITE_PATHS = "extra_write_paths"
+
+# The checked paths of the ``execute`` call being run, set by
+# ``ExtraWritePathsMiddleware`` around the tool; ``aexecute`` reaches
+# ``execute`` through ``asyncio.to_thread``, which copies it.
+current_extra_write_paths: contextvars.ContextVar[tuple[str, ...]] = (
+    contextvars.ContextVar("current_extra_write_paths", default=())
+)
+
+
+def carries_extra_write_paths(args: Any) -> bool:
+    """Whether a tool call's *args* carry ``extra_write_paths``: the key with
+    any value but ``None`` or ``[]``, a malformed one included, so such a
+    call is asked about or refused, never answered automatically."""
+    return (
+        isinstance(args, dict)
+        and EXTRA_WRITE_PATHS in args
+        and args[EXTRA_WRITE_PATHS] is not None
+        and args[EXTRA_WRITE_PATHS] != []
+    )
+
+
+# The tools the field belongs to (``run_in_background`` refuses it).
+EXTRA_WRITE_PATHS_TOOLS = ("execute", "run_in_background")
+
+
+def is_extra_write_paths_call(request: Any) -> bool:
+    """Whether an action request (``{"name", "args"}``) is a call with
+    ``extra_write_paths``; the key on another tool is not the field."""
+    return (
+        isinstance(request, dict)
+        and request.get("name") in EXTRA_WRITE_PATHS_TOOLS
+        and carries_extra_write_paths(request.get("args"))
+    )
+
+
+def shown_extra_write_paths(request: Any) -> list[str]:
+    """An action request's ``extra_write_paths`` as an approval card shows
+    them: in full, one per line, control characters escaped so one path
+    cannot print as more lines; a malformed value as it came."""
+    if not is_extra_write_paths_call(request):
+        return []
+    value = request["args"][EXTRA_WRITE_PATHS]
+    shown = [str(path) for path in value] if isinstance(value, list) else [str(value)]
+    return [
+        "".join(c if c.isprintable() else repr(c)[1:-1] for c in path) for path in shown
+    ]
+
+
+def asks_a_person(action_requests: Any) -> bool:
+    """Whether an approval card holds a call that only a person may answer:
+    one with ``extra_write_paths``. No session grant, allow list or
+    ``auto_approve`` answers such a card."""
+    return isinstance(action_requests, list) and any(
+        is_extra_write_paths_call(req) for req in action_requests
+    )
 
 
 def is_hitl_suppressed(config=None) -> bool:
@@ -3215,6 +3275,9 @@ def build_autoskill_agent_backend(
             # the other agents.
             env=agent_shell_overrides(),
             skills_dir=skills_dir,
+            # Never `dangerous`, even under dangerous_mode: it only validates
+            # proposals in its own folder, so the check stays on there too.
+            never_pauses=True,
         ),
         routes={
             "/memories/": ReadOnlyFilesystemBackend(
@@ -3505,16 +3568,16 @@ def prepare_sandbox_command(
     if error:
         return command, error
 
-    # No interactive approval is reachable here (unattended main agent, or an
-    # async sub-agent on a remote thread), so refuse the narrow dangerous set
+    # The run never pauses for a person, so refuse the narrow dangerous set
     # with a reason the agent can act on rather than running it blind.
     if guard_dangerous and not dangerous:
         dangerous_reason = check_dangerous_command(original_command)
         if dangerous_reason:
             return _restore_spans(command, ssh_replacements), (
-                f"Command blocked: {dangerous_reason}. "
-                f"Rewrite it to avoid that, or request approval from the user "
-                f"(the orchestrator can re-issue it after approval)."
+                f"Command blocked: {dangerous_reason}. This run cannot pause for "
+                "a person to approve it: rewrite the command to avoid that, or "
+                "report it to whoever started this run, who can run it after "
+                "approval."
             )
 
     if uses_tmp:
@@ -3589,7 +3652,7 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         env: dict[str, str] | None = None,
         inherit_env: bool = True,
         dangerous: bool = False,
-        guard_dangerous: bool = False,
+        never_pauses: bool = False,
         refuse_delete: bool = False,
         skills_dir: str | Path | None = None,
         media_dir: str | Path | None = None,
@@ -3609,11 +3672,9 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
                 paths anywhere on disk (no workspace confinement). Forces
                 ``virtual_mode=False`` and relaxes path validation while keeping
                 the privileged-command blocklist. Defaults to False.
-            guard_dangerous: Refuse the narrow dangerous-command set (see
-                :func:`check_dangerous_command`) outright, for contexts where
-                no interactive approval is reachable (unattended auto-approve
-                runs, async sub-agents). Bypassed when ``dangerous=True``.
-                Defaults to False.
+            never_pauses: The graph never pauses for a person (async
+                sub-agents, the scheduler, the async expert container,
+                AutoSkills). See :meth:`run_never_pauses`.
             refuse_delete: Refuse the recursive ``delete`` FS tool outright,
                 relaying an approval request to the orchestrator. Used for async
                 research sub-agents (writing / data-analysis) that have no
@@ -3639,7 +3700,7 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
             if self._media_dir
             else None
         )
-        self._guard_dangerous = guard_dangerous
+        self._never_pauses = never_pauses
         self._refuse_delete = refuse_delete
         if dangerous:
             # Real paths require the legacy (non-virtual) resolution path so the
@@ -4068,7 +4129,7 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
             self.cwd,
             virtual_mode=self.virtual_mode,
             dangerous=self._dangerous,
-            guard_dangerous=self._effective_guard_dangerous(),
+            guard_dangerous=self.run_never_pauses(),
             skills_dir=self._skills_dir,
             media_dir=self._media_dir,
         )
@@ -4077,19 +4138,21 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
 
         return self._execute_prepared_command(command, timeout=timeout)
 
-    def _effective_guard_dangerous(self) -> bool:
-        """Guard the dangerous-command set for this call.
+    @property
+    def command_sandbox(self) -> sandbox.Sandbox:
+        """The session's sandbox, shared with its ``run_in_background``."""
+        return self._sandbox
 
-        The construction flag stays a floor (``True`` for guarded async
-        sub-agents, which have no approval path at all). On top of it, a run
-        with HITL suppressed (``auto_mode`` or attended ``auto_approve``) is
-        guarded per call: the interrupt is disarmed there, so the backend is
-        the only gate. A plain attended run (no auto_mode/auto_approve) is NOT
-        guarded here — the HITL interrupt plus the client policy decide, so the
-        flag is not baked at construction and a mid-session flip can never
-        leave it stale.
+    def run_never_pauses(self) -> bool:
+        """Whether the current call's run never pauses for a person.
+
+        True on a graph built with ``never_pauses``, and per call on a run
+        with HITL suppressed (``auto_mode`` or ``auto_approve``, which
+        ``dangerous_mode`` sets). Such a run has the dangerous-command check
+        on its commands. A person's own "approve all" or allow list does not
+        count: that run can still pause.
         """
-        return self._guard_dangerous or is_hitl_suppressed()
+        return self._never_pauses or is_hitl_suppressed()
 
     def _execute_prepared_command(
         self,
@@ -4120,7 +4183,9 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         launch: agent_shell.ShellLaunch | None = None
         try:
             launch = agent_shell.prepare(command, self._env)
-            launch = self._sandbox.wrap(launch)
+            launch = self._sandbox.wrap(
+                launch, extra_write_paths=current_extra_write_paths.get()
+            )
             process_options: dict[str, object] = {}
             if os.name == "nt":
                 process_options["creationflags"] = (
