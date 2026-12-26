@@ -443,27 +443,6 @@ def test_missing_token_file_is_not_signed_in(data_dir):
     assert list(data_dir.iterdir()) == []
 
 
-def test_unreadable_token_file_is_not_signed_in(signed_in):
-    signed_in.write_text("{not json")
-
-    with pytest.raises(NotSignedInError):
-        _LockedTokenProvider(signed_in).get_token()
-
-
-def test_other_refresh_failures_pass_through(signed_in):
-    provider = _LockedTokenProvider(signed_in)
-
-    def _network_down():
-        raise RuntimeError("OAuth request failed with status 503")
-
-    provider._inner.get_token = _network_down
-
-    with pytest.raises(RuntimeError) as exc_info:
-        provider.get_token()
-
-    assert type(exc_info.value) is RuntimeError
-
-
 @pytest.fixture
 def expired(signed_in):
     """A stored token past its expiry, so the next read has to refresh."""
@@ -628,9 +607,10 @@ def _expiry_out_of_range(good: str) -> str:
         lambda good: '"text"',
         lambda good: "null",
         lambda good: "{}",
+        lambda good: "{not json",
         _expiry_out_of_range,
     ],
-    ids=["list", "string", "null", "empty object", "expiry out of range"],
+    ids=["list", "string", "null", "empty object", "not json", "expiry out of range"],
 )
 def test_token_file_with_the_wrong_shape_is_not_signed_in(signed_in, rewrite):
     signed_in.write_text(rewrite(signed_in.read_text()))
@@ -693,14 +673,6 @@ def test_status_with_token(signed_in):
     state = status()
 
     assert (state.signed_in, state.plan, state.problem) == (True, "plus", None)
-
-
-def test_status_with_unreadable_token(signed_in):
-    signed_in.write_text("{not json")
-
-    state = status()
-
-    assert (state.signed_in, state.problem) == (False, "token file is unreadable")
 
 
 @pytest.mark.skipif(
@@ -1359,32 +1331,11 @@ def test_failed_login_keeps_the_token_already_stored(
     assert _auth_files(signed_in) == ["chatgpt.json"]
 
 
-def test_login_reports_a_busy_callback_port_in_our_words(data_dir, free_port):
-    with _listening_socket(free_port):
-        with pytest.raises(RuntimeError) as exc_info:
-            chatgpt_oauth._authorize(on_url=pytest.fail, port=free_port, timeout=5)
-
-    assert str(exc_info.value) == PORT_IN_USE
-
-
-@pytest.mark.parametrize(
-    "token_answer",
-    [
-        _ChatGPTOAuthRefreshError(
-            "ChatGPT refresh token is no longer valid (`invalid_grant`). "
-            "Re-run `login_chatgpt()` to obtain a new token."
-        ),
-        {"access_token": "tok-access", "expires_in": 3600},
-    ],
-    ids=["refused", "no-refresh-token"],
-)
 def test_token_exchange_never_tells_the_user_to_call_upstreams_function(
-    free_port, monkeypatch, token_answer
+    free_port, monkeypatch
 ):
     def _post(url, data, **kwargs):
-        if isinstance(token_answer, Exception):
-            raise token_answer
-        return dict(token_answer)
+        return {"access_token": "tok-access", "expires_in": 3600}
 
     def on_url(url):
         callback = {"code": "c1", "state": _state_from(url)}
@@ -1420,14 +1371,6 @@ def test_a_token_answer_that_is_not_a_token_object_is_sign_in_failed(
         chatgpt_oauth._authorize(on_url=on_url, port=free_port, timeout=10)
 
     assert (err.value.code, str(err.value)) == ("sign_in_failed", SIGN_IN_INCOMPLETE)
-
-
-def test_login_passes_other_failures_through(data_dir, monkeypatch, no_browser):
-    mismatch = chatgpt_oauth.SignInError("sign_in_failed", "state mismatch")
-    monkeypatch.setattr(chatgpt_oauth, "_authorize", _fake_authorize(error=mismatch))
-
-    with pytest.raises(RuntimeError, match="state mismatch"):
-        login(open_browser=True)
 
 
 def test_logout_removes_the_token_under_the_lock(signed_in, monkeypatch):

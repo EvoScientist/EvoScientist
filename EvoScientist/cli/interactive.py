@@ -7,7 +7,8 @@ import random
 import signal
 import sys
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -110,6 +111,7 @@ if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
 
     from ..runtime import AsyncRuntime
+    from ..sessions import PruningCheckpointer
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +121,30 @@ class _StartupSession:
     thread_id: str
     dirs: SessionDirs
     resumed: bool
+
+
+@asynccontextmanager
+async def _checkpointer_on_runtime(
+    async_runtime: "AsyncRuntime | None",
+) -> AsyncIterator["PruningCheckpointer"]:
+    """Keep the Rich CLI checkpointer's full lifetime on its graph loop."""
+    manager = get_checkpointer()
+    if async_runtime is None:
+        async with manager as checkpointer:
+            yield checkpointer
+        return
+
+    checkpointer = await async_runtime.run_async(manager.__aenter__)
+    try:
+        yield checkpointer
+    except BaseException as exc:
+        suppressed = await async_runtime.run_async(
+            partial(manager.__aexit__, type(exc), exc, exc.__traceback__)
+        )
+        if not suppressed:
+            raise
+    else:
+        await async_runtime.run_async(lambda: manager.__aexit__(None, None, None))
 
 
 async def _run_serialized_turn(
@@ -574,7 +600,10 @@ def cmd_interactive(
     )
 
     runtime_gateways = create_runtime_gateways_for_config(
-        config, backend=gateway_backend, events=event_sink
+        config,
+        backend=gateway_backend,
+        events=event_sink,
+        async_runtime=async_runtime,
     )
     graph_gateway = runtime_gateways.graph_gateway
     requested_thread_id = thread_id
@@ -861,7 +890,7 @@ def cmd_interactive(
     async def _async_main_loop():
         """Async main loop with prompt_async and channel queue checking."""
         nonlocal model
-        async with get_checkpointer() as checkpointer:
+        async with _checkpointer_on_runtime(async_runtime) as checkpointer:
             startup = await _resolve_startup_session(
                 requested_thread_id,
                 dirs=state["dirs"],
@@ -1213,7 +1242,7 @@ def cmd_interactive(
                         response = await run_streaming_async(
                             ui_backend=state["ui_backend"],
                             agent=ready_agent,
-                            message=msg.content,
+                            message=msg.agent_text,
                             thread_id=state["thread_id"],
                             show_thinking=show_thinking,
                             interactive=True,
@@ -1290,6 +1319,7 @@ def cmd_interactive(
                 *,
                 target_thread_id: str | None,
                 bg_processes: dict[str, dict] | None = None,
+                notified_async_runs: dict[str, str] | None = None,
             ) -> None:
                 """Inject a batched async-task notification as a synthetic user message.
 
@@ -1324,6 +1354,7 @@ def cmd_interactive(
                         agent=ready_agent,
                         message=text,
                         bg_processes=bg_processes,
+                        notified_async_runs=notified_async_runs,
                         # Falls back to live state["thread_id"] if no override is
                         # passed (legacy / direct-call paths). Dedup reader has no
                         # fallback and returns {} for a falsey id; the asymmetry
@@ -1395,14 +1426,11 @@ def cmd_interactive(
                 ``consume_notifications`` — frozen so a mid-consume ``/new``
                 cannot make us read the wrong thread's state).
                 """
-                agent = agent_loader.agent
-                if agent is None:
-                    return {}
                 try:
                     registry = await async_notifier.read_async_tasks_from_gateway(
                         runtime_gateways.graph_gateway,
                         GraphTarget(
-                            local_graph=agent,
+                            local_graph=agent_loader.agent,
                             **state["dirs"].metadata(),
                         ),
                         target_thread_id,
@@ -1479,7 +1507,7 @@ def cmd_interactive(
                         )
                         try:
                             await async_notifier.consume_notifications(
-                                run_message=lambda text, notifs, *, bg_processes=None, _tid=current_tid: (
+                                run_message=lambda text, notifs, *, bg_processes=None, notified_async_runs=None, _tid=current_tid: (
                                     _run_serialized_turn(
                                         turn_lock,
                                         lambda: _inject_notification_message(
@@ -1487,6 +1515,7 @@ def cmd_interactive(
                                             notifs,
                                             target_thread_id=_tid,
                                             bg_processes=bg_processes,
+                                            notified_async_runs=notified_async_runs,
                                         ),
                                     )
                                 ),

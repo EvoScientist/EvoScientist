@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Collection, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias
 
@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
     from langgraph.types import Command
 
+    from ..backends import ParkedCloseReason
     from ..middleware.events import SessionEvents
 
 GraphEvent: TypeAlias = dict[str, Any]
@@ -124,6 +125,8 @@ class RunRequest:
     """A ``/goal`` request; the run then carries no message (``message`` is ``""``)."""
     bg_processes: dict[str, dict] | None = None
     """Terminal process records to checkpoint with a notification message."""
+    notified_async_runs: dict[str, str] | None = None
+    """Map of async run IDs to task IDs announced in this notification message."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,6 +300,42 @@ class GraphGateway(Protocol):
         and the server refuses state writes until it stops. A local backend
         has nothing in flight between turns and returns ``True`` at once.
         """
+
+    async def cancel(self, target: GraphTarget, thread_id: str) -> None:
+        """Stop what runs on the thread and close what it left open as stopped.
+
+        Closes a pause, and the calls a run cut mid-step left without a
+        result; a clean thread with nothing running is left as it is. Raises
+        when the thread could not be closed. A stop that does not settle
+        within a few seconds is logged: the runs may still be going, and the
+        next message closes the pause once the thread is idle.
+        A local backend's run is stopped by cancelling its task, so there it
+        only closes the thread.
+        """
+
+    async def queue_close(
+        self,
+        target: GraphTarget,
+        thread_id: str,
+        *,
+        reason: ParkedCloseReason,
+        interrupt_ids: Collection[str] | None = None,
+    ) -> str | None:
+        """Close the thread's pause as *reason* once the runs before it end.
+
+        A server backend queues a run that closes the pause without another
+        model step (``CLOSE_PAUSE_KEY``) and returns its id at once, for
+        ``join_run``; the other tasks of the paused step finish first, and
+        the thread reads busy until the close has run. A stop cancels it with
+        the thread's other runs. With *interrupt_ids*, a thread no longer parked
+        at any of them has moved on and is left as it is. A local backend has
+        nothing running between turns: it closes at once and returns
+        ``None``.
+        """
+
+    async def join_run(self, target: GraphTarget, thread_id: str, run_id: str) -> str:
+        """Wait for the thread's run *run_id* to end; return its status
+        (``success``, ``error``, ``interrupted`` for a cancelled run)."""
 
     async def update_state_values(
         self,

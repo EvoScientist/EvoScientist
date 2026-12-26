@@ -139,6 +139,15 @@ class AsyncRuntime:
                 and not self._stopped.is_set()
             )
 
+    def is_current_loop(self) -> bool:
+        """Return whether the caller is running on this runtime's loop."""
+        try:
+            caller_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        with self._lock:
+            return caller_loop is self._loop
+
     def start(self) -> None:
         """Start the loop thread idempotently and wait until it serves work."""
         with self._lock:

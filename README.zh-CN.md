@@ -243,6 +243,7 @@ EvoSci -p "分析 results.csv"                  # 单次运行（长提示可用
 EvoSci --workdir /path/to/project             # 在指定项目目录启动
 EvoSci -m run                                 # 每个会话使用独立隔离的工作区
 EvoSci serve                                  # 无头模式（用于即时通讯渠道）
+EvoSci acp                                    # 供 Zed 等编辑器接入（见 docs/guides/acp.md）
 EvoSci deploy                                 # 独立 LangGraph 后端（程序集成可加 --json）
 EvoSci -p "query" --output-format stream-json # stdout 输出 JSONL 事件流（见 docs/guides/stream-json.md）
 EvoSci -p "query" --rubric @criteria.md       # 按验收清单自动评分修订（见 docs/guides/rubric.md）
@@ -262,7 +263,7 @@ EvoSci -p "query" --rubric @criteria.md       # 按验收清单自动评分修�
 
 **审批与安全：**
 - 默认情况下 shell 命令需要确认。可用 `--auto-approve` 跳过确认，用 `EvoSci config set shell_allow_list "pytest,ruff"` 让指定的命令前缀免确认运行，或在任意确认提示中对本次会话全部放行（TUI 里按 `3`、频道里回复 `3`，经典 CLI 里选 **Approve all (session)**）。
-- 放行列表只匹配命令前缀，而智能体写文件无需确认。只要放行的命令能运行代码——`python`、`pip`、`git`，或对智能体自己写的测试文件运行 `pytest`——智能体就能不经确认运行任意代码，所以只放行那些你每次都会批准的命令。
+- 放行列表只匹配命令前缀，而智能体在工作区里写文件无需确认（EvoScientist 自己的设置和数据除外）。只要放行的命令能运行代码——`python`、`pip`、`git`，或对智能体自己写的测试文件运行 `pytest`——智能体就能不经确认运行任意代码，所以只放行那些你每次都会批准的命令。
 - **危险模式**会跳过审批提示并解除工作区沙箱——仅在完全信任任务时使用。`--dangerous` 只作用于当前会话自己的智能体；`EvoSci config set dangerous_mode true` 会持久生效，并同样作用于后台服务与 WebUI。详见 [SECURITY.md](SECURITY.md)。
 - 关闭澄清提问：`EvoSci config set enable_ask_user false`。
 
@@ -326,6 +327,7 @@ for state in EvoScientist_agent.stream(
 - **[订阅登录](docs/recipes/subscription-oauth.md)** — 无需 API Key，使用 Claude Pro/Max（`ccproxy`）与 ChatGPT Plus/Pro
 - **[目标（`/goal`）](docs/guides/goal.md)** 与 **[验收清单（`--rubric` / `/rubric`）](docs/guides/rubric.md)** — 自动检查的验收标准
 - **[模型重试](docs/guides/model-retry.md)** — 临时故障的重试预算与备用模型链
+- **[编辑器接入（ACP）](docs/guides/acp.md)** — 在 Zed 等支持 agent 的编辑器中使用 EvoScientist
 - **[`stream-json` 协议](docs/guides/stream-json.md)** — 面向 SDK 与脚本的无头 JSONL 集成
 - **[macOS 7×24 小时部署](docs/recipes/deployment-macos-24h.md)** 与 **[文献综述示例](docs/examples/survey-literature/README.md)**
 - **[安全策略](SECURITY.md)** — 信任模型与漏洞报告

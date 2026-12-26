@@ -127,8 +127,6 @@ def _expected(root: Path, case: str):
     [
         "unchanged",
         "modified",
-        "replaced",
-        "alias",
         "initial-unchanged",
         "initial-modified",
         "text-only",
@@ -270,6 +268,7 @@ async def _serve_handler(monkeypatch, workspace, msg, gateway):
 async def _tui_handler(monkeypatch, workspace, msg, gateway):
     from unittest.mock import AsyncMock, MagicMock
 
+    from EvoScientist.cli.widgets.user_message import UserMessage
     from EvoScientist.gateway import RuntimeGateways
     from EvoScientist.paths import SessionDirs
     from tests.fakes.tui import capture_app
@@ -285,24 +284,32 @@ async def _tui_handler(monkeypatch, workspace, msg, gateway):
             app, "_await_agent_ready", AsyncMock(return_value=MagicMock())
         )
         await app._process_channel_message(msg)
+        assert str(app.query_one(UserMessage).render()) == f"> {msg.content}"
 
 
-@pytest.mark.parametrize("handler", [_serve_handler, _rich_handler, _tui_handler])
+_ALL_CASES = [
+    "unchanged",
+    "modified",
+    "replaced",
+    "alias",
+    "initial-unchanged",
+    "initial-modified",
+    "text-only",
+    "multiple",
+]
+_WIRING_CASES = ["unchanged", "modified", "initial-unchanged", "initial-modified"]
+
+
+# Every file-state case runs on serve; rich and tui share its bridge, so they
+# only need the reply and initial-media wiring cases.
 @pytest.mark.parametrize(
-    "case",
-    [
-        "unchanged",
-        "modified",
-        "replaced",
-        "alias",
-        "initial-unchanged",
-        "initial-modified",
-        "text-only",
-        "multiple",
-    ],
+    ("case", "handler"),
+    [(case, _serve_handler) for case in _ALL_CASES]
+    + [(case, _rich_handler) for case in _WIRING_CASES]
+    + [(case, _tui_handler) for case in _WIRING_CASES],
 )
 async def test_channel_question_answer_attachments(
-    monkeypatch, workspace, handler, case
+    monkeypatch, workspace, capsys, handler, case
 ):
     import queue
 
@@ -339,6 +346,7 @@ async def test_channel_question_answer_attachments(
         media=inbound.media,
         bus_ref=bus,
         channel_ref=channel,
+        is_group=True,
     )
     channel_mod._register_channel_request(msg)
     gateway = FakeGraphGateway(
@@ -353,7 +361,9 @@ async def test_channel_question_answer_attachments(
         )
         await asyncio.wait_for(reply, timeout=5)
         assert len(gateway.requests) == 2
-        assert gateway.requests[0].message == msg.content
+        # Only the agent sees who wrote in the group; the terminal shows the text.
+        assert gateway.requests[0].message == f"[from: user] {msg.content}"
+        assert "[from:" not in capsys.readouterr().out
         assert sent == _expected(workspace.root, case)
         assert channel_mod._message_queue.empty()
         assert channel_mod._reply_registry._pending == {}

@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Collection
 from contextlib import aclosing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -37,6 +37,8 @@ from .interaction import (
     ApprovalPolicy,
     InteractionIO,
     PendingReplyRegistry,
+    agent_message_text,
+    is_stop_command,
     resolve_approval,
     resolve_ask_user,
 )
@@ -50,6 +52,13 @@ logger = logging.getLogger(__name__)
 # A message that finds the conversation's thread busy with an earlier run is
 # sent again once the run ends, for at most this long.
 BUSY_THREAD_RETRY_SECONDS = 600.0
+# An answer sent while the step's other tasks still run is queued behind them
+# on the server: its run gets this long to start, instead of the idle timeout.
+RESUME_WAIT_SECONDS = 3600.0
+RESUME_WAIT_NOTICE = (
+    "The other tasks of this step are still running; your answer is applied "
+    "when they finish."
+)
 BUSY_THREAD_WAIT_NOTICE = (
     "An earlier task is still running in this conversation. "
     "Your message will be sent when it finishes."
@@ -57,6 +66,7 @@ BUSY_THREAD_WAIT_NOTICE = (
 BUSY_THREAD_GAVE_UP_NOTICE = (
     "The earlier task is still running. Please send your message again later."
 )
+REFEED_NOT_SENT_NOTICE = "Your last message was not sent; please send it again."
 PAUSE_NOT_CLOSED_NOTICE = (
     "The open approval or question in this conversation could not be closed, "
     "so your message was not sent. Send it again to start a new conversation."
@@ -81,13 +91,16 @@ class ConsumerMetrics:
 async def _timeout_aiter(
     agen: AsyncIterator[T],
     idle_timeout: float,
+    *,
+    first_timeout: float | None = None,
 ) -> AsyncIterator[T]:
     """Wrap an async iterator with a per-yield idle timeout.
 
     If ``__anext__()`` does not produce a value within *idle_timeout*
     seconds, :class:`asyncio.TimeoutError` is raised.  Continuous
     yielding resets the timer each time, so only a truly stalled
-    generator will trigger the timeout.
+    generator will trigger the timeout.  *first_timeout*, when given, is
+    the time allowed for the first value only.
 
     The timeout uses :func:`asyncio.timeout` rather than
     :func:`asyncio.wait_for`: before Python 3.12 ``wait_for`` runs the
@@ -95,13 +108,15 @@ async def _timeout_aiter(
     different task and context than the one that later closes it.
     """
     ait = agen.__aiter__()
+    timeout = idle_timeout if first_timeout is None else first_timeout
     try:
         while True:
             try:
-                async with asyncio.timeout(idle_timeout):
+                async with asyncio.timeout(timeout):
                     item = await ait.__anext__()
             except StopAsyncIteration:
                 return
+            timeout = idle_timeout
             yield item
     finally:
         if hasattr(ait, "aclose"):
@@ -204,6 +219,7 @@ class _ConsumerIO(InteractionIO):
         self._msg = msg
         self._session_key = session_key
         self._last_reply_message: InboundMessage | None = None
+        self.last_reply: str | None = None
         self._received_files = received_files
         channel = consumer._get_channel(msg.channel)
         self.capabilities = (
@@ -226,6 +242,7 @@ class _ConsumerIO(InteractionIO):
         reply = await self._consumer._reply_registry.wait_event(
             self._session_key, timeout
         )
+        self.last_reply = None if reply is None else reply.content
         if reply is None:
             self._last_reply_message = None
             return None
@@ -257,7 +274,8 @@ class InboundConsumer:
     agent:
         The local agent object used by local graph gateway targets.
     thread_id:
-        Default thread ID for agent conversations.
+        Thread ID prefix for local agent conversations, suffixed by channel
+        and chat ID. When empty, the gateway creates each chat's thread ID.
     workspace:
         The channel's project: every turn's target names it.
     graph_gateway:
@@ -320,7 +338,7 @@ class InboundConsumer:
         self._on_message_sent = on_message_sent
         self._sessions: OrderedDict[str, str] = (
             OrderedDict()
-        )  # sender_id -> thread_id (LRU)
+        )  # session_key -> thread_id (LRU)
 
         # Per-chat locks: same chat is processed serially (bounded)
         self._chat_locks: dict[str, asyncio.Lock] = {}
@@ -347,26 +365,26 @@ class InboundConsumer:
         self._reply_registry = PendingReplyRegistry()
         self._approval_policy = ApprovalPolicy()
 
-    async def _get_thread_id(self, sender_id: str) -> str:
-        """Get or create a thread ID for the given sender.
+    async def _get_thread_id(self, session_key: str) -> str:
+        """Get or create a thread ID for the given channel and chat.
 
-        Uses LRU ordering: recently accessed senders are moved to the
-        end, so eviction always removes the least-recently-active sender.
+        Uses LRU ordering: recently accessed chats are moved to the
+        end, so eviction always removes the least-recently-active chat.
         """
-        if sender_id in self._sessions:
-            self._sessions.move_to_end(sender_id)
-            return self._sessions[sender_id]
+        if session_key in self._sessions:
+            self._sessions.move_to_end(session_key)
+            return self._sessions[session_key]
 
         if len(self._sessions) >= _MAX_SESSIONS:
             # Evict the least-recently-used entry
             self._sessions.popitem(last=False)
         if self.thread_id:
-            self._sessions[sender_id] = f"{self.thread_id}:{sender_id}"
+            self._sessions[session_key] = f"{self.thread_id}:{session_key}"
         else:
-            self._sessions[sender_id] = await self.graph_gateway.create_thread(
+            self._sessions[session_key] = await self.graph_gateway.create_thread(
                 self._target
             )
-        return self._sessions[sender_id]
+        return self._sessions[session_key]
 
     @property
     def _target(self) -> GraphTarget:
@@ -478,17 +496,22 @@ class InboundConsumer:
         # of starting a fresh agent turn.  The engine parses it (stop /
         # cancel / choice / approval grammar), so the registry only routes
         # text plus the original inbound context — one path for both flows.
-        if self._reply_registry.try_resolve(session_key, msg.content, context=msg):
+        if msg.content and self._reply_registry.try_resolve(
+            session_key, msg.content, context=msg
+        ):
             return
 
         # Resolved only for real agent turns — a consumed prompt reply must
-        # not create a graph thread or touch the sender-session LRU.
+        # not create a graph thread or touch the chat-session LRU.
         channel = self._get_channel(msg.channel)
 
         async with self._chat_locks[session_key]:
-            # Under the lock: the turn before may have dropped the sender's
+            # An earlier turn may have claimed all of a bare mention's history.
+            if not msg.content and not msg.media and not msg.agent_content:
+                return
+            # Under the lock: the turn before may have dropped the chat's
             # thread (a pause it could not close).
-            thread_id = await self._get_thread_id(msg.sender_id)
+            thread_id = await self._get_thread_id(session_key)
             refeed = await self._stream_with_hitl(msg, channel, thread_id, session_key)
 
         # An unrecognized reply to a pending approval rejects the action and
@@ -504,7 +527,7 @@ class InboundConsumer:
                 if len(self._chat_locks) > _MAX_CHAT_LOCKS:
                     self._evict_chat_locks()
             async with self._chat_locks[session_key]:
-                thread_id = await self._get_thread_id(refeed.sender_id)
+                thread_id = await self._get_thread_id(session_key)
                 refeed = await self._stream_with_hitl(
                     refeed, channel, thread_id, session_key
                 )
@@ -532,17 +555,57 @@ class InboundConsumer:
             )
         )
 
-    async def _close_parked(self, thread_id: str, reason: ParkedCloseReason) -> None:
-        """Close the pause this turn ends at; the turn ends the same if that fails."""
-        from ..backends import close_parked_checkpoint
+    async def _close_parked(
+        self,
+        msg: InboundMessage,
+        thread_id: str,
+        reason: ParkedCloseReason,
+        *,
+        stopped: bool = False,
+        pauses: Collection[Any] = (),
+    ) -> None:
+        """Close the pause this turn ends at; the turn ends the same if that fails.
 
-        try:
-            await close_parked_checkpoint(
+        A decline or an unanswered pause is closed by the server once the
+        other tasks of the step finish (``queue_pause_close``): the turn ends
+        at once, and the thread's next message waits while the thread is
+        busy. That close covers only *pauses* (the turn's interrupt ids).
+        A stop does not wait: it cancels the other tasks.
+        """
+        from ..backends import (
+            QUEUED_CLOSE_NOTICE,
+            QUEUED_CLOSE_REASONS,
+            close_parked_checkpoint,
+            close_stopped_pause,
+            is_interrupt_id,
+            queue_pause_close,
+        )
+
+        if reason in QUEUED_CLOSE_REASONS and not stopped:
+
+            async def _notify() -> None:
+                await self._reply(msg, QUEUED_CLOSE_NOTICE)
+
+            # A pseudo id (no LangGraph id) leaves nothing to match: no guard.
+            ids = list(pauses)
+            await queue_pause_close(
                 self.graph_gateway,
                 self._target,
                 thread_id,
                 reason=reason,
+                interrupt_ids=ids if ids and all(map(is_interrupt_id, ids)) else None,
+                on_busy=_notify,
             )
+            return
+        try:
+            if stopped:
+                await close_stopped_pause(
+                    self.graph_gateway, self._target, thread_id, reason=reason
+                )
+            else:
+                await close_parked_checkpoint(
+                    self.graph_gateway, self._target, thread_id, reason=reason
+                )
         except Exception:
             # The close has logged why.
             logger.debug(
@@ -566,7 +629,11 @@ class InboundConsumer:
         with unrecognized text, returns the intercepted inbound reply so the
         caller can refeed it as a new agent turn after this one unwinds.
         """
-        stream_input: GraphRunInput = msg.content
+        stream_input: GraphRunInput = agent_message_text(
+            msg.agent_content, msg.sender_id, is_group=msg.is_group
+        )
+        # A reply to start a new turn once this one ends; lost if it fails.
+        refeed_msg: InboundMessage | None = None
 
         try:
             if channel:
@@ -577,7 +644,12 @@ class InboundConsumer:
             _hitl_round = 0
             _human_rounds = 0
             final_content = ""
-            interrupt_data: dict | None = None
+            # Why the turn ends once the resumed run stops: set by a decline
+            # (a refusal, a timeout, an unrecognized reply) or a spent budget.
+            # Answers given before it are still resumed; a /stop resumes none.
+            ending: ParkedCloseReason | None = None
+            # A /stop ended the turn: its close cancels the run's other tasks.
+            stopped = False
             # Total cap is checked after each stream, before the next
             # decision. The human budget is checked only when a prompt
             # would be shown (issue #469).
@@ -586,6 +658,10 @@ class InboundConsumer:
 
             # Which calls carry this chat's grant: see ``_hitl_when``.
             approve_all_carry = self._approval_policy.is_session_granted(session_key)
+
+            # Longer than the idle timeout for an answer queued behind the
+            # step's other tasks.
+            first_event_timeout: float | None = None
 
             from ..EvoScientist import file_tool_routes
             from ..stream.display import (
@@ -611,7 +687,11 @@ class InboundConsumer:
                 todo_sent = False
                 subagent_text_buffers: dict[str, tuple[str, list[str]]] = {}
                 thinking_sent = False
-                interrupt_data = None
+                # The run's pauses, in arrival order. They are asked once the
+                # stream ends: a resume re-runs every task still running, so
+                # one sent earlier runs an approved sibling command twice
+                # (#629), and a decline would cut it.
+                pauses: dict[Any, dict] = {}
 
                 async def _flush_thinking_buffer(
                     buffer: list[str] = thinking_buffer,
@@ -651,6 +731,7 @@ class InboundConsumer:
                             )
                         ),
                         self._inference_timeout,
+                        first_timeout=first_event_timeout,
                     )
                 ) as events:
                     async for event in events:
@@ -725,19 +806,35 @@ class InboundConsumer:
                         elif event_type == "done":
                             final_content = event.get("content", "") or final_content
 
-                        elif event_type == "interrupt":
-                            interrupt_data = event
-                            break  # exit async for to handle interrupt
-
-                        elif event_type == "ask_user":
-                            interrupt_data = event
-                            break  # exit async for to handle ask_user
+                        elif event_type in ("interrupt", "ask_user"):
+                            pauses.setdefault(event.get("interrupt_id"), event)
 
                 # Flush thinking
                 await _flush_thinking_buffer()
 
-                # No interrupt — normal completion
-                if interrupt_data is None:
+                if ending is not None:
+                    # The answers given before the turn's end have run; the
+                    # pauses left are closed without another model step.
+                    if ending == "round_limit":
+                        final_content = final_content or _join_subagent_text(
+                            subagent_text_buffers
+                        )
+                        break
+                    await self._close_parked(
+                        msg,
+                        thread_id,
+                        ending,
+                        stopped=stopped,
+                        pauses=pauses,
+                    )
+                    # What the resumed work said (an approved sibling's result).
+                    said = final_content or _join_subagent_text(subagent_text_buffers)
+                    if said.strip():
+                        await self._reply(msg, said)
+                    return refeed_msg
+
+                # No pause — normal completion
+                if not pauses:
                     outbound = OutboundMessage(
                         channel=msg.channel,
                         chat_id=msg.chat_id,
@@ -765,95 +862,144 @@ class InboundConsumer:
                 ):
                     break
 
-                # ask_user: send questions to channel user, collect answers
-                if interrupt_data.get("type") == "ask_user":
-                    if hitl_budget_stop(
-                        human_rounds=_human_rounds,
-                        total_rounds=_hitl_round,
-                        needs_human=True,
+                from ..backends import (
+                    answer_keeps_grant,
+                    build_combined_resume,
+                    is_interrupt_id,
+                    resume_declines,
+                )
+
+                # Ask the pauses one at a time (the chat has one reply
+                # waiter), then answer them all with one resume.
+                answers: dict[Any, Any] = {}
+                carry = True
+                person_answered = False
+                for interrupt_id, pause in pauses.items():
+                    if answers and not (
+                        is_interrupt_id(interrupt_id)
+                        and all(map(is_interrupt_id, answers))
                     ):
-                        break
-                    _human_rounds += 1  # ask_user always prompts a human
-                    result = await self._resolve_ask_user(
-                        msg,
-                        interrupt_data,
-                        session_key,
-                        received_files=received_files,
-                    )
+                        # Cannot join the other answers in one resume: it
+                        # stays parked; the next stream shows it again,
+                        # unless the turn ends and closes it.
+                        continue
 
-                    from ..backends import build_ask_user_resume
-
-                    stream_input = build_ask_user_resume(
-                        interrupt_data.get("interrupt_id"), result
-                    )
-                    approve_all_carry = self._approval_policy.is_session_granted(
-                        session_key
-                    )
-                    continue
-
-                # HITL: resolve the interrupt through the shared engine.
-                # ``resolve_approval`` handles session/config auto-approve,
-                # the approval prompt (with capability-driven buttons), the
-                # reply wait, parsing (incl. /stop), and feedback strings.
-                action_reqs = interrupt_data.get("action_requests", [])
-                io = _ConsumerIO(self, msg, session_key)
-                outcome = await resolve_approval(
-                    action_reqs,
-                    io,
-                    self._approval_policy,
-                    session_key,
-                    timeout=HITL_APPROVAL_TIMEOUT,
-                    human_budget_exhausted=hitl_budget_stop(
-                        human_rounds=_human_rounds,
-                        total_rounds=_hitl_round,
-                        needs_human=True,
-                    ),
-                )
-                if outcome.budget_exhausted:
-                    break
-                if outcome.prompted:
-                    _human_rounds += 1
-                if outcome.unrecognized_reply is not None:
-                    # Serve-mode policy: an unrecognized reply rejects the
-                    # pending action, confirms with reject feedback, and is
-                    # then processed as a new agent turn. The refeed is
-                    # returned to ``_handle_message`` so chat-lock ordering
-                    # stays serialized.
-                    await io.send(REJECTED_FEEDBACK)
-                    # Closed before the reply is fed back, so the new turn
-                    # does not land on the parked approval.
-                    await self._close_parked(thread_id, "rejected")
-                    # In this flow, the final wait_reply call is exactly the
-                    # unrecognized approval reply. ask_user does not read this.
-                    refeed_msg = io.take_reply_context()
-                    if refeed_msg is None:
-                        logger.warning(
-                            "Unrecognized approval reply had no inbound context; "
-                            "dropping refeed"
+                    # ask_user: send questions to channel user, collect answers
+                    if pause.get("type") == "ask_user":
+                        if hitl_budget_stop(
+                            human_rounds=_human_rounds,
+                            total_rounds=_hitl_round,
+                            needs_human=True,
+                        ):
+                            ending = "round_limit"
+                            break
+                        _human_rounds += 1  # ask_user always prompts a human
+                        answer = await self._resolve_ask_user(
+                            msg,
+                            pause,
+                            session_key,
+                            received_files=received_files,
                         )
-                    return refeed_msg
-                if outcome.decisions is None:
-                    # reject / timeout / stop — end the turn
-                    await self._close_parked(
-                        thread_id, "rejected" if outcome.rejected else "unanswered"
+                        if answer is None:
+                            # A stop runs nothing more, held approvals included,
+                            # and withdraws the question.
+                            answers.clear()
+                            ending = "stopped"
+                            stopped = True
+                            break
+                        answers[interrupt_id] = answer
+                        person_answered = (
+                            person_answered or answer.get("status") == "answered"
+                        )
+                        carry = carry and self._approval_policy.is_session_granted(
+                            session_key
+                        )
+                        continue
+
+                    # HITL: resolve the interrupt through the shared engine.
+                    # ``resolve_approval`` handles session/config auto-approve,
+                    # the approval prompt (with capability-driven buttons), the
+                    # reply wait, parsing (incl. /stop), and feedback strings.
+                    io = _ConsumerIO(self, msg, session_key)
+                    outcome = await resolve_approval(
+                        pause.get("action_requests", []),
+                        io,
+                        self._approval_policy,
+                        session_key,
+                        timeout=HITL_APPROVAL_TIMEOUT,
+                        human_budget_exhausted=hitl_budget_stop(
+                            human_rounds=_human_rounds,
+                            total_rounds=_hitl_round,
+                            needs_human=True,
+                        ),
                     )
-                    return None
+                    if outcome.budget_exhausted:
+                        ending = "round_limit"
+                        break
+                    if outcome.prompted:
+                        _human_rounds += 1
+                    if outcome.unrecognized_reply is not None:
+                        # Serve-mode policy: an unrecognized reply rejects the
+                        # pending action, confirms with reject feedback, and is
+                        # then processed as a new agent turn once the parked
+                        # pauses are closed, so the new turn does not land on
+                        # them. The refeed is returned to ``_handle_message``
+                        # so chat-lock ordering stays serialized.
+                        await io.send(REJECTED_FEEDBACK)
+                        # In this flow, the final wait_reply call is exactly the
+                        # unrecognized approval reply. ask_user does not read this.
+                        refeed_msg = io.take_reply_context()
+                        if refeed_msg is None:
+                            logger.warning(
+                                "Unrecognized approval reply had no inbound "
+                                "context; dropping refeed"
+                            )
+                        ending = "rejected"
+                        break
+                    if outcome.decisions is None:
+                        # reject / timeout / stop — end the turn
+                        ending = "rejected" if outcome.rejected else "unanswered"
+                        if outcome.stopped:
+                            # A stop runs nothing more, held approvals included.
+                            answers.clear()
+                            stopped = True
+                        break
+                    answers[interrupt_id] = {"decisions": outcome.decisions}
+                    person_answered = person_answered or outcome.prompted
+                    carry = carry and answer_keeps_grant(
+                        outcome.session_granted, outcome.decisions
+                    )
 
-                from ..backends import answer_keeps_grant, build_hitl_resume
-
-                stream_input = build_hitl_resume(
-                    interrupt_data.get("interrupt_id"), outcome.decisions
-                )
-                approve_all_carry = answer_keeps_grant(
-                    outcome.session_granted, outcome.decisions
-                )
+                if not answers:
+                    if ending is None or ending == "round_limit":
+                        break
+                    await self._close_parked(
+                        msg,
+                        thread_id,
+                        ending,
+                        stopped=stopped,
+                        pauses=pauses,
+                    )
+                    return refeed_msg
+                stream_input = build_combined_resume(answers)
+                approve_all_carry = carry and not resume_declines(stream_input)
+                # Sent at once also when the step's other tasks still run: the
+                # server queues it behind them, ahead of any later message, and
+                # it gets no event until its run starts.
+                first_event_timeout = None
+                if not await self.graph_gateway.wait_until_idle(
+                    self._target, thread_id, timeout=0
+                ):
+                    first_event_timeout = RESUME_WAIT_SECONDS
+                    if person_answered:
+                        await self._reply(msg, RESUME_WAIT_NOTICE)
                 # continue to next HITL round
 
             # Round budget exhausted. Close the parked checkpoint without
             # resuming the agent (a rejecting resume runs another model
             # step), send any partial answer from the last real round, then
             # the stop notice (issue #469).
-            await self._close_parked(thread_id, "round_limit")
+            await self._close_parked(msg, thread_id, "round_limit")
             logger.warning(
                 "HITL round limit reached for %s in %s", msg.sender_id, session_key
             )
@@ -876,6 +1022,8 @@ class InboundConsumer:
                     metadata=msg.metadata,
                 )
             )
+            if refeed_msg is not None:
+                await self._reply(msg, REFEED_NOT_SENT_NOTICE)
 
         except ThreadBusyError:
             # The thread is still busy with an earlier run; the message is
@@ -893,10 +1041,10 @@ class InboundConsumer:
             await self._reply(msg, BUSY_THREAD_GAVE_UP_NOTICE)
 
         except PauseNotClosedError:
-            # A chat has no /new: the sender's next message starts a new
+            # A chat has no /new: the chat's next message starts a new
             # conversation instead of meeting the same pause.
-            if self._sessions.get(msg.sender_id) == thread_id:
-                del self._sessions[msg.sender_id]
+            if self._sessions.get(session_key) == thread_id:
+                del self._sessions[session_key]
             await self._reply(msg, PAUSE_NOT_CLOSED_NOTICE)
 
         except Exception as e:
@@ -910,6 +1058,10 @@ class InboundConsumer:
                     metadata=msg.metadata,
                 )
             )
+            if refeed_msg is not None:
+                # The thread's state after the failure is unknown, so the
+                # reply is not started as a new turn.
+                await self._reply(msg, REFEED_NOT_SENT_NOTICE)
         finally:
             if channel:
                 await channel.stop_typing(msg.chat_id)
@@ -950,7 +1102,7 @@ class InboundConsumer:
         session_key: str,
         *,
         received_files: ReceivedFiles | None = None,
-    ) -> dict:
+    ) -> dict | None:
         """Handle an ask_user interrupt via the shared engine.
 
         Delegates the whole question/answer flow (prompt formatting, choice
@@ -961,11 +1113,15 @@ class InboundConsumer:
 
         Returns a dict suitable for ``Command(resume=...)``:
         ``{"answers": [...], "status": "answered"}`` or
-        ``{"status": "cancelled"}``.
+        ``{"status": "cancelled"}``; ``None`` when the reply was ``/stop``,
+        which the engine folds into ``cancelled`` like a ``cancel`` reply.
         """
         questions = event_data.get("questions", [])
         io = _ConsumerIO(self, msg, session_key, received_files=received_files)
-        return await resolve_ask_user(questions, io, timeout=ASK_USER_TIMEOUT)
+        payload = await resolve_ask_user(questions, io, timeout=ASK_USER_TIMEOUT)
+        if payload.get("status") == "cancelled" and is_stop_command(io.last_reply):
+            return None
+        return payload
 
     # ── internal ──
 

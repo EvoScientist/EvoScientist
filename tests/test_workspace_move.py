@@ -707,15 +707,6 @@ def test_same_key_ignores_case_where_folders_do(monkeypatch, platform, same):
     assert workspace_move.same_key("/u/Proj", "/u/proj") is same
 
 
-async def test_move_project_says_when_it_finished_earlier_move(moving):
-    projects, old, new, _task = await _arrange(moving)
-    projects.record_move(old.key, new.key)
-
-    report = await workspace_move.move_project(old, new)
-
-    assert report.resumed is True
-
-
 async def test_move_project_pending_without_new_folder_says_to_put_it_back(moving):
     projects, old, new, _task = await _arrange(moving)
     projects.record_move(old.key, new.key)

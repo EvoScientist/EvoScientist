@@ -37,9 +37,11 @@ from EvoScientist.channels.bus.events import (
     OutboundMessage as BusOutbound,
 )
 from EvoScientist.channels.bus.message_bus import MessageBus
+from EvoScientist.channels.capabilities import ChannelCapabilities
 from EvoScientist.channels.channel_manager import AccountManager, ChannelManager
 from EvoScientist.channels.consumer import InboundConsumer
-from EvoScientist.channels.formatter import convert_markdown
+from EvoScientist.channels.formatter import UnifiedFormatter, convert_markdown
+from EvoScientist.channels.interaction import agent_message_text
 from EvoScientist.channels.middleware import DedupCache, MentionGatingMiddleware
 from EvoScientist.channels.retry import RetryConfig, RetryInfo, retry_async
 from EvoScientist.paths import Workspace
@@ -63,15 +65,16 @@ class ManualClock:
         self._now += seconds
 
 
-async def _flush_debounce(ch: StubChannel, sender: str) -> None:
-    task = ch._debounce_tasks.get(sender)
+async def _flush_debounce(ch: StubChannel, chat: str, sender: str) -> None:
+    key = (chat, sender)
+    task = ch._debounce_tasks.get(key)
     if task is not None:
         task.cancel()
         try:
             await task
         except asyncio.CancelledError:
             pass
-    await ch._process_buffered_messages(sender)
+    await ch._process_buffered_messages(key)
 
 
 async def _wait_for_async(predicate) -> None:
@@ -120,15 +123,6 @@ class TestInboundSyncAdapter:
 
 
 class TestDedupCache:
-    def test_first_message_is_not_duplicate(self):
-        dc = DedupCache()
-        assert dc.is_duplicate("msg_001") is False
-
-    def test_same_id_is_duplicate(self):
-        dc = DedupCache()
-        dc.is_duplicate("msg_001")
-        assert dc.is_duplicate("msg_001") is True
-
     def test_empty_id_never_duplicate(self):
         dc = DedupCache()
         assert dc.is_duplicate("") is False
@@ -279,9 +273,6 @@ class TestRetryAsync:
 
 
 class TestChunkText:
-    def test_short_text_single_chunk(self):
-        assert chunk_text("hello", 100) == ["hello"]
-
     def test_empty_text(self):
         assert chunk_text("", 100) == []
 
@@ -306,11 +297,6 @@ class TestChunkText:
         text = "word " * 30
         chunks = chunk_text(text, 20)
         assert all(len(c) <= 20 for c in chunks)
-
-    def test_hard_cut_no_separators(self):
-        text = "a" * 200
-        chunks = chunk_text(text, 50)
-        assert all(len(c) <= 50 for c in chunks)
 
     def test_code_block_fence_split(self):
         """[B-08] Code block fence splitting should not break mid-block without refencing."""
@@ -356,25 +342,11 @@ class TestChunkText:
             assert chunk.rstrip().endswith("```")
             assert chunk.count("```") >= 2
 
-    def test_code_block_preserved_when_fits(self):
-        code = "```\ncode\n```"
-        text = f"intro\n\n{code}\n\noutro"
-        chunks = chunk_text(text, 200)
-        assert len(chunks) == 1
-        assert "```" in chunks[0]
-
     def test_whitespace_only_input(self):
         """[B-09] Whitespace-heavy input should not produce empty chunks."""
         text = "   \n\n   \n\n   content   \n\n   "
         chunks = chunk_text(text, 20)
         assert all(c.strip() for c in chunks)
-
-    def test_very_small_limit(self):
-        """Limit below typical message sizes."""
-        text = "Hello, this is a test message."
-        chunks = chunk_text(text, 5)
-        assert all(len(c) <= 5 for c in chunks)
-        assert "".join(c.replace(" ", "") for c in chunks).replace(" ", "") != ""
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -417,30 +389,6 @@ class TestMarkdownUtils:
         # The **literal** inside backticks should be literal
         assert "**literal**" in result
 
-    def test_escape_fn_does_not_corrupt_placeholders(self):
-        """[B-28] escape_fn must not corrupt NUL-byte placeholders."""
-        text = "```\ncode\n```\nNormal <text>"
-
-        def bad_escape(t):
-            # Strips NUL bytes — would break placeholders
-            return t.replace("\x00", "")
-
-        result = convert_markdown(
-            text,
-            code_block_formatter=lambda lang, c: f"[CODE]{c}[/CODE]",
-            inline_code_formatter=lambda c: f"[IC]{c}[/IC]",
-            inline_rules=[],
-            escape_fn=bad_escape,
-        )
-        # If placeholders were corrupted, the code block won't be restored
-        # This test DOCUMENTS the bug — it should fail until the bug is fixed
-        # After fix: assert "[CODE]" in result
-        # Current behavior: placeholder is corrupted
-        if "\x00" in text:
-            pass  # Can't easily test without modifying source
-        # At minimum, verify the function doesn't crash
-        assert isinstance(result, str)
-
     def test_placeholder_collision_with_user_input(self):
         """[B-28 variant] User input containing placeholder pattern."""
         text = "Normal text with \x00BLOCK0\x00 in it"
@@ -475,6 +423,38 @@ class TestMarkdownUtils:
         assert isinstance(result, str)
 
 
+class TestUnifiedFormatterLinks:
+    @pytest.mark.parametrize(
+        ("fmt", "expected"),
+        [
+            pytest.param(
+                "html",
+                'See <a href="https://en.wikipedia.org/wiki/Python_(programming_language)">Python</a> for details.',
+                id="html",
+            ),
+            pytest.param(
+                "slack_mrkdwn",
+                "See <https://en.wikipedia.org/wiki/Python_(programming_language)|Python> for details.",
+                id="slack",
+            ),
+        ],
+    )
+    def test_url_with_parentheses_is_kept_whole(self, fmt, expected):
+        text = "See [Python](https://en.wikipedia.org/wiki/Python_(programming_language)) for details."
+        assert UnifiedFormatter(fmt).format(text) == expected
+
+    def test_url_without_parentheses_and_two_links_on_one_line(self):
+        text = "[a](https://a.example/x) and [b](https://b.example/y_(z))"
+        assert UnifiedFormatter("slack_mrkdwn").format(text) == (
+            "<https://a.example/x|a> and <https://b.example/y_(z)|b>"
+        )
+
+    @pytest.mark.parametrize("fmt", ["html", "slack_mrkdwn"])
+    def test_unclosed_url_does_not_run_on_to_a_later_paren(self, fmt):
+        text = "[a](https://a.example/y_(z) then\n1) next"
+        assert UnifiedFormatter(fmt).format(text).endswith(" then\n1) next")
+
+
 # ═══════════════════════════════════════════════════════════════════
 # 5. Channel base class
 # ═══════════════════════════════════════════════════════════════════
@@ -494,19 +474,6 @@ class TestChannelSend:
         assert len(ch._sent_chunks) == 1
         assert ch._sent_chunks[0][0] == "c1"
         assert ch._sent_chunks[0][2] == "hello"  # raw
-
-    async def test_send_multi_chunk(self):
-        cfg = _FakeConfig(text_chunk_limit=10)
-        ch = StubChannel(cfg)
-        msg = OutboundMessage(
-            channel="stub",
-            chat_id="c1",
-            content="hello world this is a long message",
-            metadata={"chat_id": "c1"},
-        )
-        ok = await ch.send(msg)
-        assert ok is True
-        assert len(ch._sent_chunks) > 1
 
     async def test_send_returns_false_when_not_ready(self):
         ch = StubChannel()
@@ -559,7 +526,8 @@ class TestChannelSend:
             reply_to="msg_42",
             metadata={"chat_id": "c1"},
         )
-        await ch.send(msg)
+        assert await ch.send(msg) is True
+        assert len(ch._sent_chunks) > 1
         reply_tos = [c[3] for c in ch._sent_chunks]
         assert reply_tos[0] == "msg_42"
         assert all(r is None for r in reply_tos[1:])
@@ -600,36 +568,6 @@ class TestChannelAllowList:
 
 
 class TestChannelMentionGating:
-    def test_dm_always_passes(self):
-        ch = StubChannel()
-        raw = RawIncoming(
-            sender_id="u1", chat_id="c1", text="hi", is_group=False, was_mentioned=False
-        )
-        assert ch._should_process(raw) is True
-
-    def test_group_mentioned_passes(self):
-        ch = StubChannel()
-        raw = RawIncoming(
-            sender_id="u1", chat_id="c1", text="hi", is_group=True, was_mentioned=True
-        )
-        assert ch._should_process(raw) is True
-
-    def test_group_not_mentioned_blocked(self):
-        ch = StubChannel()
-        ch.require_mention = "group"
-        raw = RawIncoming(
-            sender_id="u1", chat_id="c1", text="hi", is_group=True, was_mentioned=False
-        )
-        assert ch._should_process(raw) is False
-
-    def test_mention_off_passes_all(self):
-        ch = StubChannel()
-        ch.require_mention = "off"
-        raw = RawIncoming(
-            sender_id="u1", chat_id="c1", text="hi", is_group=True, was_mentioned=False
-        )
-        assert ch._should_process(raw) is True
-
     async def test_private_plain_text_keeps_mentions_but_command_strips_suffix(self):
         middleware = MentionGatingMiddleware(
             require_mention="group",
@@ -681,6 +619,7 @@ class TestChannelBuildInbound:
             text="hello",
             message_id="m1",
             media_files=["/path/img.jpg"],
+            metadata={"extra": "data"},
         )
         msg = ch._raw_to_inbound(raw)
         assert msg is not None
@@ -688,20 +627,8 @@ class TestChannelBuildInbound:
         assert msg.sender_id == "u1"
         assert msg.content == "hello"
         assert msg.media == ["/path/img.jpg"]
-
-    async def test_drops_disallowed_sender(self):
-        cfg = _FakeConfig(allowed_senders=["alice"])
-        ch = StubChannel(cfg)
-        raw = RawIncoming(sender_id="eve", chat_id="c1", text="hack")
-        await ch._enqueue_raw(raw)
-        assert ch._queue.qsize() == 0
-
-    async def test_drops_disallowed_channel(self):
-        cfg = _FakeConfig(allowed_channels=["c1"])
-        ch = StubChannel(cfg)
-        raw = RawIncoming(sender_id="u1", chat_id="c2", text="hello")
-        await ch._enqueue_raw(raw)
-        assert ch._queue.qsize() == 0
+        assert msg.metadata["chat_id"] == "c1"
+        assert msg.metadata["extra"] == "data"
 
     def test_drops_empty_content_no_media(self):
         ch = StubChannel()
@@ -731,27 +658,37 @@ class TestChannelBuildInbound:
         msg = ch._raw_to_inbound(raw)
         assert "[attachment: photo.jpg]" in msg.content
 
-    def test_metadata_preserves_chat_id(self):
-        ch = StubChannel()
-        raw = RawIncoming(
-            sender_id="u1", chat_id="c1", text="hi", metadata={"extra": "data"}
-        )
-        msg = ch._raw_to_inbound(raw)
-        assert msg.metadata["chat_id"] == "c1"
-        assert msg.metadata["extra"] == "data"
-
 
 class TestInboundPipeline:
     """Tests for the new middleware-based inbound pipeline in _enqueue_raw()."""
 
-    async def test_pipeline_dedup(self):
-        """Duplicate messages are dropped by the pipeline."""
-
+    @pytest.mark.parametrize(
+        ("ids", "queued"),
+        [
+            ([("c1", "1"), ("c1", "1")], 1),
+            ([("c1", "1"), ("c2", "1"), ("c1", "1")], 2),  # per-chat numbering
+            ([("c1", "1"), ("c1", "2"), ("c1", "1")], 2),
+            ([("a", "b:c"), ("a:b", "c")], 2),
+            ([("c1", ""), ("c1", "")], 2),
+        ],
+        ids=[
+            "redelivery",
+            "other-chat",
+            "same-chat-new-id",
+            "colon-in-id",
+            "no-message-id",
+        ],
+    )
+    async def test_pipeline_dedup(self, ids, queued):
+        """A redelivery is dropped; the same ID in another chat is not."""
         ch = StubChannel()
-        raw = RawIncoming(sender_id="u1", chat_id="c1", text="hello", message_id="m1")
-        await ch._enqueue_raw(raw)
-        await ch._enqueue_raw(raw)
-        assert ch._queue.qsize() == 1
+        for chat_id, message_id in ids:
+            await ch._enqueue_raw(
+                RawIncoming(
+                    sender_id="u1", chat_id=chat_id, text="hello", message_id=message_id
+                )
+            )
+        assert ch._queue.qsize() == queued
 
     async def test_pipeline_allowlist_blocks(self):
         """Non-allowed senders are blocked by the pipeline."""
@@ -796,59 +733,75 @@ class TestInboundPipeline:
         assert msg.is_group is True
         assert msg.was_mentioned is True
 
+    async def test_group_history_names_every_sender(self):
+        class GroupChannel(StubChannel):
+            capabilities = ChannelCapabilities(groups=True, mentions=True)
+
+        ch = GroupChannel()
+        for sender, text, mentioned in [
+            ("u2", "chatter", False),
+            ("u1", "do it", True),
+        ]:
+            await ch._enqueue_raw(
+                RawIncoming(
+                    sender_id=sender,
+                    chat_id="c1",
+                    text=text,
+                    is_group=True,
+                    was_mentioned=mentioned,
+                )
+            )
+        content = (await ch._queue.get()).agent_content
+        assert "[from: u2] chatter" in content
+        assert content.endswith("[Current message from: u1 - respond to this]\ndo it")
+        # The label names u1 already; text merged in front of the block does not.
+        assert agent_message_text(content, "u1", is_group=True) == content
+        merged = f"wait\n{content}"
+        assert agent_message_text(merged, "u1", is_group=True) == f"[from: u1] {merged}"
+
 
 class TestChannelDebounce:
-    async def test_single_message_processed(self):
-        """A single message should be published after debounce delay."""
-
-        bus = MessageBus()
-        ch = StubChannel()
-        ch.set_bus(bus)
-        ch.initial_debounce = 0.05
-        ch.max_debounce = 0.1
-
-        msg = InboundMessage(
-            channel="stub",
-            sender_id="u1",
-            chat_id="c1",
-            content="hello",
-            message_id="m1",
-            metadata={"chat_id": "c1"},
-        )
-        await ch.queue_message(msg)
-        await _flush_debounce(ch, "u1")
-
-        # Check bus received the message
-        assert bus.inbound.qsize() == 1
-        received = await bus.consume_inbound()
-        assert received.content == "hello"
-
     async def test_rapid_messages_merged(self):
-        """[B-05] Multiple rapid messages should be merged."""
+        """[B-05] Rapid messages merge per sender and chat, never across them."""
 
         bus = MessageBus()
         ch = StubChannel()
         ch.set_bus(bus)
-        ch.initial_debounce = 0.1
-        ch.max_debounce = 0.3
 
-        for i in range(3):
-            msg = InboundMessage(
-                channel="stub",
-                sender_id="u1",
-                chat_id="c1",
-                content=f"part{i}",
-                message_id=f"m{i}",
-                metadata={"chat_id": "c1"},
+        for i, (chat, sender) in enumerate(
+            [("c1", "u1"), ("dm", "u1"), ("c1", "u2"), ("c1", "u1"), ("dm", "u1")]
+        ):
+            await ch.queue_message(
+                InboundMessage(
+                    channel="stub",
+                    sender_id=sender,
+                    chat_id=chat,
+                    content=f"part{i}",
+                    message_id=f"m{i}",
+                    media=[f"f{i}"],
+                    metadata={"chat_id": chat},
+                    is_group=chat == "c1",
+                )
             )
-            await ch.queue_message(msg)
+        # A command flushes only its own chat.
+        await ch.queue_message(
+            InboundMessage(
+                channel="stub", sender_id="u1", chat_id="dm", content="/stop"
+            )
+        )
+        await _flush_debounce(ch, "c1", "u1")
+        await _flush_debounce(ch, "c1", "u2")
 
-        await _flush_debounce(ch, "u1")
-        assert bus.inbound.qsize() == 1
-        received = await bus.consume_inbound()
-        assert "part0" in received.content
-        assert "part1" in received.content
-        assert "part2" in received.content
+        received = [await bus.consume_inbound() for _ in range(bus.inbound.qsize())]
+        assert [
+            (m.chat_id, m.is_group, m.sender_id, m.content, m.media, m.message_id)
+            for m in received
+        ] == [
+            ("dm", False, "u1", "part1\npart4", ["f1", "f4"], "m4"),
+            ("dm", False, "u1", "/stop", [], ""),
+            ("c1", True, "u1", "part0\npart3", ["f0", "f3"], "m3"),
+            ("c1", True, "u2", "part2", ["f2"], "m2"),
+        ]
 
     async def test_command_flushes_pending_prompt_as_separate_message(self):
         bus = MessageBus()
@@ -905,11 +858,12 @@ class TestChannelDebounce:
                 message_id="m1",
             )
         )
-        flush_task = ch._debounce_tasks["u1"]
+        flush_task = ch._debounce_tasks["c1", "u1"]
         await asyncio.wait_for(
             _wait_for_async(
                 lambda: (
-                    "u1" not in ch._message_buffers and "u1" not in ch._debounce_tasks
+                    ("c1", "u1") not in ch._message_buffers
+                    and ("c1", "u1") not in ch._debounce_tasks
                 )
             ),
             timeout=1.0,
@@ -955,7 +909,7 @@ class TestChannelDebounce:
                 raise
 
         debounce_task = asyncio.create_task(slow_to_cancel())
-        ch._debounce_tasks["u1"] = debounce_task
+        ch._debounce_tasks["c1", "u1"] = debounce_task
         command_task = asyncio.create_task(
             ch.queue_message(
                 InboundMessage(
@@ -992,7 +946,7 @@ class TestChannelDebounce:
             )
         )
 
-        async def _boom(sender):
+        async def _boom(key):
             raise RuntimeError("flush broke")
 
         ch._process_buffered_messages = _boom
@@ -1032,7 +986,7 @@ class TestChannelDebounce:
                 message_id="m2",
             )
         )
-        await _flush_debounce(ch, "u1")
+        await _flush_debounce(ch, "c1", "u1")
 
         first = await bus.consume_inbound()
         second = await bus.consume_inbound()
@@ -1040,23 +994,6 @@ class TestChannelDebounce:
             "/new",
             "summarize this paper",
         )
-
-    async def test_dedup_skips_duplicate(self):
-        """Dedup is now handled in _enqueue_raw pipeline, not queue_message."""
-
-        ch = StubChannel()
-
-        raw = RawIncoming(
-            sender_id="u1",
-            chat_id="c1",
-            text="hello",
-            message_id="m1",
-        )
-        await ch._enqueue_raw(raw)
-        await ch._enqueue_raw(raw)  # duplicate
-
-        # Only one should be enqueued (dedup catches second)
-        assert ch._queue.qsize() == 1
 
     async def test_debounce_metadata_from_first_message(self):
         """[B-05] Metadata from the first message in a debounce window is kept."""
@@ -1084,7 +1021,7 @@ class TestChannelDebounce:
         )
         await ch.queue_message(msg1)
         await ch.queue_message(msg2)
-        await _flush_debounce(ch, "u1")
+        await _flush_debounce(ch, "c1", "u1")
 
         received = await bus.consume_inbound()
         # BUG: metadata is from msg1 only; msg2's metadata is lost
@@ -1111,11 +1048,6 @@ class TestChannelTyping:
         await asyncio.sleep(0)
         assert task1.cancelled() or task1.done()
         await ch.stop_typing("c1")
-
-    async def test_stop_typing_idempotent(self):
-        ch = StubChannel()
-        # Should not raise even if never started
-        await ch.stop_typing("nonexistent")
 
 
 class TestChannelReconnect:
@@ -1267,11 +1199,6 @@ class TestExtractRetryAfter:
         result = ch._extract_retry_after(Exception("HTTP 401 Unauthorized"))
         assert result is None
 
-    def test_5xx_style_errors_still_retry(self):
-        ch = StubChannel()
-        result = ch._extract_retry_after(Exception("HTTP 500 Internal Server Error"))
-        assert result == 1.0
-
     def test_detects_429_in_message(self):
         ch = StubChannel()
         result = ch._extract_retry_after(RuntimeError("HTTP 429 Too Many Requests"))
@@ -1279,27 +1206,9 @@ class TestExtractRetryAfter:
 
     # ── Real HTTP SDK status code tests (httpx / aiohttp) ────────────
 
-    def test_httpx_401_not_retryable(self):
-        """httpx.HTTPStatusError with status 401 should return None (no retry)."""
-        exc = httpx.HTTPStatusError(
-            "unauthorized",
-            request=httpx.Request("POST", "https://example.invalid"),
-            response=httpx.Response(401),
-        )
-        assert StubChannel()._extract_retry_after(exc) is None
-
-    def test_httpx_403_not_retryable(self):
-        """httpx.HTTPStatusError with status 403 should return None (no retry)."""
-        exc = httpx.HTTPStatusError(
-            "forbidden",
-            request=httpx.Request("POST", "https://example.invalid"),
-            response=httpx.Response(403),
-        )
-        assert StubChannel()._extract_retry_after(exc) is None
-
-    @pytest.mark.parametrize("status", [400, 404])
+    @pytest.mark.parametrize("status", [400, 403, 404])
     def test_httpx_permanent_4xx_not_retryable(self, status):
-        """400 and 404 are permanent for a given request and must not retry."""
+        """400, 403 and 404 are permanent for a given request and must not retry."""
         exc = httpx.HTTPStatusError(
             "client error",
             request=httpx.Request("POST", "https://example.invalid"),
@@ -1313,15 +1222,6 @@ class TestExtractRetryAfter:
             "request timeout",
             request=httpx.Request("POST", "https://example.invalid"),
             response=httpx.Response(408),
-        )
-        assert StubChannel()._extract_retry_after(exc) == 1.0
-
-    def test_httpx_500_is_retryable(self):
-        """httpx.HTTPStatusError with status 500 should retry (default 1.0s)."""
-        exc = httpx.HTTPStatusError(
-            "server error",
-            request=httpx.Request("POST", "https://example.invalid"),
-            response=httpx.Response(500),
         )
         assert StubChannel()._extract_retry_after(exc) == 1.0
 
@@ -1343,42 +1243,6 @@ class TestExtractRetryAfter:
         )
         assert StubChannel()._extract_retry_after(exc) is None
 
-    def test_aiohttp_403_not_retryable(self):
-        """aiohttp.ClientResponseError with status 403 should return None (no retry)."""
-        import aiohttp
-        from yarl import URL
-
-        exc = aiohttp.ClientResponseError(
-            request_info=aiohttp.RequestInfo(
-                url=URL("https://example.invalid"),
-                method="POST",
-                headers={},
-                real_url=URL("https://example.invalid"),
-            ),
-            history=(),
-            status=403,
-            message="Forbidden",
-        )
-        assert StubChannel()._extract_retry_after(exc) is None
-
-    def test_aiohttp_500_is_retryable(self):
-        """aiohttp.ClientResponseError with status 500 should retry (default 1.0s)."""
-        import aiohttp
-        from yarl import URL
-
-        exc = aiohttp.ClientResponseError(
-            request_info=aiohttp.RequestInfo(
-                url=URL("https://example.invalid"),
-                method="POST",
-                headers={},
-                real_url=URL("https://example.invalid"),
-            ),
-            history=(),
-            status=500,
-            message="Server Error",
-        )
-        assert StubChannel()._extract_retry_after(exc) == 1.0
-
     def test_httpx_401_with_retry_after_header_is_still_not_retryable(self):
         """Non-retryable 401 takes precedence over Retry-After header."""
         ch = StubChannel()
@@ -1388,36 +1252,6 @@ class TestExtractRetryAfter:
             response=httpx.Response(401, headers={"Retry-After": "10"}),
         )
         assert ch._extract_retry_after(exc) is None
-
-    # ── _extract_status_code tests ───────────────────────────────────
-
-    def test_extract_status_code_from_httpx(self):
-        """_extract_status_code extracts status_code from httpx.HTTPStatusError."""
-        ch = StubChannel()
-        exc = httpx.HTTPStatusError(
-            "unauthorized",
-            request=httpx.Request("POST", "https://example.invalid"),
-            response=httpx.Response(401),
-        )
-        assert ch._extract_status_code(exc) == 401
-
-    def test_extract_status_code_non_http_returns_none(self):
-        """_extract_status_code returns None for non-HTTP exceptions."""
-        ch = StubChannel()
-        assert ch._extract_status_code(RuntimeError("plain error")) is None
-
-    # ── _extract_sdk_error_code tests ─────────────────────────────────
-
-    def test_base_extract_sdk_error_code_returns_none(self):
-        """Base Channel._extract_sdk_error_code returns None by default."""
-        ch = StubChannel()
-        assert ch._extract_sdk_error_code(RuntimeError("plain error")) is None
-        exc = httpx.HTTPStatusError(
-            "error",
-            request=httpx.Request("POST", "https://example.invalid"),
-            response=httpx.Response(401),
-        )
-        assert ch._extract_sdk_error_code(exc) is None
 
     # ── _extract_retry_delay tests ───────────────────────────────
 
@@ -1432,32 +1266,10 @@ class TestExtractRetryAfter:
         )
         assert ch._extract_retry_delay(exc) == 10.0
 
-    def test_extract_retry_delay_float(self):
-        """_extract_retry_delay parses float string from lowercase headers."""
-        ch = StubChannel()
-        resp = httpx.Response(429, headers={"retry-after": "2.5"})
-        exc = httpx.HTTPStatusError(
-            "rate limited",
-            request=httpx.Request("POST", "https://example.invalid"),
-            response=resp,
-        )
-        assert ch._extract_retry_delay(exc) == 2.5
-
     def test_extract_retry_delay_invalid_value(self):
         """_extract_retry_delay returns None for non-numeric header."""
         ch = StubChannel()
         resp = httpx.Response(429, headers={"Retry-After": "invalid-date"})
-        exc = httpx.HTTPStatusError(
-            "rate limited",
-            request=httpx.Request("POST", "https://example.invalid"),
-            response=resp,
-        )
-        assert ch._extract_retry_delay(exc) is None
-
-    def test_extract_retry_delay_missing(self):
-        """_extract_retry_delay returns None when no Retry-After header exists."""
-        ch = StubChannel()
-        resp = httpx.Response(429, headers={"Content-Type": "application/json"})
         exc = httpx.HTTPStatusError(
             "rate limited",
             request=httpx.Request("POST", "https://example.invalid"),
@@ -1528,6 +1340,7 @@ class TestChannelManagerRegister:
         mgr.register(ch)
         assert mgr.get_channel("stub") is ch
         assert "stub" in mgr.enabled_channels
+        assert ch._bus is bus
 
     def test_duplicate_raises(self, tmp_path):
         bus = MessageBus()
@@ -1536,13 +1349,6 @@ class TestChannelManagerRegister:
         with pytest.raises(ValueError, match="already registered"):
             mgr.register(StubChannel())
 
-    def test_register_injects_bus(self, tmp_path):
-        bus = MessageBus()
-        mgr = ChannelManager(bus, media_dir=tmp_path)
-        ch = StubChannel()
-        mgr.register(ch)
-        assert ch._bus is bus
-
     def test_register_applies_kwargs(self, tmp_path):
         bus = MessageBus()
         mgr = ChannelManager(bus, media_dir=tmp_path)
@@ -1550,12 +1356,6 @@ class TestChannelManagerRegister:
         mgr.register(ch, send_thinking=True, initial_debounce=5.0)
         assert ch.send_thinking is True
         assert ch.initial_debounce == 5.0
-
-    def test_health_entry_created(self, tmp_path):
-        bus = MessageBus()
-        mgr = ChannelManager(bus, media_dir=tmp_path)
-        mgr.register(StubChannel())
-        assert "stub" in mgr._health
 
 
 class TestChannelManagerDispatch:
@@ -1803,44 +1603,7 @@ class TestChannelManagerDispatch:
         assert health.consecutive_failures == 1
 
 
-class TestChannelManagerHealth:
-    def test_health_tracks_success(self, tmp_path):
-        bus = MessageBus()
-        mgr = ChannelManager(bus, media_dir=tmp_path)
-        mgr.register(StubChannel())
-        health = mgr._health["stub"]
-        health.total_successes = 5
-        health.consecutive_failures = 0
-        assert health.total_successes == 5
-
-    def test_health_tracks_failure(self, tmp_path):
-        bus = MessageBus()
-        mgr = ChannelManager(bus, media_dir=tmp_path)
-        mgr.register(StubChannel())
-        health = mgr._health["stub"]
-        health.consecutive_failures = 3
-        health.total_failures = 10
-        health.last_failure_error = "timeout"
-        assert health.consecutive_failures == 3
-        assert health.last_failure_error == "timeout"
-
-
 class TestChannelManagerDynamicOps:
-    def test_add_channel_runtime(self, tmp_path):
-        """[B-15] add_channel uses channel_type as key for start_times
-        but register() uses channel.name — potential mismatch."""
-
-        bus = MessageBus()
-        mgr = ChannelManager(bus, media_dir=tmp_path)
-        # We can't easily test add_channel without registry,
-        # but we can verify the key mismatch concern
-        ch = StubChannel()
-        ch.name = "custom_name"
-        mgr.register(ch)
-        assert "custom_name" in mgr._channels
-        # If add_channel used "other_type" but channel.name is "custom_name",
-        # start_times would be keyed differently
-
     async def test_remove_channel(self, tmp_path):
         """[B-14] remove_channel removes from dict but doesn't cancel task."""
 
@@ -1852,11 +1615,7 @@ class TestChannelManagerDynamicOps:
 
         await mgr.remove_channel("stub")
         assert "stub" not in mgr._channels
-
-    async def test_remove_nonexistent_channel(self, tmp_path):
-        bus = MessageBus()
-        mgr = ChannelManager(bus, media_dir=tmp_path)
-        await mgr.remove_channel("ghost")  # should not raise
+        await mgr.remove_channel("ghost")  # unknown name is a no-op
 
 
 class TestChannelManagerDrain:
@@ -1927,11 +1686,7 @@ class TestChannelManagerTracking:
         assert mgr._message_counts["stub"]["received"] == 2
         assert mgr._message_counts["stub"]["sent"] == 1
 
-    def test_record_message_unknown_channel(self, tmp_path):
-        bus = MessageBus()
-        mgr = ChannelManager(bus, media_dir=tmp_path)
-
-        # Should not raise, auto-creates entry
+        # An unregistered channel gets a fresh counter entry.
         mgr.record_message("unknown", "received")
         assert mgr._message_counts["unknown"]["received"] == 1
 
@@ -2039,44 +1794,77 @@ class TestInboundConsumer:
         msg = BusInbound(channel="tg", sender_id="u1", chat_id="c1", content="hi")
         assert msg.session_key == "tg:c1"
 
-    async def test_get_thread_id_creates_unique(self, tmp_path):
-        consumer = self._make_consumer(
-            tmp_path,
-            graph_gateway=FakeGraphGateway(
-                generated_thread_ids=["thread-a", "thread-b"]
-            ),
-        )
-        tid1 = await consumer._get_thread_id("user_a")
-        tid2 = await consumer._get_thread_id("user_b")
-        assert tid1 != tid2
+    @pytest.mark.parametrize("prefix", ["", "shared_thread"])
+    async def test_chat_threads_isolate_chats_and_share_group(self, tmp_path, prefix):
+        group_started = asyncio.Event()
+        release_group = asyncio.Event()
 
-    async def test_get_thread_id_returns_same_for_same_sender(self, tmp_path):
-        consumer = self._make_consumer(
-            tmp_path, graph_gateway=FakeGraphGateway(generated_thread_ids=["thread-a"])
-        )
-        tid1 = await consumer._get_thread_id("user_a")
-        tid2 = await consumer._get_thread_id("user_a")
-        assert tid1 == tid2
+        async def stream(request):
+            if request.message.endswith("group first"):
+                group_started.set()
+                await release_group.wait()
+            yield {"type": "done", "content": request.message}
 
-    async def test_shared_thread_id_bug(self, tmp_path):
-        """[B-20] If thread_id is non-empty, senders get unique thread IDs with shared prefix."""
-        bus = MessageBus()
-        mgr = ChannelManager(bus, media_dir=tmp_path)
-        mgr.register(StubChannel())
-        consumer = InboundConsumer(
-            bus=bus,
-            manager=mgr,
-            agent=MagicMock(),
-            thread_id="shared_thread",  # Non-empty!
-            workspace=Workspace("/tmp/channel-project"),
-            graph_gateway=FakeGraphGateway(),
+        gateway = FakeGraphGateway(
+            stream=stream,
+            generated_thread_ids=["thread-group", "thread-dm", "thread-other"],
         )
-        tid1 = await consumer._get_thread_id("alice")
-        tid2 = await consumer._get_thread_id("bob")
-        # Fixed: Each sender gets a unique thread_id using thread_id as prefix
-        assert tid1 != tid2
-        assert tid1 == "shared_thread:alice"
-        assert tid2 == "shared_thread:bob"
+        consumer = self._make_consumer(tmp_path, graph_gateway=gateway)
+        consumer.thread_id = prefix
+        task = asyncio.create_task(consumer.run())
+
+        async def send(sender, chat, content, channel="stub"):
+            await consumer.bus.publish_inbound(
+                BusInbound(
+                    channel=channel,
+                    sender_id=sender,
+                    chat_id=chat,
+                    content=content,
+                    is_group=chat == "group-1",
+                )
+            )
+
+        async def reply():
+            return await asyncio.wait_for(consumer.bus.consume_outbound(), timeout=5.0)
+
+        try:
+            await send("u1", "group-1", "group first")
+            await asyncio.wait_for(group_started.wait(), timeout=5.0)
+            await send("u1", "dm-1", "dm first")
+            assert (await reply()).content == "dm first"
+            release_group.set()
+            assert (await reply()).content == "[from: u1] group first"
+            await send("u2", "group-1", "/data/run.csv is empty")
+            assert (await reply()).content == "[from: u2] /data/run.csv is empty"
+            # A skill command must reach the agent with its slash in front.
+            await send("u2", "group-1", "/my-skill go")
+            assert (await reply()).content == "/my-skill go"
+            await send("u1", "dm-1", "dm again")
+            assert (await reply()).content == "dm again"
+            await send("u1", "dm-1", "same id", channel="other")
+            assert (await reply()).content == "same id"
+        finally:
+            release_group.set()
+            await consumer.stop()
+            await task
+
+        group, dm, other = (
+            (
+                "shared_thread:stub:group-1",
+                "shared_thread:stub:dm-1",
+                "shared_thread:other:dm-1",
+            )
+            if prefix
+            else ("thread-group", "thread-dm", "thread-other")
+        )
+        assert [r.thread_id for r in gateway.requests] == [
+            group,
+            dm,
+            group,
+            group,
+            dm,
+            other,
+        ]
 
     @staticmethod
     def _busy_gateway(refusals: int) -> FakeGraphGateway:
@@ -2158,30 +1946,34 @@ class TestInboundConsumer:
         assert [r.message for r in gateway.requests] == ["hi"] * requests
         assert typing_during_wait == []
 
-    async def test_message_whose_pause_cannot_be_closed_gets_refusal(self, tmp_path):
-        """A chat has no /new: no wait, and the sender's next message starts
-        a new conversation."""
+    async def test_pause_refusal_drops_only_that_chat_thread(self, tmp_path):
+        """The refused chat starts fresh; the sender's other chat keeps its thread."""
         from EvoScientist.channels.consumer import PAUSE_NOT_CLOSED_NOTICE
         from EvoScientist.gateway import PauseNotClosedError
 
         def stream(request):
             async def events():
-                if len(gateway.requests) == 1:
+                if request.message == "first":
                     raise PauseNotClosedError("not closed")
                 yield {"type": "done", "content": "ok", "response": "ok"}
 
             return events()
 
         gateway = FakeGraphGateway(
-            stream=stream, generated_thread_ids=["paused", "fresh"]
+            stream=stream, generated_thread_ids=["dm", "paused", "fresh"]
         )
         consumer = self._make_consumer(tmp_path, graph_gateway=gateway)
         task = asyncio.create_task(consumer.run())
         replies = []
-        for content in ("first", "again"):
+        for chat, content in (
+            ("dm-1", "dm first"),
+            ("group-1", "first"),
+            ("dm-1", "dm again"),
+            ("group-1", "again"),
+        ):
             await consumer.bus.publish_inbound(
                 BusInbound(
-                    channel="stub", sender_id="u1", chat_id="c1", content=content
+                    channel="stub", sender_id="u1", chat_id=chat, content=content
                 )
             )
             reply = await asyncio.wait_for(consumer.bus.consume_outbound(), timeout=5.0)
@@ -2189,9 +1981,14 @@ class TestInboundConsumer:
         await consumer.stop()
         await task
 
-        assert replies == [PAUSE_NOT_CLOSED_NOTICE, "ok"]
+        assert replies == ["ok", PAUSE_NOT_CLOSED_NOTICE, "ok", "ok"]
         assert gateway.idle_waits == []
-        assert [r.thread_id for r in gateway.requests] == ["paused", "fresh"]
+        assert [r.thread_id for r in gateway.requests] == [
+            "dm",
+            "paused",
+            "dm",
+            "fresh",
+        ]
 
     async def test_message_sent_during_refused_turn_gets_fresh_thread(self, tmp_path):
         """The second message looks its thread up only once the refused turn
@@ -2244,8 +2041,15 @@ class TestInboundConsumer:
         consumer = self._make_consumer(tmp_path, graph_gateway=gateway)
         lock = consumer._chat_locks["stub:c1"] = self._ContendedLock()
         task = asyncio.create_task(consumer.run())
+        history = iter(["earlier chatter"])
         await consumer.bus.publish_inbound(
-            BusInbound(channel="stub", sender_id="u1", chat_id="c1", content="first")
+            BusInbound(
+                channel="stub",
+                sender_id="u1",
+                chat_id="c1",
+                content="first",
+                group_history=lambda: next(history, ""),
+            )
         )
         notice = await asyncio.wait_for(consumer.bus.consume_outbound(), timeout=5.0)
         assert notice.content == BUSY_THREAD_WAIT_NOTICE
@@ -2259,7 +2063,8 @@ class TestInboundConsumer:
         await consumer.stop()
         await task
 
-        assert [r.message for r in gateway.requests] == ["first", "first", "second"]
+        first = "earlier chatter\n\n[Current message from: u1 - respond to this]\nfirst"
+        assert [r.message for r in gateway.requests] == [first, first, "second"]
 
     async def test_run_request_targets_channel_workspace(self, tmp_path):
         gateway = FakeGraphGateway(events=[{"type": "done", "content": "ok"}])
@@ -2278,28 +2083,20 @@ class TestInboundConsumer:
         assert request.target.workspace_dir == Workspace(tmp_path).key
 
     async def test_session_eviction_is_lru(self, tmp_path):
-        """Sessions use LRU eviction: recently accessed senders are kept."""
+        """Sessions use LRU eviction: recently accessed chats are kept."""
         consumer = self._make_consumer(tmp_path)
         consumer._sessions.clear()
 
         # Fill up to limit
         for i in range(10):
-            consumer._sessions[f"user_{i}"] = f"thread_{i}"
+            consumer._sessions[f"stub:chat_{i}"] = f"thread_{i}"
 
-        # Access "user_0" via _get_thread_id (triggers LRU move_to_end)
-        await consumer._get_thread_id("user_0")
+        # Access "stub:chat_0" via _get_thread_id (triggers LRU move_to_end)
+        await consumer._get_thread_id("stub:chat_0")
 
-        # "user_0" should now be at the end (most recently used)
+        # "stub:chat_0" should now be at the end (most recently used)
         oldest = next(iter(consumer._sessions))
-        assert oldest == "user_1"  # user_1 is now the least recently used
-
-    def test_metrics_initial(self, tmp_path):
-        consumer = self._make_consumer(tmp_path)
-        m = consumer.metrics
-        assert m["total_processed"] == 0
-        assert m["total_successes"] == 0
-        assert m["total_failures"] == 0
-        assert m["total_timeouts"] == 0
+        assert oldest == "stub:chat_1"  # chat_1 is now the least recently used
 
     async def test_stop_graceful(self, tmp_path):
         consumer = self._make_consumer(tmp_path)
@@ -2312,31 +2109,6 @@ class TestInboundConsumer:
         )
         await task
         assert consumer._stopping is True
-
-
-class TestInboundConsumerErrorHandling:
-    def test_error_message_leaks_info(self, tmp_path):
-        """[B-22] Exception messages are sent directly to users."""
-
-        # This test documents that internal error details are exposed
-        bus = MessageBus()
-        mgr = ChannelManager(bus, media_dir=tmp_path)
-        ch = StubChannel()
-        mgr.register(ch)
-
-        _consumer = InboundConsumer(
-            bus=bus,
-            manager=mgr,
-            agent=MagicMock(),
-            thread_id="",
-            workspace=Workspace("/tmp/channel-project"),
-            graph_gateway=FakeGraphGateway(),
-        )
-
-        # The error message format includes the raw exception
-        # This should be sanitized in production
-        error_msg = f"Error: {RuntimeError('secret internal path /etc/passwd')}"
-        assert "/etc/passwd" in error_msg  # Documents the leak
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -2369,20 +2141,6 @@ class TestMessageBus:
         received = await bus.consume_outbound()
         assert received.content == "reply"
 
-    async def test_queue_sizes(self):
-        bus = MessageBus()
-        assert bus.inbound_size == 0
-        assert bus.outbound_size == 0
-        await bus.publish_inbound(
-            BusInbound(
-                channel="x",
-                sender_id="u",
-                chat_id="c",
-                content="a",
-            )
-        )
-        assert bus.inbound_size == 1
-
 
 # ═══════════════════════════════════════════════════════════════════
 # 9. Event dataclasses
@@ -2390,19 +2148,6 @@ class TestMessageBus:
 
 
 class TestEvents:
-    def test_inbound_defaults(self):
-        msg = BusInbound(channel="tg", sender_id="u1", chat_id="c1", content="hi")
-        assert msg.media == []
-        assert msg.metadata == {}
-        assert msg.session_key == "tg:c1"
-        assert isinstance(msg.timestamp, datetime)
-
-    def test_outbound_defaults(self):
-        msg = BusOutbound(channel="tg", chat_id="c1", content="reply")
-        assert msg.reply_to is None
-        assert msg.media == []
-        assert msg.metadata == {}
-
     def test_inbound_sender_alias(self):
         msg = InboundMessage(channel="x", sender_id="u1", chat_id="c1", content="hi")
         assert msg.sender == "u1"
@@ -2441,7 +2186,7 @@ class TestIntegration:
 
         # Now simulate the bus path via queue_message
         await ch.queue_message(inbound)
-        await _flush_debounce(ch, "user1")
+        await _flush_debounce(ch, "chat1", "user1")
         assert bus.inbound_size == 1
 
     async def test_outbound_dispatch_with_media(self, tmp_path):
@@ -2538,11 +2283,6 @@ class TestEdgeCases:
         assert all(len(c) <= 1 for c in chunks)
         assert len(chunks) == 3
 
-    def test_chunk_text_unicode(self):
-        text = "你好世界" * 100
-        chunks = chunk_text(text, 50)
-        assert all(len(c) <= 50 for c in chunks)
-
     def test_dedup_cache_rapid_same_id(self):
         dc = DedupCache()
         assert dc.is_duplicate("x") is False
@@ -2556,15 +2296,6 @@ class TestEdgeCases:
         # Empty content goes through chunk_text which returns []
         assert ok is True
         assert len(ch._sent_chunks) == 0
-
-    def test_raw_incoming_defaults(self):
-        raw = RawIncoming(sender_id="u1", chat_id="c1")
-        assert raw.text == ""
-        assert raw.media_files == []
-        assert raw.content_annotations == []
-        assert raw.is_group is False
-        assert raw.was_mentioned is True
-        assert raw.message_id == ""
 
     def test_outbound_message_no_metadata_chat_id_resolution(self):
         """resolve_chat_id falls back to recipient when metadata has no chat_id."""

@@ -23,6 +23,10 @@ It covers cases that deepagents' ``PatchToolCallsMiddleware`` does not:
    next turn with ``invalid tool_call_id`` (HTTP 400, code 3). Each blank id
    is replaced with a fresh unique id, preserving the AIMessage↔ToolMessage
    pairing by positional FIFO matching.
+4. Result order -- several models (OpenAI's among them) pair results with calls
+   by their order, whatever the ids say. A call answered without a run, such as
+   a rejected one, has its result stored before those of the tools that ran, so
+   each exchange is put back in the order its calls are sent in.
 
 Because the middleware only rewrites the request and cannot mutate thread
 state, the repaired synthetic results are recomputed on every model call. To
@@ -176,34 +180,34 @@ def repair_tool_history(
 
     repaired: list[AnyMessage] = []
     pending: dict[str, str | None] = {}
+    results: dict[str, ToolMessage] = {}
     synthesized: list[str] = []
     dropped: list[str] = []
 
     def close_pending() -> None:
         for tool_call_id, tool_name in pending.items():
-            repaired.append(
-                ToolMessage(
+            result = results.pop(tool_call_id, None)
+            if result is None:
+                result = ToolMessage(
                     content=_INTERRUPTED_RESULT,
                     tool_call_id=tool_call_id,
                     name=tool_name,
                     status="error",
                 )
-            )
-            synthesized.append(tool_call_id)
+                synthesized.append(tool_call_id)
+            repaired.append(result)
         pending.clear()
 
     for message in messages:
         if isinstance(message, ToolMessage):
             tool_call_id = message.tool_call_id
-            if tool_call_id in pending:
-                repaired.append(message)
-                pending.pop(tool_call_id)
+            if tool_call_id in pending and tool_call_id not in results:
+                results[tool_call_id] = message
             else:
                 dropped.append(tool_call_id)
             continue
 
-        if pending:
-            close_pending()
+        close_pending()
         if isinstance(message, AIMessage):
             tool_calls = [call for call in message.tool_calls if call.get("name")]
             invalid_calls = [
@@ -252,15 +256,20 @@ def repair_tool_history(
                 }
             )
             all_calls = tool_calls + invalid_calls
-            for call in all_calls:
-                if tool_call_id := call.get("id"):
-                    pending[tool_call_id] = call.get("name")
+            names = {call["id"]: call["name"] for call in all_calls if call.get("id")}
+            # In the order each API gets them: as content blocks (Responses,
+            # Anthropic), as raw calls (NVIDIA) or parsed, the malformed ones last.
+            if isinstance(message.content, list):
+                api = message.response_metadata.get("model_provider")
+                key = "id" if api == "anthropic" else "call_id"
+                ids = [b.get(key) for b in message.content if isinstance(b, dict)]
+                pending.update((id_, names[id_]) for id_ in ids if id_ in names)
             for call in valid_raw_calls:
                 pending[call["id"]] = call["function"]["name"]
+            pending.update(names)
         repaired.append(message)
 
-    if pending:
-        close_pending()
+    close_pending()
 
     if warned is not None:
         synthesized = [tid for tid in synthesized if tid not in warned]

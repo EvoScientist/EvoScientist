@@ -1,6 +1,6 @@
 [project]
 name = "EvoScientist"
-version = "0.4.6"
+version = "0.4.9"
 description = "EvoScientist: Towards Self-Evolving AI Scientists for End-to-End Scientific Discovery"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -16,9 +16,12 @@ classifiers = [
     "Programming Language :: Python :: 3",
 ]
 dependencies = [
-    "deepagents[quickjs]~=0.7.44",
+    "deepagents[quickjs]~=0.7.56",
     "langchain-quickjs>=0.4.0",
-    "langchain>=1.4.6",
+    "langchain>=1.6.0",
+    # <1.4: 1.4 removes the v3 event streaming both gateways use, and deepagents
+    # itself only asks for <2.0
+    "langgraph>=1.3.3,<1.4",
     "langchain-anthropic>=1.7.6",
     "langchain-openai>=1.8.5",
     # <3.38: 3.38+ drops the error type and code from the exception text our error checks read
@@ -37,7 +40,11 @@ dependencies = [
     "questionary>=2.1",
     "typer>=0.24",
     "python-dotenv>=1.0",
-    "langgraph-api>=0.13.3",
+    # >=0.18: pulls langgraph-runtime-inmem 0.38, whose run cancel no longer
+    # stops listening after 240 s (#739). <0.19: 0.19 runs the Go core server
+    # by default and 0.20 drops the Python runtime EvoScientist uses
+    # (langgraph_runtime.ops, langgraph_runtime_inmem.database).
+    "langgraph-api>=0.18,<0.19",
     "langgraph-cli[inmem]>=0.4",
     "langgraph-sdk>=0.4",
     "langgraph-checkpoint-sqlite>=3.0",
@@ -49,7 +56,11 @@ dependencies = [
     "lazy-loader>=0.5",
     "markdownify>=1.2",
     "tzlocal>=5.0",
-    "langchain-mcp-adapters>=0.3.2",
+    # The client half of FastMCP: what langchain.mcp imports. One client per
+    # server (slim refuses a multi-server config); keep it at or above the
+    # floor of langchain's `mcp` extra.
+    "fastmcp-slim[client]>=4.2.9",
+    "agent-client-protocol>=1.1.0",
     # <8.2.7: 8.2.7 Kitty "report-all-keys" breaks CJK input on iTerm2
     "textual>=8.0,<8.2.7",
 ]

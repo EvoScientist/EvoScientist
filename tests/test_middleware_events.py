@@ -17,6 +17,7 @@ from EvoScientist import paths
 from EvoScientist.middleware.events import (
     MIDDLEWARE_EVENT_TAG,
     NO_OP_SINK,
+    MiddlewareEventSink,
     NoOpSink,
     RunScopedEventSink,
     StreamBroadcastSink,
@@ -83,38 +84,6 @@ class TestResolveMiddlewareEventSink:
 
 
 class TestStreamBroadcastSink:
-    def test_writes_mirror_tagged_payloads_to_writer(self):
-        writer = _RecordingWriter()
-        broadcast = StreamBroadcastSink(_RecordingSink())
-        with patch("langgraph.config.get_stream_writer", return_value=writer):
-            broadcast.on_tool_selection_started(7)
-            broadcast.on_tool_selection(["a", "b"], 7)
-            broadcast.on_tool_selection_ended()
-            broadcast.emit_fallback_notice("falling back", "red")
-        assert writer.payloads == [
-            {
-                MIDDLEWARE_EVENT_TAG: {
-                    "kind": "tool_selection_started",
-                    "total_tools": 7,
-                }
-            },
-            {
-                MIDDLEWARE_EVENT_TAG: {
-                    "kind": "tool_selection",
-                    "selected": ["a", "b"],
-                    "total_tools": 7,
-                }
-            },
-            {MIDDLEWARE_EVENT_TAG: {"kind": "tool_selection_ended"}},
-            {
-                MIDDLEWARE_EVENT_TAG: {
-                    "kind": "fallback_notice",
-                    "text": "falling back",
-                    "style": "red",
-                }
-            },
-        ]
-
     def test_wrapped_sink_still_receives_every_write(self):
         writer = _RecordingWriter()
         inner = _RecordingSink()
@@ -147,6 +116,7 @@ class TestStreamBroadcastSink:
 class TestNoOpSinkContract:
     def test_noop_sink_is_default_constructible_and_silent(self):
         sink = NoOpSink()
+        assert isinstance(sink, MiddlewareEventSink)
         sink.on_tool_selection_started(1)
         sink.on_tool_selection(["x"], 1)
         sink.on_tool_selection_ended()

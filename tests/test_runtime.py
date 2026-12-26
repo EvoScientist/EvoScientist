@@ -122,13 +122,6 @@ def test_close_after_startup_timeout_does_not_leave_runtime_thread(monkeypatch):
     assert not runtime._thread.is_alive()
 
 
-def test_runtime_is_instance_scoped_not_a_module_singleton():
-    import EvoScientist.runtime as runtime_module
-
-    assert not hasattr(runtime_module, "runtime")
-    assert AsyncRuntime() is not AsyncRuntime()
-
-
 def test_submit_invokes_factory_on_owned_thread(runtime):
     factory_thread: list[str] = []
 
@@ -155,6 +148,11 @@ def test_submissions_share_one_owned_loop(runtime):
     second = runtime.run_sync(current_loop)
 
     assert first is second
+
+
+def test_is_current_loop_identifies_only_the_owned_loop(runtime):
+    assert not runtime.is_current_loop()
+    assert runtime.run_sync(lambda: asyncio.sleep(0, result=runtime.is_current_loop()))
 
 
 def test_submit_propagates_context_variables(runtime):

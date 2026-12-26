@@ -41,6 +41,7 @@ class StreamingTUIBackend(Protocol):
         configurable_extra: dict[str, Any] | None = None,
         hitl_prompt_fn: Callable[[list], list[dict] | None] | None = None,
         hitl_outcome_fn: Callable[[list, bool], Any] | None = None,
+        queue_close_only: bool = False,
         ask_user_prompt_fn: Callable[[dict], dict] | None = None,
         cancel_scope: str | None = None,
         gateway: GraphGateway,
@@ -49,6 +50,7 @@ class StreamingTUIBackend(Protocol):
         approve_all_at_start: bool = False,
         goal_request: dict[str, Any] | None = None,
         bg_processes: dict[str, dict] | None = None,
+        notified_async_runs: dict[str, str] | None = None,
     ) -> str:
         """Run streaming and return final response text."""
 
@@ -81,6 +83,7 @@ class RichStreamingBackend:
         configurable_extra: dict[str, Any] | None = None,
         hitl_prompt_fn: Callable[[list], list[dict] | None] | None = None,
         hitl_outcome_fn: Callable[[list, bool], Any] | None = None,
+        queue_close_only: bool = False,
         ask_user_prompt_fn: Callable[[dict], dict] | None = None,
         cancel_scope: str | None = None,
         gateway: GraphGateway,
@@ -89,6 +92,7 @@ class RichStreamingBackend:
         approve_all_at_start: bool = False,
         goal_request: dict[str, Any] | None = None,
         bg_processes: dict[str, dict] | None = None,
+        notified_async_runs: dict[str, str] | None = None,
     ) -> str:
         return _run_streaming(
             agent=agent,
@@ -110,6 +114,7 @@ class RichStreamingBackend:
             configurable_extra=configurable_extra,
             hitl_prompt_fn=hitl_prompt_fn,
             hitl_outcome_fn=hitl_outcome_fn,
+            queue_close_only=queue_close_only,
             ask_user_prompt_fn=ask_user_prompt_fn,
             cancel_scope=cancel_scope,
             gateway=gateway,
@@ -118,4 +123,5 @@ class RichStreamingBackend:
             approve_all_at_start=approve_all_at_start,
             goal_request=goal_request,
             bg_processes=bg_processes,
+            notified_async_runs=notified_async_runs,
         )

@@ -39,7 +39,7 @@ Every `EvoSci mcp ...` command also works interactively as `/mcp ...`. Inside a 
 
 | Flag | Short (CLI) | What it does |
 |---|---|---|
-| `--transport` | `-T` | `stdio`, `http`, `streamable_http`, `sse`, or `websocket` (auto-detected: `ws(s)://` → `websocket`, `http(s)://` → `http`, otherwise `stdio`) |
+| `--transport` | `-T` | `stdio`, `http`, `streamable_http`, or `sse` (auto-detected: `http(s)://` → `http`, otherwise `stdio`; a `ws(s)://` URL is refused, since WebSocket servers are not supported) |
 | `--tools` | `-t` | Comma-separated tool allowlist with glob wildcards (omit for all tools) |
 | `--expose-to` | `-e` | Comma-separated target agents (default: `main`) |
 | `--header` | `-H` | HTTP header `Key:Value` (repeatable) |
@@ -111,17 +111,18 @@ brave-search:
   expose_to: [research-agent]
 ```
 
-Supported YAML fields: `transport` *(required)*, `command`/`args`/`env` (`stdio`), `url` (`http`, `streamable_http`, `sse`, `websocket`), `headers` (`http`, `streamable_http`, `sse` only; a `websocket` server with `headers` fails to load), `tools`, and `expose_to`.
+Supported YAML fields: `transport` *(required)*, `command`/`args`/`env` (`stdio`), `url` and `headers` (`http`, `streamable_http`, `sse`), `tools`, and `expose_to`. An entry with `transport: websocket` is skipped with a message: use the server's HTTP endpoint. Prefer `http` over `sse`, which cannot carry a tool result over 1 MiB.
 
 ## How It Loads
 
-On session startup (or `/new`), EvoScientist reads `mcp.yaml`, connects to each server, filters tools by `tools`, routes them by `expose_to`, and caches loaded tools by config signature. Servers that fail to connect are reported and skipped without blocking startup. Agents the background server has already built for a project (WebUI runs, the async `data-analysis-agent` and `writing-agent`, scheduled tasks, and sessions whose gateway backend is `langgraph_server`) keep the tools they loaded; to pick up an `mcp.yaml` change there, restart the server: `EvoSci server stop` (the next session starts it again; on an unattended machine run `EvoSci server start`), or restart the desktop app or `EvoSci deploy` if one of them runs it.
+On session startup (or `/new`), EvoScientist reads `mcp.yaml`, connects to each server, filters tools by `tools`, routes them by `expose_to`, and caches loaded tools by config signature. Servers that fail to connect are reported and skipped without blocking startup. The background server (WebUI runs, the async `data-analysis-agent` and `writing-agent`, scheduled tasks, and sessions whose gateway backend is `langgraph_server`) picks up a saved `mcp.yaml` at its next run, without a restart; a run already in progress keeps the tools it started with.
 
 ## Troubleshooting
 
 - **`npx` not found:** EvoScientist installs a private Node.js automatically on first use. If that failed (offline/proxy), run `EvoSci setup` (add `--cn` in mainland China).
 - **`${VAR}` / `--env-ref` resolves empty:** Export the variable before starting EvoScientist (and restart the background server via `EvoSci server stop` if it was started from another shell). Missing vars resolve to `""` with a warning.
-- **Tools don't appear where expected:** Check `expose_to` agent names, make sure `tools` isn't filtering everything out, and run `/new` after editing `mcp.yaml` (for WebUI runs, async sub-agents, scheduled tasks and server-gateway sessions, restart the background server as above).
+- **Tools don't appear where expected:** Check `expose_to` agent names, make sure `tools` isn't filtering everything out, and run `/new` after editing `mcp.yaml`. If the MCP configuration is unchanged, an MCP server that failed to load (unreachable, or Node.js missing) stays without tools through `/new`. Once the cause is fixed, quit the session; if the tools are missing in WebUI runs, async sub-agents, scheduled tasks or server-gateway sessions, also run `EvoSci server stop` (on an unattended machine, then `EvoSci server start`), or restart the desktop app or `EvoSci deploy` if one of them runs the server. Then start the session again.
+- **Your own Python server fails with `Connection closed`:** If its `command` is the Python EvoScientist is installed in, it finds MCP SDK 2 there, which has no `mcp.server.fastmcp`. Give the server its own environment and use that environment's Python as `command`, or move the server to SDK 2.
 - **Windows `stdio` `[Errno 9] Bad file descriptor`:** Launch EvoScientist from a real console window (not `pythonw.exe`).
 
 ## Security

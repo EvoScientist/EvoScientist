@@ -20,13 +20,8 @@ from typing import TYPE_CHECKING, Any
 
 from langchain.agents.middleware.types import AgentMiddleware
 from langchain_core.messages import ToolMessage
+from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
-
-# GraphInterrupt must propagate — never catch it as a tool error.
-try:
-    from langgraph.errors import GraphInterrupt as _GraphInterrupt
-except ImportError:  # older langgraph versions
-    _GraphInterrupt = None  # type: ignore[assignment,misc]
 
 if TYPE_CHECKING:
     from langchain.agents.middleware.types import ToolCallRequest
@@ -50,9 +45,11 @@ class ToolErrorHandlerMiddleware(AgentMiddleware):
     ) -> ToolMessage | Command[Any]:
         try:
             return handler(request)
+        except GraphBubbleUp:
+            # LangGraph's control flow (a pause, a handoff to the parent graph,
+            # a drain), not a tool failure: ToolNode lets it through too.
+            raise
         except Exception as exc:
-            if _GraphInterrupt is not None and isinstance(exc, _GraphInterrupt):
-                raise
             return _build_error_message(request, exc)
 
     async def awrap_tool_call(
@@ -62,9 +59,11 @@ class ToolErrorHandlerMiddleware(AgentMiddleware):
     ) -> ToolMessage | Command[Any]:
         try:
             return await handler(request)
+        except GraphBubbleUp:
+            # LangGraph's control flow (a pause, a handoff to the parent graph,
+            # a drain), not a tool failure: ToolNode lets it through too.
+            raise
         except Exception as exc:
-            if _GraphInterrupt is not None and isinstance(exc, _GraphInterrupt):
-                raise
             return _build_error_message(request, exc)
 
 

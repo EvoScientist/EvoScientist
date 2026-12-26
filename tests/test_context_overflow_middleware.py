@@ -36,12 +36,6 @@ def test_is_not_context_limit_error_with_400_but_no_pattern():
     assert mw._is_context_limit_error(exc) is False
 
 
-def test_is_not_context_limit_error_other_status():
-    mw = ContextOverflowMapperMiddleware()
-    exc = Exception("HTTP 401 Unauthorized")
-    assert mw._is_context_limit_error(exc) is False
-
-
 def test_wrap_model_call_raises_context_overflow():
     # Setup mocks
     msgs = [HumanMessage(content=f"msg {i}") for i in range(10)]

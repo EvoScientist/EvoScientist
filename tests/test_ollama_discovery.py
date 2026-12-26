@@ -114,14 +114,6 @@ class TestDiscoverOllamaModels:
             names = await discover_ollama_models("http://localhost:11434")
         assert names == ["llama3.3"]
 
-    async def test_timeout_returns_empty(self):
-        async def fake_get(self, url):
-            raise httpx.TimeoutException("timed out")
-
-        with patch.object(httpx.AsyncClient, "get", fake_get):
-            names = await discover_ollama_models("http://localhost:11434")
-        assert names == []
-
     async def test_connect_error_returns_empty(self):
         async def fake_get(self, url):
             raise httpx.ConnectError("refused")

@@ -60,37 +60,24 @@ class TestMcpToolCaching:
 
     def test_load_mcp_config_called_once_per_cache_miss(self, monkeypatch):
         """load_mcp_config should be called exactly once per cache miss,
-        not twice (once for the signature and once inside load_mcp_tools)."""
+        not twice (once for the signature and once inside load_mcp_tools);
+        load_mcp_tools receives the pre-loaded config dict."""
         calls = {"config": 0}
+        received = {}
 
         def counting_load_config():
             calls["config"] += 1
-            return {"srv": {"transport": "stdio", "command": "demo"}}
-
-        monkeypatch.setattr(
-            "EvoScientist.mcp.client.load_mcp_config", counting_load_config
-        )
-        monkeypatch.setattr(
-            "EvoScientist.mcp.load_mcp_tools",
-            lambda config=None, **_kwargs: {"main": []},
-        )
-
-        agent_module._load_mcp_tools_cached()
-        assert calls["config"] == 1
-
-    def test_cached_config_passed_to_load_mcp_tools(self, monkeypatch):
-        """load_mcp_tools should receive the pre-loaded config dict."""
-        received = {}
-
-        def fake_load_config():
             return {"srv": {"transport": "stdio", "command": "demo"}}
 
         def fake_load_mcp_tools(config=None, **_kwargs):
             received["config"] = config
             return {"main": []}
 
-        monkeypatch.setattr("EvoScientist.mcp.client.load_mcp_config", fake_load_config)
+        monkeypatch.setattr(
+            "EvoScientist.mcp.client.load_mcp_config", counting_load_config
+        )
         monkeypatch.setattr("EvoScientist.mcp.load_mcp_tools", fake_load_mcp_tools)
 
         agent_module._load_mcp_tools_cached()
+        assert calls["config"] == 1
         assert received["config"] == {"srv": {"transport": "stdio", "command": "demo"}}

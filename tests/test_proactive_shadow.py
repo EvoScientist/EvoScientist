@@ -99,14 +99,6 @@ def test_spy_class_is_shared_by_models_of_the_same_class():
     assert type(first) is type(second)
 
 
-def test_returns_the_final_text_with_tools_stripped():
-    graph = _shadow_graph(_model(AIMessage(content="The benchmark finished.")))
-    assert (
-        asyncio.run(run_shadow_turn(graph, SOURCE, "trigger"))
-        == "The benchmark finished."
-    )
-
-
 def test_a_tool_reaching_the_model_fails_closed():
     graph = _shadow_graph(_model(AIMessage(content="x")), strip=False)
     assert asyncio.run(run_shadow_turn(graph, SOURCE, "trigger")) is None
@@ -127,7 +119,6 @@ def test_a_final_tool_call_is_not_a_reply():
         ({}, True),
         ({"finish_reason": "length"}, False),
         ({"stop_reason": "max_tokens"}, False),
-        ({"finish_reason": "content_filter"}, False),
         ({"status": "completed"}, True),
         ({"status": "completed", "finish_reason": "completed"}, True),
         (

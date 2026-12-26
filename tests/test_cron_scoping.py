@@ -58,6 +58,11 @@ def test_belongs_to_matches_workspace_assistant(workspace, other):
 def test_list_schedules_filters_by_workspace(workspace, client):
     ids = [row["cron_id"] for row in crons.list_schedules(workspace=workspace)]
     assert ids == ["mine"]
+    # Filtered server-side by run_kind metadata; the workspace is filtered
+    # client-side.
+    assert client.crons.search.call_args.kwargs["metadata"] == {
+        "run_kind": crons.SCHEDULED_RUN_KIND
+    }
 
 
 def test_list_schedules_reads_every_page(workspace, other, client):

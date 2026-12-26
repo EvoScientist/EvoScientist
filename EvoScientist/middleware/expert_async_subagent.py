@@ -59,17 +59,20 @@ then called without ``runtime`` and raises ``TypeError``.
 """
 
 import asyncio
+import json
 import logging
+import operator
 import threading
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, NotRequired
+from typing import Annotated, Any, NotRequired
 
 from deepagents.middleware.async_subagents import (
     ASYNC_TASK_TOOL_DESCRIPTION,
     AsyncSubAgent,
     AsyncSubAgentMiddleware,
+    AsyncSubAgentState,
     AsyncTask,
     StartAsyncTaskSchema,
     _build_cancel_tool,
@@ -77,6 +80,7 @@ from deepagents.middleware.async_subagents import (
     _build_list_tasks_tool,
     _build_update_tool,
     _ClientCache,
+    _resolve_tracked_task,
     _validate_agent_type,
 )
 from langchain.agents.middleware.types import AgentMiddleware
@@ -88,6 +92,24 @@ from langgraph.types import Command
 from ..paths import SessionDirs, Workspace
 
 _logger = logging.getLogger(__name__)
+
+
+def _share_session_mcp(child_thread_id: str, runtime: Any) -> None:
+    """The sub-agent uses the MCP servers its launching session attached."""
+    from ..mcp import session_sets
+
+    config = getattr(runtime, "config", None) or {}
+    parent = (config.get("configurable") or {}).get("thread_id")
+    if isinstance(parent, str) and parent:
+        session_sets.link(child_thread_id, session_sets.owner(parent))
+
+
+def _share_tracked_session_mcp(task_id: str, runtime: Any) -> None:
+    """A follow-up restores the link a server restart dropped, for a task the
+    caller's state records: the model's ``task_id`` alone is not trusted."""
+    tracked = _resolve_tracked_task(task_id, runtime)
+    if not isinstance(tracked, str):
+        _share_session_mcp(tracked["thread_id"], runtime)
 
 
 @contextmanager
@@ -140,18 +162,72 @@ def _build_expert_update_tool(
         task_id: str, message: str, runtime: ToolRuntime
     ) -> str | Command:
         with _caller_model_scope(runtime):
+            _share_tracked_session_mcp(task_id, runtime)
             return orig_func(task_id=task_id, message=message, runtime=runtime)
 
     async def aupdate_async_task(
         task_id: str, message: str, runtime: ToolRuntime
     ) -> str | Command:
         with _caller_model_scope(runtime):
+            _share_tracked_session_mcp(task_id, runtime)
             return await orig_coro(task_id=task_id, message=message, runtime=runtime)
 
     return StructuredTool.from_function(
         name=base.name,
         func=update_async_task,
         coroutine=aupdate_async_task,
+        description=base.description,
+        infer_schema=False,
+        args_schema=base.args_schema,
+    )
+
+
+def _keep_stopping_cancelled(
+    out: str | Command, task_id: str, runtime: ToolRuntime
+) -> str | Command:
+    """Answer ``cancelled`` for a cancelled task whose run is still stopping.
+
+    A cancelled run reads ``running`` until it has stopped; upstream's check
+    keeps ``cancelled`` only for a paused task.
+    """
+    tracked = _resolve_tracked_task(task_id, runtime)
+    if (
+        isinstance(out, str)
+        or isinstance(tracked, str)
+        or tracked["status"] != "cancelled"
+    ):
+        return out
+    checked = out.update["async_tasks"][tracked["task_id"]]
+    if checked["status"] != "running" or checked["run_id"] != tracked["run_id"]:
+        return out
+    result = {"status": "cancelled", "thread_id": tracked["thread_id"]}
+    return Command(
+        update={
+            "messages": [
+                ToolMessage(json.dumps(result), tool_call_id=runtime.tool_call_id)
+            ]
+        }
+    )
+
+
+def _build_expert_check_tool(clients: Any) -> StructuredTool:
+    """``check_async_task`` that keeps a cancelled task cancelled while it stops."""
+    base = _build_check_tool(clients)
+    orig_func = base.func
+    orig_coro = base.coroutine
+
+    def check_async_task(task_id: str, runtime: ToolRuntime) -> str | Command:
+        out = orig_func(task_id=task_id, runtime=runtime)
+        return _keep_stopping_cancelled(out, task_id, runtime)
+
+    async def acheck_async_task(task_id: str, runtime: ToolRuntime) -> str | Command:
+        out = await orig_coro(task_id=task_id, runtime=runtime)
+        return _keep_stopping_cancelled(out, task_id, runtime)
+
+    return StructuredTool.from_function(
+        name=base.name,
+        func=check_async_task,
+        coroutine=acheck_async_task,
         description=base.description,
         infer_schema=False,
         args_schema=base.args_schema,
@@ -393,6 +469,7 @@ def _build_expert_start_tool(
         try:
             client = clients.get_sync(subagent_type)
             thread = client.threads.create()
+            _share_session_mcp(thread["thread_id"], runtime)
             with _caller_model_scope(runtime):
                 run = client.runs.create(
                     thread_id=thread["thread_id"],
@@ -441,6 +518,7 @@ def _build_expert_start_tool(
         try:
             client = clients.get_async(subagent_type)
             thread = await client.threads.create()
+            _share_session_mcp(thread["thread_id"], runtime)
             with _caller_model_scope(runtime):
                 run = await client.runs.create(
                     thread_id=thread["thread_id"],
@@ -470,6 +548,36 @@ def _build_expert_start_tool(
     )
 
 
+def _merge_async_tasks(
+    existing: dict[str, AsyncTask] | None, update: dict[str, AsyncTask]
+) -> dict[str, AsyncTask]:
+    """Merge task updates without reviving a cancelled task.
+
+    A cancelled run reads ``running`` until it has stopped; taken over from a
+    check, that status would get the stop announced as a completion.
+    """
+    merged = dict(existing or {})
+    for task_id, task in update.items():
+        known = merged.get(task_id)
+        if (
+            known
+            and known["status"] == "cancelled"
+            and task["status"] == "running"
+            and task["run_id"] == known["run_id"]
+        ):
+            continue
+        merged[task_id] = task
+    return merged
+
+
+class EvoAsyncSubAgentState(AsyncSubAgentState):
+    async_tasks: Annotated[NotRequired[dict[str, AsyncTask]], _merge_async_tasks]
+    # A notice and its receipt enter the parent checkpoint in the same input.
+    # Keeping receipts separate from async_tasks lets a later revision of the
+    # task keep its own status and receive its own completion notice.
+    notified_async_runs: Annotated[NotRequired[dict[str, str]], operator.or_]
+
+
 class EvoAsyncSubAgentMiddleware(AsyncSubAgentMiddleware):
     """AsyncSubAgentMiddleware with skill-name-injecting ``start_async_task``.
 
@@ -484,6 +592,8 @@ class EvoAsyncSubAgentMiddleware(AsyncSubAgentMiddleware):
     ``scheduler``) work unchanged — they are declared without ``is_expert``
     and reach ``runs.create`` with the upstream single-key shape.
     """
+
+    state_schema = EvoAsyncSubAgentState
 
     # cli/async_notifier reports finished tasks; upstream's in-run status pull
     # would report them a second time, as a user-role message.
@@ -555,7 +665,7 @@ class EvoAsyncSubAgentMiddleware(AsyncSubAgentMiddleware):
                 self._resolve_lock,
                 workspace=workspace,
             ),
-            _build_check_tool(clients),
+            _build_expert_check_tool(clients),
             _build_expert_update_tool(agent_map, clients),
             _build_cancel_tool(clients),
             _build_list_tasks_tool(clients),

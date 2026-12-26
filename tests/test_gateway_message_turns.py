@@ -8,6 +8,7 @@ stops at its root completed/failed or at a pause.
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from typing import Any
@@ -39,7 +40,18 @@ def _fast_thread_replay_skip_timeouts(monkeypatch):
     """
     monkeypatch.setattr("EvoScientist.gateway.server._REPLAY_QUIET_SECONDS", 0.01)
     monkeypatch.setattr("EvoScientist.gateway.server._REPLAY_FIRST_EVENT_SECONDS", 0.05)
-    monkeypatch.setattr("EvoScientist.gateway.server._REPLAY_MAX_SECONDS", 0.5)
+    monkeypatch.setattr("EvoScientist.gateway.server._REPLAY_MAX_SECONDS", math.inf)
+    monkeypatch.setattr(
+        "EvoScientist.gateway.server._READ_BACK_FIRST_EVENT_SECONDS", 0.5
+    )
+
+
+@pytest.fixture
+def long_first_waits(monkeypatch):
+    """For a test whose replay and read-back always come: a runner pause just
+    after a first wait starts must not end it as if nothing came."""
+    monkeypatch.setattr(server_mod, "_REPLAY_FIRST_EVENT_SECONDS", 5.0)
+    monkeypatch.setattr(server_mod, "_READ_BACK_FIRST_EVENT_SECONDS", 5.0)
 
 
 THREAD_ID = "abc12345"
@@ -135,11 +147,14 @@ def _gateway(
     *,
     values: dict[str, Any] | None = None,
     interrupts: list[dict[str, Any]] | None = None,
+    tasks: list[dict[str, Any]] | None = None,
     paused_by_run: bool = False,
 ) -> tuple[LangGraphServerGateway, FakeLangGraphThreadsClient]:
     state: dict[str, Any] = {"values": values or {}}
     if interrupts is not None:
         state["interrupts"] = interrupts
+    if tasks is not None:
+        state["tasks"] = tasks
     threads = FakeLangGraphThreadsClient(
         threads=[{"thread_id": THREAD_ID, "metadata": {"graph_id": "EvoScientist"}}],
         states={THREAD_ID: state},
@@ -191,9 +206,11 @@ async def test_pause_prompt_comes_from_the_envelope_before_state_lists_it(namesp
 
     events = await _turn(gateway, "hi")
 
-    # A subgraph namespace also opens and closes a subagent in the tracker.
+    # A subgraph namespace also opens and closes a subagent in the tracker,
+    # and the prompt names it.
+    asker = {"subagent": "child", "instance_id": "child:1"} if namespace else {}
     assert [event for event in events if event["type"] == "interrupt"] == [
-        _INTERRUPT_EVENT
+        {**_INTERRUPT_EVENT, **asker}
     ]
     assert events[-1] == {"type": "done", "content": "", "response": ""}
     # The pre-run read and the pause read, which found nothing yet.
@@ -225,6 +242,63 @@ async def test_pause_of_several_interrupts_prompts_each_once():
         "interrupt-2",
     ]
     assert events[-1]["type"] == "done"
+
+
+def _subagent_started(task_id: str, name: str) -> dict[str, Any]:
+    """A sub-agent's nested run starting under its ``tools:<task id>``."""
+    return {
+        "method": "lifecycle",
+        "params": {
+            "namespace": [f"tools:{task_id}"],
+            "data": {
+                "event": "started",
+                "graph_name": name,
+                "cause": {"type": "toolCall", "tool_call_id": f"call-{name}"},
+            },
+        },
+        "event_id": f"synth:run-1:lc:tools:{task_id}:started",
+    }
+
+
+async def test_parallel_subagent_pauses_name_the_subagent_that_asks():
+    """Two sub-agents pause in one step. The first prompt comes live under its
+    ``tools:<task id>`` namespace; the second only from thread state, where
+    the task that lists it gives the same namespace (as a recorded server run
+    showed). Both end paused."""
+    second = {"id": "interrupt-2", "value": _STATE_INTERRUPT["value"]}
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[
+            _lifecycle("run-1", "running"),
+            _subagent_started("task-a", "alpha"),
+            _subagent_started("task-b", "beta"),
+            _input_requested(["tools:task-a"]),
+            _lifecycle("run-1", "interrupted"),
+        ],
+        stay_open=True,
+    )
+    gateway, _ = _gateway(
+        stream,
+        interrupts=[_STATE_INTERRUPT, second],
+        tasks=[
+            {"id": "task-a", "name": "tools", "interrupts": [_STATE_INTERRUPT]},
+            {"id": "task-b", "name": "tools", "interrupts": [second]},
+        ],
+        paused_by_run=True,
+    )
+
+    events = await _turn(gateway, "hi")
+
+    assert [
+        (e["interrupt_id"], e["subagent"], e["instance_id"])
+        for e in events
+        if e["type"] == "interrupt"
+    ] == [
+        ("interrupt-1", "alpha", "tools:task-a"),
+        ("interrupt-2", "beta", "tools:task-b"),
+    ]
+    # Both askers end paused, the one read from state too.
+    assert _ends(events) == {"tools:task-a": "paused", "tools:task-b": "paused"}
 
 
 _ANSWERED_INTERRUPT = {
@@ -335,19 +409,6 @@ async def test_pause_without_an_envelope_prompt_reads_it_from_state():
     assert threads.state_gets == [THREAD_ID, THREAD_ID]
 
 
-async def test_completed_run_does_not_read_state_interrupts():
-    stream = FakeLangGraphThreadStream(
-        THREAD_ID,
-        events=[_text("hello"), _finish(), _lifecycle("run-1", "completed")],
-        stay_open=True,
-    )
-    gateway, _ = _gateway(stream, interrupts=[_STATE_INTERRUPT], paused_by_run=True)
-
-    events = await _turn(gateway, "hi")
-
-    assert [event["type"] for event in events] == ["text", "done"]
-
-
 async def test_completed_turn_skips_pause_read_when_not_paused():
     """A finished turn must not read ``stream.interrupts`` or report a pause error.
 
@@ -431,7 +492,133 @@ async def test_second_turn_ignores_replayed_history():
     assert stream.lost_live_events is False
 
 
-async def test_starts_the_run_after_a_long_history_replay():
+def _finished_run(run_id: str, status: str = "success") -> dict[str, Any]:
+    return {"run_id": run_id, "status": status, "metadata": {}}
+
+
+@pytest.fixture
+def marker_only(monkeypatch):
+    """A quiet window past the turn guard: a turn ends its skip at the newest
+    run's replayed end or not at all."""
+    monkeypatch.setattr(server_mod, "_REPLAY_QUIET_SECONDS", 60.0)
+    monkeypatch.setattr(server_mod, "_REPLAY_SETTLE_SECONDS", 0.01)
+
+
+@pytest.mark.parametrize(
+    ("status", "end"),
+    [("success", "completed"), ("error", "failed"), ("interrupted", "interrupted")],
+    ids=["success", "error", "interrupted"],
+)
+async def test_turn_starts_its_run_once_the_newest_runs_end_is_replayed(
+    status, end, marker_only
+):
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[
+            _lifecycle("run-1", "running"),
+            _text("new answer", "1-0"),
+            _finish(),
+            _lifecycle("run-1", "completed"),
+        ],
+        replay=[*_earlier_run("run-0", "old answer")[:-1], _lifecycle("run-0", end)],
+        stay_open=True,
+    )
+    stream.run.earlier_runs = [_finished_run("run-0", status)]
+    gateway, _ = _gateway(stream, values=_EARLIER_STATE)
+
+    events = await _turn(gateway, "second")
+
+    assert _texts(events) == ["new answer"]
+    assert stream.lost_live_events is False
+
+
+@pytest.mark.parametrize(
+    "newest", ["running", "timeout", "lookup-fails", "not-replayed"], ids=str
+)
+async def test_turn_without_a_replayed_newest_run_end_waits_for_the_quiet_window(
+    newest, monkeypatch
+):
+    """No usable end: the newest run is still running, ended with a status
+    the replay sends no end for (timeout), the lookup fails, or the server
+    has no stored stream of it (a restart). The quiet window ends the skip,
+    never the settle."""
+    monkeypatch.setattr(server_mod, "_REPLAY_SETTLE_SECONDS", 60.0)
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[
+            _text("new answer", "1-0"),
+            _finish(),
+            _lifecycle("run-1", "completed"),
+        ],
+        replay=_earlier_run("run-0", "old answer"),
+        stay_open=True,
+    )
+    stream.run.earlier_runs = [
+        _finished_run("run-5")
+        if newest == "not-replayed"
+        else _finished_run(
+            "run-0", newest if newest in ("running", "timeout") else "success"
+        )
+    ]
+    gateway, _ = _gateway(stream, values=_EARLIER_STATE)
+    if newest == "lookup-fails":
+        runs = gateway.thread_store.client.runs
+
+        async def unreadable(thread_id: str, **kwargs: Any) -> list[dict[str, Any]]:
+            raise ConnectionError("server busy")
+
+        runs.list = unreadable
+
+    events = await _turn(gateway, "second")
+
+    assert _texts(events) == ["new answer"]
+    assert stream.lost_live_events is False
+
+
+class _StalledReplayStream(FakeLangGraphThreadStream):
+    """The server's replay stalls before an older run's root end, longer than
+    the quiet window (its state read under load)."""
+
+    async def _thread_events(self) -> AsyncIterator[dict[str, Any]]:
+        for index, event in enumerate(self.replay):
+            if index == 2:
+                await asyncio.sleep(0.2)
+            yield event
+        if self.run.started.is_set():
+            self.lost_live_events = True
+        else:
+            await self.run.started.wait()
+            async for event in self._iter_events():
+                yield event
+        await asyncio.Event().wait()
+
+
+async def test_turn_after_a_replay_stalled_inside_a_run_reads_its_run_live(
+    monkeypatch,
+):
+    monkeypatch.setattr(server_mod, "_REPLAY_SETTLE_SECONDS", 0.01)
+    stream = _StalledReplayStream(
+        THREAD_ID,
+        events=[
+            _lifecycle("run-1", "running"),
+            _text("new answer", "1-0"),
+            _finish(),
+            _lifecycle("run-1", "completed"),
+        ],
+        replay=_STALLED_REPLAY,
+    )
+    stream.run.earlier_runs = [_finished_run("run-a"), _finished_run("run-b")]
+    gateway, _ = _gateway(stream, values=_EARLIER_STATE)
+    gateway.events = _Notices()
+
+    events = await _turn(gateway, "second")
+
+    assert _texts(events) == ["new answer"]
+    assert stream.lost_live_events is False
+    assert gateway.events.lines == []
+
+
+async def test_starts_the_run_after_a_long_history_replay(long_first_waits):
     replay = [
         event
         for index in range(120)
@@ -476,7 +663,7 @@ async def test_starts_the_run_after_a_long_history_replay():
     ],
 )
 async def test_replay_is_skipped_only_when_the_thread_has_state(
-    values, replay, skips, fail_state
+    values, replay, skips, fail_state, long_first_waits
 ):
     stream = FakeLangGraphThreadStream(
         THREAD_ID,
@@ -494,10 +681,10 @@ async def test_replay_is_skipped_only_when_the_thread_has_state(
     calls = 0
     original = _ThreadEvents.skip_replay
 
-    async def counting_skip(self):
+    async def counting_skip(self, *args):
         nonlocal calls
         calls += 1
-        return await original(self)
+        return await original(self, *args)
 
     with patch.object(_ThreadEvents, "skip_replay", counting_skip):
         events = await _turn(gateway, "hi")
@@ -545,10 +732,12 @@ async def test_events_stream_ending_early_while_status_is_unreadable_raises(
 
     runs.get = unreadable
 
-    with pytest.raises(RuntimeError, match="ended before the run finished"):
+    with pytest.raises(RuntimeError, match="ended before the run finished") as caught:
         await _turn(gateway, "hi")
 
     assert len(runs.gets) == 3
+    # The turn's error carries the last status request's error as its cause.
+    assert isinstance(caught.value.__cause__, ConnectionError)
     # The run that could not be followed is cancelled.
     assert runs.cancelled == [(THREAD_ID, ["run-1"])]
 
@@ -973,6 +1162,270 @@ async def test_skip_replay_returns_zero_when_no_envelope_arrives():
     assert clock.now == 1.0
 
 
+def _arrivals_wait_for(
+    clock: _Clock, arrivals: list[float], *, lookup_seconds: float = 0.0
+):
+    """``wait_for`` on a fake clock where envelope ``i`` arrives at ``arrivals[i]``
+    and the newest-run lookup takes ``lookup_seconds``."""
+    pending = list(arrivals)
+
+    async def wait_for(awaitable, timeout):
+        if awaitable.__name__ != "get":
+            if lookup_seconds > timeout:
+                awaitable.close()
+                clock.now += timeout
+                raise TimeoutError
+            clock.now += lookup_seconds
+            return await awaitable
+        if pending and pending[0] - clock.now <= timeout:
+            clock.now = max(clock.now, pending.pop(0))
+            return await awaitable
+        awaitable.close()
+        clock.now += timeout
+        raise TimeoutError
+
+    return wait_for
+
+
+@pytest.mark.parametrize(
+    ("newest", "wait_after_replay"),
+    [
+        pytest.param("run-0", "settle", id="newest-run-ended"),
+        pytest.param("run-9", "quiet", id="newest-run-not-replayed"),
+        pytest.param(None, "quiet", id="no-newest-run"),
+    ],
+)
+async def test_skip_replay_ends_a_settle_after_the_newest_runs_end(
+    newest, wait_after_replay
+):
+    """The newest finished run's root end is the replay's last run: a settle
+    after it ends the skip. Any other run's end leaves the quiet window."""
+    clock = _Clock()
+    replay = [*_earlier_run("run-old", "a"), *_earlier_run("run-0", "b")]
+    # A run boundary has a longer gap: the server reads the state there.
+    arrivals = [0.1, 0.2, 0.3, 0.4, 0.8, 0.9, 1.0, 1.1]
+    asked_at: list[float] = []
+
+    async def newest_run() -> str | None:
+        asked_at.append(clock.now)
+        return newest
+
+    async with _ThreadEvents(
+        _source(replay, then_wait=True),
+        quiet_seconds=2.0,
+        first_event_seconds=5.0,
+        max_seconds=30.0,
+        clock=clock,
+        wait_for=_arrivals_wait_for(clock, arrivals),
+    ) as events:
+        skipped = await events.skip_replay(newest_run)
+
+    assert skipped == len(replay)
+    # Asked once, after the first envelope: the server's replay is fixed then.
+    assert asked_at == [0.1]
+    wait = server_mod._REPLAY_SETTLE_SECONDS if wait_after_replay == "settle" else 2.0
+    assert clock.now == pytest.approx(1.1 + wait)
+
+
+async def _newest_run_0() -> str | None:
+    return "run-0"
+
+
+async def test_skip_replay_uses_a_newest_run_lookup_within_the_quiet_window():
+    """The envelopes queued during the lookup are skipped, and the skip ends a
+    settle after the newest run's end."""
+    clock = _Clock()
+    replay = _earlier_run("run-0", "old")
+    async with _ThreadEvents(
+        _source(replay, then_wait=True),
+        quiet_seconds=2.0,
+        first_event_seconds=5.0,
+        max_seconds=30.0,
+        clock=clock,
+        wait_for=_arrivals_wait_for(clock, [0.1, 0.2, 0.3, 0.4], lookup_seconds=1.5),
+    ) as events:
+        skipped = await events.skip_replay(_newest_run_0)
+
+    assert skipped == len(replay)
+    assert clock.now == pytest.approx(1.6 + server_mod._REPLAY_SETTLE_SECONDS)
+
+
+@pytest.mark.parametrize(
+    ("second_at", "skipped_count", "ends_at"),
+    [
+        # Within what the lookup left of the window: the window restarts.
+        pytest.param(1.8, 3, 4.5, id="next-envelope-in-time"),
+        # The lookup spent 1.5 s of the 2 s window: the skip ends at 2.1 s.
+        pytest.param(2.2, 1, 2.1, id="window-runs-out"),
+    ],
+)
+async def test_skip_replay_counts_a_quiet_lookup_only_toward_the_next_gap(
+    second_at, skipped_count, ends_at
+):
+    clock = _Clock()
+    looked_up = asyncio.Event()
+
+    async def held_replay() -> AsyncIterator[Any]:
+        yield _lifecycle("run-0", "running")
+        await looked_up.wait()
+        yield _text("a", "0-1")
+        yield _text("b", "0-2")
+        await asyncio.Event().wait()
+
+    async def newest_run() -> str | None:
+        looked_up.set()
+        return None
+
+    async with _ThreadEvents(
+        held_replay(),
+        quiet_seconds=2.0,
+        first_event_seconds=5.0,
+        max_seconds=30.0,
+        clock=clock,
+        wait_for=_arrivals_wait_for(
+            clock, [0.1, second_at, second_at + 0.7], lookup_seconds=1.5
+        ),
+    ) as events:
+        skipped = await events.skip_replay(newest_run)
+
+    assert skipped == skipped_count
+    assert clock.now == pytest.approx(ends_at)
+
+
+@pytest.mark.parametrize(
+    ("replay", "arrivals", "ends_at"),
+    [
+        # Quiet since its only envelope: a quiet window after it.
+        pytest.param([_lifecycle("run-0", "running")], [0.1], 2.1, id="quiet"),
+        # The rest arrived during the lookup, at unknown times: a full quiet
+        # window after the last one is drained, when the lookup gives up.
+        pytest.param(
+            _earlier_run("run-0", "old"), [0.1, 0.2, 0.3, 0.4], 4.1, id="queued"
+        ),
+    ],
+)
+async def test_skip_replay_after_a_stalled_newest_run_lookup_ends_at_the_quiet_window(
+    replay, arrivals, ends_at
+):
+    """A lookup that never returns leaves no marker; the quiet window applies."""
+    clock = _Clock()
+    async with _ThreadEvents(
+        _source(replay, then_wait=True),
+        quiet_seconds=2.0,
+        first_event_seconds=5.0,
+        max_seconds=30.0,
+        clock=clock,
+        wait_for=_arrivals_wait_for(clock, arrivals, lookup_seconds=math.inf),
+    ) as events:
+        skipped = await events.skip_replay(_newest_run_0)
+
+    assert skipped == len(replay)
+    assert clock.now == pytest.approx(ends_at)
+
+
+async def test_skip_replay_skips_a_paused_runs_tail_after_its_end():
+    """A paused run's root ``interrupted`` comes before the rest of the run:
+    envelopes within the settle are still the replay's."""
+    clock = _Clock()
+    replay = [
+        _lifecycle("run-0", "running"),
+        _input_requested([]),
+        _lifecycle("run-0", "interrupted"),
+        _text("tail", "2-1"),
+        _finish("2-2"),
+    ]
+
+    async def newest_run() -> str | None:
+        return "run-0"
+
+    async with _ThreadEvents(
+        _source(replay, then_wait=True),
+        quiet_seconds=2.0,
+        first_event_seconds=5.0,
+        max_seconds=30.0,
+        clock=clock,
+        wait_for=_arrivals_wait_for(clock, [0.1, 0.2, 0.3, 0.6, 0.9]),
+    ) as events:
+        skipped = await events.skip_replay(newest_run)
+        rest = await events.next_within(0)
+
+    assert skipped == len(replay)
+    assert rest is server_mod._QUIET
+
+
+_STALLED_REPLAY = [
+    _lifecycle("run-a", "running"),
+    _text("a", "0-1"),
+    # The server's state read before run-a's root end stalls here.
+    _lifecycle("run-a", "completed"),
+    *_earlier_run("run-b", "b"),
+]
+
+
+async def test_skip_replay_waits_past_the_quiet_window_inside_an_unfinished_run():
+    """With the newest run known, a stall before an older run's root end is
+    not the end of the replay: the skip ends a settle after the newest run's."""
+    clock = _Clock()
+
+    async def newest_run() -> str | None:
+        return "run-b"
+
+    async with _ThreadEvents(
+        _source(_STALLED_REPLAY, then_wait=True),
+        quiet_seconds=2.0,
+        first_event_seconds=5.0,
+        max_seconds=30.0,
+        clock=clock,
+        wait_for=_arrivals_wait_for(clock, [0.1, 0.2, 4.4, 4.5, 4.6, 4.7, 4.8]),
+    ) as events:
+        skipped = await events.skip_replay(newest_run)
+
+    assert skipped == len(_STALLED_REPLAY)
+    assert clock.now == pytest.approx(4.8 + server_mod._REPLAY_SETTLE_SECONDS)
+
+
+async def test_skip_replay_raises_at_the_cap_inside_an_unfinished_run():
+    clock = _Clock()
+
+    async def newest_run() -> str | None:
+        return "run-b"
+
+    async with _ThreadEvents(
+        _source(_STALLED_REPLAY[:2], then_wait=True),
+        quiet_seconds=2.0,
+        first_event_seconds=5.0,
+        max_seconds=30.0,
+        clock=clock,
+        wait_for=_arrivals_wait_for(clock, [0.1, 0.2]),
+    ) as events:
+        with pytest.raises(server_mod._ReplayCapError):
+            await events.skip_replay(newest_run)
+
+    assert clock.now == pytest.approx(30.0)
+
+
+async def test_skip_replay_without_a_newest_run_stops_at_the_quiet_window_inside_a_run():
+    """No newest run (still running, or the lookup failed): today's quiet
+    window, wherever the replay is."""
+    clock = _Clock()
+
+    async def newest_run() -> str | None:
+        return None
+
+    async with _ThreadEvents(
+        _source(_STALLED_REPLAY[:2], then_wait=True),
+        quiet_seconds=2.0,
+        first_event_seconds=5.0,
+        max_seconds=30.0,
+        clock=clock,
+        wait_for=_arrivals_wait_for(clock, [0.1, 0.2]),
+    ) as events:
+        skipped = await events.skip_replay(newest_run)
+
+    assert skipped == 2
+    assert clock.now == pytest.approx(2.2)
+
+
 async def test_thread_events_closes_its_reader():
     closed = asyncio.Event()
 
@@ -1297,18 +1750,6 @@ async def test_read_back_drops_the_earlier_runs_it_replays(quiet_poll):
     assert events[-1]["response"] == "Hello world"
 
 
-async def test_resume_turn_with_lost_live_events_is_read_back(quiet_poll):
-    stream = FakeLangGraphThreadStream(THREAD_ID, events=_TEXT_RUN, live_limit=0)
-    gateway, _ = _gateway(stream, interrupts=[{"id": "interrupt-0"}])
-
-    events = await _turn(
-        gateway, Command(resume={"interrupt-0": {"decisions": [{"type": "approve"}]}})
-    )
-
-    assert _texts(events) == ["Hello", " world"]
-    assert len(stream.run.responds) == 1
-
-
 async def test_turn_with_flowing_envelopes_asks_for_no_status(quiet_poll):
     stream = FakeLangGraphThreadStream(THREAD_ID, events=_TEXT_RUN, stay_open=True)
     gateway, _ = _gateway(stream)
@@ -1623,16 +2064,6 @@ async def test_recovered_turn_shows_one_line_through_the_session_sink(quiet_poll
     assert shown == [(server_mod._RECOVERED_TURN_NOTICE, "yellow")]
 
 
-async def test_recovered_turn_without_a_frontend_sink_only_logs(quiet_poll):
-    stream = FakeLangGraphThreadStream(THREAD_ID, events=_TEXT_RUN, live_limit=0)
-    gateway, _ = _gateway(stream)
-    assert gateway.events is None
-
-    events = await _turn(gateway, "hi")
-
-    assert _texts(events) == ["Hello", " world"]
-
-
 def _model_call(call: str, phase: str, entry_id: str, **data: Any) -> dict[str, Any]:
     return {
         "method": "custom",
@@ -1802,7 +2233,7 @@ def _resumed_gateway(
 async def test_resume_turn_read_back_in_full_shows_the_resumed_tools_result_once(
     quiet_poll,
 ):
-    gateway, _ = _resumed_gateway(read_back_limit=None)
+    gateway, threads = _resumed_gateway(read_back_limit=None)
 
     events = await _turn(gateway, _RESUME)
 
@@ -1811,12 +2242,46 @@ async def test_resume_turn_read_back_in_full_shows_the_resumed_tools_result_once
         ("text", "One file"),
         ("done", "One file"),
     ]
+    assert len(threads.streams[THREAD_ID].run.responds) == 1
+
+
+async def test_resume_turn_read_back_still_uses_value_snapshots(quiet_poll):
+    """A resume has no input checkpoint by design: its read-back may still
+    deliver an answer that exists only in value snapshots."""
+    resumed = [
+        *_PAUSED_ON_A_TOOL,
+        {
+            "type": "tool",
+            "content": "a.txt",
+            "id": "tool-1",
+            "name": "execute",
+            "tool_call_id": "call-1",
+        },
+        {"type": "ai", "content": "One file", "id": "ai-1"},
+    ]
+    run = [
+        _lifecycle("run-1", "running"),
+        _values(resumed, "1-0"),
+        _lifecycle("run-1", "completed"),
+    ]
+    gateway, _ = _resumed_gateway(read_back_limit=None, run=run)
+
+    events = await _turn(gateway, _RESUME)
+
+    assert _texts(events) == ["One file"]
+    assert events[-1]["response"] == "One file"
 
 
 async def test_resume_turn_is_not_completed_from_state(quiet_poll):
     """A resumed run has no input checkpoint, and a run it queued behind can
-    add messages after the pre-run read: the turn cannot tell its own apart."""
+    add messages after the pre-run read: the turn cannot tell its own apart.
+    Only this run's checkpoint is read: a later run's prompt is not this
+    turn's."""
     gateway, threads = _resumed_gateway(read_back_limit=0)
+    threads.run_states[(THREAD_ID, "run-9")] = {
+        "values": {"messages": _PAUSED_ON_A_TOOL},
+        "interrupts": [_STATE_INTERRUPT],
+    }
 
     with pytest.raises(RuntimeError, match=_UNSHOWN):
         await _turn(gateway, _RESUME)
@@ -1859,82 +2324,21 @@ async def test_resume_turn_shows_a_prompt_the_read_back_held_once(quiet_poll):
     assert [e for e in events if e["type"] == "interrupt"] == [_INTERRUPT_EVENT]
 
 
-async def test_resume_turn_takes_no_prompt_from_another_runs_checkpoint(
-    quiet_poll,
-):
-    """Only this run's checkpoint is read: a later run's prompt is not this
-    turn's."""
-    gateway, threads = _resumed_gateway(read_back_limit=0)
-    threads.run_states[(THREAD_ID, "run-9")] = {
-        "values": {"messages": _PAUSED_ON_A_TOOL},
-        "interrupts": [_STATE_INTERRUPT],
-    }
-
-    with pytest.raises(RuntimeError, match=_UNSHOWN):
-        await _turn(gateway, _RESUME)
-
-
-@pytest.mark.parametrize(
-    "live_limit", [0, 2, 3, 4], ids=["nothing", "cut", "all-text", "finished"]
-)
-async def test_state_completion_reports_the_usage_live_never_got(
-    live_limit, quiet_poll
-):
-    """Usage arrives with a message's end; a message whose end was not shown
-    live gets its usage from the stored message, once."""
-    finish = _finish("1-2")
-    finish["params"]["data"]["usage"] = {"input_tokens": 10, "output_tokens": 5}
-    run = [
-        _lifecycle("run-1", "running"),
-        _text("Hello", "1-0"),
-        _text(" world", "1-1"),
-        finish,
-        _lifecycle("run-1", "completed"),
-    ]
-    state = {
-        "messages": [
-            *_EARLIER_STATE["messages"],
-            {"type": "human", "content": "hi", "id": "human-1"},
-            {
-                "type": "ai",
-                "content": "Hello world",
-                "id": "ai-1",
-                "usage_metadata": {
-                    "input_tokens": 10,
-                    "output_tokens": 5,
-                    "total_tokens": 15,
-                },
-            },
-        ]
-    }
-    stream = FakeLangGraphThreadStream(
-        THREAD_ID, events=run, live_limit=live_limit, read_back_limit=0
-    )
-    gateway, threads = _gateway(stream, values=_EARLIER_STATE)
-    _state_after_start(stream, threads, {"values": state})
-
-    events = await _turn(gateway, "hi")
-
-    assert [e for e in events if e["type"] == "usage_stats"] == [
-        {"type": "usage_stats", "input_tokens": 10, "output_tokens": 5}
-    ]
-    assert events[-1]["response"] == "Hello world"
-
-
 class _TailAfterStatusStream(FakeLangGraphThreadStream):
-    """The run's first envelopes arrive, then nothing until the turn has asked
-    for the status, then the rest: the grace period must catch them live."""
+    """The run's first *head* envelopes arrive, then nothing until the turn has
+    asked for the status, then the rest: the grace period must catch them live."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, head: int = 2, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        self.head = head
         self.status_asked = asyncio.Event()
 
     async def _thread_events(self) -> AsyncIterator[dict[str, Any]]:
         await self.run.started.wait()
-        yield self.queued_events[0]
-        yield self.queued_events[1]
+        for event in self.queued_events[: self.head]:
+            yield event
         await self.status_asked.wait()
-        for event in self.queued_events[2:]:
+        for event in self.queued_events[self.head :]:
             yield event
         await asyncio.Event().wait()
 
@@ -2425,6 +2829,42 @@ async def test_state_completion_reports_each_replys_usage_once(
     assert events[-1]["response"] == "First\n\nSecond"
 
 
+async def test_state_completion_reports_the_usage_of_a_reply_cut_mid_text(
+    quiet_poll,
+):
+    run = [
+        _lifecycle("run-1", "running"),
+        _text("Hello", "1-0"),
+        _text(" world", "1-1"),
+        _finish_with_usage("1-2", 10, 5),
+        _lifecycle("run-1", "completed"),
+    ]
+    state = {
+        "messages": [
+            *_EARLIER_STATE["messages"],
+            {"type": "human", "content": "hi", "id": "human-1"},
+            {
+                "type": "ai",
+                "content": "Hello world",
+                "id": "ai-1",
+                "usage_metadata": _usage(10, 5),
+            },
+        ]
+    }
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID, events=run, live_limit=2, read_back_limit=0
+    )
+    gateway, threads = _gateway(stream, values=_EARLIER_STATE)
+    _state_after_start(stream, threads, {"values": state})
+
+    events = await _turn(gateway, "hi")
+
+    assert [e for e in events if e["type"] == "usage_stats"] == [
+        {"type": "usage_stats", "input_tokens": 10, "output_tokens": 5}
+    ]
+    assert events[-1]["response"] == "Hello world"
+
+
 # Another run answered on the thread after the pre-run read and before this
 # turn's run started (it queued behind that run).
 _OTHER_RUN_MESSAGES = [
@@ -2509,12 +2949,189 @@ async def test_read_back_value_snapshots_start_at_the_runs_input_checkpoint(
     assert _texts(events) == ["Hello world"]
 
 
-async def test_state_completion_without_an_input_checkpoint_raises(quiet_poll):
+@pytest.mark.parametrize(
+    ("checkpoint", "input_checkpoint"),
+    [
+        ("read-error", {"values": _AFTER_THE_OTHER_RUN}),
+        ("pruned", None),
+        ("malformed", {"values": {"messages": None}}),
+    ],
+    ids=["read-error", "pruned", "malformed"],
+)
+async def test_read_back_without_an_input_checkpoint_skips_value_snapshots(
+    checkpoint, input_checkpoint, quiet_poll
+):
+    """No trustworthy input checkpoint to start from: the read fails, a long
+    run's checkpoints were pruned, or the checkpoint cannot supply a messages
+    list. The pre-run read is then the only baseline, and it predates the other
+    run's answer, so the read-back's value snapshots are skipped. This run's
+    answer exists only in those snapshots, so the completed replay reports the
+    same unavailable-reply error as the lifecycle-miss path."""
+    run = [
+        _lifecycle("run-1", "running"),
+        _values(_THIS_RUN_DONE["messages"][:-1], "1-0"),
+        _values(_THIS_RUN_DONE["messages"], "1-1"),
+        _lifecycle("run-1", "completed"),
+    ]
+    stream = FakeLangGraphThreadStream(THREAD_ID, events=run, live_limit=0)
+    gateway, threads = _gateway(stream, values=_EARLIER_STATE)
+    _start_after_another_run(stream, threads, input_checkpoint=input_checkpoint)
+    if checkpoint == "read-error":
+        get_history = threads.get_history
+
+        async def unreadable_input_checkpoint(thread_id, **kwargs):
+            if (kwargs.get("metadata") or {}).get("source") == "input":
+                raise RuntimeError("history unavailable")
+            return await get_history(thread_id, **kwargs)
+
+        threads.get_history = unreadable_input_checkpoint
+
+    with pytest.raises(RuntimeError, match=_UNSHOWN):
+        await _turn(gateway, "hi")
+
+
+async def test_read_back_with_known_empty_input_checkpoint_keeps_value_snapshots(
+    quiet_poll,
+):
+    """A new thread's empty input checkpoint is a usable baseline: value
+    snapshots still supply this run's answer."""
+    messages = _THIS_RUN_DONE["messages"][-2:]
+    run = [
+        _lifecycle("run-1", "running"),
+        _values(messages[:-1], "1-0"),
+        _values(messages, "1-1"),
+        _lifecycle("run-1", "completed"),
+    ]
+    stream = FakeLangGraphThreadStream(THREAD_ID, events=run, live_limit=0)
+    gateway, threads = _gateway(stream, values={"messages": []})
+    threads.input_states[(THREAD_ID, "run-1")] = {"values": {"messages": []}}
+
+    events = await _turn(gateway, "hi")
+
+    assert _texts(events) == ["Hello world"]
+    assert events[-1]["response"] == "Hello world"
+
+
+async def test_read_back_stays_off_after_a_model_retry(quiet_poll):
+    """A discarded model call must not turn value snapshots back on: the
+    baseline is still missing, so another run's answer must stay hidden."""
+    run = [
+        _lifecycle("run-1", "running"),
+        _model_call("call-1", "start", "1-0"),
+        _model_call("call-1", "end", "1-1", status="error"),
+        _model_call("call-2", "start", "1-2"),
+        _values(_THIS_RUN_DONE["messages"][:-1], "1-3"),
+        _values(_THIS_RUN_DONE["messages"], "1-4"),
+        _lifecycle("run-1", "completed"),
+    ]
+    stream = FakeLangGraphThreadStream(THREAD_ID, events=run, live_limit=0)
+    gateway, threads = _gateway(stream, values=_EARLIER_STATE)
+    _start_after_another_run(stream, threads, input_checkpoint=None)
+
+    with pytest.raises(RuntimeError, match=_UNSHOWN):
+        await _turn(gateway, "hi")
+
+
+@pytest.mark.parametrize(
+    ("input_checkpoint", "completed"),
+    [
+        (None, True),
+        ({"values": {"messages": None}}, False),
+    ],
+    ids=["pruned-completed", "malformed-lifecycle-miss"],
+)
+async def test_unavailable_checkpoint_releases_discard_before_error(
+    input_checkpoint, completed, quiet_poll
+):
+    """A replayed retry rolls back live text before the unavailable-reply
+    error, whether replay reaches completed or stops before it."""
+    run = [
+        _lifecycle("run-1", "running"),
+        _model_call("call-1", "start", "1-0"),
+        _text("failed draft", "1-1"),
+        _model_call("call-1", "end", "1-2", status="error"),
+        _model_call("call-2", "start", "1-3"),
+        _values(_THIS_RUN_DONE["messages"], "1-4"),
+    ]
+    if completed:
+        run.append(_lifecycle("run-1", "completed"))
+    stream = FakeLangGraphThreadStream(THREAD_ID, events=run, live_limit=3)
+    gateway, threads = _gateway(stream, values=_EARLIER_STATE)
+    _start_after_another_run(stream, threads, input_checkpoint=input_checkpoint)
+    events: list[dict] = []
+
+    async def collect() -> None:
+        async with asyncio.timeout(GUARD_SECONDS):
+            async for event in gateway.stream_events(
+                RunRequest(message="hi", thread_id=THREAD_ID)
+            ):
+                events.append(event)
+
+    with pytest.raises(RuntimeError, match=_UNSHOWN):
+        await collect()
+
+    assert [event["type"] for event in events] == [
+        "text",
+        "model_output_discarded",
+        "error",
+    ]
+    assert events[0]["content"] == "failed draft"
+    assert events[1]["discarded"]["text_chars"] == len("failed draft")
+
+
+async def test_read_back_without_input_checkpoint_still_shows_streamed_answer(
+    quiet_poll,
+):
+    """Only value snapshots are disabled: an answer carried by ordinary
+    message events is still shown and completes normally."""
+    stream = FakeLangGraphThreadStream(THREAD_ID, events=_TEXT_RUN, live_limit=0)
+    gateway, threads = _gateway(stream, values=_EARLIER_STATE)
+    _start_after_another_run(stream, threads, input_checkpoint=None)
+
+    events = await _turn(gateway, "hi")
+
+    assert _texts(events) == ["Hello", " world"]
+    assert events[-1]["response"] == "Hello world"
+
+
+@pytest.mark.parametrize(
+    "input_checkpoint",
+    [{"values": _EARLIER_STATE}, None],
+    ids=["usable-baseline", "no-baseline"],
+)
+async def test_completed_read_back_without_text(input_checkpoint, quiet_poll):
+    """With a usable baseline a run that produced no text completes with an
+    empty response. Without one, an empty completion cannot be told apart
+    from a skipped value-only reply, so it is reported as unavailable."""
+    run = [
+        _lifecycle("run-1", "running"),
+        _lifecycle("run-1", "completed"),
+    ]
+    stream = FakeLangGraphThreadStream(THREAD_ID, events=run, live_limit=0)
+    gateway, threads = _gateway(stream, values=_EARLIER_STATE)
+    _start_after_another_run(stream, threads, input_checkpoint=input_checkpoint)
+
+    if input_checkpoint is None:
+        with pytest.raises(RuntimeError, match=_UNSHOWN):
+            await _turn(gateway, "hi")
+    else:
+        events = await _turn(gateway, "hi")
+        assert events[-1] == {"type": "done", "content": "", "response": ""}
+
+
+@pytest.mark.parametrize(
+    "input_checkpoint",
+    [None, {"values": {"messages": None}}],
+    ids=["pruned", "malformed"],
+)
+async def test_state_completion_without_a_reliable_input_checkpoint_raises(
+    input_checkpoint, quiet_poll
+):
     stream = FakeLangGraphThreadStream(
         THREAD_ID, events=_TEXT_RUN, live_limit=0, read_back_limit=0
     )
     gateway, threads = _gateway(stream, values=_EARLIER_STATE)
-    _start_after_another_run(stream, threads, input_checkpoint=None)
+    _start_after_another_run(stream, threads, input_checkpoint=input_checkpoint)
 
     with pytest.raises(RuntimeError, match=_UNSHOWN):
         await _turn(gateway, "hi")
@@ -2719,7 +3336,12 @@ _FALLBACK_NOTICE_RUN = [
             False,
             id="read-back",
         ),
-        pytest.param(3, [], True, id="read-back-cut-then-lost"),
+        pytest.param(
+            3,
+            ["Before", "fallback: fb"],
+            True,
+            id="read-back-cut-then-lost",
+        ),
     ],
 )
 async def test_read_back_shows_middleware_notices_with_its_events(
@@ -3059,24 +3681,8 @@ async def test_run_failing_after_its_stream_ended_raises_its_own_error(quiet_pol
     assert gateway.thread_store.client.runs.cancelled == []
 
 
-async def test_failed_status_requests_after_the_stream_ended_are_retried(
-    quiet_poll,
-):
-    stream = FakeLangGraphThreadStream(
-        THREAD_ID, events=_TEXT_RUN, live_limit=0, live_end=True
-    )
-    gateway, _ = _gateway(stream)
-    status = _StatusAfter(gateway, stream, n=0, fail_first=2)
-
-    events = await _turn(gateway, "hi")
-
-    assert _texts(events) == ["Hello", " world"]
-    assert status.calls == 3
-    assert gateway.thread_store.client.runs.cancelled == []
-
-
 async def test_failed_status_requests_must_come_in_a_row_to_end_the_turn(
-    quiet_poll,
+    quiet_poll, long_first_waits
 ):
     """Two failures, a success that says ``running``, two more failures: the
     count starts again, so the turn still recovers."""
@@ -3102,6 +3708,7 @@ async def test_failed_status_requests_must_come_in_a_row_to_end_the_turn(
 
     assert _texts(events) == ["Hello", " world"]
     assert answers == []
+    assert runs.cancelled == []
 
 
 async def test_a_stream_error_the_status_cannot_settle_keeps_its_message(
@@ -3255,26 +3862,6 @@ async def test_status_is_asked_as_soon_as_the_stream_ends(monkeypatch):
     assert _texts(events) == ["Hello", " world"]
 
 
-async def test_giving_up_keeps_the_last_status_error_as_the_cause(quiet_poll):
-    """A server that died answers neither the stream nor the status: the
-    turn's error carries the status request's error as its cause."""
-    stream = FakeLangGraphThreadStream(
-        THREAD_ID, events=_TEXT_RUN, live_limit=0, live_end=True
-    )
-    gateway, _ = _gateway(stream)
-    runs = gateway.thread_store.client.runs
-
-    async def dead(thread_id: str, run_id: str) -> dict[str, Any]:
-        raise ConnectionError("All connection attempts failed")
-
-    runs.get = dead
-
-    with pytest.raises(RuntimeError, match="ended before the run finished") as caught:
-        await _turn(gateway, "hi")
-
-    assert isinstance(caught.value.__cause__, ConnectionError)
-
-
 async def test_closed_stream_completed_from_the_state_says_it_once(quiet_poll):
     """The line shown when the stream closed covers a result that comes from
     the run's checkpoint too."""
@@ -3381,9 +3968,9 @@ async def test_past_the_replay_cap_a_refused_start_shows_no_line(
     capped: list[server_mod._ReplayCapError] = []
     skip_replay = server_mod._ThreadEvents.skip_replay
 
-    async def recording_skip(self: server_mod._ThreadEvents) -> int:
+    async def recording_skip(self: server_mod._ThreadEvents, *args: Any) -> int:
         try:
-            return await skip_replay(self)
+            return await skip_replay(self, *args)
         except server_mod._ReplayCapError as exc:
             capped.append(exc)
             raise
@@ -3652,3 +4239,961 @@ async def test_read_back_stops_at_its_budget(replay_cap):
             pass
 
     assert loop.time() - started < server_mod._REPLAY_MAX_SECONDS
+
+
+# --- sub-agents across a pause ------------------------------------------------
+
+
+def _subagent_lifecycle_started(task_id: str, name: str) -> dict[str, Any]:
+    """A sub-agent's lifecycle start, caused by the ``task`` call ``call-1``."""
+    event = _lifecycle("run-1", "started", [f"tools:{task_id}"])
+    event["params"]["data"].update(
+        graph_name=name, cause={"type": "toolCall", "tool_call_id": "call-1"}
+    )
+    return event
+
+
+def _subagent_events(events: list[dict]) -> list[dict]:
+    return [e for e in events if e["type"] in ("subagent_start", "subagent_end")]
+
+
+_TASK_STARTED = _tool(
+    "tool-started",
+    "1-0",
+    tool_name="task",
+    input={"description": "Survey the literature", "subagent_type": "research"},
+)
+
+
+@pytest.mark.parametrize(
+    ("task_call", "description"),
+    [
+        pytest.param([_TASK_STARTED], "Survey the literature", id="task-call"),
+        # A resumed stream can lack the ``task`` call.
+        pytest.param([], "", id="no-task-call"),
+    ],
+)
+async def test_subagent_start_carries_the_task_call_description(task_call, description):
+    events = await _live_events(
+        [
+            _lifecycle("run-1", "running"),
+            *task_call,
+            _subagent_lifecycle_started("task-1", "research"),
+            _lifecycle("run-1", "completed", ["tools:task-1"]),
+            _lifecycle("run-1", "completed"),
+        ]
+    )
+
+    assert _subagent_events(events) == [
+        {
+            "type": "subagent_start",
+            "name": "research",
+            "description": description,
+            "instance_id": "tools:task-1",
+            "tool_call_id": "call-1",
+        },
+        {
+            "type": "subagent_end",
+            "name": "research",
+            "instance_id": "tools:task-1",
+            "tool_call_id": "call-1",
+        },
+    ]
+
+
+def _sibling_lifecycle_started() -> dict[str, Any]:
+    event = _lifecycle("run-1", "started", ["tools:task-2"])
+    event["params"]["data"].update(
+        graph_name="writer", cause={"type": "toolCall", "tool_call_id": "call-2"}
+    )
+    return event
+
+
+_TWO_SUBAGENTS = [
+    _lifecycle("run-1", "running"),
+    _subagent_lifecycle_started("task-1", "research"),
+    _sibling_lifecycle_started(),
+]
+_ASKER_AND_SIBLING_PAUSE = [
+    *_TWO_SUBAGENTS,
+    _input_requested(["tools:task-1"]),
+    _lifecycle("run-1", "interrupted"),
+]
+# The prompt names the sub-agent that asks.
+_ASKER_INTERRUPT = {
+    **_INTERRUPT_EVENT,
+    "subagent": "research",
+    "instance_id": "tools:task-1",
+}
+
+
+def _ends(events: list[dict]) -> dict[str, str]:
+    """How each sub-agent's events ended: ``paused``, ``detached`` or ``ended``."""
+    return {
+        e["instance_id"]: "paused"
+        if e.get("paused")
+        else "detached"
+        if e.get("detached")
+        else "ended"
+        for e in events
+        if e["type"] == "subagent_end"
+    }
+
+
+_ASKER_PAUSED = {"tools:task-1": "paused", "tools:task-2": "detached"}
+_BOTH_ENDED = {"tools:task-1": "ended", "tools:task-2": "ended"}
+
+
+@pytest.mark.parametrize(
+    ("ending", "interrupts", "ends"),
+    [
+        pytest.param(
+            [_input_requested(["tools:task-1"]), _lifecycle("run-1", "interrupted")],
+            [],
+            _ASKER_PAUSED,
+            id="pause",
+        ),
+        pytest.param(
+            [_lifecycle("run-1", "completed")], None, _BOTH_ENDED, id="completed"
+        ),
+        # A cancel also ends the run with a root ``interrupted``, but no prompt.
+        pytest.param(
+            [_lifecycle("run-1", "interrupted")], [], _BOTH_ENDED, id="cancelled"
+        ),
+        pytest.param(
+            [
+                _input_requested(["tools:task-1", "tools:inner"]),
+                _lifecycle("run-1", "interrupted"),
+            ],
+            [],
+            _ASKER_PAUSED,
+            id="nested-pause",
+        ),
+        # The main agent asks beside the sub-agents (``task`` and ``ask_user``
+        # in one message): none of them waits for the answer.
+        pytest.param(
+            [_input_requested([]), _lifecycle("run-1", "interrupted")],
+            [],
+            {"tools:task-1": "detached", "tools:task-2": "detached"},
+            id="main-agent-asks",
+        ),
+    ],
+)
+async def test_open_subagents_end_paused_only_when_they_ask_at_the_turns_pause(
+    ending, interrupts, ends
+):
+    """At a prompt the sub-agent that asked pauses; the others still work in
+    the run on the server and end detached, with the ``task`` call that
+    brings their result later."""
+    events = await _live_events([*_TWO_SUBAGENTS, *ending], interrupts=interrupts)
+
+    assert _ends(events) == ends
+    sibling_end = next(
+        e
+        for e in events
+        if e["type"] == "subagent_end" and e["instance_id"] == "tools:task-2"
+    )
+    assert sibling_end["tool_call_id"] == "call-2"
+
+
+def _resumed_asker(run_id: str) -> list[dict[str, Any]]:
+    """The answer's run: only the sub-agent that asked goes on. The other
+    one's ``task`` result is already a pending write, so nothing of it streams."""
+    started = _lifecycle(run_id, "started", ["tools:task-1"])
+    started["params"]["data"].update(
+        graph_name="research", cause={"type": "toolCall", "tool_call_id": "call-1"}
+    )
+    return [
+        _lifecycle(run_id, "running"),
+        started,
+        _lifecycle(run_id, "completed", ["tools:task-1"]),
+        _tool("tool-finished", "2-1", tool_name="task", output="research done"),
+        _lifecycle(run_id, "completed"),
+    ]
+
+
+def _task_message(call_id: str, content: str, status: str = "success") -> dict:
+    return {
+        "type": "tool",
+        "content": content,
+        "name": "task",
+        "tool_call_id": call_id,
+        "status": status,
+        "id": f"tool-{call_id}",
+    }
+
+
+_BOTH_TASKS = {
+    "type": "ai",
+    "content": "",
+    "id": "ai-1",
+    "tool_calls": [
+        {"name": "task", "args": {}, "id": "call-1", "type": "tool_call"},
+        {"name": "task", "args": {}, "id": "call-2", "type": "tool_call"},
+    ],
+}
+
+
+_RESEARCH_DONE = _task_message("call-1", "research done")
+
+
+async def _paused_beside_a_sibling(
+    *announced: dict[str, Any],
+) -> tuple[
+    LangGraphServerGateway,
+    FakeLangGraphThreadsClient,
+    FakeLangGraphThreadStream,
+    list[dict],
+]:
+    """A turn that stops at the first sub-agent's approval while the second
+    one's ``task`` call still runs; the thread is left paused."""
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[
+            _lifecycle("run-1", "running"),
+            *announced,
+            _tool("tool-started", "1-0", tool_name="task", input={}),
+            _tool("tool-started", "1-1", tool_call_id="call-2", tool_name="task"),
+            *_TWO_SUBAGENTS[1:],
+            _input_requested(["tools:task-1"]),
+            _lifecycle("run-1", "interrupted"),
+        ],
+    )
+    gateway, threads = _gateway(stream, interrupts=[])
+    paused = await _turn(gateway, "go")
+    threads.states[THREAD_ID]["interrupts"] = [_STATE_INTERRUPT]
+    threads.states[THREAD_ID]["values"] = {"messages": [_BOTH_TASKS]}
+    return gateway, threads, stream, paused
+
+
+_APPROVE = Command(resume={"interrupt-1": {"decisions": [{"type": "approve"}]}})
+
+
+def _results(events: list[dict]) -> list[tuple[str, bool]]:
+    return [(e["id"], e["success"]) for e in events if e["type"] == "tool_result"]
+
+
+@pytest.mark.parametrize(
+    ("checkpoint", "results"),
+    [
+        pytest.param(
+            [
+                {"type": "human", "content": "go", "id": "human-1"},
+                _BOTH_TASKS,
+                _task_message("call-2", "writer done"),
+                _RESEARCH_DONE,
+            ],
+            [("call-1", True), ("call-2", True)],
+            id="stored",
+        ),
+        pytest.param(
+            [_BOTH_TASKS, _task_message("call-2", "boom", "error"), _RESEARCH_DONE],
+            [("call-1", True), ("call-2", False)],
+            id="failed",
+        ),
+        # Some providers use the same call ids again in every turn: an earlier
+        # turn's result is not this call's.
+        pytest.param(
+            [_task_message("call-2", "old"), _BOTH_TASKS, _RESEARCH_DONE],
+            [("call-1", True)],
+            id="earlier-turn-only",
+        ),
+    ],
+)
+@pytest.mark.parametrize("ending", ["completed", "failed"])
+async def test_subagent_left_running_at_a_pause_ends_with_its_task_result_after_the_resume(
+    checkpoint, results, ending
+):
+    """The sibling ends on the server after the paused turn stopped reading,
+    and the resumed run never streams it: its ``task`` result comes from the
+    resumed run's checkpoint, once, at the end of the answer's turn, also
+    when that run fails."""
+    gateway, threads, stream, paused = await _paused_beside_a_sibling()
+    stream.queued_events = [
+        *_resumed_asker("run-2")[:-1],
+        _lifecycle("run-2", ending),
+    ]
+    threads.run_states[(THREAD_ID, "run-2")] = {"values": {"messages": checkpoint}}
+
+    resumed: list[dict] = []
+
+    async def collect() -> None:
+        async with asyncio.timeout(GUARD_SECONDS):
+            async for event in gateway.stream_events(
+                RunRequest(message=_APPROVE, thread_id=THREAD_ID)
+            ):
+                resumed.append(event)
+
+    if ending == "completed":
+        await collect()
+    else:
+        with pytest.raises(RuntimeError):
+            await collect()
+
+    assert _ends(paused)["tools:task-2"] == "detached"
+    assert not _results(paused)
+    assert _results(resumed) == results
+
+
+@pytest.mark.parametrize("streamed", [True, False], ids=["streamed", "stored"])
+async def test_late_result_comes_once_across_two_pauses(streamed):
+    """The answer's run pauses again: the sibling's result streams in it, or
+    is stored only after that pause. It comes once either way, and a turn
+    whose carried calls all streamed reads no stored results."""
+    gateway, threads, stream, _ = await _paused_beside_a_sibling()
+    sibling_result = _tool(
+        "tool-finished", "2-1", tool_call_id="call-2", tool_name="task"
+    )
+    stream.queued_events = [
+        _lifecycle("run-2", "running"),
+        *([sibling_result] if streamed else []),
+        _input_requested(["tools:task-1"]),
+        _lifecycle("run-2", "interrupted"),
+    ]
+    written = {
+        **_task_message("call-2", "writer done"),
+        "artifact": {"path": "/a.txt", "created": True, "diff": ""},
+    }
+    threads.run_states[(THREAD_ID, "run-2")] = {
+        "values": {"messages": [_BOTH_TASKS, written] if streamed else [_BOTH_TASKS]}
+    }
+    second = await _turn(gateway, _APPROVE)
+    reads = len(threads.history_gets)
+    stream.queued_events = _resumed_asker("run-3")
+    threads.run_states[(THREAD_ID, "run-3")] = {
+        "values": {
+            "messages": [
+                _BOTH_TASKS,
+                _task_message("call-2", "writer done"),
+                _RESEARCH_DONE,
+            ]
+        }
+    }
+
+    third = await _turn(gateway, _APPROVE)
+
+    late = [("call-2", True)]
+    assert _results(second) == (late if streamed else [])
+    assert _results(third) == [("call-1", True), *([] if streamed else late)]
+    assert not [e for e in second + third if e["type"] == "file_change"]
+    assert len(threads.history_gets) - reads == (0 if streamed else 1)
+
+
+async def test_late_result_comes_after_a_resume_that_failed_before_its_run():
+    """The answer is refused before its run starts; the retried answer still
+    brings the sibling's result."""
+    gateway, threads, stream, _ = await _paused_beside_a_sibling()
+    stream.run.respond_reply = {
+        "type": "error",
+        "id": 1,
+        "error": "no_such_interrupt",
+        "message": "Unknown or already-consumed interrupt: interrupt-1",
+    }
+    with pytest.raises(RuntimeError):
+        await _turn(gateway, _APPROVE)
+    stream.run.respond_reply = None
+    stream.queued_events = _resumed_asker("run-2")
+    threads.run_states[(THREAD_ID, "run-2")] = {
+        "values": {
+            "messages": [
+                _BOTH_TASKS,
+                _task_message("call-2", "writer done"),
+                _RESEARCH_DONE,
+            ]
+        }
+    }
+
+    resumed = await _turn(gateway, _APPROVE)
+
+    assert ("call-2", True) in _results(resumed)
+
+
+async def test_new_message_after_a_pause_shows_no_earlier_call_results():
+    """A new message closes the pause, which writes the calls' results without
+    a run: the new message's turn does not show them."""
+    gateway, threads, stream, _ = await _paused_beside_a_sibling()
+    # Closed by the client that declined it.
+    threads.states[THREAD_ID]["interrupts"] = []
+    stream.queued_events = [
+        _lifecycle("run-2", "running"),
+        _text("Next", "2-0"),
+        _finish("2-1"),
+        _lifecycle("run-2", "completed"),
+    ]
+    threads.run_states[(THREAD_ID, "run-2")] = {
+        "values": {
+            "messages": [_BOTH_TASKS, _task_message("call-2", "closed", "error")]
+        }
+    }
+
+    events = await _turn(gateway, "next")
+
+    assert not _results(events)
+
+
+async def test_call_waiting_for_approval_at_a_pause_gets_no_late_result():
+    """A call only announced at the pause had not run: a decline writes its
+    result without the tool, and the resumed turn does not show that."""
+    gated = {
+        "method": "messages",
+        "params": {
+            "namespace": [],
+            "data": {
+                "event": "content-block-finish",
+                "content": {
+                    "type": "tool_call",
+                    "id": "call-9",
+                    "name": "execute",
+                    "args": {},
+                },
+            },
+        },
+        "event_id": "1-9",
+    }
+    gateway, threads, stream, _ = await _paused_beside_a_sibling(gated)
+    stream.queued_events = _resumed_asker("run-2")
+    threads.run_states[(THREAD_ID, "run-2")] = {
+        "values": {
+            "messages": [
+                _BOTH_TASKS,
+                {**_task_message("call-9", "rejected", "error"), "name": "execute"},
+                _task_message("call-2", "writer done"),
+                _RESEARCH_DONE,
+            ]
+        }
+    }
+
+    resumed = await _turn(gateway, _APPROVE)
+
+    assert "call-9" not in [call for call, _ in _results(resumed)]
+
+
+@pytest.mark.parametrize(
+    ("stored_at", "results"),
+    [
+        pytest.param("tools:task-1", [("sub-1", False)], id="stored"),
+        # A result without the sub-agent's namespace: nothing to read.
+        pytest.param(None, [], id="no-namespace"),
+    ],
+)
+@pytest.mark.parametrize("ending", ["completed", "failed"])
+async def test_subagent_call_whose_result_did_not_stream_gets_it_at_the_runs_end(
+    stored_at, results, ending
+):
+    """A sub-agent's call cut short without reporting its end: once its
+    ``task`` has ended, its result comes from the sub-agent's own checkpoint,
+    also when the run then fails."""
+    inner_started = {
+        "method": "tools",
+        "params": {
+            "namespace": ["tools:task-1"],
+            "data": {
+                "event": "tool-started",
+                "tool_call_id": "sub-1",
+                "tool_name": "lookup",
+                "input": {},
+            },
+        },
+        "event_id": "1-2",
+    }
+    task_result = {
+        "type": "tool",
+        "content": "research done",
+        "name": "task",
+        "tool_call_id": "call-1",
+        "artifact": {"checkpoint_ns": stored_at} if stored_at else None,
+    }
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[
+            _lifecycle("run-1", "running"),
+            _tool("tool-started", "1-0", tool_name="task", input={}),
+            _subagent_lifecycle_started("task-1", "research"),
+            inner_started,
+            _lifecycle("run-1", "completed", ["tools:task-1"]),
+            _tool("tool-finished", "1-3", tool_name="task", output=task_result),
+            _lifecycle("run-1", ending),
+        ],
+    )
+    gateway, threads = _gateway(stream)
+    threads.subgraph_states[(THREAD_ID, "tools:task-1")] = {
+        "values": {
+            "messages": [
+                {
+                    "type": "ai",
+                    "content": "",
+                    "id": "ai-sub",
+                    "tool_calls": [
+                        {
+                            "name": "lookup",
+                            "args": {},
+                            "id": "sub-1",
+                            "type": "tool_call",
+                        }
+                    ],
+                },
+                {
+                    "type": "tool",
+                    "content": "The connection was lost",
+                    "name": "lookup",
+                    "tool_call_id": "sub-1",
+                    "status": "error",
+                },
+            ]
+        }
+    }
+
+    events: list[dict] = []
+
+    async def collect() -> None:
+        async with asyncio.timeout(GUARD_SECONDS):
+            async for event in gateway.stream_events(
+                RunRequest(message="go", thread_id=THREAD_ID)
+            ):
+                events.append(event)
+
+    if ending == "completed":
+        await collect()
+    else:
+        with pytest.raises(RuntimeError):
+            await collect()
+
+    assert [
+        (e["id"], e["success"])
+        for e in events
+        if e["type"] == "subagent_tool_result" and e["instance_id"] == "tools:task-1"
+    ] == results
+
+
+@pytest.mark.parametrize(
+    "started",
+    [
+        # The tool started, then a wrapper cut its run short (an editor MCP
+        # server that went away): the tool reports no end.
+        pytest.param(
+            [_tool("tool-started", "1-0", tool_name="lookup", input={})],
+            id="cut-short",
+        ),
+        # A middleware answered without running the tool.
+        pytest.param([], id="never-ran"),
+    ],
+)
+@pytest.mark.parametrize("ending", ["completed", "failed"])
+@pytest.mark.parametrize(
+    "after",
+    [
+        pytest.param([], id="last"),
+        pytest.param(
+            [
+                {
+                    "type": "human",
+                    "content": "Revise the answer.",
+                    "id": "human-2",
+                    "additional_kwargs": {"lc_source": "rubric_grader"},
+                }
+            ],
+            id="before-rubric-revision",
+        ),
+    ],
+)
+async def test_call_whose_result_did_not_stream_gets_it_at_the_runs_end(
+    started, ending, after
+):
+    """A result a middleware wrote is only in the run's checkpoint; it is
+    sent also when the run then fails, and when a message the harness adds
+    mid-run (a rubric revision) comes after it."""
+    call = {
+        "type": "ai",
+        "content": "",
+        "id": "ai-1",
+        "tool_calls": [
+            {"name": "lookup", "args": {}, "id": "call-1", "type": "tool_call"}
+        ],
+    }
+    announced = {
+        "method": "messages",
+        "params": {
+            "namespace": [],
+            "data": {
+                "event": "content-block-finish",
+                "content": {"type": "tool_call", **call["tool_calls"][0]},
+            },
+        },
+        "event_id": "1-1",
+    }
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[
+            _lifecycle("run-1", "running"),
+            announced,
+            *started,
+            _lifecycle("run-1", ending),
+        ],
+    )
+    gateway, threads = _gateway(stream)
+    result = {
+        "type": "tool",
+        "content": "The connection was lost",
+        "name": "lookup",
+        "tool_call_id": "call-1",
+        "status": "error",
+        "id": "tool-1",
+    }
+    threads.run_states[(THREAD_ID, "run-1")] = {
+        "values": {"messages": [call, result, *after]}
+    }
+    events: list[dict] = []
+
+    async def collect() -> None:
+        async with asyncio.timeout(GUARD_SECONDS):
+            async for event in gateway.stream_events(
+                RunRequest(message="go", thread_id=THREAD_ID)
+            ):
+                events.append(event)
+
+    if ending == "completed":
+        await collect()
+    else:
+        with pytest.raises(RuntimeError):
+            await collect()
+
+    assert [e["id"] for e in events if e["type"] == "tool_call"] == ["call-1"]
+    assert [(e["id"], e["success"]) for e in events if e["type"] == "tool_result"] == [
+        ("call-1", False)
+    ]
+
+
+async def test_failed_run_shows_no_earlier_turns_result_for_a_reused_call_id():
+    """Some providers use the same call ids in every turn: a run that fails
+    before its own call is stored must not show an earlier turn's result."""
+    call = {"name": "lookup", "args": {}, "id": "call-1", "type": "tool_call"}
+    announced = {
+        "method": "messages",
+        "params": {
+            "namespace": [],
+            "data": {
+                "event": "content-block-finish",
+                "content": {"type": "tool_call", **call},
+            },
+        },
+        "event_id": "1-1",
+    }
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[
+            _lifecycle("run-1", "running"),
+            announced,
+            _lifecycle("run-1", "failed"),
+        ],
+    )
+    gateway, threads = _gateway(stream)
+    threads.run_states[(THREAD_ID, "run-1")] = {
+        "values": {
+            "messages": [
+                {"type": "ai", "content": "", "id": "ai-0", "tool_calls": [call]},
+                {
+                    "type": "tool",
+                    "content": "earlier turn",
+                    "name": "lookup",
+                    "tool_call_id": "call-1",
+                    "id": "tool-0",
+                },
+                {"type": "human", "content": "go", "id": "human-1"},
+            ]
+        }
+    }
+    events: list[dict] = []
+
+    async def collect() -> None:
+        async with asyncio.timeout(GUARD_SECONDS):
+            async for event in gateway.stream_events(
+                RunRequest(message="go", thread_id=THREAD_ID)
+            ):
+                events.append(event)
+
+    with pytest.raises(RuntimeError):
+        await collect()
+
+    assert not [e for e in events if e["type"] == "tool_result"]
+
+
+@pytest.mark.parametrize(
+    ("live_limit", "read_back_limit"),
+    [(0, 4), (3, 0)],
+    ids=["read-back", "run's checkpoint"],
+)
+async def test_pause_seen_only_in_the_read_back_ends_the_asker_paused(
+    live_limit, read_back_limit, quiet_poll
+):
+    """The prompt the live stream lost comes from the read-back, or from the
+    run's last checkpoint, which lists it under the asker's task."""
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=_ASKER_AND_SIBLING_PAUSE,
+        live_limit=live_limit,
+        read_back_limit=read_back_limit,
+    )
+    gateway, threads = _gateway(stream, interrupts=[])
+    _state_after_start(
+        stream,
+        threads,
+        {
+            "values": {},
+            "interrupts": [_STATE_INTERRUPT],
+            "tasks": [
+                {"id": "task-1", "name": "tools", "interrupts": [_STATE_INTERRUPT]}
+            ],
+        },
+    )
+
+    events = await _turn(gateway, "hi")
+
+    assert [e for e in events if e["type"] == "interrupt"] == [_ASKER_INTERRUPT]
+    assert _ends(events) == {"tools:task-1": "paused", "tools:task-2": "detached"}
+
+
+async def test_main_agent_question_read_from_state_names_no_subagent(quiet_poll):
+    """The main agent's ``ask_user`` pauses in a ``tools`` task too: read
+    from state, with no sub-agent of this turn behind it, it stays unnamed."""
+    question = {
+        "id": "interrupt-q",
+        "value": {"type": "ask_user", "questions": [{"question": "Continue?"}]},
+    }
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[_lifecycle("run-1", "running"), _lifecycle("run-1", "interrupted")],
+    )
+    gateway, threads = _gateway(stream, interrupts=[])
+    _state_after_start(
+        stream,
+        threads,
+        {
+            "values": {},
+            "interrupts": [question],
+            "tasks": [{"id": "task-q", "name": "tools", "interrupts": [question]}],
+        },
+    )
+
+    events = await _turn(gateway, "hi")
+
+    (asked,) = [e for e in events if e["type"] == "ask_user"]
+    assert "subagent" not in asked
+    assert "instance_id" not in asked
+
+
+@pytest.mark.parametrize(
+    ("status", "ends"),
+    [("interrupted", _ASKER_PAUSED), ("timeout", _BOTH_ENDED), ("error", _BOTH_ENDED)],
+)
+async def test_lost_run_end_after_a_shown_prompt_ends_the_asker_paused_unless_failed(
+    status, ends, quiet_poll
+):
+    """The live prompt is shown, then the run's end is lost for good: the turn
+    ends with an error, and only a failed run takes the asker's pause along."""
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID, events=_ASKER_AND_SIBLING_PAUSE, live_limit=4, read_back_limit=0
+    )
+    stream.run.status = status
+    gateway, threads = _gateway(stream, interrupts=[])
+    _state_after_start(stream, threads, {"values": {}})
+    events: list[dict] = []
+
+    async def collect() -> None:
+        async with asyncio.timeout(GUARD_SECONDS):
+            async for event in gateway.stream_events(
+                RunRequest(message="hi", thread_id=THREAD_ID)
+            ):
+                events.append(event)
+
+    with pytest.raises(RuntimeError, match="Lost the run's live events"):
+        await collect()
+
+    assert [e for e in events if e["type"] == "interrupt"] == [_ASKER_INTERRUPT]
+    assert gateway.thread_store.client.runs.cancelled == []
+    assert _ends(events) == ends
+
+
+async def test_run_failed_after_a_pause_ends_the_asker_plainly(quiet_poll):
+    """The root ``interrupted`` comes at the first prompt while a sibling task
+    still works; when that sibling then fails, the status says ``error`` before
+    the turn ends at the root ``interrupted``, and the asker waits at no pause."""
+    stream = _TailAfterStatusStream(
+        THREAD_ID,
+        events=[
+            _lifecycle("run-1", "running"),
+            _subagent_lifecycle_started("task-1", "research"),
+            _input_requested(["tools:task-1"]),
+            _lifecycle("run-1", "interrupted"),
+        ],
+        head=3,
+    )
+    stream.run.status = "error"
+    gateway, _ = _gateway(stream, interrupts=[])
+    runs = gateway.thread_store.client.runs
+    get = runs.get
+
+    async def get_and_release(thread_id: str, run_id: str) -> dict[str, Any]:
+        run = await get(thread_id, run_id)
+        stream.status_asked.set()
+        return run
+
+    runs.get = get_and_release
+
+    events = await _turn(gateway, "hi")
+
+    assert runs.gets == [(THREAD_ID, "run-1")]
+    assert _ends(events) == {"tools:task-1": "ended"}
+    assert [e for e in events if e["type"] == "interrupt"]
+    assert not [e for e in events if e["type"] == "error"]
+
+
+async def test_root_failed_after_a_shown_prompt_ends_the_asker_plainly():
+    """A sibling's failure fails the run after the asker's prompt was shown."""
+    gateway, _ = _gateway(
+        FakeLangGraphThreadStream(
+            THREAD_ID,
+            events=[
+                *_TWO_SUBAGENTS,
+                _input_requested(["tools:task-1"]),
+                _lifecycle("run-1", "failed"),
+            ],
+            stay_open=True,
+        ),
+        interrupts=[],
+    )
+    events: list[dict] = []
+
+    async def collect() -> None:
+        async with asyncio.timeout(GUARD_SECONDS):
+            async for event in gateway.stream_events(
+                RunRequest(message="hi", thread_id=THREAD_ID)
+            ):
+                events.append(event)
+
+    with pytest.raises(RuntimeError):
+        await collect()
+
+    assert [e for e in events if e["type"] == "interrupt"] == [_ASKER_INTERRUPT]
+    assert _ends(events) == {"tools:task-1": "ended", "tools:task-2": "ended"}
+
+
+async def test_pause_whose_prompt_comes_only_from_state_ends_the_asker_paused():
+    """The live stream ends at the root ``interrupted`` without the prompt;
+    the state read after it lists the prompt under the asker's task."""
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[*_TWO_SUBAGENTS, _lifecycle("run-1", "interrupted")],
+        stay_open=True,
+    )
+    gateway, threads = _gateway(stream, interrupts=[])
+    _state_after_start(
+        stream,
+        threads,
+        {
+            "values": {},
+            "interrupts": [_STATE_INTERRUPT],
+            "tasks": [
+                {"id": "task-1", "name": "tools", "interrupts": [_STATE_INTERRUPT]}
+            ],
+        },
+    )
+
+    events = await _turn(gateway, "hi")
+
+    assert [e for e in events if e["type"] == "interrupt"] == [_ASKER_INTERRUPT]
+    assert _ends(events) == {"tools:task-1": "paused", "tools:task-2": "detached"}
+
+
+async def test_resume_behind_a_busy_run_skips_its_sibling_envelopes():
+    """The answer goes out while the sibling of the paused run still works.
+    Its tool envelopes carry no run id and arrive before the answer's run
+    starts; they are the paused run's, not the resume's."""
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[
+            {
+                "method": "tools",
+                "params": {
+                    "namespace": ["tools:task-2"],
+                    "data": {
+                        "event": "tool-finished",
+                        "tool_call_id": "sub-2",
+                        "tool_name": "read_file",
+                        "output": "contents",
+                    },
+                },
+                "event_id": "1-10",
+            },
+            _lifecycle("run-0", "completed", ["tools:task-2"]),
+            _lifecycle("run-1", "running"),
+            _subagent_lifecycle_started("task-1", "research"),
+            _lifecycle("run-1", "completed", ["tools:task-1"]),
+            _lifecycle("run-1", "completed"),
+        ],
+    )
+    gateway, threads = _gateway(
+        stream, values=_EARLIER_STATE, interrupts=[_STATE_INTERRUPT]
+    )
+    threads.threads[0]["status"] = "busy"
+
+    events = await _turn(
+        gateway, Command(resume={"interrupt-1": {"decisions": [{"type": "approve"}]}})
+    )
+
+    assert [e for e in events if e.get("instance_id") == "tools:task-2"] == []
+    assert [e["instance_id"] for e in _subagent_events(events)] == [
+        "tools:task-1",
+        "tools:task-1",
+    ]
+
+
+async def test_resume_behind_a_busy_run_ended_by_its_replayed_pause_skips_its_siblings(
+    marker_only,
+):
+    """A guard for a race: the skip ends at the newest run's replayed end while
+    the thread reads busy (a run created after the lookup). The busy run's
+    envelopes, which carry no run id, stay out of the resume."""
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[
+            {
+                "method": "tools",
+                "params": {
+                    "namespace": ["tools:task-2"],
+                    "data": {
+                        "event": "tool-finished",
+                        "tool_call_id": "sub-2",
+                        "tool_name": "read_file",
+                        "output": "contents",
+                    },
+                },
+                "event_id": "1-10",
+            },
+            _lifecycle("run-0", "completed", ["tools:task-2"]),
+            _lifecycle("run-1", "running"),
+            _subagent_lifecycle_started("task-1", "research"),
+            _lifecycle("run-1", "completed", ["tools:task-1"]),
+            _lifecycle("run-1", "completed"),
+        ],
+        replay=[
+            _lifecycle("run-0", "running"),
+            _input_requested([]),
+            _lifecycle("run-0", "interrupted"),
+        ],
+        stay_open=True,
+    )
+    stream.run.earlier_runs = [_finished_run("run-0")]
+    gateway, threads = _gateway(
+        stream, values=_EARLIER_STATE, interrupts=[_STATE_INTERRUPT]
+    )
+    threads.threads[0]["status"] = "busy"
+
+    events = await _turn(
+        gateway, Command(resume={"interrupt-1": {"decisions": [{"type": "approve"}]}})
+    )
+
+    assert [e for e in events if e.get("instance_id") == "tools:task-2"] == []
+    assert [e["instance_id"] for e in _subagent_events(events)] == [
+        "tools:task-1",
+        "tools:task-1",
+    ]

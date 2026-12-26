@@ -32,6 +32,9 @@ from urllib.request import getproxies
 CREDENTIAL_URL_LOGGERS: dict[str, int] = {
     "httpx": logging.WARNING,
     "httpcore": logging.WARNING,
+    # MCP's HTTP client (fastmcp) logs request URLs the same way.
+    "httpx2": logging.WARNING,
+    "httpcore2": logging.WARNING,
     "telegram": logging.INFO,
     "websockets": logging.INFO,
     "slack_sdk": logging.INFO,

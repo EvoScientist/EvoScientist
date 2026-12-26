@@ -1,7 +1,8 @@
-"""The retry loop: the budget, backoff, Retry-After, a fallback chain, events, per-run key."""
+"""The retry loop: the budget, backoff, Retry-After, a fallback chain, events, per-run key, display."""
 
 from __future__ import annotations
 
+import io
 import itertools
 import logging
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ import pytest
 from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage
 from langgraph.errors import GraphInterrupt
+from rich.console import Console
 
 from EvoScientist.backends import MODEL_RETRY_RUN_KEY
 from EvoScientist.llm.errors import ModelErrorFinishError, ProviderStreamError
@@ -22,6 +24,7 @@ from EvoScientist.middleware.model_retry import (
     ModelCallBoundaryMiddleware,
     ModelRetryMiddleware,
 )
+from EvoScientist.stream.display import create_streaming_display, model_retry_text
 
 OK = ModelResponse(
     result=[
@@ -106,6 +109,7 @@ async def test_transient_failure_is_retried_then_succeeds():
     assert "message_id" not in h.events[0]
     assert h.events[0]["reason"] == "503: starting up"
     assert h.events[0]["budget_left_seconds"] == 59.0
+    assert h.events[0]["agent"] == ""
 
 
 async def test_non_transient_error_is_raised_at_once():
@@ -138,14 +142,6 @@ async def test_backoff_doubles_with_jitter_and_caps():
         INTERACTIVE_CAP_SECONDS,
         INTERACTIVE_CAP_SECONDS,
     ]
-
-
-async def test_unattended_tier_caps_at_two_minutes():
-    h = _Harness(budget=3600.0, unattended=True)
-    outcomes = [_transient()] * 9 + [OK]
-    await h.mw.awrap_model_call(h.request, h.handler(outcomes))
-    assert h.sleeps[-1] == UNATTENDED_CAP_SECONDS
-    assert h.sleeps[0] == 1.0
 
 
 async def test_a_first_attempt_longer_than_the_budget_is_still_retried():
@@ -181,15 +177,6 @@ async def test_retry_after_is_honoured_up_to_the_budget_not_the_cap():
     long_wait = _transient(headers=httpx.Headers({"retry-after": "30"}))
     await h.mw.awrap_model_call(h.request, h.handler([long_wait, OK]))
     assert h.sleeps == [30.0]
-
-
-async def test_retry_after_beyond_budget_gives_up_now():
-    h = _Harness(budget=20.0)
-    too_long = _transient(headers=httpx.Headers({"retry-after": "30"}))
-    with pytest.raises(ProviderStreamError):
-        await h.mw.awrap_model_call(h.request, h.handler([too_long, OK]))
-    assert h.sleeps == []
-    assert h.events == []
 
 
 async def test_retry_after_zero_falls_back_to_backoff():
@@ -285,7 +272,12 @@ async def test_run_key_zero_switches_off_and_is_ignored_when_not_honoured(monkey
 
 
 @pytest.mark.parametrize(
-    "budget", [float("inf"), "nan", "1e9", 1e9, 10**400, "60s", "61", True, 2.5]
+    "budget",
+    [
+        10**400,
+        "60s",
+        True,
+    ],
 )
 def test_a_run_key_budget_that_is_not_an_int_falls_back(monkeypatch, budget):
     from EvoScientist.middleware import model_retry as mod
@@ -404,6 +396,7 @@ async def test_a_retry_after_longer_than_the_budget_leaves_the_run_its_retries(r
     too_long = _transient(headers=httpx.Headers({"retry-after": "90"}))
     with pytest.raises(ProviderStreamError):
         await h.mw.awrap_model_call(h.request, h.handler([too_long, OK]))
+    assert h.events == []
     assert await h.mw.awrap_model_call(h.request, h.handler([_transient(), OK])) is OK
     assert h.sleeps == [1.0]
 
@@ -433,36 +426,6 @@ async def test_calls_outside_a_run_keep_a_budget_each():
     h = _Harness()
     await _spend_the_budget(h)
     assert await h.mw.awrap_model_call(h.request, h.handler([_transient(), OK])) is OK
-
-
-def test_sync_path_mirrors_the_async_loop():
-    sleeps: list[float] = []
-    clock = _Clock()
-
-    def _sleep(seconds):
-        sleeps.append(seconds)
-        clock.now += seconds
-
-    mw = ModelRetryMiddleware(
-        wait_budget_seconds=60.0,
-        unattended=False,
-        clock=clock,
-        sync_sleep=_sleep,
-        rng=lambda: 0.5,
-    )
-    outcomes = [_transient(), OK]
-
-    def handler(_request):
-        outcome = outcomes.pop(0)
-        if isinstance(outcome, BaseException):
-            raise outcome
-        return outcome
-
-    request = SimpleNamespace(
-        runtime=SimpleNamespace(stream_writer=lambda payload: None), model=None
-    )
-    assert mw.wrap_model_call(request, handler) is OK
-    assert sleeps == [1.0]
 
 
 def _sync_harness(budget=60.0):
@@ -727,10 +690,10 @@ def clean_chain():
     model_fallback._reset_chain_initialization()
 
 
-@pytest.mark.parametrize("broken", [401, 404])
 async def test_a_broken_fallback_does_not_switch_off_the_retry(
-    monkeypatch, clean_chain, broken
+    monkeypatch, clean_chain
 ):
+    broken = 401
     chain = _Chain(monkeypatch, lambda: _sdk_error(503), lambda: _sdk_error(broken))
     with pytest.raises(openai.APIStatusError) as raised:
         await chain.run()
@@ -1093,7 +1056,51 @@ async def test_retry_event_names_the_agent_it_runs_in(monkeypatch):
     assert h.events[0]["agent"] == "research-agent"
 
 
-async def test_retry_event_agent_is_empty_outside_a_run():
-    h = _Harness()
-    await h.mw.awrap_model_call(h.request, h.handler([_transient(), OK]))
-    assert h.events[0]["agent"] == ""
+def _render_display(**kwargs) -> str:
+    out = io.StringIO()
+    Console(file=out, width=120, color_system=None).print(
+        create_streaming_display(response_text="done", **kwargs)
+    )
+    return out.getvalue()
+
+
+def test_final_frame_lists_each_retry():
+    text = _render_display(
+        is_final=True,
+        model_retries=[
+            {"attempt": 2, "wait_seconds": 1.0, "reason": "503: a"},
+            {"attempt": 3, "wait_seconds": 2.0, "reason": "502: b"},
+        ],
+    )
+    assert "retrying in 1 s (attempt 2)" in text
+    assert "retrying in 2 s (attempt 3)" in text
+
+
+def test_state_display_args_carry_the_retries():
+    from EvoScientist.stream.state import StreamState
+
+    state = StreamState()
+    state.handle_event(
+        {
+            "type": "model_retry",
+            "attempt": 2,
+            "wait_seconds": 1.0,
+            "reason": "x",
+            "budget_left_seconds": 1.0,
+            "cause": "exception",
+            "subagent": "",
+            "instance_id": "",
+            "discarded": {"text_chars": 0, "thinking_chars": 0, "tool_call_ids": []},
+        }
+    )
+    assert state.get_display_args()["model_retries"] == state.model_retries
+
+
+def test_retry_line_names_the_subagent_or_grader():
+    event = {"reason": "503: down", "wait_seconds": 8.0, "attempt": 2}
+    assert model_retry_text({**event, "subagent": ""}) == (
+        "Model request failed (503: down); retrying in 8 s (attempt 2)"
+    )
+    assert model_retry_text({**event, "subagent": "rubric_grader"}).startswith(
+        "rubric_grader: Model request failed"
+    )

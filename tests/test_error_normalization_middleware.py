@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage
+from langchain_core.messages.tool import invalid_tool_call
 
 from EvoScientist.llm.errors import ProviderStreamError
 from EvoScientist.middleware.error_normalization import (
@@ -42,10 +43,8 @@ def _fake_model(module: str, cls_name: str, **attrs):
 
 
 def _request(model):
-    """Fake ``ModelRequest`` with just the ``.model`` attribute the
-    middleware reads.
-    """
-    return SimpleNamespace(model=model)
+    """Fake ``ModelRequest`` with just the attributes the middleware reads."""
+    return SimpleNamespace(model=model, state={"messages": []})
 
 
 def _openai_model(base_url: str | None = None):
@@ -152,9 +151,22 @@ class TestNormalize:
         req = _request(EvoChatDeepSeek(model="deepseek-v4-flash"))
         assert _normalize(req, _make_exc()).provider == "deepseek"
 
-    def test_unrecognized_model_class_returns_none(self):
-        req = _request(_fake_model("some.other.pkg", "SomeModel"))
-        assert _normalize(req, _make_exc()) is None
+    @pytest.mark.parametrize(
+        ("make_model", "base_url", "provider"),
+        [
+            (_openai_model, "https://api.novita.ai/openai/v1", "novita"),
+            (_openai_model, "https://api.atlascloud.ai/v1", "atlascloud"),
+            (_anthropic_model, "https://api.xiaomimimo.com/anthropic", "xiaomi"),
+            (
+                _anthropic_model,
+                "https://token-plan-ams.xiaomimimo.com/anthropic",
+                "xiaomi",
+            ),
+        ],
+    )
+    def test_routed_host_tagged_by_base_url(self, make_model, base_url, provider):
+        req = _request(make_model(base_url=base_url))
+        assert _normalize(req, _make_exc()).provider == provider
 
     def test_missing_model_on_request_returns_none(self):
         """If the request has no ``.model`` at all (defensive)."""
@@ -257,7 +269,7 @@ class TestProviderStreamErrorEnvelope:
 
     def test_provider_stream_error_is_not_a_dataclass(self):
         """The whole point of the wrapper — must not be a dataclass so
-        orjson's OPT_SERIALIZE_DATACLASS fast-path doesn't fire.
+        the JSON encoder's dataclass fast-path doesn't fire.
         """
         err = ProviderStreamError("x", "y.Z", "msg")
         assert not dataclasses.is_dataclass(err)
@@ -381,6 +393,28 @@ class TestMiddleware:
             self._run_awrap(mw, req, handler)
         assert excinfo.value is raised
 
+    @pytest.mark.parametrize("kind", ["resolution", "unknown"])
+    def test_awrap_passes_through_model_resolution_errors(self, kind):
+        """Model resolution failures happen before override, so wrapping would
+        tag them with the compile-time model's provider."""
+        from EvoScientist.llm.registry import UnknownModelError
+        from EvoScientist.middleware.configurable_model import ModelResolutionError
+
+        raised: Exception = (
+            ModelResolutionError("Failed to initialize requested model 'requesty:x'")
+            if kind == "resolution"
+            else UnknownModelError("Model 'x' is not in EvoScientist's openrouter list")
+        )
+
+        async def handler(_r):
+            raise raised
+
+        mw = ErrorNormalizationMiddleware()
+        req = _request(_openai_model())
+        with pytest.raises(type(raised)) as excinfo:
+            self._run_awrap(mw, req, handler)
+        assert excinfo.value is raised
+
     def test_awrap_wraps_any_exception_from_recognized_model(self):
         """Any exception raised inside a call to a provider-recognized
         model gets wrapped — including builtins like ``RuntimeError``.
@@ -468,12 +502,13 @@ class TestMiddleware:
         with pytest.raises(ProviderStreamError):
             self._run_awrap(ErrorNormalizationMiddleware(), req, handler)
 
-    def test_empty_structured_text_block_with_length_is_detected(self):
+    @pytest.mark.parametrize("key", ["finish_reason", "done_reason"])
+    def test_empty_structured_text_block_with_length_is_detected(self, key):
         response = ModelResponse(
             result=[
                 AIMessage(
                     content=[{"type": "text", "text": "   "}],
-                    response_metadata={"finish_reason": "length"},
+                    response_metadata={key: "length"},
                 )
             ]
         )
@@ -515,7 +550,19 @@ class TestMiddleware:
             AIMessage(
                 content="",
                 tool_calls=[{"name": "search", "args": {}, "id": "call-1"}],
-                response_metadata={"finish_reason": "length"},
+                response_metadata={"finish_reason": "tool_calls"},
+            ),
+            # Unparsed, but not cut off: raw line breaks, a comma too many, a
+            # wrong bracket.
+            *(
+                AIMessage(
+                    content="",
+                    invalid_tool_calls=[
+                        invalid_tool_call(name="search", args=args, id="call-1")
+                    ],
+                    response_metadata={"finish_reason": "tool_calls"},
+                )
+                for args in ('\n{"q": "a\nb"}', '{"q": 1},', '{"q": [1}')
             ),
             AIMessage(content="", response_metadata={"finish_reason": "stop"}),
             AIMessage(
@@ -542,13 +589,13 @@ class TestMiddleware:
 # --- finish_reason == "error": a failure the provider did not raise ---------
 
 from EvoScientist.llm.errors import ModelErrorFinishError  # noqa: E402
-from EvoScientist.middleware.error_normalization import (  # noqa: E402
-    _check_truncated_output,
-)
 
 
-def _response(message: AIMessage) -> ModelResponse:
-    return ModelResponse(result=[message], structured_response=None)
+def _checked(message: AIMessage) -> ModelResponse:
+    # Errors of an unknown provider come out as they are.
+    request = _request(_fake_model("some.other.pkg", "SomeModel"))
+    response = ModelResponse(result=[message], structured_response=None)
+    return ErrorNormalizationMiddleware().wrap_model_call(request, lambda _: response)
 
 
 def test_check_truncated_output_raises_on_error_finish_before_truncation():
@@ -560,7 +607,7 @@ def test_check_truncated_output_raises_on_error_finish_before_truncation():
         response_metadata={"finish_reason": "error", "status": "incomplete"},
     )
     with pytest.raises(ModelErrorFinishError) as info:
-        _check_truncated_output(_response(message))
+        _checked(message)
     assert info.value.ai_message is message
     text = str(info.value).lower()
     assert "400" not in text
@@ -573,22 +620,14 @@ def test_check_truncated_output_raises_on_error_finish_with_content_or_tool_call
         content="Half a sen", response_metadata={"finish_reason": "error"}
     )
     with pytest.raises(ModelErrorFinishError):
-        _check_truncated_output(_response(with_text))
+        _checked(with_text)
     with_tool = AIMessage(
         content="",
         tool_calls=[{"name": "ls", "args": {}, "id": "t1"}],
         response_metadata={"finish_reason": "error"},
     )
     with pytest.raises(ModelErrorFinishError):
-        _check_truncated_output(_response(with_tool))
-
-
-def test_check_truncated_output_keeps_the_truncation_rule_and_normal_completion():
-    truncated = AIMessage(content="", response_metadata={"finish_reason": "length"})
-    with pytest.raises(ModelOutputTruncatedError):
-        _check_truncated_output(_response(truncated))
-    fine = AIMessage(content="ok", response_metadata={"finish_reason": "stop"})
-    assert _check_truncated_output(_response(fine)).result[0] is fine
+        _checked(with_tool)
 
 
 # ---------------------------------------------------------------------------

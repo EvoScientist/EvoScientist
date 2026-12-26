@@ -28,8 +28,9 @@ With `--output-format stream-json`, each pass emits `rubric_evaluation_start` an
 
 ### How the Grader Works
 
-- **Model:** Uses your auxiliary model if configured, otherwise the main model (up to 12 model calls per attempt; 24 if a retry is needed for omitted criteria).
+- **Model:** Uses your auxiliary model if configured, otherwise the main model (up to 12 model calls per attempt; 24 if a pass has to be graded twice).
 - **Read-only workspace access:** The grader can read conversation history and list/read workspace files, but **cannot execute commands**—so criteria like *"pytest passes"* are verified from command output in the conversation.
+- **No verdict on unopened files:** If the checklist or a verdict names a file with a recognized ending (`report.md`, `results.csv`, but not `app.js`) and the grader never tried to read a file or list a folder, its verdict is thrown away and the pass is graded once more. If the grader still looks at nothing, the check ends in a `grader_error` (`Not graded: ...`), or in `failed` if it says the checklist itself can't be graded. Either way the exit code is `3` and the agent isn't asked to change anything.
 - **Quiet output:** The grader's internal steps aren't printed—only a brief status line and the final verdict.
 - **Single-shot scope:** Only applies to that run, runs sub-agents in-turn instead of in the background, and requires the local runtime (refused on the `langgraph_server` gateway).
 

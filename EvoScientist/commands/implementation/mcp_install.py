@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import ClassVar
 
 from ..base import Argument, Command, CommandContext
@@ -35,8 +36,6 @@ class InstallMCPCommand(Command):
         ctx.ui.append_system("Fetching MCP server index...", style="dim")
         await ctx.ui.flush()
         try:
-            import asyncio
-
             servers = await asyncio.get_running_loop().run_in_executor(
                 None, fetch_marketplace_index
             )
@@ -48,6 +47,11 @@ class InstallMCPCommand(Command):
             ctx.ui.append_system("No MCP servers found.", style="yellow")
             return
 
+        loop = asyncio.get_running_loop()
+
+        def say(text: str, style: str) -> None:
+            loop.call_soon_threadsafe(ctx.ui.append_system, text, style)
+
         # Direct name match
         if source:
             match = find_server_by_name(source, servers)
@@ -58,7 +62,7 @@ class InstallMCPCommand(Command):
                         f"{match.name} is already configured.", style="yellow"
                     )
                     return
-                if install_mcp_server(match, print_fn=ctx.ui.append_system):
+                if await asyncio.to_thread(install_mcp_server, match, print_fn=say):
                     ctx.ui.append_system(f"Configured: {match.name}", style="green")
                     ctx.ui.append_system("Reload with /new to apply.", style="dim")
                 else:
@@ -93,7 +97,9 @@ class InstallMCPCommand(Command):
             ctx.ui.append_system("No servers selected.", style="dim")
             return
 
-        count = install_mcp_servers(selected_entries, print_fn=ctx.ui.append_system)
+        count = await asyncio.to_thread(
+            install_mcp_servers, selected_entries, print_fn=say
+        )
         if count:
             ctx.ui.append_system(
                 f"{count} server(s) configured. Reload with /new to apply.",

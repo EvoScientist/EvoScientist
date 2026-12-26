@@ -26,11 +26,11 @@ Connect EvoScientist to messaging platforms so they share the same agent core, m
 
 ## How Messages Are Handled
 
-- **Deduplication & debounce:** Duplicate platform message IDs are ignored, and rapid consecutive messages from the same sender are merged before reaching the agent.
+- **Deduplication & debounce:** Duplicate platform message IDs are ignored, and rapid consecutive messages from the same sender in the same chat are merged before reaching the agent.
 - **Access control (`*_allowed_senders`, `*_allowed_channels`):** Empty allows everyone—**always set an allowlist on any persistent deployment.** Tokens are never logged at `INFO` level, and webhook channels verify request signatures when configured.
 - **Secrets in logs:** Configured channel secrets, proxy passwords, and the access tokens and connection tickets channels fetch are replaced with `***` in log output, as are credentials in URL queries. Values shorter than 12 characters are left as is. A value is replaced wherever it appears, so a secret that is also an ordinary word (say, a 12-character token `EvoScientist`) blanks that word in every log line too.
 - **Direct messages (`dm_policy`):** `allowlist` (default) applies `*_allowed_senders` to DMs too. `open` lets anyone DM the bot even when an allowlist is set; group messages are still checked.
-- **Group mention gating (`require_mention`):** With `group` (default), the bot replies in group chats only when `@mentioned`; DMs need no mention. `always` requires a mention in DMs too; `off` replies to every message. With `group` or `always`, recent group messages are buffered so the agent has context when mentioned.
+- **Group mention gating (`require_mention`):** With `group` (default), the bot replies in group chats only when `@mentioned`; DMs need no mention. `always` requires a mention in DMs too; `off` replies to every message. With `group` or `always`, recent group messages are buffered so the agent has context when mentioned. In groups the agent also sees the sender's ID (`[from: <id>] …`), except on a message that starts with `/skill-name`.
 - **Formatting & chunking:** Outbound Markdown is converted to each platform's native format, split cleanly without breaking code blocks when possible, and retried on transient network errors.
 - **Voice messages:** Platforms marked *Voice R* below are transcribed to text when the `stt` extra is installed and `stt_enabled` is `true`.
 - **Webhook port:** Webhook channels (Feishu webhook mode, WeChat WeCom / Official Account) share one HTTP server on `shared_webhook_port` (default `9000`). Set it to `0` to give each channel its own `feishu_webhook_port` / `wechat_webhook_port`.
