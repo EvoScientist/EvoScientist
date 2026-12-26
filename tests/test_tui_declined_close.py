@@ -1085,7 +1085,7 @@ async def test_ctrl_c_while_a_dialog_waits_for_the_typing_to_stop(
     agent = parked_agent(**call)
 
     def _paste(app):
-        monkeypatch.setattr(tui_mod, "_TYPING_PAUSE", 60)
+        monkeypatch.setattr(tui_mod, "TYPING_PAUSE", 60)
         app.post_message(Paste("next"))
 
     turn = await ctrl_c_turn(
