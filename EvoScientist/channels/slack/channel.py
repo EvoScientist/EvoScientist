@@ -97,8 +97,16 @@ class SlackChannel(Channel):
             if req.type == "events_api":
                 event = req.payload.get("event", {})
                 event_type = event.get("type", "")
-                if event_type == "message" and "subtype" not in event:
-                    is_dm = event.get("channel_type") == "im"
+                is_dm = event.get("channel_type") == "im"
+                subtype = event.get("subtype")
+                # A file sent in a DM arrives as a file_share message and has
+                # no app_mention event to carry it. In channels the app_mention
+                # event still covers a mentioned file, and require_mention off
+                # takes every message.
+                accepted_message = "subtype" not in event or (
+                    subtype == "file_share" and (is_dm or self.require_mention == "off")
+                )
+                if event_type == "message" and accepted_message:
                     # A mention also arrives as an app_mention with the same ts,
                     # in either order, and dedup keeps only the first of the two.
                     mentions_bot = f"<@{self._bot_user_id}>" in event.get("text", "")
@@ -295,6 +303,15 @@ class SlackChannel(Channel):
             return
 
         channel_id = event.get("channel", "")
+
+        # Check the allow-list before downloading attachments, because the
+        # middleware runs after files are already saved to disk.
+        if (is_group or self.dm_policy != "open") and not self.is_allowed(user_id):
+            logger.debug(f"Skipping message from sender not in allow-list: {user_id}")
+            return
+        if not self.is_channel_allowed(channel_id):
+            logger.debug(f"Skipping message from channel not allowed: {channel_id}")
+            return
 
         text = event.get("text", "")
 
