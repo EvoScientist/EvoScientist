@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
+import typer
 
 from EvoScientist import updater, uv_tool
 from EvoScientist.setup.protocol import JsonEmitter
@@ -975,14 +976,14 @@ def test_has_busy_thread_asks_for_busy_threads_only(monkeypatch):
 
 
 def test_ctrl_c_at_the_question_cancels(uv_install, monkeypatch):
-    import click
+    def ask(opts, emit, confirm, before_stop=None):
+        confirm("Stop the server?")
 
-    def abort(opts, emit, confirm, before_stop=None):
-        raise click.exceptions.Abort()
-
-    monkeypatch.setattr(updater, "check_server", abort)
+    # typer raises the same at the end of the input as on Ctrl+C.
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
+    monkeypatch.setattr(updater, "check_server", ask)
     monkeypatch.setattr(updater.subprocess, "run", Runs())
-    code, lines, _ = _run(updater.UpdateOptions(version="0.3.8"))
+    code, lines, _ = _run(updater.UpdateOptions(version="0.3.8"), typer.confirm)
     end = _terminal(lines)
     assert code == 1
     assert end["code"] == "server_running"

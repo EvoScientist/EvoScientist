@@ -14,7 +14,6 @@ from importlib.metadata import version as _pkg_version
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
-import click
 import typer
 from rich.markup import escape
 from rich.table import Table
@@ -84,6 +83,7 @@ from .mcp_ui import (
     _mcp_remove_server,
     _show_mcp_config,
 )
+from .tui_logging import message_with_reason
 
 if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
@@ -100,11 +100,11 @@ def _close_cli_async_runtime(runtime: AsyncRuntime) -> None:
     try:
         runtime.close()
     except TimeoutError as exc:
-        click.echo(
+        typer.echo(
             f"Error: Async runtime shutdown did not complete: {exc}",
             err=True,
         )
-        raise click.exceptions.Exit(1) from None
+        raise typer.Exit(1) from None
 
 
 def _get_cli_async_runtime(ctx: typer.Context) -> AsyncRuntime:
@@ -3672,24 +3672,23 @@ def _main_callback(
         )
 
 
-# Upstream's logger and its two records for a grader attempt that raised.
-_GRADER_LOGGER = "deepagents.middleware.rubric"
-_GRADER_FAILURE_RECORDS = ("grader failed", "coverage retry raised")
+# Failures a run carries on after, by logger: a grader attempt or a tool that raised.
+_HANDLED_FAILURES = {
+    "deepagents.middleware.rubric": ("grader failed", "coverage retry raised"),
+    "EvoScientist.middleware.tool_error_handler": ("raised an exception",),
+}
 
 
-def _grader_failure_on_one_line(record: logging.LogRecord) -> logging.LogRecord:
-    """A copy of upstream's grader-failure record with the reason instead of the traceback.
+def _handled_failure_on_one_line(record: logging.LogRecord) -> logging.LogRecord:
+    """A copy of a handled failure's record with the reason instead of the traceback.
 
-    The verdict already says why; the record itself keeps its traceback for other handlers.
+    The record itself keeps its traceback for other handlers.
     """
-    if record.name != _GRADER_LOGGER or not record.exc_info:
+    markers = _HANDLED_FAILURES.get(record.name, ())
+    if not any(marker in record.getMessage() for marker in markers):
         return record
-    message = record.getMessage()
-    if not any(marker in message for marker in _GRADER_FAILURE_RECORDS):
-        return record
-    exc = record.exc_info[1]
     short = copy.copy(record)
-    short.msg = f"{message}: {type(exc).__name__}: {exc}"
+    short.msg = " ".join(map(str.strip, message_with_reason(record).splitlines()))
     short.args = None
     short.exc_info = None
     short.exc_text = None
@@ -3725,7 +3724,7 @@ def _configure_logging():
 
         def emit(self, record: logging.LogRecord) -> None:
             if not verbose_logging:
-                record = _grader_failure_on_one_line(record)
+                record = _handled_failure_on_one_line(record)
             if record.levelno == logging.WARNING:
                 # Use Rich console to print dim warning
                 # Printed directly, so the formatter's scrub never sees it.

@@ -168,6 +168,9 @@ class ToolCallWidget(Vertical):
 
     def set_success(self, content: str) -> None:
         """Mark tool call as successfully completed."""
+        if self._tool_name == "think_tool":
+            # Its result only confirms the reflection, which is in the call.
+            content = str(self._tool_args.get("reflection") or content)
         self._status = "success"
         self._result_content = cut_middle(
             content.strip(),
