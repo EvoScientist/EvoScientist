@@ -3,7 +3,6 @@
 import pytest
 
 from EvoScientist.prompts import (
-    DELEGATION_STRATEGY,
     EVOSCIENTIST_IDENTITY,
     EXPERIMENT_WORKFLOW,
     REPORT_TEMPLATE,
@@ -21,55 +20,25 @@ class TestGetSystemPrompt:
         assert '`status="untracked"`' in result
         assert "do not wait for it to finish" in result
 
-    def test_returns_non_empty(self):
-        result = get_system_prompt()
-        assert isinstance(result, str)
-        assert len(result) > 100
-
-    def test_contains_identity(self):
-        result = get_system_prompt()
-        assert "EvoScientist" in result
-        assert "self-evolving" in result
-
-    def test_contains_workflow(self):
-        result = get_system_prompt()
-        assert "Experiment Workflow" in result
-
-    def test_contains_report_template(self):
-        result = get_system_prompt()
-        assert "Experiment Report Template" in result
-
-    def test_contains_writing_guidelines(self):
-        result = get_system_prompt()
-        assert "Writing Guidelines" in result
-
-    def test_contains_shell_guidelines(self):
-        result = get_system_prompt()
-        assert "Shell Execution Guidelines" in result
-
-    def test_contains_delegation(self):
-        result = get_system_prompt()
-        assert "Sub-Agent Delegation" in result
-
     def test_no_numeric_limits(self):
         result = get_system_prompt()
         assert "{max_concurrent}" not in result
         assert "{max_iterations}" not in result
 
-    def test_workflow_constant_not_empty(self):
-        assert len(EXPERIMENT_WORKFLOW) > 0
-
-    def test_delegation_no_placeholders(self):
-        assert "{max_concurrent}" not in DELEGATION_STRATEGY
-        assert "{max_iterations}" not in DELEGATION_STRATEGY
-
     def test_section_ordering(self):
-        """Identity must precede workflow; workflow must precede delegation."""
+        """Every section heading is present, in this order."""
         result = get_system_prompt()
-        idx_identity = result.find("# Identity")
-        idx_workflow = result.find("# Experiment Workflow")
-        idx_delegation = result.find("# Sub-Agent Delegation")
-        assert 0 <= idx_identity < idx_workflow < idx_delegation
+        headings = [
+            "# Identity",
+            "# Experiment Workflow",
+            "# Experiment Report Template",
+            "# Writing Guidelines",
+            "# Shell Execution Guidelines",
+            "# Sub-Agent Delegation",
+        ]
+        positions = [result.find(heading) for heading in headings]
+        assert 0 <= positions[0]
+        assert positions == sorted(positions)
 
     def test_does_not_contain_static_date(self):
         """Date is injected per-turn by runtime context, not baked into static prompt.
@@ -107,9 +76,6 @@ class TestGetSystemPrompt:
 
 
 class TestEvoScientistIdentity:
-    def test_constant_not_empty(self):
-        assert len(EVOSCIENTIST_IDENTITY) > 0
-
     def test_states_role(self):
         assert "You are EvoScientist" in EVOSCIENTIST_IDENTITY
 
@@ -119,9 +85,6 @@ class TestEvoScientistIdentity:
 
 
 class TestReportTemplate:
-    def test_constant_not_empty(self):
-        assert len(REPORT_TEMPLATE) > 0
-
     def test_contains_six_sections(self):
         # Match the six recommended sections (lowercased to be tolerant of phrasing)
         body = REPORT_TEMPLATE.lower()
@@ -146,9 +109,6 @@ class TestReportTemplate:
 
 
 class TestWritingGuidelines:
-    def test_constant_not_empty(self):
-        assert len(WRITING_GUIDELINES) > 0
-
     def test_mentions_first_person_avoidance(self):
         assert (
             "first-person" in WRITING_GUIDELINES.lower()
@@ -157,9 +117,6 @@ class TestWritingGuidelines:
 
 
 class TestShellGuidelines:
-    def test_constant_not_empty(self):
-        assert len(SHELL_GUIDELINES) > 0
-
     def test_mentions_timeout_limit(self):
         assert "300" in SHELL_GUIDELINES  # default timeout
         assert "3600" in SHELL_GUIDELINES  # per-command override ceiling
@@ -196,6 +153,7 @@ class TestDangerousShellGuidelines:
     def test_dangerous_without_cwd_falls_back(self):
         result = get_system_prompt(dangerous=True)
         assert "DANGEROUS MODE" in result
+        assert "Your current working directory is `.`." in result
 
 
 class TestBashOnWindowsShellGuidelines:

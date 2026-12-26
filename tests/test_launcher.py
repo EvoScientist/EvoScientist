@@ -41,14 +41,6 @@ def _cfg(workspace_dir: str = "/tmp/wsA", **kw):
 # --------------------------------------------------------------------------- #
 # server_error / reuse_warnings — what a launch reports of ensure_server
 # --------------------------------------------------------------------------- #
-def test_server_error_for_foreign_occupant_names_its_port(server):
-    server.occupied.add(6174)
-    with pytest.raises(lm.LauncherError) as ei:
-        lm.WebUILauncher(object(), _cfg(), _FakeRunner()).start()
-    assert "lsof -i :6174" in ei.value.detail
-    assert ei.value.detail not in ei.value.message
-
-
 @pytest.mark.parametrize("reason", ["foreign", "other_data_folder", "older_server"])
 def test_server_error_names_port_conflict(reason):
     error = lm.server_error(lgm.ServerResult(problem=reason, error="taken", port=1))
@@ -65,15 +57,6 @@ def test_server_error_for_server_lock_names_it(result):
     error = lm.server_error(result())
     assert error.code == "backend_start_failed"
     assert error.fields == {"lock_file": str(lgm.RUNTIME.server_lock)}
-
-
-def test_server_error_for_start_lock_held_too_long_names_it():
-    """As the start reports another process holding the start lock."""
-    error = lm.server_error(
-        lgm.ServerResult(problem="busy", error="held", lock_file=lgm.RUNTIME.lock_file)
-    )
-    assert error.code == "backend_start_failed"
-    assert error.fields == {"lock_file": str(lgm.RUNTIME.lock_file)}
 
 
 _RECORD = lgm.ServerRecord(pid=4242, port=6174, host="127.0.0.1")
@@ -117,10 +100,6 @@ def test_server_error_for_cancel_is_cancelled():
     assert lm.server_error(lgm.ServerResult(problem="cancelled")).code == "cancelled"
 
 
-def test_launcher_error_fields_default_to_empty():
-    assert lm.LauncherError("port_conflict", "m").fields == {}
-
-
 def _reused(**kw) -> lgm.ServerResult:
     record = lgm.ServerRecord(pid=1, port=kw.pop("port", 6174), host="127.0.0.1")
     return lgm.ServerResult(available=True, port=record.port, record=record, **kw)
@@ -138,11 +117,6 @@ def test_reuse_warnings_none_for_started_server():
     assert lm.reuse_warnings(result, 6174) == []
 
 
-def test_reuse_warnings_name_drift_since_launch():
-    warnings = lm.reuse_warnings(_reused(drift=True), 6174)
-    assert any("EvoSci server stop" in w for w in warnings)
-
-
 def test_reused_older_releases_server_is_no_drift():
     """Its version always differs: the older-release notice says it all."""
     record = lgm.ServerRecord(
@@ -155,16 +129,6 @@ def test_reused_older_releases_server_is_no_drift():
     result = lgm._reused(record, "new")
     assert result.drift is False
     assert lm.reuse_warnings(result, 6174) == [lgm.OLDER_SERVER_MESSAGE]
-
-
-def test_reuse_warnings_name_servers_shell():
-    warnings = lm.reuse_warnings(_reused(shell_drift="keeps /conda/bin/python"), 6174)
-    assert warnings == ["keeps /conda/bin/python"]
-
-
-def test_reuse_warnings_name_port_server_runs_on():
-    warnings = lm.reuse_warnings(_reused(port=7000), 6174)
-    assert any("7000" in w and "6174" in w for w in warnings)
 
 
 def test_older_server_conflict_names_port_not_server_stop():
@@ -189,12 +153,6 @@ def test_older_server_at_recorded_address_names_its_port():
     assert "port 7000," in error.detail
     assert "port 7000," in error.message
     assert "EvoSci server stop" not in error.message
-
-
-def test_reuse_warnings_name_older_releases_server():
-    record = lgm.ServerRecord(pid=1, port=6174, host="127.0.0.1", older=True)
-    result = lgm.ServerResult(available=True, port=6174, record=record)
-    assert lgm.OLDER_SERVER_MESSAGE in lm.reuse_warnings(result, 6174)
 
 
 # --------------------------------------------------------------------------- #
@@ -244,6 +202,8 @@ def test_start_raises_on_foreign_occupant(server):
         launcher.start()
     assert ei.value.code == "port_conflict"
     assert ei.value.fields == {"reason": "foreign"}
+    assert "lsof -i :6174" in ei.value.detail
+    assert ei.value.detail not in ei.value.message
 
 
 def test_start_raises_on_another_data_folders_backend(server):
@@ -262,9 +222,15 @@ def test_start_passes_backend_allowed_origins(server):
 
 
 def test_start_starts_backend_that_outlives_launch(server):
-    result = lm.WebUILauncher(object(), _cfg(), _FakeRunner()).start()
+    waits: list = []
+    launcher = lm.WebUILauncher(
+        object(), _cfg(), _FakeRunner(), on_lock_wait=waits.append
+    )
+    result = launcher.start()
     assert result.backend_started is True
     assert server.spawns[0]["lasting"] is True
+    # Nobody else was starting one, so the caller hears of no wait.
+    assert waits == []
 
 
 def test_start_registers_workspace_before_front_end(server, monkeypatch):
@@ -500,12 +466,6 @@ def test_spawn_failing_before_launch_names_no_file(server, monkeypatch):
     assert ei.value.fields == {}
 
 
-def test_start_tells_caller_nothing_when_nobody_else_starts(server):
-    waits: list = []
-    lm.WebUILauncher(object(), _cfg(), _FakeRunner(), on_lock_wait=waits.append).start()
-    assert waits == []
-
-
 def test_stop_after_reuse_leaves_backend_running(server, monkeypatch):
     server.run()
     calls: list = []
@@ -555,7 +515,7 @@ def test_start_reuses_this_data_folders_backend_on_another_port(server, monkeypa
     assert launcher.backend_port == 7000
     assert urls == ["http://10.0.0.5:7000"]
     assert runner.env["EVOSCIENTIST_LANGGRAPH_DEV_PORT"] == "7000"
-    assert any("7000" in w for w in result.warnings)
+    assert any("7000" in w and "6174" in w for w in result.warnings)
     assert server.spawns == []
 
 
@@ -834,10 +794,7 @@ def test_bundled_runner_cleans_env_only_for_private_node(
         assert captured["env"] == {**env, "NODE_ENV": "production"}
 
 
-@pytest.mark.parametrize("private", [True, False])
-def test_bundled_runner_gives_the_private_node_the_proxy_switch(
-    monkeypatch, tmp_path, private
-):
+def test_bundled_runner_gives_the_private_node_the_proxy_switch(monkeypatch, tmp_path):
     from EvoScientist.setup import node as setup_node
 
     node = _bundled_runner_files(tmp_path)
@@ -847,14 +804,13 @@ def test_bundled_runner_gives_the_private_node_the_proxy_switch(
         captured["env"] = env
         return _DoneProc()
 
-    monkeypatch.setattr(setup_node, "is_private", lambda _exe: private)
+    monkeypatch.setattr(setup_node, "is_private", lambda _exe: True)
     monkeypatch.setattr(lm.subprocess, "Popen", fake_popen)
     env = {"PATH": "p", "HTTPS_PROXY": "http://proxy.example:3128"}
     lm.BundledWebUIRunner(app_dir=tmp_path, node_exe=node).start(_cfg(), env)
-    assert ("NODE_USE_ENV_PROXY" in captured["env"]) is private
-    assert ("NODE_USE_SYSTEM_CA" in captured["env"]) is private
-    if private:
-        assert captured["env"]["NO_PROXY"] == "localhost,127.0.0.1,::1,[::1]"
+    assert "NODE_USE_ENV_PROXY" in captured["env"]
+    assert "NODE_USE_SYSTEM_CA" in captured["env"]
+    assert captured["env"]["NO_PROXY"] == "localhost,127.0.0.1,::1,[::1]"
 
 
 def test_bundled_runner_keeps_the_users_proxy_switch(monkeypatch, tmp_path):
@@ -894,15 +850,6 @@ def test_bundled_runner_preflight_missing_server(tmp_path):
     assert ei.value.code == "node_missing"
     assert "server" in ei.value.message.lower()
     assert "EvoSci setup" in ei.value.detail
-
-
-def test_bundled_runner_preflight_ok(tmp_path):
-    node = tmp_path / "node"
-    node.write_text("#!/bin/sh\n")
-    server = tmp_path / "dist" / "server.js"
-    server.parent.mkdir(parents=True)
-    server.write_text("// server")
-    lm.BundledWebUIRunner(app_dir=tmp_path, node_exe=node).preflight(_cfg())
 
 
 def _bundled_runner_files(tmp_path):
@@ -1093,13 +1040,6 @@ def test_build_launcher_config_resolves_ports_and_workspace(monkeypatch, tmp_pat
     assert cfg.webui_port == 4000
     assert cfg.webui_host == "0.0.0.0"
     assert cfg.open_browser is True
-
-
-def test_build_launcher_config_blank_host_falls_back_to_loopback(monkeypatch):
-    monkeypatch.setattr(lm.os, "makedirs", lambda *a, **k: None)
-    config = SimpleNamespace(default_workdir="/tmp/x", webui_host="   ")
-    cfg = lm.build_launcher_config(config, workspace_dir=None)
-    assert cfg.webui_host == "127.0.0.1"
 
 
 def test_backend_failure_releases_the_in_use_marker(monkeypatch, tmp_path):

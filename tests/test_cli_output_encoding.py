@@ -68,6 +68,10 @@ def test_which_streams_are_switched(monkeypatch, platform, tty, env, expected):
     monkeypatch.setattr(sys, "platform", platform)
     cli_pkg._write_redirected_output_as_utf8()
     assert (out.encoding, err.encoding) == (expected, expected)
+    for stream in (out, err):
+        # Half an emoji in a tool call must not end the command.
+        print("half \ud83d", file=stream, flush=True)
+        assert stream.buffer.getvalue().split() == [b"half", rb"\ud83d"]
 
 
 def test_each_stream_is_decided_on_its_own(monkeypatch):

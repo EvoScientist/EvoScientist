@@ -12,11 +12,11 @@ import logging
 import os
 import re
 import threading
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar
 
 from rich.console import Group  # type: ignore[import-untyped]
 from rich.live import Live  # type: ignore[import-untyped]
@@ -29,7 +29,7 @@ from ..cancellation import bind_cancel_event
 from ..gateway import GraphGateway, GraphRunInput, GraphTarget, RunRequest
 from ..runtime import AsyncRuntime, RuntimeHandle
 from .console import console
-from .diff_format import build_edit_diff
+from .diff_format import build_edit_diff, diff_text
 from .formatter import ToolResultFormatter
 from .state import (
     StreamState,
@@ -142,6 +142,43 @@ def resolve_media_path(
     return str(real_path) if real_path is not None and real_path.is_file() else ""
 
 
+def _file_state(path: str | Path) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    """Which file *path* names (device, inode) and its size and modification time.
+
+    ``None`` when there is no file, or when its filesystem gives no inode number.
+    """
+    try:
+        status = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    if not status.st_ino:
+        return None
+    return (status.st_dev, status.st_ino), (status.st_size, status.st_mtime_ns)
+
+
+ReceivedFiles: TypeAlias = dict[tuple[int, int], tuple[int, int]]
+"""A turn's received files: file id ``(device, inode)`` -> ``(size, mtime_ns)``."""
+
+
+def received_media_state(
+    received_media: Iterable[str] | None,
+) -> ReceivedFiles:
+    """The received files as they are when recorded for the current turn.
+
+    Keyed by the file itself, so a read matches however the agent spells it.
+    """
+    return dict(filter(None, map(_file_state, received_media or ())))
+
+
+def record_received_media(
+    received_files: ReceivedFiles | None,
+    media: Iterable[str] | None,
+) -> None:
+    """Add files the user sent mid-turn to the turn's received files."""
+    if received_files is not None:
+        received_files.update(received_media_state(media))
+
+
 def forward_media_result(
     state: StreamState,
     event: dict[str, Any],
@@ -152,6 +189,7 @@ def forward_media_result(
     media_dir: str | Path | None = None,
     routes: dict[str, Any] | None = None,
     dangerous: bool = False,
+    received_files: ReceivedFiles | None = None,
 ) -> None:
     """Send the media file a successful file tool result names to the channel.
 
@@ -162,6 +200,10 @@ def forward_media_result(
     all resolve paths the same way: as the agent's backend does, with *routes*
     in front of the sandbox rooted at *work_dir* with *media_dir*, in
     dangerous mode when *dangerous* is set.
+
+    A file in *received_files* (:func:`received_media_state`) came from the
+    user during this turn; a read of it is not sent back while it is
+    still as it arrived.
     """
     if (
         event.get("type") not in _MEDIA_RESULT_EVENTS
@@ -182,9 +224,14 @@ def forward_media_result(
         routes=routes,
         tool_name=event.get("name"),
     )
-    if real_path:
-        media_sent.add(path)
-        send_fn(real_path)
+    if not real_path:
+        return
+    if event.get("name") == "read_file" and received_files:
+        state_now = _file_state(real_path)
+        if state_now and received_files.get(state_now[0]) == state_now[1]:
+            return
+    media_sent.add(path)
+    send_fn(real_path)
 
 
 class _ApprovalUnanswered(Exception):
@@ -272,6 +319,12 @@ def _response_markdown_for_display(
 formatter = ToolResultFormatter()
 
 
+class _StreamCancelEvent(threading.Event):
+    # Count requests so a parked-turn close can ignore stops made before it
+    # began and still honor one made while it runs.
+    request_count: int = 0
+
+
 # Stream-cancel events keyed by logical stream scope. Channel messages pass a
 # per-message scope so `/stop` only affects that message's run; scope-less
 # callers retain the legacy process-wide default event.
@@ -280,16 +333,14 @@ _DEFAULT_STREAM_CANCEL_SCOPE = "__default__"
 # scoped cancellation lookup.  Re-entrancy prevents the Python signal callback
 # from deadlocking if it interrupts one of these short registry sections.
 _stream_cancel_lock = threading.RLock()
-_stream_cancel_events: dict[str, threading.Event] = {
-    _DEFAULT_STREAM_CANCEL_SCOPE: threading.Event()
+_stream_cancel_events: dict[str, _StreamCancelEvent] = {
+    _DEFAULT_STREAM_CANCEL_SCOPE: _StreamCancelEvent()
 }
 # The flag remains useful for cancellation requested before a stream starts and
 # at synchronous HITL boundaries.  Active Rich streams additionally register
 # their owned-runtime handle so a request can interrupt a blocked ``__anext__``
 # immediately instead of waiting for the model to emit another event.
 _stream_cancel_handles: dict[str, set[RuntimeHandle[Any]]] = {}
-# Backward-compat alias used by older tests and direct imports.
-_stream_cancel_event = _stream_cancel_events[_DEFAULT_STREAM_CANCEL_SCOPE]
 
 
 def _stream_cancel_scope_key(cancel_scope: str | None) -> str:
@@ -300,12 +351,12 @@ def _get_stream_cancel_event(
     cancel_scope: str | None,
     *,
     create: bool = False,
-) -> threading.Event | None:
+) -> _StreamCancelEvent | None:
     scope_key = _stream_cancel_scope_key(cancel_scope)
     with _stream_cancel_lock:
         event = _stream_cancel_events.get(scope_key)
         if event is None and create:
-            event = threading.Event()
+            event = _StreamCancelEvent()
             _stream_cancel_events[scope_key] = event
         return event
 
@@ -316,9 +367,10 @@ def request_stream_cancel(cancel_scope: str | None = None) -> bool:
     with _stream_cancel_lock:
         event = _stream_cancel_events.get(scope_key)
         if event is None:
-            event = threading.Event()
+            event = _StreamCancelEvent()
             _stream_cancel_events[scope_key] = event
         already_requested = event.is_set()
+        event.request_count += 1
         event.set()
         handles = tuple(_stream_cancel_handles.get(scope_key, ()))
 
@@ -337,14 +389,24 @@ def request_stream_cancel(cancel_scope: str | None = None) -> bool:
 def _register_stream_cancel_handle(
     cancel_scope: str | None,
     handle: RuntimeHandle[Any],
+    *,
+    ignored_request: int | None = None,
 ) -> None:
-    """Register an active owned task, honoring a pre-start stop request."""
+    """Register an active owned task, honoring a pre-start stop request.
+
+    A pending stop is not honored while the scope's stop count still equals
+    *ignored_request*.
+    """
     scope_key = _stream_cancel_scope_key(cancel_scope)
     with _stream_cancel_lock:
         handles = _stream_cancel_handles.setdefault(scope_key, set())
         handles.add(handle)
         event = _stream_cancel_events.get(scope_key)
-        cancel_now = event is not None and event.is_set()
+        cancel_now = (
+            event is not None
+            and event.is_set()
+            and event.request_count != ignored_request
+        )
     if cancel_now:
         handle.cancel()
 
@@ -391,6 +453,12 @@ def _run_owned_questionary_prompt(
 def is_stream_cancel_requested(cancel_scope: str | None = None) -> bool:
     event = _get_stream_cancel_event(cancel_scope)
     return event.is_set() if event is not None else False
+
+
+def _stream_cancel_request_count(cancel_scope: str | None) -> int | None:
+    """How many stops a scope has seen, for telling earlier stops from later ones."""
+    event = _get_stream_cancel_event(cancel_scope)
+    return event.request_count if event is not None else None
 
 
 def clear_stream_cancel(cancel_scope: str | None = None) -> None:
@@ -531,7 +599,7 @@ def format_tool_result_compact(
         if old_str and new_str and old_str != new_str:
             diff_markup = build_edit_diff(path, old_str, new_str)
             if diff_markup:
-                elements.append(Text.from_markup(diff_markup))
+                elements.append(diff_text(diff_markup))
                 return elements
 
     # Special handling for write_todos (a failed call shows its error instead)
@@ -672,7 +740,15 @@ def _render_subagent_section(sa: "SubAgentState", compact: bool = False) -> list
     # --- Compact mode: 1-line summary for completed sub-agents ---
     if compact:
         line = Text()
-        if not sa.is_active:
+        if sa.detached:
+            line.append("\u25b6 ", style="cyan")
+            line.append(display_name, style="cyan")
+            line.append(" (continues in the background)", style="dim")
+        elif sa.cut:
+            line.append("\u2717 ", style="red")
+            line.append(display_name, style="red dim")
+            line.append(" (did not finish)", style="dim")
+        elif not sa.is_active:
             line.append("\u2713 ", style="green")
             line.append(display_name, style="green dim")
             total = len(valid_calls)
@@ -1626,7 +1702,8 @@ def _prompt_hitl_approval(
 ) -> list[dict] | None:
     """Display approval prompt and get user decision.
 
-    Returns list of decisions if approved, None if rejected.
+    Returns list of decisions if approved, None if rejected. Ctrl+C raises
+    ``_StreamPromptCancelled``: the turn stops at the approval.
 
     Uses ``questionary.select()`` for arrow-key navigation, matching the
     style used by ``_resolve_ask_user_prompt``. Imports are lazy so the
@@ -1681,12 +1758,11 @@ def _prompt_hitl_approval(
         console.print("[dim]  Left unanswered.[/dim]")
         raise _ApprovalUnanswered from None
     except KeyboardInterrupt:
-        console.print("[dim]  Rejected.[/dim]")
-        return None
+        raise _StreamPromptCancelled from None
 
     if selected is None:  # Ctrl+C inside questionary
-        console.print("[dim]  Rejected.[/dim]")
-        return None
+        # A stop, as Ctrl+C on the TUI's approval is; Reject is the decline.
+        raise _StreamPromptCancelled
 
     if selected == approve_label:
         return [{"type": "approve"} for _ in action_requests]
@@ -1707,7 +1783,8 @@ def _resolve_ask_user_prompt(
     Presents multiple-choice questions with arrow-key navigation via
     ``questionary.select()`` and free-text questions via
     ``questionary.text()`` with required-field validation.  Matches the
-    questionary style used throughout the rest of the CLI.
+    questionary style used throughout the rest of the CLI.  Ctrl+C raises
+    ``_StreamPromptCancelled``: the turn stops at the question.
     """
     import questionary  # type: ignore[import-untyped]
 
@@ -1814,9 +1891,11 @@ def _resolve_ask_user_prompt(
 
             console.print()
 
-    except (EOFError, KeyboardInterrupt):
+    except EOFError:
         console.print("[dim]  Cancelled.[/dim]")
         return {"status": "cancelled"}
+    except KeyboardInterrupt:
+        raise _StreamPromptCancelled from None
 
     return {"answers": answers, "status": "answered"}
 
@@ -1843,10 +1922,14 @@ def _run_streaming(
     cancel_scope: str | None = None,
     *,
     hitl_outcome_fn: Callable[[list, bool], "ApprovalOutcome"] | None = None,
+    queue_close_only: bool = False,
     gateway: GraphGateway,
+    received_files: ReceivedFiles | None = None,
     runtime: AsyncRuntime | None = None,
     rubric: str | None = None,
     approve_all_at_start: bool = False,
+    bg_processes: dict[str, dict] | None = None,
+    notified_async_runs: dict[str, str] | None = None,
     goal_request: dict[str, Any] | None = None,
     _state: StreamState | None = None,
     _media_sent: set[str] | None = None,
@@ -1868,7 +1951,8 @@ def _run_streaming(
             deduplication across resume/HITL cycles so the same thinking
             is not replayed, but genuinely new thinking is still sent.
         on_todo: Optional sync callback receiving todo items list.
-            Called once when write_todos tool_call is detected.
+            Called at most once per round, at the first successful
+            write_todos result that leaves a non-empty list.
         on_file_write: Optional sync callback receiving the real filesystem path
             when the agent or a sub-agent writes or reads a media file
             (image/pdf/audio/video) via write_file or read_file.
@@ -1881,6 +1965,9 @@ def _run_streaming(
             calls name real files anywhere.
         routes: The agent's file tool routes (``file_tool_routes``), so a
             path under ``/skills/`` or ``/memories/`` names that tier's file.
+        received_files: The files that came from the user during this turn
+            (:func:`received_media_state`); a read of one is not sent back
+            while it is unchanged.
         metadata: Optional metadata dict forwarded to ``stream_agent_events``
             for LangGraph checkpoint persistence.
         gateway: Graph/thread gateway supplied by the active runtime.
@@ -1913,11 +2000,15 @@ def _run_streaming(
                 ask_user_prompt_fn=ask_user_prompt_fn,
                 cancel_scope=cancel_scope,
                 hitl_outcome_fn=hitl_outcome_fn,
+                queue_close_only=queue_close_only,
                 gateway=gateway,
+                received_files=received_files,
                 runtime=owned_runtime,
                 rubric=rubric,
                 approve_all_at_start=approve_all_at_start,
                 goal_request=goal_request,
+                bg_processes=bg_processes,
+                notified_async_runs=notified_async_runs,
                 _state=_state,
                 _media_sent=_media_sent,
                 _sent_thinking_text=_sent_thinking_text,
@@ -1962,6 +2053,8 @@ def _run_streaming(
                 rubric=rubric,
                 # Read only with the turn's first input; a resume ignores it.
                 goal_request=goal_request,
+                bg_processes=bg_processes,
+                notified_async_runs=notified_async_runs,
             )
         )
         try:
@@ -1969,7 +2062,12 @@ def _run_streaming(
                 if is_stream_cancel_requested(cancel_scope):
                     _stopped_response()
                     return
+                # Ask the first ask_user, as the TUI and the consumer do; the
+                # others come back on the resume stream.
+                pending_ask_user_before = state.pending_ask_user
                 event_type = state.handle_event(event)
+                if event_type == "ask_user" and pending_ask_user_before is not None:
+                    state.pending_ask_user = pending_ask_user_before
 
                 # Relay thinking to channel when transitioning away from
                 # thinking phase.  Uses content comparison so that replayed
@@ -1986,12 +2084,14 @@ def _run_streaming(
                         on_thinking(current)
                         _sent_thinking_text = current
 
-                # Send todo list to channel on first write_todos tool_call
+                # Send the todo list to the channel at the first successful
+                # write_todos result (a rejected list is never sent)
                 if (
                     on_todo
                     and not _todo_sent
-                    and event_type == "tool_call"
+                    and event_type == "tool_result"
                     and event.get("name") == "write_todos"
+                    and event.get("success", True)
                     and state.todo_items
                 ):
                     on_todo(state.todo_items)
@@ -2008,6 +2108,7 @@ def _run_streaming(
                         media_dir=media_dir,
                         routes=routes,
                         dangerous=dangerous,
+                        received_files=received_files,
                     )
 
                 if on_stream_event is not None:
@@ -2030,15 +2131,21 @@ def _run_streaming(
             if aclose is not None:
                 await aclose()
 
-    def _stopped_at_approval() -> str:
-        """End a stopped turn that leaves an approval open.
+    def _stopped_at_pause(reason: "ParkedCloseReason") -> str:
+        """End a stopped turn that leaves an approval or a question open.
 
-        Such a stop is a refusal, as Ctrl+C on the prompt is: the next message must not land on it.
+        The next message must not land on it: a stop at an approval refuses it (``rejected``),
+        as Ctrl+C on the prompt does, and one at a question withdraws what is open
+        (``stopped``). The close does not wait for the paused run: when another task of the
+        step is still running, the thread's runs are cancelled and the pause is closed as
+        stopped.
         """
-        _close_parked_turn("rejected")
+        _close_parked_turn(reason, stopped=True)
         return _stopped_response()
 
-    def _close_parked_turn(reason: "ParkedCloseReason") -> str:
+    def _close_parked_turn(
+        reason: "ParkedCloseReason", *, stopped: bool = False
+    ) -> str:
         """End the turn at a pause that will not be answered.
 
         Closes the parked interrupt without resuming the agent (a rejecting
@@ -2046,7 +2153,18 @@ def _run_streaming(
         partial response gathered so far. At the round limit (issue #469) a
         notice is printed, and channel callers (``hitl_outcome_fn``) also get
         it in the returned text, because the console line never reaches them.
+        A decline or an unanswered pause (not *stopped*) is closed by a run
+        queued behind the paused one, and the turn waits for it, so a
+        single-shot run exits on a settled thread: the other tasks of the step
+        finish first, and the sub-agents left running then show how they
+        ended. A stop during the wait cancels them. A channel turn, or an
+        ``EvoSci serve`` notification turn (*queue_close_only*), leaves the
+        close to the server and ends at once; the chat is told when other
+        tasks still run.
         """
+        # Stops made before the close begins must not cancel it; only a stop
+        # made while it runs does.
+        ignored_request = _stream_cancel_request_count(cancel_scope)
         at_limit = reason == "round_limit"
         if at_limit:
             from ..channels.hitl_budget import (
@@ -2062,32 +2180,130 @@ def _run_streaming(
             )
             console.print(f"[yellow]{HITL_BUDGET_STOP_NOTICE}[/yellow]")
             _logger.warning("HITL loop reached max rounds (%d), stopping", limit)
+        from ..backends import (
+            QUEUED_CLOSE_NOTICE,
+            QUEUED_CLOSE_REASONS,
+            REJECT_WAIT_NOTICE,
+            is_interrupt_id,
+        )
+
+        # A pseudo id (no LangGraph id) leaves nothing to match: no guard.
+        pause_ids = [
+            pause.get("interrupt_id")
+            for pause in (state.pending_interrupt, state.pending_ask_user)
+            if pause is not None
+        ]
+        guard = (
+            pause_ids if pause_ids and all(map(is_interrupt_id, pause_ids)) else None
+        )
         state.pending_interrupt = None
         state.pending_ask_user = None
+        queued = reason in QUEUED_CLOSE_REASONS and not stopped
+        joined = queued and hitl_outcome_fn is None and not queue_close_only
+        target = _graph_target_for_local_agent(agent, metadata)
+        detached = {
+            sa.parent_tool_call_id: sa
+            for sa in state.subagents
+            if sa.detached and sa.parent_tool_call_id
+        }
+        late: list[dict] = []
+        # Once the close has run, a stop cuts only the results read: the
+        # thread may already run another client's turn.
+        closed = False
+
+        async def _show_wait_notice() -> None:
+            console.print(f"[yellow]{REJECT_WAIT_NOTICE}[/yellow]")
+
+        async def _tell_chat() -> None:
+            from ..cli.channel import publish_to_channel_origin
+
+            console.print(f"[yellow]{QUEUED_CLOSE_NOTICE}[/yellow]")
+            publish_to_channel_origin(thread_id, QUEUED_CLOSE_NOTICE)
 
         async def _run_close() -> None:
-            from ..backends import close_parked_checkpoint
+            nonlocal closed
+            from ..backends import (
+                close_parked_checkpoint,
+                close_stopped_pause,
+                queue_pause_close,
+            )
+            from .replay import late_results
 
+            if stopped:
+                await close_stopped_pause(gateway, target, thread_id, reason=reason)
+                return
+            if queued and not joined:
+                await queue_pause_close(
+                    gateway,
+                    target,
+                    thread_id,
+                    reason=reason,
+                    interrupt_ids=guard,
+                    on_busy=_tell_chat,
+                )
+                return
             await close_parked_checkpoint(
                 gateway,
-                _graph_target_for_local_agent(agent, metadata),
+                target,
                 thread_id,
                 reason=reason,
+                on_busy=_show_wait_notice if joined else None,
+                interrupt_ids=guard if joined else None,
+                queued=joined,
+            )
+            closed = True
+            if joined and detached:
+                late.extend(
+                    await late_results(gateway, target, thread_id, set(detached))
+                )
+
+        def _show_detached_ends(*, cut: bool) -> None:
+            """How the sub-agents left running ended: their results after the
+            close, or cut by a stop. Nothing redraws the turn's frame now."""
+            for event in late:
+                if event["type"] == "tool_result" and event["id"] in detached:
+                    state.handle_event(event)
+            for sa in detached.values():
+                if sa.detached and cut:
+                    sa.detached = False
+                    sa.cut = True
+                if not sa.detached:
+                    for elem in _render_subagent_section(sa, compact=True):
+                        console.print(elem)
+
+        close_handle: RuntimeHandle[None] | None = None
+
+        def _register_close(handle: RuntimeHandle[None]) -> None:
+            nonlocal close_handle
+            close_handle = handle
+            _register_stream_cancel_handle(
+                cancel_scope, handle, ignored_request=ignored_request
             )
 
         try:
-            runtime.run_sync(_run_close)
+            runtime.run_sync(_run_close, on_submitted=_register_close)
+            if joined:
+                _show_detached_ends(cut=False)
         except concurrent.futures.CancelledError:
             if not is_stream_cancel_requested(cancel_scope):
                 raise
             _stopped_response()
+            if queued and not closed:
+                from ..backends import stop_thread_runs
+
+                runtime.run_sync(lambda: stop_thread_runs(gateway, target, thread_id))
+                _show_detached_ends(cut=True)
         except Exception:
-            # The close has logged why; the turn ends either way.
+            # The close logged why (a close run on the server logs it there);
+            # the turn ends either way.
             _logger.debug(
                 "Parked HITL checkpoint close failed on thread %s",
                 thread_id,
                 exc_info=True,
             )
+        finally:
+            if close_handle is not None:
+                _unregister_stream_cancel_handle(cancel_scope, close_handle)
         text = (state.response_text or "").strip()
         if not at_limit or hitl_outcome_fn is None:
             return text
@@ -2234,7 +2450,7 @@ def _run_streaming(
                     return _close_parked_turn("round_limit")
                 human_rounds += 1  # ask_user always prompts a human
                 if is_stream_cancel_requested(cancel_scope):
-                    return _stopped_response()
+                    return _stopped_at_pause("stopped")
                 if ask_user_prompt_fn is not None:
                     result = ask_user_prompt_fn(state.pending_ask_user)
                 else:
@@ -2250,21 +2466,23 @@ def _run_streaming(
                             ),
                         )
                     except _StreamPromptCancelled:
-                        return _stopped_response()
-                from langgraph.types import Command  # type: ignore[import-untyped]
+                        return _stopped_at_pause("stopped")
+                # Whatever the answer was, a stopped turn does not resume.
+                if is_stream_cancel_requested(cancel_scope):
+                    return _stopped_at_pause("stopped")
+                from ..backends import build_ask_user_resume
 
+                interrupt_id = state.pending_ask_user.get("interrupt_id")
                 state.pending_ask_user = None
                 state.thinking_text = ""  # reset accumulation for fresh round
-                if is_stream_cancel_requested(cancel_scope):
-                    return _stopped_response()
-                message = Command(resume=result)
+                message = build_ask_user_resume(interrupt_id, result)
                 approve_all_carry = turn_granted or _session_auto_approve
                 continue
 
             # HITL: check for pending interrupt and handle approval
             if state.pending_interrupt is not None:
                 if is_stream_cancel_requested(cancel_scope):
-                    return _stopped_at_approval()
+                    return _stopped_at_pause("rejected")
                 try:
                     resolution = _resolve_hitl_approval(
                         state.pending_interrupt,
@@ -2286,14 +2504,14 @@ def _run_streaming(
                         ),
                     )
                 except _StreamPromptCancelled:
-                    return _stopped_at_approval()
+                    return _stopped_at_pause("rejected")
                 if resolution.budget_exhausted:
                     return _close_parked_turn("round_limit")
                 if resolution.human_prompted:
                     human_rounds += 1
                 # Whatever the answer was, a stopped turn does not resume.
                 if is_stream_cancel_requested(cancel_scope):
-                    return _stopped_at_approval()
+                    return _stopped_at_pause("rejected")
                 if resolution.decisions is not None:
                     from ..backends import answer_keeps_grant, build_hitl_resume
 

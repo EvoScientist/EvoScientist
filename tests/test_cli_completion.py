@@ -18,17 +18,6 @@ class TestSlashCommandCompleter:
     candidates into prompt_toolkit ``Completion`` objects.
     """
 
-    def test_top_level_slash_shows_commands(self):
-        completer = SlashCommandCompleter()
-        completions = list(completer.get_completions(_doc("/he"), None))
-        texts = {c.text for c in completions}
-        assert "/help" in texts
-
-    def test_exact_command_no_space_hides(self):
-        completer = SlashCommandCompleter()
-        completions = list(completer.get_completions(_doc("/help"), None))
-        assert completions == []
-
     def test_exact_command_hides_even_when_prefix_of_another(self):
         """Regression for #293: ``/model`` must hide on exact match so Enter
         submits it, even though ``/model-fallback`` shares the prefix. Before
@@ -47,13 +36,6 @@ class TestSlashCommandCompleter:
         completer = SlashCommandCompleter()
         completions = list(completer.get_completions(_doc("hello"), None))
         assert completions == []
-
-    def test_trailing_space_shows_subcommands(self):
-        completer = SlashCommandCompleter()
-        completions = list(completer.get_completions(_doc("/mcp "), None))
-        texts = {c.text for c in completions}
-        assert "list" in texts
-        assert "add" in texts
 
     def test_subcommand_prefix_filters(self):
         completer = SlashCommandCompleter()
@@ -79,10 +61,11 @@ class TestSlashCommandCompleter:
 
     def test_display_meta_is_description(self):
         completer = SlashCommandCompleter()
+        from EvoScientist.commands.implementation.general import HelpCommand
+
         completions = list(completer.get_completions(_doc("/he"), None))
-        for c in completions:
-            if c.text == "/help":
-                assert c.display_meta is not None
+        metas = [c.display_meta_text for c in completions if c.text == "/help"]
+        assert metas == [HelpCommand.description]
 
     def test_subcommand_completions_match_engine_order(self):
         """Subcommand completions preserve the order from compute_completions."""

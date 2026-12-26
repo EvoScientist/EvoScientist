@@ -76,6 +76,44 @@ def _read_model_override() -> tuple[str | None, str | None]:
     )
 
 
+class ModelResolutionError(RuntimeError):
+    """An explicit per-run model override could not be initialized."""
+
+
+def _format_resolution_error(
+    model_name: str,
+    provider: str | None,
+    exc: Exception,
+) -> str:
+    """Build an actionable error when an explicit per-run model cannot be built."""
+    from ..llm.errors import _redact_api_keys
+
+    target = f"{provider}:{model_name}" if provider else model_name
+    detail = _redact_api_keys(str(exc)).strip().rstrip(".")
+    reason = f": {detail}" if detail else ""
+    return (
+        f"Failed to initialize requested model {target!r}{reason}. "
+        "The background server reads its own environment, not this shell's: "
+        "save the setting in config.yaml (`EvoSci config set …` or `EvoSci onboard`) "
+        "and restart the background server, or restart it from a shell with the "
+        "required environment variable set. Use `EvoSci server stop` before restarting."
+    )
+
+
+def build_override_model(model: str, provider: str | None) -> Any:
+    """Build the requested model and report failures consistently across middleware."""
+    from ..llm import get_chat_model
+
+    try:
+        return get_chat_model(model=model, provider=provider)
+    except UnknownModelError:
+        raise
+    except Exception as exc:
+        raise ModelResolutionError(
+            _format_resolution_error(model, provider, exc)
+        ) from exc
+
+
 class ConfigurableModelMiddleware(AgentMiddleware):
     """Re-resolve the chat model from RunnableConfig.configurable on every call.
 
@@ -140,9 +178,7 @@ class ConfigurableModelMiddleware(AgentMiddleware):
         # Build outside the lock (network/SDK init can be slow); two
         # concurrent first-time misses for the same key may build twice but
         # the second result simply overwrites the first — both are equivalent.
-        from ..llm import get_chat_model
-
-        new_model = get_chat_model(model=model, provider=provider)
+        new_model = build_override_model(model, provider)
         with self._lock:
             self._cache[key] = new_model
         return new_model
@@ -155,19 +191,7 @@ class ConfigurableModelMiddleware(AgentMiddleware):
         model_name, provider = _read_model_override()
         if model_name is None:
             return handler(request)
-        try:
-            new_model = self._resolve(model_name, provider)
-        except UnknownModelError:
-            raise
-        except Exception:
-            logger.warning(
-                "ConfigurableModelMiddleware failed to resolve model=%r "
-                "provider=%r; falling back to compile-time model",
-                model_name,
-                provider,
-                exc_info=True,
-            )
-            return handler(request)
+        new_model = self._resolve(model_name, provider)
         self._log_override(model_name, provider)
         return handler(request.override(model=new_model))
 
@@ -179,24 +203,12 @@ class ConfigurableModelMiddleware(AgentMiddleware):
         model_name, provider = _read_model_override()
         if model_name is None:
             return await handler(request)
-        try:
-            # Offload first-call SDK init off the event loop. ``_resolve`` calls
-            # ``get_chat_model`` on a cache miss, which can spend hundreds of ms
-            # building HTTP clients. Doing this synchronously inside an
-            # ``async def`` would block every other coroutine on the same
-            # langgraph dev event loop. Cache hits are still fast (a dict
-            # lookup); the thread-pool overhead is irrelevant once warm.
-            new_model = await asyncio.to_thread(self._resolve, model_name, provider)
-        except UnknownModelError:
-            raise
-        except Exception:
-            logger.warning(
-                "ConfigurableModelMiddleware failed to resolve model=%r "
-                "provider=%r; falling back to compile-time model",
-                model_name,
-                provider,
-                exc_info=True,
-            )
-            return await handler(request)
+        # Offload first-call SDK init off the event loop. ``_resolve`` calls
+        # ``get_chat_model`` on a cache miss, which can spend hundreds of ms
+        # building HTTP clients. Doing this synchronously inside an
+        # ``async def`` would block every other coroutine on the same
+        # langgraph dev event loop. Cache hits are still fast (a dict
+        # lookup); the thread-pool overhead is irrelevant once warm.
+        new_model = await asyncio.to_thread(self._resolve, model_name, provider)
         self._log_override(model_name, provider)
         return await handler(request.override(model=new_model))

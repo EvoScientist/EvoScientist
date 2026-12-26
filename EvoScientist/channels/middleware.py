@@ -5,7 +5,7 @@ They extract logic that was previously baked into the Channel base class,
 making it reusable across both legacy and plugin-based channels.
 
 Also contains the supporting data structures (DedupCache, GroupHistoryBuffer,
-TypingManager, PairingManager) that were previously in separate files.
+TypingManager) that were previously in separate files.
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
-import random
 import time
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
@@ -23,7 +22,7 @@ from typing import Any
 from .base import RawIncoming
 from .bus.events import InboundMessage, OutboundMessage
 from .debug import emit_debug_event_if
-from .interaction import is_slash_command
+from .interaction import GROUP_HISTORY_HEADER, is_slash_command
 
 _logger = logging.getLogger(__name__)
 
@@ -78,7 +77,7 @@ class DedupCache:
         ttl_seconds: float = _DEDUP_TTL,
         clock: Callable[[], float] | None = None,
     ) -> None:
-        self._seen: OrderedDict[str, float] = OrderedDict()
+        self._seen: OrderedDict[str | tuple[str, str], float] = OrderedDict()
         self._max = max_size
         self._trim = trim_to
         self._ttl = ttl_seconds
@@ -86,7 +85,7 @@ class DedupCache:
 
     # ── public API ──────────────────────────────────────────────────
 
-    def is_duplicate(self, msg_id: str) -> bool:
+    def is_duplicate(self, msg_id: str | tuple[str, str]) -> bool:
         """Return ``True`` if *msg_id* has been seen before.
 
         First-time IDs are recorded and ``False`` is returned.
@@ -142,6 +141,7 @@ class HistoryEntry:
     text: str
     timestamp: float
     message_id: str = ""
+    consumed: bool = False
 
 
 class GroupHistoryBuffer:
@@ -158,29 +158,40 @@ class GroupHistoryBuffer:
             self._buffers[chat_id] = deque(maxlen=self._max)
         self._buffers[chat_id].append(entry)
 
-    def get_recent(self, chat_id: str, limit: int = 20) -> list[HistoryEntry]:
-        """Get recent messages for context injection, excluding expired ones."""
+    def pending_context(
+        self, chat_id: str, limit: int = 20
+    ) -> Callable[[], str] | None:
+        """Defer consumption until an agent turn claims the chatter at this mention."""
         buf = self._buffers.get(chat_id)
         if not buf:
-            return []
-        now = time.monotonic()
-        recent = [e for e in buf if now - e.timestamp < self._max_age]
-        return recent[-limit:]
+            return None
+        cutoff = time.perf_counter() - self._max_age
+        while buf and buf[0].timestamp <= cutoff:
+            buf.popleft()
+        if not buf:
+            self._buffers.pop(chat_id)
+            return None
 
-    def format_context(self, chat_id: str, limit: int = 20) -> str:
-        """Format recent messages as context block for the agent."""
-        entries = self.get_recent(chat_id, limit)
-        if not entries:
-            return ""
-        lines = ["[Chat messages since your last reply - for context]"]
-        for e in entries:
-            lines.append(f"[from: {e.sender_id}] {e.text}")
-        lines.append("[/Chat context]")
-        return "\n".join(lines)
+        # Keep references across buffer rollover. Overlapping mentions share
+        # the entries, so only the first turn to claim each one can use it.
+        snapshot = tuple(buf)
 
-    def clear(self, chat_id: str) -> None:
-        """Clear history for a chat (e.g., after the bot replies)."""
-        self._buffers.pop(chat_id, None)
+        def take() -> str:
+            entries = [e for e in snapshot if not e.consumed]
+            if not entries:
+                return ""
+            for entry in entries:
+                entry.consumed = True
+            while buf and buf[0].consumed:
+                buf.popleft()
+            if not buf and self._buffers.get(chat_id) is buf:
+                self._buffers.pop(chat_id)
+            lines = [GROUP_HISTORY_HEADER]
+            lines.extend(f"[from: {e.sender_id}] {e.text}" for e in entries[-limit:])
+            lines.append("[/Chat context]")
+            return "\n".join(lines)
+
+        return take
 
 
 # ── Typing indicator manager ─────────────────────────────────────────
@@ -243,96 +254,6 @@ class TypingManager:
     def active_chats(self) -> list[str]:
         """Return chat_ids with active typing loops."""
         return list(self._tasks)
-
-
-# ── Pairing manager ─────────────────────────────────────────────────
-
-
-@dataclass
-class PairingRequest:
-    sender_id: str
-    channel: str
-    code: str
-    created_at: float
-    approved: bool = False
-
-
-class PairingManager:
-    """Manages DM pairing codes for channel access control."""
-
-    CODE_EXPIRY = 3600  # 1 hour
-    MAX_PENDING = 50  # max pending requests
-
-    def __init__(self):
-        self._pending: dict[str, PairingRequest] = {}  # code -> request
-        self._approved: set[str] = set()  # "channel:sender_id" keys
-
-    def is_approved(self, channel: str, sender_id: str) -> bool:
-        """Check if sender is already approved."""
-        return f"{channel}:{sender_id}" in self._approved
-
-    def request_pairing(self, channel: str, sender_id: str) -> str:
-        """Generate a pairing code for a new sender. Returns the code."""
-        # Check if already has pending request
-        for code, req in list(self._pending.items()):
-            if req.sender_id == sender_id and req.channel == channel:
-                if time.monotonic() - req.created_at < self.CODE_EXPIRY:
-                    return code  # return existing code
-                else:
-                    del self._pending[code]
-                    break
-
-        # Cleanup expired
-        self._cleanup_expired()
-
-        # Generate new code
-        code = f"{random.randint(100000, 999999)}"
-        while code in self._pending:
-            code = f"{random.randint(100000, 999999)}"
-
-        self._pending[code] = PairingRequest(
-            sender_id=sender_id,
-            channel=channel,
-            code=code,
-            created_at=time.monotonic(),
-        )
-        _logger.info(f"Pairing code {code} generated for {channel}:{sender_id}")
-        return code
-
-    def approve(self, code: str) -> tuple[bool, str]:
-        """Approve a pairing code. Returns (success, message)."""
-        req = self._pending.get(code)
-        if not req:
-            return False, f"Unknown code: {code}"
-        if time.monotonic() - req.created_at > self.CODE_EXPIRY:
-            del self._pending[code]
-            return False, f"Code {code} expired"
-
-        key = f"{req.channel}:{req.sender_id}"
-        self._approved.add(key)
-        del self._pending[code]
-        _logger.info(f"Approved pairing for {key}")
-        return True, f"Approved {req.sender_id} on {req.channel}"
-
-    def reject(self, code: str) -> tuple[bool, str]:
-        """Reject a pairing code."""
-        if code in self._pending:
-            del self._pending[code]
-            return True, f"Rejected code {code}"
-        return False, f"Unknown code: {code}"
-
-    def list_pending(self) -> list[PairingRequest]:
-        """List all pending (non-expired) requests."""
-        self._cleanup_expired()
-        return list(self._pending.values())
-
-    def _cleanup_expired(self):
-        now = time.monotonic()
-        expired = [
-            c for c, r in self._pending.items() if now - r.created_at > self.CODE_EXPIRY
-        ]
-        for c in expired:
-            del self._pending[c]
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -425,7 +346,11 @@ def _trace_named_event(
 
 
 class DedupMiddleware(InboundMiddleware):
-    """Message deduplication using a bounded TTL cache."""
+    """Message deduplication using a bounded TTL cache.
+
+    A message is identified by its chat and its ID: on Telegram an ID is
+    unique only within one chat.
+    """
 
     def __init__(
         self,
@@ -446,7 +371,7 @@ class DedupMiddleware(InboundMiddleware):
         raw: RawIncoming,
         context: dict[str, Any],
     ) -> RawIncoming | None:
-        if raw.message_id and self._cache.is_duplicate(raw.message_id):
+        if raw.message_id and self._cache.is_duplicate((raw.chat_id, raw.message_id)):
             _trace_context_event(
                 context,
                 "middleware_dedup_drop",
@@ -906,7 +831,7 @@ class AllowListMiddleware(InboundMiddleware):
 
 
 class GroupHistoryMiddleware(InboundMiddleware):
-    """Buffer non-mentioned group messages, inject as context when mentioned."""
+    """Buffer group chatter for the next agent turn in the same chat."""
 
     def __init__(
         self,
@@ -926,89 +851,20 @@ class GroupHistoryMiddleware(InboundMiddleware):
         if not raw.is_group:
             return raw
 
-        # Use monotonic clock for consistent expiry calculation
-        ts = time.monotonic()
-
         if not raw.was_mentioned:
             self._buffer.add(
                 raw.chat_id,
                 HistoryEntry(
                     sender_id=raw.sender_id,
                     text=raw.text,
-                    timestamp=ts,
+                    timestamp=time.perf_counter(),
                     message_id=raw.message_id,
                 ),
             )
             # Don't drop here — let MentionGatingMiddleware handle that
             return raw
 
-        # Slash commands must remain the leading content so channel command
-        # dispatchers can recognize them. Keep buffered chatter for the next
-        # normal mentioned message instead of injecting it ahead of a command.
-        if is_slash_command(raw.text):
-            return raw
-
-        # Mentioned: inject history context
-        history_context = self._buffer.format_context(raw.chat_id)
-        if history_context:
-            raw = dataclasses.replace(
-                raw,
-                text=history_context
-                + "\n\n[Current message - respond to this]\n"
-                + raw.text,
-            )
-        self._buffer.clear(raw.chat_id)
+        # Only an agent turn should consume history. Reply and command
+        # routing still need the plain text after mention stripping.
+        context["group_history"] = self._buffer.pending_context(raw.chat_id)
         return raw
-
-
-# ── Pairing ──────────────────────────────────────────────────────────
-
-
-class PairingMiddleware(InboundMiddleware):
-    """DM pairing flow management.
-
-    When dm_policy is "pairing", unapproved DM senders receive a
-    pairing code.  Approved senders pass through normally.
-    """
-
-    def __init__(
-        self,
-        channel_name: str,
-        send_response_fn: Callable[[str, str], Any] | None = None,
-        dm_policy: str = "allowlist",
-    ) -> None:
-        self._manager = PairingManager()
-        self._channel_name = channel_name
-        self._send_response_fn = send_response_fn
-        self._dm_policy = dm_policy
-        self._background_tasks: set[asyncio.Task] = set()
-
-    async def process_inbound(
-        self,
-        raw: RawIncoming,
-        context: dict[str, Any],
-    ) -> RawIncoming | None:
-        if raw.is_group:
-            return raw  # pairing only applies to DMs
-
-        if self._dm_policy != "pairing":
-            return raw
-
-        if self._manager.is_approved(self._channel_name, raw.sender_id):
-            return raw
-
-        # Request pairing
-        code = self._manager.request_pairing(self._channel_name, raw.sender_id)
-        if self._send_response_fn:
-            text = f"\U0001f510 Pairing required. Your code: {code}\nThis code expires in 1 hour."
-            task = asyncio.create_task(self._send_response_fn(raw.chat_id, text))
-            # Track the task to prevent GC and handle exceptions
-            self._background_tasks.add(task)
-            task.add_done_callback(self._background_tasks.discard)
-        _trace_context_event(
-            context,
-            "middleware_pairing_required",
-            sender_id=raw.sender_id,
-        )
-        _logger.info(f"Pairing required for {raw.sender_id}, code sent")
-        return None

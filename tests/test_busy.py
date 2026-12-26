@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from EvoScientist.deploy import busy
 
+_WATCHED = "01a07c30-3858-7bb2-a0e4-288cdc91f264"
+
 
 def _patch_probe(monkeypatch, *, reachable, result=None, exc=None):
     """Patch the reachability guard + the raw httpx probe used by
@@ -45,9 +47,26 @@ def test_active_runs_true_when_busy_thread(monkeypatch):
     assert captured["kwargs"]["trust_env"] is False  # must bypass the proxy
 
 
-def test_active_runs_false_when_idle(monkeypatch):
+def test_active_runs_false_when_idle_with_a_watched_thread(monkeypatch):
     _patch_probe(monkeypatch, reachable=True, result=[])
-    assert busy.backend_has_active_runs("http://127.0.0.1:6174") is False
+    assert (
+        busy.backend_has_active_runs(
+            "http://127.0.0.1:6174", watched_thread_id=_WATCHED
+        )
+        is False
+    )
+
+
+def test_probe_active_state_idle_without_running_or_watched_work(monkeypatch):
+    # "idle", not "unknown": the boolean wrapper maps both to False.
+    _patch_probe(monkeypatch, reachable=True, result=[])
+    assert (
+        busy._probe_active_state("http://127.0.0.1:6174", watched_thread_id=_WATCHED)
+        == "idle"
+    )
+    # An interrupted thread nobody watches does not count either.
+    _patch_probe_by_status(monkeypatch, {"busy": [], "interrupted": [{"id": "other"}]})
+    assert busy._probe_active_state("http://127.0.0.1:6174") == "idle"
 
 
 def test_active_runs_true_when_bg_running(monkeypatch):
@@ -71,9 +90,6 @@ def test_active_runs_false_when_unreachable(monkeypatch):
 def test_active_runs_false_on_probe_error(monkeypatch):
     _patch_probe(monkeypatch, reachable=True, exc=RuntimeError("boom"))
     assert busy.backend_has_active_runs("http://127.0.0.1:6174") is False
-
-
-_WATCHED = "01a07c30-3858-7bb2-a0e4-288cdc91f264"
 
 
 def _patch_probe_by_status(monkeypatch, mapping):
@@ -111,39 +127,6 @@ def _patch_probe_by_status(monkeypatch, mapping):
 # --------------------------------------------------------------------------- #
 # Tri-state probe + wait-for-idle
 # --------------------------------------------------------------------------- #
-def test_probe_active_state_busy(monkeypatch):
-    _patch_probe(monkeypatch, reachable=True, result=[{"thread_id": "t"}])
-    assert busy._probe_active_state("http://127.0.0.1:6174") == "active"
-
-
-def test_probe_active_state_watched_interrupted_is_active(monkeypatch):
-    # The WATCHED thread awaiting HITL input is active.
-    calls = _patch_probe_by_status(
-        monkeypatch, {"busy": [], "interrupted": [{"id": _WATCHED}]}
-    )
-    assert (
-        busy._probe_active_state("http://127.0.0.1:6174", watched_thread_id=_WATCHED)
-        == "active"
-    )
-    # the interrupted probe scoped to the watched thread via the ids filter
-    interrupted = [c for c in calls if c["status"] == "interrupted"]
-    assert interrupted
-    assert interrupted[0]["ids"] == [_WATCHED]
-
-
-def test_probe_active_state_unwatched_interrupted_is_idle(monkeypatch):
-    # An interrupted thread the user is NOT watching (or with no watched thread)
-    # must not count: interrupted turns are saved/resumable and accumulate.
-    _patch_probe_by_status(monkeypatch, {"busy": [], "interrupted": [{"id": "other"}]})
-    assert busy._probe_active_state("http://127.0.0.1:6174") == "idle"
-
-
-def test_probe_active_state_idle(monkeypatch):
-    _patch_probe(monkeypatch, reachable=True, result=[])
-    assert (
-        busy._probe_active_state("http://127.0.0.1:6174", watched_thread_id=_WATCHED)
-        == "idle"
-    )
 
 
 def test_probe_active_state_unreachable_is_idle(monkeypatch):
@@ -168,18 +151,6 @@ def test_probe_active_state_error_is_unknown(monkeypatch):
     # Backend up but the probe threw -> we cannot tell -> "unknown".
     _patch_probe(monkeypatch, reachable=True, exc=RuntimeError("boom"))
     assert busy._probe_active_state("http://127.0.0.1:6174") == "unknown"
-
-
-def test_probe_active_state_bg_running_is_active(monkeypatch):
-    # No busy/interrupted threads, but a background job is still running -> active
-    # (a restart would tree-kill it, and it is not resumable).
-    _patch_probe(monkeypatch, reachable=True, result=[])
-    monkeypatch.setattr(
-        busy,
-        "_running_bg_processes",
-        lambda url, **k: [{"process_id": "p1", "name": "train"}],
-    )
-    assert busy._probe_active_state("http://127.0.0.1:6174") == "active"
 
 
 def test_probe_active_state_bg_probe_error_is_unknown(monkeypatch):
@@ -221,13 +192,19 @@ def test_active_runs_false_when_interrupted_not_watched(monkeypatch):
 
 def test_active_runs_true_when_watched_interrupted(monkeypatch):
     # A stop prompts on the WATCHED interrupt too: global busy + watched interrupt.
-    _patch_probe_by_status(monkeypatch, {"busy": [], "interrupted": [{"id": _WATCHED}]})
+    calls = _patch_probe_by_status(
+        monkeypatch, {"busy": [], "interrupted": [{"id": _WATCHED}]}
+    )
     assert (
         busy.backend_has_active_runs(
             "http://127.0.0.1:6174", watched_thread_id=_WATCHED
         )
         is True
     )
+    # the interrupted probe scoped to the watched thread via the ids filter
+    interrupted = [c for c in calls if c["status"] == "interrupted"]
+    assert interrupted
+    assert interrupted[0]["ids"] == [_WATCHED]
 
 
 def test_wait_for_backend_idle_returns_immediately_when_idle():

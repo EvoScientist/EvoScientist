@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from rich.panel import Panel
@@ -34,6 +34,7 @@ from ..channels.interaction import (
     ApprovalPolicy,
     InteractionIO,
     PendingReplyRegistry,
+    agent_message_text,
     is_slash_command,
     is_stop_command,
     resolve_approval,
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
     from ..gateway import GraphGateway
     from ..paths import SessionDirs
     from ..runtime import AsyncRuntime
+    from ..stream.display import ReceivedFiles
 
 _channel_logger = logging.getLogger(__name__)
 
@@ -71,6 +73,13 @@ class ChannelMessage:
     bus_ref: Any = None  # MessageBus (for publishing outbound)
     chat_id: str = ""
     message_id: str | None = None
+    media: list[str] = field(default_factory=list)
+    is_group: bool = False
+
+    @property
+    def agent_text(self) -> str:
+        """The text a turn sends to the agent; ``content`` is what is shown."""
+        return agent_message_text(self.content, self.sender, is_group=self.is_group)
 
 
 # Thread-safe queue: bus → main
@@ -539,16 +548,26 @@ class _BridgeIO(InteractionIO):
         msg: ChannelMessage,
         capabilities: ChannelCapabilities,
         session_key: str,
+        *,
+        received_files: ReceivedFiles | None = None,
+        stop: threading.Event | None = None,
     ) -> None:
         self._bus = bus
         self._msg = msg
         self.capabilities = capabilities
         self.base_metadata = msg.metadata
         self._session_key = session_key
+        self._received_files = received_files
+        self._stop = stop
+
+    def _stopped(self) -> bool:
+        return self._stop is not None and self._stop.is_set()
 
     async def send(self, content: str, *, metadata: dict | None = None) -> bool:
         from ..channels.bus.events import OutboundMessage
 
+        if self._stopped():
+            return False
         try:
             await asyncio.wait_for(
                 self._bus.publish_outbound(
@@ -569,7 +588,22 @@ class _BridgeIO(InteractionIO):
             return False
 
     async def wait_reply(self, *, timeout: float) -> str | None:
-        return await _reply_registry.wait(self._session_key, timeout)
+        from ..channels.bus.events import InboundMessage
+        from ..stream.display import record_received_media
+
+        # Checked and registered in one bus-loop step, so a stop set before
+        # stop_channel_interaction's resolve can never leave a waiter behind.
+        if self._stopped():
+            return "/stop"
+        reply = await _reply_registry.wait_event(self._session_key, timeout)
+        # A reply that beat the stop to the waiter answers nothing.
+        if self._stopped():
+            return "/stop"
+        if reply is None:
+            return None
+        if isinstance(reply.context, InboundMessage):
+            record_received_media(self._received_files, reply.context.media)
+        return reply.content
 
 
 def _ask_user_result_timeout(question_count: int) -> float:
@@ -785,13 +819,16 @@ def _run_engine_on_bus(coro, *, result_timeout: float, on_error):
 def channel_ask_user_prompt(
     ask_user_data: dict,
     msg: ChannelMessage | None = None,
+    *,
+    received_files: ReceivedFiles | None = None,
+    stop: threading.Event | None = None,
 ) -> dict:
     """Collect answers to ask_user questions from a channel user.
 
     Thin bridge: runs :func:`channels.interaction.resolve_ask_user` on the
-    bus loop over a :class:`_BridgeIO` and blocks for the result.  Signature
-    and return shape are unchanged (callers in ``interactive.py`` /
-    ``commands.py`` / ``tui_interactive.py`` are untouched).
+    bus loop over a :class:`_BridgeIO` and blocks for the result. Files
+    attached to its replies extend the turn's received files before resuming;
+    once *stop* is set, nothing more is asked and the wait ends as a ``/stop``.
 
     Returns ``{"answers": [...], "status": "answered"}`` or
     ``{"status": "cancelled"}``.
@@ -804,7 +841,12 @@ def channel_ask_user_prompt(
 
     # ask_user never uses buttons; a plain capability set suffices.
     io = _BridgeIO(
-        msg.bus_ref, msg, ChannelCapabilities(), _channel_message_session_key(msg)
+        msg.bus_ref,
+        msg,
+        ChannelCapabilities(),
+        _channel_message_session_key(msg),
+        received_files=received_files,
+        stop=stop,
     )
     return _run_engine_on_bus(
         resolve_ask_user(questions, io, timeout=ASK_USER_TIMEOUT),
@@ -818,11 +860,26 @@ def channel_session_granted(msg: ChannelMessage) -> bool:
     return _approval_policy.is_session_granted(_channel_message_session_key(msg))
 
 
+def stop_channel_interaction(msg: ChannelMessage, stop: threading.Event) -> None:
+    """End the approval or question asked with *stop*, as a chat ``/stop`` does."""
+    stop.set()
+    loop = _bus_loop
+    if loop is None:
+        return
+    try:
+        loop.call_soon_threadsafe(
+            _reply_registry.try_resolve, _channel_message_session_key(msg), "/stop"
+        )
+    except RuntimeError:
+        pass
+
+
 def channel_hitl_prompt(
     action_requests: list,
     msg: ChannelMessage,
     *,
     human_budget_exhausted: bool = False,
+    stop: threading.Event | None = None,
 ) -> ApprovalOutcome:
     """Resolve a HITL approval prompt with a channel user.
 
@@ -861,7 +918,7 @@ def channel_hitl_prompt(
     capabilities = (
         channel_obj.capabilities if channel_obj is not None else ChannelCapabilities()
     )
-    io = _BridgeIO(msg.bus_ref, msg, capabilities, session_key)
+    io = _BridgeIO(msg.bus_ref, msg, capabilities, session_key, stop=stop)
 
     async def _hitl_flow() -> ApprovalOutcome:
         outcome = await resolve_approval(
@@ -1094,7 +1151,7 @@ async def _bus_inbound_consumer(bus, manager) -> None:
             # pending, still deliver /stop into it so the blocking engine
             # unwinds immediately (it treats /stop as a clean cancel).
             if is_stop_command(msg.content):
-                if _reply_registry.try_resolve(session_key, msg.content):
+                if _reply_registry.try_resolve(session_key, msg.content, context=msg):
                     _channel_logger.info(
                         f"[bus] stop request released interaction wait for "
                         f"{msg.channel}:{msg.chat_id}"
@@ -1107,7 +1164,9 @@ async def _bus_inbound_consumer(bus, manager) -> None:
             # Reply interception sits ahead of normal enqueue — if a prompt
             # is waiting on this chat, the next message is its reply and
             # must NOT be enqueued as a fresh agent turn.
-            if _reply_registry.try_resolve(session_key, msg.content):
+            if msg.content and _reply_registry.try_resolve(
+                session_key, msg.content, context=msg
+            ):
                 _channel_logger.info(
                     f"[bus] interaction reply from {msg.channel}:{msg.sender_id}: "
                     f"{msg.content[:60]}"
@@ -1165,6 +1224,9 @@ async def _handle_bus_message(bus, manager, msg) -> None:
                 )
         return
 
+    content = msg.agent_content
+    if not content and not msg.media:
+        return
     channel = manager.get_channel(msg.channel)
     typing_active = False
     if channel:
@@ -1174,7 +1236,8 @@ async def _handle_bus_message(bus, manager, msg) -> None:
     # Enqueue for main CLI thread to process with its own event loop
     cm = ChannelMessage(
         msg_id=str(uuid.uuid4()),
-        content=msg.content,
+        content=content,
+        media=list(msg.media),
         sender=msg.sender_id,
         channel_type=msg.channel,
         metadata=msg.metadata,
@@ -1182,6 +1245,7 @@ async def _handle_bus_message(bus, manager, msg) -> None:
         bus_ref=bus,
         chat_id=msg.chat_id,
         message_id=msg.message_id,
+        is_group=msg.is_group,
     )
     response_waiter = _enqueue_channel_message(cm)
 

@@ -25,6 +25,11 @@ _INLINE_PREFIX = "\x00INLINE"
 # A formatting rule: (regex_pattern, replacement)
 InlineRule = tuple[str, str]
 
+# [text](url): the url may hold one level of balanced parentheses, e.g. Wikipedia
+# and MSDN links; anything else ends at the first ")". Group 1 is the text, group 2
+# the url.
+MARKDOWN_LINK = r"\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+|[^)]+)\)"
+
 
 def convert_markdown(
     text: str,
@@ -134,7 +139,7 @@ _HTML_INLINE_RULES: list[InlineRule] = [
     # Blockquote markers (already escaped to &gt;)
     (r"^&gt;\s?", ""),
     # Links [text](url) → <a>
-    (r"\[([^\]]+)\]\(([^)]+)\)", r'<a href="\2">\1</a>'),
+    (MARKDOWN_LINK, r'<a href="\2">\1</a>'),
     # Bold **text** → <b>
     (r"\*\*(.+?)\*\*", r"<b>\1</b>"),
     # Italic _text_ → <i>
@@ -161,7 +166,7 @@ def _slack_inline_code(code: str) -> str:
 
 _SLACK_INLINE_RULES: list[InlineRule] = [
     (r"^#{1,6}\s+(.+)$", r"*\1*"),
-    (r"\[([^\]]+)\]\(([^)]+)\)", r"<\2|\1>"),
+    (MARKDOWN_LINK, r"<\2|\1>"),
     (r"\*\*(.+?)\*\*", r"*\1*"),
     (r"~~(.+?)~~", r"~\1~"),
     (r"^[\-\*]\s+", "• "),

@@ -9,9 +9,18 @@ import asyncio
 
 import pytest
 
+from EvoScientist.channels.base import RawIncoming
 from EvoScientist.channels.bus.events import InboundMessage
 from EvoScientist.channels.bus.message_bus import MessageBus
+from EvoScientist.channels.capabilities import ChannelCapabilities
 from EvoScientist.channels.channel_manager import ChannelManager
+from tests.fakes.common import (
+    FakeGraphGateway,
+    StubChannel,
+    interrupt_event,
+    no_config_rule,
+    stub_consumer,
+)
 from tests.fakes.common import QueueFakeChannel as FakeChannel
 
 
@@ -29,7 +38,6 @@ def clean_channel_state():
     """Reset shared channel bridge state before and after each test."""
     from EvoScientist.cli import channel as channel_mod
     from EvoScientist.cli.channel import _message_queue
-    from EvoScientist.stream import display as display_mod
 
     def _reset() -> None:
         _drain_queue(_message_queue)
@@ -41,74 +49,173 @@ def clean_channel_state():
             channel_mod._cancelled_channel_messages.clear()
         channel_mod._reply_registry.clear()
         channel_mod._approval_policy.clear_sessions()
-        with display_mod._stream_cancel_lock:
-            display_mod._stream_cancel_event.clear()
-            display_mod._stream_cancel_events.clear()
-            display_mod._stream_cancel_events[
-                display_mod._DEFAULT_STREAM_CANCEL_SCOPE
-            ] = display_mod._stream_cancel_event
 
     _reset()
     yield
     _reset()
 
 
-class TestBusInboundConsumer:
-    """Test the _bus_inbound_consumer queue bridge."""
+class GroupChannel(StubChannel):
+    capabilities = ChannelCapabilities(groups=True, mentions=True)
+    _mention_pattern = r"@bot"
 
-    async def test_processes_inbound_and_publishes_outbound(self, tmp_path):
-        """InboundMessage -> queue -> response -> OutboundMessage flow."""
-        from EvoScientist.cli.channel import (
-            _bus_inbound_consumer,
-            _message_queue,
-            _set_channel_response,
-        )
-
-        _drain_queue(_message_queue)
-
-        bus = MessageBus()
-        manager = ChannelManager(bus, media_dir=tmp_path)
-        ch = FakeChannel()
-        manager.register(ch)
-
-        consumer = asyncio.create_task(_bus_inbound_consumer(bus, manager))
-
-        await bus.publish_inbound(
-            InboundMessage(
-                channel="fake",
-                sender_id="user1",
-                chat_id="chat1",
-                content="hello agent",
+    async def incoming(self, text, chat="c1"):
+        mentioned = text.startswith("@bot")
+        return await self._build_inbound_async(
+            RawIncoming(
+                sender_id="u1" if mentioned else "u2",
+                chat_id=chat,
+                text=text,
+                is_group=True,
+                was_mentioned=mentioned,
             )
         )
 
-        # Wait for consumer to enqueue the message
-        for _ in range(20):
-            if not _message_queue.empty():
-                break
-            await asyncio.sleep(0.05)
 
-        msg = _message_queue.get_nowait()
-        assert msg.content == "hello agent"
-        assert msg.sender == "user1"
-        assert msg.channel_type == "fake"
+@pytest.mark.parametrize("reply", ["1", "/stop"])
+async def test_group_history_survives_prompt_reply(workspace, monkeypatch, reply):
+    from EvoScientist.channels.interaction import APPROVED_FEEDBACK
 
-        # Simulate main-thread response
-        _set_channel_response(msg.msg_id, "Reply to: hello agent")
+    no_config_rule(monkeypatch)
 
-        outbound = await asyncio.wait_for(
-            bus.consume_outbound(),
-            timeout=2.0,
-        )
-        assert outbound.channel == "fake"
-        assert outbound.chat_id == "chat1"
-        assert "Reply to: hello agent" in outbound.content
+    async def stream(request):
+        if len(gateway.requests) == 1:
+            yield interrupt_event(1)
+        else:
+            yield {"type": "done", "content": "ok"}
 
-        consumer.cancel()
-        try:
-            await consumer
-        except asyncio.CancelledError:
-            pass
+    gateway = FakeGraphGateway(stream=stream)
+    consumer = stub_consumer(workspace, gateway)
+    ch = GroupChannel()
+    ch.set_bus(consumer.bus)
+    ch.initial_debounce = 0
+
+    async def receive():
+        return (
+            await asyncio.wait_for(consumer.bus.consume_outbound(), timeout=5)
+        ).content
+
+    task = asyncio.create_task(consumer.run())
+    try:
+        assert await ch.incoming("@bot") is None
+        await ch.queue_message(await ch.incoming("@bot run"))
+        assert "Approval Required" in await receive()
+        assert await ch.incoming("lunch?") is None
+        mention = await ch.incoming("@bot")
+        duplicate = await ch.incoming("@bot")
+        assert mention is not None
+        assert duplicate is not None
+        assert mention.content == ""
+
+        # A bare mention waits for its own turn. Only the typed reply
+        # should reach the approval prompt that currently holds the chat.
+        await consumer.bus.publish_inbound(mention)
+        await ch.queue_message(await ch.incoming(f"@bot {reply}"))
+        if reply == "1":
+            assert await receive() == APPROVED_FEEDBACK
+            assert await receive() == "ok"
+            assert gateway.requests[1].message.resume["i1"]["decisions"] == [
+                {"type": "approve"}
+            ]
+        assert await receive() == "ok"
+        prompt = gateway.requests[-1].message
+        assert prompt.startswith("[from: u1] [Chat messages since your last reply")
+        assert "[from: u2] lunch?" in prompt
+
+        # The first mention has already claimed the duplicate's history.
+        turns = len(gateway.requests)
+        await consumer.bus.publish_inbound(duplicate)
+        await ch.queue_message(await ch.incoming("@bot next"))
+        assert await receive() == "ok"
+        assert [r.message for r in gateway.requests[turns:]] == ["[from: u1] next"]
+    finally:
+        await consumer.stop()
+        await task
+
+
+async def test_group_history_debounce_includes_chatter_between_mentions():
+    bus = MessageBus()
+    ch = GroupChannel()
+    ch.set_bus(bus)
+    assert await ch.incoming("before") is None
+    await ch.queue_message(await ch.incoming("@bot a"))
+    assert await ch.incoming("between") is None
+    await ch.queue_message(await ch.incoming("@bot b"))
+    await ch.stop()
+
+    assert bus.inbound_size == 1
+    prompt = (await bus.consume_inbound()).agent_content
+    assert "[from: u2] before" in prompt
+    assert "[from: u2] between" in prompt
+    assert prompt.endswith("\na\nb")
+
+
+async def test_group_history_bare_mention_does_not_absorb_another_chat():
+    bus = MessageBus()
+    ch = GroupChannel()
+    ch.set_bus(bus)
+    await ch.incoming("first group")
+    await ch.queue_message(await ch.incoming("@bot"))
+    await ch.queue_message(await ch.incoming("@bot separate", chat="c2"))
+    # Roll the live buffer over before the queued mention reaches the agent.
+    for i in range(50):
+        await ch.incoming(f"later {i}")
+    await ch.stop()
+
+    assert bus.inbound_size == 2
+    first, second = await bus.consume_inbound(), await bus.consume_inbound()
+    assert first.chat_id == "c1"
+    assert first.content == ""
+    assert "[from: u2] first group" in first.agent_content
+    assert (second.chat_id, second.agent_content) == ("c2", "separate")
+
+
+async def test_group_history_only_reaches_the_next_prompt(tmp_path):
+    from EvoScientist.cli import channel
+
+    bus = MessageBus()
+    manager = ChannelManager(bus, media_dir=tmp_path)
+    ch = GroupChannel()
+    manager.register(ch)
+    ch.initial_debounce = 0
+    task = asyncio.create_task(channel._bus_inbound_consumer(bus, manager))
+
+    async def dispatch(message):
+        await ch.queue_message(message)
+        queued = await asyncio.to_thread(channel._message_queue.get, True, 2)
+        channel._set_channel_response(queued.msg_id, "ok")
+        await asyncio.wait_for(bus.consume_outbound(), timeout=2)
+        return queued.content
+
+    try:
+        assert await ch.incoming("other group", chat="c2") is None
+        assert await ch.incoming("before") is None
+        assert await dispatch(await ch.incoming("@bot /new")) == "/new"
+        pending = channel._reply_registry.register("stub:c1")
+        prompt = await ch.incoming("@bot")
+        duplicate = await ch.incoming("@bot")
+        assert prompt is not None
+        assert duplicate is not None
+        assert await ch.incoming("after") is None
+        first = await dispatch(prompt)
+        assert not pending.done()
+        await ch.queue_message(await ch.incoming("@bot 1"))
+        assert (await asyncio.wait_for(pending, timeout=2)).content == "1"
+        assert "[from: u2] before" in first
+        assert "after" not in first
+        assert "other group" not in first
+        await bus.publish_inbound(duplicate)
+        second = await dispatch(await ch.incoming("@bot continue"))
+        assert "[from: u2] after" in second
+        assert "before" not in second
+        assert await dispatch(await ch.incoming("@bot done")) == "done"
+    finally:
+        task.cancel()
+        await task
+
+
+class TestBusInboundConsumer:
+    """Test the _bus_inbound_consumer queue bridge."""
 
     async def test_already_sent_sentinel_suppresses_reply(self, tmp_path):
         """A command whose output already reached the channel must not get a
@@ -149,7 +256,7 @@ class TestBusInboundConsumer:
         # Nothing must be published for this message.
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(bus.consume_outbound(), timeout=0.5)
-        assert manager._message_counts["fake"]["sent"] == 1
+        assert manager.get_stats()["message_counts"]["fake"]["sent"] == 1
 
         consumer.cancel()
         try:
@@ -358,6 +465,7 @@ class TestBusInboundConsumer:
                     sender_id="user1",
                     chat_id="chat1",
                     content="cancel me",
+                    is_group=True,
                 ),
             )
         )
@@ -368,6 +476,7 @@ class TestBusInboundConsumer:
             await asyncio.sleep(0.05)
 
         queued = _message_queue.get_nowait()
+        assert queued.is_group
         with channel_mod._response_lock:
             assert queued.msg_id in channel_mod._pending_responses
 
@@ -432,7 +541,7 @@ class TestBusInboundConsumer:
 
         # Simulate a HITL/ask_user prompt waiting for this chat's reply.
         reply_fut = asyncio.ensure_future(
-            channel_mod._reply_registry.wait("fake:chat1", timeout=5.0)
+            channel_mod._reply_registry.wait_event("fake:chat1", timeout=5.0)
         )
         await asyncio.sleep(0.01)  # let the wait register
 
@@ -450,7 +559,7 @@ class TestBusInboundConsumer:
 
         # The pending wait receives "/stop" (engine will treat it as cancel).
         released = await asyncio.wait_for(reply_fut, timeout=2.0)
-        assert released == "/stop"
+        assert released.content == "/stop"
 
         outbound = await asyncio.wait_for(bus.consume_outbound(), timeout=2.0)
         assert outbound.content == "Stopped."
@@ -582,53 +691,9 @@ class TestBusInboundConsumer:
         assert _pop_channel_response(msg.msg_id) == "final answer"
         _complete_channel_request(msg.msg_id)
 
-    async def test_message_counting(self, tmp_path):
-        """Messages are counted via record_message."""
-        from EvoScientist.cli.channel import (
-            _bus_inbound_consumer,
-            _message_queue,
-            _set_channel_response,
-        )
-
-        _drain_queue(_message_queue)
-
-        bus = MessageBus()
-        manager = ChannelManager(bus, media_dir=tmp_path)
-        ch = FakeChannel()
-        manager.register(ch)
-
-        consumer = asyncio.create_task(_bus_inbound_consumer(bus, manager))
-
-        await bus.publish_inbound(
-            InboundMessage(
-                channel="fake",
-                sender_id="u1",
-                chat_id="c1",
-                content="test",
-            )
-        )
-
-        for _ in range(20):
-            if not _message_queue.empty():
-                break
-            await asyncio.sleep(0.05)
-
-        msg = _message_queue.get_nowait()
-        _set_channel_response(msg.msg_id, "ok")
-
-        await asyncio.wait_for(bus.consume_outbound(), timeout=2.0)
-
-        assert manager._message_counts["fake"]["received"] == 1
-        assert manager._message_counts["fake"]["sent"] == 1
-
-        consumer.cancel()
-        try:
-            await consumer
-        except asyncio.CancelledError:
-            pass
-
     async def test_channel_message_carries_metadata(self, tmp_path):
-        """ChannelMessage carries metadata, chat_id, and message_id."""
+        """InboundMessage -> queue -> response -> OutboundMessage round trip
+        keeps sender, chat, metadata and message id, and counts both ends."""
         from EvoScientist.cli.channel import (
             _bus_inbound_consumer,
             _message_queue,
@@ -662,18 +727,27 @@ class TestBusInboundConsumer:
 
         msg = _message_queue.get_nowait()
         assert msg.content == "with metadata"
+        assert msg.sender == "user1"
+        assert msg.channel_type == "fake"
         assert msg.metadata == {"key": "value"}
         assert msg.chat_id == "chat1"
         assert msg.message_id == "msg-123"
         assert msg.channel_ref is ch
 
-        _set_channel_response(msg.msg_id, "done")
+        _set_channel_response(msg.msg_id, "Reply: done")
 
         outbound = await asyncio.wait_for(
             bus.consume_outbound(),
             timeout=2.0,
         )
         assert outbound.reply_to == "msg-123"
+        assert outbound.channel == "fake"
+        assert outbound.chat_id == "chat1"
+        assert "Reply: done" in outbound.content
+        assert manager.get_stats()["message_counts"]["fake"] == {
+            "received": 1,
+            "sent": 1,
+        }
 
         consumer.cancel()
         try:

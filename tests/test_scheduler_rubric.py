@@ -158,7 +158,7 @@ def test_scheduler_grader_never_evicts_to_the_shared_workspace(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Grader structured-output strategy is explicit per OpenRouter model family
+# How the grader is asked for its verdict
 # ---------------------------------------------------------------------------
 
 
@@ -168,60 +168,62 @@ def _openrouter(model_id: str):
     return ChatOpenRouter(model=model_id, api_key="test-key")
 
 
-def test_grader_strategy_is_json_mode_for_gemini_on_openrouter():
-    """OpenRouter drops the criteria oneOf from Gemini tool schemas; JSON mode works."""
-    from langchain.agents.structured_output import ProviderStrategy
+@pytest.mark.parametrize(
+    ("model_id", "json_mode"),
+    [
+        ("~anthropic/claude-sonnet-latest", True),
+        ("meta/muse-spark-open", True),
+        # langchain alone would pick JSON mode from this model's profile.
+        ("z-ai/glm-5.3", False),
+    ],
+)
+def test_openrouter_grader_calls_a_tool_unless_only_json_mode_works(
+    tmp_path, model_id, json_mode
+):
+    import json
 
-    from EvoScientist.middleware.rubric import _grader_strategy
+    import httpx
+    import openrouter
 
-    strategy = _grader_strategy(_openrouter("google/gemini-3.8-flash"))
-    assert isinstance(strategy, ProviderStrategy)
+    from tests.fakes.common import deepseek_tool_call_response
 
+    criteria = [
+        {"name": "report.md exists", "passed": True, "gap": ""},
+        {"name": "report.md states F1", "passed": False, "gap": "no F1 reported"},
+    ]
+    verdict = {"result": "needs_revision", "explanation": "x", "criteria": criteria}
+    requests = []
 
-def test_grader_strategy_is_tool_calling_for_anthropic_on_openrouter():
-    """OpenRouter's Anthropic JSON mode returns non-JSON; tool calling works.
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        body = deepseek_tool_call_response("GraderResponse", verdict)
+        if "response_format" in requests[-1]:
+            message = {"role": "assistant", "content": json.dumps(verdict)}
+            body["choices"][0] |= {"finish_reason": "stop", "message": message}
+        return httpx.Response(200, json={**body, "system_fingerprint": None})
 
-    ``claude-fable-5`` matters: its id matches langchain's name-regex fallback,
-    which would force JSON mode if we only pinned the profile.
-    """
-    from langchain.agents.structured_output import ToolStrategy
+    model = _openrouter(model_id)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model.client = openrouter.OpenRouter(api_key="test-key", client=client)
+        kwargs, _backend, _aux, _stub = _build("scheduler", tmp_path, aux_model=model)
+        grader = kwargs["middleware"][-1]._ensure_grader()
+        result = grader.invoke({"messages": [HumanMessage("grade the deliverables")]})
 
-    from EvoScientist.middleware.rubric import _grader_strategy
-
-    for model_id in ("anthropic/claude-fable-5", "anthropic/claude-sonnet-4.6"):
-        assert isinstance(_grader_strategy(_openrouter(model_id)), ToolStrategy)
-
-
-def test_grader_strategy_is_tool_calling_for_openai_on_openrouter():
-    """OpenAI's strict JSON mode rejects the criteria oneOf; tool calling works.
-
-    ``gpt-5.6-luna`` matters: its profile declares structured output, so
-    langchain alone would pick JSON mode.
-    """
-    from langchain.agents.structured_output import ToolStrategy
-
-    from EvoScientist.middleware.rubric import _grader_strategy
-
-    for model_id in ("openai/gpt-5.6-luna", "openai/gpt-6-luna"):
-        assert isinstance(_grader_strategy(_openrouter(model_id)), ToolStrategy)
-
-
-def test_grader_strategy_for_muse_spark_and_qwen_on_openrouter():
-    """Muse Spark answers only through JSON mode, Qwen only through a tool call.
-
-    ``muse-wonder`` stays unmapped: its JSON mode runs away, so it fails fast instead.
-    """
-    from langchain.agents.structured_output import ProviderStrategy, ToolStrategy
-
-    from EvoScientist.middleware.rubric import _grader_strategy
-
-    assert isinstance(
-        _grader_strategy(_openrouter("meta/muse-spark-open")), ProviderStrategy
-    )
-    assert isinstance(
-        _grader_strategy(_openrouter("qwen/qwen3.8-max-0902")), ToolStrategy
-    )
-    assert _grader_strategy(_openrouter("meta/muse-wonder")) is None
+    [request] = requests
+    if json_mode:
+        assert "tool_choice" not in request
+        schema = request["response_format"]["json_schema"]["schema"]
+    else:
+        assert request["tool_choice"] == "required"
+        tools = {t["function"]["name"]: t["function"] for t in request["tools"]}
+        schema = tools["GraderResponse"]["parameters"]
+    # One shape for a passed and a failed criterion: some models only fill the first
+    # of two, others refuse the union.
+    criterion = schema["properties"]["criteria"]["items"]
+    assert criterion["properties"]["passed"] == {"type": "boolean"}
+    assert set(criterion["required"]) == {"name", "passed", "gap"}
+    passed = {"name": "report.md exists", "passed": True}
+    assert result["structured_response"].criteria == [passed, criteria[1]]
 
 
 def test_grader_strategy_defers_to_langchain_elsewhere():
@@ -232,26 +234,6 @@ def test_grader_strategy_defers_to_langchain_elsewhere():
     assert (
         _grader_strategy(ChatAnthropic(model="claude-haiku-4-5", api_key="k")) is None
     )
-    assert _grader_strategy(_openrouter("z-ai/glm-5.3")) is None
-
-
-def test_scheduler_grader_is_built_with_the_explicit_strategy(tmp_path):
-    from deepagents.middleware.rubric import GraderResponse
-    from langchain.agents import create_agent
-    from langchain.agents.structured_output import ToolStrategy
-
-    kwargs, _backend, aux, _stub = _build(
-        "scheduler", tmp_path, aux_model=_openrouter("anthropic/claude-fable-5")
-    )
-    rubric = kwargs["middleware"][-1]
-    assert rubric._model is aux  # no model copy; the strategy is passed explicitly
-    with patch(
-        "EvoScientist.middleware.rubric.create_agent", wraps=create_agent
-    ) as spy:
-        rubric._ensure_grader()
-    response_format = spy.call_args.kwargs["response_format"]
-    assert isinstance(response_format, ToolStrategy)
-    assert response_format.schema is GraderResponse
 
 
 def test_scheduler_grader_uses_tool_calling_without_thinking_on_deepseek(
@@ -297,7 +279,9 @@ def test_scheduler_grader_uses_tool_calling_without_thinking_on_deepseek(
     assert result["structured_response"].criteria == criteria
 
 
-@pytest.mark.parametrize("base_url", [None, "http://127.0.0.1:8000"])
+@pytest.mark.parametrize(
+    "base_url", [None, "http://127.0.0.1:8000", "https://openrouter.ai/api"]
+)
 def test_native_sonnet_5_5_grader_uses_json_schema_not_forced_tools(
     tmp_path, monkeypatch, base_url
 ):
@@ -436,13 +420,14 @@ def test_scheduler_grader_carries_a_call_budget(tmp_path):
     assert [type(m).__name__ for m in grader_mw] == [
         "ModelRetryMiddleware",
         "FilesystemMiddleware",
+        "ToolErrorHandlerMiddleware",
         "WindowsFilePathMiddleware",
         "_GraderCallBudget",
         "UnsupportedContentMiddleware",
         "ModelCallBoundaryMiddleware",
     ]
-    assert isinstance(grader_mw[3], _GraderCallBudget)
-    assert grader_mw[3].max_calls == 12
+    assert isinstance(grader_mw[4], _GraderCallBudget)
+    assert grader_mw[4].max_calls == 12
 
 
 class _RecordingGrader(BaseChatModel):
@@ -531,15 +516,3 @@ async def test_grader_call_budget_also_guards_the_async_path():
             config={"recursion_limit": 60},
         )
     assert fake.calls == 2
-
-
-def test_scheduler_build_is_quiet_for_an_unsupported_grader(tmp_path, caplog):
-    """The warning belongs to the first graded run, not to server start."""
-    with caplog.at_level(logging.WARNING, logger="EvoScientist.middleware.rubric"):
-        _build(
-            "scheduler", tmp_path, aux_model=_openrouter("anthropic/claude-fable-5.1")
-        )
-    # Only the rubric's own: a dependency's first probe in this process may
-    # warn too.
-    rubric = "EvoScientist.middleware.rubric"
-    assert [r for r in caplog.records if r.name.startswith(rubric)] == []

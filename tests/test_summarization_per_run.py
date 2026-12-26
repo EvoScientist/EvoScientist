@@ -11,7 +11,7 @@ patterns from ``tests/test_context_editing_middleware.py`` and
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -305,17 +305,98 @@ async def test_window_cache_once_per_window_for_unhashable_models():
     assert mw._get_profile_limits() == CONSTRUCTION_WINDOW
 
 
-async def test_resolution_failure_keeps_construction_limits():
-    mw, construction = _make_mw()
-    with (
-        _patched_config({"model": "broken-model"}),
-        patch("EvoScientist.llm.get_chat_model", side_effect=RuntimeError("no key")),
-    ):
-        await mw.awrap_model_call(
-            _fake_model_request(construction), AsyncMock(return_value=MagicMock())
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "scenario", ["ready", "recovers", "exhausted", "disabled", "config"]
+)
+async def test_long_history_uses_only_the_requested_model(tmp_path, is_async, scenario):
+    from deepagents.backends import FilesystemBackend
+    from langchain.agents.middleware.types import ModelRequest
+    from langchain_core.language_models import FakeListChatModel
+
+    from EvoScientist.middleware.configurable_model import (
+        ConfigurableModelMiddleware,
+        ModelResolutionError,
+    )
+    from EvoScientist.middleware.model_retry import ModelRetryMiddleware
+
+    construction = FakeListChatModel(responses=["DEFAULT"])
+    construction.profile = {"max_input_tokens": 20_000}
+    selected = FakeListChatModel(responses=["SELECTED SUMMARY"])
+    selected.profile = {"max_input_tokens": 20_000}
+    now = 0.0
+    waits = []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+        waits.append(seconds)
+
+    async def asleep(seconds):
+        sleep(seconds)
+
+    retry = ModelRetryMiddleware(
+        wait_budget_seconds=0 if scenario == "disabled" else 1.5,
+        unattended=False,
+        clock=lambda: now,
+        sleep=asleep,
+        sync_sleep=sleep,
+        rng=lambda: 0.5,
+    )
+    mw = create_per_run_summarization_middleware(
+        construction, FilesystemBackend(root_dir=tmp_path), model_retry=retry
+    )
+    override = ConfigurableModelMiddleware()
+    history = _e2e_messages()
+    request = ModelRequest(model=construction, messages=history, state={})
+    captured = []
+
+    def terminal(req):
+        captured.append((req.model, req.messages))
+        return MagicMock()
+
+    async def aterminal(req):
+        return terminal(req)
+
+    async def run():
+        if is_async:
+            return await mw.awrap_model_call(
+                request, lambda req: override.awrap_model_call(req, aterminal)
+            )
+        return mw.wrap_model_call(
+            request, lambda req: override.wrap_model_call(req, terminal)
         )
-    assert mw._get_profile_limits() == CONSTRUCTION_WINDOW
-    assert mw._lc_helper._get_profile_limits() == CONSTRUCTION_WINDOW
+
+    transient = ConnectionError("temporary")
+    builds = {
+        "ready": [selected, selected],
+        "recovers": [transient, selected, selected],
+        "exhausted": [transient, transient],
+        "disabled": [transient],
+        "config": [ValueError("missing setting")],
+    }
+    with (
+        _patched_config({"model": "selected", "model_provider": "requesty"}),
+        patch("EvoScientist.llm.get_chat_model", side_effect=builds[scenario]) as build,
+    ):
+        if scenario in {"ready", "recovers"}:
+            await run()
+        else:
+            with pytest.raises(ModelResolutionError, match="requesty:selected"):
+                await run()
+    assert build.call_count == len(builds[scenario])
+
+    files = list((tmp_path / "conversation_history").glob("*.md"))
+    if scenario in {"ready", "recovers"}:
+        [(model, messages)] = captured
+        assert model is selected
+        assert len(messages) < len(history)
+        assert "SELECTED SUMMARY" in messages[0].content
+        assert len(files) == 1
+    else:
+        assert not captured
+        assert not files
+    assert waits == ([1.0] if scenario in {"recovers", "exhausted"} else [])
 
 
 async def test_unknown_router_model_is_not_hidden_behind_construction_limits():
@@ -412,18 +493,41 @@ async def test_async_resolution_leaves_the_event_loop():
     assert mw._get_profile_limits() == 32_768
 
 
-def test_input_budget_reserves_the_run_models_output():
-    """A 128K construction ``max_tokens`` must not zero a 200K run's budget."""
+@pytest.mark.parametrize(
+    ("window", "run_max_tokens", "tokens", "fits"),
+    [
+        # A 128K construction ``max_tokens`` must not cut a 200K run's budget.
+        (200_000, None, 100_000, True),
+        # An output below the budget is reserved whole: 190K - 100K = 90K.
+        (200_000, 100_000, 100_000, False),
+        # An output that fills the run's window reserves a quarter of it:
+        # 128K * 0.95 - 32K = 89.6K tokens of input.
+        (128_000, 128_000, 60_000, True),
+        (128_000, 128_000, 100_000, False),
+    ],
+)
+async def test_the_run_models_budget_decides_what_is_sent_whole(
+    window, run_max_tokens, tokens, fits
+):
+    from langchain_core.exceptions import ContextOverflowError
+
     mw, construction = _make_mw(1_000_000)
     construction.max_tokens = 128_000
-    small = MagicMock(spec=["profile"])
-    small.profile = {"max_input_tokens": 200_000}
+    small = MagicMock(spec=["profile", "max_tokens"])
+    small.profile = {"max_input_tokens": window}
+    small.max_tokens = run_max_tokens
+    messages = [HumanMessage(content="word " * (tokens * 4 // 5))]
+    handler = AsyncMock(return_value=MagicMock())
     with (
         _patched_config({"model": "small-model"}),
         patch("EvoScientist.llm.get_chat_model", return_value=small),
+        suppress(ContextOverflowError),
     ):
-        mw._sync_limits()
-    assert mw._input_budget(_fake_model_request(construction)) == 190_000
+        await mw.awrap_model_call(_fake_model_request(construction, messages), handler)
+    sent_whole = (
+        handler.await_count == 1 and handler.call_args[0][0].messages == messages
+    )
+    assert sent_whole is fits
 
 
 async def test_summary_follows_the_run_model():
@@ -474,7 +578,7 @@ async def test_summary_keeps_upstream_retry_policy():
     construction = failing(responses=["CONSTRUCTION"])
     construction.profile = {"max_input_tokens": CONSTRUCTION_WINDOW}
     mw = create_per_run_summarization_middleware(construction, MagicMock())
-    upstream = mw._lc_helper._summary_model
+    upstream = mw._upstream_summary_model
     run_model = failing(responses=["SUMMARY"])
     run_model.profile = {"max_input_tokens": 20_000}
     _sync_to(mw, run_model)
@@ -487,12 +591,12 @@ async def test_summary_keeps_upstream_retry_policy():
 
 
 def test_racing_shim_install_keeps_upstream_retry_policy():
-    """A second installer that passed the guard must not wrap the first shim."""
+    """A repeated window-shim install leaves the summary shim's retry policy."""
     failing, _ = _failing_model_cls()
     construction = failing(responses=["CONSTRUCTION"])
     construction.profile = {"max_input_tokens": CONSTRUCTION_WINDOW}
     mw = create_per_run_summarization_middleware(construction, MagicMock())
-    upstream = mw._lc_helper._summary_model
+    upstream = mw._upstream_summary_model
     run_model = failing(responses=["SUMMARY"])
     run_model.profile = {"max_input_tokens": 20_000}
     _sync_to(mw, run_model)
@@ -522,6 +626,7 @@ def test_default_middleware_registers_subclass_exactly_once(
         profile={"max_input_tokens": CONSTRUCTION_WINDOW}
     )
     cfg = MagicMock()
+    cfg.code_interpreter_timeout = 60
     cfg.enable_ask_user = False
     cfg.auto_approve = False
     cfg.auxiliary_model = ""
@@ -534,6 +639,7 @@ def test_default_middleware_registers_subclass_exactly_once(
     summ = [m for m in mw if m.name == "SummarizationMiddleware"]
     assert len(summ) == 1, "expected exactly one summarization middleware"
     assert isinstance(summ[0], _PerRunLimitsSummarizationMiddleware)
+    assert summ[0]._model_retry is next(m for m in mw if m.name == "model_retry")
 
     # Without a backend (tests, async sub-agent factories) the stock frozen
     # built-in must be left untouched rather than replaced by a shim-backend
@@ -561,6 +667,7 @@ def test_deepagents_name_merge_replaces_stock_instance(
         profile={"max_input_tokens": CONSTRUCTION_WINDOW}
     )
     cfg = MagicMock()
+    cfg.code_interpreter_timeout = 60
     cfg.enable_ask_user = False
     cfg.auto_approve = False
     cfg.auxiliary_model = ""
@@ -623,6 +730,7 @@ def test_explicit_general_purpose_spec_gets_per_run_summarization(workspace):
 def _factory_cfg_mock() -> MagicMock:
     """Config stub covering both ``_get_default_middleware`` and the factory."""
     cfg = MagicMock()
+    cfg.code_interpreter_timeout = 60
     cfg.recursion_limit = 1_000_000
     cfg.enable_ask_user = False
     cfg.auto_mode = False
@@ -640,6 +748,9 @@ def _assert_per_run_summarization(middleware: list, backend: Any) -> None:
     assert len(summ) == 1, "expected exactly one summarization middleware"
     assert isinstance(summ[0], _PerRunLimitsSummarizationMiddleware)
     assert summ[0]._backend is backend
+    assert summ[0]._model_retry is next(
+        m for m in middleware if m.name == "model_retry"
+    )
 
 
 @patch("deepagents.create_deep_agent")
@@ -829,6 +940,7 @@ async def test_smaller_window_run_triggers_summarization(tmp_path):
     run_model.profile = {"max_input_tokens": 20_000}
 
     messages = _e2e_messages()
+    messages[0].content += " \ud83d"  # half an emoji, which UTF-8 cannot encode
     handler = AsyncMock(return_value=MagicMock())
     with (
         _patched_config({"model": "small-model"}),
@@ -846,38 +958,9 @@ async def test_smaller_window_run_triggers_summarization(tmp_path):
     # ...and the evicted messages were offloaded to the backend.
     history_files = list((tmp_path / "conversation_history").glob("*.md"))
     assert len(history_files) == 1, "offload silently skipped — no history file"
-    assert "question 0" in history_files[0].read_text()
-
-
-async def test_stock_middleware_stays_frozen_under_same_override(tmp_path):
-    """Regression contrast: the stock deepagents middleware does NOT adapt to
-    the per-run window, so the same run overflows instead of summarizing."""
-    from deepagents.backends import FilesystemBackend
-    from deepagents.middleware.summarization import create_summarization_middleware
-    from langchain_core.language_models import FakeListChatModel
-
-    construction = FakeListChatModel(responses=["SUMMARY"])
-    construction.profile = {"max_input_tokens": CONSTRUCTION_WINDOW}
-    mw = create_summarization_middleware(
-        construction, FilesystemBackend(root_dir=tmp_path)
-    )
-
-    run_model = FakeListChatModel(responses=["unused"])
-    run_model.profile = {"max_input_tokens": 20_000}
-
-    messages = _e2e_messages()
-    handler = AsyncMock(return_value=MagicMock())
-    with (
-        _patched_config({"model": "small-model"}),
-        patch("EvoScientist.llm.get_chat_model", return_value=run_model),
-    ):
-        await mw.awrap_model_call(_fake_model_request(construction, messages), handler)
-
-    handler.assert_awaited_once()
-    sent = handler.call_args[0][0].messages
-    # Frozen 200k trigger: the full oversized history is sent untouched.
-    assert len(sent) == len(messages)
-    assert not list((tmp_path / "conversation_history").glob("*.md"))
+    history = history_files[0].read_text(encoding="utf-8")
+    assert "question 0" in history
+    assert "\ufffd" in history
 
 
 # ---------------------------------------------------------------------------
@@ -928,7 +1011,7 @@ def test_summary_overflow_retry_fits_the_run_window():
 
 def test_shim_install_publishes_the_readiness_marker_last():
     """A thread that sees the window shim on ``model`` skips the install, so
-    the summary shims must already be in place by then."""
+    the summary call's window shim must already be in place by then."""
     mw, _ = _make_mw(window=1_000_000)
     helper = mw._lc_helper
     order: list[str] = []
@@ -942,4 +1025,65 @@ def test_shim_install_publishes_the_readiness_marker_last():
     helper.__class__ = _Recording
     _sync_to(mw, _UnhashableModel(100_000))
     assert order[-1] == "model"
-    assert set(order) == {"model", "_summary_model", "_summary_chat_model"}
+    assert set(order) == {"model", "_summary_chat_model"}
+
+
+# ---------------------------------------------------------------------------
+# Streaming
+# ---------------------------------------------------------------------------
+
+
+async def _thread_due_for_a_summary(tmp_path):
+    """An agent on a 20k-window model and a thread whose next turn summarizes."""
+    from deepagents.backends import FilesystemBackend
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    model = GenericFakeChatModel(
+        messages=iter([AIMessage("summary of the turns"), AIMessage("the reply")])
+    )
+    model.profile = {"max_input_tokens": 20_000}
+    mw = create_per_run_summarization_middleware(
+        model, FilesystemBackend(root_dir=tmp_path)
+    )
+    agent = create_agent(model, middleware=[mw], checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "summary-stream"}}
+    await agent.aupdate_state(config, {"messages": _e2e_messages()})
+    return agent, config
+
+
+async def test_the_summary_streams_before_the_reply(tmp_path):
+    """The summary's text reaches the stream while it is written."""
+    from EvoScientist.stream.events import stream_agent_events
+
+    agent, _ = await _thread_due_for_a_summary(tmp_path)
+
+    events = [
+        event
+        async for event in stream_agent_events(agent, "next question", "summary-stream")
+    ]
+
+    kinds = [event["type"] for event in events]
+    summary = [e["content"] for e in events if e["type"] == "summarization"]
+    assert "".join(summary) == "summary of the turns"
+    assert len(summary) > 1  # in pieces, not whole once the reply is over
+    assert kinds.index("summarization") < kinds.index("text")
+
+
+async def test_a_server_run_keeps_the_summary_out_of_its_stream(tmp_path, monkeypatch):
+    """The server's clients would read a streamed summary as reply text."""
+    from EvoScientist import paths
+
+    monkeypatch.setattr(paths, "SERVER_PROCESS", True)
+    agent, config = await _thread_due_for_a_summary(tmp_path)
+
+    streamed = [
+        (chunk.content, metadata.get("lc_source"))
+        async for chunk, metadata in agent.astream(
+            {"messages": [("user", "next question")]}, config, stream_mode="messages"
+        )
+    ]
+
+    assert "".join(text for text, _ in streamed) == "the reply"
+    assert {source for _, source in streamed} == {None}
