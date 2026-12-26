@@ -1066,7 +1066,7 @@ class TestExplicitSeeding:
                 ):
                     with patch.object(
                         es_mod,
-                        "load_mcp_and_build_kwargs",
+                        "_build_agent_kwargs",
                         return_value={"name": "x"},
                     ):
                         with patch(

@@ -193,13 +193,6 @@ class TestWhenTheModelIsOfferedTheTool:
         assert _without_update_goal(request) is request
 
 
-def test_the_tool_selector_never_drops_the_tool():
-    """With many MCP tools the selector trims the list; the goal tool must stay."""
-    from EvoScientist.middleware.tool_selector import DEFAULT_ALWAYS_INCLUDE_TOOLS
-
-    assert "update_goal" in DEFAULT_ALWAYS_INCLUDE_TOOLS
-
-
 def test_the_sync_end_hook_also_leaves_a_blocked_turn_ungraded(tmp_path):
     """Every surface runs the graph async; the sync hooks must not drift."""
     from tests.fakes.rubric import FAIL

@@ -37,9 +37,7 @@ def test_cli_agent_backend_gets_the_overrides(overrides, tmp_path, workspace):
         patch("deepagents.create_deep_agent", return_value=MagicMock()),
         patch.object(es_mod, "_apply_env_from_config"),
         patch.object(es_mod, "_get_default_middleware", return_value=[]),
-        patch.object(
-            es_mod, "load_mcp_and_build_kwargs", side_effect=fake_build_kwargs
-        ),
+        patch.object(es_mod, "_build_agent_kwargs", side_effect=fake_build_kwargs),
     ):
         es_mod.create_cli_agent(
             work_dir=str(tmp_path),

@@ -48,8 +48,11 @@ from .prompts import get_system_prompt
 logging.getLogger("deepagents.middleware.skills").setLevel(logging.ERROR)
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from deepagents.backends.protocol import BackendProtocol
     from langchain.agents.middleware import InterruptOnConfig
+    from langchain_core.tools import BaseTool
     from langgraph.graph.state import CompiledStateGraph
 
     from .middleware.events import MiddlewareEventSink
@@ -85,8 +88,8 @@ _chat_model = None
 # /model switch to lag one step (see issue #179).
 _chat_model_key: tuple[str | None, str | None] | None = None
 
-# Auxiliary model for background/helper LLM calls (memory workers + main-agent
-# tool selector). Cached separately from the main model; falls back to the main
+# Auxiliary model for background/helper LLM calls (memory workers, scheduler,
+# grader). Cached separately from the main model; falls back to the main
 # instance when the auxiliary_* config fields are empty (see
 # _ensure_auxiliary_chat_model).
 _auxiliary_chat_model = None
@@ -672,122 +675,43 @@ def _route_async_specs_through_evo_middleware(
     return sync_subs
 
 
-def _build_base_kwargs(
+def _build_agent_kwargs(
     base_backend,
     base_middleware,
+    mcp_by_agent: dict[str, list],
     *,
     workspace: Workspace,
     work_dir: str | Path | None = None,
     cfg=None,
     chat_model=None,
 ):
-    """Build agent kwargs *without* MCP (fast, no subprocess spawning)."""
-    from .tools import make_skill_manager_tool, tavily_search, think_tool
-    from .utils import load_subagents
-
-    cfg = cfg if cfg is not None else _ensure_config()
-    work_dir = work_dir if work_dir is not None else workspace.root
-    tool_registry = {"think_tool": think_tool}
-    if os.environ.get("TAVILY_API_KEY"):
-        tool_registry["tavily_search"] = tavily_search
-    base_tools = [think_tool, make_skill_manager_tool(workspace, work_dir=work_dir)]
-
-    subs = load_subagents(
-        SUBAGENTS_CONFIG,
-    )
-    _fold_expert_subagents(subs, tool_registry, workspace)
-    _ensure_general_purpose_subagent(subs)
-    _inject_subagent_middleware(
-        subs,
-        workspace=workspace,
-        cfg=cfg,
-        chat_model=chat_model,
-        backend=base_backend,
-    )
-    subs = _maybe_swap_async_subagents(
-        subs,
-        tool_registry=tool_registry,
-        cfg=cfg,
-    )
-    # Route AsyncSubAgent specs (both standard and expert) through
-    # EvoAsyncSubAgentMiddleware so the payload-aware start_async_task tool
-    # replaces upstream's non-parameterisable one.
-    subs = _route_async_specs_through_evo_middleware(
-        subs, base_middleware, workspace=workspace, work_dir=work_dir, cfg=cfg
-    )
-    return {
-        "name": "EvoScientist",
-        "model": chat_model if chat_model is not None else _ensure_chat_model(),
-        "tools": list(base_tools),
-        "backend": base_backend,
-        "subagents": subs,
-        "middleware": base_middleware,
-        "system_prompt": _configured_system_prompt(cfg, work_dir),
-        "skills": list(DEFAULT_SKILL_SOURCES),
-    }
-
-
-def load_mcp_and_build_kwargs(
-    base_backend,
-    base_middleware,
-    *,
-    workspace: Workspace,
-    work_dir: str | Path | None = None,
-    on_mcp_progress=None,
-    cfg=None,
-    chat_model=None,
-    runtime: "AsyncRuntime | None" = None,
-):
-    """Load MCP tools (cached by config) and build agent kwargs.
-
-    Re-connects to MCP servers only when the effective MCP config changes.
-    Falls back to base kwargs if no MCP configured.
+    """Build the ``create_deep_agent`` kwargs of a main agent.
 
     Args:
-        on_mcp_progress: Optional per-server progress callback.  Forwarded
-            to the MCP loader so UIs can render live status.
+        mcp_by_agent: The MCP tools of the main agent (``"main"``) and of each
+            sub-agent, by name.
         cfg: Explicit config to thread through instead of reading the cached
             ``_config``.  Used by the pure ``create_cli_agent`` path.
         chat_model: Explicit chat model to bind instead of
             ``_ensure_chat_model()`` (which would write module globals).
     """
+    from .middleware import McpToolSearchMiddleware
     from .tools import make_skill_manager_tool, tavily_search, think_tool
     from .utils import load_subagents
 
     cfg = cfg if cfg is not None else _ensure_config()
     work_dir = work_dir if work_dir is not None else workspace.root
-    mcp_by_agent = _load_mcp_tools_cached(
-        on_progress=on_mcp_progress,
-        runtime=runtime,
-    )
-    if not mcp_by_agent:
-        return _build_base_kwargs(
-            base_backend,
-            base_middleware,
-            workspace=workspace,
-            work_dir=work_dir,
-            cfg=cfg,
-            chat_model=chat_model,
-        )
-
-    tool_registry = {"think_tool": think_tool}
+    registry = {"think_tool": think_tool}
     if os.environ.get("TAVILY_API_KEY"):
-        tool_registry["tavily_search"] = tavily_search
-    base_tools = [think_tool, make_skill_manager_tool(workspace, work_dir=work_dir)]
-
-    # Fresh tool registry — start from base tools + MCP tools
-    registry = dict(tool_registry)
+        registry["tavily_search"] = tavily_search
     for tools in mcp_by_agent.values():
-        for t in tools:
-            registry[t.name] = t
-
+        registry.update({t.name: t for t in tools})
     mcp_main = mcp_by_agent.pop("main", [])
 
     subs = load_subagents(
         SUBAGENTS_CONFIG,
     )
     _fold_expert_subagents(subs, registry, workspace)
-
     _ensure_general_purpose_subagent(subs)
     _inject_subagent_middleware(
         subs,
@@ -801,6 +725,10 @@ def load_mcp_and_build_kwargs(
     for sa in subs:
         if sa_tools := mcp_by_agent.get(sa["name"], []):
             sa.setdefault("tools", []).extend(sa_tools)
+        # A sub-agent without tools of its own gets the main agent's, and
+        # deepagents passes the main agent's search on to it.
+        if "tools" in sa:
+            sa["middleware"].append(McpToolSearchMiddleware(sa_tools))
 
     # Swap selected sub-agents to AsyncSubAgent (must happen AFTER MCP injection
     # since async sub-agents are remote graphs that load their own tools).
@@ -809,9 +737,9 @@ def load_mcp_and_build_kwargs(
         tool_registry=registry,
         cfg=cfg,
     )
-    # Mirror the base path: route AsyncSubAgent specs through
+    # Route AsyncSubAgent specs (both standard and expert) through
     # EvoAsyncSubAgentMiddleware so the payload-aware start_async_task tool
-    # is the one composed into the main agent.
+    # replaces upstream's non-parameterisable one.
     subs = _route_async_specs_through_evo_middleware(
         subs, base_middleware, workspace=workspace, work_dir=work_dir, cfg=cfg
     )
@@ -819,7 +747,11 @@ def load_mcp_and_build_kwargs(
     return {
         "name": "EvoScientist",
         "model": chat_model if chat_model is not None else _ensure_chat_model(),
-        "tools": base_tools + mcp_main,
+        "tools": [
+            think_tool,
+            make_skill_manager_tool(workspace, work_dir=work_dir),
+            *mcp_main,
+        ],
         "backend": base_backend,
         "subagents": subs,
         "middleware": base_middleware,
@@ -959,6 +891,7 @@ def _get_default_middleware(
     chat_model=None,
     backend=None,
     memory_source_agent: str = "EvoScientist",
+    mcp_tools: "Sequence[BaseTool]" = (),
     events: "MiddlewareEventSink | None" = None,
     unattended: bool = False,
     model_retry_honors_run_key: bool = True,
@@ -992,8 +925,10 @@ def _get_default_middleware(
             untouched.
         memory_source_agent: Attribution name for profile/observation writes.
             Async sub-agent factories pass their deployed agent name here.
+        mcp_tools: The agent's own MCP tools, which it searches when there are
+            many.
         events: Frontend/session-supplied event sink. Middleware report
-            tool-selection events and model-fallback notices to it.
+            model-fallback notices to it.
             Defaults to the current stream run's sink for main agents; async
             sub-agent stacks are always forced to ``NoOpSink`` (they must not
             drive the main-agent widgets).
@@ -1003,6 +938,7 @@ def _get_default_middleware(
         ContextOverflowMapperMiddleware,
         ErrorNormalizationMiddleware,
         FileDiffMiddleware,
+        McpToolSearchMiddleware,
         MessageTimestampMiddleware,
         ModelFallbackMiddleware,
         ModelRefusalDetectionMiddleware,
@@ -1021,7 +957,6 @@ def _get_default_middleware(
         create_proactive_mode_middleware,
         create_runtime_context_middleware,
         create_scheduler_middleware,
-        create_tool_selector_middleware,
         default_memory_scheduler,
     )
 
@@ -1077,23 +1012,6 @@ def _get_default_middleware(
         # First-contact intro: main agent only, and never in unattended runs.
         enable_profile_bootstrap=not for_async_subagent and not bool(cfg.auto_mode),
     )
-    # Main-agent tool selection may use the auxiliary model; async sub-agents
-    # keep the main model (they do real work, not a one-off helper call).
-    # context_editing stays on the main model — its model only sizes the
-    # context-window trigger for the main agent's own history.
-    if for_async_subagent:
-        tool_selector_model = model
-    elif chat_model is None:
-        tool_selector_model = _ensure_auxiliary_chat_model()
-    else:
-        aux_model = cfg.auxiliary_model or cfg.model
-        aux_provider = cfg.auxiliary_provider or cfg.provider
-        if (aux_model, aux_provider) == (cfg.model, cfg.provider):
-            tool_selector_model = model
-        else:
-            from .llm import get_chat_model
-
-            tool_selector_model = get_chat_model(model=aux_model, provider=aux_provider)
     model_retry = _model_retry_middleware(
         cfg, unattended=unattended, honor_run_key=model_retry_honors_run_key
     )
@@ -1121,21 +1039,16 @@ def _get_default_middleware(
         WindowsFilePathMiddleware(),
         # Inside the path rewrite, so it reads the path the tool uses.
         *([FileDiffMiddleware(backend)] if backend is not None else []),
-        # Before the tool selector, so an editor's tools count toward its
-        # threshold.
         SessionMCPMiddleware(),
-        *create_tool_selector_middleware(
-            model=tool_selector_model,
-            events=events,
-        ),
+        McpToolSearchMiddleware(mcp_tools),
         # Interpreter prompt must land before runtime/memory context, so this
         # middleware sits ahead of runtime_context in the stack.
         create_code_interpreter_middleware(
             timeout=cfg.code_interpreter_timeout,
             max_result_chars=cfg.code_interpreter_max_result_chars,
         ),
-        # Inside the fallback chain and the tool selector: marks each
-        # provider call for the stream decoder.
+        # Inside the fallback chain: marks each provider call for the stream
+        # decoder.
         ModelCallBoundaryMiddleware(),
         ModelRefusalDetectionMiddleware(),
     ]
@@ -1172,7 +1085,7 @@ def _get_default_middleware(
 
     # Proactive shadow turns (#263) strip every tool, so the model returns a
     # text-only push or no-push decision. Inserted last at index 0 so it wraps
-    # every middleware in this list: tool_selector, memory and the rest then
+    # every middleware in this list: tool search, memory and the rest then
     # see the empty tool list. deepagents places its own core middleware
     # (skills, filesystem, sub-agents, summarization, tool-call patching)
     # outside this list; none of them calls the model. It acts only on runs
@@ -1228,7 +1141,7 @@ def _get_default_middleware(
 
     # Last on purpose: after_agent hooks run in reverse order, so a revision
     # jumps back to the model before the memory worker launches or the code
-    # interpreter slot is released. Same helper model as the tool selector.
+    # interpreter slot is released.
     if backend is not None and not for_async_subagent:
         from .background import poll_status
         from .message_meta import this_run_messages
@@ -1239,9 +1152,20 @@ def _get_default_middleware(
             live_task_status,
         )
 
+        # Grading is a helper call, so it may use the auxiliary model.
+        aux_model = cfg.auxiliary_model or cfg.model
+        aux_provider = cfg.auxiliary_provider or cfg.provider
+        if chat_model is None:
+            grader_model = _ensure_auxiliary_chat_model()
+        elif (aux_model, aux_provider) == (cfg.model, cfg.provider):
+            grader_model = model
+        else:
+            from .llm import get_chat_model
+
+            grader_model = get_chat_model(model=aux_model, provider=aux_provider)
         mw.append(
             create_rubric_middleware(
-                model=tool_selector_model,
+                model=grader_model,
                 backend=backend,
                 max_iterations=MAIN_RUBRIC_MAX_ITERATIONS,
                 prepare_messages=this_run_messages,
@@ -1407,8 +1331,16 @@ def build_main_graph(workspace: Workspace, *, work_dir: str | Path):
 
     cfg = _ensure_config()
     be = _get_default_backend(workspace, work_dir=work_dir)
-    mw = _get_default_middleware(workspace=workspace, work_dir=work_dir, backend=be)
-    kwargs = load_mcp_and_build_kwargs(be, mw, workspace=workspace, work_dir=work_dir)
+    mcp_by_agent = _load_mcp_tools_cached()
+    mw = _get_default_middleware(
+        workspace=workspace,
+        work_dir=work_dir,
+        backend=be,
+        mcp_tools=mcp_by_agent.get("main", ()),
+    )
+    kwargs = _build_agent_kwargs(
+        be, mw, mcp_by_agent, workspace=workspace, work_dir=work_dir
+    )
     return create_deep_agent(
         **_with_approvals(kwargs, honor_approve_all=False),
     ).with_config({"recursion_limit": cfg.recursion_limit})
@@ -1514,6 +1446,9 @@ def create_cli_agent(
     )
     be = CompositeBackend(default=ws_backend, routes=file_tool_routes(workspace))
 
+    # Re-load MCP tools from current config (picks up /mcp add changes)
+    mcp_by_agent = _load_mcp_tools_cached(on_progress=on_mcp_progress, runtime=runtime)
+
     # Delegate middleware construction to the single source of truth so the
     # CLI agent never drifts from the default chain.
     mw: list[AgentMiddleware] = _get_default_middleware(
@@ -1522,19 +1457,17 @@ def create_cli_agent(
         cfg=cfg,
         chat_model=chat_model,
         backend=be,
+        mcp_tools=mcp_by_agent.get("main", ()),
         events=events,
     )
-
-    # Re-load MCP tools from current config (picks up /mcp add changes)
-    kwargs = load_mcp_and_build_kwargs(
+    kwargs = _build_agent_kwargs(
         be,
         mw,
+        mcp_by_agent,
         workspace=workspace,
         work_dir=work_dir,
-        on_mcp_progress=on_mcp_progress,
         cfg=cfg,
         chat_model=chat_model,
-        runtime=runtime,
     )
 
     return create_deep_agent(

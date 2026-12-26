@@ -115,7 +115,7 @@ def _stack(workspace, **kwargs):
 
 
 def test_main_agent_stack_has_proactive_mode_first(workspace):
-    """First in our list, so it wraps tool_selector, memory and the rest of it.
+    """First in our list, so it wraps memory and the rest of it.
     The compiled order (deepagents' core middleware outside ours) is pinned by
     the compiled-graph test below."""
     stack = _stack(workspace)

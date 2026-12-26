@@ -50,7 +50,7 @@ from .skills_reload import SkillsReloadMiddleware
 from .summarization import create_per_run_summarization_middleware
 from .tool_error_handler import ToolErrorHandlerMiddleware
 from .tool_history_repair import ToolHistoryRepairMiddleware
-from .tool_selector import create_tool_selector_middleware
+from .tool_search import McpToolSearchMiddleware
 from .utils import disable_thinking
 from .windows_paths import WindowsFilePathMiddleware
 
@@ -66,6 +66,7 @@ __all__ = [
     "EvoMemoryLifecycleMiddleware",
     "EvoMemoryMiddleware",
     "FileDiffMiddleware",
+    "McpToolSearchMiddleware",
     "MessageTimestampMiddleware",
     "ModelFallbackMiddleware",
     "ModelRefusalDetectionMiddleware",
@@ -90,7 +91,6 @@ __all__ = [
     "create_proactive_mode_middleware",
     "create_runtime_context_middleware",
     "create_scheduler_middleware",
-    "create_tool_selector_middleware",
     "default_memory_scheduler",
     "disable_thinking",
 ]

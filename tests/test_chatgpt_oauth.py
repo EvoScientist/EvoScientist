@@ -17,7 +17,6 @@ from pathlib import Path
 
 import httpx
 import pytest
-from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai.chatgpt_oauth import (
     _ChatGPTOAuthRefreshError,
@@ -39,17 +38,9 @@ from EvoScientist.llm.chatgpt_oauth import (
     status,
     token_path,
 )
-from EvoScientist.middleware.utils import disable_streaming, disable_thinking
 
 RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses"
 REASONING = {"effort": "high", "summary": "auto", "context": "all_turns"}
-PICK_SCHEMA = {
-    "title": "pick",
-    "type": "object",
-    "additionalProperties": False,
-    "properties": {"tools": {"type": "array", "items": {"type": "string"}}},
-    "required": ["tools"],
-}
 
 
 def _token(**overrides):
@@ -297,65 +288,6 @@ def test_default_instructions_only_when_no_system_message(signed_in):
         "content": DEFAULT_INSTRUCTIONS,
     }
     assert DEFAULT_INSTRUCTIONS == "You are a helpful assistant."
-
-
-# --- copies with streaming disabled (the tool selector's model) --------------
-
-
-def test_streaming_disabled_copy_still_returns_a_result(signed_in):
-    wire = Wire()
-    model = build_model("gpt-6-sol", reasoning=REASONING, **wire.clients())
-    selector_model = disable_streaming(disable_thinking(model))
-
-    assert selector_model.disable_streaming is True
-    assert selector_model.invoke([HumanMessage("hi")]).text == "ok"
-    assert wire.body_json["stream"] is True
-    assert "reasoning" not in wire.body_json
-
-
-async def test_streaming_disabled_copy_returns_structured_output(signed_in):
-    wire = Wire(text_stream('{"tools": ["ls"]}'))
-    model = build_model("gpt-6-sol", reasoning=REASONING, **wire.clients())
-    selector_model = disable_streaming(disable_thinking(model))
-
-    picked = await selector_model.with_structured_output(
-        PICK_SCHEMA, method="json_schema"
-    ).ainvoke([SystemMessage("Pick tools."), HumanMessage("list a folder")])
-
-    assert picked == {"tools": ["ls"]}
-    assert wire.body_json["text"]["format"]["type"] == "json_schema"
-
-
-class _Tokens(BaseCallbackHandler):
-    def __init__(self) -> None:
-        self.tokens: list[str] = []
-
-    def on_llm_new_token(self, token: str, **kwargs) -> None:
-        self.tokens.append(token)
-
-
-def test_streaming_disabled_copy_reports_tokens_to_callbacks(signed_in):
-    wire = Wire()
-    model = build_model("gpt-6-sol", reasoning=REASONING, **wire.clients())
-    handler = _Tokens()
-
-    disable_streaming(model).invoke(
-        [HumanMessage("hi")], config={"callbacks": [handler]}
-    )
-
-    assert "".join(handler.tokens) == "ok"
-
-
-async def test_streaming_disabled_copy_reports_tokens_to_callbacks_async(signed_in):
-    wire = Wire()
-    model = build_model("gpt-6-sol", reasoning=REASONING, **wire.clients())
-    handler = _Tokens()
-
-    await disable_streaming(model).ainvoke(
-        [HumanMessage("hi")], config={"callbacks": [handler]}
-    )
-
-    assert "".join(handler.tokens) == "ok"
 
 
 # --- build_model -------------------------------------------------------------
@@ -1412,10 +1344,8 @@ def test_provider_tag_is_openai(signed_in):
 
 
 def test_upstream_names_this_module_relies_on_exist():
-    from langchain_openai.chat_models.codex import _ChatOpenAICodex
     from langchain_openai.chatgpt_oauth import _CallbackHandler
 
-    assert issubclass(chatgpt_oauth.EvoChatOpenAICodex, _ChatOpenAICodex)
     assert hasattr(_CallbackHandler, "server_result")
     assert hasattr(_CallbackHandler, "callback_path")
     assert hasattr(_FileChatGPTOAuthTokenProvider, "_read_from_disk")

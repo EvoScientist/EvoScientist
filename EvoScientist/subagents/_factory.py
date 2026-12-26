@@ -68,7 +68,7 @@ def build_async_subagent_graph(
     cfg = get_effective_config()
     apply_config_to_env(cfg)
 
-    # Mirror the tool registry constructed in EvoScientist._build_base_kwargs.
+    # Mirror the tool registry constructed in EvoScientist._build_agent_kwargs.
     tool_registry = {
         "think_tool": think_tool,
         "skill_manager": make_skill_manager_tool(workspace, work_dir=work_dir),
@@ -151,6 +151,7 @@ def build_async_subagent_graph(
         memory_source_agent=name,
         backend=backend,
         chat_model=model,
+        mcp_tools=agent_mcp_tools,
         unattended=name == "scheduler",
         model_retry_honors_run_key=name != "scheduler",
     )

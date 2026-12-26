@@ -2326,10 +2326,25 @@ _OLD_SERVER = textwrap.dedent(
                 send(mid, result={"nextCursor": "2", "tools": [
                     {"name": "pid", "inputSchema": {"type": "object"},
                      "outputSchema": {"type": "object"}},
-                    {"name": "refuse", "inputSchema": {"type": "object"}}]})
+                    {"name": "refuse", "inputSchema": {
+                        "type": "object", "properties": None, "required": None,
+                        "additionalProperties": {}}}]})
             else:
                 send(mid, result={"nextCursor": "", "tools": [
-                    {"name": "work", "inputSchema": {"type": "object"}}]})
+                    {"name": "broken", "inputSchema": {
+                        "type": "object", "$ref": "#/$defs/Gone"}},
+                    {"name": "link", "inputSchema": {
+                        "type": "object", "$ref": "#/$defs/Link",
+                        "$defs": {"Link": {
+                            "properties": {"$ref": {"type": "string"}}}}}},
+                    {"name": "idle", "inputSchema": {
+                        "type": "object", "$ref": "#/$defs/Idle",
+                        "$defs": {"Idle": {"properties": None, "required": None}}}},
+                    {"name": "work", "inputSchema": {
+                        "type": "object", "properties": {}, "$ref": "#/$defs/Work",
+                        "$defs": {"Work": {
+                            "properties": {"hours": {"type": "integer"}},
+                            "required": ["hours"]}}}}]})
         elif method == "tools/call" and params["name"] == "refuse":
             send(mid, error={"code": -32602, "message": "query is too short"})
         elif method == "tools/call" and params["name"] == "work":
@@ -2356,6 +2371,8 @@ def old_server(tmp_path):
             "transport": "stdio",
             "command": sys.executable,
             "args": [str(script), str(tmp_path)],
+            # The other two cannot be read, which must not cost these.
+            "tools": ["pid", "refuse", "idle", "work"],
         }
     }
 
@@ -2376,7 +2393,21 @@ class TestLoadedTools:
 
     async def test_server_that_wants_initialize_first_loads(self, old_server):
         tools = (await mcp_client.aload_mcp_tools(old_server))["main"]
-        assert [tool.name for tool in tools] == ["pid", "refuse", "work"]
+        assert [tool.name for tool in tools] == ["pid", "refuse", "idle", "work"]
+
+    async def test_tool_search_can_read_the_tools(self, old_server):
+        """It shows the user's name for a server, whose own may be a default, and
+        reads the parameters, which this server leaves out, sets to null or
+        refers to."""
+        config = {"my notes": old_server["old"]}
+        tools = (await mcp_client.aload_mcp_tools(config))["main"]
+        assert {t.metadata["mcp"]["server"]["name"] for t in tools} == {"my notes"}
+        pid, refuse, idle, work = (t.args_schema for t in tools)
+        assert pid == {"type": "object", "properties": {}}
+        assert refuse == {**pid, "additionalProperties": {}}
+        assert (idle["properties"], idle.get("required", [])) == ({}, [])
+        assert work["properties"] == {"hours": {"type": "integer"}}
+        assert work["required"] == ["hours"]
 
     async def test_overlapping_calls_do_not_share_a_server(self, old_server):
         pid_tool, *_ = (await mcp_client.aload_mcp_tools(old_server))["main"]
@@ -2385,7 +2416,7 @@ class TestLoadedTools:
         assert _text(one) != _text(two)
 
     async def test_agent_reads_why_the_server_refused_a_call(self, old_server):
-        _, refuse, _ = (await mcp_client.aload_mcp_tools(old_server))["main"]
+        _, refuse, *_ = (await mcp_client.aload_mcp_tools(old_server))["main"]
         message = await _call(refuse)
         assert message.status == "error"
         assert _text(message).endswith("-32602. query is too short")

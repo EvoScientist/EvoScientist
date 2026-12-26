@@ -123,8 +123,6 @@ class StreamState:
         self.total_output_tokens = 0
         self.last_input_tokens = 0
         self.last_output_tokens = 0
-        # Tool selection tracking (LLMToolSelectorMiddleware)
-        self.selected_tools: list[str] = []
         # HITL interrupt tracking
         self.pending_interrupt: dict | None = None
         # ask_user interrupt tracking
@@ -326,9 +324,6 @@ class StreamState:
             self._round_boundary_start = len(self.response_text)
             self._round_boundary_inserted = 0
 
-        elif event_type == "tool_selection":
-            self.selected_tools = event.get("tools", [])
-
         elif event_type == "summarization_start":
             self.is_summarizing = True
 
@@ -515,7 +510,6 @@ class StreamState:
             "todo_items": self.todo_items,
             "total_input_tokens": self.total_input_tokens,
             "total_output_tokens": self.total_output_tokens,
-            "selected_tools": self.selected_tools,
             "rubric_evaluations": self.rubric_evaluations,
             "rubric_checking": self.rubric_checking,
             "rubric_deferred": self.rubric_deferred,

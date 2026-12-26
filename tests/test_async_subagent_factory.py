@@ -106,6 +106,7 @@ def test_factory_requests_async_safe_middleware(
         model_retry_honors_run_key=True,
         backend=mock_backend.return_value,
         chat_model=mock_chat.return_value,
+        mcp_tools=[],
     )
     subagents = mock_create.call_args.kwargs["subagents"]
     assert subagents[0]["name"] == "general-purpose"
@@ -246,14 +247,10 @@ def test_inject_subagent_worker_only_observation_writer_keeps_live_tool_off(
     assert lifecycle_middleware._source_type == MemorySourceType.SUBAGENT
 
 
-@patch(
-    "EvoScientist.middleware.create_tool_selector_middleware",
-    return_value=[MagicMock()],
-)
 @patch("EvoScientist.EvoScientist._ensure_chat_model")
 @patch("EvoScientist.EvoScientist._ensure_config")
 def test_all_observation_writer_schedules_turn_worker_without_profile_memory(
-    mock_config, mock_chat, mock_tool_selector, workspace
+    mock_config, mock_chat, workspace
 ):
     cfg = MagicMock()
     cfg.code_interpreter_timeout = 60
@@ -299,22 +296,16 @@ def test_all_observation_writer_schedules_turn_worker_without_profile_memory(
 # interrupt-based deadlock.
 
 
-@patch(
-    "EvoScientist.middleware.create_tool_selector_middleware",
-    return_value=[MagicMock()],
-)
 @patch("EvoScientist.EvoScientist._ensure_chat_model")
 @patch("EvoScientist.EvoScientist._ensure_config")
-def test_async_subagent_mode_filters_ask_user(
-    mock_config, mock_chat, mock_tool_selector, workspace
-):
+def test_async_subagent_mode_filters_ask_user(mock_config, mock_chat, workspace):
     """``_get_default_middleware(for_async_subagent=True)`` must drop
     ``AskUserMiddleware`` even when ``enable_ask_user`` is on.
 
     Without mocking the middleware list itself: we let the real list be
     constructed and assert ``AskUserMiddleware`` is absent. Mocks here
-    cover only the heavy dependencies (chat model, tool-selector) that
-    the middleware list builder pulls in transitively.
+    cover only the heavy dependency (chat model) that the middleware list
+    builder pulls in transitively.
     """
     cfg = MagicMock()
     cfg.code_interpreter_timeout = 60
@@ -350,53 +341,13 @@ def test_async_subagent_mode_filters_ask_user(
 
 
 @patch(
-    "EvoScientist.middleware.create_tool_selector_middleware",
-    return_value=[MagicMock()],
-)
-@patch("EvoScientist.EvoScientist._ensure_chat_model")
-@patch("EvoScientist.EvoScientist._ensure_config")
-def test_async_subagent_disables_tool_selector_stream_tracking(
-    mock_config, mock_chat, mock_tool_selector, workspace
-):
-    """Async subagents still select tools, but must not drive main-agent UI state."""
-    cfg = MagicMock()
-    cfg.code_interpreter_timeout = 60
-    cfg.enable_ask_user = False
-    cfg.auto_mode = False
-    cfg.auto_approve = False
-    cfg.model_fallbacks = None
-    cfg.memory_profile_enabled = True
-    cfg.memory_observations_enabled = True
-    cfg.memory_observation_writer = MemoryObservationWriter.ALL
-    cfg.memory_workers_enabled = True
-    cfg.auxiliary_model = ""
-    cfg.auxiliary_provider = ""
-    mock_config.return_value = cfg
-    mock_chat.return_value = MagicMock(profile={"max_input_tokens": 200_000})
-
-    from EvoScientist.EvoScientist import _get_default_middleware
-    from EvoScientist.middleware.events import NoOpSink
-
-    _get_default_middleware(workspace=workspace, for_async_subagent=True)
-
-    # Async subagents still select tools, but are wired to the silent NoOpSink
-    # so they never drive the main-agent tool-selection widget.
-    mock_tool_selector.assert_called_once()
-    assert isinstance(mock_tool_selector.call_args.kwargs["events"], NoOpSink)
-
-
-@patch(
     "EvoScientist.middleware.create_per_run_summarization_middleware",
     return_value=MagicMock(name="summarization"),
-)
-@patch(
-    "EvoScientist.middleware.create_tool_selector_middleware",
-    return_value=[MagicMock()],
 )
 @patch("EvoScientist.EvoScientist._ensure_chat_model")
 @patch("EvoScientist.EvoScientist._ensure_config")
 def test_main_agent_mounts_the_grader_after_our_other_after_agent_hooks(
-    mock_config, mock_chat, mock_tool_selector, mock_summarization, workspace, tmp_path
+    mock_config, mock_chat, mock_summarization, workspace, tmp_path
 ):
     from deepagents.backends import FilesystemBackend
 
@@ -425,7 +376,7 @@ def test_main_agent_mounts_the_grader_after_our_other_after_agent_hooks(
     from langchain.agents.middleware.types import AgentMiddleware
 
     def _has(m, *hooks):
-        # The tool selector and summarization are mocked in this test.
+        # Summarization is mocked in this test.
         return isinstance(m, AgentMiddleware) and any(
             getattr(type(m), hook) is not getattr(AgentMiddleware, hook)
             for hook in hooks

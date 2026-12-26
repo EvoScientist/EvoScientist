@@ -205,7 +205,7 @@ class EvoScientistConfig:
         provider: Default LLM provider ('anthropic', 'openai', 'google-genai', or 'nvidia').
         model: Default model name (short name or full ID).
         auxiliary_provider: Provider for auxiliary_model (empty = use main provider).
-        auxiliary_model: Model for memory workers + tool selector + scheduler (empty = use main model).
+        auxiliary_model: Model for memory workers + scheduler + grader (empty = use main model).
         default_mode: Default workspace mode ('daemon' or 'run').
         default_workdir: Default workspace directory (empty = use current working directory).
         show_thinking: Whether to show thinking panels in CLI.
@@ -251,8 +251,8 @@ class EvoScientistConfig:
     # model call keeps retrying after it first fails, in seconds; 0 = no retry.
     model_retry_wait_seconds: int = 60  # interactive sessions; memory workers, linker
     auto_mode_retry_wait_seconds: int = 1800  # auto_mode, scheduler, AutoSkills
-    # Optional auxiliary model for background/helper LLM calls (memory workers +
-    # tool selector). Empty = fall back to the main model/provider.
+    # Optional auxiliary model for background/helper LLM calls (memory workers,
+    # scheduler, grader). Empty = fall back to the main model/provider.
     auxiliary_provider: str = ""  # empty = use main provider
     auxiliary_model: str = ""  # empty = use main model
 

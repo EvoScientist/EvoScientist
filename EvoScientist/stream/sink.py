@@ -1,16 +1,10 @@
 """Session-owned event sink.
 
 A single sink instance, created and owned by a frontend or local stream run,
-that both **records** tool-selection state for the stream suppressor and
-optionally **renders** model-fallback notices. It is injected into the agent's
-middleware (write side) and read by ``stream/tool_selection.py`` (read side).
-
-The tool-selection state machine — active / total / pending / last-emitted with
-consume-once + dedup semantics — lives here, in the session sink, replacing the
-process-global module variables that used to live in ``middleware/tool_selector``.
-The state is guarded by a lock because middleware hooks fire on worker threads
-while the stream suppressor reads on the runtime thread (see the threading
-contract in :mod:`EvoScientist.middleware.events`).
+that renders model-fallback notices. It is injected into the agent's
+middleware, whose hooks fire on worker threads, so the display callback is
+guarded by a lock (see the threading contract in
+:mod:`EvoScientist.middleware.events`).
 """
 
 from __future__ import annotations
@@ -25,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 
 class SessionEventSink:
-    """Tool-selection state holder + model-fallback renderer for a session.
+    """Model-fallback renderer for a session.
 
     Args:
         fallback_display: Optional ``(text, style)`` callback the frontend
@@ -38,10 +32,6 @@ class SessionEventSink:
         self, fallback_display: Callable[[str, str], None] | None = None
     ) -> None:
         self._lock = threading.Lock()
-        self._active = False
-        self._total = 0
-        self._pending: list[str] | None = None
-        self._last_emitted: list[str] = []
         self._fallback_display = fallback_display
 
     def set_fallback_display(
@@ -68,24 +58,6 @@ class SessionEventSink:
             logger.warning("Fallback display callback failed", exc_info=True)
             console.print(text, style=style)
 
-    # --- MiddlewareEventSink write side (any thread) ---------------------
-    def on_tool_selection_started(self, total_tools: int) -> None:
-        with self._lock:
-            self._active = True
-            self._total = total_tools
-            # A selection never shown no longer applies: this call may fail
-            # and keep every tool.
-            self._pending = None
-
-    def on_tool_selection(self, selected: list[str], total_tools: int) -> None:
-        with self._lock:
-            self._pending = list(selected)
-            self._total = total_tools
-
-    def on_tool_selection_ended(self) -> None:
-        with self._lock:
-            self._active = False
-
     def emit_fallback_notice(self, text: str, style: str = "yellow") -> None:
         """Render a fallback lifecycle line verbatim."""
         self._display_fallback(text, style)
@@ -93,29 +65,3 @@ class SessionEventSink:
     def emit_notice(self, text: str, style: str = "yellow") -> None:
         """Render a gateway notice verbatim, where fallback lines are shown."""
         self._display_fallback(text, style)
-
-    # --- ToolSelectionView read side (runtime thread) -------------------
-    @property
-    def tool_selection_active(self) -> bool:
-        with self._lock:
-            return self._active
-
-    def consume_tool_selection(self) -> tuple[bool, list[str] | None]:
-        with self._lock:
-            pending = self._pending
-            if not pending:
-                return (False, None)
-            # Consume-once: clear before deciding whether to render.
-            self._pending = None
-            # Only surface when the selection actually filtered tools and it
-            # differs from the last selection already shown to the user.
-            if len(pending) < self._total and sorted(pending) != sorted(
-                self._last_emitted
-            ):
-                self._last_emitted = list(pending)
-                return (True, list(pending))
-            return (True, None)
-
-    def discard_tool_selection(self) -> None:
-        with self._lock:
-            self._pending = None

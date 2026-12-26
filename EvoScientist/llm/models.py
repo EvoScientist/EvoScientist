@@ -30,11 +30,9 @@ from .context_window import apply_known_context_window
 from .deepseek import EvoChatDeepSeek
 from .patches import (
     _patch_anthropic_strip_foreign_reasoning,
-    _patch_anthropic_structured_output,
     _patch_anthropic_thinking_binding,
     _patch_openai_compat_content,
     _patch_openrouter_native_finish_reason,
-    _patch_openrouter_structured_output,
 )
 from .registry import (
     _ANTHROPIC_ROUTED_PROVIDERS,
@@ -48,7 +46,6 @@ from .registry import (
     REASONING_LEVELS,
     UnknownModelError,
     _is_mandatory_thinking_kimi,
-    _openrouter_needs_json_schema,  # noqa: F401 — re-exported
     get_model_info,  # noqa: F401 — re-exported for existing import sites
     get_models_for_provider,  # noqa: F401 — re-exported for existing import sites
     list_model_picker_entries,  # noqa: F401 — re-exported for existing import sites
@@ -421,7 +418,7 @@ def _apply_auto_config(
             _is_proxy = False
         if _is_proxy or (is_third_party and not _supports_thinking):
             # Mandatory-thinking Kimi models (K3 / Kimi For Coding) must declare
-            # thinking so with_structured_output avoids forced tool_choice (400).
+            # thinking so that langchain-anthropic drops a forced tool_choice (400).
             # max_tokens must exceed budget_tokens (default resolves to 4096).
             if is_third_party and _is_mandatory_thinking_kimi(model_id):
                 kwargs["thinking"] = {"type": "enabled", "budget_tokens": 10000}
@@ -678,7 +675,6 @@ def get_chat_model(
             _app_categories = _app_categories[:_limit]
         if _app_categories:
             kwargs.setdefault("app_categories", _app_categories)
-        _patch_openrouter_structured_output()
         _patch_openrouter_native_finish_reason()
 
     # Anthropic-routed providers → route through Anthropic provider with base_url
@@ -799,7 +795,6 @@ def get_chat_model(
 
     if provider == "anthropic":
         _patch_anthropic_strip_foreign_reasoning()
-        _patch_anthropic_structured_output()
         _patch_anthropic_thinking_binding()
         _fill_claude_structured_output(chat_model, model_id)
         _fit_claude_effort(chat_model)

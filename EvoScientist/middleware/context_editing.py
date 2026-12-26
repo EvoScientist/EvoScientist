@@ -2,7 +2,8 @@
 
 Wraps LangChain's built-in ``ContextEditingMiddleware`` with project-specific
 defaults: dynamic trigger based on model context window, ``keep=5`` for
-multi-step tool chains, and ``think_tool`` excluded from clearing.
+multi-step tool chains, and ``think_tool`` and ``tool_search`` results never
+cleared.
 
 Usage::
 
@@ -110,7 +111,7 @@ def create_context_editing_middleware(model: BaseChatModel | None = None):
             ClearToolUsesEdit(
                 trigger=compute_context_editing_trigger(model),
                 keep=5,
-                exclude_tools=["think_tool"],
+                exclude_tools=["think_tool", "tool_search"],
             ),
         ],
         construction_model=model,

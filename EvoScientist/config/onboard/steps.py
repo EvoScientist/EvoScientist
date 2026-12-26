@@ -935,8 +935,8 @@ def _step_model(
 def _step_auxiliary_enable(config: EvoScientistConfig) -> bool:
     """Step 3.25: Choose whether to assemble a co-pilot (auxiliary) model.
 
-    The co-pilot runs background/helper LLM calls — EvoMemory (memory workers)
-    and the main agent's tool selector — so it can be a cheaper/faster model.
+    The co-pilot runs background/helper LLM calls — EvoMemory (memory workers),
+    scheduled tasks and grading — so it can be a cheaper/faster model.
     Returns True when the user picks "Assemble"; the caller then runs the
     provider/key/model pickers. Returns False to keep the pilot (main model)
     everywhere.

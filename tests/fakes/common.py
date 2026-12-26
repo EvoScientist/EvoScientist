@@ -1313,10 +1313,6 @@ def build_default_middleware(workspace, *, for_async_subagent: bool):
 
     with (
         patch(
-            "EvoScientist.middleware.create_tool_selector_middleware",
-            return_value=[MagicMock()],
-        ),
-        patch(
             "EvoScientist.EvoScientist._ensure_chat_model",
             return_value=MagicMock(profile={"max_input_tokens": 200_000}),
         ),
