@@ -31,6 +31,17 @@ InlineRule = tuple[str, str]
 MARKDOWN_LINK = r"\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+|[^)]+)\)"
 
 
+def code_fence(code: str) -> str:
+    """Return a backtick fence longer than any run of backticks in *code*.
+
+    Three backticks unless the code itself holds three or more in a row, so a
+    command that writes a fence literal (``printf '```'``) stays inside its
+    own code block.
+    """
+    longest = max((len(run) for run in re.findall(r"`+", code)), default=0)
+    return "`" * max(3, longest + 1)
+
+
 def convert_markdown(
     text: str,
     *,
@@ -62,18 +73,22 @@ def convert_markdown(
     str
         The converted text.
     """
-    # 1. Extract and protect fenced code blocks (```...```)
+    # 1. Extract and protect fenced code blocks (```...```). The fence may be
+    # three or more backticks and closes at a fence of the same length, so code
+    # that writes a shorter fence literal stays inside the block.
     code_blocks: list[str] = []
 
     def _save_code_block(m: re.Match) -> str:
-        lang = m.group(1) or ""
-        code = m.group(2)
+        lang = m.group(2) or ""
+        code = m.group(3)
         formatted = code_block_formatter(lang, code)
         idx = len(code_blocks)
         code_blocks.append(formatted)
         return f"{_PLACEHOLDER_PREFIX}{idx}\x00"
 
-    text = re.sub(r"```(\w*)\n?(.*?)```", _save_code_block, text, flags=re.DOTALL)
+    text = re.sub(
+        r"(`{3,})(\w*)\n?(.*?)\1(?!`)", _save_code_block, text, flags=re.DOTALL
+    )
 
     # 2. Extract and protect inline code (`...`)
     inline_codes: list[str] = []
@@ -157,7 +172,8 @@ _HTML_INLINE_RULES: list[InlineRule] = [
 
 
 def _slack_code_block(lang: str, code: str) -> str:
-    return f"```\n{code}```"
+    fence = code_fence(code)
+    return f"{fence}\n{code}{fence}"
 
 
 def _slack_inline_code(code: str) -> str:
@@ -179,7 +195,8 @@ _SLACK_INLINE_RULES: list[InlineRule] = [
 
 
 def _discord_code_block(lang: str, code: str) -> str:
-    return f"```{lang}\n{code}```"
+    fence = code_fence(code)
+    return f"{fence}{lang}\n{code}{fence}"
 
 
 def _discord_inline_code(code: str) -> str:
@@ -220,7 +237,8 @@ _PLAIN_INLINE_RULES: list[InlineRule] = [
 
 
 def _md_code_block(lang: str, code: str) -> str:
-    return f"```{lang}\n{code}```"
+    fence = code_fence(code)
+    return f"{fence}{lang}\n{code}{fence}"
 
 
 def _md_inline_code(code: str) -> str:

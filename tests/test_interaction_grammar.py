@@ -231,8 +231,8 @@ class TestApprovalPromptFormat:
                 {"name": "write_file", "args": {"path": "/out.txt"}},
             ]
         )
-        assert "execute: ls" in got
-        assert "write_file: /out.txt" in got
+        assert "execute:\n```\nls\n```" in got
+        assert "write_file:\n```\n/out.txt\n```" in got
         # The offered options must match what parse_approval_reply accepts.
         for option in ("1=Approve", "2=Reject", "3=Approve all"):
             assert option in got
@@ -249,6 +249,37 @@ class TestApprovalPromptFormat:
         )
         assert "delete" in got
         assert "/results/run-3" in got
+
+    @pytest.mark.parametrize("format_type", ["html", "plain"])
+    def test_command_shows_as_written_after_channel_formatting(self, format_type):
+        # Channels convert Markdown before sending, and a plain line loses
+        # the characters it reads as markup: on Telegram and in plain text
+        # `rm -rf results/_old_/` read `rm -rf results/old/` (#1060).
+        from EvoScientist.channels.formatter import UnifiedFormatter
+
+        got = I.format_approval_prompt(
+            [{"name": "execute", "args": {"command": "rm -rf results/_old_/"}}]
+        )
+        formatted = UnifiedFormatter(format_type).format(got)
+        assert "rm -rf results/_old_/" in formatted
+
+    @pytest.mark.parametrize(
+        "format_type", ["html", "plain", "slack_mrkdwn", "discord", "markdown"]
+    )
+    def test_command_writing_a_fence_literal_shows_as_written(self, format_type):
+        # A command can write a fence literal itself. The prompt picks a
+        # longer fence for it so channel formatting keeps the whole command
+        # in the code block instead of ending the block at the literal.
+        from EvoScientist.channels.formatter import UnifiedFormatter
+
+        command = "printf '```'"
+        got = I.format_approval_prompt(
+            [{"name": "execute", "args": {"command": command}}]
+        )
+        assert "execute:\n````\nprintf '```'\n````" in got
+        formatted = UnifiedFormatter(format_type).format(got)
+        assert command in formatted
+        assert "Reply: 1=Approve" in formatted
 
     def test_metadata_no_buttons(self):
         assert I.approval_prompt_metadata({"k": "v"}, with_buttons=False) == {"k": "v"}

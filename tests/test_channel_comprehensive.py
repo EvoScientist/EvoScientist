@@ -422,6 +422,16 @@ class TestMarkdownUtils:
         )
         assert isinstance(result, str)
 
+    @pytest.mark.parametrize(
+        "fmt", ["html", "plain", "slack_mrkdwn", "discord", "markdown"]
+    )
+    def test_code_block_with_longer_fence_keeps_inner_backticks(self, fmt):
+        """Code that writes a fence literal stays inside its own code block."""
+        text = "Run:\n````\nprintf '```'\n````\nDone."
+        result = UnifiedFormatter(fmt).format(text)
+        assert "printf '```'" in result
+        assert result.endswith("Done.")
+
 
 class TestUnifiedFormatterLinks:
     @pytest.mark.parametrize(

@@ -384,8 +384,8 @@ class TestConsumerHitlHelpers:
                 {"name": "write_file", "args": {"path": "/out.txt"}},
             ]
         )
-        assert "1. execute: ls" in prompt
-        assert "2. write_file: /out.txt" in prompt
+        assert "1. execute:\n```\nls\n```" in prompt
+        assert "2. write_file:\n```\n/out.txt\n```" in prompt
 
     def test_should_auto_approve_delete_not_cleared(self):
         """delete has no `command` arg, so shell_allow_list must never clear it
