@@ -10,6 +10,8 @@ Deduplication is handled at the Channel level (single dedup point).
 
 import asyncio
 import logging
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 
 from ..debug import TraceMixin, debug_trace_enabled
 from .events import InboundMessage, OutboundMessage
@@ -25,6 +27,7 @@ class MessageBus(TraceMixin):
     def __init__(self):
         self.inbound: asyncio.Queue[InboundMessage] = asyncio.Queue(maxsize=5000)
         self.outbound: asyncio.Queue[OutboundMessage] = asyncio.Queue(maxsize=5000)
+        self._intercept: Callable[[InboundMessage], bool] | None = None
         self._debug_trace = debug_trace_enabled()
         self._trace_logger = logger
 
@@ -32,7 +35,26 @@ class MessageBus(TraceMixin):
 
     async def publish_inbound(self, msg: InboundMessage) -> None:
         """Publish a message from a channel to the agent."""
-        await self.inbound.put(msg)
+        if self._intercept is None or not self._intercept(msg):
+            await self.inbound.put(msg)
+
+    @contextmanager
+    def intercept_inbound(
+        self, handle: Callable[[InboundMessage], bool]
+    ) -> Iterator[None]:
+        """Deliver control messages while the consumer waits for outbound space."""
+        self._intercept = handle
+        try:
+            # A stop may already be queued. One synchronous pass leaves the
+            # remaining messages in their original order.
+            for _ in range(self.inbound.qsize()):
+                msg = self.inbound.get_nowait()
+                if not handle(msg):
+                    self.inbound.put_nowait(msg)
+                self.inbound.task_done()
+            yield
+        finally:
+            self._intercept = None
 
     async def consume_inbound(self) -> InboundMessage:
         """Consume the next inbound message (blocks until available)."""

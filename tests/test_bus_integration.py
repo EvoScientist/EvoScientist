@@ -176,7 +176,7 @@ async def test_full_ready_queue_gives_other_chat_a_turn(workspace):
 
 
 @pytest.mark.parametrize(
-    "phase", ["status", "notice", "full", "held", "backlog", "stream"]
+    "phase", ["status", "notice", "full", "held", "backlog", "stream", "slot"]
 )
 async def test_queued_answer_can_be_stopped_without_blocking_other_chats(
     workspace, monkeypatch, phase
@@ -192,6 +192,8 @@ async def test_queued_answer_can_be_stopped_without_blocking_other_chats(
     no_config_rule(monkeypatch)
     waiting = asyncio.Event()
     closed = asyncio.Event()
+    other_running = asyncio.Event()
+    first_event = asyncio.Event()
 
     async def stream(request):
         if request.message == "start":
@@ -199,18 +201,32 @@ async def test_queued_answer_can_be_stopped_without_blocking_other_chats(
         elif not isinstance(request.message, str):
             try:
                 waiting.set()
-                await asyncio.Event().wait()
+                await other_running.wait()
+                first_event.set()
+                yield {"type": "done", "content": "resumed"}
             finally:
                 closed.set()
         else:
+            if phase == "slot":
+                other_running.set()
+                await closed.wait()
             yield {"type": "done", "content": request.message}
 
     gateway = FakeGraphGateway(stream=stream)
     gateway.idle = False
+    received = asyncio.Event()
+
+    def observe(msg):
+        if msg.content == "overflow again":
+            received.set()
+
     congested = phase in ("full", "held", "backlog")
-    slots = 1 if congested else 2
     consumer = stub_consumer(
-        workspace, gateway, max_concurrent=slots, max_pending=slots
+        workspace,
+        gateway,
+        max_concurrent=1,
+        max_pending=1 if congested else 2,
+        on_message_received=observe,
     )
     if congested:
         consumer.bus.outbound = asyncio.Queue(maxsize=1)
@@ -259,14 +275,18 @@ async def test_queued_answer_can_be_stopped_without_blocking_other_chats(
             # closes the stream, even if another notice is waiting to send.
             if phase == "full":
                 await send("other", "second")
-                await send("overflow", "third")
-                notices = [READY_QUEUE_FULL_NOTICE]
+                for chat in ("third", "fourth", "fifth"):
+                    await send("overflow", chat)
+                notices = [READY_QUEUE_FULL_NOTICE] * 3
             else:
                 await send("one")
                 notices = [BUSY_THREAD_WAIT_NOTICE]
                 if phase == "backlog":
                     await send("overflow")
-                    notices.append(BUSY_THREAD_GAVE_UP_NOTICE)
+                    await send("overflow again")
+                    notices.extend([BUSY_THREAD_GAVE_UP_NOTICE] * 2)
+                    # This stop arrives after dispatch has already paused.
+                    await asyncio.wait_for(received.wait(), 3)
             await send("/stop")
             await asyncio.wait_for(closed.wait(), 3)
             assert await receive() == RESUME_WAIT_NOTICE
@@ -275,13 +295,27 @@ async def test_queued_answer_can_be_stopped_without_blocking_other_chats(
             replies = [await receive() for _ in range(len(notices) + 2)]
             for notice in notices:
                 replies.remove(notice)
-            assert replies == ["Stop requested.", "other" if phase == "full" else "one"]
             if phase == "full":
+                # An independent chat can finish even before the stop.
+                assert sorted(replies) == ["Stop requested.", "other"]
                 await send("retry", "third")
                 assert await receive() == "retry"
+            else:
+                assert replies == ["Stop requested.", "one"]
             return
 
         assert await receive() == RESUME_WAIT_NOTICE
+        if phase == "slot":
+            # An event arrived, but the other chat is using the only slot.
+            await send("other", "second")
+            await asyncio.wait_for(first_event.wait(), 3)
+            await send("/stop")
+            assert sorted([await receive(), await receive()]) == [
+                "Stop requested.",
+                "other",
+            ]
+            return
+
         await send("one")
         assert await receive() == BUSY_THREAD_WAIT_NOTICE
         await send("two")
