@@ -35,6 +35,9 @@ def create_from_config(config) -> EmailChannel:
             mark_seen=config.email_mark_seen,
             max_body_chars=config.email_max_body_chars,
             subject_prefix=config.email_subject_prefix,
+            # YAML reads an unquoted ``off`` as false.
+            auth_server=config.email_auth_server
+            or ("off" if config.email_auth_server is False else ""),
             allowed_senders=allowed,
             require_mention=config.require_mention,
             dm_policy=config.dm_policy,

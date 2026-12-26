@@ -177,6 +177,7 @@ Each block below shows the `config.yaml` keys. `EvoSci channel setup` asks for e
   - **Gmail:** app passwords require 2-Step Verification. IMAP `imap.gmail.com:993`, SMTP `smtp.gmail.com:587`.
   - **Outlook / Office 365:** IMAP `outlook.office365.com:993`, SMTP `smtp.office365.com:587`.
   - **SMTP encryption:** `email_smtp_use_tls: true` uses STARTTLS (usually port `587`); `false` uses implicit SSL (usually port `465`)—there is no unencrypted mode.
+  - **Forged senders:** anyone can write any address in an email's `From` line. With `email_allowed_senders` set, Gmail mailboxes only accept mail whose sender Gmail verified (DMARC, or DKIM for domains without a DMARC policy). For another provider, set `email_auth_server` to the name its `Authentication-Results` header starts with, but only if it adds exactly one such header to every incoming email, on top and always with that name, and removes forged ones. Otherwise leave it empty: the bot runs without the check and warns at startup. `off` turns the check off, and `dm_policy: open` skips it.
   ```yaml
   channel_enabled: "email"
   email_imap_host: "imap.gmail.com"
@@ -196,6 +197,7 @@ Each block below shows the `config.yaml` keys. `EvoSci channel setup` asks for e
   email_max_body_chars: 12000
   email_subject_prefix: "Re: "
   email_allowed_senders: ""
+  email_auth_server: ""                 # verifies senders; see above
   ```
 
 ### iMessage *(macOS only)*
