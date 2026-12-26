@@ -6,11 +6,13 @@ import logging
 import re
 import subprocess
 from collections import deque
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
 from ..base import Channel, ChannelError, RawIncoming, attachment_filename
+from ..bus.events import InboundMessage
 from ..capabilities import SIGNAL as SIGNAL_CAPS
 from ..config import BaseChannelConfig
 
@@ -43,6 +45,7 @@ class SignalChannel(Channel):
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._rpc_id = 0
+        self._managed_daemon = False
         self._daemon_proc = None
         # Pending RPC responses: rpc_id -> Future
         self._pending_rpcs: dict[int, asyncio.Future] = {}
@@ -55,14 +58,14 @@ class SignalChannel(Channel):
         if not self.config.phone_number:
             raise ChannelError("Signal phone_number is required")
 
-        # Try to start signal-cli daemon if not already running
-        await self._ensure_daemon()
-
+        reconnecting = self._startup_event.is_set()
         try:
-            # Connect to JSON RPC socket
+            # Let an external daemon restart without launching a second copy.
+            if not reconnecting or self._managed_daemon:
+                await self._ensure_daemon()
+                self._managed_daemon = self._daemon_proc is not None
             await self._connect()
         except Exception:
-            # If connect fails after daemon was started, clean up the daemon
             await self._cleanup()
             raise
 
@@ -150,7 +153,8 @@ class SignalChannel(Channel):
             except (ConnectionRefusedError, OSError):
                 continue
 
-        raise ChannelError("signal-cli daemon failed to start within 30s")
+        error = TimeoutError if self._startup_event.is_set() else ChannelError
+        raise error("signal-cli daemon failed to start within 30s")
 
     async def _connect(self) -> None:
         """Connect to signal-cli JSON RPC socket."""
@@ -159,16 +163,33 @@ class SignalChannel(Channel):
                 "localhost",
                 self.config.rpc_port,
             )
-        except Exception as e:
+        except OSError as e:
+            if self._startup_event.is_set():
+                raise  # run() retries a transient failure after startup.
             raise ChannelError(f"Cannot connect to signal-cli: {e}") from e
+
+    async def receive(self) -> AsyncIterator[InboundMessage]:
+        """Drain messages read before disconnect, then let run() reconnect."""
+        while self._running:
+            if self._listen_task and self._listen_task.done() and self._queue.empty():
+                raise ConnectionError("Signal connection closed")
+            try:
+                msg = await asyncio.wait_for(self._queue.get(), timeout=1.0)
+            except TimeoutError:
+                continue
+            yield msg
 
     async def _listen_loop(self) -> None:
         """Listen for incoming JSON RPC notifications and responses."""
         while self._running and self._reader:
             try:
                 line = await self._reader.readline()
-                if not line:
-                    break
+            except (OSError, ValueError) as exc:
+                logger.warning("Signal read failed: %s", exc)
+                break
+            if not line:
+                break
+            try:
                 data = json.loads(line.decode())
                 # Dispatch RPC response if it has an 'id' matching a pending call
                 rpc_id = data.get("id")
@@ -189,14 +210,6 @@ class SignalChannel(Channel):
                 continue
             except Exception as e:
                 logger.error(f"Signal listen error: {e}")
-                # Reconnect
-                if self._running:
-                    await asyncio.sleep(2)
-                    try:
-                        await self._connect()
-                    except Exception:
-                        logger.warning("Signal reconnect failed, exiting listen loop")
-                        break
 
     async def _handle_rpc(self, data: dict) -> None:
         """Handle a JSON RPC message from signal-cli."""
@@ -417,7 +430,11 @@ class SignalChannel(Channel):
         return not chat_id.startswith("+") and "-" not in chat_id
 
     def _is_ready(self) -> bool:
-        return self._writer is not None and not self._writer.is_closing()
+        return (
+            self._writer is not None
+            and not self._writer.is_closing()
+            and (self._listen_task is None or not self._listen_task.done())
+        )
 
     async def _rpc_call(
         self, method: str, params: dict, timeout: float = 10.0
