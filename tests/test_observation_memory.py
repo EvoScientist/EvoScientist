@@ -2465,11 +2465,13 @@ async def test_async_observation_linker_does_not_launch_when_observations_disabl
         workspace_dir=tmp_path / "workspace",
         observation_ids=("O-1",),
     )
-    monkeypatch.setattr(
-        memory_launch,
-        "get_effective_config",
-        lambda: EvoScientistConfig(memory_observations_enabled=False),
-    )
+    event_loop_thread = threading.get_ident()
+
+    def disabled_config():
+        assert threading.get_ident() != event_loop_thread
+        return EvoScientistConfig(memory_observations_enabled=False)
+
+    monkeypatch.setattr(memory_launch, "get_effective_config", disabled_config)
     launch_call = MagicMock()
     monkeypatch.setattr(memory_launch, "alaunch_background_run", launch_call)
 
@@ -2890,17 +2892,23 @@ def test_memory_worker_marks_active_status(tmp_path, monkeypatch):
     assert status.observations_recorded == 1
 
 
-async def test_async_memory_worker_offloads_blocking_work(tmp_path, monkeypatch):
+@pytest.mark.parametrize("linker", [False, True], ids=["worker", "linker"])
+async def test_async_memory_launch_offloads_blocking_work(
+    tmp_path, monkeypatch, linker
+):
     monkeypatch.setattr(
         background_runs, "default_background_run_url", lambda: "http://x"
     )
-    monkeypatch.setattr(
-        memory_launch,
-        "_worker_workspace_dir",
-        lambda _workspace_dir: "/tmp/ws",
-    )
-
+    event_loop_thread = threading.get_ident()
     call_threads: list[tuple[str, int]] = []
+    resolve = memory_launch._worker_workspace_dir
+
+    def resolve_workspace(path):
+        # Path.resolve can call os.getcwd on Windows, even for absolute paths.
+        assert threading.get_ident() != event_loop_thread
+        return resolve(path)
+
+    monkeypatch.setattr(memory_launch, "_worker_workspace_dir", resolve_workspace)
 
     def fake_is_running(**_kwargs):
         call_threads.append(("health", threading.get_ident()))
@@ -2931,22 +2939,26 @@ async def test_async_memory_worker_offloads_blocking_work(tmp_path, monkeypatch)
     monkeypatch.setattr("langgraph_sdk.get_client", lambda **_kwargs: fake_client)
 
     spawned: list[background_runs.BackgroundRun] = []
-
-    event_loop_thread = threading.get_ident()
-    context = memory_source_context(
-        memory_dir=tmp_path / "memories",
-        workspace_dir=tmp_path / "workspace",
-        trajectory=[{"role": "human", "content": "hi"}],
+    monkeypatch.setattr(
+        background_runs,
+        "spawn_background_run_status_thread",
+        lambda run, **kwargs: spawned.append(run),
     )
-    request = memory_launch.memory_worker_launch_request(context)
-    await background_runs.alaunch_background_run(
-        request,
-        hooks=memory_launch._memory_worker_launch_hooks(tmp_path / "memories"),
-        spawn_status_watcher=spawned.append,
-    )
-    assert [name for name, _thread_id in call_threads] == ["health", "snapshot"]
+    folders = {
+        "memory_dir": tmp_path / "memories",
+        "workspace_dir": tmp_path / "workspace",
+    }
+    if linker:
+        await memory_launch.alaunch_observation_linker(
+            linker_context(**folders, observation_ids=("O-1",))
+        )
+        assert worker_activity.observation_linker_status().is_running is True
+        assert [name for name, _ in call_threads] == ["health"]
+    else:
+        await memory_launch.alaunch_memory_worker(memory_source_context(**folders))
+        assert worker_activity.memory_worker_status().is_running is True
+        assert [name for name, _ in call_threads] == ["health", "snapshot"]
     assert all(thread_id != event_loop_thread for _name, thread_id in call_threads)
-    assert worker_activity.memory_worker_status().is_running is True
     assert [(run.url, run.thread_id, run.run_id) for run in spawned] == [
         ("http://x", "worker-thread", "run-1")
     ]
