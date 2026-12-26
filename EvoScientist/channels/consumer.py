@@ -60,6 +60,7 @@ BUSY_THREAD_WAIT_NOTICE = (
     "An earlier task is still running in this conversation. "
     "Your message will be sent when it finishes."
 )
+READY_QUEUE_FULL_NOTICE = "Too many chats are waiting. Please try again later."
 BUSY_THREAD_GAVE_UP_NOTICE = (
     "The earlier task is still running. Please send your message again later."
 )
@@ -296,8 +297,8 @@ class InboundConsumer:
     max_concurrent:
         Number of worker coroutines (= max parallel inferences).
     max_pending:
-        Maximum depth of the ready queue and of each chat backlog.
-        A full chat still accepts prompt replies and stops.
+        Limit for admitting new chats to the ready queue and for each
+        chat's backlog. Prompt replies and stops bypass these limits.
     drain_timeout:
         Seconds to wait for in-flight workers to finish during ``stop()``.
     """
@@ -349,8 +350,11 @@ class InboundConsumer:
 
         # Worker pool
         self._max_concurrent = max_concurrent
+        self._max_pending = max_pending
+        # Reserve one requeue slot per worker. Even at the admission limit,
+        # a worker can put its chat behind the others without blocking.
         self._work_queue: asyncio.Queue[InboundMessage | None] = asyncio.Queue(
-            maxsize=max_pending,
+            maxsize=max_pending + max_concurrent if max_pending > 0 else 0,
         )
         self._workers: list[asyncio.Task] = []
         self._stopping = False
@@ -402,8 +406,8 @@ class InboundConsumer:
         """Main consumer loop — runs until ``stop()`` or cancellation.
 
         Spawns *max_concurrent* worker coroutines that pull from an
-        internal bounded queue.  The loop reads from the bus and feeds
-        the queue; when the queue is full the loop blocks (back-pressure).
+        internal queue. Reject excess new chats rather than blocking
+        the dispatch of prompt replies and stops.
         """
         self._stopping = False
         self._workers = [
@@ -482,7 +486,7 @@ class InboundConsumer:
                         del self._held[key]
                         break
                     msg = held.popleft()
-                    if not self._stopping and not self._work_queue.full():
+                    if not self._stopping:
                         # Give other ready chats a turn before this one's next.
                         self._work_queue.put_nowait(msg)
                         break
@@ -516,9 +520,9 @@ class InboundConsumer:
             stop()
             return
 
+        limit = self._max_pending
         if session_key in self._held:
             held = self._held[session_key]
-            limit = self._work_queue.maxsize
             if limit > 0 and len(held) >= limit:
                 await self._reply(msg, BUSY_THREAD_GAVE_UP_NOTICE)
                 return
@@ -527,8 +531,11 @@ class InboundConsumer:
                 await self._reply(msg, BUSY_THREAD_WAIT_NOTICE)
             return
 
+        if limit > 0 and self._work_queue.qsize() >= limit:
+            await self._reply(msg, READY_QUEUE_FULL_NOTICE)
+            return
+        self._work_queue.put_nowait(msg)
         self._held[session_key] = deque()
-        await self._work_queue.put(msg)
 
     async def _run_turn(self, msg: InboundMessage) -> None:
         # An earlier turn may have claimed all of a bare mention's history.
@@ -544,10 +551,10 @@ class InboundConsumer:
             )
 
     @asynccontextmanager
-    async def _wait_for_resume(
-        self, session_key: str, thread_id: str
+    async def _interruptible_resume(
+        self, session_key: str, *, busy_thread: str | None = None
     ) -> AsyncIterator[None]:
-        """Keep waiting for the first event only while the thread is busy."""
+        """Accept stops during the status check, wait notice and queued first event."""
         stopped = False
         loop = asyncio.get_running_loop()
 
@@ -557,7 +564,7 @@ class InboundConsumer:
             if not timer.expired():
                 timer.reschedule(loop.time())
 
-        async def check_idle() -> None:
+        async def check_idle(thread_id: str) -> None:
             while True:
                 await asyncio.sleep(self._inference_timeout)
                 try:
@@ -577,13 +584,18 @@ class InboundConsumer:
         try:
             async with asyncio.timeout(None) as timer:
                 self._resume_stops[session_key] = stop
-                watcher = asyncio.create_task(check_idle())
+                watcher = (
+                    asyncio.create_task(check_idle(busy_thread))
+                    if busy_thread is not None
+                    else None
+                )
                 try:
                     yield
                 finally:
                     del self._resume_stops[session_key]
-                    watcher.cancel()
-                    await asyncio.gather(watcher, return_exceptions=True)
+                    if watcher is not None:
+                        watcher.cancel()
+                        await asyncio.gather(watcher, return_exceptions=True)
         except (TimeoutError, StopAsyncIteration):
             if not stopped:
                 raise
@@ -787,7 +799,9 @@ class InboundConsumer:
                             )
                         ),
                         self._inference_timeout,
-                        first_wait=self._wait_for_resume(session_key, thread_id)
+                        first_wait=self._interruptible_resume(
+                            session_key, busy_thread=thread_id
+                        )
                         if queued
                         else None,
                     )
@@ -1043,11 +1057,12 @@ class InboundConsumer:
                 # Sent at once also when the step's other tasks still run: the
                 # server queues it behind them, ahead of any later message, and
                 # it gets no event until its run starts.
-                queued = not await self.graph_gateway.wait_until_idle(
-                    self._target, thread_id, timeout=0
-                )
-                if queued and person_answered:
-                    await self._reply(msg, RESUME_WAIT_NOTICE)
+                async with self._interruptible_resume(session_key):
+                    queued = not await self.graph_gateway.wait_until_idle(
+                        self._target, thread_id, timeout=0
+                    )
+                    if queued and person_answered:
+                        await self._reply(msg, RESUME_WAIT_NOTICE)
                 # continue to next HITL round
 
             # Round budget exhausted. Close the parked checkpoint without

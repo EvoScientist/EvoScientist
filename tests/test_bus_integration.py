@@ -6,6 +6,7 @@ thread to set a response via ``_set_channel_response()``.
 """
 
 import asyncio
+from contextlib import suppress
 
 import pytest
 
@@ -133,8 +134,50 @@ async def test_group_history_survives_prompt_reply(workspace, monkeypatch, reply
         await task
 
 
+async def test_full_ready_queue_gives_other_chat_a_turn(workspace):
+    started = asyncio.Event()
+    ready = asyncio.Event()
+
+    async def stream(request):
+        if request.message == "first":
+            started.set()
+            await ready.wait()
+        yield {"type": "done", "content": request.message}
+
+    def received(msg):
+        if msg.chat_id == "b":
+            ready.set()
+
+    consumer = stub_consumer(
+        workspace,
+        FakeGraphGateway(stream=stream),
+        max_concurrent=1,
+        max_pending=1,
+        on_message_received=received,
+    )
+    bus = consumer.bus
+    task = asyncio.create_task(consumer.run())
+    try:
+        async with asyncio.timeout(5):
+            for chat, text in [("a", "first"), ("a", "follow-up"), ("b", "other")]:
+                await bus.publish_inbound(
+                    InboundMessage(
+                        channel="stub", sender_id="u", chat_id=chat, content=text
+                    )
+                )
+                if text == "first":
+                    await started.wait()
+            replies = [(await bus.consume_outbound()).content for _ in range(3)]
+            assert replies == ["first", "other", "follow-up"]
+    finally:
+        ready.set()
+        await consumer.stop()
+        await task
+
+
+@pytest.mark.parametrize("phase", ["status", "notice", "full", "stream"])
 async def test_queued_answer_can_be_stopped_without_blocking_other_chats(
-    workspace, monkeypatch
+    workspace, monkeypatch, phase
 ):
     from EvoScientist.channels.consumer import (
         BUSY_THREAD_GAVE_UP_NOTICE,
@@ -161,7 +204,27 @@ async def test_queued_answer_can_be_stopped_without_blocking_other_chats(
 
     gateway = FakeGraphGateway(stream=stream)
     gateway.idle = False
-    consumer = stub_consumer(workspace, gateway, max_concurrent=2, max_pending=2)
+    slots = 1 if phase == "full" else 2
+    consumer = stub_consumer(
+        workspace, gateway, max_concurrent=slots, max_pending=slots
+    )
+    if phase == "status":
+
+        async def read_status(target, thread_id, *, timeout):
+            waiting.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(gateway, "wait_until_idle", read_status)
+    elif phase == "notice":
+        publish = consumer.bus.publish_outbound
+
+        async def send_notice(msg):
+            if msg.content == RESUME_WAIT_NOTICE:
+                waiting.set()
+                await asyncio.Event().wait()
+            await publish(msg)
+
+        monkeypatch.setattr(consumer.bus, "publish_outbound", send_notice)
 
     async def send(text, chat="first"):
         await consumer.bus.publish_inbound(
@@ -177,8 +240,26 @@ async def test_queued_answer_can_be_stopped_without_blocking_other_chats(
         assert "Approval Required" in await receive()
         await send("1")
         assert await receive() == APPROVED_FEEDBACK
-        assert await receive() == RESUME_WAIT_NOTICE
         await asyncio.wait_for(waiting.wait(), 3)
+        if phase in ("status", "notice"):
+            await send("/stop")
+            assert await receive() == "Stop requested."
+            assert gateway.cancelled == [gateway.requests[0].thread_id]
+            assert len(gateway.requests) == 1
+            return
+
+        assert await receive() == RESUME_WAIT_NOTICE
+        if phase == "full":
+            await send("other", "second")
+            await send("overflow", "third")
+            await send("/stop")
+            assert "try again" in (await receive()).lower()
+            assert await receive() == "Stop requested."
+            assert await receive() == "other"
+            await send("retry", "third")
+            assert await receive() == "retry"
+            return
+
         await send("one")
         assert await receive() == BUSY_THREAD_WAIT_NOTICE
         await send("two")
@@ -195,7 +276,9 @@ async def test_queued_answer_can_be_stopped_without_blocking_other_chats(
         assert [r.message for r in gateway.requests[2:]] == ["other", "one", "two"]
     finally:
         await consumer.stop()
-        await task
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
 
 async def test_group_history_debounce_includes_chatter_between_mentions():
