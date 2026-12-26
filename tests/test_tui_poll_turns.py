@@ -43,6 +43,7 @@ from tests.fakes.common import BusLoopThread, FakeGraphGateway, FakeThreadStore
 from tests.fakes.tui import (
     NoHistory,
     capture_app,
+    finish_turns,
     prepare_app,
     submit,
     system_lines,
@@ -1319,8 +1320,8 @@ async def test_a_failed_turn_shows_its_message_and_for_a_key_the_hint(
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
         prepare_app(app, workspace, FakeGraphGateway(stream=fail))
-        await app._stream_with_widgets("hello")
-        await pilot.pause()
+        await submit(app, "hello")
+        await finish_turns(app, pilot)
 
         lines = system_lines(app)
         assert lines[lines.index(f"Error: {message}") + 1 :] == hint
