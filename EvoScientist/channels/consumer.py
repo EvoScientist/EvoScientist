@@ -11,9 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable, Collection
-from contextlib import aclosing
+from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -52,9 +52,6 @@ logger = logging.getLogger(__name__)
 # A message that finds the conversation's thread busy with an earlier run is
 # sent again once the run ends, for at most this long.
 BUSY_THREAD_RETRY_SECONDS = 600.0
-# An answer sent while the step's other tasks still run is queued behind them
-# on the server: its run gets this long to start, instead of the idle timeout.
-RESUME_WAIT_SECONDS = 3600.0
 RESUME_WAIT_NOTICE = (
     "The other tasks of this step are still running; your answer is applied "
     "when they finish."
@@ -74,7 +71,6 @@ PAUSE_NOT_CLOSED_NOTICE = (
 
 T = TypeVar("T")
 
-_MAX_CHAT_LOCKS = 10_000
 _MAX_SESSIONS = 10_000
 
 
@@ -88,19 +84,23 @@ class ConsumerMetrics:
     total_timeouts: int = 0
 
 
+class _ResumeStopped(Exception):
+    """The chat stopped an answer before its first event."""
+
+
 async def _timeout_aiter(
     agen: AsyncIterator[T],
     idle_timeout: float,
     *,
-    first_timeout: float | None = None,
+    first_wait: AbstractAsyncContextManager | None = None,
 ) -> AsyncIterator[T]:
     """Wrap an async iterator with a per-yield idle timeout.
 
     If ``__anext__()`` does not produce a value within *idle_timeout*
     seconds, :class:`asyncio.TimeoutError` is raised.  Continuous
     yielding resets the timer each time, so only a truly stalled
-    generator will trigger the timeout.  *first_timeout*, when given, is
-    the time allowed for the first value only.
+    generator will trigger the timeout. A queued answer can supply its own
+    interruptible wait for the first event.
 
     The timeout uses :func:`asyncio.timeout` rather than
     :func:`asyncio.wait_for`: before Python 3.12 ``wait_for`` runs the
@@ -108,15 +108,14 @@ async def _timeout_aiter(
     different task and context than the one that later closes it.
     """
     ait = agen.__aiter__()
-    timeout = idle_timeout if first_timeout is None else first_timeout
     try:
         while True:
             try:
-                async with asyncio.timeout(timeout):
+                async with first_wait or asyncio.timeout(idle_timeout):
                     item = await ait.__anext__()
             except StopAsyncIteration:
                 return
-            timeout = idle_timeout
+            first_wait = None
             yield item
     finally:
         if hasattr(ait, "aclose"):
@@ -297,8 +296,8 @@ class InboundConsumer:
     max_concurrent:
         Number of worker coroutines (= max parallel inferences).
     max_pending:
-        Maximum depth of the internal work queue.  When full, the
-        consumer loop blocks (back-pressure).
+        Maximum depth of the ready queue and of each chat backlog.
+        A full chat still accepts prompt replies and stops.
     drain_timeout:
         Seconds to wait for in-flight workers to finish during ``stop()``.
     """
@@ -340,8 +339,10 @@ class InboundConsumer:
             OrderedDict()
         )  # session_key -> thread_id (LRU)
 
-        # Per-chat locks: same chat is processed serially (bounded)
-        self._chat_locks: dict[str, asyncio.Lock] = {}
+        # Only one turn per chat enters the worker pool. Later messages wait
+        # here without occupying the workers that serve other chats.
+        self._held: dict[str, deque[InboundMessage]] = {}
+        self._resume_stops: dict[str, Callable[[], None]] = {}
 
         # Inference timeout
         self._inference_timeout = inference_timeout
@@ -421,7 +422,7 @@ class InboundConsumer:
                     break
                 if self._stopping:
                     break
-                await self._work_queue.put(msg)  # blocks when full (back-pressure)
+                await self._handle_message(msg)
         finally:
             if not self._stopping:
                 await self.stop()
@@ -430,7 +431,7 @@ class InboundConsumer:
         """Gracefully drain in-flight work and shut down workers."""
         self._stopping = True
         logger.info("Consumer stopping: draining in-flight messages...")
-        pending_count = self._work_queue.qsize()
+        pending_count = self.pending_count
 
         # Send a None sentinel per worker so each exits its loop
         for _ in self._workers:
@@ -457,6 +458,8 @@ class InboundConsumer:
                 f"{pending_count} were pending"
             )
         self._workers.clear()
+        self._held.clear()
+        self._work_queue = asyncio.Queue(maxsize=self._work_queue.maxsize)
 
     # ── workers ──
 
@@ -465,11 +468,24 @@ class InboundConsumer:
         while True:
             msg = await self._work_queue.get()
             if msg is None:
+                self._work_queue.task_done()
                 break  # shutdown sentinel
+            key = msg.session_key
+            held = self._held[key]
             try:
-                await self._handle_message(msg)
-            except Exception:
-                logger.exception(f"Worker {worker_id} unhandled error")
+                while True:
+                    try:
+                        await self._run_turn(msg)
+                    except Exception:
+                        logger.exception(f"Worker {worker_id} unhandled error")
+                    if not held:
+                        del self._held[key]
+                        break
+                    msg = held.popleft()
+                    if not self._stopping and not self._work_queue.full():
+                        # Give other ready chats a turn before this one's next.
+                        self._work_queue.put_nowait(msg)
+                        break
             finally:
                 self._work_queue.task_done()
 
@@ -483,12 +499,6 @@ class InboundConsumer:
 
         session_key = msg.session_key  # "channel:chat_id"
 
-        # Lazily create per-chat lock; evict stale locks when too many
-        if session_key not in self._chat_locks:
-            self._chat_locks[session_key] = asyncio.Lock()
-            if len(self._chat_locks) > _MAX_CHAT_LOCKS:
-                self._evict_chat_locks()
-
         self._metrics.total_processed += 1
 
         # Reply interception: if a prompt (ask_user question or HITL
@@ -501,36 +511,84 @@ class InboundConsumer:
         ):
             return
 
-        # Resolved only for real agent turns — a consumed prompt reply must
-        # not create a graph thread or touch the chat-session LRU.
-        channel = self._get_channel(msg.channel)
+        stop = self._resume_stops.get(session_key)
+        if stop and is_stop_command(msg.content):
+            stop()
+            return
 
-        async with self._chat_locks[session_key]:
-            # An earlier turn may have claimed all of a bare mention's history.
-            if not msg.content and not msg.media and not msg.agent_content:
+        if session_key in self._held:
+            held = self._held[session_key]
+            limit = self._work_queue.maxsize
+            if limit > 0 and len(held) >= limit:
+                await self._reply(msg, BUSY_THREAD_GAVE_UP_NOTICE)
                 return
-            # Under the lock: the turn before may have dropped the chat's
-            # thread (a pause it could not close).
-            thread_id = await self._get_thread_id(session_key)
-            refeed = await self._stream_with_hitl(msg, channel, thread_id, session_key)
+            held.append(msg)
+            if stop:
+                await self._reply(msg, BUSY_THREAD_WAIT_NOTICE)
+            return
 
-        # An unrecognized reply to a pending approval rejects the action and
-        # then becomes a new agent turn. The lock was released above, so the
-        # previous turn has fully unwound before the refeed turn acquires it.
-        # Loops in case the refeed turn hits another approval that is again
-        # answered with unparseable text.
-        while refeed is not None:
-            channel = self._get_channel(refeed.channel)
-            session_key = refeed.session_key
-            if session_key not in self._chat_locks:
-                self._chat_locks[session_key] = asyncio.Lock()
-                if len(self._chat_locks) > _MAX_CHAT_LOCKS:
-                    self._evict_chat_locks()
-            async with self._chat_locks[session_key]:
-                thread_id = await self._get_thread_id(session_key)
-                refeed = await self._stream_with_hitl(
-                    refeed, channel, thread_id, session_key
-                )
+        self._held[session_key] = deque()
+        await self._work_queue.put(msg)
+
+    async def _run_turn(self, msg: InboundMessage) -> None:
+        # An earlier turn may have claimed all of a bare mention's history.
+        if not msg.content and not msg.media and not msg.agent_content:
+            return
+        # Resolve the thread only now: the previous turn may have dropped it.
+        # An unrecognized approval reply becomes a new turn in this same chat.
+        turn: InboundMessage | None = msg
+        while turn is not None:
+            thread_id = await self._get_thread_id(turn.session_key)
+            turn = await self._stream_with_hitl(
+                turn, self._get_channel(turn.channel), thread_id, turn.session_key
+            )
+
+    @asynccontextmanager
+    async def _wait_for_resume(
+        self, session_key: str, thread_id: str
+    ) -> AsyncIterator[None]:
+        """Keep waiting for the first event only while the thread is busy."""
+        stopped = False
+        loop = asyncio.get_running_loop()
+
+        def stop() -> None:
+            nonlocal stopped
+            stopped = True
+            if not timer.expired():
+                timer.reschedule(loop.time())
+
+        async def check_idle() -> None:
+            while True:
+                await asyncio.sleep(self._inference_timeout)
+                try:
+                    async with asyncio.timeout(self._inference_timeout):
+                        if not await self.graph_gateway.wait_until_idle(
+                            self._target, thread_id, timeout=0
+                        ):
+                            continue
+                except Exception:
+                    logger.warning(
+                        "Cannot confirm thread %s is busy", thread_id, exc_info=True
+                    )
+                timer.reschedule(loop.time())
+                return
+
+        # Keep the stream in the worker's task and context, including aclose.
+        try:
+            async with asyncio.timeout(None) as timer:
+                self._resume_stops[session_key] = stop
+                watcher = asyncio.create_task(check_idle())
+                try:
+                    yield
+                finally:
+                    del self._resume_stops[session_key]
+                    watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
+        except (TimeoutError, StopAsyncIteration):
+            if not stopped:
+                raise
+        if stopped:
+            raise _ResumeStopped
 
     async def _reply(self, msg: InboundMessage, text: str) -> None:
         """Send *text* to the chat *msg* came from."""
@@ -659,9 +717,7 @@ class InboundConsumer:
             # Which calls carry this chat's grant: see ``_hitl_when``.
             approve_all_carry = self._approval_policy.is_session_granted(session_key)
 
-            # Longer than the idle timeout for an answer queued behind the
-            # step's other tasks.
-            first_event_timeout: float | None = None
+            queued = False
 
             from ..EvoScientist import file_tool_routes
             from ..stream.display import (
@@ -731,7 +787,9 @@ class InboundConsumer:
                             )
                         ),
                         self._inference_timeout,
-                        first_timeout=first_event_timeout,
+                        first_wait=self._wait_for_resume(session_key, thread_id)
+                        if queued
+                        else None,
                     )
                 ) as events:
                     async for event in events:
@@ -943,8 +1001,7 @@ class InboundConsumer:
                         # pending action, confirms with reject feedback, and is
                         # then processed as a new agent turn once the parked
                         # pauses are closed, so the new turn does not land on
-                        # them. The refeed is returned to ``_handle_message``
-                        # so chat-lock ordering stays serialized.
+                        # them. Refeed it before the next held message.
                         await io.send(REJECTED_FEEDBACK)
                         # In this flow, the final wait_reply call is exactly the
                         # unrecognized approval reply. ask_user does not read this.
@@ -986,13 +1043,11 @@ class InboundConsumer:
                 # Sent at once also when the step's other tasks still run: the
                 # server queues it behind them, ahead of any later message, and
                 # it gets no event until its run starts.
-                first_event_timeout = None
-                if not await self.graph_gateway.wait_until_idle(
+                queued = not await self.graph_gateway.wait_until_idle(
                     self._target, thread_id, timeout=0
-                ):
-                    first_event_timeout = RESUME_WAIT_SECONDS
-                    if person_answered:
-                        await self._reply(msg, RESUME_WAIT_NOTICE)
+                )
+                if queued and person_answered:
+                    await self._reply(msg, RESUME_WAIT_NOTICE)
                 # continue to next HITL round
 
             # Round budget exhausted. Close the parked checkpoint without
@@ -1007,6 +1062,12 @@ class InboundConsumer:
             if final_content.strip():
                 await io.send(final_content)
             await io.send(HITL_BUDGET_STOP_NOTICE)
+
+        except _ResumeStopped:
+            from ..backends import stop_thread_runs
+
+            await stop_thread_runs(self.graph_gateway, self._target, thread_id)
+            await self._reply(msg, "Stop requested.")
 
         except TimeoutError:
             self._metrics.total_timeouts += 1
@@ -1027,7 +1088,7 @@ class InboundConsumer:
 
         except ThreadBusyError:
             # The thread is still busy with an earlier run; the message is
-            # sent again once it is idle, still under this chat's lock.
+            # sent again once it is idle, ahead of this chat's later messages.
             if retry_if_busy:
                 await self._reply(msg, BUSY_THREAD_WAIT_NOTICE)
                 if channel:
@@ -1071,7 +1132,7 @@ class InboundConsumer:
     @property
     def pending_count(self) -> int:
         """Number of messages waiting in the work queue."""
-        return self._work_queue.qsize()
+        return self._work_queue.qsize() + sum(map(len, self._held.values()))
 
     @property
     def active_workers(self) -> int:
@@ -1089,7 +1150,7 @@ class InboundConsumer:
             "total_timeouts": m.total_timeouts,
             "pending": self.pending_count,
             "active_workers": self.active_workers,
-            "chat_locks": len(self._chat_locks),
+            "chat_locks": len(self._held),
             "sessions": len(self._sessions),
         }
 
@@ -1122,11 +1183,3 @@ class InboundConsumer:
         if payload.get("status") == "cancelled" and is_stop_command(io.last_reply):
             return None
         return payload
-
-    # ── internal ──
-
-    def _evict_chat_locks(self) -> None:
-        """Remove chat locks that are not currently held."""
-        stale = [k for k, lock in self._chat_locks.items() if not lock.locked()]
-        for k in stale[: max(1, len(stale) // 2)]:
-            del self._chat_locks[k]

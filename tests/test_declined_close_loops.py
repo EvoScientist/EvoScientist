@@ -899,6 +899,7 @@ class TestConsumerClosesAtADecline:
             ("approval", True, None),
             ("approval", True, "stalls"),
             ("approval", True, "idle"),
+            ("approval", True, "idle before first event"),
             ("question", True, None),
             ("cancelled question", True, None),
         ],
@@ -907,6 +908,7 @@ class TestConsumerClosesAtADecline:
             "busy",
             "busy, then stalls after its first event",
             "busy, then idle at the next answer",
+            "idle without a first event",
             "busy at a question's answer",
             "busy at a cancelled question",
         ],
@@ -915,8 +917,8 @@ class TestConsumerClosesAtADecline:
         self, tmp_path, pause, busy, then
     ):
         """An answer sent while the step's other tasks run gets no event until
-        they end: its first event is given longer than the idle timeout, and a
-        person who answered is told once. A session grant's answer and a
+        they end: extend its first wait only while the thread stays busy.
+        A person who answered is told once. A session grant's answer and a
         cancelled question get no notice, and an answer sent to an idle thread
         keeps the idle timeout."""
         agent = _parked_agent()
@@ -928,10 +930,13 @@ class TestConsumerClosesAtADecline:
         async def _fake_stream(_request):
             call = len(gateway.requests)
             if call > 1:
-                if then == "idle":
+                if then == "idle before first event":
                     gateway.busy_until_waited = False
+                    await asyncio.Event().wait()
                 # The resume's run starts after the idle timeout has passed.
                 await asyncio.sleep(idle_timeout * 3)
+                if then == "idle":
+                    gateway.busy_until_waited = False
             if call < last_call:
                 if pause != "approval":
                     yield {
@@ -965,7 +970,8 @@ class TestConsumerClosesAtADecline:
 
         told = busy and not cancelled
         assert sent.count(RESUME_WAIT_NOTICE) == (1 if told else 0)
-        assert len(gateway.requests) == (last_call if busy else 2)
+        reached_next = busy and then != "idle before first event"
+        assert len(gateway.requests) == (last_call if reached_next else 2)
 
     async def test_an_unrecognized_reply_resumes_the_approved_sibling_first(
         self, tmp_path

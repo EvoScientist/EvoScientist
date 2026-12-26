@@ -85,7 +85,7 @@ async def test_group_history_survives_prompt_reply(workspace, monkeypatch, reply
             yield {"type": "done", "content": "ok"}
 
     gateway = FakeGraphGateway(stream=stream)
-    consumer = stub_consumer(workspace, gateway)
+    consumer = stub_consumer(workspace, gateway, max_concurrent=2)
     ch = GroupChannel()
     ch.set_bus(consumer.bus)
     ch.initial_debounce = 0
@@ -128,6 +128,71 @@ async def test_group_history_survives_prompt_reply(workspace, monkeypatch, reply
         await ch.queue_message(await ch.incoming("@bot next"))
         assert await receive() == "ok"
         assert [r.message for r in gateway.requests[turns:]] == ["[from: u1] next"]
+    finally:
+        await consumer.stop()
+        await task
+
+
+async def test_queued_answer_can_be_stopped_without_blocking_other_chats(
+    workspace, monkeypatch
+):
+    from EvoScientist.channels.consumer import (
+        BUSY_THREAD_GAVE_UP_NOTICE,
+        BUSY_THREAD_WAIT_NOTICE,
+        RESUME_WAIT_NOTICE,
+    )
+    from EvoScientist.channels.interaction import APPROVED_FEEDBACK
+
+    no_config_rule(monkeypatch)
+    waiting = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def stream(request):
+        if request.message == "start":
+            yield interrupt_event(1)
+        elif not isinstance(request.message, str):
+            try:
+                waiting.set()
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+        else:
+            yield {"type": "done", "content": request.message}
+
+    gateway = FakeGraphGateway(stream=stream)
+    gateway.idle = False
+    consumer = stub_consumer(workspace, gateway, max_concurrent=2, max_pending=2)
+
+    async def send(text, chat="first"):
+        await consumer.bus.publish_inbound(
+            InboundMessage(channel="stub", sender_id="u", chat_id=chat, content=text)
+        )
+
+    async def receive():
+        return (await asyncio.wait_for(consumer.bus.consume_outbound(), 3)).content
+
+    task = asyncio.create_task(consumer.run())
+    try:
+        await send("start")
+        assert "Approval Required" in await receive()
+        await send("1")
+        assert await receive() == APPROVED_FEEDBACK
+        assert await receive() == RESUME_WAIT_NOTICE
+        await asyncio.wait_for(waiting.wait(), 3)
+        await send("one")
+        assert await receive() == BUSY_THREAD_WAIT_NOTICE
+        await send("two")
+        assert await receive() == BUSY_THREAD_WAIT_NOTICE
+        await send("other", "second")
+        assert await receive() == "other"
+        await send("overflow")
+        assert await receive() == BUSY_THREAD_GAVE_UP_NOTICE
+        await send("/stop")
+        assert await receive() == "Stop requested."
+        assert closed.is_set()
+        assert gateway.cancelled == [gateway.requests[0].thread_id]
+        assert [await receive(), await receive()] == ["one", "two"]
+        assert [r.message for r in gateway.requests[2:]] == ["other", "one", "two"]
     finally:
         await consumer.stop()
         await task
