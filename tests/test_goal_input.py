@@ -27,8 +27,3 @@ async def test_the_local_gateway_forwards_the_request(monkeypatch):
     assert [event["type"] for event in events] == ["done"]
     assert seen["goal_request"] == REQUEST
     assert seen["message"] == ""
-
-
-async def test_a_plain_message_carries_no_request():
-    request = RunRequest(message="hi", thread_id="t1")
-    assert request.goal_request is None

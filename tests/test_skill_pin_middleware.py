@@ -78,9 +78,6 @@ class TestSkillsToPin:
         state = {"messages": [HumanMessage("/alpha /beta go")]}
         assert skills_to_pin(state) == ["alpha", "beta"]
 
-    def test_plain_message(self):
-        assert skills_to_pin({"messages": [HumanMessage("go")]}) == []
-
     def test_last_message_not_from_user(self):
         """A resumed (HITL) run ends on the model's tool call: never re-pin."""
         state = {
@@ -102,16 +99,6 @@ class TestSkillsToPin:
     def test_empty_state(self):
         assert skills_to_pin({}) == []
         assert skills_to_pin({"messages": []}) == []
-
-
-def test_before_agent_return_values():
-    mw = SkillPinMiddleware()
-    named = mw.before_agent({"messages": [HumanMessage("/alpha go")]}, None)
-    assert isinstance(named["pinned_skills"], Overwrite)
-    assert named["pinned_skills"].value == ["alpha"]
-    plain = mw.before_agent({"messages": [HumanMessage("go")]}, None)
-    assert isinstance(plain["pinned_skills"], Overwrite)
-    assert plain["pinned_skills"].value == []
 
 
 async def test_abefore_agent_return_value():

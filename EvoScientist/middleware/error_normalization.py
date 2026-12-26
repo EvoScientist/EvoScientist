@@ -3,8 +3,7 @@ model boundary and re-raise as a normalized non-dataclass wrapper.
 
 Some provider SDKs (openrouter.errors.* today) decorate their exception
 classes with ``@dataclass``. When langgraph_api emits an SSE error
-frame via ``json_dumpb`` → ``orjson.dumps(obj, default=default,
-option=OPT_SERIALIZE_DATACLASS)``, orjson's dataclass fast-path
+frame via ``serde.json_dumpb``, its JSON encoder's dataclass fast-path
 enumerates the fields directly and skips the ``default=`` hook that
 builds our envelope. The wire payload comes out as
 ``{"message": …, "status_code": …, "body": …, "headers": null,
@@ -19,45 +18,62 @@ recognized provider SDK client, wraps the exception in a
 ``Exception`` subclass, not a dataclass). The wrapper carries the SSE
 envelope pre-baked on its instance attributes.
 
-Contract: the wrap decision is based on the **model**, not the
-exception. Every exception raised inside a call to a recognized
-provider model gets wrapped — SDK exceptions, httpx errors,
+Contract: apart from the pass-through exceptions below, the wrap decision
+is based on the **model**, not the exception. Exceptions raised inside a
+call to a recognized provider model get wrapped — SDK exceptions, httpx errors,
 langchain-wrapper failures, and even builtins like ``RuntimeError``.
 At the middleware boundary we can tell which provider was in use, but
 not the exception's precise origin; a uniform envelope is more useful
 to the WebUI than gambling on the exception class. If the model isn't
 from a recognized provider, or the request carries no ``.model``, the
 exception re-raises unchanged and upstream's whitelist / catch-all
-behavior takes over.
+behavior takes over. LangGraph handles its own signals, deepagents'
+summarization middleware handles context overflow, and its task tool turns
+sync subagent refusals into notices for the parent model. Other refusals
+are normalized so the WebUI can display their message.
 """
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from dataclasses import replace
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from langchain.agents.middleware.types import (
     AgentMiddleware,
     ModelRequest,
     ModelResponse,
 )
+from langchain_core.exceptions import ModelAuthenticationError
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages.tool import tool_call
+from langchain_core.utils.json import parse_partial_json
+
+from .tool_history_repair import _is_blank_tool_call_id
 
 if TYPE_CHECKING:
     from ..llm.errors import ProviderStreamError
 
 
 class ModelOutputTruncatedError(RuntimeError):
-    """The provider exhausted its output budget before producing an answer."""
+    """The provider exhausted its output budget before producing an answer or a
+    whole tool call."""
 
 
-_TRUNCATED_FINISH_REASONS = frozenset(
-    {
-        "length",
-        "max_tokens",
-        "max_output_tokens",
-        "max_completion_tokens",
-        "incomplete",
-    }
+# Some servers send the reason twice, and merged chunks join the two ("lengthlength").
+_TRUNCATED_FINISH_REASON = re.compile(
+    "(length|max_tokens|max_output_tokens|max_completion_tokens"
+    "|model_context_window_exceeded|incomplete)+"
+)
+# Some servers leave a half call out; then this answers the whole one before it.
+_CUT_OFF_RESULT = (
+    "Not run: your reply reached the output limit, which may have cut this call "
+    "short. Make it again in a shorter reply: fewer calls at once, and long "
+    "content in parts."
 )
 
 
@@ -102,8 +118,6 @@ def _has_answer_content(content: object) -> bool:
 
 def _error_finished_message(response: ModelResponse):
     """Return the last AI message when the provider ended it with ``finish_reason == "error"``."""
-    from langchain_core.messages import AIMessage
-
     messages = getattr(response, "result", None) or []
     message = next(
         (item for item in reversed(messages) if isinstance(item, AIMessage)), None
@@ -115,38 +129,93 @@ def _error_finished_message(response: ModelResponse):
     return message if reason == "error" else None
 
 
-def _truncated_empty_message(response: ModelResponse):
-    """Return the empty truncated AI message in *response*, if present."""
-    from langchain_core.messages import AIMessage
+def _ends_in_half_call(message: AIMessage) -> bool:
+    """Whether the last unparsed call of *message* is JSON that never closes."""
+    if not message.invalid_tool_calls:
+        return False
+    args = (message.invalid_tool_calls[-1]["args"] or "").strip()
+    try:
+        json.JSONDecoder(strict=False).raw_decode(args)
+    except ValueError:
+        with suppress(ValueError):
+            return isinstance(parse_partial_json(args), dict)
+    return False
 
-    if getattr(response, "structured_response", None) is not None:
-        return None
-    messages = getattr(response, "result", None) or []
-    message = next(
-        (item for item in reversed(messages) if isinstance(item, AIMessage)), None
-    )
-    if message is None:
-        return None
-    if _has_answer_content(message.content):
-        return None
-    if message.tool_calls or getattr(message, "invalid_tool_calls", None):
+
+def _truncated_message(response: ModelResponse):
+    """Return the AI message that ends *response*, if the provider cut it off."""
+    messages = getattr(response, "result", None) or [None]
+    message = messages[-1]
+    # With a fallback chain this runs twice: by then the call's answer is last.
+    if not isinstance(message, AIMessage):
         return None
 
+    # Some servers call a reply finished that ends inside a tool call.
+    if _ends_in_half_call(message):
+        return message
     metadata = message.response_metadata or {}
+    # OpenRouter does so for most models; the native reason then names the limit.
     reasons = {
         str(metadata.get(key, "")).strip().lower()
-        for key in ("finish_reason", "stop_reason", "status")
+        for key in (
+            "finish_reason",
+            "native_finish_reason",
+            "stop_reason",
+            "done_reason",
+            "status",
+        )
     }
     incomplete_details = metadata.get("incomplete_details")
     if isinstance(incomplete_details, dict):
         reasons.add(str(incomplete_details.get("reason", "")).strip().lower())
-    if reasons.isdisjoint(_TRUNCATED_FINISH_REASONS):
-        return None
-    return message
+    return message if any(map(_TRUNCATED_FINISH_REASON.fullmatch, reasons)) else None
 
 
-def _check_truncated_output(response: ModelResponse) -> ModelResponse:
-    """Raise a visible error instead of silently accepting an empty answer."""
+def _answer_cut_off_call(
+    request: ModelRequest, response: ModelResponse, message: AIMessage
+) -> ModelResponse:
+    """Answer the last tool call of the truncated *message* instead of running it
+    on half its arguments. The complete calls before it still run."""
+    whole, unparsed = message.tool_calls, message.invalid_tool_calls
+    if _ends_in_half_call(message) or not whole:
+        *unparsed, last = unparsed
+        # Among the calls again: a reply without any ends the turn.
+        cut_off = tool_call(name=last["name"], args={}, id=last["id"])
+    else:
+        # Merged chunks complete a half call, which then looks whole.
+        *whole, cut_off = whole
+    if _is_blank_tool_call_id(cut_off["id"]):
+        # One result answers every call with the same id.
+        cut_off = {**cut_off, "id": str(uuid4())}
+
+    # Each try costs a whole output budget, and nothing else ends the loop. The
+    # request's own messages may be summarized or hold results added for it.
+    messages = request.state["messages"]
+    earlier = [m.content for m in messages if not isinstance(m, AIMessage)]
+    if not whole and earlier[-2:] == [_CUT_OFF_RESULT] * 2:
+        raise ModelOutputTruncatedError(
+            "The model reached its output limit inside a tool call three times in a "
+            "row, so the call never ran. Ask for smaller steps, lower "
+            "reasoning_effort, or increase the provider output-token limit."
+        )
+
+    reply = message.model_copy(
+        update={"tool_calls": [*whole, cut_off], "invalid_tool_calls": unparsed}
+    )
+    answer = ToolMessage(
+        _CUT_OFF_RESULT,
+        name=cut_off["name"],
+        tool_call_id=cut_off["id"],
+        status="error",
+    )
+    return replace(response, result=[*response.result[:-1], reply, answer])
+
+
+def _check_truncated_output(
+    request: ModelRequest, response: ModelResponse
+) -> ModelResponse:
+    """Raise a visible error instead of silently accepting an empty answer, and
+    answer a tool call that was cut off instead of running it."""
     from ..llm.errors import ModelErrorFinishError
 
     # Checked first and regardless of content or tool calls: the error finish
@@ -154,8 +223,12 @@ def _check_truncated_output(response: ModelResponse) -> ModelResponse:
     errored = _error_finished_message(response)
     if errored is not None:
         raise ModelErrorFinishError(errored)
-    message = _truncated_empty_message(response)
+    message = _truncated_message(response)
     if message is None:
+        return response
+    if message.tool_calls or message.invalid_tool_calls:
+        return _answer_cut_off_call(request, response, message)
+    if _has_answer_content(message.content):
         return response
     metadata = message.response_metadata or {}
     reason = (
@@ -170,6 +243,54 @@ def _check_truncated_output(response: ModelResponse) -> ModelResponse:
         "reasoning with none when supported, or increase the provider "
         "output-token limit."
     )
+
+
+def _check_refusal_output(response: ModelResponse) -> ModelResponse:
+    """Catch response-level refusals missing from v3's assembled content blocks."""
+    from langchain_core.exceptions import ModelRefusalError
+
+    for message in getattr(response, "result", None) or []:
+        if not isinstance(message, AIMessage):
+            continue
+        if message.response_metadata.get("stop_reason") != "refusal":
+            continue
+        # v3 marks the assembled list as v1, bypassing the Anthropic
+        # translator that normally derives this block from stop_details.
+        # (langchain-ai/langchain#42026)
+        details = message.response_metadata.get("stop_details")
+        if not isinstance(details, dict):
+            details = {}
+        refusal = {"type": "refusal", "refusal": details.get("explanation") or ""}
+        if category := details.get("category"):
+            refusal["extras"] = {"category": category}
+        content = [*message.content_blocks, refusal]
+        message = message.model_copy(update={"content": content})
+        raise ModelRefusalError.from_refusal(refusal, raw_message=message)
+    return response
+
+
+class ModelRefusalDetectionMiddleware(AgentMiddleware):
+    """Raise ModelRefusalError for refusals recorded only in response metadata.
+
+    List it after ModelCallBoundaryMiddleware: each fallback attempt is checked,
+    and a refused attempt's streamed output is dropped like a failed one's.
+    """
+
+    name = "model_refusal_detection"
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], ModelResponse],
+    ) -> ModelResponse:
+        return _check_refusal_output(handler(request))
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        return _check_refusal_output(await handler(request))
 
 
 def _should_pass_through(exc: BaseException) -> bool:
@@ -241,7 +362,10 @@ def _is_provider_error(exc: BaseException) -> bool:
 
 
 def _normalize(
-    request: ModelRequest | None, exc: BaseException
+    request: ModelRequest | None,
+    exc: BaseException,
+    *,
+    pass_through_refusals: bool = False,
 ) -> ProviderStreamError | None:
     """Return a :class:`ProviderStreamError` wrapping *exc* if the model
     on *request* comes from a recognized provider SDK, or ``None`` if
@@ -267,9 +391,16 @@ def _normalize(
       **outside** the user middleware stack to compress history and
       retry. Wrapping it here would change the type and break that
       self-healing fallback.
+    - ``ModelResolutionError`` and ``UnknownModelError`` — raised before a
+      per-run model override is built, so ``request.model`` is still the
+      compile-time model and wrapping would attribute the error to the wrong
+      provider.
+    - ``ModelRefusalError`` when ``pass_through_refusals`` is set — sync
+      subagents preserve its type for deepagents' task tool, which reports
+      the refusal to the parent model.
     - Models we don't recognize as a provider SDK.
     """
-    from langchain_core.exceptions import ContextOverflowError
+    from langchain_core.exceptions import ContextOverflowError, ModelRefusalError
 
     from ..llm.errors import (
         ProviderStreamError,
@@ -279,6 +410,8 @@ def _normalize(
         _provider_from_model,
         _redact_api_keys,
     )
+    from ..llm.registry import UnknownModelError
+    from .configurable_model import ModelResolutionError
 
     # Already normalized (e.g. by ModelFallbackMiddleware wrapping against
     # the actual failing model rather than the original request's model).
@@ -294,6 +427,12 @@ def _normalize(
     # SummarizationMiddleware sits outside our stack and catches this
     # by exact type to trigger reactive history compression + retry.
     if isinstance(exc, ContextOverflowError):
+        return None
+    # Raised before a per-run model override is built: request.model is still
+    # the compile-time model, so wrapping would tag the wrong provider.
+    if isinstance(exc, ModelResolutionError | UnknownModelError):
+        return None
+    if pass_through_refusals and isinstance(exc, ModelRefusalError):
         return None
 
     provider = _provider_from_model(getattr(request, "model", None))
@@ -321,61 +460,8 @@ def _normalize(
     )
 
 
-class MissingApiKeyError(ValueError):
+class MissingApiKeyError(ModelAuthenticationError, ValueError):
     """The chat model has no API key, so the request cannot authenticate."""
-
-
-def _check_api_key(request: ModelRequest) -> None:
-    """Fail at once when an Anthropic model has no API key.
-
-    Without a key ``ChatAnthropic`` hands the SDK an empty one, which sends a
-    bare ``Authorization: Bearer`` header; the HTTP layer refuses it and the
-    SDK reports "Connection error." after its retries (#782). The check runs
-    at call time, not in ``get_chat_model``, so the model still builds before
-    a key is saved. Claude sign-in through ccproxy sets a placeholder key and
-    routed providers resolve their own, so neither is empty here.
-    """
-    model = getattr(request, "model", None)
-    if not any(
-        cls.__module__.startswith("langchain_anthropic") for cls in type(model).__mro__
-    ):
-        return
-    key = getattr(model, "anthropic_api_key", None)
-    value = key.get_secret_value() if hasattr(key, "get_secret_value") else key
-    if value:
-        return
-    raise MissingApiKeyError(
-        "No Anthropic API key is set. Save it with "
-        "`EvoSci config set anthropic_api_key <key>`, set the "
-        "ANTHROPIC_API_KEY environment variable, or run `EvoSci onboard`."
-    )
-
-
-class MissingApiKeyMiddleware(AgentMiddleware):
-    """Stop a model call that has no API key before it reaches the provider.
-
-    Mount it inside ``ConfigurableModelMiddleware`` and the fallback chain so
-    it checks the model that is actually called: a per-run override or a
-    fallback model with a key still runs when the primary has none.
-    """
-
-    name = "missing_api_key"
-
-    def wrap_model_call(
-        self,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], ModelResponse],
-    ) -> ModelResponse:
-        _check_api_key(request)
-        return handler(request)
-
-    async def awrap_model_call(
-        self,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
-    ) -> ModelResponse:
-        _check_api_key(request)
-        return await handler(request)
 
 
 class ErrorNormalizationMiddleware(AgentMiddleware):
@@ -385,9 +471,16 @@ class ErrorNormalizationMiddleware(AgentMiddleware):
     Place this middleware right inside the retry layer, ahead of everything
     else in the list, so it catches exceptions raised by inner middlewares
     as well as the model handler itself.
+
+    Sync subagents set ``pass_through_refusals`` so deepagents' task tool
+    can return a refusal notice to the parent model.
     """
 
     name = "error_normalization"
+
+    def __init__(self, *, pass_through_refusals: bool = False) -> None:
+        super().__init__()
+        self._pass_through_refusals = pass_through_refusals
 
     def wrap_model_call(
         self,
@@ -395,9 +488,11 @@ class ErrorNormalizationMiddleware(AgentMiddleware):
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelResponse:
         try:
-            return _check_truncated_output(handler(request))
+            return _check_truncated_output(request, handler(request))
         except Exception as exc:
-            normalized = _normalize(request, exc)
+            normalized = _normalize(
+                request, exc, pass_through_refusals=self._pass_through_refusals
+            )
             if normalized is None:
                 raise
             raise normalized from exc
@@ -408,9 +503,11 @@ class ErrorNormalizationMiddleware(AgentMiddleware):
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
         try:
-            return _check_truncated_output(await handler(request))
+            return _check_truncated_output(request, await handler(request))
         except Exception as exc:
-            normalized = _normalize(request, exc)
+            normalized = _normalize(
+                request, exc, pass_through_refusals=self._pass_through_refusals
+            )
             if normalized is None:
                 raise
             raise normalized from exc

@@ -303,6 +303,23 @@ def _no_health_server(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _restore_logging_setup():
+    """Put back what the CLI and standalone logging setups change: the capped
+    logger levels and the root handlers' formatters (pytest's log capture
+    handlers are root handlers too, and live for the whole run)."""
+    from EvoScientist.channels.logging_caps import CREDENTIAL_URL_LOGGERS
+
+    names = ("langchain_google_genai._function_utils", *CREDENTIAL_URL_LOGGERS)
+    levels = {name: logging.getLogger(name).level for name in names}
+    formatters = [(h, h.formatter) for h in logging.getLogger().handlers]
+    yield
+    for name, level in levels.items():
+        logging.getLogger(name).setLevel(level)
+    for handler, formatter in formatters:
+        handler.setFormatter(formatter)
+
+
+@pytest.fixture(autouse=True)
 def _fresh_process_workspace():
     """``process_workspace()`` and ``process_session_dirs()`` are read once
     per process; tests change env/cwd."""
@@ -414,6 +431,23 @@ def _isolate_user_dirs(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _fresh_stream_cancel(monkeypatch):
+    """Stop requests live in one process-wide registry. A stop left on the
+    default scope (the TUI's stop key sends one) would end a later test's
+    turn before it streams, since only a turn without its own state clears
+    it on start."""
+    from EvoScientist.stream import display
+
+    default = display._StreamCancelEvent()
+    monkeypatch.setattr(
+        display,
+        "_stream_cancel_events",
+        {display._DEFAULT_STREAM_CANCEL_SCOPE: default},
+    )
+    monkeypatch.setattr(display, "_stream_cancel_handles", {})
+
+
+@pytest.fixture(autouse=True)
 def _fresh_env_origins(monkeypatch):
     """Where this process's configuration variables came from is recorded in
     one dict; what one test records (a flag's, say) would change what the
@@ -421,6 +455,24 @@ def _fresh_env_origins(monkeypatch):
     from EvoScientist.config import settings
 
     monkeypatch.setattr(settings, "_ENV_ORIGINS", {})
+    monkeypatch.setattr(settings, "_USER_ENV", {})
+
+
+def _drop_active_config() -> None:
+    evosci = sys.modules.get("EvoScientist.EvoScientist")
+    if evosci is not None:
+        evosci._config = None
+
+
+@pytest.fixture(autouse=True)
+def _fresh_active_config():
+    """``current_config`` caches the config it reads as the process's active
+    one, which a later test's model would otherwise be built from. It is
+    dropped before and after each test; until a test imports the module there
+    is nothing cached."""
+    _drop_active_config()
+    yield
+    _drop_active_config()
 
 
 @pytest.fixture(autouse=True)

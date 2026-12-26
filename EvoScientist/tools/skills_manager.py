@@ -50,6 +50,7 @@ import yaml
 from .. import paths
 from ..git_cli import GitNotFoundError, run_git
 from ..git_cli import clone_repo as _clone_repo
+from ..message_meta import encodable
 from ..paths import Workspace, resolve_virtual_path
 
 _logger = logging.getLogger(__name__)
@@ -445,7 +446,7 @@ def _parse_skill_md(skill_md_path: Path, *, source: str = "") -> SkillInfo:
         # ``name`` cannot desync the registry from the skill folder.
         return SkillInfo(
             name=parent.name if declares_actor else name,
-            description=description,
+            description=encodable(str(description)),
             path=parent,
             source=source,
             tags=tags or [],
@@ -1290,8 +1291,8 @@ def fetch_remote_skill_index(
         found = _scan_skill_dirs(skills_root)
         for skill_dir in found:
             info = _parse_skill_md(skill_dir / "SKILL.md")
-            # Compute relative path from clone root for install source
-            rel = skill_dir.relative_to(Path(clone_dir))
+            # Compute POSIX relative path from clone root for install source
+            rel = skill_dir.relative_to(Path(clone_dir)).as_posix()
             install_source = f"{repo}@{rel}"
             index.append(
                 {

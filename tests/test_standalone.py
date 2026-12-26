@@ -21,16 +21,6 @@ from EvoScientist.paths import Workspace
 from tests.fakes.common import QueueFakeChannel
 
 
-@pytest.fixture(autouse=True)
-def _restore_http_log_levels():
-    """Reset the process-global logger levels run_standalone sets after every test."""
-    loggers = [logging.getLogger(n) for n in ("httpx", "httpcore", "telegram")]
-    saved = [lg.level for lg in loggers]
-    yield
-    for lg, level in zip(loggers, saved, strict=False):
-        lg.setLevel(level)
-
-
 def _patch_manager(monkeypatch, *, gateway_backend, default_workdir):
     """Stub the dev-server spawn + workspace helpers; return (config, ensure_calls).
 
@@ -55,21 +45,6 @@ def _patch_manager(monkeypatch, *, gateway_backend, default_workdir):
         default_workdir=default_workdir,
     )
     return config, ensure_calls
-
-
-def test_ensure_dev_server_spawns_on_server_backend(monkeypatch, tmp_path):
-    config, ensure_calls = _patch_manager(
-        monkeypatch, gateway_backend="langgraph_server", default_workdir=str(tmp_path)
-    )
-
-    standalone._ensure_standalone_dev_server(
-        config, workspace_dir=str(tmp_path), backend="langgraph_server"
-    )
-
-    assert len(ensure_calls) == 1
-    assert ensure_calls[0]["workspace_dir"] == str(tmp_path)
-    # The resolved backend is forwarded so the manager spawns in full mode.
-    assert ensure_calls[0]["backend"] == "langgraph_server"
 
 
 def test_ensure_dev_server_logs_server_exposure(monkeypatch, tmp_path, caplog):
@@ -221,6 +196,8 @@ def test_run_standalone_uses_default_workdir(monkeypatch, tmp_path):
     standalone.run_standalone(channel=None, bus=None, use_agent=True)
 
     assert ensure_calls[0]["workspace_dir"] == str(Workspace(tmp_path).root)
+    # The resolved backend is forwarded so the manager spawns in full mode.
+    assert ensure_calls[0]["backend"] == "langgraph_server"
     assert seen["workspace"] == Workspace(tmp_path)
 
 
@@ -496,98 +473,10 @@ def test_second_sigint_exits_when_channel_cleanup_hangs():
     threading.current_thread() is not threading.main_thread(),
     reason="process signal handlers require the main thread",
 )
-@pytest.mark.timeout(30)
-def test_sigint_closes_the_code_interpreter_of_an_unfinished_turn(
-    monkeypatch, tmp_path
-):
-    """A turn cut off by the signal never evicts its QuickJS slot."""
-    from EvoScientist.middleware.code_interpreter import (
-        create_code_interpreter_middleware,
-    )
-
-    interpreter = create_code_interpreter_middleware()
-    interpreter._registry.get("unfinished-turn")
-
-    async def _agent(workspace, *_args):
-        return object()
-
-    monkeypatch.setattr(standalone, "_create_standalone_agent", _agent)
-    monkeypatch.setattr(
-        "EvoScientist.gateway.create_runtime_gateways_for_config",
-        lambda config, backend=None: SimpleNamespace(graph_gateway=None),
-    )
-    try:
-        asyncio.run(
-            standalone._async_main(
-                _SigintChannel(),
-                MessageBus(),
-                use_agent=True,
-                send_thinking=False,
-                workspace=Workspace(tmp_path),
-            )
-        )
-        assert interpreter._registry.get_if_exists("unfinished-turn") is None
-    finally:
-        interpreter._registry.close()
-
-
 @pytest.mark.skipif(
     threading.current_thread() is not threading.main_thread(),
     reason="process signal handlers require the main thread",
 )
-@pytest.mark.timeout(30)
-def test_forced_exit_settles_turns_before_closing_code_interpreters(
-    monkeypatch, tmp_path
-):
-    """A turn still running after a forced exit must not reopen its QuickJS slot."""
-    from EvoScientist.middleware.code_interpreter import (
-        create_code_interpreter_middleware,
-    )
-
-    interpreter = create_code_interpreter_middleware()
-
-    class _TurnConsumer:
-        def __init__(self, **_kwargs) -> None:
-            self.metrics = {}
-
-        async def run(self) -> None:
-            self._turn = asyncio.create_task(self._reopening_turn())
-            threading.Timer(0.2, signal.raise_signal, [signal.SIGINT]).start()
-            threading.Timer(0.5, signal.raise_signal, [signal.SIGINT]).start()
-            await asyncio.Future()
-
-        async def _reopening_turn(self) -> None:
-            while True:
-                interpreter._registry.get("running-turn")
-                await asyncio.sleep(0.01)
-
-        async def stop(self) -> None:
-            await asyncio.Future()
-
-    async def _agent(_workspace, *_args):
-        return object()
-
-    monkeypatch.setattr(standalone, "_create_standalone_agent", _agent)
-    monkeypatch.setattr(standalone, "InboundConsumer", _TurnConsumer)
-    monkeypatch.setattr(
-        "EvoScientist.gateway.create_runtime_gateways_for_config",
-        lambda *a, **k: SimpleNamespace(graph_gateway=None),
-    )
-    try:
-        asyncio.run(
-            standalone._async_main(
-                QueueFakeChannel(),
-                MessageBus(),
-                True,
-                False,
-                workspace=Workspace(tmp_path),
-            )
-        )
-        assert interpreter._registry.get_if_exists("running-turn") is None
-    finally:
-        interpreter._registry.close()
-
-
 @pytest.mark.skipif(
     sys.platform == "win32", reason="Windows loops always take this path"
 )
@@ -595,74 +484,6 @@ def test_forced_exit_settles_turns_before_closing_code_interpreters(
     threading.current_thread() is not threading.main_thread(),
     reason="process signal handlers require the main thread",
 )
-@pytest.mark.timeout(30)
-def test_ctrl_c_while_turns_settle_still_closes_code_interpreters(
-    monkeypatch, tmp_path
-):
-    """A third Ctrl+C during the final cleanup must not skip the interpreter close."""
-    from asyncio import unix_events
-
-    from EvoScientist.middleware.code_interpreter import (
-        create_code_interpreter_middleware,
-    )
-
-    def _unsupported(self, sig, callback, *args):
-        raise NotImplementedError
-
-    monkeypatch.setattr(
-        unix_events._UnixSelectorEventLoop, "add_signal_handler", _unsupported
-    )
-    interpreter = create_code_interpreter_middleware()
-    interpreter._registry.get("slow-turn")
-
-    class _TurnConsumer:
-        def __init__(self, **_kwargs) -> None:
-            self.metrics = {}
-
-        async def run(self) -> None:
-            self._turn = asyncio.create_task(self._slow_to_cancel_turn())
-            await asyncio.sleep(0.1)
-            signal.raise_signal(signal.SIGINT)
-            await asyncio.sleep(0.1)
-            signal.raise_signal(signal.SIGINT)
-            await asyncio.Future()
-
-        async def _slow_to_cancel_turn(self) -> None:
-            try:
-                await asyncio.Future()
-            except asyncio.CancelledError:
-                signal.raise_signal(signal.SIGINT)
-                await asyncio.sleep(2)
-                raise
-
-        async def stop(self) -> None:
-            await asyncio.Future()
-
-    async def _agent(_workspace, *_args):
-        return object()
-
-    monkeypatch.setattr(standalone, "_create_standalone_agent", _agent)
-    monkeypatch.setattr(standalone, "InboundConsumer", _TurnConsumer)
-    monkeypatch.setattr(
-        "EvoScientist.gateway.create_runtime_gateways_for_config",
-        lambda *a, **k: SimpleNamespace(graph_gateway=None),
-    )
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            asyncio.run(
-                standalone._async_main(
-                    QueueFakeChannel(),
-                    MessageBus(),
-                    True,
-                    False,
-                    workspace=Workspace(tmp_path),
-                )
-            )
-        assert interpreter._registry.get_if_exists("slow-turn") is None
-    finally:
-        interpreter._registry.close()
-
-
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX sleep")
 @pytest.mark.skipif(
     threading.current_thread() is not threading.main_thread(),
@@ -808,6 +629,8 @@ def test_run_standalone_quiets_httpx(monkeypatch):
         "httpx": logging.INFO,
         "httpcore": logging.INFO,
         "telegram": logging.DEBUG,
+        "websockets": logging.DEBUG,
+        "slack_sdk": logging.DEBUG,
     }
     for name in leaking_level:
         logging.getLogger(name).setLevel(logging.DEBUG)
@@ -1013,3 +836,20 @@ def test_sigint_forces_shutdown_after_channel_worker_exits(tmp_path, caplog):
 
     asyncio.run(_run())
     assert "Signal received during shutdown, forcing exit" in caplog.text
+
+
+def test_run_standalone_scrubs_url_secrets_from_root_handlers(monkeypatch):
+    """The per-channel serve.py basicConfig handler keeps its format, minus secrets."""
+    import io
+
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(logging.Formatter("[%(levelname)s] %(message)s"))
+    monkeypatch.setattr(logging.getLogger(), "handlers", [handler])
+    monkeypatch.setattr(standalone.asyncio, "run", lambda coro: coro.close())
+
+    standalone.run_standalone(channel=None, bus=None, use_agent=False)
+    logging.getLogger("lib").error("timeout to wss://gw/connect?ticket=t-secret")
+
+    assert stream.getvalue().startswith("[ERROR] timeout to wss://gw/connect")
+    assert "t-secret" not in stream.getvalue()

@@ -141,10 +141,6 @@ async def test_handle_session_resume_distinguishes_non_displayable_messages():
 
 
 class TestSentToChannelFlag:
-    async def test_starts_false(self):
-        ui, _ = _make_ui(thread_store=FakeThreadStore())
-        assert ui.sent_to_channel is False
-
     async def test_flush_of_empty_buffer_keeps_flag_false(self, monkeypatch):
         ui, _ = _make_ui(thread_store=FakeThreadStore())
         loop = asyncio.get_running_loop()

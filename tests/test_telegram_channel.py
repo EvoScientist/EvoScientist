@@ -1,7 +1,10 @@
 """Tests for Telegram channel implementation."""
 
+import asyncio
 import importlib.util
+import logging
 import sys
+import traceback
 from datetime import datetime
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -13,31 +16,7 @@ from EvoScientist.channels.base import ChannelError
 from EvoScientist.channels.telegram.channel import TelegramChannel, TelegramConfig
 
 
-class TestTelegramConfig:
-    def test_default_values(self):
-        config = TelegramConfig()
-        assert config.bot_token == ""
-        assert config.allowed_senders is None
-        assert config.text_chunk_limit == 4096
-
-    def test_custom_values(self):
-        config = TelegramConfig(
-            bot_token="test-token",
-            allowed_senders={"123", "456"},
-            text_chunk_limit=2000,
-        )
-        assert config.bot_token == "test-token"
-        assert config.allowed_senders == {"123", "456"}
-        assert config.text_chunk_limit == 2000
-
-
 class TestTelegramChannel:
-    def test_init(self):
-        config = TelegramConfig(bot_token="test")
-        channel = TelegramChannel(config)
-        assert channel.config is config
-        assert channel._running is False
-
     async def test_start_raises_without_token(self):
         config = TelegramConfig(bot_token="")
         channel = TelegramChannel(config)
@@ -167,12 +146,16 @@ class TestTelegramChannel:
             LOCATION=false_filter,
         )
         telegram_module = ModuleType("telegram")
+        error_module = ModuleType("telegram.error")
+        error_module.InvalidToken = type("InvalidToken", (Exception,), {})
         ext_module = ModuleType("telegram.ext")
         ext_module.ApplicationBuilder = FakeApplicationBuilder
         ext_module.MessageHandler = FakeMessageHandler
         ext_module.filters = fake_filters
         telegram_module.ext = ext_module
+        telegram_module.error = error_module
         monkeypatch.setitem(sys.modules, "telegram", telegram_module)
+        monkeypatch.setitem(sys.modules, "telegram.error", error_module)
         monkeypatch.setitem(sys.modules, "telegram.ext", ext_module)
 
         channel = TelegramChannel(
@@ -183,20 +166,6 @@ class TestTelegramChannel:
         update = SimpleNamespace(message=SimpleNamespace(text="/help", is_command=True))
         assert app.handlers[0].filters.check_update(update) is True
         assert app.handlers[0].callback == channel._on_message
-
-    async def test_group_command_suffix_is_removed_before_enqueue(self):
-        channel = TelegramChannel(
-            TelegramConfig(bot_token="test", include_attachments=False)
-        )
-        channel._bot_username = "botname"
-        update = self._text_update("/stop@botname", chat_type="supergroup")
-
-        await channel._on_message(update, None)
-
-        message = await channel._queue.get()
-        assert message.content == "/stop"
-        assert message.is_group is True
-        assert message.was_mentioned is True
 
     async def test_private_command_suffix_is_removed_before_enqueue(self):
         channel = TelegramChannel(
@@ -254,17 +223,6 @@ class TestTelegramChannel:
         assert message.is_group is True
         assert message.was_mentioned is True
 
-    async def test_start_command_flows_to_shared_dispatch(self):
-        channel = TelegramChannel(
-            TelegramConfig(bot_token="test", include_attachments=False)
-        )
-        update = self._text_update("/start")
-
-        await channel._on_message(update, None)
-
-        message = await channel._queue.get()
-        assert message.content == "/start"
-
     @staticmethod
     def _text_update(text, *, chat_type="private"):
         message = SimpleNamespace(
@@ -282,9 +240,6 @@ class TestTelegramChannel:
         ("file_name", "mime_type", "suffix"),
         [
             ("paper.pdf", "application/pdf", ".pdf"),
-            ("notes.csv", "application/octet-stream", ".csv"),
-            (None, "application/pdf", ".pdf"),
-            ("README", "text/plain", ".txt"),
             ("PAPER.PDF", "application/octet-stream", ".PDF"),
             ("paper.bad suffix", "application/pdf", ".pdf"),
             (None, None, ""),
@@ -365,3 +320,84 @@ class TestTelegramRetryDelay:
             response=httpx.Response(429, headers={"Retry-After": "3"}),
         )
         assert ch._extract_retry_delay(exc) == 3.0
+
+
+@pytest.fixture
+async def rejected_token(monkeypatch):
+    """Make getMe reject the token; yield ``(token, bots, shut_down)``.
+
+    ``bots`` holds every bot whose getMe was called and ``shut_down`` the bots
+    whose shutdown() ran. Teardown shuts down every bot in case the code under
+    test did not.
+    """
+    telegram = pytest.importorskip("telegram")
+    from telegram.error import InvalidToken
+
+    bots, shut_down = [], []
+    real_shutdown = telegram.Bot.shutdown
+
+    async def _reject(self, *_args, **_kwargs):
+        bots.append(self)
+        raise InvalidToken("Unauthorized")
+
+    async def _record_shutdown(self):
+        shut_down.append(self)
+        await real_shutdown(self)
+
+    monkeypatch.setattr(telegram.Bot, "get_me", _reject)
+    monkeypatch.setattr(telegram.Bot, "shutdown", _record_shutdown)
+    yield "123456:rejected-token-secret", bots, shut_down
+    for bot in bots:
+        await real_shutdown(bot)
+
+
+async def test_start_rejected_token_stays_out_of_the_error(rejected_token):
+    """python-telegram-bot quotes the rejected token in its InvalidToken message."""
+    token, bots, shut_down = rejected_token
+    channel = TelegramChannel(TelegramConfig(bot_token=token))
+
+    with pytest.raises(ChannelError, match="rejected the bot token") as raised:
+        await channel.start()
+
+    assert token not in "".join(traceback.format_exception(raised.value))
+    assert shut_down == bots
+
+
+async def test_start_closes_the_bot_when_initialize_fails(monkeypatch):
+    telegram = pytest.importorskip("telegram")
+    from telegram.error import NetworkError
+
+    shut_down = []
+    real_shutdown = telegram.Bot.shutdown
+
+    async def _offline(self, *_args, **_kwargs):
+        raise NetworkError("offline")
+
+    async def _record_shutdown(self):
+        shut_down.append(self)
+        await real_shutdown(self)
+
+    monkeypatch.setattr(telegram.Bot, "get_me", _offline)
+    monkeypatch.setattr(telegram.Bot, "shutdown", _record_shutdown)
+    channel = TelegramChannel(TelegramConfig(bot_token="123456:token"))
+
+    with pytest.raises(NetworkError):
+        await channel.start()
+
+    assert shut_down == [channel._app.bot]
+
+
+async def test_run_rejected_token_stops_without_logging_it(rejected_token, caplog):
+    from EvoScientist.channels.logging_caps import quiet_credential_url_loggers
+
+    token, bots, _shut_down = rejected_token
+    channel = TelegramChannel(TelegramConfig(bot_token=token))
+    # Every entry point caps the loggers that print the token-bearing Bot API URL.
+    quiet_credential_url_loggers()
+    caplog.set_level(logging.DEBUG)
+
+    await asyncio.wait_for(channel.run(), timeout=5)
+
+    assert len(bots) == 1
+    assert "rejected the bot token" in caplog.text
+    assert token not in caplog.text

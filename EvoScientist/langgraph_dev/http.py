@@ -78,9 +78,12 @@ async def get_models(_request: Request) -> JSONResponse:
     Ollama models when ``ollama_base_url`` is configured — same
     ``discover_ollama_models()`` call, same 1.5-s timeout, same
     fail-soft semantics (the probe returns ``[]`` on any error, never
-    raises). The TUI's "Custom Ollama model…" sentinel is intentionally
-    omitted — that's a widget-specific input affordance, not part of
-    the registry surface.
+    raises) — and by listing the models a configured ``custom-openai``
+    endpoint actually serves (``GET {base_url}/models``). A successful
+    listing replaces the static ``custom-openai`` defaults in place; a
+    failed or empty probe leaves them. The TUI's "Custom Ollama
+    model…" sentinel is intentionally omitted — that's a widget-specific
+    input affordance, not part of the registry surface.
 
     ``default`` reflects the deployment's currently-configured fallback
     (``config.yaml``'s ``model`` / ``provider`` — what ``/model reset``
@@ -88,8 +91,9 @@ async def get_models(_request: Request) -> JSONResponse:
     the registry, so the picker can still label it.
 
     Uses ``get_effective_config()`` (not ``load_config()``) so env-var
-    overrides like ``OLLAMA_BASE_URL`` from ``_ENV_MAPPINGS`` are
-    honored — matching the deploy's actual model-building behavior.
+    overrides like ``OLLAMA_BASE_URL`` and ``CUSTOM_OPENAI_BASE_URL``
+    from ``_ENV_MAPPINGS`` are honored — matching the deploy's actual
+    model-building behavior.
     Offloaded to a thread because ``get_effective_config()`` reads the
     config file, blocking I/O that langgraph-dev's ``blockbuster``
     middleware refuses on the async event loop (would surface as a 500).
@@ -100,6 +104,8 @@ async def get_models(_request: Request) -> JSONResponse:
         for name, model_id, provider in await list_model_picker_entries(
             getattr(cfg, "ollama_base_url", None),
             include_custom_ollama=False,
+            custom_openai_base_url=getattr(cfg, "custom_openai_base_url", None),
+            custom_openai_api_key=getattr(cfg, "custom_openai_api_key", None),
         )
     ]
     return JSONResponse(
@@ -491,6 +497,7 @@ async def _decide_on_proposal(request: Request, action: str) -> JSONResponse:
         action,
         scope=body.get("scope"),
         expected_updated_at=body.get("expected_updated_at"),
+        expected_content_digest=body.get("expected_content_digest"),
     )
     return JSONResponse(payload, status_code=status)
 
@@ -668,6 +675,59 @@ async def verify_local_secret(request: Request) -> Response:
     return Response(status_code=204)
 
 
+async def put_thread_mcp(request: Request) -> JSONResponse:
+    """Connect an editor session's MCP servers for the thread in the path.
+
+    The body is ``{"servers": [<mcp.yaml-style entries with a name>], "cwd":
+    <folder for stdio servers>}``. Answers once each server connected or
+    failed, with ``{"servers": {name: status}}``. Held in memory only
+    (``mcp.session_sets``). Needs the local secret.
+    """
+    from EvoScientist.mcp import session_sets
+
+    if (denied := require_local_secret(request)) is not None:
+        return denied
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    servers = body.get("servers") if isinstance(body, dict) else None
+    if not isinstance(servers, list) or not all(
+        isinstance(s, dict) and isinstance(s.get("name"), str) for s in servers
+    ):
+        return JSONResponse({"error": "invalid_servers"}, status_code=400)
+    cwd = body.get("cwd") if isinstance(body.get("cwd"), str) else None
+    statuses = await session_sets.attach(request.path_params["thread_id"], servers, cwd)
+    return JSONResponse({"servers": statuses})
+
+
+async def delete_thread_mcp(request: Request) -> JSONResponse:
+    """Close the thread's editor MCP servers now. Needs the local secret."""
+    from EvoScientist.mcp import session_sets
+
+    if (denied := require_local_secret(request)) is not None:
+        return denied
+    await session_sets.detach(request.path_params["thread_id"])
+    return JSONResponse({"closed": True})
+
+
+async def renew_thread_mcp(request: Request) -> JSONResponse:
+    """Keep the thread's editor MCP servers for another lease.
+
+    Answers like the ``PUT``, with each server's status now. ``404`` when the
+    thread has none: the server restarted, or the lease was over. Needs the
+    local secret.
+    """
+    from EvoScientist.mcp import session_sets
+
+    if (denied := require_local_secret(request)) is not None:
+        return denied
+    statuses = session_sets.renew(request.path_params["thread_id"])
+    if statuses is None:
+        return JSONResponse({"error": "no_mcp_servers"}, status_code=404)
+    return JSONResponse({"servers": statuses})
+
+
 @contextlib.asynccontextmanager
 async def _lifespan(_app: Starlette):
     # langgraph-api runs this inside its own lifespan, after it loaded the
@@ -689,6 +749,9 @@ async def _lifespan(_app: Starlette):
     try:
         yield
     finally:
+        from EvoScientist.mcp import session_sets
+
+        await session_sets.close_all()
         if server_ccproxy.needed():
             await asyncio.to_thread(server_ccproxy.request_stop)
 
@@ -747,6 +810,13 @@ def _build_app() -> Starlette:
             Route("/api/instance", get_instance, methods=["GET"]),
             Route("/api/local-secret/verify", verify_local_secret, methods=["GET"]),
             Route("/api/settings", get_settings, methods=["GET"]),
+            Route("/api/threads/{thread_id}/mcp", put_thread_mcp, methods=["PUT"]),
+            Route(
+                "/api/threads/{thread_id}/mcp", delete_thread_mcp, methods=["DELETE"]
+            ),
+            Route(
+                "/api/threads/{thread_id}/mcp/renew", renew_thread_mcp, methods=["POST"]
+            ),
             Route("/api/settings", patch_settings, methods=["PATCH"]),
             Route("/api/settings/test-key", post_settings_test_key, methods=["POST"]),
         ],

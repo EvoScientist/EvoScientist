@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -22,7 +22,9 @@ from .types import (
 if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
 
+    from ..backends import ParkedCloseReason
     from ..middleware.events import SessionEvents
+    from ..runtime import AsyncRuntime
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +78,7 @@ class LocalGraphGateway:
 
     thread_store: ThreadStore = field(default_factory=LocalThreadStore)
     events: SessionEvents | None = None
+    async_runtime: AsyncRuntime | None = None
 
     async def create_thread(
         self,
@@ -171,6 +174,8 @@ class LocalGraphGateway:
             configurable_extra=request.configurable_extra,
             rubric=request.rubric,
             goal_request=request.goal_request,
+            bg_processes=request.bg_processes,
+            notified_async_runs=request.notified_async_runs,
         )
         try:
             async for event in inner:
@@ -183,8 +188,13 @@ class LocalGraphGateway:
         target: GraphTarget,
         thread_id: str,
     ) -> Any:
-        local_graph = self._require_local_graph(target)
-        return await local_graph.aget_state({"configurable": {"thread_id": thread_id}})
+        async def read() -> Any:
+            local_graph = self._require_local_graph(target)
+            return await local_graph.aget_state(
+                {"configurable": {"thread_id": thread_id}}
+            )
+
+        return await self._run_on_runtime(read)
 
     async def get_state_values(
         self,
@@ -195,6 +205,45 @@ class LocalGraphGateway:
         values: GraphStateValues = snapshot.values
         return values
 
+    async def wait_until_idle(
+        self,
+        target: GraphTarget,
+        thread_id: str,
+        *,
+        timeout: float,
+    ) -> bool:
+        return True
+
+    async def queue_close(
+        self,
+        target: GraphTarget,
+        thread_id: str,
+        *,
+        reason: ParkedCloseReason,
+        interrupt_ids: Collection[str] | None = None,
+    ) -> str | None:
+        from ..backends import close_parked_checkpoint
+
+        await close_parked_checkpoint(
+            self,
+            target,
+            thread_id,
+            reason=reason,
+            wait_seconds=0,
+            interrupt_ids=interrupt_ids,
+        )
+        return None
+
+    async def join_run(self, target: GraphTarget, thread_id: str, run_id: str) -> str:
+        raise NotImplementedError("The local backend queues no runs")
+
+    async def cancel(self, target: GraphTarget, thread_id: str) -> None:
+        from ..backends import close_parked_checkpoint
+
+        await close_parked_checkpoint(
+            self, target, thread_id, reason="stopped", wait_seconds=0
+        )
+
     async def update_state_values(
         self,
         target: GraphTarget,
@@ -203,18 +252,32 @@ class LocalGraphGateway:
         *,
         as_node: str | None = None,
     ) -> None:
-        local_graph = self._require_local_graph(target)
-        if (
-            as_node is None
-            and isinstance(values, dict)
-            and "_summarization_event" in values
-        ):
-            as_node = "model"
-        await local_graph.aupdate_state(
-            {"configurable": {"thread_id": thread_id}},
-            values,
-            as_node=as_node,
-        )
+        async def update() -> None:
+            local_graph = self._require_local_graph(target)
+            effective_as_node = as_node
+            if (
+                effective_as_node is None
+                and isinstance(values, dict)
+                and "_summarization_event" in values
+            ):
+                effective_as_node = "model"
+            await local_graph.aupdate_state(
+                {"configurable": {"thread_id": thread_id}},
+                values,
+                as_node=effective_as_node,
+            )
+
+        await self._run_on_runtime(update)
+
+    async def _run_on_runtime(
+        self,
+        operation: Callable[[], Awaitable[Any]],
+    ) -> Any:
+        """Run checkpointer state access on the runtime loop when configured."""
+        runtime = self.async_runtime
+        if runtime is None or runtime.is_current_loop():
+            return await operation()
+        return await runtime.run_async(operation)
 
     def _dev_server_client(self):
         from ..langgraph_dev.sdk import (

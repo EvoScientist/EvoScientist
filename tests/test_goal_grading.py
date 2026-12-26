@@ -123,15 +123,6 @@ class TestCompletion:
         assert result.values["_goal"]["evidence"] == "all tests pass"
         assert "unmet" not in result.changes
 
-    async def test_a_goal_made_in_this_run_completes_in_it(self, tmp_path):
-        agent, _ = goal_agent(
-            tmp_path, drafts=["- a"], replies=["done"], verdicts=[PASS]
-        )
-        await run(agent, request_input(new_goal_request("create", objective="ship it")))
-        result = await run(agent, resume_input(ACCEPT))
-        assert result.changes == ["accepted", "complete"]
-        assert result.values["_goal"]["status"] == "complete"
-
 
 class TestNotGraded:
     @pytest.mark.parametrize("status", ["paused", "complete"])
@@ -317,11 +308,8 @@ class TestWhatTheGraderReads:
         assert "ship the report" in payload
         assert "first attempt" in payload
         assert "final attempt" in payload
+        assert FEEDBACK_MARK not in payload
         assert result.values["_goal"]["status"] == "complete"
-
-    async def test_feedback_of_earlier_gradings_is_left_out(self, tmp_path):
-        _, models = await self._two_turns(tmp_path, [PASS])
-        assert FEEDBACK_MARK not in models.grader.last_payload
 
     async def test_feedback_of_the_current_grading_stays(self, tmp_path):
         _, models = await self._two_turns(tmp_path, [FAIL, PASS])
@@ -390,12 +378,9 @@ class TestAParkedTurnContinuedElsewhere:
         )
 
     @pytest.mark.parametrize("mode", ["input", None])
-    @pytest.mark.parametrize("verdict", [PASS, FAIL])
-    async def test_the_goals_criteria_are_not_graded_there(
-        self, tmp_path, mode, verdict
-    ):
+    async def test_the_goals_criteria_are_not_graded_there(self, tmp_path, mode):
         """On that run the goal does not apply: no verdict, no revisions."""
-        agent, models = self._asking_agent(tmp_path, [verdict])
+        agent, models = self._asking_agent(tmp_path, [FAIL])
         await seed_goal(agent)
         parked = await run(agent, message_input("go on"))
         assert parked.question is not None

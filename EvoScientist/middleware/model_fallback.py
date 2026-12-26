@@ -577,7 +577,7 @@ class ModelFallbackMiddleware(AgentMiddleware):
         from .error_normalization import _check_truncated_output
 
         def invoke(current_request: ModelRequest) -> ModelResponse:
-            return _check_truncated_output(handler(current_request))
+            return _check_truncated_output(current_request, handler(current_request))
 
         try:
             return invoke(request)
@@ -595,7 +595,9 @@ class ModelFallbackMiddleware(AgentMiddleware):
         from .error_normalization import _check_truncated_output
 
         async def invoke(current_request: ModelRequest) -> ModelResponse:
-            return _check_truncated_output(await handler(current_request))
+            return _check_truncated_output(
+                current_request, await handler(current_request)
+            )
 
         try:
             return await invoke(request)

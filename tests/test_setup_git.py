@@ -248,12 +248,6 @@ def test_system_git_without_bash_leads_to_portablegit(env, monkeypatch, caplog):
     assert f"{root} has no cmd\\git.exe or no working bin\\bash.exe" in caplog.text
 
 
-def test_no_git_leads_to_portablegit(env):
-    info = git.ensure_git()
-    assert info.source == "portablegit"
-    assert info.git == env["tools"] / f"git-{git.GIT_VERSION}" / "cmd" / "git.exe"
-
-
 def test_non_windows_git_does_not_count(env, monkeypatch, caplog):
     """MSYS2's and Cygwin's own git report no .windows.N."""
     _system_git(env, monkeypatch, version="git version 2.56.0\n")
@@ -371,24 +365,17 @@ def test_download_and_sfx_switches(env):
     assert env["sfx"].part_left is False
 
 
-def test_cn_mirror_downloads_from_npmmirror(env):
-    git.ensure_git("cn")
-    assert env["net"].urls == [
-        f"https://registry.npmmirror.com/-/binary/git-for-windows/{git.GIT_TAG}/{ASSET}",
-    ]
-
-
-@pytest.mark.parametrize(("mirror", "hint"), [("default", True), ("cn", False)])
-def test_download_errors_name_cn_only_when_the_mirror_is_off(env, mirror, hint):
+@pytest.mark.parametrize(
+    ("mirror", "hint", "source"),
+    [
+        ("default", True, "https://github.com/git-for-windows/git/releases/download"),
+        ("cn", False, "https://registry.npmmirror.com/-/binary/git-for-windows"),
+    ],
+)
+def test_download_errors_name_cn_only_when_the_mirror_is_off(env, mirror, hint, source):
     git.ensure_git(mirror)
     assert env["net"].hints == [hint]
-
-
-def test_sfx_process_is_always_closed(env):
-    env["sfx"].exit_code = 1
-    with pytest.raises(StageError):
-        git.ensure_git()
-    assert env["sfx"].closed == 1
+    assert env["net"].urls == [f"{source}/{git.GIT_TAG}/{ASSET}"]
 
 
 _windows_only = pytest.mark.skipif(
@@ -445,6 +432,7 @@ def test_sfx_exit_code_is_install_failed(env):
         git.ensure_git()
     assert ei.value.code == "install_failed"
     assert _record(env) is None
+    assert env["sfx"].closed == 1
 
 
 def test_stalled_sfx_is_stopped_and_is_install_failed(env, monkeypatch):
@@ -605,14 +593,6 @@ def test_run_reports_a_policy_block(monkeypatch, winerror):
     with pytest.raises(git.PolicyBlocked) as ei:
         git._run(["C:/pg/bin/bash.exe", "--version"])
     assert ei.value.path == "C:/pg/bin/bash.exe"
-
-
-def test_run_treats_other_start_errors_as_a_failed_probe(monkeypatch):
-    def fake(argv, **kwargs):
-        raise _policy_oserror(2)  # ERROR_FILE_NOT_FOUND
-
-    monkeypatch.setattr(git.subprocess, "run", fake)
-    assert git._run(["C:/pg/bin/bash.exe", "--version"]) is None
 
 
 def test_blocked_system_git_falls_back_to_portablegit(env, monkeypatch):

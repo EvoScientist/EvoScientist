@@ -27,8 +27,6 @@ _KNOWN_MODEL_CONTEXT_WINDOWS: dict[str, int] = {
     "grok-4.7": 500_000,
     "grok-4.6": 500_000,
     "grok-4.5": 500_000,
-    # Tencent HY4 via OpenRouter (1M); langchain-openrouter has no profile for it.
-    "hy4": 1_048_576,
     # Claude Haiku 4.5 — exception to the ``claude-`` family (200K, not 1M).
     "claude-haiku-4-5": 200_000,
     # Volcengine Coding Plan's OpenAI-compatible alias for GLM-5.2 (1M); the
@@ -50,6 +48,8 @@ _KNOWN_MODEL_FAMILIES: list[tuple[str, int]] = [
     ("gemini-3", 1_050_000),
     # Google Gemini 4 family — argon, future variants (1M).
     ("gemini-4", 1_048_576),
+    # Google Gemini Helium (1M); the name carries no version number.
+    ("gemini-helium", 1_048_576),
     # Moonshot Kimi K3 family — 1M context; covers ``kimi-k3`` / ``kimi-k3.1-pro``
     # (native Moonshot), OpenRouter ``moonshotai/...`` and dated slugs.
     ("kimi-k3", 1_048_576),
@@ -60,16 +60,24 @@ _KNOWN_MODEL_FAMILIES: list[tuple[str, int]] = [
     ("glm-5", 203_000),
     # DeepSeek V4 family — pro, flash, future variants
     ("deepseek-v4", 1_050_000),
+    # MiniMax M4 family (1M).
+    ("minimax-m4", 1_000_000),
     # MiniMax M3 family — m3, m3.1-flash (1M).
     ("minimax-m3", 1_000_000),
     # Xiaomi MiMo v2.6 family — pro, flash, future variants
     ("mimo-v2.6", 1_048_576),
     # Xiaomi MiMo v2.5 family — base, pro, future variants
     ("mimo-v2.5", 1_050_000),
+    # Mistral 5 family — flash, nano (1M).
+    ("mistral-5", 1_048_576),
     # Meta Muse Spark family — 1.1/1.2/1.3 (OpenRouter ``meta/muse-spark-*``, 1M).
     ("muse-spark", 1_048_576),
     # Meta Muse Wonder (OpenRouter ``meta/muse-wonder``, 1M).
     ("muse-wonder", 1_048_576),
+    # Tencent HY4 family via OpenRouter — hy4, hy4-flash (1M); no OpenRouter profile.
+    ("hy4", 1_048_576),
+    # Qwen 4 Max — flagship and dated snapshots (1M).
+    ("qwen4-max", 1_000_000),
     # Qwen 3.8 Max — flagship and dated snapshots such as ``-0902`` (1M).
     ("qwen3.8-max", 1_000_000),
     # Qwen 3.6 closed-source family — flash, plus, max-preview, etc.

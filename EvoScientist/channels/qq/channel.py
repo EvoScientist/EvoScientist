@@ -92,7 +92,14 @@ def _make_bot_class(channel: "QQChannel") -> "type[botpy.Client]":
 
     class _Bot(botpy.Client):
         def __init__(self):
-            super().__init__(intents=intents)
+            # botpy sets its logger to DEBUG when "--debug" is in sys.argv
+            # (as with `EvoSci serve --debug`) and then logs every request's
+            # headers, including the Authorization token. log_level overrides
+            # that once the Client is built. ext_handlers=False stops botpy
+            # from writing its own botpy.log into the working directory.
+            super().__init__(
+                intents=intents, log_level=logging.INFO, ext_handlers=False
+            )
 
         async def on_ready(self):
             logger.info(f"QQ bot ready: {self.robot.name}")
@@ -238,8 +245,8 @@ class QQChannel(Channel):
         through ``parse_approval_reply`` exactly like a typed reply.
 
         The click runs through inbound middleware (Dedup suppresses QQ
-        retries) but is published directly to the bus so the per-sender
-        debounce buffer doesn't merge the click value with subsequent text.
+        retries) but is published directly to the bus so the debounce
+        buffer doesn't merge the click value with subsequent text.
         Group-scope clicks are ignored (DM-only by design).
         """
         # ACK first — QQ requires a response within ~5s or the button UI

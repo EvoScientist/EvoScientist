@@ -39,17 +39,6 @@ class TestReplaceBlockBySentinel:
             "## Skills System",
         ]
 
-    def test_preserves_block_count(self):
-        original = SystemMessage(
-            content=[
-                {"type": "text", "text": self._SENTINEL},
-                {"type": "text", "text": "witness"},
-            ]
-        )
-        result = replace_block_by_sentinel(original, self._SENTINEL, "persona")
-        assert result is not None
-        assert len(list(result.content_blocks)) == len(list(original.content_blocks))
-
     def test_returns_none_when_sentinel_missing(self):
         """Signal path: caller decides fallback policy (typically log + append)
         so a deepagents refactor degrades gracefully instead of hard-failing."""

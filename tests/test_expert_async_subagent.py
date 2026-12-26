@@ -3,73 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from EvoScientist.middleware.expert_async_subagent import (
-    EvoAsyncSubAgentMiddleware,
-    _build_run_input,
-)
-
-
-class _TestPayloadValidationRemoved:
-    """Placeholder — the ``_payload_validation_error`` helper was deleted
-    when ``payload`` was dropped from the tool schema (PR #391 review, X-4).
-    The seven tests that lived here (``TestPayloadValidation``) no longer
-    apply: subagent_type is validated by ``_validate_agent_type``,
-    ``skill_name`` is injected by construction, and no other user-supplied
-    fields reach ``client.runs.create(input=...)``. See
-    ``TestBuildRunInput`` below and ``TestStartToolInvocation`` for the
-    replacement coverage.
-    """
-
-
-# =============================================================================
-# _build_run_input — the shared input-dict factory
-# =============================================================================
-
-
-class TestBuildRunInput:
-    """``skill_name`` is injected for expert specs, absent for standard specs.
-    The description always lands in ``messages`` verbatim — no LLM-authored
-    key can overwrite it (was the pre-fix bug when ``payload`` was in scope).
-    """
-
-    def test_expert_spec_injects_skill_name(self):
-        spec = {"name": "e", "graph_id": "g", "is_expert": True}
-        result = _build_run_input(spec, "literature-review", "write a survey")
-        assert result == {
-            "messages": [{"role": "user", "content": "write a survey"}],
-            "skill_name": "literature-review",
-        }
-
-    def test_standard_spec_matches_upstream_shape(self):
-        """Standard specs (writing-agent, scheduler, ...) reach ``runs.create``
-        with the upstream single-key shape — no ``skill_name`` injected."""
-        spec = {"name": "writing-agent", "graph_id": "writing_agent"}
-        result = _build_run_input(spec, "writing-agent", "hi")
-        assert result == {"messages": [{"role": "user", "content": "hi"}]}
-
-    def test_is_expert_false_treated_as_standard(self):
-        """Explicit ``is_expert=False`` matches the default (absent) behaviour."""
-        spec = {"name": "std", "graph_id": "writing_agent", "is_expert": False}
-        result = _build_run_input(spec, "std", "hi")
-        assert result == {"messages": [{"role": "user", "content": "hi"}]}
-
-    def test_description_lands_verbatim(self):
-        """Regression guard against the pre-fix bug where an LLM-authored
-        ``payload`` could overwrite ``messages`` — description now travels
-        through a channel the LLM cannot corrupt."""
-        spec = {"name": "e", "graph_id": "g", "is_expert": True}
-        result = _build_run_input(
-            spec, "e", "write to ./artifacts/e/foo.md a summary of X"
-        )
-        assert result["messages"][0]["content"] == (
-            "write to ./artifacts/e/foo.md a summary of X"
-        )
-
+from EvoScientist.middleware.expert_async_subagent import EvoAsyncSubAgentMiddleware
 
 # =============================================================================
 # EvoAsyncSubAgentMiddleware — end-to-end tool invocation
@@ -256,12 +196,15 @@ class TestStartToolInvocation:
         assert configurable["model"] == "test-model-abc"
         assert configurable["model_provider"] == "test-provider"
 
-    def test_start_standard_spec_matches_upstream_input_shape(self, workspace):
+    @pytest.mark.parametrize(
+        "spec",
+        [_standard_spec(), {**_standard_spec(), "is_expert": False}],
+        ids=["is_expert_absent", "is_expert_false"],
+    )
+    def test_start_standard_spec_matches_upstream_input_shape(self, workspace, spec):
         """Standard subagents (writing-agent, scheduler, ...) reach
         ``runs.create`` with the upstream single-key ``messages`` shape."""
-        mw = EvoAsyncSubAgentMiddleware(
-            workspace=workspace, async_subagents=[_standard_spec()]
-        )
+        mw = EvoAsyncSubAgentMiddleware(workspace=workspace, async_subagents=[spec])
         start = next(t for t in mw.tools if t.name == "start_async_task")
 
         client = _fake_sync_client()
@@ -424,8 +367,14 @@ class TestResolveOnMiss:
     resolution walk gets upstream's error with the refreshed type list."""
 
     def test_unknown_expert_resolves_and_dispatches(self, workspace):
+        """The resolution also lands in the watcher's SEPARATE agent dict, or
+        the completion notification for the newly resolved expert silently
+        never fires (the watcher's ``get_async`` KeyError is swallowed)."""
+        watcher_agents: dict = {}
         mw = EvoAsyncSubAgentMiddleware(
-            workspace=workspace, async_subagents=[_standard_spec()]
+            workspace=workspace,
+            async_subagents=[_standard_spec()],
+            watcher_agents=watcher_agents,
         )
         start = next(t for t in mw.tools if t.name == "start_async_task")
 
@@ -451,38 +400,6 @@ class TestResolveOnMiss:
         assert "async_tasks" in result.update
         kwargs = client.runs.create.call_args.kwargs
         assert kwargs["input"]["skill_name"] == "brand-new-expert"
-
-    def test_resolution_updates_the_watcher_dict(self, workspace):
-        """The watcher holds a SEPARATE agent dict from ``agent_map``; the
-        resolution must land in both or the completion notification for the
-        newly resolved expert silently never fires (the watcher's
-        ``get_async`` KeyError is swallowed by its ``try/except``)."""
-        watcher_agents: dict = {}
-        mw = EvoAsyncSubAgentMiddleware(
-            workspace=workspace,
-            async_subagents=[_standard_spec()],
-            watcher_agents=watcher_agents,
-        )
-        start = next(t for t in mw.tools if t.name == "start_async_task")
-
-        client = _fake_sync_client()
-        with (
-            patch(
-                "EvoScientist.subagents.expert_container_async"
-                ".build_expert_async_subagent_specs",
-                return_value=[_newly_installed_expert_spec()],
-            ),
-            patch(
-                "EvoScientist.middleware.expert_async_subagent._ClientCache.get_sync",
-                return_value=client,
-            ),
-        ):
-            start.func(
-                description="hi",
-                subagent_type="brand-new-expert",
-                runtime=SimpleNamespace(tool_call_id="tc1"),
-            )
-
         assert "brand-new-expert" in watcher_agents
 
     def test_resolution_never_overwrites_existing_entries(self, workspace):
@@ -606,8 +523,11 @@ class TestAstartResolveOnMiss:
 
     @pytest.mark.asyncio
     async def test_astart_unknown_expert_resolves_and_dispatches(self, workspace):
+        watcher_agents: dict = {}
         mw = EvoAsyncSubAgentMiddleware(
-            workspace=workspace, async_subagents=[_standard_spec()]
+            workspace=workspace,
+            async_subagents=[_standard_spec()],
+            watcher_agents=watcher_agents,
         )
         start = next(t for t in mw.tools if t.name == "start_async_task")
 
@@ -639,59 +559,10 @@ class TestAstartResolveOnMiss:
         assert "async_tasks" in result.update
         kwargs = client.runs.create.await_args.kwargs
         assert kwargs["input"]["skill_name"] == "brand-new-expert"
+        assert "brand-new-expert" in watcher_agents
         # The resolution ran off the event loop — langgraph-dev's blockbuster
         # guard turns a skills-tree walk on the loop into a BlockingError.
         assert to_thread_calls == ["_resolve_merge_validate"]
-
-    @pytest.mark.asyncio
-    async def test_astart_resolution_updates_the_watcher_dict(self, workspace):
-        watcher_agents: dict = {}
-        mw = EvoAsyncSubAgentMiddleware(
-            workspace=workspace,
-            async_subagents=[_standard_spec()],
-            watcher_agents=watcher_agents,
-        )
-        start = next(t for t in mw.tools if t.name == "start_async_task")
-
-        client = _fake_async_client()
-        with (
-            patch(
-                "EvoScientist.subagents.expert_container_async"
-                ".build_expert_async_subagent_specs",
-                return_value=[_newly_installed_expert_spec()],
-            ),
-            patch(
-                "EvoScientist.middleware.expert_async_subagent._ClientCache.get_async",
-                return_value=client,
-            ),
-        ):
-            await start.coroutine(
-                description="hi",
-                subagent_type="brand-new-expert",
-                runtime=SimpleNamespace(tool_call_id="tc1"),
-            )
-
-        assert "brand-new-expert" in watcher_agents
-
-    @pytest.mark.asyncio
-    async def test_astart_negative_miss_returns_error(self, workspace):
-        mw = EvoAsyncSubAgentMiddleware(
-            workspace=workspace, async_subagents=[_standard_spec()]
-        )
-        start = next(t for t in mw.tools if t.name == "start_async_task")
-
-        with patch(
-            "EvoScientist.subagents.expert_container_async"
-            ".build_expert_async_subagent_specs",
-            return_value=[],
-        ):
-            result = await start.coroutine(
-                description="hi",
-                subagent_type="still-does-not-exist",
-                runtime=SimpleNamespace(tool_call_id="tc1"),
-            )
-        assert isinstance(result, str)
-        assert "Unknown async subagent type" in result
 
     @pytest.mark.asyncio
     async def test_astart_negative_miss_returns_refreshed_error(self, workspace):
@@ -951,6 +822,97 @@ class TestCallerModelInheritance:
         assert configurable["model"] == "free"
         assert configurable["model_provider"] == "openrouter"
 
+    def test_start_sends_no_provider_for_a_provider_less_caller_model(self, workspace):
+        """A caller that picked a model without a provider sends no provider.
+
+        The server's config-default provider does not serve the caller's
+        model, so pairing them would ship the model to a provider that
+        cannot serve it. The key is present and None, so a provider saved
+        on the assistant cannot pair with it either.
+        """
+        mw = EvoAsyncSubAgentMiddleware(
+            workspace=workspace, async_subagents=[_expert_spec()]
+        )
+        start = next(t for t in mw.tools if t.name == "start_async_task")
+
+        client = _fake_sync_client()
+        with (
+            patch(
+                "EvoScientist.middleware.expert_async_subagent._ClientCache.get_sync",
+                return_value=client,
+            ),
+            patch(
+                "EvoScientist.EvoScientist._ensure_config",
+                return_value=self._cfg_default(),
+            ),
+        ):
+            start.func(
+                description="w",
+                subagent_type="literature-review",
+                runtime=self._runtime(provider=None),
+            )
+
+        configurable = client.runs.create.call_args.kwargs["config"]["configurable"]
+        assert (configurable["model"], configurable["model_provider"]) == ("free", None)
+
+    @pytest.mark.asyncio
+    async def test_astart_sends_no_provider_for_a_provider_less_caller_model(
+        self, workspace
+    ):
+        """The async start sends no provider either."""
+        mw = EvoAsyncSubAgentMiddleware(
+            workspace=workspace, async_subagents=[_expert_spec()]
+        )
+        start = next(t for t in mw.tools if t.name == "start_async_task")
+
+        client = _fake_async_client()
+        with (
+            patch(
+                "EvoScientist.middleware.expert_async_subagent._ClientCache.get_async",
+                return_value=client,
+            ),
+            patch(
+                "EvoScientist.EvoScientist._ensure_config",
+                return_value=self._cfg_default(),
+            ),
+        ):
+            await start.coroutine(
+                description="w",
+                subagent_type="literature-review",
+                runtime=self._runtime(provider=None),
+            )
+
+        configurable = client.runs.create.await_args.kwargs["config"]["configurable"]
+        assert (configurable["model"], configurable["model_provider"]) == ("free", None)
+
+    def test_update_sends_no_provider_for_a_provider_less_caller_model(self, workspace):
+        """Continuing a task sends no provider either."""
+        mw = EvoAsyncSubAgentMiddleware(
+            workspace=workspace, async_subagents=[_standard_spec()]
+        )
+        update = next(t for t in mw.tools if t.name == "update_async_task")
+
+        client = _fake_sync_client()
+        state = {"async_tasks": {"task-abc": self._tracked_task()}}
+        with (
+            patch(
+                "EvoScientist.middleware.expert_async_subagent._ClientCache.get_sync",
+                return_value=client,
+            ),
+            patch(
+                "EvoScientist.EvoScientist._ensure_config",
+                return_value=self._cfg_default(),
+            ),
+        ):
+            update.func(
+                task_id="task-abc",
+                message="keep going",
+                runtime=self._runtime(provider=None, state=state),
+            )
+
+        configurable = client.runs.create.call_args.kwargs["config"]["configurable"]
+        assert (configurable["model"], configurable["model_provider"]) == ("free", None)
+
     @pytest.mark.asyncio
     async def test_astart_forwards_caller_model_over_cfg(self, workspace):
         mw = EvoAsyncSubAgentMiddleware(
@@ -1114,3 +1076,68 @@ async def test_finished_task_is_not_reported_inside_the_run(workspace):
         )
     assert [m.type for m in out["messages"]] == ["human", "ai"]
     assert out["async_tasks"]["t1"]["status"] == "running"
+
+
+@pytest.mark.parametrize(
+    ("steps", "run_id", "status"),
+    [
+        ([["cancel_async_task"], ["check_async_task"]], "r1", "cancelled"),
+        ([["cancel_async_task", "check_async_task"]], "r1", "cancelled"),
+        ([["cancel_async_task"], ["update_async_task"]], "r2", "running"),
+    ],
+    ids=["check-after", "check-in-the-same-step", "update-after"],
+)
+async def test_only_a_new_run_revives_a_cancelled_task(
+    workspace, steps, run_id, status
+):
+    """A check while the cancelled run still reads ``running`` doesn't; an update does."""
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import (
+        FakeMessagesListChatModel,
+    )
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    class _Model(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    def call(names):
+        args = {"task_id": "t1", "message": "go on"}
+        calls = [{"name": name, "args": args, "id": name} for name in names]
+        return AIMessage("", tool_calls=calls)
+
+    client = MagicMock()
+    client.runs.cancel = AsyncMock()
+    client.runs.list = AsyncMock(return_value=[])
+    client.runs.get = AsyncMock(return_value={"run_id": "r1", "status": "running"})
+    client.runs.create = AsyncMock(return_value={"run_id": "r2", "status": "pending"})
+    spec = {**_standard_spec(), "url": "http://127.0.0.1:1"}
+    agent = create_agent(
+        _Model(responses=[*map(call, steps), AIMessage("ok")]),
+        middleware=[
+            EvoAsyncSubAgentMiddleware(workspace=workspace, async_subagents=[spec])
+        ],
+    )
+    task = {
+        "task_id": "t1",
+        "agent_name": "writing-agent",
+        "thread_id": "t1",
+        "run_id": "r1",
+        "status": "running",
+        "created_at": "2026-10-16T00:00:00Z",
+        "last_checked_at": "2026-10-16T00:00:00Z",
+        "last_updated_at": "2026-10-16T00:00:00Z",
+    }
+    with patch(
+        "deepagents.middleware.async_subagents._ClientCache.get_async",
+        return_value=client,
+    ):
+        out = await agent.ainvoke(
+            {"messages": [HumanMessage("stop it")], "async_tasks": {"t1": task}}
+        )
+    client.runs.cancel.assert_awaited_once()
+    stored = out["async_tasks"]["t1"]
+    assert (stored["run_id"], stored["status"]) == (run_id, status)
+    if steps[-1] == ["check_async_task"]:
+        # A check that starts after the cancel also answers ``cancelled``.
+        assert json.loads(out["messages"][-2].content)["status"] == "cancelled"

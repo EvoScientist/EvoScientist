@@ -1,6 +1,7 @@
 """Tests for EvoScientist/backends.py — validate_command, path conversion, resolve_path."""
 
 import asyncio
+import json
 import locale
 import re
 import shlex
@@ -861,6 +862,42 @@ class TestWorkspaceRemovalAndComments:
     def test_glued_hashes_and_line_continuations_hide_nothing(self, command):
         assert "'sudo' is not allowed" in validate_command(command)
 
+    @pytest.mark.parametrize("backslashes", [2, 4])
+    def test_a_newline_after_escaped_backslashes_ends_the_command(self, backslashes):
+        command = "echo x" + "\\" * backslashes + "\npkill x"
+        assert "'pkill' is not allowed" in validate_command(command)
+
+    @pytest.mark.parametrize(
+        "command",
+        ["echo x\\\npkill x", "echo x\\\\\\\npkill x", "echo x\\\\ \\\n pkill x"],
+    )
+    def test_an_odd_backslash_before_a_newline_continues_the_line(self, command):
+        # The next line's words are arguments of echo, not a command.
+        assert validate_command(command) is None
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "echo start # stop the old server \\\npkill -f uvicorn",
+            "python train.py \\\n  --lr 1e-3 \\\n  # --resume ckpt \\\npkill -f uvicorn",
+            "bash <<EOF # note \\\npkill x\nEOF",
+        ],
+    )
+    def test_a_backslash_ending_a_comment_continues_nothing(self, command):
+        assert "'pkill' is not allowed" in validate_command(command)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "echo x\\\\\nssh host 'cat /home/user/project/file'",
+            "echo ready # done \\\nssh host 'cat /home/user/project/file'",
+        ],
+    )
+    def test_ssh_after_a_line_ending_in_a_backslash_is_still_masked(
+        self, command, tmp_workspace
+    ):
+        assert prepare_sandbox_command(command, tmp_workspace) == (command, None)
+
     def test_cd_after_a_glued_hash_is_still_checked(self):
         assert "leaves the workspace" in validate_command(
             "echo $(date)#; cd /etc; ls", workspace_root="/W"
@@ -894,6 +931,10 @@ class TestWorkspaceRemovalAndComments:
             "rm --recursive --force /memories",
             "rm -rf -- /memories/profile",
             "cd . && rm -fr /",
+            "rm '-r' /skills/demo",
+            'rm "-rf" /skills/demo',
+            "rm -\\r /memories",
+            "rm --rec /memories",
         ],
     )
     def test_every_absolute_operand_of_a_recursive_rm_is_checked(
@@ -916,9 +957,620 @@ class TestWorkspaceRemovalAndComments:
     def test_recursive_removals_inside_the_workspace_pass(self, command, tmp_workspace):
         assert prepare_sandbox_command(command, tmp_workspace)[1] is None
 
+    @staticmethod
+    def _prepare_with_workspace_folders(command: str, workspace: str):
+        root = Path(workspace)
+        (root / "skills" / "demo").mkdir(parents=True, exist_ok=True)
+        # As the daemon builds it: no media folder of its own in the sandbox.
+        _command, error = prepare_sandbox_command(
+            command, workspace, skills_dir=root / "skills"
+        )
+        return error
+
     @pytest.mark.parametrize(
         "command",
-        ["rm -rf ~", "rm -rf $HOME/.cache/huggingface", 'rm -rf "${HOME}/.cache/pip"'],
+        [
+            "rm -rf skills",
+            "rm -rf ./skills/",
+            "rm -rf skills/demo",
+            "rm -rf build skills",
+            "echo hi; rm -rf skills",
+            "rm '-r' skills",
+            "bash -c 'rm -rf skills'",
+            "rm -rf skills/*",
+            "rm -rf 'skills/*'",
+            "rm -rf skills/$X",
+            "rm -rf skills/{a,b}",
+            "bash -c 'rm -rf skills'; cd build",
+            'echo "$(rm -rf skills)"; cd build',
+            "bash -c 'cd build'; rm -rf skills",
+            "echo cd; rm -rf skills",
+            "env -aC rm -rf skills",
+            "env -a -C rm -rf skills",
+            "bash -c 'cd build'; bash -c 'rm -rf skills'",
+            "env bash -c 'rm -rf skills'; env -C build ls",
+            "nohup cd build; rm -rf skills",
+            'command cd "$(rm -rf skills)"',
+            "cat <<EOF; cd build; ls\n$(rm -rf skills)\nEOF",
+            "bash -c 'cd build <<EOF\n$(rm -rf skills)\nEOF'",
+            'cd "$(rm -rf skills)"',
+            "bash -c 'cd build >\"$(rm -rf skills)\"'",
+            "bash -c 'cd build >$(rm -rf skills)'",
+            "bash -c 'cd $(rm -rf skills)'",
+            "bash -c 'cd `echo a; rm -rf skills`'",
+            'bash -c "cd build; echo $(rm -rf skills)"',
+            "bash <<EOF\ncd build\n$(rm -rf skills)\nEOF",
+            "env -C build make; rm -rf skills",
+            "env -iC build make; rm -rf skills",
+            "env make -C build; rm -rf skills",
+            "env FOO=1 tar -C out -xf a.tar; rm -rf skills",
+            "rm -rf skills/$(printf demo)",
+            "rm -rf skills/`printf demo`",
+            'rm -rf "skills"/$(date +%F)',
+            "rm -rf skills/`date +%Y/%m`",
+            "rm -rf 'sk'ills/$(printf demo)",
+        ],
+    )
+    @pytest.mark.parametrize("folder", ["workspace", "my workspace"])
+    def test_relative_removals_of_protected_folders_are_refused(
+        self, command, folder, tmp_path
+    ):
+        workspace = tmp_path / folder
+        workspace.mkdir()
+        error = self._prepare_with_workspace_folders(command, str(workspace))
+        assert "protected folder" in error
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "cd skills && rm -rf demo",
+            "cd skills; rm -rf demo",
+            "cd ./skills/ && rm -rf demo",
+            "pushd skills && rm -rf demo",
+            "cd skills/demo && rm -rf .",
+            "cd skills && rm -rf *",
+            "cd skills && rm -rf $(echo demo)",
+            "cd build || cd skills; rm -rf demo",
+            "bash -c 'cd skills && rm -rf demo'",
+            "cd skills/demo && rm -rf $X",
+            "D=skills; cd $D && rm -rf demo",
+            'D=skills; cd "$D/demo" && rm -rf x',
+            "env -C skills rm -rf demo",
+            "env -C build -C skills rm -rf demo",
+            # Options as the shell reads them.
+            'cd "-P" skills; rm -rf demo',
+            "O=-P; cd $O skills; rm -rf demo",
+            'D=sk; rm -rf "$D"ills',
+            'A=sk; D="$A"ills; rm -rf $D',
+            'D=sk; env -C "$D"ills rm -rf x',
+            'D="x skills"; rm -rf $D',
+            'for d in skills x; do rm -rf "$d"; done',
+            'for d in {skills,build}; do rm -rf "$d"; done',
+            'for d in sk{ills,x}; do rm -rf "$d"; done',
+            "env D=skills sh -c 'rm -rf \"$D\"'",
+            "env 'D=skills' sh -c 'rm -rf \"$D\"'",
+            "builtin export D=skills; rm -rf $D",
+            "env --chdir=skills/demo rm -rf x",
+            "env -C . sh -c 'rm -rf skills'",
+            'D=skills; env -C "$D" rm -rf x',
+            "D=skills; rm -rf $D",
+            'D=skills; rm -rf "$D/demo"',
+            "A=sk; D=${A}ills; rm -rf $D",
+            "export D=skills; rm -rf ${D}",
+            "X=$(true); rm -rf skills/$X",
+            "X=`true`; rm -rf skills/$X",
+            "X=$(true); cd skills && rm -rf demo$X",
+            # An env -C folder only the run knows keeps the one it is read from.
+            'env -C "$(pwd)" rm -rf skills',
+            "X=$(pwd); env -C $X rm -rf skills",
+            "cd skills; env -C `mktemp -d` rm -rf demo",
+        ],
+    )
+    @pytest.mark.parametrize("folder", ["workspace", "my workspace"])
+    def test_removals_from_every_folder_a_cd_may_enter_are_checked(
+        self, command, folder, tmp_path
+    ):
+        workspace = tmp_path / folder
+        workspace.mkdir()
+        error = self._prepare_with_workspace_folders(command, str(workspace))
+        assert "protected folder" in error
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "cd build && rm -rf skills",
+            "pushd build && rm -rf skills",
+            "(cd build; rm -rf skills)",
+            "(cd build); rm -rf skills",
+            "rm -rf demo; cd skills",
+            "bash -c 'cd build && rm -rf skills'",
+            "bash -c 'cd EvoSkills && rm -rf skills/old'",
+            "timeout 60 bash -c 'cd build && rm -rf skills'",
+            "bash <<'EOF'\ncd build\nrm -rf skills\nEOF",
+            'echo "$(cd build && rm -rf skills)"',
+            'cd build && >"$(rm -rf skills)" echo hi',
+            "cd `mktemp -d` && rm -rf skills",
+            'cd build && echo "$(rm -rf skills)"',
+            "cd build && cat <<EOF\n$(rm -rf skills)\nEOF",
+        ],
+    )
+    def test_a_removal_is_also_read_from_the_workspace_root(
+        self, command, tmp_workspace
+    ):
+        # The folders are read in any order, so the root is always one of
+        # them; `rm -rf build/skills` names the same folder without the cd.
+        error = self._prepare_with_workspace_folders(command, tmp_workspace)
+        assert "protected folder" in error
+        assert (
+            self._prepare_with_workspace_folders("rm -rf build/skills", tmp_workspace)
+            is None
+        )
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "rm -r .evoscientist",
+            "rm -rf .evoscientist/memories/$(date +%F)",
+            "cd .evoscientist && rm -rf memories",
+            'D="x .evoscientist"; rm -rf $D',
+            # A cd runs under its own env -C folders.
+            "env -C .evoscientist sh -c 'cd memories; rm -rf profile'",
+            "env -C .evoscientist sh -c 'cd memories && env -C . rm -rf profile'",
+            "env -C .evoscientist bash -c 'D=memories; cd $D; rm -rf x'",
+            "D=$(date +%F); rm -rf .evoscientist/memories/$D",
+            'D=$(date +%F); rm -rf ".evoscientist/memories/$D"',
+        ],
+    )
+    def test_relative_removals_of_memories_in_the_workspace_are_refused(
+        self, command, tmp_workspace, monkeypatch
+    ):
+        monkeypatch.setattr(
+            paths, "MEMORIES_DIR", Path(tmp_workspace) / ".evoscientist" / "memories"
+        )
+        assert "protected folder" in prepare_sandbox_command(command, tmp_workspace)[1]
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "rm -rf build",
+            "rm -rf .",
+            "rm -rf skills2 skillset",
+            "rm -rf my\\ skills/x",
+            'rm -rf "my skills"',
+            "rm -rf $OUT",
+            'rm -rf "$OUT"/skills',
+            "rm skills/demo/x.py",
+            "env -C build rm -rf skills",
+            "env -iC build rm -rf skills",
+            "env --chdir=build rm -rf skills",
+            "env --ch build rm -rf skills",
+            "env -iu X -C build rm -rf skills",
+            "env LANG=C -C build rm -rf skills",
+            "env -C build sh -c 'rm -rf skills' && echo done",
+            "nohup env -C build rm -rf skills",
+            "env -C build env -C sub rm -rf skills",
+            # A cd runs under its own env -C folders, before it changes folder.
+            "env -C build sh -c 'cd skills && rm -rf demo'",
+            "env -C x sh -c 'cd skills'; rm -rf demo",
+            "cd build && rm -rf demo",
+            "cd build && rm -rf *",
+            "cd src; cd -; rm -rf build",
+            'cd "$(pwd)" && rm -rf build',
+            "D=$(pwd); rm -rf $D/build",
+            'D=build; rm -rf "$D"',
+            "X=$(true); rm -rf build/$X",
+            "rm -rf skill* {build,dist}",
+            "rm -rf build/$(date +%F)",
+            "rm -rf ./$(printf build)",
+            'for d in build dist; do rm -rf "$d"; done',
+            'for f in *.log; do rm -rf "$f"; done',
+        ],
+    )
+    def test_other_relative_removals_pass(self, command, tmp_workspace):
+        assert self._prepare_with_workspace_folders(command, tmp_workspace) is None
+
+    @pytest.mark.parametrize(
+        ("command", "shown"),
+        [
+            ("rm -rf build; cd skills", "'build' (read from 'skills', a folder"),
+            ("cd skills/demo && rm -rf x", "'x' (read from 'skills/demo', a folder"),
+            ("env -C skills rm -rf x", "'x' (read from 'skills', a folder"),
+            ("cd build && rm -rf skills", "'skills' is or holds"),
+            ("rm -rf skills; cd build", "'skills' is or holds"),
+        ],
+    )
+    def test_a_refusal_names_the_folder_the_operand_is_read_from(
+        self, command, shown, tmp_workspace
+    ):
+        error = self._prepare_with_workspace_folders(command, tmp_workspace)
+        assert shown in error
+
+    def test_a_removal_in_a_protected_folder_outside_the_workspace_is_refused(self):
+        assert "protected folder" in validate_command(
+            "env -C /M rm -rf x", ("/M", "/W"), workspace_root="/W"
+        )
+        assert (
+            validate_command(
+                "env -C /W/build rm -rf x", ("/M", "/W"), workspace_root="/W"
+            )
+            is None
+        )
+
+    @pytest.mark.parametrize("windows", [False, True])
+    def test_a_drive_target_is_absolute_only_on_windows(self, monkeypatch, windows):
+        monkeypatch.setattr(backends, "_is_windows", lambda: windows)
+        commands = backends.shell_syntax.simple_commands("cd C:/W/skills")
+        root = "C:/W" if windows else "/W"
+        folders = [f for f, _ in backends._possible_folders(commands, root, {})]
+        assert folders[-1] == ("C:/W/skills" if windows else "/W/C:/W/skills")
+
+    def test_the_folders_a_removal_is_read_from_are_capped(self):
+        command = "; ".join(f"cd d{i}" for i in range(5)) + "; rm -rf x"
+        commands = backends.shell_syntax.simple_commands(command)
+        folders = [f for f, _ in backends._possible_folders(commands, "/W", {})]
+        assert folders[:3] == ["/W", "/W/d0", "/W/d1"]
+        assert len(folders) == 32
+        assert validate_command(command, workspace_root="/W") is None
+        # Past the cap, the folder a later cd enters is not known.
+        padded = "; ".join(f"cd a{i}" for i in range(7))
+        error = validate_command(
+            f"{padded}; cd .evoscientist; cd memories; rm -rf x",
+            ("/W/.evoscientist/memories",),
+            workspace_root="/W",
+        )
+        assert "more than 64 folders" in error
+        # An absolute path, written out or from a variable, needs no folder.
+        assert (
+            validate_command(f"{padded}; rm -rf /W/build", workspace_root="/W") is None
+        )
+        assert (
+            validate_command(f'{padded}; D=/W/build; rm -rf "$D"', workspace_root="/W")
+            is None
+        )
+        assert "protected folder" in validate_command(
+            f'{padded}; D=/W/skills; rm -rf "$D"', ("/W/skills",), workspace_root="/W"
+        )
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "f(){ cd memories; }; cd .evoscientist; f; rm -rf x",
+            "f:() { cd memories; }; cd .evoscientist; f:; rm -rf x",
+            "function f { cd memories; }; cd .evoscientist; f; rm -rf x",
+            "for i in 1 2; do cd memories; cd .evoscientist; done; rm -rf x",
+            "for i in 1 2; { cd memories; cd .evoscientist; }; rm -rf x",
+            'for d in .evoscientist memories; do cd "$d"; done; rm -rf x',
+            # A function defined in a string run as code.
+            'eval "f() { cd memories; }"; cd .evoscientist; f; rm -rf x',
+            "while true; do cd x; done; rm -rf build",
+            "shopt -s cdable_vars; S=.evoscientist/memories; cd S; rm -rf x",
+            'for d in */; do (cd "$d" && rm -rf build); done',
+            "until cd memories; do :; done; rm -rf x",
+            "function f() { :; cd memories; }; cd .evoscientist; f; rm -rf x",
+            "cd build; for i in 1; do eval 'cd skills'; done; rm -rf demo",
+            "for i in 1; do source x; done; cd b; rm -rf demo",
+            # A body other than `{ }`, and keywords only as written.
+            "f() if :; then cd memories; fi; cd .evoscientist; f; rm -rf x",
+            "f() case 1 in 1) cd memories;; esac; cd .evoscientist; f; rm -rf x",
+            "function f (cd memories; rm -rf x); cd .evoscientist; f",
+            'for i in 1 2; do "done"; cd memories; cd .evoscientist; done; rm -rf x',
+            "for i in 1 2; do \\done; cd memories; cd .evoscientist; done; rm -rf x",
+            "for i in 1 2; do case x in done) :;; esac; cd memories; "
+            "cd .evoscientist; done; rm -rf x",
+            "for i in 1 2; do echo $(true) esac; cd memories; cd .evoscientist; "
+            "done; rm -rf x",
+        ],
+    )
+    def test_a_folder_change_the_check_cannot_read_in_order_is_refused(self, command):
+        error = validate_command(
+            command, ("/W/.evoscientist/memories",), workspace_root="/W"
+        )
+        assert "the folder each recursive rm runs in is not followed" in error
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            # No cd, or no relative operand: read as before.
+            "for d in build dist; do rm -rf $d; done",
+            "f(){ make; }; f; rm -rf build",
+            "for i in 1 2; do cd x; done; rm -rf /W/build",
+            # A loop or function with no cd, eval, source or `.` in it.
+            'cd experiments && for d in run_*; do rm -rf "$d/checkpoints"; done',
+            "cd results && rm -rf old && for s in 0 1 2; do mkdir -p seed_$s; done",
+            "cd tests && rm -rf .pytest_cache && for f in test_*.py; do python $f; done",
+            "cd src && make clean; while true; do sleep 1; break; done; rm -rf build",
+            "function f() { :; }; cd x; rm -rf build",
+            "cd x; case $1 in a) echo;; esac; rm -rf build",
+            # Common shapes: code run from a file or a string, a call in quotes.
+            "source .venv/bin/activate && rm -rf build",
+            'eval "$(conda shell.bash hook)"; rm -rf build',
+            'cd build && python -c "main()" && rm -rf dist',
+            "T=$(mktemp -d); trap 'rm -rf \"$T\"' EXIT; rm -rf build",
+            'OUT=build; rm -rf "${OUT:?}"/*',
+            "OUT=build; printf '%s\\n' done; rm -rf \"$OUT\"",
+            "OUT=build; printf '%d%%\\n' 50; rm -rf \"$OUT\"",
+            'eval "$(conda shell.bash hook)"; cd build; rm -rf dist',
+            'read f; d=$f; cd "$d"',
+            'X=${X:-build}; rm -rf "$X"',
+            # A variable used only inside a substitution: read as written.
+            'read f; cd "$(dirname "$f")"',
+            "find . -name setup.py | while read -r f; do "
+            '(cd "$(dirname "$f")" && pip install -e .); done',
+            'for f in $(git ls-files "*.egg-info"); do '
+            'rm -rf "$(dirname "$f")/build"; done',
+            # A cd to a variable whose values are not followed, with no rm.
+            'for X in $(ls -d */); do cd "$X"; done',
+            'git ls-files | while read f; do cd "$f"; done',
+            'D=pkg; source .venv/bin/activate; cd "$D" && pytest',
+            # The word "function" or "()" in quoted text or a here-doc.
+            'cd pkg && rm -rf build && git commit -m "rename function foo"',
+            "cat > notes.md <<'EOF'\nThe helper function parses args.\nEOF\n"
+            "cd x && rm -rf build",
+            # NAME=value before a regular command is set for that command only.
+            'OUT=results; while IFS= read -r f; do echo "$f"; done < l.txt; '
+            "cd $OUT && ls",
+            'OUT=build; while IFS= read -r l; do echo "$l"; done < f.txt; rm -rf $OUT',
+            'OUT=build; env OUT=$(mktemp -d) python x.py; rm -rf "$OUT"',
+            # A variable only the run sets, read as written as for xargs.
+            'while read d; do rm -rf "$d"; done < list.txt',
+            # A brace expansion, read as the words it makes.
+            'for seed in {0..4}; do rm -rf "outputs/seed_$seed"; done',
+            "read D; rm -rf $D",
+            'read R; D=$R; rm -rf "$D"',
+            'D=build; read D; rm -rf "$D"',
+        ],
+    )
+    def test_a_loop_without_a_cd_or_relative_operand_passes(self, command):
+        assert validate_command(command, ("/W/skills",), workspace_root="/W") is None
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'D=skills :; rm -rf "$D"',
+            'f() { :; }; D=skills f; rm -rf "$D"',
+            "D=skills bash -c 'rm -rf \"$D\"'",
+            "env D=skills bash -c 'rm -rf \"$D\"'",
+            # A newline ends the assignment's command, as `;` does.
+            'D=skills\nrm -rf "$D"',
+            'f() { rm -rf "$D"; }; echo "$(D=skills f)"',
+            'a/f() { rm -rf "$D"; }; D=skills a/f',
+            "sh -c 'f() { rm -rf \"$D\"; }; D=skills f'",
+            'D=skills # note\nrm -rf "$D"',
+            'D=skills\nif true; then rm -rf "$D"; fi',
+        ],
+    )
+    def test_an_assignment_before_a_builtin_or_shell_code_counts(self, command):
+        error = validate_command(command, ("/W/skills",), workspace_root="/W")
+        assert "protected" in error
+
+    def test_an_env_folder_from_a_quoted_variable_is_one_folder(self):
+        error = validate_command(
+            "D='my skills'; env -C \"$D\" rm -rf demo",
+            ("/W/my skills",),
+            workspace_root="/W",
+        )
+        assert "read from 'my skills'" in error
+
+    def test_an_env_folder_at_the_root_still_matches_protected_folders(self):
+        error = validate_command(
+            "env -C / rm -rf W/skills", ("/W/skills",), workspace_root="/W"
+        )
+        assert "protected folder" in error
+
+    def test_an_empty_unquoted_cd_target_is_a_bare_cd(self, monkeypatch):
+        # A POSIX shell; cmd.exe's bare cd only prints the folder.
+        monkeypatch.setattr(backends, "_is_windows", lambda: False)
+        error = validate_command("D=; cd $D; cat .ssh/config", workspace_root="/W")
+        assert "'cd $D' leaves the workspace" in error
+
+    def test_a_variable_set_before_eval_is_refused_naming_eval(self):
+        error = validate_command(
+            "D=build; eval 'D=skills'; rm -rf \"$D\"",
+            ("/W/skills",),
+            workspace_root="/W",
+        )
+        assert "runs eval" in error
+        # A file run with source is code the check never sees in any case.
+        for command in (
+            'D=build; source .venv/bin/activate; rm -rf "$D"',
+            "source .venv/bin/activate && rm -rf build",
+            'D=pkg; . .venv/bin/activate; cd "$D" && rm -rf build',
+        ):
+            assert (
+                validate_command(command, ("/W/skills",), workspace_root="/W") is None
+            )
+
+    def test_a_function_body_is_read(self):
+        error = validate_command(
+            "function f { rm -rf .evoscientist/memories/x; }; f",
+            ("/W/.evoscientist/memories",),
+            workspace_root="/W",
+        )
+        assert "protected folder" in error
+
+    def test_env_folders_may_not_multiply_the_folders_past_the_cap(self):
+        command = "; ".join(f"cd d{i}" for i in range(5)) + "; cd skills; "
+        error = validate_command(
+            command + "env -C . rm -rf demo", ("/W/skills",), workspace_root="/W"
+        )
+        assert "protected folder" in error
+        values = "; ".join(f"T=v{i}" for i in range(4))
+        error = validate_command(
+            f'{values}; {command}env -C "$T" rm -rf demo',
+            ("/W/skills",),
+            workspace_root="/W",
+        )
+        assert "more than 64 folders" in error
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            # `..` made from `.`: a literal `..` is refused before this check.
+            "D=.; rm -rf $D$D/x",
+            "cd skills/demo && D=.; rm -rf $D$D",
+            "D=/opt/data; rm -rf $D",
+            "D=/W; rm -rf $D",
+            "for d in /opt/data; do rm -rf $d; done",
+            'CACHE=$HOME/.cache/x; rm -rf "$CACHE"',
+            "D=~; rm -rf $D",
+            # Glued to a substitution.
+            "D=/opt/data; rm -rf $D/run_$(date +%F)",
+            'D=/opt/data; rm -rf "$D"/run_$(date +%F)',
+            'D=~; rm -rf "$D"/x_$(date +%F)',
+            "D=.; rm -rf $D$D/x_$(date +%F)",
+            "P='..\\o'; rm -rf $P/a_$(date +%F)",
+        ],
+    )
+    def test_a_removal_of_a_variable_value_outside_is_refused(self, command):
+        error = validate_command(command, ("/W/skills",), workspace_root="/W")
+        assert "outside the workspace" in error
+        assert validate_command("D=/W/build; rm -rf $D", workspace_root="/W") is None
+        for glued in (
+            "D=build; rm -rf $D/x_$(date +%F)",
+            "M=a/b; rm -rf outputs/$(echo $M | tr '/' '_')",
+            "C=/data/run1; D=out; rm -rf $D/$(basename $C)",
+            "D=out; rm -rf $D/$(cat $HOME/.last_run)",
+        ):
+            assert validate_command(glued, workspace_root="/W") is None
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'D=sk; D+=ills; rm -rf "$D"',
+            "bash -c 'D=sk; D+=ills; rm -rf \"$D\"'",
+            "D=sk; export D+=ills; rm -rf $D/x",
+            'T=.; T+=.; cd "$T"',
+            # Known values and values only the run knows.
+            'X=build; X=$(echo skills); rm -rf "$X"',
+            'T=sub; T=$(echo /etc); cd "$T"',
+            "X=build; X=$Y; Y=`echo skills`; rm -rf $X/demo",
+            # An array, or a value read with an index or an operator.
+            'dirs=(skills x); rm -rf "${dirs[@]}"',
+            'D=skills/; rm -rf "${D%/}"',
+            "D=x; rm -rf ${D:-skills}",
+            # IFS changes how an unquoted value splits.
+            "IFS=:; D=x:skills; rm -rf $D",
+            # A value that refers back to its own variable.
+            'D=.evoscientist; D=$D/memories; rm -rf "$D/old"',
+            "B=skills; A=$B; B=$A; rm -rf $A",
+            "T=.; T=$T.; cd $T",
+            # A variable set other than with a plain NAME=value.
+            "D=x; printf -v D skills; rm -rf $D",
+            "declare -n D=E; E=skills; rm -rf $D",
+            ": ${D:=skills}; rm -rf $D",
+            # A cd to such a variable in front of a recursive rm.
+            'read d; cd "$d"; rm -rf skills',
+            # A value made from a variable only the run sets.
+            'read R; D=skills$R; rm -rf "$D"',
+            'read R; D=$HOME$R; cd "$D"',
+            'DIRS="build skills"; for d in $DIRS; do rm -rf "$d"; done',
+            'for d in $(ls) skills; do rm -rf "$d"; done',
+            # Read as the shell reads the words, and through a nameref.
+            'D=x; declare -n R=D; R=skills; rm -rf "$D"',
+            'declare "-n" D=P; P=skills; rm -rf $D',
+            # Set with a value the check does not follow, or after eval.
+            'printf -v D /; cd "$D"',
+            ': ${D:=/opt}; cd "$D"',
+            'D=/; eval :; cd "$D"',
+            # A cd to a nameref goes to the value of the variable it names.
+            'T=.; D=$T$T; declare -n N=D; cd "$N"',
+            "D=/; local -n N=D; cd $N",
+            'T=.; D=$T$T; declare -n N; N=D; pushd "$N"',
+            'T=.; D=$T$T; N=D; declare -n N; E=$N; cd "$E"',
+            'T=.; D=$T$T; X=N; N=D; declare -n "$X"; cd "$N"',
+            # A nameref may write to a variable the command never assigns.
+            'declare -n N=D; N=skills; rm -rf "$D"',
+            'declare -n N=D; N=/; cd "$D"',
+            'D=x; printf "-v" D skills; rm -rf $D',
+            'D=x; read "D"; cd "$D"; rm -rf demo',
+            'D=x; readarray D; cd "$D"; rm -rf demo',
+            "D=x; getopts ab D; rm -rf $D",
+            "D=x; let D=1; rm -rf $D",
+            "D=x; printf -vD skills; rm -rf $D",
+            "D=x; O=-n; declare $O R=D; R=skills; rm -rf $D",
+            ": ${D=skills}; rm -rf $D",
+            ': ${D[0]:=skills}; rm -rf "$D"',
+            'for D\nin skills; do :; done; rm -rf "$D"',
+            "D=x; x=skills; rm -rf ${!D}",
+            'for d in `ls` skills; do rm -rf "$d"; done',
+            'D=x; N=D; read "$N"; rm -rf $D',
+            'select S in skills b; do rm -rf "$S"; done',
+            'D=x; mapfile -t "D"; cd "$D"; rm -rf demo',
+            'D=build; N=D; printf -v "$N" skills; rm -rf "$D"',
+            "D=build; printf -v 'D[0]' skills; rm -rf \"$D\"",
+            "D=a0skills; printf '%n' IFS; rm -rf $D",
+            'D=skills; rm -rf "${D:?${M}}"',
+            'D=build; unset D; rm -rf "${D}skills"',
+            'for d in "{skills,b}"; do rm -rf "$d"; done',
+            "REPLY=x; read <<'EOF'\nskills\nEOF\ncd \"$REPLY\"; rm -rf demo",
+            'printf -v "IFS" X; D="a skills"; rm -rf $D',
+        ],
+    )
+    def test_a_word_whose_variable_has_values_the_check_cannot_know_is_refused(
+        self, command
+    ):
+        error = validate_command(command, ("/W/skills",), workspace_root="/W")
+        assert "may name paths the check does not follow" in error
+
+    @pytest.mark.parametrize(
+        ("tail", "word"),
+        [
+            ('T=$HOME; cd "$T"', '"$T"'),
+            ('T=skills; rm -rf "$T"', '"$T"'),
+            ('P=$HOME; Q=; Q=x; R=; R=x; S=; S=x; U=; U=x; cd "$P$Q$R$S$U"', None),
+            ('P=skills; Q=; Q=x; R=; R=x; S=; S=x; U=; U=x; rm -rf "$P$Q$R$S$U"', None),
+        ],
+    )
+    def test_a_word_with_more_values_than_the_check_reads_is_refused(self, tail, word):
+        many = "; ".join(f"T=a{i}" for i in range(16)) if word else "P=a"
+        command = f"{many}; {tail}"
+        error = validate_command(command, ("/W/skills",), workspace_root="/W")
+        assert "may name paths the check does not follow" in error
+        # Within the cap, each value is checked.
+        fewer = command.replace("T=a15; ", "")
+        fewer = fewer.replace("U=; U=x; ", "").replace("$U", "")
+        assert "may name paths the check does not follow" not in validate_command(
+            fewer, ("/W/skills",), workspace_root="/W"
+        )
+
+    @pytest.mark.parametrize("bash", [False, True])
+    def test_relative_protected_removals_on_windows(self, monkeypatch, bash):
+        from EvoScientist import agent_shell
+
+        monkeypatch.setattr(backends, "_is_windows", lambda: True)
+        monkeypatch.setattr(
+            agent_shell, "agent_bash", lambda: object() if bash else None
+        )
+        ws = r"C:\Users\me\proj"
+        commands = ["rm -rf Skills", "rm -r -f ./SKILLS/demo"]
+        if bash:  # bash reads `sk\ills` as `skills`
+            commands.append("rm -rf sk\\ills/$(printf demo)")
+        else:  # cmd.exe keeps backslashes
+            commands.append("rm -r -f .\\skills\\demo")
+        for command in commands:
+            error = prepare_sandbox_command(command, ws, skills_dir=ws + r"\skills")[1]
+            assert "protected folder" in error, command
+
+    def test_an_escaped_folder_before_a_substitution_on_posix(
+        self, tmp_workspace, monkeypatch
+    ):
+        monkeypatch.setattr(backends, "_is_windows", lambda: False)
+        error = self._prepare_with_workspace_folders(
+            "rm -rf sk\\ills/$(printf demo)", tmp_workspace
+        )
+        assert "protected folder" in error
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "rm -rf ~",
+            "rm -rf $HOME/.cache/huggingface",
+            'rm -rf "${HOME}/.cache/pip"',
+            "rm -rf $USERPROFILE/x",
+            "rm -rf ${USERPROFILE}",
+            "rm -rf %USERPROFILE%",
+            'rm -rf "%USERPROFILE%\\Documents"',
+        ],
     )
     def test_removing_from_the_home_folder_is_refused(self, command, tmp_workspace):
         assert (
@@ -957,6 +1609,18 @@ class TestWorkspaceRemovalAndComments:
     def test_a_refusal_shows_the_matched_text(self):
         assert "'rm -rf /'" in validate_command("rm -rf /")
 
+    def test_a_long_run_of_slashes_after_home_is_checked_quickly(self, tmp_workspace):
+        started = time.monotonic()
+        for home in ("~", "$HOME"):
+            command = f"rm -rf {home}{'/' * 200}cache"
+            assert (
+                prepare_sandbox_command(
+                    command, tmp_workspace, virtual_mode=False, dangerous=True
+                )[1]
+                is None
+            )
+        assert time.monotonic() - started < 2
+
     @pytest.mark.parametrize(
         "command",
         [
@@ -966,6 +1630,25 @@ class TestWorkspaceRemovalAndComments:
             "rm -rf ~",
             'rm -rf "$HOME"',
             "rm -r ${HOME}/*",
+            "rm '-r' ~",
+            'rm "-rf" /',
+            "rm -rf ~/.",
+            "rm -rf ~/./",
+            'rm -rf "$HOME"/.',
+            "rm -rf $HOME/.",
+            "rm -rf ~root",
+            "rm -rf ~root/",
+            "rm -rf ~john.doe-2/*",
+            "rm -rf $USERPROFILE",
+            'rm -rf "${USERPROFILE}"/',
+            "rm -rf %USERPROFILE%",
+            "rm -rf %userprofile%\\",
+            'rm -rf ~/""',
+            "rm -rf ~/''",
+            "rm -rf ~root/'.'",
+            "env -iC / rm -rf ~",
+            "rm -rf ~/.*",
+            "rm -rf $HOME/.*",
         ],
     )
     def test_dangerous_mode_never_removes_the_root_or_home(
@@ -977,8 +1660,33 @@ class TestWorkspaceRemovalAndComments:
         assert "refused in every mode" in error
 
     @pytest.mark.parametrize(
+        "command", ["rm -rf %USERPROFILE%\\*", "rm -rf %USERPROFILE%\\."]
+    )
+    def test_dangerous_mode_never_removes_home_under_cmd(self, command, monkeypatch):
+        from EvoScientist import agent_shell
+
+        monkeypatch.setattr(backends, "_is_windows", lambda: True)
+        monkeypatch.setattr(agent_shell, "agent_bash", lambda: None)
+        error = prepare_sandbox_command(
+            command, r"C:\Users\me\proj", virtual_mode=False, dangerous=True
+        )[1]
+        assert "refused in every mode" in error
+
+    @pytest.mark.parametrize(
         "command",
-        ["rm -fr /tmp/x", "rm -rf ~/build/cache", "rm -r '$HOME'", 'rm -rf "\\$HOME"'],
+        [
+            "rm -fr /tmp/x",
+            "rm -rf ~/build/cache",
+            "rm -r '$HOME'",
+            'rm -rf "\\$HOME"',
+            "rm -rf ~/project",
+            "rm -rf ~root/project",
+            "rm -rf $USERPROFILE/AppData/Local/x",
+            "rm -rf $USERPROFILE_BACKUP",
+            "rm -rf ~-",
+            'rm -rf "~"',
+            'rm -rf ~"root"',
+        ],
     )
     def test_dangerous_mode_removes_deeper_paths(self, command, tmp_workspace):
         assert (
@@ -1041,6 +1749,19 @@ class TestWorkspaceRemovalAndComments:
                 'nohup sh -c "python3 ./src/train.py > ./logs/t.log" &',
             ),
             ('cd src && bash -c "ls /results"', 'cd src && bash -c "ls /W/results"'),
+            ('sh -c -- "cat /tmp/x"', 'sh -c -- "cat ./tmp/x"'),
+            ('bash -login -c "cat /tmp/x"', 'bash -login -c "cat ./tmp/x"'),
+            ('zsh -opipefail -c "cat /tmp/x"', 'zsh -opipefail -c "cat ./tmp/x"'),
+            ('bash -c -e "cat /tmp/x"', 'bash -c -e "cat ./tmp/x"'),
+            (
+                'bash --rcfile ./rc -lc "cat /tmp/x"',
+                'bash --rcfile ./rc -lc "cat ./tmp/x"',
+            ),
+            (
+                'bash --init-file ./rc -c "cat /tmp/x"',
+                'bash --init-file ./rc -c "cat ./tmp/x"',
+            ),
+            ('sh -O extglob -c "cat /tmp/x"', 'sh -O extglob -c "cat ./tmp/x"'),
         ],
     )
     def test_shell_c_scripts_are_rewritten(self, command, expected):
@@ -1145,6 +1866,9 @@ class TestSandboxCommandChecks:
             ("pushd ~", "'pushd ~'"),
             ("pushd /usr", "'pushd /usr'"),
             ("bash -c 'cd ~ && ls'", "'cd ~'"),
+            ("cd $USERPROFILE && ls", "'cd $USERPROFILE'"),
+            ('cd "${USERPROFILE}/x"', "'cd \"${USERPROFILE}/x\"'"),
+            ("cd %USERPROFILE%", "'cd %USERPROFILE%'"),
         ],
     )
     def test_cd_home_leaves_the_workspace(self, command, shown, monkeypatch):
@@ -1161,12 +1885,57 @@ class TestSandboxCommandChecks:
             "cd ./src && cd -",
             "cd -P src",
             "cd $HOMEDIR",
+            "cd $USERPROFILE_DIR",
             "pushd src",
             "mkdir -p '$HOME' && cd '$HOME'",
             "cd '~'",
         ],
     )
     def test_cd_inside_the_workspace_passes(self, command):
+        assert validate_command(command, workspace_root="/W") is None
+
+    @pytest.mark.parametrize(
+        ("command", "shown"),
+        [
+            ('TARGET=/etc; cd "$TARGET" && cat passwd', "'cd \"$TARGET\"'"),
+            # `..` made from `.`: a literal `..` is refused before this check.
+            ('T=.; cd "$T$T"', "'cd \"$T$T\"'"),
+            ("T=.; cd $T$T && ls", "'cd $T$T'"),
+            ('T=$HOME; cd "$T"', "'cd \"$T\"'"),
+            ('T=~; cd "$T"', "'cd \"$T\"'"),
+            ('T=.; cd "$T$T/sub"', "'cd \"$T$T/sub\"'"),
+            ("export T=/etc; pushd ${T}", "'pushd ${T}'"),
+            ('A=.; B=$A$A; cd "$B"', "'cd \"$B\"'"),
+            ("T=src; T=.; cd $T$T", "'cd $T$T'"),
+            ('T=".. "; cd $T', "'cd $T'"),
+            ("bash -c 'T=.; cd \"$T$T\"'", "'cd \"$T$T\"'"),
+            # Also set another way: its plain values are still checked.
+            ('D=.; false && read D; cd "$D$D"', "'cd \"$D$D\"'"),
+        ],
+    )
+    def test_cd_to_a_variable_set_in_the_command_is_checked(
+        self, command, shown, monkeypatch
+    ):
+        monkeypatch.setattr(backends, "_is_windows", lambda: False)
+        assert f"{shown} leaves the workspace" in validate_command(
+            command, workspace_root="/W"
+        )
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "OUT=results; cd $OUT && ls",
+            'T=src; cd "$T/sub"',
+            "T=/W/src; cd $T",
+            "T=.; cd '$T$T'",
+            'cd "$(pwd)"',
+            'T=$(dirname x); cd "$T"',
+            'cd "$WORKDIR"',
+            # A quoted empty value stays an argument: cd stays put.
+            'D=; cd "$D"; ls',
+        ],
+    )
+    def test_cd_to_a_variable_inside_the_workspace_passes(self, command):
         assert validate_command(command, workspace_root="/W") is None
 
     @pytest.mark.parametrize("bash", [False, True])
@@ -1245,6 +2014,96 @@ class TestSandboxCommandChecks:
         assert prepare_sandbox_command(
             f"cat {ws}/skills/my\\ x.md", ws, skills_dir=skills
         ) == (f"cat {expected}/skills/my\\ x.md", None)
+
+    @pytest.mark.parametrize(
+        ("command", "in_cmd", "in_bash"),
+        [
+            ("rd /s /q skills", "rd /s /q skills", "rd ./s ./q skills"),
+            ("@RD /S/Q out", "@RD /S/Q out", "@RD ./S/Q out"),
+            (
+                'if "%x%"=="1" rd /s /q b',
+                'if "%x%"=="1" rd /s /q b',
+                'if "%x%"=="1" rd ./s ./q b',
+            ),
+            # Words the tokenizer joins, and a redirection before the switches.
+            (
+                r"if exist b\ rmdir /s /q b",
+                r"if exist b\ rmdir /s /q b",
+                r"if exist b\ rmdir ./s ./q b",
+            ),
+            (
+                r'if exist "b\" (rd "b\" /s /q)',
+                r'if exist "b\" (rd "b\" /s /q)',
+                r'if exist "b\" (rd "b\" ./s ./q)',
+            ),
+            ("rd/s /q b", "rd/s /q b", "rd/s ./q b"),
+            ("rd 2>nul /s /q b", "rd 2>nul /s /q b", "rd 2>nul ./s ./q b"),
+            # A redirection's file name is a path, and `>&2` doesn't end the command.
+            ("rd 2>nul /s b > /x", "rd 2>nul /s b > ./x", "rd 2>nul ./s b > ./x"),
+            ("rd /s b >&2 /q", "rd /s b >&2 /q", "rd ./s b >&2 ./q"),
+            # The next line is another command.
+            ("rd /s b\ntype /x", "rd /s b\ntype ./x", "rd ./s b\ntype ./x"),
+            # `cmd /c` runs its payload as a command of its own, and cmd.exe
+            # reads `&>` as `&` and `>`.
+            ("cmd /c rd /s b", "cmd /c rd /s b", "cmd ./c rd ./s b"),
+            ("xcopy /c /e a b", "xcopy /c /e a b", "xcopy ./c ./e a b"),
+            (
+                r"if exist b\ cmd /k python g.py /x",
+                r"if exist b\ cmd /k python g.py ./x",
+                r"if exist b\ cmd ./k python g.py ./x",
+            ),
+            (
+                "cmd /c python g.py /x",
+                "cmd /c python g.py ./x",
+                "cmd ./c python g.py ./x",
+            ),
+            (
+                "cmd /d/c python g.py /x",
+                "cmd /d/c python g.py ./x",
+                "cmd ./d/c python g.py ./x",
+            ),
+            (
+                "dir /b &>nul python g.py /x",
+                "dir /b &>nul python g.py ./x",
+                "dir ./b &>nul python g.py ./x",
+            ),
+            ("erase /q /a-r b", "erase /q /a-r b", "erase ./q ./a-r b"),
+            ("dir /a:d /o:-d /?", "dir /a:d /o:-d /?", "dir ./a:d ./o:-d ./?"),
+            ("dir /a:rd /ahs /o-d", "dir /a:rd /ahs /o-d", "dir ./a:rd ./ahs ./o-d"),
+            ("cd x && rd /s y", "cd x && rd /s y", "cd x && rd C:/W/s y"),
+            (
+                "dir /b /tmp/a /data/raw",
+                "dir /b ./tmp/a ./data/raw",
+                "dir ./b ./tmp/a ./data/raw",
+            ),
+            # Words of other commands still map under cmd.exe: a later command,
+            # a plain argument named like a command, a POSIX shell's script.
+            ("cat /x && del /q y", "cat ./x && del /q y", "cat ./x && del ./q y"),
+            (
+                "del /q y && cat a/del delta /x",
+                "del /q y && cat a/del delta ./x",
+                "del ./q y && cat a/del delta ./x",
+            ),
+            ("python x.py dir /x", "python x.py dir ./x", "python x.py dir ./x"),
+            ('sh -c "rd /s x"', 'sh -c "rd ./s x"', 'sh -c "rd ./s x"'),
+        ],
+    )
+    @pytest.mark.parametrize("bash", [False, True])
+    def test_cmd_switches_are_not_mapped_as_paths(
+        self, monkeypatch, tmp_path, bash, command, in_cmd, in_bash
+    ):
+        # As `./s`, cmd.exe reads `.` plus `/s`: `rd ./s ./q y` empties the
+        # folder, and after a cd `rd C:\W/s` the workspace (#836).
+        from EvoScientist import agent_shell
+
+        monkeypatch.setattr(backends, "_is_windows", lambda: True)
+        monkeypatch.setattr(
+            agent_shell, "agent_bash", lambda: object() if bash else None
+        )
+        # Mapping `/tmp` creates <cwd>/tmp, so that case runs in tmp_path.
+        cwd = str(tmp_path) if "/tmp" in command else r"C:\W"
+        expected = in_bash if bash else in_cmd
+        assert prepare_sandbox_command(command, cwd) == (expected, None)
 
     def test_protected_folders_inside_the_workspace_keep_their_host_path(
         self, tmp_workspace
@@ -1988,15 +2847,15 @@ class TestDeleteBlocked:
         (ws / "myproj").mkdir(parents=True)
         (ws / "README.md").write_text("x")
         backend = CustomSandboxBackend(root_dir=str(ws), virtual_mode=True)
-        resolve = backend._resolve_path
+        map_path = backend._workspace_key
 
-        def resolve_then_remove(key):
-            resolved = resolve(key)
+        def map_then_remove(key):
+            mapped = map_path(key)
             if (ws / "myproj").exists():
                 (ws / "myproj").rmdir()
-            return resolved
+            return mapped
 
-        monkeypatch.setattr(backend, "_resolve_path", resolve_then_remove)
+        monkeypatch.setattr(backend, "_workspace_key", map_then_remove)
         result = backend.delete("/myproj")
         assert "not found" in result.error
         assert (ws / "README.md").exists()
@@ -2031,6 +2890,62 @@ class TestDeleteBlocked:
         assert "workspace root" in result.error
         assert (real / "ws" / "f.txt").exists()
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+    @pytest.mark.parametrize("target", ["results", "../outside"])
+    def test_delete_removes_a_link_and_keeps_its_target(self, tmp_path, target):
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        (ws / target).mkdir()
+        (ws / target / "a.csv").write_text("x")
+        (ws / "latest").symlink_to(target)
+        backend = CustomSandboxBackend(root_dir=str(ws), virtual_mode=True)
+        result = backend.delete("/latest")
+        assert result.error is None
+        assert not (ws / "latest").is_symlink()
+        assert (ws / target / "a.csv").exists()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+    @pytest.mark.parametrize(
+        "path", ["/myproj/latest", "/Users/me/myproj/latest", "{ws}/latest"]
+    )
+    def test_sandbox_backend_removes_a_link_named_through_the_workspace(
+        self, tmp_path, path
+    ):
+        ws = tmp_path / "myproj"
+        (ws / "results").mkdir(parents=True)
+        (ws / "myproj").write_text("a file, so /myproj/latest is still /latest")
+        (ws / "latest").symlink_to("results")
+        backend = CustomSandboxBackend(root_dir=str(ws), virtual_mode=True)
+        result = backend.delete(path.format(ws=ws))
+        assert result.error is None
+        assert not (ws / "latest").is_symlink()
+        assert (ws / "results").exists()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+    @pytest.mark.parametrize("path", ["/myproj", "/myproj/"])
+    def test_sandbox_backend_removes_a_broken_link_named_like_the_workspace(
+        self, tmp_path, path
+    ):
+        ws = tmp_path / "myproj"
+        ws.mkdir()
+        (ws / "myproj").symlink_to("missing")
+        backend = CustomSandboxBackend(root_dir=str(ws), virtual_mode=True)
+        result = backend.delete(path)
+        assert result.error is None
+        assert not (ws / "myproj").is_symlink()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
+    def test_sandbox_backend_keeps_a_link_nested_like_a_workspace_path(self, tmp_path):
+        """/Users/me/myproj names the workspace, not the link at that place in it."""
+        ws = tmp_path / "myproj"
+        (ws / "Users" / "me").mkdir(parents=True)
+        nested = ws / "Users" / "me" / "myproj"
+        nested.symlink_to(ws / "Users")
+        backend = CustomSandboxBackend(root_dir=str(ws), virtual_mode=True)
+        result = backend.delete("/Users/me/myproj")
+        assert "workspace root" in result.error
+        assert nested.is_symlink()
+
     def test_sandbox_backend_raises_on_traversal_like_the_parent(self, tmp_path):
         ws = tmp_path / "myproj"
         ws.mkdir()
@@ -2039,6 +2954,110 @@ class TestDeleteBlocked:
         with pytest.raises(ValueError, match="traversal"):
             backend.delete("/../outside.txt")
         assert (tmp_path / "outside.txt").exists()
+
+
+# === Parallel file mutations ===
+
+
+class TestParallelFileMutations:
+    @pytest.mark.parametrize(
+        ("first", "second", "waits", "final"),
+        [
+            pytest.param(
+                ("edit", "/a.txt", "alpha", "ALPHA"),
+                ("edit", "/workspace/a.txt", "beta", "BETA"),
+                True,
+                "ALPHA\nBETA\n",
+                id="two-spellings",
+            ),
+            pytest.param(
+                ("write", "/new.txt", "one"),
+                ("edit", "/workspace/new.txt", "one", "two"),
+                True,
+                "two",
+                id="a-file-the-first-created",
+            ),
+            # One file on a disk that ignores case.
+            pytest.param(
+                ("write", "/new.txt", "one"),
+                ("write", "/workspace/NEW.txt", "two"),
+                True,
+                "two",
+                id="another-case",
+            ),
+            # Dangerous mode takes host paths and keeps their links.
+            pytest.param(
+                ("edit", "{ws}/a.txt", "alpha", "ALPHA"),
+                ("edit", "{ws}-link/a.txt", "beta", "BETA"),
+                True,
+                "ALPHA\nBETA\n",
+                id="through-a-link",
+                marks=pytest.mark.skipif(
+                    sys.platform == "win32", reason="POSIX symlinks"
+                ),
+            ),
+            pytest.param(
+                ("write", "/new.txt", "one"),
+                ("write", "/other.txt", "two"),
+                False,
+                "two",
+                id="another-file",
+            ),
+        ],
+    )
+    def test_a_call_waits_only_for_one_on_the_same_file(
+        self, tmp_workspace, monkeypatch, first, second, waits, final
+    ):
+        """The second call, on a backend of its own, starts while the first is
+        held: an edit between its read and its write, a write once the file
+        exists."""
+        from deepagents.backends import filesystem
+
+        Path(tmp_workspace, "a.txt").write_text("alpha\nbeta\n")
+        dangerous = "{ws}" in first[1]
+        if dangerous:
+            Path(f"{tmp_workspace}-link").symlink_to(tmp_workspace)
+
+        def mutation(method, path, *args):
+            backend = CustomSandboxBackend(root_dir=tmp_workspace, dangerous=dangerous)
+            return lambda: getattr(backend, method)(
+                path.format(ws=tmp_workspace), *args
+            )
+
+        run_first, run_second = mutation(*first), mutation(*second)
+        started, entered, waited, results = threading.Event(), threading.Event(), [], []
+
+        def call_second():
+            started.set()
+            results.append(run_second())
+
+        other = threading.Thread(target=call_second, daemon=True)
+
+        def hold_the_first(func):
+            def wrapper(*args):
+                if threading.current_thread() is other:
+                    entered.set()
+                    return func(*args)
+                result = func(*args)
+                other.start()
+                started.wait(timeout=5)
+                waited.append(not entered.wait(timeout=0.2 if waits else 5))
+                return result
+
+            return wrapper
+
+        for owner, name in (
+            (filesystem, "perform_string_replacement"),
+            (filesystem.FilesystemBackend, "write"),
+        ):
+            monkeypatch.setattr(owner, name, hold_the_first(getattr(owner, name)))
+
+        results.append(run_first())
+        other.join(timeout=5)
+
+        assert waited == [waits]
+        assert [result.error for result in results] == [None, None]
+        assert Path(tmp_workspace, Path(second[1]).name).read_text() == final
 
 
 # === CustomSandboxBackend._resolve_path ===
@@ -2279,6 +3298,90 @@ class TestFileToolsMatchCommands:
         assert Path(tmp_workspace, "tmp", "notes.md").read_text() == "tmp"
         assert Path(tmp_workspace, "Users", "n", "notes.md").read_text() == "home"
         assert not Path(tmp_workspace, "notes.md").exists()
+
+
+class TestOwnFoldersInWorkspace:
+    """A workspace that contains EvoScientist's folders, such as the home folder."""
+
+    @pytest.fixture
+    def home(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setattr(paths, "CONFIG_DIR", home / ".config" / "evoscientist")
+        monkeypatch.setattr(paths, "DATA_DIR", home / ".evoscientist")
+        monkeypatch.setattr(paths, "MEMORIES_DIR", home / "moved-memories")
+        return home
+
+    @pytest.mark.parametrize("exists", [True, False])
+    @pytest.mark.parametrize("spell", [str, str.upper])
+    @pytest.mark.parametrize(
+        "path",
+        [
+            ".config/evoscientist/config.yaml",
+            ".config/evoscientist/other.yaml",
+            ".evoscientist/skills/x/SKILL.md",
+            "moved-memories/profile/user.md",
+        ],
+    )
+    def test_file_tools_refuse_to_change_own_folders(self, home, path, exists, spell):
+        target = home / path
+        if exists:
+            target.parent.mkdir(parents=True)
+            target.write_text("old")
+        backend = CustomSandboxBackend(root_dir=str(home))
+
+        assert "EvoSci config set" in backend.write(spell(f"/{path}"), "new").error
+        assert (
+            "EvoSci config set" in backend.edit(spell(f"/{path}"), "old", "new").error
+        )
+        assert target.exists() is exists
+        if exists:
+            assert target.read_text() == "old"
+
+    @pytest.mark.parametrize("name", ["config.yaml", "mcp.yaml"])
+    def test_file_tools_refuse_the_file_a_config_link_names(self, home, name):
+        dotfile = home / "dotfiles" / name
+        dotfile.parent.mkdir()
+        dotfile.write_text("old")
+        paths.CONFIG_DIR.mkdir(parents=True)
+        try:
+            (paths.CONFIG_DIR / name).symlink_to(dotfile)
+        except OSError:
+            pytest.skip("this system does not allow symlinks")
+        backend = CustomSandboxBackend(root_dir=str(home))
+
+        for path in (f"/.config/evoscientist/{name}", f"/dotfiles/{name}"):
+            assert backend.write(path, "new").error
+            assert backend.edit(path, "old", "new").error
+        assert dotfile.read_text() == "old"
+        dotfile.unlink()
+        assert backend.write(f"/dotfiles/{name}", "new").error
+
+    def test_other_files_stay_writable(self, home):
+        backend = CustomSandboxBackend(root_dir=str(home))
+        assert backend.write("/.config/other/config.yaml", "old").error is None
+        assert backend.edit("/.config/other/config.yaml", "old", "new").error is None
+
+    def test_folder_differing_only_in_case_stays_writable(self, home, monkeypatch):
+        monkeypatch.setattr(paths, "DATA_DIR", home / "evoscientist")
+        paths.DATA_DIR.mkdir()
+        try:
+            (home / "EvoScientist").mkdir()
+        except FileExistsError:
+            pytest.skip("this disk ignores case")
+        backend = CustomSandboxBackend(root_dir=str(home / "EvoScientist"))
+        assert backend.write("/notes.md", "hi").error is None
+
+    def test_only_a_workspace_inside_the_data_folder_stays_writable(self, home):
+        inside = CustomSandboxBackend(root_dir=str(paths.DATA_DIR / "projects" / "a"))
+        assert inside.write("/notes.md", "hi").error is None
+        itself = CustomSandboxBackend(root_dir=str(paths.DATA_DIR))
+        assert itself.write("/notes.md", "hi").error
+
+    def test_dangerous_mode_changes_own_folders(self, home):
+        backend = CustomSandboxBackend(root_dir=str(home), dangerous=True)
+        target = paths.CONFIG_DIR / "config.yaml"
+        assert backend.write(paths.file_tool_path(target), "new").error is None
 
 
 class TestResolvePathDangerous:
@@ -2931,6 +4034,86 @@ class TestTraversalFalsePositiveFix:
         assert result is not None
 
 
+# === '..' traversal through option and assignment spellings (issue #825) ===
+
+
+class TestTraversalOptionSpellings:
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "python s.py --output=../out.txt",
+            "python s.py -o../out.txt",
+            "OUT=../out.txt python s.py",
+            "python s.py '--output=../out.txt'",
+            "python s.py -o'../out.txt'",
+            "python s.py --output=..",
+            "bash -c 'python s.py --output=../out.txt'",
+            "bash -c 'python s.py -o\"../out.txt\"'",
+            "python s.py -vo../out.txt",
+            "make CFLAGS=-I../include",
+            "CPPFLAGS=-I../include ./configure",
+            "# '\necho \"$(python s.py -o'../out.txt')\"",
+            '# "\necho "`python s.py -o\'../out.txt\'`"',
+            "cat <<EOF\n$(python s.py -o'../out.txt')\nEOF",
+            "cat <<EOF\n'$(python s.py -o'../out.txt')'\nEOF",
+            "echo \"$(python s.py -o'../out.txt')\"",
+            "echo \"`python s.py -o'../out.txt'`\"",
+            'echo "$(echo "$(python s.py -o\'../out.txt\')")"',
+            'export PATH="$PATH:../bin"',
+            "pytest --override-ini=cache_dir=../cache",
+            "PYTHONPATH=$PYTHONPATH:../src python s.py",
+            "python train.py trainer.default_root_dir=../runs",
+            "python train.py +trainer.default_root_dir=../runs",
+            "gcc main.c -Wl,-rpath=../lib -o main",
+            "cmake -DCMAKE_INSTALL_PREFIX:PATH=../install .",
+            "cmake -B build -D CMAKE_INSTALL_PREFIX:PATH=../install",
+            "gcc -Wl,-rpath,../lib main.c",
+            "make PREFIX:=../install",
+            "make PREFIX::=../install",
+            "make PREFIX!=../install",
+            "python train.py ++trainer.default_root_dir=../runs",
+            "bazel build --action_env=PATH=../bin //x",
+            'OUT[0]=../outside; cat "${OUT[0]}"',
+        ],
+    )
+    def test_glued_traversal_spellings_are_blocked(self, command):
+        result = validate_command(command)
+        assert result is not None
+        assert "traversal" in result
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "python s.py --output=out.txt",
+            "python s.py -oout.txt",
+            "OUT=out.txt python s.py",
+            "python s.py --output=foo..bar.txt",
+            "python s.py -ofoo..bar.txt",
+            "echo foo..bar.txt",
+            "bash -c 'python s.py --output=out.txt'",
+            "bash -c 'echo hello'",
+            "bash \"-c\" 'echo hello'",
+            "sed -i 's/a=../b/' f.txt",
+            "sed -i 's,dir=../,dir=./,' cfg.ini",
+            "grep -F '=../' cfg.ini",
+            "sed 's:dir=../:dir=./:' cfg.ini",
+            "git log --format=%h:..:%s",
+            "scp host:../data.csv .",
+            "cat <<'EOF'\n\"$(python s.py -o'../out.txt')\"\nEOF",
+            'cat <<"EOF"\n"`python s.py -o\'../out.txt\'`"\nEOF',
+            "cat <<\\EOF\n\"$(python s.py -o'../out.txt')\"\nEOF",
+            "cat <<EOF\n$(python s.py -o'out.txt')\nEOF",
+            "echo \"$(python s.py -o'out.txt')\"",
+            "echo \"`python s.py -o'out.txt'`\"",
+            "echo '$(python s.py -o\"../out.txt\")' ",
+            "echo \"\\$(python s.py -o'../out.txt')\"",
+            "curl 'https://x.org/a?b=../c'",
+        ],
+    )
+    def test_benign_glued_spellings_still_allowed(self, command):
+        assert validate_command(command) is None
+
+
 # === Pipeline command validation ===
 
 
@@ -2999,7 +4182,49 @@ class TestProcessKillByName:
             "timeout 30 sh <<'EOF'\npkill -f train\nEOF",
             "nohup bash <<EOF\npkill -f x\nEOF",
             "bash -c 'pkill -f x' -n",
+            "bash -euo pipefail -c 'pkill -f x'",
+            "bash -o pipefail -c 'pkill -f x'",
+            "bash -c -e 'pkill -f x'",
+            "zsh -O -c 'pkill -f x'",
+            "zsh -opipefail -c 'pkill -f x'",
+            "zsh -onomatch -c 'pkill -f x'",
+            "bash -oO pipefail extglob -c 'pkill -f x'",
+            "zsh --emulate sh -c 'pkill -f x'",
+            # +c turns on command mode like -c; it is not undone by +
+            "bash +c 'pkill -f x'",
+            "zsh +c 'pkill -f x'",
+            "zsh -c +c 'pkill -f x'",
+            "sh +ec 'pkill -f x'",
+            "bash +s script.sh <<'EOF'\npkill -f x\nEOF",
+            "bash -c -- 'pkill -f x'",
+            "bash --login -c 'pkill -f x'",
+            "bash -posix -c 'pkill -f x'",
+            "sh -noprofile -norc -c 'pkill -f x'",
+            "bash -rcfile ./rc -c 'pkill -f x'",
+            "bash -posix + -c 'pkill -f x'",
+            "zsh -s + -c 'echo hi' <<'EOF'\npkill -f x\nEOF",
+            "bash -e -rcfile 'pkill -f x' -c 'echo hi'",
+            "bash +rcfile 'pkill -f x' -c 'echo hi'",
+            "zsh -rcfile 'pkill -f x'",
             "env 'RUN_NAME=test train' pkill -f train",
+            "env -S 'pkill -f x'",
+            "env -S'pkill -f x'",
+            "env --split-string='pkill -f x'",
+            "env -iS 'pkill -f x'",
+            "env -S 'sh -c \"pkill x\"'",
+            "env -S 'a; pkill x'",
+            "env -S 'pkill\\c' -f worker",
+            "env -S 'sh -c \"echo safe\\npkill x\"'",
+            "env -iC . pkill -f x",
+            "env --ch . pkill -f x",
+            "env -iu FOO pkill -f x",
+            "env -au pkill -f x",
+            "env -aSx pkill -f x",
+            "env --env0-from vars pkill -f x",
+            "env --unset X pkill -f x",
+            "env --chdir=build pkill -f x",
+            # The env string's words must not hide an outer word at the same offset.
+            'echo  "$(pkill x)"; env -S \'sh -c "echo hi"\'',
         ],
     )
     @pytest.mark.parametrize("dangerous", [False, True])
@@ -3034,11 +4259,39 @@ class TestProcessKillByName:
             'kill -- "-$PGID"',
             'kill -9 "-1"',
             'kill "0"',
+            "PID=$(lsof -t -i :8000); kill $PID",
+            "PID=`lsof -t -i :8000`; kill $PID",
+            "export PID=$(lsof -t -i :8000); kill $PID",
+            'PID="$(lsof -t -i :8000)" && kill -9 "$PID"',
+            "PID=$(fuser 8000/tcp); kill ${PID}",
+            "PIDS=$(ps aux | grep python | awk '{print $2}'); kill $PIDS",
+            "pids[0]=$(ps -o pid= -C python); kill ${pids[@]}",
+            "bash -c 'P=$(lsof -t -i :8000); kill $P'",
+            "ps aux | grep python | awk '{print $2}' | while read p; do kill -9 $p; done",
+            "lsof -t -i :8000 | while read -r p; do kill $p; done",
+            "while read p; do kill $p; done < <(lsof -t -i :8000)",
+            "read p < <(lsof -t -i :8000); kill $p",
+            "lsof -t -i :8000 | while read -r -p 'pid?' p; do kill $p; done",
+            "ps -o pid= | while read; do kill $REPLY; done",
+            "read -a ids < <(lsof -t -i :8000); kill ${ids[@]}",
+            "for p in $(ps aux | grep python | awk '{print $2}'); do kill $p; done",
+            "for p in `lsof -t -i :8000`; do kill $p; done",
+            "env -S 'kill -9 -1'",
+            "env -S 'kill -9' -1",
+            "mapfile -t pids < <(lsof -t -i :8000); kill ${pids[@]}",
+            "readarray -t -d '' pids < <(lsof -t -i :8000); kill ${pids[@]}",
+            "lsof -t -i :8000 | { mapfile; kill ${MAPFILE[@]}; }",
+            "lsof -t -i :8000 | while read -- p; do kill $p; done",
+            'export "PID=$(lsof -t -i :8000)"; kill "$PID"',
+            "declare 'PID'=$(lsof -t -i :8000); kill $PID",
+            "read 'p[0]' < <(lsof -t -i :8000); kill \"${p[0]}\"",
+            "read p[i] < <(lsof -t -i :8000); kill ${p[i]}",
         ],
     )
     @pytest.mark.parametrize("dangerous", [False, True])
     def test_kills_of_looked_up_ids_are_blocked(self, command, dangerous):
-        assert "pgrep, ps, lsof" in validate_command(command, dangerous=dangerous)
+        error = validate_command(command, dangerous=dangerous)
+        assert "pgrep, pidof, ps, lsof, fuser" in error
 
     @pytest.mark.parametrize(
         "command",
@@ -3081,6 +4334,20 @@ class TestProcessKillByName:
             "ps aux | grep pkill",
             "cat > n.md <<'EOF'\npkill is blocked\nEOF",
             "cat > n.md <<'EOF'\n$(pkill -f x)\nEOF",
+            "PID=$(cat server.pid); ps -p $PID && kill $PID",
+            "PID=$(cat server.pid); kill $PID",
+            "sleep 5 & PID=$!; kill $PID",
+            "for p in 123 456; do kill $p; done",
+            "lsof -i :8000; PID=$(cat pid); kill $PID",
+            "PIDS=$(lsof -t -i :8000); echo $PIDS; kill $OTHER",
+            "while read p; do kill $p; done < logs/pids",
+            "mapfile -t pids < logs/pids; kill ${pids[@]}",
+            "export 'PID=$(lsof -t)'; kill $PID",
+            "PS1='$(ps)'; kill $PS1",
+            "env -S 'python -u x.py'",
+            "env -S 'cat \"name with space.txt\"'",
+            "env -S \"cat 'name with space.txt'\"",
+            "env -S 'cat name\\ with\\ space.txt'",
         ],
     )
     def test_kill_by_pid_and_mentions_stay_allowed(self, command):
@@ -3328,7 +4595,7 @@ def test_memory_maintenance_excludes_delete_tool():
 
 
 def test_autoskill_composite_route_blocks_or_excludes_delete():
-    """Codex finding: /autoskill-proposals/ routes to a plain FilesystemBackend whose
+    """Codex finding: /autoskill-proposals/ routes to a FilesystemBackend whose
     delete works; the agent-level tool exclusion is the guard that must cover it."""
     from EvoScientist.memory.agents.autoskills import _AUTOSKILLS_EXCLUDED_TOOLS
 
@@ -3358,6 +4625,170 @@ def test_autoskill_proposals_route_delete_is_not_backend_blocked(tmp_path):
 
     assert result.error is None
     assert not (proposals_dir / "some-skill").exists()
+
+
+# What a model's tool-call JSON decodes to when an escape pair is broken.
+_UNPAIRED = json.loads('"x\\ud83dy"')
+_PAIRED = json.loads('"x\\ud83d\\ude00y"')
+
+
+def _agent_file_route(route, tmp_path, workspace, monkeypatch):
+    """(backend, file path, disk path) for an agent-writable route, built as the agent builds it."""
+    import EvoScientist.EvoScientist as es_mod
+
+    memories = tmp_path / "memories"
+    monkeypatch.setattr(paths, "MEMORIES_DIR", memories)
+    main = es_mod._get_default_backend(workspace)
+    routes = {
+        "workspace": (main, "/notes.md", workspace.root / "notes.md"),
+        "workspace-skills": (
+            main,
+            "/skills/demo/SKILL.md",
+            workspace.skills_dir / "demo" / "SKILL.md",
+        ),
+        "memory-profile": (
+            main,
+            "/memories/profile/USER_PROFILE.md",
+            memories / "profile" / "USER_PROFILE.md",
+        ),
+        "memory-agent-workspace": (
+            backends.build_memory_agent_backend(
+                workspace_dir=workspace.root, memory_dir=memories
+            ),
+            "/notes.md",
+            workspace.root / "notes.md",
+        ),
+        "autoskill-proposal": (
+            backends.build_autoskill_agent_backend(
+                memory_dir=memories,
+                proposals_dir=tmp_path / "proposals",
+                skills_dir=tmp_path / "skills",
+            ),
+            "/autoskill-proposals/demo/SKILL.md",
+            tmp_path / "proposals" / "demo" / "SKILL.md",
+        ),
+    }
+    backend, file_path, disk = routes[route]
+    disk.parent.mkdir(parents=True, exist_ok=True)
+    disk.write_bytes(b"hello world\n")
+    return backend, file_path, disk
+
+
+_AGENT_FILE_ROUTES = [
+    "workspace",
+    "workspace-skills",
+    "memory-profile",
+    "memory-agent-workspace",
+    "autoskill-proposal",
+]
+
+
+@pytest.mark.parametrize("route", _AGENT_FILE_ROUTES)
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_edit_with_an_unpaired_surrogate_leaves_the_file(
+    route, use_async, tmp_path, workspace, monkeypatch
+):
+    backend, file_path, disk = _agent_file_route(
+        route, tmp_path, workspace, monkeypatch
+    )
+    edit = backend.aedit if use_async else backend.edit
+
+    refused = edit(file_path, "hello", _UNPAIRED)
+    refused = await refused if use_async else refused
+    assert refused.error is not None
+    assert "new_string has an unpaired surrogate" in refused.error
+    assert disk.read_bytes() == b"hello world\n"
+
+    done = edit(file_path, "hello", _PAIRED)
+    done = await done if use_async else done
+    assert done.error is None
+    assert disk.read_bytes() == "x\U0001f600y world\n".encode()
+
+
+@pytest.mark.parametrize(
+    "route", [r for r in _AGENT_FILE_ROUTES if r != "memory-profile"]
+)
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_write_with_an_unpaired_surrogate_leaves_the_file(
+    route, use_async, tmp_path, workspace, monkeypatch
+):
+    backend, file_path, disk = _agent_file_route(
+        route, tmp_path, workspace, monkeypatch
+    )
+    write = backend.awrite if use_async else backend.write
+
+    refused = write(file_path, _UNPAIRED)
+    refused = await refused if use_async else refused
+    assert refused.error is not None
+    assert "content has an unpaired surrogate" in refused.error
+    assert disk.read_bytes() == b"hello world\n"
+
+    done = write(file_path, _PAIRED)
+    done = await done if use_async else done
+    assert done.error is None
+    assert disk.read_bytes() == "x\U0001f600y".encode()
+
+
+@pytest.mark.parametrize("route", _AGENT_FILE_ROUTES)
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_grep_tool_honours_ignore_case(
+    route, use_async, tmp_path, workspace, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from deepagents.middleware.filesystem import FilesystemMiddleware
+
+    backend, file_path, _disk = _agent_file_route(
+        route, tmp_path, workspace, monkeypatch
+    )
+    grep = {t.name: t for t in FilesystemMiddleware(backend=backend).tools}["grep"]
+    runtime = SimpleNamespace(tool_call_id="c", state={})
+
+    # Search the file's own folder, so a file under a mounted route is found
+    # only through that route.
+    folder = file_path.rsplit("/", 1)[0] or "/"
+
+    async def found(**args) -> bool:
+        if use_async:
+            out = await grep.coroutine(
+                runtime=runtime, pattern="HELLO", path=folder, **args
+            )
+        else:
+            out = grep.func(runtime=runtime, pattern="HELLO", path=folder, **args)
+        return file_path in str(out.content)
+
+    assert await found(ignore_case=True)
+    assert not await found()
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_skills_root_skill_md_does_not_hide_the_other_skills(
+    use_async, workspace
+):
+    from deepagents.middleware.skills import SkillsMiddleware
+
+    import EvoScientist.EvoScientist as es_mod
+
+    for folder, name in (
+        (workspace.skills_dir / "alpha", "alpha"),
+        (workspace.skills_dir, "stray"),
+    ):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: The {name} skill.\n---\n"
+        )
+    skills = SkillsMiddleware(
+        backend=es_mod._get_default_backend(workspace), sources=["/skills/"]
+    )
+
+    if use_async:
+        loaded = await skills.abefore_agent({}, None, {})
+    else:
+        loaded = skills.before_agent({}, None, {})
+
+    names = {skill["name"] for skill in loaded["skills_metadata"]}
+    assert "alpha" in names
+    assert "stray" not in names
 
 
 def test_memory_worker_excludes_delete_tool():
@@ -3581,6 +5012,68 @@ class TestResumeDeclines:
         from EvoScientist.backends import resume_declines
 
         assert resume_declines(Command(resume=resume))
+
+
+class TestBuildCombinedResume:
+    """#629: one resume for every pause of a stopped run."""
+
+    _A = "a" * 32
+
+    def test_one_answer_is_keyed_only_by_an_interrupt_id(self):
+        from EvoScientist.backends import build_combined_resume
+
+        answer = {"answers": ["red"], "status": "answered"}
+        assert build_combined_resume({self._A: answer}).resume == {self._A: answer}
+        for interrupt_id in ("default", ""):
+            assert build_combined_resume({interrupt_id: answer}).resume == answer
+
+    @pytest.mark.parametrize("stray", ["default", "A" * 32])
+    def test_several_answers_with_a_non_id_key_raise(self, stray):
+        from EvoScientist.backends import build_combined_resume
+
+        with pytest.raises(ValueError, match="non-interrupt ids"):
+            build_combined_resume({self._A: {"decisions": []}, stray: {}})
+
+    def test_no_answer_raises(self):
+        from EvoScientist.backends import build_combined_resume
+
+        with pytest.raises(ValueError, match="at least one"):
+            build_combined_resume({})
+
+    def test_langgraph_resumes_every_paused_task_in_one_run(self):
+        """The combined map answers both parallel pauses, each with its own answer."""
+        import operator
+        from typing import Annotated, TypedDict
+
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import START, StateGraph
+        from langgraph.types import interrupt
+
+        from EvoScientist.backends import build_combined_resume, is_interrupt_id
+
+        class State(TypedDict):
+            got: Annotated[list, operator.add]
+
+        def node(name):
+            return lambda state: {"got": [(name, interrupt(name))]}
+
+        builder = StateGraph(State)
+        for name in ("a", "b"):
+            builder.add_node(name, node(name))
+            builder.add_edge(START, name)
+        graph = builder.compile(checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "t"}}
+
+        paused = graph.invoke({"got": []}, config)["__interrupt__"]
+        ids = {i.value: i.id for i in paused}
+        # Real interrupt ids pass the check the builder and the gateway use.
+        assert all(map(is_interrupt_id, ids.values()))
+        final = graph.invoke(
+            build_combined_resume({ids["a"]: "for a", ids["b"]: "for b"}), config
+        )
+
+        assert sorted(final["got"]) == [("a", "for a"), ("b", "for b")]
+        assert "__interrupt__" not in final
 
 
 class TestIsHitlApproveAll:

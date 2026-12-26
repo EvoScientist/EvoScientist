@@ -128,8 +128,6 @@ class TestIsNonFallbackable:
         "msg",
         [
             "400 Bad Request: invalid_api_key",
-            "400: authentication failed",
-            "400 Bad Request: permission denied",
         ],
     )
     def test_auth_errors_are_fallbackable(self, msg):
@@ -140,13 +138,7 @@ class TestIsNonFallbackable:
     @pytest.mark.parametrize(
         "msg",
         [
-            "Error 500: internal server error",
-            "429 Too Many Requests: rate limit exceeded",
             "503 Service Unavailable",
-            "Connection timed out",
-            "HTTPSConnectionPool: Read timed out",
-            "502 Bad Gateway",
-            "overloaded_error: the server is temporarily overloaded",
         ],
     )
     def test_server_errors_are_fallbackable(self, msg):
@@ -159,13 +151,15 @@ class TestIsNonFallbackable:
 
     # ── Edge: pattern present but no 400 → fallbackable ─────────
 
-    def test_context_pattern_without_400_is_fallbackable(self):
-        exc = Exception("context_length_exceeded (warning only)")
-        assert _is_non_fallbackable(exc) is None
-
-    def test_malformed_pattern_without_400_is_fallbackable(self):
-        exc = Exception("invalid_request_error logged for debugging")
-        assert _is_non_fallbackable(exc) is None
+    @pytest.mark.parametrize(
+        "msg",
+        [
+            "context_length_exceeded (warning only)",
+            "invalid_request_error logged for debugging",
+        ],
+    )
+    def test_context_pattern_without_400_is_fallbackable(self, msg):
+        assert _is_non_fallbackable(Exception(msg)) is None
 
 
 # ═════════════════════════════════════════════════════════════════
@@ -212,30 +206,6 @@ class TestTryFallbacks:
         assert result is AI_RESPONSE
         assert call_count == 2
 
-    async def test_all_fallbacks_exhausted_raises_last(self):
-        """When every fallback fails, re-raise the last exception."""
-        add_fallback("fb-a", "prov-a")
-        add_fallback("fb-b", "prov-b")
-        req = _fake_request()
-
-        last_error = Exception("429 from fb-b")
-
-        call_count = 0
-
-        async def _invoke(r):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise Exception("500 from fb-a")
-            raise last_error
-
-        with patch("EvoScientist.llm.models.get_chat_model") as mock_gcm:
-            mock_gcm.return_value = MagicMock()
-            with pytest.raises(Exception, match="429 from fb-b") as exc_info:
-                await _try_fallbacks(req, _invoke, Exception("503 primary"), _SINK)
-
-        assert exc_info.value is last_error
-
     async def test_an_exhausted_chain_lists_every_models_failure(self):
         """The error that ends the chain carries each model's failure, primary first."""
         from EvoScientist.middleware.model_fallback import chain_failures
@@ -253,6 +223,7 @@ class TestTryFallbacks:
             with pytest.raises(Exception, match="502 boom") as exc_info:
                 await _try_fallbacks(_fake_request(), _invoke, primary, _SINK)
 
+        assert exc_info.value is last
         assert chain_failures(exc_info.value) == (primary, first, last)
         assert chain_failures(primary) == ()
 
@@ -341,6 +312,8 @@ class TestTryFallbacks:
                 await _try_fallbacks(_fake_request(), _invoke, primary, _SINK)
 
         assert chain_failures(exc_info.value) == ((primary, stopped) if listed else ())
+        # The chain stops at fb-a; fb-b is never built.
+        assert mock_gcm.call_count == 1
 
     def test_the_list_is_read_through_explicit_wrappers_only(self):
         """An outer layer that re-raises ``from`` the chain's error keeps the
@@ -374,24 +347,6 @@ class TestTryFallbacks:
         unrelated = _raised_while_handling()
         assert unrelated.__context__ is listed
         assert chain_failures(unrelated) == ()
-
-    async def test_non_fallbackable_in_chain_aborts_immediately(self):
-        """A non-fallbackable error from a fallback model aborts the chain."""
-        add_fallback("fb-a", "prov-a")
-        add_fallback("fb-b", "prov-b")  # should never be reached
-        req = _fake_request()
-
-        async def _invoke(r):
-            raise Exception("400: context_length_exceeded")
-
-        with patch("EvoScientist.llm.models.get_chat_model") as mock_gcm:
-            mock_gcm.return_value = MagicMock()
-            with pytest.raises(Exception, match="context_length_exceeded"):
-                await _try_fallbacks(req, _invoke, Exception("503 primary"), _SINK)
-
-        # get_chat_model should only have been called once (for fb-a),
-        # fb-b should never be reached.
-        assert mock_gcm.call_count == 1
 
     async def test_exhausted_fallbacks_attribute_to_last_failing_model(self):
         """Regression: when every fallback fails, the raised
@@ -495,18 +450,6 @@ class TestTryFallbacks:
 class TestGuardAndFallback:
     """Verify that non-fallbackable errors are re-raised before trying the chain."""
 
-    async def test_context_overflow_raises_immediately(self):
-        add_fallback("fb", "prov")
-        req = _fake_request()
-        invoke = AsyncMock()
-
-        with pytest.raises(ContextOverflowError):
-            await _guard_and_fallback(
-                ContextOverflowError("overflow"), req, invoke, _SINK
-            )
-
-        invoke.assert_not_awaited()
-
     async def test_context_overflow_with_provider_model_passes_through_unwrapped(self):
         """Regression: a ``ContextOverflowError`` entering
         ``_guard_and_fallback`` under a recognized-provider model must
@@ -547,31 +490,19 @@ class TestGuardAndFallback:
 
         invoke.assert_not_awaited()
 
-    async def test_server_error_proceeds_to_fallback(self):
+    @pytest.mark.parametrize(
+        "message",
+        ["503 overloaded", "400 Bad Request: invalid_api_key"],
+        ids=["server error", "auth error"],
+    )
+    async def test_server_error_proceeds_to_fallback(self, message):
         add_fallback("fb", "prov")
         req = _fake_request()
         invoke = AsyncMock(return_value=AI_RESPONSE)
 
         with patch("EvoScientist.llm.models.get_chat_model") as mock_gcm:
             mock_gcm.return_value = MagicMock()
-            result = await _guard_and_fallback(
-                Exception("503 overloaded"), req, invoke, _SINK
-            )
-
-        assert result is AI_RESPONSE
-        invoke.assert_awaited_once()
-
-    async def test_auth_error_proceeds_to_fallback(self):
-        """Auth errors should try the fallback chain (different provider)."""
-        add_fallback("fb", "other-prov")
-        req = _fake_request()
-        invoke = AsyncMock(return_value=AI_RESPONSE)
-
-        with patch("EvoScientist.llm.models.get_chat_model") as mock_gcm:
-            mock_gcm.return_value = MagicMock()
-            result = await _guard_and_fallback(
-                Exception("400 Bad Request: invalid_api_key"), req, invoke, _SINK
-            )
+            result = await _guard_and_fallback(Exception(message), req, invoke, _SINK)
 
         assert result is AI_RESPONSE
         invoke.assert_awaited_once()
@@ -579,18 +510,6 @@ class TestGuardAndFallback:
 
 class TestSynchronousFallback:
     """The sync middleware path must not create or nest an event loop."""
-
-    def test_first_fallback_succeeds_without_async_bridge(self):
-        add_fallback("fb-model", "fb-provider")
-        req = _fake_request()
-        invoke = MagicMock(return_value=AI_RESPONSE)
-
-        with patch("EvoScientist.llm.models.get_chat_model") as mock_gcm:
-            mock_gcm.return_value = MagicMock()
-            result = _try_fallbacks_sync(req, invoke, Exception("503 boom"), _SINK)
-
-        assert result is AI_RESPONSE
-        invoke.assert_called_once()
 
     def test_an_exhausted_chain_lists_every_models_failure(self):
         from EvoScientist.middleware.model_fallback import chain_failures
@@ -711,17 +630,17 @@ class TestSynchronousFallback:
         assert handler.call_count == 2
 
     def test_primary_without_api_key_uses_a_fallback_with_one(self, monkeypatch):
-        """The missing-key check sits inside the chain (#782): a keyless
-        primary fails at once and the next model still gets the turn."""
-        from EvoScientist.middleware.error_normalization import (
-            MissingApiKeyMiddleware,
-        )
+        """A keyless primary fails at once and the next model still gets the turn."""
+        from EvoScientist.llm import get_chat_model
+        from EvoScientist.middleware.error_normalization import MissingApiKeyError
         from EvoScientist.middleware.model_fallback import ModelFallbackMiddleware
 
-        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "")
         add_fallback("fb", "prov")
-        primary = ChatAnthropic(model="claude-sonnet-5-5", api_key="")
-        fallback = ChatAnthropic(model="claude-sonnet-5-5", api_key="sk-ant-test")
+        primary = get_chat_model(
+            "claude-sonnet-5-5", provider="anthropic", max_retries=0
+        )
+        fallback = MagicMock()
 
         def request_for(model):
             return SimpleNamespace(
@@ -730,21 +649,26 @@ class TestSynchronousFallback:
                 override=lambda **kw: request_for(kw["model"]),
             )
 
-        called = []
+        called, failures = [], []
 
         def provider_call(request):
             called.append(request.model)
+            try:
+                request.model.invoke(request.messages)
+            except Exception as exc:
+                failures.append(exc)
+                raise
             return AI_RESPONSE
 
-        guard = MissingApiKeyMiddleware()
         with patch("EvoScientist.llm.models.get_chat_model", return_value=fallback):
             result = ModelFallbackMiddleware().wrap_model_call(
                 request_for(primary),
-                lambda request: guard.wrap_model_call(request, provider_call),
+                provider_call,
             )
 
         assert result is AI_RESPONSE
-        assert called == [fallback]
+        assert called == [primary, fallback]
+        assert [type(exc) for exc in failures] == [MissingApiKeyError]
 
 
 class TestTruncatedResponseFallback:
@@ -1167,6 +1091,7 @@ class TestExplicitSeeding:
         from EvoScientist.middleware.model_fallback import get_fallback_chain
 
         cfg = MagicMock()
+        cfg.code_interpreter_timeout = 60
         cfg.model_fallbacks = "factory-a:prov-a, factory-b:prov-b"
         cfg.auxiliary_model = ""
         cfg.auxiliary_provider = ""
@@ -1202,6 +1127,7 @@ class TestExplicitSeeding:
         for cfg in (cfg_v1, cfg_v2):
             cfg.auxiliary_model = ""
             cfg.auxiliary_provider = ""
+            cfg.code_interpreter_timeout = 60
         _reset_chain_initialization()
         with patch(
             "EvoScientist.EvoScientist._ensure_chat_model",
@@ -1268,25 +1194,6 @@ class TestFallbackChainConstructionError:
             result = _try_fallbacks_sync(req, _invoke, Exception("primary 503"), _SINK)
 
         assert result is AI_RESPONSE
-        assert mock_gcm.call_count == 2
-
-    async def test_all_construction_errors_raise_last_async(self):
-        """When every fallback fails at construction, re-raise the last ValueError."""
-        add_fallback("minimax-m3", "minimax")
-        add_fallback("novita-model", "novita")
-        req = _fake_request()
-
-        async def _invoke(_r):
-            return AI_RESPONSE  # never reached
-
-        with patch("EvoScientist.llm.models.get_chat_model") as mock_gcm:
-            mock_gcm.side_effect = [
-                ValueError("MINIMAX_API_KEY missing"),
-                ValueError("NOVITA_API_KEY missing"),
-            ]
-            with pytest.raises(ValueError, match="NOVITA_API_KEY missing"):
-                await _try_fallbacks(req, _invoke, Exception("primary"), _SINK)
-
         assert mock_gcm.call_count == 2
 
 

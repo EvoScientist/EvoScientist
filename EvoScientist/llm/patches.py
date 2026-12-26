@@ -9,11 +9,10 @@ Patches:
     - _patch_openai_capture_reasoning_content: capture provider
       reasoning_content into AIMessage.additional_kwargs (module-level,
       applied at import)
-    - _patch_openai_responses_whole_tool_args: keep tool-call arguments the
-      ChatGPT Codex backend sends only in ``function_call_arguments.done``
-      (installed by the first sign-in model, then applies to every Responses stream)
     - _patch_langgraph_goto_none_crash: handle Command(goto=None)
       defensively in langgraph and langgraph-api (langgraph 1.2.9 workaround)
+    - _patch_langgraph_sanitise_objects: send a langgraph-api event whose
+      message or interrupt holds an unpaired surrogate
     - _patch_deepagents_bound_reasoning_claude_only: after a summary, drop
       kept ``anthropic``-tagged thinking for Claude only (installed by
       ``create_per_run_summarization_middleware``)
@@ -40,6 +39,8 @@ from contextvars import ContextVar
 from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage
+
+from ..message_meta import encodable
 
 
 # ---------------------------------------------------------------------------
@@ -463,61 +464,10 @@ class _OpenAICompatContent:
 
 def _patch_openai_compat_content(model: Any, hoist_tool_media: bool = True) -> None:
     """Normalize content for OpenAI-compatible models lacking a native adapter."""
-    import functools
+    # Imported here: openai_compat imports this module for the normalizer.
+    from .openai_compat import as_content_compat_model
 
-    profile = getattr(model, "profile", None)
-    compat = _OpenAICompatContent(
-        profile if isinstance(profile, Mapping) else None,
-        hoist_tool_media,
-    )
-
-    orig_generate = getattr(model, "_generate", None)
-    if orig_generate is None:
-        return
-
-    @functools.wraps(orig_generate)
-    def _patched_generate(
-        messages: list[BaseMessage], *args: Any, **kwargs: Any
-    ) -> Any:
-        return compat.invoke(orig_generate, messages, *args, **kwargs)
-
-    model._generate = _patched_generate
-
-    orig_agenerate = getattr(model, "_agenerate", None)
-    if orig_agenerate is not None:
-
-        @functools.wraps(orig_agenerate)
-        async def _patched_agenerate(
-            messages: list[BaseMessage], *args: Any, **kwargs: Any
-        ) -> Any:
-            return await compat.ainvoke(orig_agenerate, messages, *args, **kwargs)
-
-        model._agenerate = _patched_agenerate
-
-    # Also patch streaming paths — CLI/agent uses _stream/_astream, so without
-    # these the content flattening is bypassed during normal streaming calls.
-    orig_stream = getattr(model, "_stream", None)
-    if orig_stream is not None:
-
-        @functools.wraps(orig_stream)
-        def _patched_stream(
-            messages: list[BaseMessage], *args: Any, **kwargs: Any
-        ) -> Any:
-            yield from compat.stream(orig_stream, messages, *args, **kwargs)
-
-        model._stream = _patched_stream
-
-    orig_astream = getattr(model, "_astream", None)
-    if orig_astream is not None:
-
-        @functools.wraps(orig_astream)
-        async def _patched_astream(
-            messages: list[BaseMessage], *args: Any, **kwargs: Any
-        ) -> Any:
-            async for chunk in compat.astream(orig_astream, messages, *args, **kwargs):
-                yield chunk
-
-        model._astream = _patched_astream
+    as_content_compat_model(model, hoist_tool_media=hoist_tool_media)
 
 
 # ---------------------------------------------------------------------------
@@ -704,9 +654,11 @@ def _patch_anthropic_strip_foreign_reasoning() -> None:
         # Forward extra args: langchain-anthropic 1.7.3 added a required `model=` kwarg.
         @functools.wraps(_orig)
         def _patched(messages: Sequence[BaseMessage], *args: Any, **kwargs: Any) -> Any:
-            return _orig(
+            system, formatted = _orig(
                 _normalize_anthropic_replay_messages(messages), *args, **kwargs
             )
+            # It reads a streamed call's arguments again, from their raw JSON.
+            return system, encodable(formatted)
 
         _mod._format_messages = _patched
         _anthropic_foreign_reasoning_patched = True
@@ -756,6 +708,38 @@ def _patch_openrouter_structured_output() -> None:
 
         ChatOpenRouter.with_structured_output = _patched
         _openrouter_structured_output_patched = True
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Patch (lazy, OpenRouter): keep the provider's own finish reason.
+#
+# For most models OpenRouter says "tool_calls" when the output limit cuts a reply
+# off inside a tool call; only ``native_finish_reason`` names the limit.
+# langchain-openrouter reads it, but the SDK's models lack the field and drop it.
+# ---------------------------------------------------------------------------
+@functools.cache
+def _patch_openrouter_native_finish_reason() -> None:
+    try:
+        from openrouter import components as sdk
+
+        class Choice(sdk.ChatChoice):
+            native_finish_reason: Any = None
+
+        class StreamChoice(sdk.ChatStreamChoice):
+            native_finish_reason: Any = None
+
+        class Result(sdk.ChatResult):
+            choices: list[Choice]
+
+        class StreamChunk(sdk.ChatStreamChunk):
+            choices: list[StreamChoice]
+
+        class StreamingResponse(sdk.ChatStreamingResponse):
+            data: StreamChunk
+
+        sdk.ChatResult, sdk.ChatStreamingResponse = Result, StreamingResponse
     except Exception:
         pass
 
@@ -956,7 +940,32 @@ def _note_refused_replay(exc: BaseException, refused: str) -> None:
     exc.add_note(f"Raised while resending a request refused with: {refused}")
 
 
+def _check_api_key(model: Any) -> None:
+    """Fail at once when an Anthropic model has no API key.
+
+    Without a key ``ChatAnthropic`` hands the SDK an empty one, which sends a
+    bare ``Authorization: Bearer`` header; the HTTP layer refuses it and the
+    SDK reports "Connection error." after its retries (#782). The check runs
+    at call time, not in ``get_chat_model``, so the model still builds before
+    a key is saved. Claude sign-in through ccproxy sets a placeholder key and
+    routed providers resolve their own, so neither is empty here.
+    """
+    key = getattr(model, "anthropic_api_key", None)
+    value = key.get_secret_value() if hasattr(key, "get_secret_value") else key
+    if value:
+        return
+    from ..middleware.error_normalization import MissingApiKeyError
+
+    raise MissingApiKeyError(
+        "No Anthropic API key is set. Save it with "
+        "`EvoSci config set anthropic_api_key <key>`, set the "
+        "ANTHROPIC_API_KEY environment variable, or run `EvoSci onboard`."
+    )
+
+
 def _patch_anthropic_thinking_binding() -> None:
+    """Wrap ``ChatAnthropic._create`` / ``_acreate``: refuse a call with no API
+    key, and resend a request refused for a stale thinking block."""
     global _anthropic_thinking_binding_patched
     if _anthropic_thinking_binding_patched:
         return
@@ -967,6 +976,7 @@ def _patch_anthropic_thinking_binding() -> None:
         _orig_acreate = ChatAnthropic._acreate
 
         def _create(self: Any, payload: dict) -> Any:
+            _check_api_key(self)
             payload = _with_known_thinking_setting(self, payload)
             try:
                 return _orig_create(self, payload)
@@ -1001,6 +1011,7 @@ def _patch_anthropic_thinking_binding() -> None:
                 raise
 
         async def _acreate(self: Any, payload: dict) -> Any:
+            _check_api_key(self)
             payload = _with_known_thinking_setting(self, payload)
             try:
                 return await _orig_acreate(self, payload)
@@ -1131,12 +1142,19 @@ def _merge_runs_config_kwargs(
        sub-agent launched (or continued) while the caller runs on, say, a free
        model does not silently fall back to a billed config-default.
 
+    ``model`` and ``model_provider`` travel as one pair, never as two
+    independently-merged keys: a model name only means something to the
+    provider that serves it. A caller's model without a provider goes out
+    with ``model_provider: None``, so the sub-agent picks its provider the
+    way the main run does.
+
     Any unrelated caller-supplied ``config.configurable`` keys are preserved.
     """
+    caller = _caller_configurable.get() or {}
     overrides = {
         **(folders or {}),
         **_read_cfg_configurable(),
-        **(_caller_configurable.get() or {}),
+        **caller,
     }
     if not overrides:
         return kwargs
@@ -1155,6 +1173,10 @@ def _merge_runs_config_kwargs(
             if key not in ("workspace_dir", "run_dir")
         }
     merged_configurable = {**existing_configurable, **overrides}
+    if "model" in caller and "model_provider" not in caller:
+        # None rather than a missing key, so a provider saved on the run's
+        # assistant cannot pair with this model either.
+        merged_configurable["model_provider"] = None
     kwargs = dict(kwargs)
     kwargs["config"] = {**existing, "configurable": merged_configurable}
     if isinstance(kwargs.get("assistant_id"), str):
@@ -1423,6 +1445,36 @@ _patch_langgraph_goto_none_crash()
 
 
 # ---------------------------------------------------------------------------
+# Patch: langgraph-api puts ``?`` for an unpaired surrogate (half an emoji) only in
+# plain containers; one in a message or an interrupt ends the run with a TypeError.
+# ---------------------------------------------------------------------------
+def _patch_langgraph_sanitise_objects() -> None:
+    """Make ``_sanitise`` look inside the objects the encoder itself opens."""
+    try:
+        from langgraph_api import serde as _serde
+    except ImportError:
+        return
+
+    _orig = getattr(_serde, "_sanitise", None)
+    if _orig is None or hasattr(_orig, "_evosci_opens_objects"):
+        return
+
+    @functools.wraps(_orig)
+    def _patched(o: Any) -> Any:
+        if dataclasses.is_dataclass(type(o)):
+            o = {f.name: getattr(o, f.name) for f in dataclasses.fields(o)}
+        elif (opened := _serde.default(o)) is not None:
+            o = opened
+        return _orig(o)
+
+    _patched._evosci_opens_objects = True  # type: ignore[attr-defined]
+    _serde._sanitise = _patched
+
+
+_patch_langgraph_sanitise_objects()
+
+
+# ---------------------------------------------------------------------------
 # Patch: deepagents (0.7.30+) drops the ``thinking`` blocks of messages kept
 # across a summary whenever they are tagged ``model_provider == "anthropic"``.
 # Only Claude binds them to the earlier history; every Anthropic-protocol reply
@@ -1457,80 +1509,3 @@ def _patch_deepagents_bound_reasoning_claude_only() -> None:
 
     _patched._evosci_claude_only = True  # type: ignore[attr-defined]
     _summ_mod._bound_reasoning_types = _patched
-
-
-# ---------------------------------------------------------------------------
-# Patch: the ChatGPT Codex backend usually sends parallel tool calls whole
-# (only ``response.function_call_arguments.done``), while langchain-openai
-# builds tool-call arguments from ``.delta`` events alone, leaving them empty.
-# Hand the full arguments through as a single delta when none was streamed.
-# ---------------------------------------------------------------------------
-# Calls whose delivered arguments are remembered at once (across all streams).
-_WHOLE_TOOL_ARGS_RECORD = 256
-
-
-def _patch_openai_responses_whole_tool_args() -> None:
-    """Keep tool-call arguments that arrive only in the ``done`` event.
-
-    Process-wide: every ``ChatOpenAI`` Responses stream passes through it, so it
-    changes nothing unless a call's arguments would otherwise be lost.
-    """
-    try:
-        import langchain_openai.chat_models.base as _base
-        from openai.types.responses import ResponseFunctionCallArgumentsDeltaEvent
-
-        _orig = _base._convert_responses_chunk_to_generation_chunk
-    except (ImportError, AttributeError):
-        return
-    if hasattr(_orig, "_evosci_whole_tool_args"):
-        return
-    # Arguments delivered so far per call; insertion-ordered so a stream cut
-    # before ``done`` cannot grow it forever. A call pushed out is left to upstream;
-    # only with more than twice the record's calls open at once is one forgotten.
-    delivered: dict[str, str] = {}
-    dropped: dict[str, None] = {}
-
-    def _add(item_id: str, text: str) -> None:
-        if item_id in dropped:
-            return
-        delivered[item_id] = delivered.get(item_id, "") + text
-        if len(delivered) > _WHOLE_TOOL_ARGS_RECORD:
-            oldest = next(iter(delivered))
-            del delivered[oldest]
-            dropped[oldest] = None
-            if len(dropped) > _WHOLE_TOOL_ARGS_RECORD:
-                del dropped[next(iter(dropped))]
-
-    @functools.wraps(_orig)
-    def _convert(chunk: Any, *args: Any, **kwargs: Any) -> Any:
-        kind = getattr(chunk, "type", None)
-        if kind == "response.output_item.added":
-            item = getattr(chunk, "item", None)
-            # Some servers open the call with (part of) its arguments filled in.
-            if getattr(item, "type", None) == "function_call":
-                # A new call: whatever an earlier, cut stream left under this id is stale.
-                delivered.pop(item.id, None)
-                dropped.pop(item.id, None)
-                if item.arguments:
-                    _add(item.id, item.arguments)
-        elif kind == "response.function_call_arguments.delta":
-            _add(chunk.item_id, chunk.delta)
-        elif kind == "response.function_call_arguments.done":
-            sent = delivered.pop(chunk.item_id, "")
-            full = chunk.arguments or ""
-            missing = full[len(sent) :] if full.startswith(sent) else ""
-            if chunk.item_id in dropped:
-                del dropped[chunk.item_id]
-                missing = ""
-            if missing:
-                chunk = ResponseFunctionCallArgumentsDeltaEvent.construct(
-                    type="response.function_call_arguments.delta",
-                    delta=missing,
-                    item_id=chunk.item_id,
-                    output_index=chunk.output_index,
-                    sequence_number=chunk.sequence_number,
-                )
-        return _orig(chunk, *args, **kwargs)
-
-    _convert._evosci_whole_tool_args = True  # type: ignore[attr-defined]
-    _base._convert_responses_chunk_to_generation_chunk = _convert

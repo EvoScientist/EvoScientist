@@ -4,9 +4,9 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from langgraph_sdk import get_client
 from langgraph_sdk.client import LangGraphClient
 
+from ..langgraph_dev.sdk import get_langgraph_async_client
 from .composite import CompositeGraphGateway
 from .local import LocalGraphGateway, LocalThreadStore
 from .server import (
@@ -18,6 +18,7 @@ from .types import GraphGateway, ThreadStore, runs_in_process
 
 if TYPE_CHECKING:
     from ..middleware.events import SessionEvents
+    from ..runtime import AsyncRuntime
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,7 @@ def create_runtime_gateways(
     headers: dict[str, str] | None = None,
     langgraph_client: LangGraphClient | None = None,
     events: SessionEvents | None = None,
+    async_runtime: AsyncRuntime | None = None,
 ) -> RuntimeGateways:
     """Create gateway handles for CLI/TUI/serve execution.
 
@@ -70,7 +72,7 @@ def create_runtime_gateways(
         server_thread_store = LangGraphServerThreadStore(
             client=langgraph_client
             if langgraph_client is not None
-            else get_client(url=base_url, headers=headers),
+            else get_langgraph_async_client(url=base_url, headers=headers or {}),
             graph_id=graph_id,
         )
         return RuntimeGateways(
@@ -91,7 +93,7 @@ def create_runtime_gateways(
         server_thread_store = LangGraphServerThreadStore(
             client=langgraph_client
             if langgraph_client is not None
-            else get_client(url=base_url, headers=headers),
+            else get_langgraph_async_client(url=base_url, headers=headers or {}),
             graph_id=graph_id,
         )
 
@@ -111,7 +113,11 @@ def create_runtime_gateways(
 
     return RuntimeGateways(
         thread_store=local_thread_store,
-        graph_gateway=LocalGraphGateway(thread_store=local_thread_store, events=events),
+        graph_gateway=LocalGraphGateway(
+            thread_store=local_thread_store,
+            events=events,
+            async_runtime=async_runtime,
+        ),
     )
 
 
@@ -120,6 +126,7 @@ def create_runtime_gateways_for_config(
     *,
     backend: RuntimeGatewayBackend | None = None,
     events: SessionEvents | None = None,
+    async_runtime: AsyncRuntime | None = None,
 ) -> RuntimeGateways:
     """Build runtime gateways for a surface's resolved gateway backend.
 
@@ -163,7 +170,10 @@ def create_runtime_gateways_for_config(
                 "langgraph dev is not available; using the in-process gateway "
                 "for this session instead of the langgraph_server backend."
             )
-            return create_runtime_gateways(events=events)
+            return create_runtime_gateways(
+                events=events,
+                async_runtime=async_runtime,
+            )
 
         return create_runtime_gateways(
             backend="langgraph_server",
@@ -172,7 +182,10 @@ def create_runtime_gateways_for_config(
             headers=langgraph_dev_headers(),
             events=events,
         )
-    return create_runtime_gateways(events=events)
+    return create_runtime_gateways(
+        events=events,
+        async_runtime=async_runtime,
+    )
 
 
 def sandbox_dangerous_mode(graph_gateway: GraphGateway, config: Any) -> bool:

@@ -13,6 +13,7 @@ from .tui_backends import RichStreamingBackend, StreamingTUIBackend
 
 if TYPE_CHECKING:
     from ..runtime import AsyncRuntime
+    from ..stream.display import ReceivedFiles
 
 DEFAULT_UI_BACKEND = "cli"
 # An unknown name lands where an unknown config.yaml value does (the field default).
@@ -116,6 +117,7 @@ def run_streaming(
     on_file_write: Callable[[str], None] | None = None,
     work_dir: str | Path | None = None,
     media_dir: str | Path | None = None,
+    received_files: ReceivedFiles | None = None,
     routes: dict[str, Any] | None = None,
     dangerous: bool = False,
     on_stream_event: Callable[[str, Any], Any] | None = None,
@@ -124,12 +126,15 @@ def run_streaming(
     configurable_extra: dict[str, Any] | None = None,
     hitl_prompt_fn: Callable[[list], list[dict] | None] | None = None,
     hitl_outcome_fn: Callable[[list, bool], Any] | None = None,
+    queue_close_only: bool = False,
     ask_user_prompt_fn: Callable[[dict], dict] | None = None,
     cancel_scope: str | None = None,
     gateway: GraphGateway,
     runtime: AsyncRuntime | None = None,
     rubric: str | None = None,
     approve_all_at_start: bool = False,
+    bg_processes: dict[str, dict] | None = None,
+    notified_async_runs: dict[str, str] | None = None,
     goal_request: dict[str, Any] | None = None,
 ) -> str:
     """Run streaming with the selected backend."""
@@ -145,6 +150,7 @@ def run_streaming(
         on_file_write=on_file_write,
         work_dir=work_dir,
         media_dir=media_dir,
+        received_files=received_files,
         routes=routes,
         dangerous=dangerous,
         on_stream_event=on_stream_event,
@@ -153,6 +159,7 @@ def run_streaming(
         configurable_extra=configurable_extra,
         hitl_prompt_fn=hitl_prompt_fn,
         hitl_outcome_fn=hitl_outcome_fn,
+        queue_close_only=queue_close_only,
         ask_user_prompt_fn=ask_user_prompt_fn,
         cancel_scope=cancel_scope,
         gateway=gateway,
@@ -160,6 +167,8 @@ def run_streaming(
         rubric=rubric,
         approve_all_at_start=approve_all_at_start,
         goal_request=goal_request,
+        bg_processes=bg_processes,
+        notified_async_runs=notified_async_runs,
     )
 
 
@@ -180,15 +189,10 @@ async def run_streaming_async(
     try:
         return await asyncio.shield(worker)
     except asyncio.CancelledError:
-        try:
-            response = await settle_cancelled_worker(
-                worker,
-                on_cancel=lambda: request_stream_cancel(kwargs.get("cancel_scope")),
-            )
-        finally:
-            from ..middleware.code_interpreter import aclose_code_interpreters
-
-            await aclose_code_interpreters()
+        response = await settle_cancelled_worker(
+            worker,
+            on_cancel=lambda: request_stream_cancel(kwargs.get("cancel_scope")),
+        )
         if recover_on_cancel:
             current = asyncio.current_task()
             if current is not None and current.uncancel() > 0:
