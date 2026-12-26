@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
+from prompt_toolkit.formatted_text import fragment_list_to_text
 
 from EvoScientist.config import EvoScientistConfig
 from EvoScientist.config.onboard.wizard import _skills_workspace
@@ -2169,7 +2170,17 @@ class TestRunOnboard:
         assert final_config.openai_auth_mode == "api_key"
         assert final_config.anthropic_auth_mode == "oauth"
 
-    def test_auxiliary_custom_provider_collects_base_url(self):
+    @pytest.mark.parametrize(
+        ("provider", "model", "example"),
+        [
+            ("custom-openai", "gpt-6-luna", "https://api.example.com/v1"),
+            # The Anthropic SDK adds /v1 itself, so an address with it fails.
+            ("custom-anthropic", "claude-haiku-5-5", "https://api.example.com"),
+        ],
+    )
+    def test_auxiliary_custom_provider_collects_base_url(
+        self, provider, model, example
+    ):
         """Regression for the custom-provider fix: a custom auxiliary provider
         collects its base URL (provider -> base URL -> key -> model order)."""
         from EvoScientist.config.onboard.wizard import run_onboard
@@ -2191,8 +2202,8 @@ class TestRunOnboard:
             mock_load.return_value = EvoScientistConfig()
             mock_q.select.return_value.ask.side_effect = [
                 "assemble",  # Auxiliary: Assemble
-                "custom-openai",  # Auxiliary provider
-                "gpt-6-luna",  # Auxiliary model (from the custom-openai registry)
+                provider,  # Auxiliary provider
+                model,  # Auxiliary model (from the provider's registry)
             ]
             mock_q.text.return_value.ask.side_effect = [
                 "https://my-endpoint/v1",  # Auxiliary base URL (custom provider)
@@ -2208,11 +2219,14 @@ class TestRunOnboard:
 
         assert result is True
         final_config = mock_save.call_args_list[-1].args[0]
-        assert final_config.auxiliary_provider == "custom-openai"
-        assert final_config.auxiliary_model == "gpt-6-luna"
+        assert final_config.auxiliary_provider == provider
+        assert final_config.auxiliary_model == model
         # Base URL must be collected for the custom auxiliary provider.
-        assert final_config.custom_openai_base_url == "https://my-endpoint/v1"
-        assert final_config.custom_openai_api_key == "sk-aux-custom"
+        prefix = provider.replace("-", "_")
+        assert getattr(final_config, f"{prefix}_base_url") == "https://my-endpoint/v1"
+        assert getattr(final_config, f"{prefix}_api_key") == "sk-aux-custom"
+        shown = fragment_list_to_text(mock_q.text.call_args.kwargs["placeholder"])
+        assert shown.split()[-1] == example
 
     def test_returns_false_on_cancel(self):
         """Test that run_onboard returns False when cancelled."""

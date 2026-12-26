@@ -119,7 +119,7 @@ def _configure_provider_base_url(
             setattr(
                 config,
                 attr_name,
-                _step_base_url(config, current_value=current_base_url),
+                _step_base_url(provider, current_value=current_base_url),
             )
     elif provider == "minimax":
         if strict:
