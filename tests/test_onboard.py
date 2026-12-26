@@ -1698,6 +1698,98 @@ class TestStepChannels:
         assert result["channel_enabled"] == "telegram"
         assert result["telegram_bot_token"] == "test-token"
 
+    @pytest.mark.parametrize(
+        ("channel", "choice", "config", "passwords", "saved"),
+        [
+            (
+                "wechat",
+                "wecom",
+                {},
+                ["secret", "", "tok", "", "key"],
+                {"wechat_wecom_token": "tok", "wechat_wecom_encoding_aes_key": "key"},
+            ),
+            (
+                "wechat",
+                "wechatmp",
+                {},
+                ["secret", "", "tok", "", "key"],
+                {"wechat_mp_token": "tok", "wechat_mp_encoding_aes_key": "key"},
+            ),
+            (
+                "wechat",
+                "wecom",
+                {"channel_enabled": "wechat"},
+                ["", "", ""],
+                {"channel_enabled": "wechat"},
+            ),
+            (
+                "feishu",
+                "webhook",
+                {},
+                ["secret", "tok", ""],
+                {
+                    "feishu_subscription_mode": "webhook",
+                    "feishu_verification_token": "tok",
+                },
+            ),
+            (
+                "feishu",
+                "webhook",
+                {},
+                ["secret", "", "key"],
+                {"feishu_subscription_mode": "webhook", "feishu_encrypt_key": "key"},
+            ),
+            (
+                "feishu",
+                "webhook",
+                {"feishu_encrypt_key": "old"},
+                ["secret", "", ""],
+                {"feishu_subscription_mode": "webhook", "feishu_encrypt_key": "old"},
+            ),
+            (
+                "feishu",
+                "webhook",
+                {},
+                ["secret", "", ""],
+                {"feishu_subscription_mode": "websocket"},
+            ),
+        ],
+        ids=[
+            "wecom",
+            "official account",
+            "wechat already enabled",
+            "feishu token",
+            "feishu encrypt key",
+            "feishu keeps its key",
+            "feishu without key",
+        ],
+    )
+    def test_webhook_channel_keys(self, channel, choice, config, passwords, saved):
+        """These channels refuse to start without the keys. WeChat asks again
+        for a blank one when it is being turned on; Feishu falls back to
+        WebSocket mode."""
+        from EvoScientist.config.onboard.channels import _step_channels
+
+        with (
+            patch("EvoScientist.config.onboard.channels.questionary") as mock_q,
+            patch("EvoScientist.config.onboard.channels._probe_channel"),
+            # Without the extras, the wizard would install them.
+            patch.dict(
+                "sys.modules",
+                dict.fromkeys(("Crypto", "qrcode", "lark_oapi"), MagicMock()),
+            ),
+        ):
+            mock_q.checkbox.return_value.ask.return_value = [channel]
+            # Feishu first asks how to sign in; WeChat only for the backend.
+            mock_q.select.return_value.ask.side_effect = (
+                ["manual", choice] if channel == "feishu" else [choice]
+            ) + [True]  # then whether to forward the model's thinking
+            mock_q.password.return_value.ask.side_effect = passwords
+            mock_q.text.return_value.ask.return_value = "id"
+            result = _step_channels(EvoScientistConfig(**config))
+
+        assert saved.items() <= result.items()
+
     def test_discord_channel_selected(self):
         """Test channels step handles Discord selection."""
         from EvoScientist.config.onboard.channels import _step_channels

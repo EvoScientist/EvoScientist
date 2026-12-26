@@ -1,6 +1,8 @@
 """Tests for Feishu channel implementation."""
 
 import asyncio
+import base64
+import hashlib
 import json
 import sys
 from typing import ClassVar
@@ -31,6 +33,21 @@ class TestFeishuChannel:
         channel = FeishuChannel(config)
         with pytest.raises(ChannelError, match="app_secret"):
             await channel.start()
+
+    async def test_start_refuses_webhook_without_verification(self):
+        channel = FeishuChannel(FeishuConfig(app_id="id", app_secret="secret"))
+        with pytest.raises(ChannelError, match="config set feishu_encrypt_key"):
+            await channel.start()
+
+    @pytest.mark.parametrize("key", ["encrypt_key", "verification_token"])
+    async def test_start_accepts_webhook_with_either_key(self, key):
+        channel = FeishuChannel(
+            FeishuConfig(app_id="id", app_secret="secret", **{key: "k"})
+        )
+        channel._start_webhook_server = AsyncMock()  # type: ignore[method-assign]
+        channel._refresh_token = AsyncMock()  # type: ignore[method-assign]
+        await channel.start()
+        assert channel._running is True
 
     async def test_stop_when_not_running(self):
         config = FeishuConfig(app_id="test-id", app_secret="test-secret")
@@ -693,11 +710,34 @@ class TestFeishuWebSocketMode:
 class _FakeFeishuRequest:
     """Minimal stand-in for aiohttp.web.Request for _handle_event tests."""
 
-    def __init__(self, json_body):
-        self._json = json_body
+    def __init__(self, json_body, encrypt_key=None):
+        self._body = json.dumps(json_body, indent=1).encode()
+        self.headers = {}
+        if encrypt_key:
+            signed = f"1n{encrypt_key}".encode() + self._body
+            self.headers = {
+                "X-Lark-Request-Timestamp": "1",
+                "X-Lark-Request-Nonce": "n",
+                "X-Lark-Signature": hashlib.sha256(signed).hexdigest(),
+            }
+
+    async def read(self):
+        return self._body
 
     async def json(self):
-        return self._json
+        return json.loads(self._body)
+
+
+def _encrypted(event: dict, encrypt_key: str) -> dict:
+    """The body Feishu sends for *event* when the app has an Encrypt Key."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    data = json.dumps(event).encode()
+    pad = 16 - len(data) % 16
+    key, iv = hashlib.sha256(encrypt_key.encode()).digest(), b"i" * 16
+    aes = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+    blob = iv + aes.update(data + bytes([pad]) * pad) + aes.finalize()
+    return {"encrypt": base64.b64encode(blob).decode()}
 
 
 class TestFeishuWebhookSignatureBypass:
@@ -706,7 +746,7 @@ class TestFeishuWebhookSignatureBypass:
 
     FORGED_V2_EVENT: ClassVar[dict] = {
         "schema": "2.0",
-        "header": {"event_type": "im.message.receive_v1", "token": ""},
+        "header": {"event_type": "im.message.receive_v1", "token": "any"},
         "event": {
             "sender": {"sender_id": {"open_id": "attacker"}, "sender_type": "user"},
             "message": {
@@ -718,11 +758,14 @@ class TestFeishuWebhookSignatureBypass:
         },
     }
 
-    def _make_channel_with_encrypt_key(self) -> FeishuChannel:
+    def _make_channel_with_encrypt_key(
+        self, verification_token: str = ""
+    ) -> FeishuChannel:
         config = FeishuConfig(
             app_id="id",
             app_secret="secret",
             encrypt_key="my-encrypt-key",
+            verification_token=verification_token,
         )
         channel = FeishuChannel(config)
         channel._running = True
@@ -732,8 +775,12 @@ class TestFeishuWebhookSignatureBypass:
         channel._on_message = AsyncMock()  # type: ignore[assignment]
         return channel
 
-    def _make_channel_without_encrypt_key(self) -> FeishuChannel:
-        config = FeishuConfig(app_id="id", app_secret="secret")
+    def _make_channel_without_encrypt_key(
+        self, verification_token: str = ""
+    ) -> FeishuChannel:
+        config = FeishuConfig(
+            app_id="id", app_secret="secret", verification_token=verification_token
+        )
         channel = FeishuChannel(config)
         channel._running = True
         channel._http_client = MagicMock()
@@ -757,22 +804,51 @@ class TestFeishuWebhookSignatureBypass:
             assert resp.status == 403, f"body={junk!r} should be rejected"
         channel._on_message.assert_not_called()
 
-    async def test_encrypted_body_decrypts_and_processes(self):
-        """A valid encrypted body → 200, agent reached (no behavior change)."""
-        channel = self._make_channel_with_encrypt_key()
-        decrypted_event = self.FORGED_V2_EVENT
-        with patch.object(
-            FeishuChannel, "_decrypt_event", return_value=decrypted_event
-        ):
-            resp = await channel._handle_event(
-                _FakeFeishuRequest({"encrypt": "encrypted-blob"})
-            )
-        assert resp.status == 200
-        channel._on_message.assert_called_once()
+    @pytest.mark.parametrize(
+        ("event", "token", "signed_with", "status"),
+        [
+            (FORGED_V2_EVENT, "", "my-encrypt-key", 200),
+            (FORGED_V2_EVENT, "any", "my-encrypt-key", 200),
+            (FORGED_V2_EVENT, "other", "my-encrypt-key", 403),
+            (FORGED_V2_EVENT, "", "other-key", 403),
+            (FORGED_V2_EVENT, "", None, 403),
+            # Feishu does not sign the URL check.
+            ({"type": "url_verification", "challenge": "c"}, "", None, 200),
+        ],
+    )
+    async def test_encrypted_body_needs_a_matching_signature_and_token(
+        self, event, token, signed_with, status
+    ):
+        channel = self._make_channel_with_encrypt_key(token)
+        body = _encrypted(event, "my-encrypt-key")
+        resp = await channel._handle_event(_FakeFeishuRequest(body, signed_with))
+        assert resp.status == status
+        if "challenge" in event:
+            assert resp.text == '{"challenge": "c"}'
+        elif status == 200:
+            channel._on_message.assert_awaited_once_with(event["event"])
+        if status != 200 or "challenge" in event:
+            channel._on_message.assert_not_called()
 
-    async def test_plaintext_accepted_when_encrypt_key_not_configured(self):
-        """No-regression: plaintext mode keeps working when no encrypt_key."""
-        channel = self._make_channel_without_encrypt_key()
-        resp = await channel._handle_event(_FakeFeishuRequest(self.FORGED_V2_EVENT))
-        assert resp.status == 200
-        channel._on_message.assert_called_once()
+    @pytest.mark.parametrize(
+        ("configured", "sent", "status"),
+        [("tok", "tok", 200), ("tok", "other", 403), ("", "", 403)],
+        ids=["matching token", "wrong token", "nothing to check against"],
+    )
+    async def test_plaintext_needs_a_matching_verification_token(
+        self, configured, sent, status
+    ):
+        """A shared webhook server serves the route even if start() refused
+        the config, so the handler refuses too."""
+        channel = self._make_channel_without_encrypt_key(configured)
+        event = {
+            **self.FORGED_V2_EVENT,
+            "header": {**self.FORGED_V2_EVENT["header"], "token": sent},
+        }
+        resp = await channel._handle_event(_FakeFeishuRequest(event))
+        assert resp.status == status
+        assert channel._on_message.await_count == (status == 200)
+        challenge = {"type": "url_verification", "challenge": "c", "token": sent}
+        resp = await channel._handle_event(_FakeFeishuRequest(challenge))
+        assert resp.status == status
+        assert (resp.text == '{"challenge": "c"}') == (status == 200)

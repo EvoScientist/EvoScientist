@@ -3,13 +3,13 @@
 Supports two backends via a unified Channel interface:
 
 1. **wecom** (企业微信应用): Corporate WeChat official API
-   - Receives messages via HTTP callback (XML + optional AES encryption)
+   - Receives messages via HTTP callback (AES-encrypted XML)
    - Sends replies via REST API (POST /cgi-bin/message/send)
    - Supports text, image, file, markdown messages
    - Token auto-refresh with 2-hour TTL
 
 2. **wechatmp** (微信公众号): WeChat Official Account API
-   - Receives messages via HTTP callback (XML + optional AES encryption)
+   - Receives messages via HTTP callback (AES-encrypted XML)
    - Sends replies via REST API (POST /cgi-bin/message/custom/send)
    - Supports text, image, news messages
 
@@ -141,7 +141,7 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
         self._runner = None
         self._site = None
         self._http_client = None
-        self._crypto = None  # WeChatCrypto instance (optional)
+        self._crypto = None  # WeChatCrypto instance, set by start()
         self._typing_message_ids: dict[
             str, list[str]
         ] = {}  # chat_id → [msgid, ...] for typing recall
@@ -168,23 +168,30 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
 
         self._validate_config()
 
+        from .crypto import WeChatCrypto
+
+        try:
+            self._crypto = WeChatCrypto(
+                token=self.config.token,
+                encoding_aes_key=self.config.encoding_aes_key,
+                app_id=self._get_app_id(),
+            )
+            self._crypto.encrypt("")  # every message needs the AES package
+        except ValueError as e:
+            prefix = "wechat_wecom" if self._backend == "wecom" else "wechat_mp"
+            raise ChannelError(
+                f"The WeChat EncodingAESKey is not valid: {e}. Copy it again and run "
+                f"`EvoSci config set {prefix}_encoding_aes_key <key>`."
+            ) from None
+        except ImportError as e:
+            raise ChannelError(str(e)) from None
+
         import httpx
 
         self._http_client = httpx.AsyncClient(
             timeout=15,
             proxy=self._get_proxy(),
         )
-
-        # Set up message encryption if configured
-        if self.config.encoding_aes_key and self.config.token:
-            from .crypto import WeChatCrypto
-
-            app_id = self._get_app_id()
-            self._crypto = WeChatCrypto(
-                token=self.config.token,
-                encoding_aes_key=self.config.encoding_aes_key,
-                app_id=app_id,
-            )
 
         # Verify credentials by fetching initial token
         await self._refresh_token()
@@ -237,6 +244,25 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
                 raise ChannelError("WeChat MP app_id is required")
             if not cfg.app_secret:
                 raise ChannelError("WeChat MP app_secret is required")
+        self._require_message_verification()
+
+    def _require_message_verification(self) -> None:
+        """Refuse to run without the Token and EncodingAESKey: the callback is
+        a public URL, and only they show that a message comes from WeChat."""
+        if self.config.token and self.config.encoding_aes_key:
+            return
+        if self._backend == "wecom":
+            name, prefix = "WeCom", "wechat_wecom"
+            page = "the app's Receive Messages page (Set API Receive)"
+        else:
+            name, prefix = "WeChat Official Account", "wechat_mp"
+            page = "the account's Domain & Message Push page, with Safe Mode selected"
+        raise ChannelError(
+            f"{name} needs a Token and an EncodingAESKey, or anyone who finds the "
+            f"callback URL could send the agent messages. Copy both from {page}, "
+            f"then run `EvoSci config set {prefix}_token <token>` and "
+            f"`EvoSci config set {prefix}_encoding_aes_key <key>`."
+        )
 
     def _get_app_id(self) -> str:
         """Return the app identifier for crypto operations."""
@@ -313,14 +339,18 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
 
         if not echostr:
             return web.Response(status=400, text="missing echostr")
+        # Confirming the URL of a channel that never started would hide that.
+        if not self._crypto:
+            logger.warning("WeChat verify rejected: the channel has not started")
+            return web.Response(status=403)
 
         # Encrypted mode: WeCom sends msg_signature and encrypted echostr
-        if self._crypto and request.query.get("msg_signature"):
+        if request.query.get("msg_signature"):
             # Verify signature first
             sig_ok = self._crypto.verify_signature(signature, timestamp, nonce, echostr)
             if not sig_ok:
                 logger.warning("WeChat verify: signature mismatch")
-            # Try to decrypt regardless — the decrypted echostr must be returned
+                return web.Response(status=403)
             try:
                 plain_echostr, _ = self._crypto.decrypt(echostr)
                 logger.info("WeChat verify: echostr decrypted successfully")
@@ -355,35 +385,31 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
         logger.info(f"WeChat callback POST received, body length={len(body)}")
         xml_data = parse_xml(body)
 
-        # If encryption is configured, the inbound POST MUST carry an
-        # <Encrypt> element and a matching msg_signature. An unsigned body
-        # used to fall through to _safe_process_message and reach the agent
-        # regardless of credentials, which made the encryption setup
-        # ineffective (issue #392). Treat a missing <Encrypt> on an
-        # encryption-configured channel as an authentication failure.
+        # Every message must be encrypted and signed. On a shared webhook server
+        # the route is up before start() sets ``_crypto``, and stays up when
+        # start() refuses the config: nothing can be verified then.
         encrypt = xml_data.get("Encrypt", "")
-        if self._crypto:
-            if not encrypt:
-                logger.warning(
-                    "WeChat POST rejected: encryption is configured but the "
-                    "body has no <Encrypt> element (possible signature bypass)"
-                )
-                return web.Response(status=403)
+        if not self._crypto or not encrypt:
+            logger.warning(
+                "WeChat POST rejected: the channel has not started, or the message "
+                "is not encrypted (set an Official Account to Safe Mode)"
+            )
+            return web.Response(status=403)
 
-            signature = request.query.get("msg_signature", "")
-            timestamp = request.query.get("timestamp", "")
-            nonce = request.query.get("nonce", "")
+        signature = request.query.get("msg_signature", "")
+        timestamp = request.query.get("timestamp", "")
+        nonce = request.query.get("nonce", "")
 
-            if not self._crypto.verify_signature(signature, timestamp, nonce, encrypt):
-                logger.warning("WeChat message signature mismatch")
-                return web.Response(status=403)
+        if not self._crypto.verify_signature(signature, timestamp, nonce, encrypt):
+            logger.warning("WeChat message signature mismatch")
+            return web.Response(status=403)
 
-            try:
-                decrypted_xml, _from_id = self._crypto.decrypt(encrypt)
-                xml_data = parse_xml(decrypted_xml)
-            except Exception as e:
-                logger.error(f"WeChat decrypt failed: {e}")
-                return web.Response(status=500)
+        try:
+            decrypted_xml, _from_id = self._crypto.decrypt(encrypt)
+            xml_data = parse_xml(decrypted_xml)
+        except Exception as e:
+            logger.error(f"WeChat decrypt failed: {e}")
+            return web.Response(status=500)
 
         # Process message asynchronously — WeCom requires a response within
         # 5 seconds, but media downloads can take much longer.  Return
