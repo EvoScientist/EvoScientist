@@ -26,7 +26,7 @@ from .bus.events import InboundMessage, OutboundMessage
 from .capabilities import ChannelCapabilities
 from .debug import TraceMixin, debug_trace_enabled
 from .formatter import UnifiedFormatter
-from .interaction import is_slash_command
+from .interaction import is_slash_command, is_stop_command
 from .logging_caps import scrub_url_secrets
 from .plugin import ChannelMeta, ChannelPlugin
 
@@ -1195,15 +1195,28 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
                     current = asyncio.current_task()
                     if current is not None and current.cancelling() > 0:
                         raise
-            try:
-                await self._process_buffered_messages(key)
-            except Exception:
-                _logger.error(
-                    f"{self.name} buffered-prompt flush failed for {key}; "
-                    "publishing the command anyway",
-                    exc_info=True,
-                )
-            await self._bus.publish_inbound(msg)
+
+            async def flush() -> None:
+                try:
+                    await self._process_buffered_messages(key)
+                except Exception:
+                    _logger.error(
+                        f"{self.name} buffered-prompt flush failed for {key}; "
+                        "publishing the command anyway",
+                        exc_info=True,
+                    )
+
+            if (
+                is_stop_command(msg.content)
+                and key in self._message_buffers
+                and self._bus.inbound.full()
+            ):
+                # Let a waiting answer see the stop even while its sender's
+                # earlier text is waiting for space. Keep the flush alive.
+                await asyncio.gather(flush(), self._bus.publish_inbound(msg))
+            else:
+                await flush()
+                await self._bus.publish_inbound(msg)
             return
 
         self._message_buffers.setdefault(key, []).append(msg)

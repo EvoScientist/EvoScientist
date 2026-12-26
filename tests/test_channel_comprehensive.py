@@ -893,6 +893,35 @@ class TestChannelDebounce:
         assert filler.content == "queue filler"
         assert (prompt.content, command.content) == ("do X", "/help")
 
+    @pytest.mark.parametrize("command", ["/stop", "/cancel"])
+    async def test_buffered_stop_bypasses_a_full_bus(self, command):
+        bus = MessageBus()
+        bus.inbound = asyncio.Queue(maxsize=1)
+        ch = StubChannel()
+        ch.set_bus(bus)
+        ch.initial_debounce = 60
+        filler, prompt, stop = [
+            InboundMessage(channel="stub", sender_id="u1", chat_id="c1", content=text)
+            for text in ("first", "buffered", command)
+        ]
+        await bus.publish_inbound(filler)
+        await ch.queue_message(prompt)
+        stopped = asyncio.Event()
+
+        def intercept(msg):
+            if msg is not stop:
+                return False
+            stopped.set()
+            return True
+
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            with bus.intercept_inbound(intercept):
+                group.create_task(ch.queue_message(stop))
+                await stopped.wait()
+            assert await bus.consume_inbound() == filler
+            assert await bus.consume_inbound() == prompt
+        assert bus.inbound.empty()
+
     async def test_command_wait_preserves_outer_cancellation(self):
         bus = MessageBus()
         ch = StubChannel()
@@ -1866,17 +1895,16 @@ class TestInboundConsumer:
         gateway = FakeGraphGateway(stream=stream)
         return gateway
 
-    class _ContendedLock(asyncio.Lock):
-        """Signals when a second holder queues behind the first."""
+    @staticmethod
+    def _watch_second_message(consumer):
+        received = asyncio.Event()
 
-        def __init__(self):
-            super().__init__()
-            self.contended = asyncio.Event()
+        def on_message(msg):
+            if msg.content == "second":
+                received.set()
 
-        async def acquire(self):
-            if self.locked():
-                self.contended.set()
-            return await super().acquire()
+        consumer._on_message_received = on_message
+        return received
 
     async def _replies(self, consumer, count: int) -> list[str]:
         await consumer.bus.publish_inbound(
@@ -1994,7 +2022,7 @@ class TestInboundConsumer:
             stream=stream, generated_thread_ids=["paused", "fresh"]
         )
         consumer = self._make_consumer(tmp_path, graph_gateway=gateway)
-        lock = consumer._chat_locks["stub:c1"] = self._ContendedLock()
+        second = self._watch_second_message(consumer)
         task = asyncio.create_task(consumer.run())
         for content in ("first", "second"):
             await consumer.bus.publish_inbound(
@@ -2002,7 +2030,7 @@ class TestInboundConsumer:
                     channel="stub", sender_id="u1", chat_id="c1", content=content
                 )
             )
-        await asyncio.wait_for(lock.contended.wait(), timeout=5.0)
+        await asyncio.wait_for(second.wait(), timeout=5.0)
         release.set()
         for _ in range(2):
             await asyncio.wait_for(consumer.bus.consume_outbound(), timeout=5.0)
@@ -2023,7 +2051,7 @@ class TestInboundConsumer:
         gateway = self._busy_gateway(1)
         gateway.wait_until_idle = wait_until_idle
         consumer = self._make_consumer(tmp_path, graph_gateway=gateway)
-        lock = consumer._chat_locks["stub:c1"] = self._ContendedLock()
+        second = self._watch_second_message(consumer)
         task = asyncio.create_task(consumer.run())
         history = iter(["earlier chatter"])
         await consumer.bus.publish_inbound(
@@ -2040,7 +2068,7 @@ class TestInboundConsumer:
         await consumer.bus.publish_inbound(
             BusInbound(channel="stub", sender_id="u1", chat_id="c1", content="second")
         )
-        await asyncio.wait_for(lock.contended.wait(), timeout=5.0)
+        await asyncio.wait_for(second.wait(), timeout=5.0)
         idle.set()
         for _ in range(2):
             await asyncio.wait_for(consumer.bus.consume_outbound(), timeout=5.0)
@@ -2116,6 +2144,34 @@ class TestMessageBus:
         received = await bus.consume_inbound()
         assert received.content == "hello"
         assert bus.inbound_size == 0
+
+    async def test_stop_overtakes_blocked_publishers_once(self):
+        bus = MessageBus()
+        bus.inbound = asyncio.Queue(maxsize=1)
+        first, second, stop = [
+            BusInbound(channel="stub", sender_id="u1", chat_id="c1", content=text)
+            for text in ("first", "second", "/stop")
+        ]
+        await bus.publish_inbound(first)
+        seen = []
+
+        def intercept(msg):
+            if msg is stop:
+                seen.append(msg)
+                return True
+            return False
+
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            ordinary = group.create_task(bus.publish_inbound(second))
+            command = group.create_task(bus.publish_inbound(stop))
+            await asyncio.sleep(0)  # Both publishers are waiting for space.
+            assert await bus.consume_inbound() == first
+            await ordinary
+            with bus.intercept_inbound(intercept):
+                await command
+            assert seen == [stop]
+            assert await bus.consume_inbound() == second
+        assert bus.inbound.empty()
 
     async def test_publish_consume_outbound(self):
         bus = MessageBus()

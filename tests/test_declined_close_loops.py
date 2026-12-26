@@ -899,7 +899,9 @@ class TestConsumerClosesAtADecline:
             ("approval", True, None),
             ("approval", True, "stalls"),
             ("approval", True, "idle"),
+            ("approval", True, "idle before first event"),
             ("question", True, None),
+            ("question", True, "read-back"),
             ("cancelled question", True, None),
         ],
         ids=[
@@ -907,16 +909,18 @@ class TestConsumerClosesAtADecline:
             "busy",
             "busy, then stalls after its first event",
             "busy, then idle at the next answer",
+            "idle without a first event",
             "busy at a question's answer",
+            "idle before the recovered answer",
             "busy at a cancelled question",
         ],
     )
     async def test_an_answer_queued_behind_the_steps_other_tasks_is_not_timed_out(
-        self, tmp_path, pause, busy, then
+        self, tmp_path, pause, busy, then, monkeypatch
     ):
         """An answer sent while the step's other tasks run gets no event until
-        they end: its first event is given longer than the idle timeout, and a
-        person who answered is told once. A session grant's answer and a
+        they end. Once idle, allow one interval to replay a finished run.
+        A person who answered is told once. A session grant's answer and a
         cancelled question get no notice, and an answer sent to an idle thread
         keeps the idle timeout."""
         agent = _parked_agent()
@@ -924,14 +928,21 @@ class TestConsumerClosesAtADecline:
         # An approval's reply grants the session, so the run's second approval
         # is answered without a prompt; a question's answer ends the run.
         last_call = 3 if pause == "approval" else 2
+        idle_seen = asyncio.Event()
 
         async def _fake_stream(_request):
             call = len(gateway.requests)
-            if call > 1:
-                if then == "idle":
+            if call > 1 and then == "read-back":
+                await idle_seen.wait()
+                await asyncio.sleep(0)  # The gateway replays the finished run later.
+            elif call > 1:
+                if then == "idle before first event":
                     gateway.busy_until_waited = False
+                    await asyncio.Event().wait()
                 # The resume's run starts after the idle timeout has passed.
                 await asyncio.sleep(idle_timeout * 3)
+                if then == "idle":
+                    gateway.busy_until_waited = False
             if call < last_call:
                 if pause != "approval":
                     yield {
@@ -951,21 +962,34 @@ class TestConsumerClosesAtADecline:
             _fake_stream, tmp_path, agent, inference_timeout=idle_timeout
         )
         gateway.busy_until_waited = busy
+        if then == "read-back":
+
+            async def check_status(*args, **kwargs):
+                if len(gateway.requests) == 1:
+                    return False
+                idle_seen.set()
+                return True
+
+            monkeypatch.setattr(gateway, "wait_until_idle", check_status)
         await self._send(bus)
         task = asyncio.create_task(consumer.run())
         sent = [(await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)).content]
         cancelled = pause == "cancelled question"
         await self._send(bus, content="cancel" if cancelled else "auto")
-        delivered = busy and then is None
+        delivered = busy and then in (None, "read-back")
         last = "finished" if delivered else "Sorry, the response timed out"
         async with asyncio.timeout(10.0):
-            while not sent[-1].startswith(last):
+            while not sent[-1].startswith(
+                ("finished", "Sorry, the response timed out")
+            ):
                 sent.append((await bus.consume_outbound()).content)
         await self._stop(consumer, task)
 
+        assert sent[-1].startswith(last)
         told = busy and not cancelled
         assert sent.count(RESUME_WAIT_NOTICE) == (1 if told else 0)
-        assert len(gateway.requests) == (last_call if busy else 2)
+        reached_next = busy and then != "idle before first event"
+        assert len(gateway.requests) == (last_call if reached_next else 2)
 
     async def test_an_unrecognized_reply_resumes_the_approved_sibling_first(
         self, tmp_path
