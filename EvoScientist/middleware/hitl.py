@@ -4,13 +4,15 @@ LangChain's ``HumanInTheLoopMiddleware`` in its default batched mode builds
 each action request as ``{name, args, description}``, so a frontend can only
 match an approval to its tool call by name and arguments. This subclass adds
 the call's ``tool_call_id``; the decisions sent back stay the same. It also
-asks nothing about a call that already has a result.
+asks nothing about a call that already has a result, and gives a call that
+came without an id one when it is answered.
 """
 
 from __future__ import annotations
 
 from itertools import takewhile
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from langchain.agents.middleware import HumanInTheLoopMiddleware
 from langchain_core.messages import ToolMessage
@@ -18,6 +20,7 @@ from langchain_core.messages import ToolMessage
 if TYPE_CHECKING:
     from langchain.agents.middleware.human_in_the_loop import (
         ActionRequest,
+        Decision,
         InterruptOnConfig,
         ReviewConfig,
     )
@@ -62,3 +65,12 @@ class ToolCallApprovalMiddleware(HumanInTheLoopMiddleware):
         )
         action_request["tool_call_id"] = tool_call.get("id") or ""  # type: ignore[typeddict-unknown-key]
         return action_request, review_config
+
+    def _process_decision(
+        self, decision: Decision, tool_call: ToolCall, config: InterruptOnConfig
+    ) -> tuple[ToolCall | None, ToolMessage | None]:
+        # LangChain drops an edit of a call without an id, and one result
+        # answers every call with the same id.
+        if not tool_call.get("id"):
+            tool_call = {**tool_call, "id": str(uuid4())}
+        return super()._process_decision(decision, tool_call, config)
