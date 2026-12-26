@@ -39,6 +39,7 @@ from .interaction import (
     PendingReplyRegistry,
     agent_message_text,
     is_stop_command,
+    parse_approval_reply,
     resolve_approval,
     resolve_ask_user,
 )
@@ -344,6 +345,7 @@ class InboundConsumer:
         # One task per admitted chat, with follow-ups kept in arrival order.
         self._held: dict[str, deque[InboundMessage]] = {}
         self._resume_stops: dict[str, Callable[[], None]] = {}
+        self._approval_stops: dict[str, asyncio.Event] = {}
 
         # Inference timeout
         self._inference_timeout = inference_timeout
@@ -492,7 +494,16 @@ class InboundConsumer:
         replied = msg.content and self._reply_registry.try_resolve(
             key, msg.content, context=msg
         )
-        if not replied:
+        if replied:
+            # Arm the stop synchronously, before the worker wakes to send
+            # approval feedback. Earlier stops stay in the ordinary queue.
+            pending = self._approval_stops.get(key)
+            if pending is not None and parse_approval_reply(msg.content) in (
+                "approve",
+                "auto",
+            ):
+                self._resume_stops[key] = pending.set
+        else:
             stop = self._resume_stops.get(key)
             if not stop or not is_stop_command(msg.content):
                 return False
@@ -1012,18 +1023,25 @@ class InboundConsumer:
                     # the approval prompt (with capability-driven buttons), the
                     # reply wait, parsing (incl. /stop), and feedback strings.
                     io = _ConsumerIO(self, msg, session_key)
-                    outcome = await resolve_approval(
-                        pause.get("action_requests", []),
-                        io,
-                        self._approval_policy,
-                        session_key,
-                        timeout=HITL_APPROVAL_TIMEOUT,
-                        human_budget_exhausted=hitl_budget_stop(
-                            human_rounds=_human_rounds,
-                            total_rounds=_hitl_round,
-                            needs_human=True,
-                        ),
-                    )
+                    stop_requested = self._approval_stops[session_key] = asyncio.Event()
+                    try:
+                        outcome = await resolve_approval(
+                            pause.get("action_requests", []),
+                            io,
+                            self._approval_policy,
+                            session_key,
+                            timeout=HITL_APPROVAL_TIMEOUT,
+                            human_budget_exhausted=hitl_budget_stop(
+                                human_rounds=_human_rounds,
+                                total_rounds=_hitl_round,
+                                needs_human=True,
+                            ),
+                        )
+                    finally:
+                        del self._approval_stops[session_key]
+                        self._resume_stops.pop(session_key, None)
+                    if stop_requested.is_set():
+                        raise _ResumeStopped
                     if outcome.budget_exhausted:
                         ending = "round_limit"
                         break
