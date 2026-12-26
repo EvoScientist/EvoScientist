@@ -171,7 +171,8 @@ def attachment_filename(filename: str, message_id: str, index: int) -> str:
         if message_id
         else uuid4().hex
     )
-    safe_name = filename.replace("\\", "_").replace("/", "_")
+    # Windows allows none of these in a file name
+    safe_name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", filename)
     prefix = f"{identity}_{index}_"
     # Reserve caller prefix space independently of the currently longest channel.
     budget = 255 - _CHANNEL_PREFIX_RESERVE - len(prefix.encode())

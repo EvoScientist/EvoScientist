@@ -1,5 +1,6 @@
 """Inbound attachments must retain their own bytes, not just their names."""
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -84,6 +85,31 @@ async def receive_dingtalk(
     )
 
 
+async def receive_feishu(
+    channel, message_index, attachment_indexes, sources, message_type="file"
+):
+    # A Feishu message carries one file
+    (i,) = attachment_indexes
+    response = httpx.Response(200, content=sources[i].read_bytes())
+    channel._http_client = SimpleNamespace(get=AsyncMock(return_value=response))
+    await channel._on_message(
+        {
+            "sender": {"sender_id": {"open_id": "sender"}},
+            "message": {
+                "message_id": str(message_index),
+                "message_type": message_type,
+                "content": json.dumps({"file_key": "key", "file_name": "image.jpeg"}),
+            },
+        }
+    )
+
+
+async def receive_feishu_video(channel, message_index, attachment_indexes, sources):
+    await receive_feishu(
+        channel, message_index, attachment_indexes, sources, message_type="media"
+    )
+
+
 async def receive_signal_unnamed(channel, message_index, attachment_indexes, sources):
     await receive_signal(
         channel, message_index, attachment_indexes, sources, named=False
@@ -119,15 +145,21 @@ async def receive_dingtalk_content(channel, message_index, attachment_indexes, s
             ("dingtalk", receive_dingtalk),
             ("dingtalk_unnamed", receive_dingtalk_unnamed),
             ("dingtalk_content", receive_dingtalk_content),
+            ("feishu", receive_feishu),
+            ("feishu_video", receive_feishu_video),
         )
         for same_message in (False, True)
-        if not (channel_name == "dingtalk_content" and same_message)
+        if not (
+            channel_name in {"dingtalk_content", "feishu", "feishu_video"}
+            and same_message
+        )
     ],
 )
 async def test_same_named_attachments_keep_their_bytes(
     tmp_path, monkeypatch, channel_name, receiver, same_message
 ):
     from EvoScientist.channels.dingtalk.channel import DingTalkChannel, DingTalkConfig
+    from EvoScientist.channels.feishu.channel import FeishuChannel, FeishuConfig
     from EvoScientist.channels.imessage.channel_rpc import (
         IMessageChannelRpc,
         IMessageConfig,
@@ -145,6 +177,8 @@ async def test_same_named_attachments_keep_their_bytes(
         "dingtalk": lambda: DingTalkChannel(DingTalkConfig()),
         "dingtalk_unnamed": lambda: DingTalkChannel(DingTalkConfig()),
         "dingtalk_content": lambda: DingTalkChannel(DingTalkConfig()),
+        "feishu": lambda: FeishuChannel(FeishuConfig()),
+        "feishu_video": lambda: FeishuChannel(FeishuConfig()),
     }
     channel = channels[channel_name]()
     media_dir = tmp_path / "media"
@@ -187,24 +221,28 @@ async def test_same_named_attachments_keep_their_bytes(
         "signal_unnamed": "signal_",
         "imessage": "imsg_",
         "qq": "qq_",
+        "feishu": "feishu_",
+        "feishu_video": "feishu_",
     }.get(channel_name, "dingtalk_")
     assert all(
         p.name.startswith(prefix) and not p.name.startswith(prefix * 2) for p in paths
     )
     assert all(p.parent == media_dir for p in paths)
     if channel_name not in {"signal_unnamed", "dingtalk_unnamed"}:
-        assert all(p.suffix == ".jpeg" for p in paths)
+        assert all(p.name.endswith("_image.jpeg") for p in paths)
 
 
-@pytest.mark.parametrize("filename", ["image.jpeg", r"..\image.jpeg", "../image.jpeg"])
+@pytest.mark.parametrize(
+    "filename",
+    ["image.jpeg", r"..\image.jpeg", "../image.jpeg", 'a:b*c?"<d>|\n\0.jpeg'],
+)
 def test_attachment_filename_is_safe_and_keeps_suffix(filename):
     from EvoScientist.channels.base import attachment_filename
 
     first = attachment_filename(filename, "sender/a", 0)
     assert first != attachment_filename(filename, "sender_a", 0)
     assert first != attachment_filename(filename, "sender/a", 1)
-    assert "/" not in first
-    assert "\\" not in first
+    assert not set(first) & set('\\/:*?"<>|\n\0')
     assert Path(first).suffix == ".jpeg"
 
 

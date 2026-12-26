@@ -38,7 +38,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 if TYPE_CHECKING:
     from aiohttp import web
 
-from ..base import Channel, ChannelError, RawIncoming
+from ..base import Channel, ChannelError, RawIncoming, attachment_filename
 from ..capabilities import FEISHU as FEISHU_CAPS
 from ..config import BaseChannelConfig
 from ..formatter import MARKDOWN_LINK
@@ -654,8 +654,12 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         message_id: str,
         file_key: str,
         msg_type: str,
+        file_name: str | None = None,
     ) -> str | None:
         """Download an image or file attachment from Feishu.
+
+        The saved file keeps *file_name*, when the message has one, so the agent
+        sees the name and can open the file by its extension.
 
         Returns the local file path on success, or None on failure.
         """
@@ -689,17 +693,21 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
                 logger.warning(f"Feishu media too large: {len(resp.content)} bytes")
                 return None
 
-            # Determine extension from Content-Type or default
-            content_type = resp.headers.get("content-type", "")
-            ext_map = {
-                "image/jpeg": ".jpg",
-                "image/png": ".png",
-                "image/gif": ".gif",
-                "image/webp": ".webp",
-                "image/bmp": ".bmp",
-            }
-            ext = ext_map.get(content_type, ".bin")
-            local_path = self._media_path(f"feishu_{message_id}_{file_key}{ext}")
+            if file_name:
+                saved_name = attachment_filename(file_name, message_id, 0)
+            else:
+                # Determine extension from Content-Type or default
+                content_type = resp.headers.get("content-type", "")
+                ext_map = {
+                    "image/jpeg": ".jpg",
+                    "image/png": ".png",
+                    "image/gif": ".gif",
+                    "image/webp": ".webp",
+                    "image/bmp": ".bmp",
+                }
+                ext = ext_map.get(content_type, ".bin")
+                saved_name = f"{message_id}_{file_key}{ext}"
+            local_path = self._media_path(f"feishu_{saved_name}")
             local_path.write_bytes(resp.content)
             return str(local_path)
         except Exception as e:
@@ -1003,22 +1011,28 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
                 annotations.append("[image message]")
         elif msg_type == "file" and self.config.include_attachments:
             file_key = content_data.get("file_key", "")
-            file_name = content_data.get("file_name", "unknown")
+            file_name = content_data.get("file_name")
             if file_key:
-                local = await self._download_media(message_id, file_key, "file")
+                local = await self._download_media(
+                    message_id, file_key, "file", file_name
+                )
                 if local:
                     media_paths.append(local)
                     annotations.append(f"[attachment: {local}]")
                 else:
-                    annotations.append(f"[file: {file_name} - download failed]")
+                    annotations.append(
+                        f"[file: {file_name or 'unknown'} - download failed]"
+                    )
             else:
-                annotations.append(f"[file message: {file_name}]")
+                annotations.append(f"[file message: {file_name or 'unknown'}]")
         elif msg_type in ("audio", "media") and self.config.include_attachments:
             # Feishu audio messages are voice recordings
             media_label = "voice" if msg_type == "audio" else msg_type
             file_key = content_data.get("file_key", "")
             if file_key:
-                local = await self._download_media(message_id, file_key, "file")
+                local = await self._download_media(
+                    message_id, file_key, "file", content_data.get("file_name")
+                )
                 if local:
                     media_paths.append(local)
                     annotations.append(f"[{media_label}: {local}]")
