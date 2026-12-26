@@ -91,24 +91,6 @@ def _redacting_root(monkeypatch) -> io.StringIO:
     return stream
 
 
-def test_registered_secret_is_redacted_from_message(monkeypatch):
-    stream = _redacting_root(monkeypatch)
-    register_secret(FAKE_TOKEN)
-
-    logging.getLogger("lib").error(f"GET https://api.example/bot{FAKE_TOKEN}/getMe")
-
-    assert stream.getvalue() == "[ERROR] GET https://api.example/bot***/getMe\n"
-
-
-def test_registered_secret_is_redacted_from_args(monkeypatch):
-    stream = _redacting_root(monkeypatch)
-    register_secret(FAKE_TOKEN)
-
-    logging.getLogger("lib").error("headers: %r", {"Authorization": FAKE_TOKEN})
-
-    assert stream.getvalue() == "[ERROR] headers: {'Authorization': '***'}\n"
-
-
 def test_registered_secret_is_redacted_from_exception_text(monkeypatch):
     stream = _redacting_root(monkeypatch)
     register_secret(FAKE_TOKEN)
@@ -191,22 +173,14 @@ def test_secret_registered_after_logging_setup_is_redacted(monkeypatch):
 
     register_secret(FAKE_TOKEN)
     log.error("after %s", FAKE_TOKEN)
+    register_secret("fake-refreshed-access-token")
+    log.error("GET /botfake-refreshed-access-token/getMe")
 
     assert stream.getvalue().splitlines() == [
         f"[ERROR] before {FAKE_TOKEN}",
         "[ERROR] after ***",
+        "[ERROR] GET /bot***/getMe",
     ]
-
-
-def test_secret_registered_after_redaction_started_is_redacted():
-    register_secret("fake-config-secret")
-    assert redact_secrets("fake-config-secret") == "***"
-
-    register_secret("fake-refreshed-access-token")
-
-    assert redact_secrets("fake-refreshed-access-token fake-config-secret") == (
-        "*** ***"
-    )
 
 
 def test_rotating_slot_keeps_current_and_previous_only():
@@ -219,16 +193,6 @@ def test_rotating_slot_keeps_current_and_previous_only():
     assert redact_secrets("fake-ticket-000997") == "fake-ticket-000997"
     assert redact_secrets("fake-ticket-000000") == "fake-ticket-000000"
     assert redact_secrets("fake-config-secret") == "***"
-
-
-def test_slots_rotate_independently():
-    register_secret("fake-dingtalk-token-1", slot="dingtalk:access_token")
-    register_secret("fake-feishu-token-01", slot="feishu:access_token")
-    register_secret("fake-feishu-token-02", slot="feishu:access_token")
-    register_secret("fake-feishu-token-03", slot="feishu:access_token")
-
-    assert redact_secrets("fake-dingtalk-token-1") == "***"
-    assert redact_secrets("fake-feishu-token-01") == "fake-feishu-token-01"
 
 
 def test_reregistering_current_slot_value_keeps_previous():

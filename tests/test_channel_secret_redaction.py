@@ -11,10 +11,15 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from EvoScientist.channels.channel_manager import available_channels, create_channel
+from EvoScientist.channels.channel_manager import (
+    _ensure_channels_registered,
+    available_channels,
+    create_channel,
+)
 from EvoScientist.channels.logging_caps import redact_secrets
-from EvoScientist.config.settings import EvoScientistConfig
+from EvoScientist.config.settings import CHANNEL_SECRET_FIELDS, EvoScientistConfig
 
+_ensure_channels_registered()
 CHANNELS = set(available_channels())
 _SECRET_SUFFIX = re.compile(r"_(token|secret|password|key)$")
 _WECHAT_BACKENDS = {
@@ -32,7 +37,7 @@ def _channel_settings(suffix: re.Pattern[str]) -> list[str]:
     )
 
 
-SECRET_SETTINGS = _channel_settings(_SECRET_SUFFIX)
+SECRET_SETTINGS = sorted(CHANNEL_SECRET_FIELDS)
 PROXY_SETTINGS = _channel_settings(re.compile(r"_proxy$"))
 
 
@@ -54,28 +59,9 @@ def _no_env_proxies(monkeypatch):
             monkeypatch.delenv(name)
 
 
-def test_settings_scan_finds_every_secret_the_issue_lists():
-    """Guards the scan below against silently matching nothing."""
-    assert {
-        "telegram_bot_token",
-        "discord_bot_token",
-        "slack_bot_token",
-        "slack_app_token",
-        "feishu_app_secret",
-        "feishu_verification_token",
-        "feishu_encrypt_key",
-        "qq_app_secret",
-        "dingtalk_client_secret",
-        "wechat_wecom_secret",
-        "wechat_wecom_token",
-        "wechat_wecom_encoding_aes_key",
-        "wechat_mp_app_secret",
-        "wechat_mp_token",
-        "wechat_mp_encoding_aes_key",
-        "wechat_personal_token",
-        "email_imap_password",
-        "email_smtp_password",
-    } <= set(SECRET_SETTINGS)
+def test_secret_table_matches_the_settings_named_like_secrets():
+    """Catches a new channel secret setting that is missing from the table."""
+    assert set(_channel_settings(_SECRET_SUFFIX)) == CHANNEL_SECRET_FIELDS
 
 
 @pytest.mark.parametrize("setting", SECRET_SETTINGS)
