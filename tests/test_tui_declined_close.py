@@ -14,7 +14,7 @@ import pytest
 pytest.importorskip("textual")
 
 from langchain_core.messages import AIMessage
-from textual.events import Paste
+from textual.events import Key, Paste
 
 import EvoScientist.cli.tui_interactive as tui_mod
 from EvoScientist.backends import (
@@ -918,6 +918,13 @@ async def test_ctrl_c_on_the_open_widget_does_not_cancel_the_turn(
         cancelling.append(asyncio.current_task().cancelling())
         return await close(*args, **kwargs)
 
+    def _press(app):
+        if app._approval_future is None:
+            return False
+        app.post_message(Key("ctrl+c", None))
+        app.post_message(Key("x", "x"))  # typed before the turn has run again
+        return True
+
     monkeypatch.setattr(backends_mod, "close_parked_checkpoint", _watched)
     turn = await ctrl_c_turn(
         monkeypatch,
@@ -925,7 +932,8 @@ async def test_ctrl_c_on_the_open_widget_does_not_cancel_the_turn(
         [[approval_interrupt(1)], FINISHED],
         agent,
         hold=asyncio.Event(),  # never set: Ctrl+C alone has to end the turn
-        when=lambda app: app._approval_future is not None,
+        when=_press,
+        press=False,
     )
     assert cancelling == [0]
     assert turn.cancelled is False
@@ -1052,14 +1060,14 @@ async def test_ctrl_c_while_a_dialog_mounts_leaves_no_widget_behind(
     no_config_rule(monkeypatch)
     agent = parked_agent(**call)
     pressed: list[int] = []
-    on_mount = widget.on_mount
+    compose = widget.compose
 
     def _pressed_at_mount(self):
         pressed.append(1)
         self.app.action_request_quit()
-        return on_mount(self)
+        return compose(self)
 
-    monkeypatch.setattr(widget, "on_mount", _pressed_at_mount)
+    monkeypatch.setattr(widget, "compose", _pressed_at_mount)
     turn = await ctrl_c_turn(
         monkeypatch,
         workspace,
@@ -1076,10 +1084,12 @@ async def test_ctrl_c_while_a_dialog_mounts_leaves_no_widget_behind(
 
 
 @pytest.mark.parametrize(
-    ("pause", "call", "expected"), [_APPROVAL, _QUESTION], ids=["approval", "question"]
+    ("pause", "call", "expected", "was_open"),
+    [(*_APPROVAL, False), (*_APPROVAL, True), (*_QUESTION, False)],
+    ids=["approval", "approval that was open", "question"],
 )
 async def test_ctrl_c_while_a_dialog_waits_for_the_typing_to_stop(
-    monkeypatch, workspace, pause, call, expected
+    monkeypatch, workspace, pause, call, expected, was_open
 ):
     no_config_rule(monkeypatch)
     agent = parked_agent(**call)
@@ -1088,18 +1098,30 @@ async def test_ctrl_c_while_a_dialog_waits_for_the_typing_to_stop(
         monkeypatch.setattr(tui_mod, "TYPING_PAUSE", 60)
         app.post_message(Paste("next"))
 
+    def _waits(app):
+        return app.query_one("#input-row").border_title
+
+    def _paste_and_press(app):
+        if app._approval_future is None:
+            return False
+        _paste(app)
+        app.post_message(Key("ctrl+c", None))  # before the turn has run again
+        return True
+
     turn = await ctrl_c_turn(
         monkeypatch,
         workspace,
         [[pause, DONE], FINISHED],
         agent,
         hold=None,
-        when=lambda app: app.query_one("#input-row").border_title,
-        prepare=_paste,
+        when=_paste_and_press if was_open else _waits,
+        prepare=None if was_open else _paste,
+        press=not was_open,
     )
     assert len(turn.gateway.requests) == 1
     assert _closed(agent) == [expected]
     assert not turn.input_title
+    assert turn.dialogs_left == 0
 
 
 async def test_a_second_ctrl_c_while_the_stream_shuts_down_still_closes(
@@ -1621,9 +1643,15 @@ async def test_ctrl_c_during_the_close_after_the_stream_still_marks_the_declined
     assert "cancelled" in cut[0].getMessage()
 
 
-async def _open_wait(app):
+async def _mounted_approval(app) -> ApprovalWidget:
+    widget = ApprovalWidget([{"name": "execute", "args": {}}])
+    await app.query_one("#chat").mount(widget)
+    return widget
+
+
+async def _open_wait(app, widget):
     """A wait for an approval, started as the app's turn task."""
-    wait = asyncio.ensure_future(app._wait_for_approval(object()))
+    wait = asyncio.ensure_future(app._wait_for_approval(widget))
     for _ in range(200):
         await asyncio.sleep(0.01)
         if app._approval_future is not None:
@@ -1631,6 +1659,15 @@ async def _open_wait(app):
     app._run_task = wait
     app._busy = True
     return wait
+
+
+async def test_an_approval_takes_no_focus_before_it_opens(monkeypatch, workspace):
+    app = await capture_app(monkeypatch, workspace)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        widget = await _mounted_approval(app)
+        await pilot.press("shift+tab")
+        assert not widget.has_focus
 
 
 async def test_the_timeout_mark_does_not_leak_into_the_next_wait(
@@ -1641,12 +1678,13 @@ async def test_the_timeout_mark_does_not_leak_into_the_next_wait(
     try:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
+            widget = await _mounted_approval(app)
             monkeypatch.setattr(tui_mod, "_APPROVAL_WIDGET_TIMEOUT", 0.05)
-            assert await app._wait_for_approval(object()) is None
+            assert await app._wait_for_approval(widget) is None
             assert app._approval_timed_out is True
 
             monkeypatch.setattr(tui_mod, "_APPROVAL_WIDGET_TIMEOUT", 30.0)
-            wait = await _open_wait(app)
+            wait = await _open_wait(app, widget)
             app.action_request_quit()
             assert await wait is None
             assert app._approval_timed_out is False
@@ -1660,7 +1698,7 @@ async def test_a_cancelled_wait_is_a_cancellation_not_an_answer(monkeypatch, wor
     app = await capture_app(monkeypatch, workspace)
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
-        wait = await _open_wait(app)
+        wait = await _open_wait(app, await _mounted_approval(app))
         wait.cancel()
         with pytest.raises(asyncio.CancelledError):
             await wait
