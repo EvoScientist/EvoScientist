@@ -480,7 +480,9 @@ class TestUnifiedFormatterHeadings:
         assert UnifiedFormatter(fmt).format("### Plain heading") == expected
 
     def test_heading_bold_markers_are_stripped_with_trailing_spaces(self):
-        assert UnifiedFormatter("slack_mrkdwn").format("## **Results**  ") == "*Results*"
+        assert (
+            UnifiedFormatter("slack_mrkdwn").format("## **Results**  ") == "*Results*"
+        )
 
 
 # ═══════════════════════════════════════════════════════════════════
