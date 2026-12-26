@@ -933,6 +933,7 @@ async def test_ctrl_c_on_the_open_widget_does_not_cancel_the_turn(
         agent,
         hold=asyncio.Event(),  # never set: Ctrl+C alone has to end the turn
         when=_press,
+        prepare=lambda app: app.query_one("#prompt").insert("a draft"),
         press=False,
     )
     assert cancelling == [0]

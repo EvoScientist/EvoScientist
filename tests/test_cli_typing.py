@@ -181,6 +181,9 @@ def test_typed_text_answers_nothing_and_goes_to_the_next_prompt(
         ("plot that", ESCAPE + BACKSPACE + "it" + ENTER, [3, 7], ["plot it"]),
         ("plot now", ESCAPE + "b" + "it " + ENTER, [3, 7], ["plot it now"]),
         ("plot it" + NEW_LINE, ENTER, [3, 7], ["plot it\n"]),
+        # Ctrl+Q inserts the next key as it is, Ctrl+] looks for it in the line.
+        ("plot it" + "\x11" + ENTER, ENTER, [3, 7], ["plot it\r"]),
+        ("plot it" + "\x1d" + ENTER, ENTER, [3, 7], ["plot it"]),
     ],
     ids=[
         "a phrase",
@@ -195,6 +198,8 @@ def test_typed_text_answers_nothing_and_goes_to_the_next_prompt(
         "a word taken from a draft",
         "a word put into a draft",
         "a draft that ends in a new line",
+        "a draft with a quoted Enter",
+        "a draft searched for an Enter",
     ],
 )
 def test_an_open_choice_gives_way_to_typing(

@@ -13,7 +13,9 @@ from textual.binding import Binding, BindingType
 from textual.containers import Container  # type: ignore[import-untyped]
 from textual.message import Message  # type: ignore[import-untyped]
 from textual.widget import Widget  # type: ignore[import-untyped]
-from textual.widgets import Static  # type: ignore[import-untyped]
+from textual.widgets import Static, TextArea  # type: ignore[import-untyped]
+
+from .chat_input import ChatTextArea
 
 if TYPE_CHECKING:
     from textual.app import ComposeResult
@@ -82,10 +84,14 @@ class ApprovalWidget(Widget):
         Binding("escape", "select_reject", "Reject", show=False),
     ]
     _BOUND: ClassVar[frozenset[str]] = frozenset(b.key for b in BINDINGS)
-    # What goes on with a draft: a new line and the editing keys.
-    _DRAFT_KEYS: ClassVar[frozenset[str]] = frozenset(
-        "shift+enter alt+enter ctrl+enter ctrl+j backspace delete left right home end "
-        "ctrl+left ctrl+right ctrl+a ctrl+e ctrl+k ctrl+u ctrl+w".split()
+    # The input's keys go on with a draft, except those the chat or the app needs.
+    _DRAFT_KEYS: ClassVar[frozenset[str]] = (
+        frozenset(
+            b.key
+            for b in Binding.make_bindings([*TextArea.BINDINGS, *ChatTextArea.BINDINGS])
+        )
+        - _BOUND
+        - {"pageup", "pagedown", "ctrl+c", "super+c", "ctrl+v"}
     )
 
     class Decided(Message):

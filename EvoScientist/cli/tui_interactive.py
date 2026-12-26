@@ -1672,7 +1672,8 @@ def run_textual_interactive(
             self._last_typed = time.monotonic()
             prompt = self.query_one("#prompt", ChatTextArea)
             prompt.disabled = False
-            prompt.insert(self._quick_key)
+            if self._quick_key:
+                prompt.insert(self._quick_key)
             self.screen.set_focus(prompt)
             approval.disabled = True
 

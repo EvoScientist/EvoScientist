@@ -537,13 +537,14 @@ def _ends_unfinished(typed: list[Any]) -> bool:
     """Whether *typed* ends in a line that still needs its Enter."""
     from prompt_toolkit.keys import Keys
 
-    unfinished = after_escape = False
+    unfinished = taken = False
     for press in typed:
         if press.key in (Keys.ControlM, Keys.ControlJ):
-            unfinished = after_escape  # Alt+Enter only starts a new line.
+            unfinished = taken
         elif _is_text(press):
             unfinished = True
-        after_escape = press.key == Keys.Escape
+        # An Enter right after one of these does not send the line.
+        taken = press.key in (Keys.Escape, Keys.ControlQ, Keys.ControlSquareClose)
     return unfinished
 
 

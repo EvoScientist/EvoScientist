@@ -13,7 +13,6 @@ from textual.events import Event, Key, Paste
 
 import EvoScientist.cli.tui_interactive as tui_mod
 from EvoScientist.cli import clipboard
-from EvoScientist.cli.widgets.approval_widget import ApprovalWidget
 from tests.fakes.common import FakeGraphGateway, no_config_rule
 from tests.fakes.tui import (
     APPROVE,
@@ -23,8 +22,16 @@ from tests.fakes.tui import (
     approval_interrupt,
     capture_app,
     finish_turns,
+    pausing_stream,
     prepare_app,
 )
+
+TWO_APPROVALS = [
+    [approval_interrupt(1)],
+    [approval_interrupt(2)],
+    FINISHED_REPLY,
+    FINISHED_REPLY,
+]
 
 
 async def _until(condition, seconds=10) -> None:
@@ -41,7 +48,7 @@ async def _until(condition, seconds=10) -> None:
         (
             approval_interrupt(1),
             "ApprovalWidget",
-            ["down", "up", "enter"],
+            ["pageup", "super+c", "down", "up", "enter"],
             {"decisions": APPROVE},
         ),
         (
@@ -125,7 +132,7 @@ async def test_a_dialog_opens_two_seconds_after_the_last_key(
         # An input method hands over a phrase only once it is complete.
         ("", ["\u4f60", "\u597d", "enter"], ["\u4f60\u597d"]),
         ("", [Paste("plot it"), "enter"], ["plot it"]),
-        ("", ["ctrl+v", "enter"], ["plot it"]),
+        ("now ", ["ctrl+v", "enter"], ["now plot it"]),
         ("", ["a", "n", "y", "enter"], ["any"]),
         ("", ["3", "backspace", "n", "o", "enter"], ["no"]),
         # Both of them quick keys, but the first has no time to answer.
@@ -133,6 +140,8 @@ async def test_a_dialog_opens_two_seconds_after_the_last_key(
         ("plot ", ["a", "l", "l", "enter"], ["plot all"]),
         ("plot it", ["enter"], ["plot it"]),
         ("plot itt", ["up", "backspace", "enter"], ["plot it"]),
+        ([Paste("12\n\n34"), "shift+up"], ["shift+up", "x", "enter"], ["12x"]),
+        ("plot", ["ctrl+j", "i", "t", "enter"], ["plot\nit"]),
     ],
     ids=[
         "a phrase",
@@ -144,6 +153,8 @@ async def test_a_dialog_opens_two_seconds_after_the_last_key(
         "more of a draft",
         "a finished draft",
         "an edit of a draft after an arrow key",
+        "a selection in a draft",
+        "a new line in a draft",
     ],
 )
 async def test_an_open_approval_gives_way_to_typing(
@@ -155,15 +166,7 @@ async def test_an_open_approval_gives_way_to_typing(
     clock = SimpleNamespace(now=0, monotonic=lambda: clock.now)
     monkeypatch.setattr(tui_mod, "time", clock)
 
-    async def _stream(_request):
-        if len(gateway.requests) <= 2:
-            yield approval_interrupt(len(gateway.requests))
-            yield DONE
-            return
-        for event in FINISHED_REPLY:
-            yield event
-
-    gateway = FakeGraphGateway(stream=_stream)
+    gateway = FakeGraphGateway(stream=pausing_stream(TWO_APPROVALS))
     async with app.run_test(size=(80, 32)) as pilot:
         prepare_app(app, workspace, gateway)
         row = app.query_one("#input-row")
@@ -201,31 +204,37 @@ async def test_an_open_approval_gives_way_to_typing(
 
 
 @pytest.mark.parametrize(
-    ("keys", "decisions", "for_the_session"),
+    ("keys", "approved"),
     [
-        ("a enter", APPROVE, True),
-        ("home 3 enter", APPROVE, True),  # Home comes back unused.
-        ("a down enter", APPROVE, False),
-        ("y down enter", APPROVE, False),
-        ("1 down enter", APPROVE, False),
-        ("n enter", None, False),
-        ("2 enter", None, False),
-        ("down enter a", None, False),
+        ("a enter", 2),
+        ("home 3 enter", 2),  # Home comes back unused.
+        ("a down enter", 1),
+        ("y down enter", 1),
+        ("1 down enter", 1),
+        ("n enter", 0),
+        ("2 enter", 0),
+        ("down enter a", 0),
     ],
 )
 async def test_an_approval_takes_its_keys_in_order(
-    monkeypatch, workspace, keys, decisions, for_the_session
+    monkeypatch, workspace, keys, approved
 ):
     """Also when they arrive at once. Only Enter approves for the session."""
+    no_config_rule(monkeypatch)
+    monkeypatch.setattr(tui_mod, "TYPING_PAUSE", 0)
     app = await capture_app(monkeypatch, workspace)
-    async with app.run_test(size=(80, 24)) as pilot:
-        await pilot.pause()
-        widget = ApprovalWidget([{"name": "execute", "args": {}}])
-        await app.query_one("#chat").mount(widget)
-        answer = asyncio.ensure_future(app._wait_for_approval(widget))
-        await _until(lambda: widget.has_focus)
+    gateway = FakeGraphGateway(stream=pausing_stream(TWO_APPROVALS))
+    async with app.run_test(size=(80, 32)) as pilot:
+        prepare_app(app, workspace, gateway)
+        await pilot.press("g", "o", "enter")
+        await _until(lambda: app.query("ApprovalWidget:focus-within"))
+        first = app.query_one("ApprovalWidget")
         for key in keys.split():
             app.post_message(Key(key, key if len(key) == 1 else None))
-        decided = await asyncio.wait_for(answer, 10)
-    assert decided.decisions == decisions
-    assert decided.auto_approve_session is for_the_session
+        await _until(lambda: not first.is_attached)
+        await _until(lambda: app.query("ApprovalWidget:focus-within") or not app._busy)
+        await pilot.press("escape")  # Refuses the second one, if it is asked.
+        await finish_turns(app, pilot)
+    assert [request.message.resume for request in gateway.requests[1:]] == [
+        {f"approval-{n + 1}": {"decisions": APPROVE}} for n in range(approved)
+    ]
