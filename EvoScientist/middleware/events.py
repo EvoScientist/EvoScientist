@@ -6,15 +6,8 @@ reports facts about what happened during a model call; a frontend supplies a
 sink implementation that owns its own display state and renders (or ignores)
 those facts.
 
-Two families of events are evidenced today and modelled here:
-
-* **Tool selection** — the adaptive ``LLMToolSelectorMiddleware`` wrapper
-  reports when a selection LLM call starts, which tools survived filtering,
-  and when it ends.
-* **Model fallback** — the fallback middleware reports lifecycle narration for
-  failed primary calls and fallback attempts.
-
-Tool-selection events are structured. Fallback notices are pre-formatted
+The one event today is the **model fallback** notice: the fallback middleware
+narrates failed primary calls and fallback attempts. A notice is pre-formatted
 narration plus a style, because the middleware owns the wording and the sink
 only decides where to display it.
 
@@ -39,7 +32,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
-from typing import Any, ClassVar, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from .. import paths
 
@@ -52,133 +45,29 @@ inspecting payload internals."""
 
 
 @dataclass(frozen=True)
-class MiddlewareEvent:
-    """One middleware UI event, (de)serializable for the ``custom`` channel.
+class FallbackNotice:
+    """A fallback notice, (de)serializable for the ``custom`` channel.
 
-    ``StreamBroadcastSink`` serializes events with ``to_wire`` server-side;
-    ``LangGraphServerGateway`` rebuilds them with ``from_wire`` and replays
-    them onto its sink with ``dispatch``. Each subclass owns its kind
-    string, its wire fields, and the mapping to the sink method - the kind
-    literals and their de-/serialization live in exactly one place.
-
-    ``from_wire`` returns ``None`` for an unknown kind (not ours - silence,
-    never an error) and raises ``ValueError`` for a malformed payload of a
-    known kind (the gateway logs at DEBUG and drops it).
+    ``StreamBroadcastSink`` writes it server-side; ``LangGraphServerGateway``
+    reads it back and hands it to its own sink.
     """
 
-    KIND: ClassVar[str] = ""
-
-    def to_wire(self) -> dict[str, Any]:
-        raise NotImplementedError
-
-    @classmethod
-    def _from_payload(cls, payload: Mapping[str, Any]) -> MiddlewareEvent:
-        raise NotImplementedError
-
-    def dispatch(self, sink: MiddlewareEventSink) -> None:
-        raise NotImplementedError
-
-    @classmethod
-    def from_wire(cls, payload: Mapping[str, Any]) -> MiddlewareEvent | None:
-        event_cls = _EVENT_KINDS.get(str(payload.get("kind")))
-        if event_cls is None:
-            return None
-        return event_cls._from_payload(payload)
-
-
-@dataclass(frozen=True)
-class ToolSelectionStarted(MiddlewareEvent):
-    KIND: ClassVar[str] = "tool_selection_started"
-    total_tools: int
-
-    def to_wire(self) -> dict[str, Any]:
-        return {"kind": self.KIND, "total_tools": self.total_tools}
-
-    @classmethod
-    def _from_payload(cls, payload: Mapping[str, Any]) -> MiddlewareEvent:
-        if "total_tools" not in payload:
-            raise ValueError(f"{cls.KIND}: 'total_tools' is required")
-        return cls(total_tools=int(payload["total_tools"]))
-
-    def dispatch(self, sink: MiddlewareEventSink) -> None:
-        sink.on_tool_selection_started(self.total_tools)
-
-
-@dataclass(frozen=True)
-class ToolSelection(MiddlewareEvent):
-    KIND: ClassVar[str] = "tool_selection"
-    selected: list[str]
-    total_tools: int
-
-    def to_wire(self) -> dict[str, Any]:
-        return {
-            "kind": self.KIND,
-            "selected": list(self.selected),
-            "total_tools": self.total_tools,
-        }
-
-    @classmethod
-    def _from_payload(cls, payload: Mapping[str, Any]) -> MiddlewareEvent:
-        selected = payload.get("selected")
-        if not isinstance(selected, list):
-            raise ValueError(
-                f"{cls.KIND}: 'selected' must be a list, got {type(selected).__name__}"
-            )
-        if "total_tools" not in payload:
-            raise ValueError(f"{cls.KIND}: 'total_tools' is required")
-        return cls(
-            selected=[str(item) for item in selected],
-            total_tools=int(payload["total_tools"]),
-        )
-
-    def dispatch(self, sink: MiddlewareEventSink) -> None:
-        sink.on_tool_selection(self.selected, self.total_tools)
-
-
-@dataclass(frozen=True)
-class ToolSelectionEnded(MiddlewareEvent):
-    KIND: ClassVar[str] = "tool_selection_ended"
-
-    def to_wire(self) -> dict[str, Any]:
-        return {"kind": self.KIND}
-
-    @classmethod
-    def _from_payload(cls, payload: Mapping[str, Any]) -> MiddlewareEvent:
-        return cls()
-
-    def dispatch(self, sink: MiddlewareEventSink) -> None:
-        sink.on_tool_selection_ended()
-
-
-@dataclass(frozen=True)
-class FallbackNotice(MiddlewareEvent):
-    KIND: ClassVar[str] = "fallback_notice"
     text: str
     style: str = "yellow"
 
     def to_wire(self) -> dict[str, Any]:
-        return {"kind": self.KIND, "text": self.text, "style": self.style}
+        return {"kind": "fallback_notice", "text": self.text, "style": self.style}
 
     @classmethod
-    def _from_payload(cls, payload: Mapping[str, Any]) -> MiddlewareEvent:
+    def from_wire(cls, payload: Mapping[str, Any]) -> FallbackNotice | None:
+        """The notice in *payload*; ``None`` for another kind of event, such as
+        one that only an older server sends."""
+        if payload.get("kind") != "fallback_notice":
+            return None
         return cls(
             text=str(payload.get("text", "")),
             style=str(payload.get("style", "yellow")),
         )
-
-    def dispatch(self, sink: MiddlewareEventSink) -> None:
-        sink.emit_fallback_notice(self.text, self.style)
-
-
-_EVENT_KINDS: dict[str, type[MiddlewareEvent]] = {
-    event_cls.KIND: event_cls
-    for event_cls in (
-        ToolSelectionStarted,
-        ToolSelection,
-        ToolSelectionEnded,
-        FallbackNotice,
-    )
-}
 
 
 @runtime_checkable
@@ -194,60 +83,14 @@ class MiddlewareEventSink(Protocol):
     callable from any thread, thread-safe, and non-blocking.
     """
 
-    def on_tool_selection_started(self, total_tools: int) -> None:
-        """A tool-selection LLM call has begun over ``total_tools`` tools."""
-        ...
-
-    def on_tool_selection(self, selected: list[str], total_tools: int) -> None:
-        """The selection kept ``selected`` out of ``total_tools`` tools."""
-        ...
-
-    def on_tool_selection_ended(self) -> None:
-        """The tool-selection LLM call has finished (or failed)."""
-        ...
-
     def emit_fallback_notice(self, text: str, style: str = "yellow") -> None:
         """Render a pre-formatted fallback lifecycle line."""
         ...
 
 
 @runtime_checkable
-class ToolSelectionView(Protocol):
-    """Read side of the tool-selection state the stream suppressor consumes.
-
-    A frontend sink both *records* tool-selection facts (via the
-    :class:`MiddlewareEventSink` write side) and *exposes* them here so
-    ``stream/tool_selection.py`` can decide whether to suppress selector chatter
-    and when to surface the selection widget. Ownership lives in the frontend;
-    the stream layer only reads. :class:`NoOpSink` implements this as "never
-    active, nothing pending" so headless stacks render no widget.
-    """
-
-    @property
-    def tool_selection_active(self) -> bool:
-        """Whether a selection LLM call is currently in flight."""
-        ...
-
-    def consume_tool_selection(self) -> tuple[bool, list[str] | None]:
-        """Consume the pending selection once, applying dedup-vs-last-emitted.
-
-        Returns ``(had_pending, render)``:
-
-        * ``had_pending`` — a pending selection existed and was consumed.
-        * ``render`` — the tool list to display, or ``None`` when the selection
-          should not render (it kept every tool, or duplicates the last one
-          shown). ``None`` with ``had_pending=True`` still counts as consumed.
-        """
-        ...
-
-    def discard_tool_selection(self) -> None:
-        """Drop a pending selection without showing it or counting it as shown."""
-        ...
-
-
-@runtime_checkable
-class SessionEvents(MiddlewareEventSink, ToolSelectionView, Protocol):
-    """Gateway-carried session sink for both middleware writes and stream reads."""
+class SessionEvents(MiddlewareEventSink, Protocol):
+    """Gateway-carried session sink."""
 
     def emit_notice(self, text: str, style: str = "yellow") -> None:
         """Render one line the gateway itself has to tell the user about a turn."""
@@ -255,40 +98,19 @@ class SessionEvents(MiddlewareEventSink, ToolSelectionView, Protocol):
 
 
 class NoOpSink:
-    """Default sink: drops every event and never renders a selection.
+    """Default sink: drops every event.
 
     Used for headless / gateway / deploy paths and for every subagent stack,
     where there is no frontend to render middleware events. Trivially
-    thread-safe and non-blocking. Implements both the write
-    (:class:`MiddlewareEventSink`) and read (:class:`ToolSelectionView`) sides.
+    thread-safe and non-blocking.
     """
 
     __slots__ = ()
-
-    def on_tool_selection_started(self, total_tools: int) -> None:
-        pass
-
-    def on_tool_selection(self, selected: list[str], total_tools: int) -> None:
-        pass
-
-    def on_tool_selection_ended(self) -> None:
-        pass
 
     def emit_fallback_notice(self, text: str, style: str = "yellow") -> None:
         pass
 
     def emit_notice(self, text: str, style: str = "yellow") -> None:
-        pass
-
-    # --- ToolSelectionView (read side) -----------------------------------
-    @property
-    def tool_selection_active(self) -> bool:
-        return False
-
-    def consume_tool_selection(self) -> tuple[bool, list[str] | None]:
-        return (False, None)
-
-    def discard_tool_selection(self) -> None:
         pass
 
 
@@ -326,15 +148,6 @@ class RunScopedEventSink:
     def _sink(self) -> MiddlewareEventSink:
         return _current_run_event_sink.get() or NO_OP_SINK
 
-    def on_tool_selection_started(self, total_tools: int) -> None:
-        self._sink().on_tool_selection_started(total_tools)
-
-    def on_tool_selection(self, selected: list[str], total_tools: int) -> None:
-        self._sink().on_tool_selection(selected, total_tools)
-
-    def on_tool_selection_ended(self) -> None:
-        self._sink().on_tool_selection_ended()
-
     def emit_fallback_notice(self, text: str, style: str = "yellow") -> None:
         self._sink().emit_fallback_notice(text, style)
 
@@ -368,7 +181,7 @@ class StreamBroadcastSink:
     def __init__(self, sink: MiddlewareEventSink) -> None:
         self._sink = sink
 
-    def _emit(self, event: MiddlewareEvent) -> None:
+    def _emit(self, event: FallbackNotice) -> None:
         try:
             from langgraph.config import get_stream_writer
 
@@ -389,18 +202,6 @@ class StreamBroadcastSink:
             logging.getLogger(__name__).debug(
                 "custom-channel mirror failed for %r", event, exc_info=True
             )
-
-    def on_tool_selection_started(self, total_tools: int) -> None:
-        self._sink.on_tool_selection_started(total_tools)
-        self._emit(ToolSelectionStarted(total_tools))
-
-    def on_tool_selection(self, selected: list[str], total_tools: int) -> None:
-        self._sink.on_tool_selection(selected, total_tools)
-        self._emit(ToolSelection(selected=list(selected), total_tools=total_tools))
-
-    def on_tool_selection_ended(self) -> None:
-        self._sink.on_tool_selection_ended()
-        self._emit(ToolSelectionEnded())
 
     def emit_fallback_notice(self, text: str, style: str = "yellow") -> None:
         self._sink.emit_fallback_notice(text, style)

@@ -45,12 +45,11 @@ from .tool_results import (
     _extract_tool_content,
     is_file_change,
 )
-from .tool_selection import _ToolSelectionSuppressor
 from .utils import tool_result_succeeded
 
 if TYPE_CHECKING:
     from ..backends import ParkedCloseReason
-    from ..middleware.events import ToolSelectionView
+    from ..middleware.events import MiddlewareEventSink
 from .v3_payloads import (
     GOAL_DRAFT_LINEAGE,
     RUBRIC_GRADER_LINEAGE,
@@ -471,7 +470,6 @@ class _CallRecord:
     thinking_chars: int = 0
     tool_call_ids: list[str] = field(default_factory=list)
     full_response_len: int = 0
-    selector_snapshot: tuple[bool, str] | None = None
 
     def discard_payload(self) -> dict[str, Any]:
         return {
@@ -581,10 +579,7 @@ class _V3EventProcessor:
         existing_summarization_event: Mapping[str, object] | None,
         existing_messages: object = None,
         process_value_messages: bool = False,
-        events: "ToolSelectionView | None" = None,
     ) -> None:
-        from ..middleware.events import NO_OP_SINK
-
         self.emitter = emitter
         self.subagents = subagents
         self._suppressed_summarization_signature = _summarization_event_signature(
@@ -623,7 +618,6 @@ class _V3EventProcessor:
         self._root_message_id: str | None = None
         self._root_thinking_message_id: str | None = None
         self._root_finished_message_ids: set[str] = set()
-        self._selector = _ToolSelectionSuppressor(emitter, events or NO_OP_SINK)
         # Whitespace each message holds back until its next text (key: sub-agent
         # instance, None for the main agent); no key yet = the message has no text.
         self._held_space: dict[str | None, str] = {}
@@ -668,8 +662,6 @@ class _V3EventProcessor:
             )
             self.full_response = self.full_response[: record.full_response_len]
             self._main_message_has_text = False
-            if record.selector_snapshot is not None:
-                self._selector.restore(record.selector_snapshot)
             self._process_value_message_snapshots = self._value_recovery
         scope = self._tool_scope(self._namespace, subagent)
         for tool_call_id in record.tool_call_ids:
@@ -710,9 +702,6 @@ class _V3EventProcessor:
         self._records[self._namespace] = _CallRecord(
             call=call,
             full_response_len=len(self.full_response),
-            selector_snapshot=self._selector.snapshot()
-            if not self._namespace
-            else None,
         )
         return events
 
@@ -1366,21 +1355,6 @@ class _V3EventProcessor:
             return []
 
         if event_type == "message-finish":
-            events: list[dict[str, Any]] = []
-            pending = self._selector.flush_pending_text()
-            if pending and not pending.isspace():
-                if subagent is not None:
-                    events.append(
-                        self.emitter.subagent_text(
-                            subagent.name,
-                            pending,
-                            instance_id=subagent.instance_id,
-                        ).data
-                    )
-                else:
-                    pending = self._append_main_text(pending)
-                    events.append(self.emitter.text(pending).data)
-                self._count_text(len(pending))
             self._end_text_message(subagent)
             if subagent is None:
                 if self._root_message_id is not None:
@@ -1388,8 +1362,8 @@ class _V3EventProcessor:
                 usage = _as_raw_map(payload.get("usage"))
                 inp, out = _usage_counts(usage) if usage is not None else (0, 0)
                 if inp or out:
-                    events.append(self.emitter.usage_stats(inp, out).data)
-            return events
+                    return [self.emitter.usage_stats(inp, out).data]
+            return []
         return []
 
     def _process_message_tool_block(
@@ -1406,24 +1380,20 @@ class _V3EventProcessor:
             "server_tool_call_chunk",
         ):
             return []
-        name = block.get("name") or ""
-        if self._selector.observe_tool_block(str(name)):
-            return []
-        events = self._selector.flush_selection()
         tool_call = self._tool_call_from_message_block(block)
         if tool_call is None:
-            return events
+            return []
         tool_name, args, tool_call_id = tool_call
-        events.extend(
-            self._emit_tool_call_once(
-                namespace=namespace,
-                subagent=subagent,
-                name=tool_name,
-                args=args,
-                tool_call_id=tool_call_id,
-            )
+        if tool_name == "call_tool":
+            # Tool search: the tool that this call runs is shown when it starts.
+            return []
+        return self._emit_tool_call_once(
+            namespace=namespace,
+            subagent=subagent,
+            name=tool_name,
+            args=args,
+            tool_call_id=tool_call_id,
         )
-        return events
 
     @staticmethod
     def _tool_call_from_message_block(
@@ -1508,8 +1478,6 @@ class _V3EventProcessor:
     ) -> list[dict[str, Any]]:
         """The message's tool calls that were not emitted yet."""
         events: list[dict[str, Any]] = []
-        if msg.tool_calls:
-            events.extend(self._selector.flush_selection())
         for raw_tool_call_block in msg.tool_calls:
             tool_call_block = _as_raw_map(raw_tool_call_block)
             if tool_call_block is None:
@@ -1541,33 +1509,26 @@ class _V3EventProcessor:
         event_type = data_map.get("event")
         tool_call_id = str(data_map.get("tool_call_id") or "")
         if event_type == "tool-started":
-            events = self._selector.flush_selection()
-            if not tool_call_id:
-                return events
             name = str(data_map.get("tool_name") or "")
-            if not name:
-                return events
+            if not tool_call_id or not name:
+                return []
             input_args = _as_raw_map(data_map.get("input"))
             args = dict(input_args) if input_args is not None else {}
             self._tool_inputs[(self._tool_scope(namespace, subagent), tool_call_id)] = (
                 name,
                 args,
             )
-            events.extend(
-                self._emit_tool_call_once(
-                    namespace=namespace,
-                    subagent=subagent,
-                    name=name,
-                    args=args,
-                    tool_call_id=tool_call_id,
-                )
+            return self._emit_tool_call_once(
+                namespace=namespace,
+                subagent=subagent,
+                name=name,
+                args=args,
+                tool_call_id=tool_call_id,
             )
-            return events
 
         if event_type in ("tool-finished", "tool-error"):
-            events = self._selector.flush_selection()
             if not tool_call_id:
-                return events
+                return []
             name, _args = self._tool_inputs.pop(
                 (self._tool_scope(namespace, subagent), tool_call_id),
                 (str(data_map.get("tool_name") or "unknown"), {}),
@@ -1576,7 +1537,7 @@ class _V3EventProcessor:
             # LangGraph v3 reports interrupt() as a tool-error before the
             # structured __interrupt__ update; the real result arrives on resume.
             if event_type == "tool-error" and _is_interrupt_error_message(message):
-                return events
+                return []
             # Events carry the whole result; renderers shorten it.
             artifact: object = None
             if event_type == "tool-error":
@@ -1610,7 +1571,7 @@ class _V3EventProcessor:
                 )
 
             if subagent is not None:
-                events.append(
+                return [
                     self.emitter.subagent_tool_result(
                         subagent.name,
                         name,
@@ -1619,19 +1580,17 @@ class _V3EventProcessor:
                         tool_call_id,
                         instance_id=subagent.instance_id,
                     ).data
-                )
-                return events
+                ]
             self._shown_tool_results.add(tool_call_id)
             stored = _as_raw_map(artifact)
             checkpoint_ns = stored.get("checkpoint_ns") if stored is not None else None
             if isinstance(checkpoint_ns, str) and checkpoint_ns:
                 self._task_checkpoint_ns[tool_call_id] = checkpoint_ns
-            events.append(
+            return [
                 self.emitter.tool_result(
                     name, content, success, tool_call_id=tool_call_id
                 ).data
-            )
-            return events
+            ]
 
         return []
 
@@ -1778,37 +1737,26 @@ class _V3EventProcessor:
             return []
         cleaned = self._held_space.get(key, "") + cleaned
         self._held_space[key] = ""
-        suppressed, events, emit_text = self._selector.process_text(cleaned)
-        if suppressed:
-            return events
-        if not emit_text or emit_text.isspace():
-            return events
         if subagent is not None:
-            self._count_text(len(emit_text))
-            events.append(
+            self._count_text(len(cleaned))
+            return [
                 self.emitter.subagent_text(
-                    subagent.name, emit_text, instance_id=subagent.instance_id
+                    subagent.name, cleaned, instance_id=subagent.instance_id
                 ).data
-            )
-            return events
-        emit_text = self._append_main_text(emit_text)
-        self._count_text(len(emit_text))
-        events.append(self.emitter.text(emit_text).data)
-        return events
+            ]
+        cleaned = self._append_main_text(cleaned)
+        self._count_text(len(cleaned))
+        return [self.emitter.text(cleaned).data]
 
     def _emit_thinking(
         self, text: str, subagent: _SubagentInfo | None
     ) -> list[dict[str, Any]]:
         if not text or subagent is not None:
             return []
-        suppressed, events = self._selector.process_thinking(text)
-        if suppressed:
-            return events
         self._count_thinking(len(text))
         self._root_thinking_open = True
         self._root_thinking_message_id = self._root_message_id
-        events.append(self.emitter.thinking(text).data)
-        return events
+        return [self.emitter.thinking(text).data]
 
     def _emit_summarization_text(self, text: str) -> list[dict[str, Any]]:
         if not text:
@@ -1923,7 +1871,7 @@ async def stream_agent_events(
     thread_id: str,
     metadata: dict[str, Any] | None = None,
     media: list[str] | None = None,
-    events: "ToolSelectionView | None" = None,
+    events: "MiddlewareEventSink | None" = None,
     configurable_extra: dict[str, Any] | None = None,
     rubric: str | None = None,
     goal_request: dict[str, Any] | None = None,
@@ -1945,6 +1893,7 @@ async def stream_agent_events(
         metadata: Optional metadata dict merged into the LangGraph config
             (e.g. agent_name, updated_at for checkpoint persistence).
         media: Optional list of local file paths for attachments.
+        events: Optional sink for the run's fallback notices.
         configurable_extra: Optional extra keys merged into ``configurable``
             alongside ``thread_id`` — e.g. ``{"active_teams": [...]}`` from
             TUI ``/expert`` bindings, mirroring what WebUI writes via
@@ -1959,8 +1908,6 @@ async def stream_agent_events(
         from .sink import SessionEventSink
 
         events = SessionEventSink()
-    # A run that ended before its first output leaves its selection behind.
-    events.discard_tool_selection()
 
     # Single assembly point for the run config (see gateway.types). No
     # per-run model/limit overrides on the local path: the local agent is
@@ -2032,14 +1979,9 @@ async def stream_agent_events(
     try:
         from langgraph.stream.transformers import CustomTransformer, UpdatesTransformer
 
-        from ..middleware.events import (
-            MiddlewareEventSink,
-            bind_run_event_sink,
-            reset_run_event_sink,
-        )
+        from ..middleware.events import bind_run_event_sink, reset_run_event_sink
 
-        if isinstance(events, MiddlewareEventSink):
-            event_sink_token = bind_run_event_sink(events)
+        event_sink_token = bind_run_event_sink(events)
 
         try:
             stream_result = agent.astream_events(
@@ -2059,7 +2001,6 @@ async def stream_agent_events(
             emitter,
             subagents,
             existing_summarization_event,
-            events=events,
         )
         queue: asyncio.Queue[Any] = asyncio.Queue()
         producer_done = object()

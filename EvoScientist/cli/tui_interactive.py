@@ -583,10 +583,8 @@ def run_textual_interactive(
         config = get_effective_config()
 
     # One frontend event sink for the whole TUI session — injected into the
-    # agent's middleware (write side) and the local gateway's streaming path
-    # (read side). The fallback-notice display is bound to the App's
-    # _append_system once the App exists (on_mount); tool-selection needs no
-    # display hook (its widget is mounted from the stream event).
+    # agent's middleware and the gateway. The fallback-notice display is bound
+    # to the App's _append_system once the App exists (on_mount).
     from ..config import GatewaySurface, resolve_gateway_backend
     from ..stream.sink import SessionEventSink
 
@@ -2522,15 +2520,6 @@ def run_textual_interactive(
                                 await container.mount(summarization_w)
                             if content:
                                 summarization_w.append_text(content)
-
-                        elif event_type == "tool_selection":
-                            tools = event.get("tools", [])
-                            if tools:
-                                from .widgets.tool_selection_widget import (
-                                    ToolSelectionWidget,
-                                )
-
-                                await container.mount(ToolSelectionWidget(tools))
 
                         elif event_type == "text":
                             chunk = event.get("content", "")

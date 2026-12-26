@@ -13,13 +13,12 @@ not on thread state that outlives the run.
 
 Ordering: ``_get_default_middleware`` puts this middleware first in its list.
 langchain composes ``wrap_model_call`` so an earlier middleware wraps a later
-one, so the tools are stripped before ``tool_selector`` runs; the selector
-then sees no tools and skips its own model call, and memory and the rest of
-the list see the empty tool list too. deepagents places its own core
-middleware (skills, filesystem, sub-agents, summarization, tool-call
-patching) outside that list. Of those, only summarization calls a model, to
-write a summary once the history crosses its trigger, and it passes a
-proactive turn through untouched. The model call therefore carries no tools.
+one, so memory and the rest of the list see the empty tool list too.
+deepagents places its own core middleware (skills, filesystem, sub-agents,
+summarization, tool-call patching) outside that list. Of those, only
+summarization calls a model, to write a summary once the history crosses its
+trigger, and it passes a proactive turn through untouched. The model call
+therefore carries no tools.
 
 Empty tools also removes ``ask_user`` (it is a tool), so a proactive turn can
 never stop on a human-in-the-loop interrupt.

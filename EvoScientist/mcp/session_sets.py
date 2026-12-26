@@ -141,8 +141,6 @@ class _Server:
         self._task = asyncio.create_task(self._own(), name=f"mcp-session-{name}")
 
     async def _own(self) -> None:
-        from langchain.mcp import as_langchain_tool
-
         from . import client as mcp_client
 
         failures = 0
@@ -154,9 +152,7 @@ class _Server:
                     await asyncio.to_thread(tempfile.gettempdir)
                 async with mcp_client._fastmcp_client(self.connection) as client:
                     tools = [
-                        mcp_client._with_server_message(
-                            await as_langchain_tool(mcp_tool, client)
-                        )
+                        await mcp_client._langchain_tool(mcp_tool, client, self.name)
                         for mcp_tool in await client.list_tools()
                     ]
                     for tool in tools:

@@ -826,15 +826,11 @@ def test_agent_file_tool_takes_a_drive_path(tmp_path):
         assert [p.name for p in workspace.iterdir()] == []
 
 
-@patch(
-    "EvoScientist.middleware.create_tool_selector_middleware",
-    return_value=[MagicMock(), MagicMock()],
-)
 @patch("EvoScientist.EvoScientist._ensure_chat_model")
 @patch("EvoScientist.EvoScientist._ensure_config")
 @pytest.mark.parametrize("for_async_subagent", [False, True])
 def test_main_agent_stack_mounts_the_middleware(
-    mock_config, mock_model, mock_ts, for_async_subagent, workspace
+    mock_config, mock_model, for_async_subagent, workspace
 ):
     from EvoScientist.EvoScientist import _get_default_middleware
 

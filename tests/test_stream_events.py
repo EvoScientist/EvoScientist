@@ -23,7 +23,6 @@ from tests.fakes.stream_v3 import (
     ErroringV3Agent,
     FakeSubagent,
     FakeV3Agent,
-    FakeV3Run,
     HangingV3Agent,
     SubscriptionSensitiveV3Agent,
     async_iter,
@@ -57,25 +56,6 @@ async def test_process_marks_are_added_to_message_input_not_to_a_resume():
 class _ToolCallingFakeModel(FakeMessagesListChatModel):
     def bind_tools(self, tools, *, tool_choice=None, **kwargs):
         return self
-
-
-def _select(sink, tools: list[str], total: int) -> None:
-    """One finished selector call, as the middleware reports it to the sink."""
-    sink.on_tool_selection_started(total)
-    sink.on_tool_selection(tools, total)
-    sink.on_tool_selection_ended()
-
-
-def _selecting_at_start(agent: FakeV3Agent, sink, tools: list[str], total: int):
-    """Have the run select once it starts, before the model's first output."""
-    run = agent.astream_events.return_value
-
-    def start_run(*_args, **_kwargs):
-        _select(sink, tools, total)
-        return run
-
-    agent.astream_events.side_effect = start_run
-    return agent
 
 
 class TestExtractToolContent:
@@ -186,50 +166,6 @@ class TestV3ProtocolStreaming:
             "hitl_suppressed": False,
             "thread_id": "t1",
         }
-
-    async def test_streamed_non_selector_json_is_replayed(self):
-        """Normal JSON answers are not swallowed by selector JSON buffering."""
-        agent = FakeV3Agent(
-            [
-                message_delta("{"),
-                message_delta('"answer"'),
-                message_delta(": 1}"),
-            ]
-        )
-        events = await collect_events(agent)
-        text_events = [e for e in events if e.get("type") == "text"]
-        assert "".join(e["content"] for e in text_events) == '{"answer": 1}'
-        assert events[-1]["type"] == "done"
-        assert events[-1]["response"] == '{"answer": 1}'
-
-    async def test_incomplete_non_selector_json_flushes_on_message_finish(self):
-        """Buffered non-selector text is not lost if the message ends mid-object."""
-        agent = FakeV3Agent(
-            [
-                message_delta("{"),
-                message_delta('"answer":'),
-                message_finish(),
-            ]
-        )
-        events = await collect_events(agent)
-        text_events = [e for e in events if e.get("type") == "text"]
-        assert "".join(e["content"] for e in text_events) == '{"answer":'
-        assert events[-1]["response"] == '{"answer":'
-
-    async def test_json_answer_with_tools_key_is_replayed_without_selector_context(
-        self,
-    ):
-        """Normal answers may legitimately contain a top-level tools key."""
-        agent = FakeV3Agent(
-            [
-                message_delta('{"tools":["hammer"],"answer":"use safely"}'),
-            ]
-        )
-        events = await collect_events(agent)
-        text_events = [e for e in events if e.get("type") == "text"]
-        assert len(text_events) == 1
-        assert text_events[0]["content"] == '{"tools":["hammer"],"answer":"use safely"}'
-        assert events[-1]["response"] == '{"tools":["hammer"],"answer":"use safely"}'
 
     async def test_text_delta_strips_legacy_thinking_tags(self):
         """Legacy <thinking> tags are still removed on the v3 text path."""
@@ -395,89 +331,6 @@ class TestV3ProtocolStreaming:
         assert len(thinking_events) == 1
         assert thinking_events[0]["content"] == "Think once."
 
-    async def test_tool_selector_reasoning_delta_is_suppressed(self):
-        """Selector reasoning must not appear as main-agent thinking."""
-        from EvoScientist.stream.sink import SessionEventSink
-
-        sink = SessionEventSink()
-        sink.on_tool_selection_started(30)  # selector call in flight
-        agent = FakeV3Agent(
-            [
-                protocol_event(
-                    "messages",
-                    (
-                        {
-                            "event": "content-block-delta",
-                            "index": 0,
-                            "delta": {
-                                "type": "reasoning-delta",
-                                "reasoning": "selector-only thought",
-                            },
-                        },
-                        {},
-                    ),
-                )
-            ]
-        )
-        events = await collect_events(agent, events=sink)
-
-        assert not any(
-            e.get("type") == "thinking" and e.get("content") == "selector-only thought"
-            for e in events
-        )
-
-    async def test_default_run_scoped_sink_suppresses_selector_reasoning(self):
-        """Default main-agent middleware reports into the current stream sink."""
-        from EvoScientist.middleware.events import RunScopedEventSink
-
-        middleware_events = RunScopedEventSink()
-
-        class Run:
-            def __init__(self):
-                self.subagents = async_iter([])
-                self.aborted = False
-
-            def __aiter__(self):
-                return self._iter_events()
-
-            async def _iter_events(self):
-                middleware_events.on_tool_selection_started(30)
-                try:
-                    yield protocol_event(
-                        "messages",
-                        (
-                            {
-                                "event": "content-block-delta",
-                                "index": 0,
-                                "delta": {
-                                    "type": "reasoning-delta",
-                                    "reasoning": "default selector thought",
-                                },
-                            },
-                            {},
-                        ),
-                    )
-                finally:
-                    middleware_events.on_tool_selection_ended()
-
-            async def abort(self):
-                self.aborted = True
-
-        class Agent:
-            async def aget_state(self, _config):
-                return SimpleNamespace(values={})
-
-            def astream_events(self, *_args, **_kwargs):
-                return Run()
-
-        events = await collect_events(Agent())
-
-        assert not any(
-            e.get("type") == "thinking"
-            and e.get("content") == "default selector thought"
-            for e in events
-        )
-
     @pytest.mark.filterwarnings(
         "ignore:The v3 streaming protocol on Pregel is experimental"
     )
@@ -489,30 +342,20 @@ class TestV3ProtocolStreaming:
         from EvoScientist.middleware.events import RunScopedEventSink
         from EvoScientist.stream.sink import SessionEventSink
 
-        class SyncSelectionProbeMiddleware(AgentMiddleware):
-            name = "sync_selection_probe"
-
-            def __init__(self):
-                super().__init__()
-                self.called = False
-                self.events = RunScopedEventSink()
+        class SyncNoticeProbeMiddleware(AgentMiddleware):
+            name = "sync_notice_probe"
 
             def wrap_model_call(self, request, handler):
-                self.called = True
-                self.events.on_tool_selection_started(2)
-                self.events.on_tool_selection(["probe_tool"], 2)
-                try:
-                    return handler(request)
-                finally:
-                    self.events.on_tool_selection_ended()
+                RunScopedEventSink().emit_fallback_notice("probe notice")
+                return handler(request)
 
-        middleware = SyncSelectionProbeMiddleware()
-        sink = SessionEventSink()
+        shown = []
+        sink = SessionEventSink(fallback_display=lambda text, style: shown.append(text))
         inner_agent = create_deep_agent(
             model=_ToolCallingFakeModel(responses=[AIMessage(content="inner answer")]),
             tools=[],
             system_prompt="Answer directly.",
-            middleware=[middleware],
+            middleware=[SyncNoticeProbeMiddleware()],
         )
 
         class ExecutorBackedAgent:
@@ -558,34 +401,12 @@ class TestV3ProtocolStreaming:
             )
         ]
 
-        assert middleware.called is True
         assert any(
             event.get("type") == "done" and event.get("content") == "final answer"
             for event in events
         )
-        assert sink.tool_selection_active is False
-        # Reported from the executor thread, shown by this stream.
-        selection = next(e for e in events if e.get("type") == "tool_selection")
-        assert selection["tools"] == ["probe_tool"]
-        assert sink.consume_tool_selection() == (False, None)
-
-    async def test_tool_selector_whole_message_reasoning_is_suppressed(self):
-        """Selector reasoning in whole-message payloads is also hidden."""
-        from EvoScientist.stream.sink import SessionEventSink
-
-        sink = SessionEventSink()
-        sink.on_tool_selection_started(30)
-        message = AIMessage(
-            additional_kwargs={"reasoning_content": "selector whole thought"},
-            content="",
-        )
-        agent = FakeV3Agent([protocol_event("messages", (message, {}))])
-        events = await collect_events(agent, events=sink)
-
-        assert not any(
-            e.get("type") == "thinking" and e.get("content") == "selector whole thought"
-            for e in events
-        )
+        # Reported from the executor thread, shown by this stream's sink.
+        assert shown == ["probe notice"]
 
     async def test_tool_events_emit_call_and_result(self):
         """v3 tool projection events become UI tool call/result events."""
@@ -1292,140 +1113,29 @@ class TestV3ProtocolStreaming:
         assert tool_call["args"] == {"command": "ls"}
 
     @pytest.mark.parametrize(
-        "first", ["text", "thinking", "tool_block", "tool_started", "whole_message"]
+        ("ran", "args", "status"),
+        [
+            ("find", {"q": "x"}, "success"),
+            # A name the search does not know: ``call_tool`` runs and refuses it.
+            ("call_tool", {"name": "find", "arguments": {"q": "x"}}, "error"),
+        ],
     )
-    async def test_tool_selection_is_shown_without_selector_output(self, first):
-        """The selector's model call is kept out of the stream; the selection
-        the sink recorded is still shown, ahead of the model's own output."""
-        from EvoScientist.stream.sink import SessionEventSink
-
-        sink = SessionEventSink()
-        reasoning = {"type": "reasoning-delta", "reasoning": "Let me look."}
-        args = {"path": "notes.txt"}
-        output = ToolMessage(content="File content", name="read_file", tool_call_id="1")
-        step = {
-            "text": [message_delta("Answer.")],
-            "thinking": [
-                protocol_event(
-                    "messages",
-                    (
-                        {
-                            "event": "content-block-delta",
-                            "index": 0,
-                            "delta": reasoning,
-                        },
-                        {},
-                    ),
-                )
-            ],
-            # A streamed step that only calls a tool.
-            "tool_block": [message_tool_call_block("read_file", args)],
-            "tool_started": [tool_started("read_file", args), tool_finished(output)],
-            # The same step from a model that does not stream.
-            "whole_message": [
-                whole_message(
-                    AIMessage(
-                        content="",
-                        tool_calls=[{"name": "read_file", "args": args, "id": "1"}],
-                    )
-                )
-            ],
-        }[first]
-        agent = _selecting_at_start(FakeV3Agent(step), sink, ["read_file"], 3)
-
-        events = await collect_events(agent, events=sink)
-
-        event_types = [e["type"] for e in events]
-        shown = first if first in ("text", "thinking") else "tool_call"
-        assert event_types.index("tool_selection") < event_types.index(shown)
-        selection = next(e for e in events if e.get("type") == "tool_selection")
-        assert selection["tools"] == ["read_file"]
-
-    async def test_selector_output_is_hidden_while_its_call_is_active(self):
-        """Should the selector's own output reach the stream after all, neither
-        its JSON text nor its structured-output call is shown as the agent's."""
-        from EvoScientist.stream.sink import SessionEventSink
-
-        sink = SessionEventSink()
-        sink.on_tool_selection_started(30)  # selector call in flight
-        picked = {"tools": ["read_file"]}
+    async def test_a_call_through_tool_search_shows_what_runs(self, ran, args, status):
+        """The model writes ``call_tool``; the agent then runs the tool it names."""
+        written = {"name": "find", "arguments": {"q": "x"}}
+        output = ToolMessage("said", tool_call_id="tc1", name=ran, status=status)
         agent = FakeV3Agent(
             [
-                message_delta('{"tools": ["read_file"]}'),
-                message_tool_call_block("ToolSelectionResponse", picked),
+                message_tool_call_block("call_tool", written),
+                tool_started(ran, args),
+                tool_finished(output),
             ]
         )
-
-        events = await collect_events(agent, events=sink)
-
-        assert not [e for e in events if e["type"] in ("text", "tool_call")]
-
-    async def test_tool_selection_is_shown_before_its_own_step(self):
-        """The selector runs before every model call: each step's selection
-        lands after the earlier step's result and before its own output."""
-        from EvoScientist.stream.sink import SessionEventSink
-
-        sink = SessionEventSink()
-        output = ToolMessage(content="File content", name="read_file", tool_call_id="1")
-
-        async def steps():
-            _select(sink, ["read_file"], 3)
-            yield tool_started("read_file", {"path": "notes.txt"})
-            yield tool_finished(output)
-            _select(sink, ["ls"], 3)
-            yield message_delta("Answer.")
-
-        class TwoStepRun(FakeV3Run):
-            def __aiter__(self):
-                return steps()
-
-        agent = FakeV3Agent([])
-        agent.astream_events.return_value = TwoStepRun([])
-
-        events = await collect_events(agent, events=sink)
-
-        order = [e["type"] for e in events if e["type"] != "done"]
-        assert order == [
-            "tool_selection",
-            "tool_call",
-            "tool_result",
-            "tool_selection",
-            "text",
-        ]
-        shown = [e["tools"] for e in events if e["type"] == "tool_selection"]
-        assert shown == [["read_file"], ["ls"]]
-
-    async def test_json_answer_with_tools_key_is_shown_after_a_selection(self):
-        """Once the selector call has ended, JSON with a ``tools`` key is the
-        agent's own answer, not the selector's."""
-        from EvoScientist.stream.sink import SessionEventSink
-
-        sink = SessionEventSink()
-        answer = '{"tools": ["hammer"], "note": "from the agent"}'
-        agent = _selecting_at_start(
-            FakeV3Agent([message_delta(answer)]), sink, ["read_file"], 3
-        )
-
-        events = await collect_events(agent, events=sink)
-
-        shown = [e["tools"] for e in events if e["type"] == "tool_selection"]
-        assert shown == [["read_file"]]
-        assert "".join(e["content"] for e in events if e["type"] == "text") == answer
-
-    async def test_selection_left_by_an_earlier_run_is_not_shown(self):
-        """A run that ended before its first output leaves its selection in the
-        session's sink; the next run did not make it."""
-        from EvoScientist.stream.sink import SessionEventSink
-
-        sink = SessionEventSink()
-        sink.on_tool_selection(["old_tool"], 3)
-
-        events = await collect_events(
-            FakeV3Agent([message_delta("Answer.")]), events=sink
-        )
-
-        assert "tool_selection" not in [e["type"] for e in events]
-        assert sink.consume_tool_selection() == (False, None)
+        events = await collect_events(agent)
+        call, result = [e for e in events if e["type"].startswith("tool_")]
+        assert (call["name"], call["args"]) == (ran, args)
+        shown = (result["name"], result["content"], result["success"])
+        assert shown == (ran, "said", status == "success")
 
     async def test_subagent_projection_routes_namespaced_events(self):
         """DeepAgents subagent projection supplies identity for namespaced events."""
@@ -2528,7 +2238,6 @@ class TestModelRetryRollback:
             model_call_end,
             model_call_start,
             text_delta,
-            whole_message,
         )
 
         out = await self._run(

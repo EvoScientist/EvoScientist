@@ -37,14 +37,10 @@ def test_no_name_collision_with_deepagents_base_stack(workspace):
     assert not ours_async & DEEPAGENTS_BASE_STACK_NAMES
 
 
-@patch(
-    "EvoScientist.middleware.create_tool_selector_middleware",
-    return_value=[MagicMock(), MagicMock()],
-)
 @patch("EvoScientist.EvoScientist._ensure_chat_model")
 @patch("EvoScientist.EvoScientist._ensure_config")
 def test_backend_summarization_is_the_only_deliberate_collision(
-    mock_config, mock_model, mock_ts, workspace
+    mock_config, mock_model, workspace
 ):
     from EvoScientist.EvoScientist import _get_default_middleware
     from EvoScientist.middleware.summarization import (

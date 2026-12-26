@@ -636,7 +636,7 @@ class TestInterruptOnWiring:
         monkeypatch.setattr(es_mod, "_get_default_middleware", lambda **k: [])
         monkeypatch.setattr(
             es_mod,
-            "load_mcp_and_build_kwargs",
+            "_build_agent_kwargs",
             lambda *a, **k: {"name": "x", "middleware": []},
         )
         with patch("deepagents.create_deep_agent", side_effect=fake_create_deep_agent):
@@ -749,7 +749,7 @@ class TestInterruptOnWiring:
                     ):
                         with patch.object(
                             es_mod,
-                            "load_mcp_and_build_kwargs",
+                            "_build_agent_kwargs",
                             return_value={"name": "x", "middleware": []},
                         ):
                             es_mod.create_cli_agent(

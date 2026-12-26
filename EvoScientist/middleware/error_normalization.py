@@ -321,46 +321,6 @@ def _should_pass_through(exc: BaseException) -> bool:
     return (type(exc).__module__ or "").startswith("langgraph.errors")
 
 
-# Module prefixes for provider SDK exceptions. Consumed by
-# ``_is_provider_error`` to decide whether an exception raised inside
-# a model call should surface as a provider incident or gracefully
-# degrade (used by ``_ConditionalToolSelectorMiddleware``).
-#
-# Related sibling: ``_HOST_TO_PROVIDER`` in ``llm/errors.py`` — the
-# host-side allow-list. Adding a whole new provider SDK means updating
-# both; adding a new routed provider (new base_url through an existing
-# SDK) only touches ``_HOST_TO_PROVIDER``.
-_PROVIDER_EXC_MODULE_PREFIXES: tuple[str, ...] = (
-    "openai",
-    "anthropic",
-    "google.genai",
-    "google.api_core",
-    "openrouter",
-    "langchain_openai",
-    "langchain_deepseek",
-    "langchain_anthropic",
-    "langchain_google_genai",
-    "langchain_openrouter",
-    "httpx",
-)
-
-
-def _is_provider_error(exc: BaseException) -> bool:
-    """True if *exc* looks like it originated inside a provider SDK
-    (openai, anthropic, google.genai, openrouter, httpx, or their
-    langchain wrappers), as opposed to a shape / config error (structured
-    output not supported, malformed schema, missing tool, …).
-
-    Used by callers that need to decide whether an exception from the
-    model call is worth surfacing to the user (provider errors) or
-    can be silently degraded around (shape errors). Cheap alternative
-    to inspecting ``status_code`` / ``request`` because some provider
-    errors — connection errors, timeouts — don't carry those attributes.
-    """
-    module = type(exc).__module__ or ""
-    return any(module.startswith(p) for p in _PROVIDER_EXC_MODULE_PREFIXES)
-
-
 def _normalize(
     request: ModelRequest | None,
     exc: BaseException,

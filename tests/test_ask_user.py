@@ -302,11 +302,10 @@ class TestConfig:
         assert cfg.auto_mode is False
 
 
-@patch("EvoScientist.middleware.create_tool_selector_middleware", return_value=[])
 @patch("EvoScientist.EvoScientist._ensure_chat_model")
 @patch("EvoScientist.EvoScientist._ensure_config")
 def test_auto_approve_still_includes_ask_user_middleware(
-    mock_config, mock_model, mock_tool_selector, workspace
+    mock_config, mock_model, workspace
 ):
     cfg = MagicMock()
     cfg.code_interpreter_timeout = 60
@@ -326,12 +325,9 @@ def test_auto_approve_still_includes_ask_user_middleware(
     assert "AskUserMiddleware" in type_names
 
 
-@patch("EvoScientist.middleware.create_tool_selector_middleware", return_value=[])
 @patch("EvoScientist.EvoScientist._ensure_chat_model")
 @patch("EvoScientist.EvoScientist._ensure_config")
-def test_auto_mode_disables_ask_user_middleware(
-    mock_config, mock_model, mock_tool_selector, workspace
-):
+def test_auto_mode_disables_ask_user_middleware(mock_config, mock_model, workspace):
     cfg = MagicMock()
     cfg.code_interpreter_timeout = 60
     cfg.enable_ask_user = True
@@ -350,11 +346,10 @@ def test_auto_mode_disables_ask_user_middleware(
     assert "AskUserMiddleware" not in type_names
 
 
-@patch("EvoScientist.middleware.create_tool_selector_middleware", return_value=[])
 @patch("EvoScientist.EvoScientist._ensure_chat_model")
 @patch("EvoScientist.EvoScientist._ensure_config")
 def test_for_async_subagent_omits_ask_user_middleware(
-    mock_config, mock_model, mock_tool_selector, workspace
+    mock_config, mock_model, workspace
 ):
     """``AskUserMiddleware`` uses ``interrupt()`` to wait on user input.
 

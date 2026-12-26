@@ -78,14 +78,6 @@ def _is_mandatory_thinking_kimi(model_id: str) -> bool:
     return short_id.startswith("kimi-k3") or short_id == "kimi-for-coding"
 
 
-def _openrouter_needs_json_schema(model_name: str) -> bool:
-    """Moonshot rejects a forced tool choice while thinking is enabled, and the
-    K3 family cannot disable thinking. Moonshot-specific: do NOT widen."""
-    return model_name.startswith("moonshotai/") and _is_mandatory_thinking_kimi(
-        model_name
-    )
-
-
 # Model registry: list of (short_name, model_id, provider)
 # Allows same short_name across different providers.
 _MODEL_ENTRIES: list[tuple[str, str, str]] = [

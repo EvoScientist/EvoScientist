@@ -225,8 +225,8 @@ class ModelCommand(Command):
         temp_cfg.provider = provider
 
         # Re-thread the session's frontend event sink so the rebuilt agent's
-        # middleware keeps driving the tool-selection widget / fallback notices
-        # after a /model switch (the sink lives on the gateway, not the agent).
+        # middleware keeps driving the fallback notices after a /model switch
+        # (the sink lives on the gateway, not the agent).
         events = ctx.graph_gateway.events
 
         try:

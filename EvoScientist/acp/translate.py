@@ -48,6 +48,7 @@ _KINDS = {
     "ls": "search",
     "glob": "search",
     "grep": "search",
+    "tool_search": "search",
     "think_tool": "think",
     "tavily_search": "fetch",
     "web_search": "fetch",
