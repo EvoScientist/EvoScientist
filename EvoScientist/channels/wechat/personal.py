@@ -73,6 +73,7 @@ BACKOFF_DELAY_SECONDS = 30
 SESSION_EXPIRED_ERRCODE = -14
 RATE_LIMIT_ERRCODE = -2
 MESSAGE_DEDUP_TTL_SECONDS = 300
+MESSAGE_TEXT_DEDUP_TTL_SECONDS = 10
 
 # Item types within message.item_list
 ITEM_TEXT = 1
@@ -768,6 +769,10 @@ class WeixinPersonalChannel(Channel):
         )
         self._typing_cache = TypingTicketCache()
         self._dedup = _MessageDedup(MESSAGE_DEDUP_TTL_SECONDS)
+        # WeChat can deliver one push twice under two message IDs a few
+        # seconds apart. A short text window drops that repeat without
+        # swallowing a real second "1" approval half a minute later.
+        self._text_dedup = _MessageDedup(MESSAGE_TEXT_DEDUP_TTL_SECONDS)
 
         # Restore credentials from disk if not given inline
         if self._account_id and not self._token:
@@ -934,6 +939,10 @@ class WeixinPersonalChannel(Channel):
 
         message_id = str(message.get("message_id") or "").strip()
         if message_id and self._dedup.is_duplicate(message_id):
+            logger.debug(
+                "personal-wechat: dropped duplicate message id %s",
+                _safe_id(message_id),
+            )
             return
 
         item_list = message.get("item_list") or []
@@ -943,7 +952,12 @@ class WeixinPersonalChannel(Channel):
             content_key = (
                 f"content:{sender_id}:{hashlib.md5(text.encode()).hexdigest()}"
             )
-            if self._dedup.is_duplicate(content_key):
+            if self._text_dedup.is_duplicate(content_key):
+                logger.debug(
+                    "personal-wechat: dropped repeated text from %s within %ss",
+                    _safe_id(sender_id),
+                    MESSAGE_TEXT_DEDUP_TTL_SECONDS,
+                )
                 return
 
         chat_type, effective_chat_id = _guess_chat_type(message, self._account_id)
