@@ -514,9 +514,31 @@ class TestFeishuMarkdownConversion:
     def test_strikethrough(self):
         elements = _parse_inline_text("~~deleted~~")
         assert any(
-            e.get("style") == ["strikethrough"] and e["text"] == "deleted"
+            e.get("style") == ["lineThrough"] and e["text"] == "deleted"
             for e in elements
         )
+
+    def test_link_inside_bold_and_heading(self):
+        elements = _parse_inline_text(
+            "**Attention Is All You Need**: [arXiv](https://arxiv.org/abs/1706.03762)"
+        )
+        assert [(e["tag"], e["text"], e.get("style")) for e in elements] == [
+            ("text", "Attention Is All You Need", ["bold"]),
+            ("text", ": ", None),
+            ("a", "arXiv", None),
+        ]
+        assert _parse_inline_elements("## **Results**") == [
+            {"tag": "text", "text": "Results", "style": ["bold"]}
+        ]
+        assert _parse_inline_elements("## See [the docs](https://example.com)") == [
+            {"tag": "text", "text": "See ", "style": ["bold"]},
+            {
+                "tag": "a",
+                "text": "the docs",
+                "href": "https://example.com",
+                "style": ["bold"],
+            },
+        ]
 
     def test_italic(self):
         elements = _parse_inline_text("_italic text_")

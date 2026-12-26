@@ -50,6 +50,18 @@ logger = logging.getLogger(__name__)
 # ── Markdown → Feishu Post conversion ────────────────────────────
 
 
+def _with_style(elements: list[dict], style: str) -> list[dict]:
+    """Return `elements` with `style` added to each one, without duplicates."""
+    styled: list[dict] = []
+    for element in elements:
+        styles = element.get("style") or []
+        if style in styles:
+            styled.append(element)
+        else:
+            styled.append({**element, "style": [*styles, style]})
+    return styled
+
+
 def _parse_inline_text(text: str) -> list[dict]:
     """Parse inline Markdown elements into Feishu post tag dicts.
 
@@ -80,21 +92,9 @@ def _parse_inline_text(text: str) -> list[dict]:
                 }
             )
         elif m.group(2) is not None:
-            elements.append(
-                {
-                    "tag": "text",
-                    "text": m.group(2),
-                    "style": ["bold"],
-                }
-            )
+            elements.extend(_with_style(_parse_inline_text(m.group(2)), "bold"))
         elif m.group(3) is not None:
-            elements.append(
-                {
-                    "tag": "text",
-                    "text": m.group(3),
-                    "style": ["strikethrough"],
-                }
-            )
+            elements.extend(_with_style(_parse_inline_text(m.group(3)), "lineThrough"))
         elif m.group(4) is not None:
             elements.append(
                 {
@@ -104,13 +104,7 @@ def _parse_inline_text(text: str) -> list[dict]:
                 }
             )
         elif m.group(6) is not None:
-            elements.append(
-                {
-                    "tag": "text",
-                    "text": m.group(6),
-                    "style": ["italic"],
-                }
-            )
+            elements.extend(_with_style(_parse_inline_text(m.group(6)), "italic"))
         pos = m.end()
 
     # Remaining plain text
@@ -128,7 +122,7 @@ def _parse_inline_elements(line: str) -> list[dict]:
     # Heading: # Title → bold text
     heading_match = re.match(r"^(#{1,6})\s+(.+)$", line)
     if heading_match:
-        return [{"tag": "text", "text": heading_match.group(2), "style": ["bold"]}]
+        return _with_style(_parse_inline_text(heading_match.group(2)), "bold")
 
     # Blockquote: > text → italic with "▎" prefix
     quote_match = re.match(r"^>\s*(.*)$", line)
