@@ -615,6 +615,30 @@ class _ThreadEvents:
         return event
 
 
+async def async_run_events(
+    client: LangGraphClient, thread_id: str, run_id: str
+) -> list[GraphEvent]:
+    """A revision uses the same thread. Neither earlier nor later writes belong to it."""
+    start = await client.threads.get_history(
+        thread_id, limit=1, metadata={"run_id": run_id, "source": "input"}
+    )
+    if not start:
+        return []
+    end = await client.threads.get_history(
+        thread_id, limit=1, metadata={"run_id": run_id}
+    )
+    if not end or end[0].get("next") or _state_interrupts(end[0]):
+        return []
+    processor = _V3EventProcessor(StreamEventEmitter(), _SubagentRegistry(), None)
+    return (
+        processor.complete_turn_from_messages(
+            _state_values(end[0]).get("messages"),
+            _state_values(start[0]).get("messages"),
+        )
+        or []
+    )
+
+
 def _messages_from_state(state: ThreadState) -> list[BaseMessage]:
     values = state.get("values")
     if not isinstance(values, dict):
@@ -1844,10 +1868,10 @@ class LangGraphServerGateway:
                 exc_info=True,
             )
 
-    async def _run_start_messages(
+    async def _run_start_values(
         self, thread_id: str, run_id: str
-    ) -> list[Any] | None:
-        """The thread's messages when the run started, from its input checkpoint.
+    ) -> GraphStateValues | None:
+        """The thread state when the run started, from its input checkpoint.
 
         The pre-run read can be stale: a run the new one queued behind adds its
         messages after it. ``None`` when the run has no usable input checkpoint
@@ -1876,7 +1900,7 @@ class LangGraphServerGateway:
                 thread_id,
             )
             return None
-        return messages
+        return values
 
     def _notify(self, text: str) -> None:
         """One line in the turn for an attended frontend; headless ones
@@ -1895,6 +1919,9 @@ class LangGraphServerGateway:
         headless frontends (``events is None``) have the WARNING log only.
         """
         self._notify(_RECOVERED_TURN_NOTICE)
+
+    async def get_run_events(self, thread_id: str, run_id: str) -> list[GraphEvent]:
+        return await async_run_events(self.thread_store.client, thread_id, run_id)
 
     async def get_process_status(
         self,
@@ -2209,6 +2236,7 @@ class LangGraphServerGateway:
             existing_summarization_event,
             state_values.get("messages"),
             process_value_messages=process_value_messages,
+            async_media_runs=request.async_media_runs,
         )
         tracker = _ServerSubagentTracker(emitter, subagents)
         stream = self.thread_store.client.threads.stream(
@@ -2518,17 +2546,18 @@ class LangGraphServerGateway:
                 # A new message's run starts at its input checkpoint: what
                 # the thread had then is not this turn's, also in the value
                 # snapshots the read-back replays.
-                start_messages = (
-                    await self._run_start_messages(request.thread_id, run_id)
+                start_values = (
+                    await self._run_start_values(request.thread_id, run_id)
                     if new_message
                     else None
                 )
-                if new_message and start_messages is None:
+                if new_message and start_values is None:
                     # The pre-run read can predate another run's answer: skip snapshots.
                     processor.stop_value_messages()
                     value_messages_disabled = True
-                if start_messages is not None:
-                    processor.mark_messages_seen(start_messages)
+                if start_values is not None:
+                    processor.mark_messages_seen(start_values["messages"])
+                    processor.track_async_checks(start_values)
                 # The new connection replays earlier runs first. Hold
                 # its events until the turn can end with a result or an error
                 # (including an unavailable-reply error); only the recovered-turn
@@ -2610,12 +2639,13 @@ class LangGraphServerGateway:
                 # after the pre-run read: only its prompts, which are its
                 # own, are taken.
                 values = state.get("values")
+                processor.track_async_checks(values)
                 answer_events = (
                     None
-                    if start_messages is None
+                    if start_values is None
                     else processor.complete_turn_from_messages(
                         values.get("messages") if isinstance(values, dict) else None,
-                        start_messages,
+                        start_values["messages"],
                     )
                 )
                 state_events = list(answer_events or [])

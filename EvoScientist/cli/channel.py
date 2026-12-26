@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from ..paths import SessionDirs
     from ..runtime import AsyncRuntime
     from ..stream.display import ReceivedFiles
+    from .async_notifier import AsyncTaskNotification
 
 _channel_logger = logging.getLogger(__name__)
 
@@ -630,8 +631,8 @@ def _hitl_result_timeout() -> float:
 # Later, when an async sub-agent notification fires a synthetic agent turn
 # for that same thread_id, the notifier path pushes the synthesized final
 # response back to the same chat — otherwise the follow-up would only render
-# locally and the channel user would never see it. v1 forwards only the
-# final response (no mid-turn thinking/todo/media).
+# locally and the channel user would never see it. Forward the final response
+# with the media written by the completed runs.
 
 
 @dataclass(frozen=True)
@@ -705,7 +706,52 @@ def forget_channel_origin(thread_id: str | None) -> None:
         _thread_channel_origins.pop(thread_id, None)
 
 
-def publish_to_channel_origin(thread_id: str | None, content: str) -> bool:
+class NotificationReply:
+    """Keep the channel and workspace pinned while the parent reports results."""
+
+    def __init__(
+        self,
+        thread_id: str | None,
+        notifs: list[AsyncTaskNotification],
+        gateway: GraphGateway,
+        dirs: SessionDirs,
+    ) -> None:
+        self.thread_id = thread_id
+        self.origin = get_channel_origin(thread_id)
+        self.gateway = gateway
+        self.dirs = dirs
+        # The parent can also check a sibling before its own notification.
+        self.runs = {
+            n.task_id: n.run_id
+            for n in notifs
+            if n.kind == "agent" and n.status == "success" and n.run_id
+        }
+
+    async def publish(self, content: str) -> bool:
+        if self.origin is None or not content or not content.strip():
+            return False
+        media: list[str] = []
+        if self.runs:
+            from ..EvoScientist import file_tool_routes
+            from ..stream.display import forward_async_writes
+
+            await forward_async_writes(
+                self.gateway,
+                self.runs,
+                set(),
+                media.append,
+                self.dirs.work_dir,
+                media_dir=self.dirs.sandbox_media_dir,
+                routes=file_tool_routes(self.dirs.workspace),
+            )
+        if get_channel_origin(self.thread_id) != self.origin:
+            return False
+        return publish_to_channel_origin(self.thread_id, content, media=media)
+
+
+def publish_to_channel_origin(
+    thread_id: str | None, content: str, *, media: list[str] | None = None
+) -> bool:
     """Schedule pushing ``content`` to the channel remembered for ``thread_id``.
 
     Fire-and-forget: returns ``True`` iff a publish coroutine was scheduled
@@ -736,6 +782,7 @@ def publish_to_channel_origin(thread_id: str | None, content: str) -> bool:
                 channel=origin.channel_type,
                 chat_id=origin.chat_id,
                 content=content,
+                media=media or [],
                 metadata=origin.metadata or {},
             )
         )

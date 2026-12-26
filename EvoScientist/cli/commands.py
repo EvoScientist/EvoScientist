@@ -58,6 +58,7 @@ from .agent import (
 )
 from .channel import (
     ChannelMessage,
+    NotificationReply,
     _channel_message_cancel_scope,
     _channels_stop,
     _claim_or_complete_channel_request,
@@ -2163,6 +2164,7 @@ def _serve_drain_notifications(
         for line_text, line_style in format_notification_lines(notifs):
             console.print(line_text, style=line_style, markup=False)
         meta = _serve_turn_metadata(runtime_state.dirs, model, tid, channel_runtime)
+        reply = NotificationReply(tid, notifs, gateway, runtime_state.dirs)
         try:
             response = run_streaming(
                 ui_backend="cli",
@@ -2170,6 +2172,7 @@ def _serve_drain_notifications(
                 message=text,
                 bg_processes=bg_processes,
                 notified_async_runs=notified_async_runs,
+                async_media_runs=reply.runs,
                 thread_id=tid,
                 show_thinking=show_thinking,
                 interactive=True,
@@ -2184,7 +2187,7 @@ def _serve_drain_notifications(
             # The thread turned busy after the check.
             requeue()
             return
-        if publish_to_channel_origin(tid, response or ""):
+        if runtime_state.async_runtime.run_sync(lambda: reply.publish(response or "")):
             # Mirror a normal channel turn's closing "Replied to" line so the
             # forwarded notification reads as terminated in the serve log.
             origin = get_channel_origin(tid)
