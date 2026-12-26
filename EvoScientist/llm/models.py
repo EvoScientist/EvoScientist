@@ -19,6 +19,8 @@ from urllib.parse import urlparse
 
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import BaseMessage
+from langchain_core.prompt_values import ChatPromptValue
 
 from ..config.settings import (
     OPENROUTER_DEFAULT_APP_CATEGORIES,
@@ -29,6 +31,7 @@ from ..message_meta import encodable
 from .context_window import apply_known_context_window
 from .deepseek import EvoChatDeepSeek
 from .patches import (
+    _from_anthropic_compatible,
     _patch_anthropic_strip_foreign_reasoning,
     _patch_anthropic_structured_output,
     _patch_anthropic_thinking_binding,
@@ -376,17 +379,38 @@ def _fit_claude_effort(chat_model: Any) -> None:
         chat_model.reasoning_effort = fitted
 
 
-class _EncodableMixin:
-    """Leaves unpaired surrogates out of requests: the SDKs fail to encode them."""
+class _SendableMixin:
+    """Leaves out of requests what makes them fail: unpaired surrogates, which the
+    SDKs cannot encode, and the content blocks of another provider's model."""
 
     def _convert_input(self, model_input: Any) -> Any:
-        return encodable(super()._convert_input(model_input))  # type: ignore[misc]
+        prompt = encodable(super()._convert_input(model_input))  # type: ignore[misc]
+        return ChatPromptValue(
+            messages=[_readable_by(self, message) for message in prompt.to_messages()]
+        )
+
+
+def _readable_by(model: Any, message: BaseMessage) -> BaseMessage:
+    """*message*, as plain text if *model* cannot take its content blocks."""
+    writer = message.response_metadata.get("model_provider")
+    sdks = {cls.__module__.partition(".")[0] for cls in type(model).__mro__}
+    foreign = writer and f"langchain_{writer}" not in sdks
+    # Claude refuses thinking that another model signed, or none did.
+    if foreign or (
+        _from_anthropic_compatible(message) and "claude" in model.model.lower()
+    ):
+        # The metadata names the format that the content had. Claude refuses a
+        # reply of nothing but whitespace.
+        return message.model_copy(
+            update={"content": message.text.rstrip(), "response_metadata": {}}
+        )
+    return message
 
 
 @functools.cache
-def _encodable_class(cls: type) -> type:
+def _sendable_class(cls: type) -> type:
     """The mixin applied to *cls*, keeping the identity that libraries and traces read."""
-    return type(cls.__name__, (_EncodableMixin, cls), {"__module__": cls.__module__})
+    return type(cls.__name__, (_SendableMixin, cls), {"__module__": cls.__module__})
 
 
 def _apply_auto_config(
@@ -807,5 +831,5 @@ def get_chat_model(
     apply_known_context_window(chat_model)
 
     if isinstance(chat_model, BaseChatModel):
-        chat_model.__class__ = _encodable_class(type(chat_model))
+        chat_model.__class__ = _sendable_class(type(chat_model))
     return chat_model

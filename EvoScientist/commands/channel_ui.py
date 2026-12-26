@@ -5,7 +5,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
-from ..message_meta import harness_label
+from ..message_meta import harness_label, message_text
 from .base import CommandUI
 
 if TYPE_CHECKING:
@@ -61,18 +61,6 @@ class ChannelCommandUI(CommandUI):
 
     def append_system(self, text: str, style: str = "dim") -> None:
         self._queue_system(text, style)
-
-    @staticmethod
-    def _extract_message_text(message: Any) -> str:
-        content = getattr(message, "content", "") or ""
-        if isinstance(content, list):
-            parts = [
-                block.get("text", "")
-                for block in content
-                if isinstance(block, dict) and block.get("type") == "text"
-            ]
-            content = " ".join(parts) if parts else ""
-        return str(content).strip()
 
     async def _send_text_chunks(self, text: str, *, mirror_local: bool = True) -> None:
         """Flush long plain-text payloads in channel-safe chunks."""
@@ -241,12 +229,11 @@ class ChannelCommandUI(CommandUI):
             if label is not None:
                 lines.append(label)
                 continue
-            text = self._extract_message_text(message)
-            if not text:
-                continue
             if getattr(message, "type", None) == "human":
-                lines.append(f"User: {text}")
+                who, text = "User", message_text(message.content).strip()
             else:
-                lines.append(f"EvoScientist: {text}")
+                who, text = "EvoScientist", message.text.strip()
+            if text:
+                lines.append(f"{who}: {text}")
 
         await self._send_text_chunks("\n".join(lines), mirror_local=mirror_local)

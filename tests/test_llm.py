@@ -92,6 +92,32 @@ class TestGetModelInfo:
 # =============================================================================
 
 
+@pytest.fixture
+def refusing_endpoint():
+    """A loopback API that refuses every request: its URL and the bodies sent."""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    sent = []
+
+    class Refuse(BaseHTTPRequestHandler):
+        def do_POST(self):
+            sent.append(
+                json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            )
+            self.send_error(418)
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Refuse) as server:
+        serve = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        serve.start()
+        yield f"http://127.0.0.1:{server.server_port}", sent
+        server.shutdown()
+
+
 class TestGetChatModel:
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_uses_default_model_when_none(self, mock_init):
@@ -253,6 +279,108 @@ class TestGetChatModel:
         assert sent[0] == sent[1]
         assert sent[0]["messages"][-2]["content"][0]["input"] == args
         assert "\U0001f680" in str(sent[0])
+
+    @pytest.mark.parametrize(
+        ("provider", "model_id", "stored", "thinking_sent"),
+        [
+            ("anthropic", "claude-sonnet-5-5", "gemini", {}),
+            ("openai", "gpt-5.5", "gemini", {}),
+            ("openai", "gpt-5.5", "minimax", {}),
+            ("ollama", "llama3.3", "claude", {}),
+            ("anthropic", "claude-sonnet-5-5", "minimax", {}),
+            ("custom-anthropic", "kimi-k3", "gemini", {1: ""}),
+            ("custom-anthropic", "kimi-k3", "minimax", {1: "Hm.", 3: "Hm."}),
+            ("anthropic", "claude-sonnet-5-5", "claude", {1: "Hm.", 3: "Hm."}),
+            ("anthropic", "claude-sonnet-5-5", "unnamed", {1: "Hm.", 3: "Hm."}),
+        ],
+    )
+    def test_a_chat_goes_on_with_another_providers_model(
+        self, monkeypatch, refusing_endpoint, provider, model_id, stored, thinking_sent
+    ):
+        """Claude refuses thinking it did not write, Ollama any thinking block, and
+        Kimi a tool call that does not open with one. GPT is not sent the bare
+        string that Gemini streams a text as."""
+        from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+        thinking = {"type": "thinking", "thinking": "Hm.", "signature": "sig"}
+        text = {"type": "text", "text": "I look."}
+        content, metadata = {
+            "gemini": (
+                [
+                    thinking,
+                    "I ",
+                    {**text, "text": "look.", "extras": {"signature": "s"}},
+                ],
+                {"model_provider": "google_genai"},
+            ),
+            "claude": (
+                [thinking, text],
+                {"model_provider": "anthropic", "model_name": "claude-haiku-5-5"},
+            ),
+            # In LangChain's own format.
+            "minimax": (
+                [
+                    {
+                        "type": "reasoning",
+                        "reasoning": "Hm.",
+                        "extras": {"signature": "sig"},
+                    },
+                    text,
+                ],
+                {
+                    "model_provider": "anthropic",
+                    "model_name": "MiniMax-M3",
+                    "output_version": "v1",
+                },
+            ),
+            "unnamed": ([thinking, text], {}),
+        }[stored]
+        call = {"name": "ls", "args": {"path": "/notes"}, "id": "c1"}
+        url, sent = refusing_endpoint
+        monkeypatch.setenv("CUSTOM_ANTHROPIC_BASE_URL", url)
+        options = {"use_responses_api": True} if provider == "openai" else {}
+        model = get_chat_model(
+            model_id, provider=provider, base_url=url, api_key="x", **options
+        )
+        with pytest.raises(Exception, match="418"):
+            model.invoke(
+                [
+                    HumanMessage("Which?"),
+                    AIMessage(content, tool_calls=[call], response_metadata=metadata),
+                    ToolMessage("a.txt", tool_call_id="c1"),
+                    AIMessage(content, response_metadata=metadata),
+                    HumanMessage("Sure?"),
+                ]
+            )
+
+        [body] = sent
+        messages = body.get("messages") or body["input"]
+        # Only ever the first block of a message.
+        assert [
+            (turn, place, block["thinking"], block["signature"])
+            for turn, message in enumerate(messages)
+            for place, block in enumerate(message.get("content") or ())
+            if isinstance(block, dict) and block["type"] == "thinking"
+        ] == [(t, 0, text, "sig" if text else "") for t, text in thinking_sent.items()]
+        history = str(messages)
+        assert history.count("Hm.") == str(thinking_sent).count("Hm.")
+        assert history.count("I look.") == 2
+        assert "/notes" in history
+        assert "a.txt" in history
+
+    def test_a_blank_reply_is_left_out_of_a_request_to_claude(self, refusing_endpoint):
+        """Claude refuses the whole request."""
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        url, sent = refusing_endpoint
+        model = get_chat_model(
+            "claude-sonnet-5-5", provider="anthropic", base_url=url, api_key="x"
+        )
+        blank = AIMessage("\n\n", response_metadata={"model_provider": "deepseek"})
+        with pytest.raises(Exception, match="418"):
+            model.invoke([HumanMessage("Which?"), blank, HumanMessage("Why?")])
+
+        assert [m["role"] for m in sent[0]["messages"]] == ["user", "user"]
 
     def test_a_model_keeps_the_identity_that_traces_record(self):
         from langchain_ollama import ChatOllama

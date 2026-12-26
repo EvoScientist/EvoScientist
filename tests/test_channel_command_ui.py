@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from langchain_core.messages import AIMessage, HumanMessage
 
 from EvoScientist.commands.channel_ui import ChannelCommandUI
 from EvoScientist.gateway import ThreadStore
@@ -61,8 +62,14 @@ async def test_handle_session_resume_sends_history_back_to_channel_without_local
     bus_ref = SimpleNamespace(publish_outbound=AsyncMock())
 
     messages = [
-        SimpleNamespace(type="human", content="How does this work?"),
-        SimpleNamespace(type="ai", content="Here is the saved answer."),
+        HumanMessage("How does this work?"),
+        AIMessage(
+            [
+                {"type": "thinking", "thinking": "Hm."},
+                "Here is the",
+                {"type": "text", "text": " saved answer."},
+            ]
+        ),
     ]
     thread_store = FakeThreadStore(messages=messages)
     ui, captured = _make_ui(
@@ -174,7 +181,7 @@ async def test_resume_history_shows_a_pinned_skill_as_a_label():
                 "skill": {"name": "alpha"},
             },
         ),
-        SimpleNamespace(type="ai", content="Drafted."),
+        AIMessage("Drafted."),
     ]
     ui, _ = _make_ui(thread_store=FakeThreadStore(messages=messages), bus_ref=bus_ref)
 
@@ -195,7 +202,7 @@ async def test_resume_history_labels_a_pinned_skill_without_a_name_as_unknown():
             content="<skill name='alpha'>SKILL BODY</skill>",
             additional_kwargs={"lc_source": "pinned_skill"},
         ),
-        SimpleNamespace(type="ai", content="Drafted."),
+        AIMessage("Drafted."),
     ]
     ui, _ = _make_ui(thread_store=FakeThreadStore(messages=messages), bus_ref=bus_ref)
 
@@ -210,13 +217,13 @@ async def test_resume_history_shows_grader_feedback_as_a_label():
     bus_ref = SimpleNamespace(publish_outbound=AsyncMock())
     messages = [
         SimpleNamespace(type="human", content="write the report"),
-        SimpleNamespace(type="ai", content="Draft."),
+        AIMessage("Draft."),
         SimpleNamespace(
             type="human",
             content="A grader reviewed your work and asked for revisions.",
             additional_kwargs={"lc_source": "rubric_grader"},
         ),
-        SimpleNamespace(type="ai", content="Revised."),
+        AIMessage("Revised."),
     ]
     ui, _ = _make_ui(thread_store=FakeThreadStore(messages=messages), bus_ref=bus_ref)
 
