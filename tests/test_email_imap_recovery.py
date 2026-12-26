@@ -6,6 +6,7 @@ import asyncio
 import imaplib
 import socket
 import threading
+import time
 from email.message import EmailMessage
 from pathlib import Path
 from unittest.mock import Mock
@@ -104,8 +105,11 @@ def _serve_session(
     drop_after_first_search: bool = False,
     message_body: str | None = None,
     raw_message: bytes | None = None,
+    raw_messages: dict[str, bytes] | None = None,
     on_login: tuple[threading.Event, threading.Event] | None = None,
+    on_fetch: tuple[threading.Event, threading.Event] | None = None,
     commands_seen: list[str] | None = None,
+    stored_ids: list[str] | None = None,
 ) -> None:
     conn.settimeout(2.0)
     conn.sendall(b"* OK local fake IMAP ready\r\n")
@@ -161,26 +165,45 @@ def _serve_session(
                 stop.wait(timeout=5.0)
                 return
             searches += 1
-            ids = (
-                b" 1" if (message_body is not None or raw_message is not None) else b""
-            )
+            if raw_messages is not None:
+                ids = (
+                    (" " + " ".join(raw_messages.keys())).encode()
+                    if raw_messages
+                    else b""
+                )
+            else:
+                ids = (
+                    b" 1"
+                    if (message_body is not None or raw_message is not None)
+                    else b""
+                )
             conn.sendall(b"* SEARCH" + ids + b"\r\n")
             conn.sendall(f"{tag} OK SEARCH completed\r\n".encode())
             if drop_after_first_search and searches == 1:
                 return
         elif cmd == "FETCH":
-            raw = (
-                raw_message
-                if raw_message is not None
-                else _sample_rfc822(message_body or "empty")
-            )
+            mid = parts[2].split()[0] if len(parts) > 2 else "1"
+            if on_fetch is not None and mid == "2":
+                entered, release = on_fetch
+                entered.set()
+                release.wait(timeout=5.0)
+            if raw_messages is not None and mid in raw_messages:
+                raw = raw_messages[mid]
+            else:
+                raw = (
+                    raw_message
+                    if raw_message is not None
+                    else _sample_rfc822(message_body or "empty")
+                )
             conn.sendall(
-                f"* 1 FETCH (RFC822 {{{len(raw)}}}\r\n".encode()
+                f"* {mid} FETCH (BODY[] {{{len(raw)}}}\r\n".encode()
                 + raw
                 + b")\r\n"
                 + f"{tag} OK FETCH completed\r\n".encode()
             )
         elif cmd == "STORE":
+            if stored_ids is not None and len(parts) > 2:
+                stored_ids.append(parts[2].split()[0])
             if silent_on_store:
                 stop.wait(timeout=5.0)
                 return
@@ -547,6 +570,210 @@ def test_local_attachment_write_error_keeps_imap_session_and_unseen(
         assert ch._fetch_unseen() == []
         assert ch._imap is first_conn
         assert "STORE" not in commands_seen
+        assert server.connections == 1
+    finally:
+        server.close()
+
+
+def test_cleanup_does_not_block_event_loop_while_pending_login_waits(monkeypatch):
+    """Stopping while a pending connection blocks in LOGIN must return promptly
+    without waiting for the socket timeout on the event loop."""
+    login_entered = threading.Event()
+    release_login = threading.Event()
+
+    def conn1_drop_on_noop(c, s):
+        c.settimeout(2.0)
+        c.sendall(b"* OK ready\r\n")
+        while not s.is_set():
+            try:
+                line = _readline(c)
+            except OSError:
+                return
+            if not line:
+                return
+            parts = line.split(None, 2)
+            tag, cmd = parts[0], parts[1].upper()
+            if cmd == "CAPABILITY":
+                c.sendall(b"* CAPABILITY IMAP4rev1\r\n")
+                c.sendall(f"{tag} OK CAPABILITY completed\r\n".encode())
+            elif cmd == "LOGIN":
+                c.sendall(f"{tag} OK LOGIN completed\r\n".encode())
+            elif cmd == "SELECT":
+                c.sendall(b"* 1 EXISTS\r\n")
+                c.sendall(f"{tag} OK SELECT completed\r\n".encode())
+            elif cmd == "NOOP":
+                return
+
+    server = _LocalIMAPServer(
+        [
+            conn1_drop_on_noop,
+            lambda c, s: _serve_session(
+                c,
+                s,
+                on_login=(login_entered, release_login),
+            ),
+        ]
+    )
+
+    async def _run():
+        ch = EmailChannel(
+            EmailConfig(
+                imap_host=server.host,
+                imap_port=server.port,
+                imap_username="bot@example.com",
+                imap_password="secret",
+                imap_use_ssl=False,
+                poll_interval=0.05,
+            )
+        )
+        await ch.start()
+        assert await asyncio.to_thread(login_entered.wait, 3.0)
+        t0 = time.monotonic()
+        await ch.stop()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.8, f"stop() blocked event loop for {elapsed:.2f}s"
+
+    try:
+        monkeypatch.setattr(EmailChannel, "_imap_timeout", 2.0)
+        asyncio.run(_run())
+    finally:
+        release_login.set()
+        server.close()
+
+
+def test_failed_constructor_after_restart_does_not_discard_new_connection(monkeypatch):
+    """A stale IMAP constructor failure (conn is None) must not discard a newly
+    installed connection after stop/restart."""
+    ctor_entered = threading.Event()
+    release_ctor = threading.Event()
+
+    def _failing_imap(*args, **kwargs):
+        ctor_entered.set()
+        release_ctor.wait(timeout=3.0)
+        raise OSError("timed out connecting")
+
+    monkeypatch.setattr(imaplib, "IMAP4", _failing_imap)
+
+    ch = EmailChannel(
+        EmailConfig(
+            imap_host="imap.example.com",
+            imap_port=143,
+            imap_username="bot@example.com",
+            imap_password="secret",
+            imap_use_ssl=False,
+        )
+    )
+    gen0 = ch._imap_generation
+    worker = threading.Thread(target=ch._connect_imap_for, args=(gen0,), daemon=True)
+    worker.start()
+    assert ctor_entered.wait(timeout=3.0)
+
+    # Simulate stop (bump generation) + restart installing a brand-new connection.
+    new_conn = Mock()
+    with ch._imap_lock:
+        ch._imap_generation += 1
+        ch._imap = new_conn
+
+    release_ctor.set()
+    worker.join(timeout=3.0)
+
+    assert ch._imap is new_conn
+    new_conn.shutdown.assert_not_called()
+
+
+def test_stop_during_poll_once_never_marks_undelivered_messages_seen(monkeypatch):
+    """If stop() cancels _poll_once() while fetching messages, none of the
+    undelivered messages may be marked \\Seen."""
+    fetch_entered = threading.Event()
+    release_fetch = threading.Event()
+    stored_ids: list[str] = []
+
+    server = _LocalIMAPServer(
+        [
+            lambda c, s: _serve_session(
+                c,
+                s,
+                raw_messages={
+                    "1": _sample_rfc822("first body", "<m1@example.com>"),
+                    "2": _sample_rfc822("second body", "<m2@example.com>"),
+                },
+                on_fetch=(fetch_entered, release_fetch),
+                stored_ids=stored_ids,
+            )
+        ]
+    )
+
+    async def _run():
+        ch = EmailChannel(
+            EmailConfig(
+                imap_host=server.host,
+                imap_port=server.port,
+                imap_username="bot@example.com",
+                imap_password="secret",
+                imap_use_ssl=False,
+                poll_interval=0.05,
+                mark_seen=True,
+            )
+        )
+        await ch.start()
+        assert await asyncio.to_thread(fetch_entered.wait, 3.0)
+        await ch.stop()
+        release_fetch.set()
+        await asyncio.sleep(0.15)
+        assert ch._queue.empty()
+
+    try:
+        monkeypatch.setattr(EmailChannel, "_imap_timeout", 2.0)
+        asyncio.run(_run())
+        assert stored_ids == []
+    finally:
+        release_fetch.set()
+        server.close()
+
+
+def test_local_attachment_write_error_skips_only_failing_message_and_fetches_later_mail(
+    tmp_path, monkeypatch
+):
+    """An attachment write error on message 1 must not abort fetching message 2
+    or drop the healthy IMAP session."""
+    stored_ids: list[str] = []
+    server = _LocalIMAPServer(
+        [
+            lambda c, s: _serve_session(
+                c,
+                s,
+                raw_messages={
+                    "1": _sample_with_attachment(),
+                    "2": _sample_rfc822("second mail ok", "<m2@example.com>"),
+                },
+                stored_ids=stored_ids,
+            ),
+        ]
+    )
+    try:
+        ch = EmailChannel(
+            EmailConfig(
+                imap_host=server.host,
+                imap_port=server.port,
+                imap_username="bot@example.com",
+                imap_password="secret",
+                imap_use_ssl=False,
+                mark_seen=True,
+            )
+        )
+        ch.set_media_dir(tmp_path)
+        ch._connect_imap()
+        first_conn = ch._imap
+
+        def _fail_write(self, data):
+            raise PermissionError("disk full")
+
+        monkeypatch.setattr(Path, "write_bytes", _fail_write)
+        msgs = ch._fetch_unseen()
+        assert len(msgs) == 1
+        assert msgs[0]["body"].strip() == "second mail ok"
+        assert ch._imap is first_conn
+        assert stored_ids == ["2"]
         assert server.connections == 1
     finally:
         server.close()
