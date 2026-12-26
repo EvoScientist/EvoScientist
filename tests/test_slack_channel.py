@@ -331,6 +331,29 @@ async def test_failed_typing_hint_does_not_hold_the_turn(
     slack.web_client.chat_delete.assert_awaited_with(channel="C1", ts="2.0")
 
 
+async def test_slow_slack_still_deletes_the_typing_hint(slack, monkeypatch):
+    clock = [100.0]
+    answered = []
+
+    async def two_seconds(**call):
+        clock[0] += 2
+        # A limit that has run out cancels the call here.
+        for _ in range(3):
+            await asyncio.sleep(0)
+        answered.append(call)
+        return {"ts": "1.0"}
+
+    slack.web_client.chat_postMessage.side_effect = two_seconds
+    slack.web_client.chat_delete.side_effect = two_seconds
+    with monkeypatch.context() as patch:
+        patch.setattr("EvoScientist.channels.slack.channel._HINT_TIMEOUT", 3)
+        patch.setattr(asyncio.get_running_loop(), "time", lambda: clock[0])
+        await slack.channel.start_typing("C1")
+        await slack.channel.stop_typing("C1")
+
+    assert answered[-1] == {"channel": "C1", "ts": "1.0"}
+
+
 @pytest.mark.skipif(
     importlib.util.find_spec("slack_sdk") is None
     or importlib.util.find_spec("aiohttp") is None,

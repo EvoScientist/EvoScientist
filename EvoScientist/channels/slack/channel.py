@@ -11,7 +11,8 @@ from ..config import BaseChannelConfig
 
 logger = logging.getLogger(__name__)
 
-# Seconds the typing hint may hold up the chat's next turn or a stop.
+# Seconds to wait for each of Slack's answers about the typing hint, while the
+# chat's next turn or a stop waits too.
 _HINT_TIMEOUT = 3
 
 
@@ -156,6 +157,7 @@ class SlackChannel(Channel):
             try:
                 async with asyncio.timeout(_HINT_TIMEOUT):
                     ts = (await post)["ts"]
+                async with asyncio.timeout(_HINT_TIMEOUT):
                     await self._web_client.chat_delete(channel=chat_id, ts=ts)
             except Exception as e:
                 logger.debug(f"Slack typing hint failed: {type(e).__name__}: {e}")
