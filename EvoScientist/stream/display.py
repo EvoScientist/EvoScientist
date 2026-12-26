@@ -428,25 +428,98 @@ def _unregister_stream_cancel_handle(
             _stream_cancel_handles.pop(scope_key, None)
 
 
-async def _ask_when_typing_stops(question: Any, typed: list[Any]) -> Any:
-    """Ask *question* once nobody types.
+_TYPING = object()  # Ends a question without an answer.
 
-    What was typed while the agent worked is not an answer: it moves to *typed*.
-    """
-    from prompt_toolkit.application import get_app_session
-    from prompt_toolkit.input.typeahead import get_typeahead, store_typeahead
+_EDITING_KEYS = (  # c-h is Backspace.
+    "c-h delete left right home end c-left c-right c-a c-e c-k c-u c-w".split()
+)
+
+
+def _is_text(press: Any) -> bool:
     from prompt_toolkit.keys import Keys
 
-    if sys.stdin is None or not sys.stdin.isatty():
-        return await question.ask_async()  # Piped input is meant for the question.
+    return press.key == Keys.BracketedPaste or not isinstance(press.key, Keys)
 
-    terminal = get_app_session().input
+
+def _give_way_to_typing(question: Any, typed: list[Any]) -> Any:
+    """Make a list of choices end with ``_TYPING`` at a key that is text, or goes on
+    with a draft in *typed*, and leave the key unread.
+
+    Returns the list, or None if *question* asks for text.
+    """
+    from prompt_toolkit.filters import Condition
+    from prompt_toolkit.key_binding import KeyBindings, merge_key_bindings
+    from prompt_toolkit.keys import Keys
+    from questionary.prompts.common import InquirerControl
+
+    app = question.application
+    controls = app.layout.find_all_controls()
+    choices = next((c for c in controls if isinstance(c, InquirerControl)), None)
+    if choices is None:
+        return None
+    bindings = KeyBindings()
+    draft = Condition(lambda: _ends_unfinished(typed))
+    nothing_picked = Condition(lambda: choices.pointed_at < 0)
+
+    def _typed(event: Any) -> None:
+        event.key_processor.feed_multiple(event.key_sequence, first=True)
+        event.app.erase_when_done = True
+        event.app.exit(result=_TYPING)
+
+    @bindings.add(Keys.Any)
+    def _unbound(event: Any) -> None:
+        if _is_text(event.key_sequence[0]):  # Shift+PageUp, for one, is not.
+            _typed(event)
+
+    bindings.add(Keys.BracketedPaste)(_typed)
+    # Eager, because questionary's own bindings of j, k and Enter are.
+    for key in ("j", "k"):
+        bindings.add(key, eager=True)(_typed)
+    bindings.add("enter", eager=True, filter=nothing_picked)(_typed)
+    for key in _EDITING_KEYS:
+        bindings.add(key, eager=True, filter=draft)(_typed)
+
+    @bindings.add("escape", Keys.Any, eager=True)
+    def _after_escape(event: Any) -> None:
+        press = event.key_sequence[1]
+        edits = _is_text(press) or press.key in _EDITING_KEYS
+        # Alt+Enter is a new line, and Alt with one of these can edit a draft. But
+        # a lone Escape must not take the next key with it.
+        if press.key == Keys.ControlM or (draft() and edits):
+            _typed(event)
+        else:
+            event.key_processor.feed(press, first=True)
+
+    app.key_bindings = merge_key_bindings([app.key_bindings, bindings])
+    return choices
+
+
+@contextmanager
+def _pastes_stay_whole() -> Iterator[None]:
+    """Have the terminal mark a paste. Else each of its lines is a message."""
+    from prompt_toolkit.application import get_app_session
+
+    output = get_app_session().output
+    output.enable_bracketed_paste()
+    output.flush()
+    try:
+        yield
+    finally:
+        output.disable_bracketed_paste()
+        output.flush()
+
+
+async def _typing_stopped(terminal: Any, typed: list[Any]) -> bool:
+    """Move what is typed to *typed* until nobody types. False at Ctrl+C."""
+    from prompt_toolkit.input.typeahead import get_typeahead
+    from prompt_toolkit.keys import Keys
+
     opens_at = 0.0
-    with terminal.raw_mode():
+    with terminal.raw_mode(), _pastes_stay_whole():
         while True:
             keys = get_typeahead(terminal) + terminal.read_keys()
             if any(press.key == Keys.ControlC for press in keys):
-                return None
+                return False
             # Flushed but not kept: a lone Escape would join the next key.
             if keys or terminal.flush_keys():
                 if not opens_at:
@@ -456,10 +529,50 @@ async def _ask_when_typing_stops(question: Any, typed: list[Any]) -> Any:
                 opens_at = time.monotonic() + TYPING_PAUSE
                 typed += keys
             elif time.monotonic() >= opens_at:
-                break
+                return True
             await asyncio.sleep(0.1)
 
-    answer = await question.ask_async()
+
+def _ends_unfinished(typed: list[Any]) -> bool:
+    """Whether *typed* ends in a line that still needs its Enter."""
+    from prompt_toolkit.keys import Keys
+
+    unfinished = taken = False
+    for press in typed:
+        if press.key in (Keys.ControlM, Keys.ControlJ):
+            unfinished = taken
+        elif _is_text(press):
+            unfinished = True
+        # An Enter right after one of these does not send the line.
+        taken = press.key in (Keys.Escape, Keys.ControlQ, Keys.ControlSquareClose)
+    return unfinished
+
+
+async def _ask_when_typing_stops(question: Any, typed: list[Any]) -> Any:
+    """Ask *question* once nobody types, and again when somebody has typed on.
+
+    What was typed is not an answer: it moves to *typed*.
+    """
+    from prompt_toolkit.application import get_app_session
+    from prompt_toolkit.input.typeahead import get_typeahead, store_typeahead
+    from prompt_toolkit.keys import Keys
+
+    if sys.stdin is None or not sys.stdin.isatty():
+        return await question.ask_async()  # Piped input is meant for the question.
+
+    terminal = get_app_session().input
+    choices = _give_way_to_typing(question, typed)
+    answer = _TYPING
+    while answer is _TYPING:
+        if not await _typing_stopped(terminal, typed):
+            return None
+        if choices is not None:
+            # An unfinished line gets the next Enter, unless an arrow key picks a
+            # choice. Down goes to the second one either way.
+            choices.pointed_at = -choices.choice_count if _ends_unfinished(typed) else 0
+        question.application.erase_when_done = False
+        answer = await question.ask_async()
+
     keys = get_typeahead(terminal)  # Read together with the answer.
     if any(press.key == Keys.ControlC for press in keys):
         return None
