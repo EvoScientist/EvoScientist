@@ -455,6 +455,36 @@ class TestUnifiedFormatterLinks:
         assert UnifiedFormatter(fmt).format(text).endswith(" then\n1) next")
 
 
+class TestUnifiedFormatterHeadings:
+    @pytest.mark.parametrize(
+        ("fmt", "expected"),
+        [
+            pytest.param("html", "<b>Results</b>", id="html"),
+            pytest.param("slack_mrkdwn", "*Results*", id="slack"),
+            pytest.param("discord", "**Results**", id="discord"),
+            pytest.param("plain", "Results", id="plain"),
+        ],
+    )
+    def test_heading_with_bold_markers_keeps_one_bold_layer(self, fmt, expected):
+        assert UnifiedFormatter(fmt).format("## **Results**") == expected
+
+    @pytest.mark.parametrize(
+        ("fmt", "expected"),
+        [
+            pytest.param("html", "<b>Plain heading</b>", id="html"),
+            pytest.param("slack_mrkdwn", "*Plain heading*", id="slack"),
+            pytest.param("discord", "**Plain heading**", id="discord"),
+        ],
+    )
+    def test_heading_without_markers_is_unchanged(self, fmt, expected):
+        assert UnifiedFormatter(fmt).format("### Plain heading") == expected
+
+    def test_heading_bold_markers_are_stripped_with_trailing_spaces(self):
+        assert (
+            UnifiedFormatter("slack_mrkdwn").format("## **Results**  ") == "*Results*"
+        )
+
+
 # ═══════════════════════════════════════════════════════════════════
 # 5. Channel base class
 # ═══════════════════════════════════════════════════════════════════

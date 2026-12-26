@@ -134,6 +134,9 @@ def _html_inline_code(code: str) -> str:
 
 
 _HTML_INLINE_RULES: list[InlineRule] = [
+    # Headings already written with bold markers, e.g. "## **Results**":
+    # drop the markers instead of nesting a second bold tag around them.
+    (r"^#{1,6}\s+\*\*(.+?)\*\*\s*$", r"<b>\1</b>"),
     # Headings → bold
     (r"^#{1,6}\s+(.+)$", r"<b>\1</b>"),
     # Blockquote markers (already escaped to &gt;)
@@ -165,6 +168,9 @@ def _slack_inline_code(code: str) -> str:
 
 
 _SLACK_INLINE_RULES: list[InlineRule] = [
+    # "## **Results**" would otherwise become "***Results***" and leave
+    # literal asterisks behind once the bold rule rewrites the inner pair.
+    (r"^#{1,6}\s+\*\*(.+?)\*\*\s*$", r"*\1*"),
     (r"^#{1,6}\s+(.+)$", r"*\1*"),
     (MARKDOWN_LINK, r"<\2|\1>"),
     (r"\*\*(.+?)\*\*", r"*\1*"),
@@ -187,6 +193,8 @@ def _discord_inline_code(code: str) -> str:
 
 
 _DISCORD_INLINE_RULES: list[InlineRule] = [
+    # "## **Results**" would otherwise become "****Results****".
+    (r"^#{1,6}\s+\*\*(.+?)\*\*\s*$", r"**\1**"),
     (r"^#{1,6}\s+(.+)$", r"**\1**"),
 ]
 
