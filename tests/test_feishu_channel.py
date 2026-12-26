@@ -51,16 +51,14 @@ class TestFeishuChannel:
 
     def test_extract_post_text(self):
         content = {
-            "zh_cn": {
-                "title": "Test Title",
-                "content": [
-                    [
-                        {"tag": "text", "text": "Hello "},
-                        {"tag": "a", "text": "world", "href": "http://example.com"},
-                    ],
-                    [{"tag": "text", "text": "Second line"}],
+            "title": "Test Title",
+            "content": [
+                [
+                    {"tag": "text", "text": "Hello "},
+                    {"tag": "a", "text": "world", "href": "http://example.com"},
                 ],
-            }
+                [{"tag": "text", "text": "Second line"}],
+            ],
         }
         result = FeishuChannel._extract_post_text(content)
         assert "Test Title" in result
@@ -69,11 +67,9 @@ class TestFeishuChannel:
 
     def test_extract_post_text_skips_at_mentions(self):
         content = {
-            "zh_cn": {
-                "content": [
-                    [{"tag": "text", "text": "Hi "}, {"tag": "at", "user_id": "bot"}],
-                ],
-            }
+            "content": [
+                [{"tag": "text", "text": "Hi "}, {"tag": "at", "user_id": "bot"}],
+            ],
         }
         result = FeishuChannel._extract_post_text(content)
         assert result == "Hi"
@@ -300,10 +296,8 @@ class TestFeishuWebhookEvent:
     async def test_post_message(self):
         channel = self._make_channel()
         post_content = {
-            "zh_cn": {
-                "title": "Test",
-                "content": [[{"tag": "text", "text": "Post body"}]],
-            }
+            "title": "Test",
+            "content": [[{"tag": "text", "text": "Post body"}]],
         }
         event = {
             "sender": {
@@ -323,6 +317,108 @@ class TestFeishuWebhookEvent:
         raw = channel._enqueue_raw.call_args[0][0]
         assert "Test" in raw.text
         assert "Post body" in raw.text
+
+    async def test_post_message_downloads_embedded_images(self):
+        channel = self._make_channel()
+        channel._download_media = AsyncMock(
+            side_effect=["/tmp/feishu_pic1.jpg", "/tmp/feishu_pic2.jpg"]
+        )
+        post_content = {
+            "title": "Look",
+            "content": [
+                [
+                    {"tag": "text", "text": "See this"},
+                    {"tag": "img", "image_key": "img_1"},
+                    {"tag": "img", "image_key": "img_2"},
+                ]
+            ],
+        }
+        event = {
+            "sender": {
+                "sender_id": {"open_id": "ou_test"},
+                "sender_type": "user",
+            },
+            "message": {
+                "chat_id": "oc_chat",
+                "message_type": "post",
+                "message_id": "msg_post_img",
+                "chat_type": "p2p",
+                "content": json.dumps(post_content),
+                "create_time": "1700000000000",
+            },
+        }
+        await channel._on_message(event)
+        assert channel._download_media.await_count == 2
+        keys = [c.args[1] for c in channel._download_media.await_args_list]
+        assert keys == ["img_1", "img_2"]
+        raw = channel._enqueue_raw.call_args[0][0]
+        assert raw.text == "Look\nSee this"
+        assert raw.media_files == ["/tmp/feishu_pic1.jpg", "/tmp/feishu_pic2.jpg"]
+        assert raw.content_annotations == [
+            "[attachment: /tmp/feishu_pic1.jpg]",
+            "[attachment: /tmp/feishu_pic2.jpg]",
+        ]
+
+    async def test_post_message_keeps_text_when_token_refresh_fails(self):
+        channel = self._make_channel()
+        channel._access_token = None
+        channel._token_expires = 0
+        channel._http_client.post = AsyncMock(side_effect=RuntimeError("network down"))
+        post_content = {
+            "title": "Look",
+            "content": [
+                [
+                    {"tag": "text", "text": "See this"},
+                    {"tag": "img", "image_key": "img_1"},
+                ]
+            ],
+        }
+        event = {
+            "sender": {
+                "sender_id": {"open_id": "ou_test"},
+                "sender_type": "user",
+            },
+            "message": {
+                "chat_id": "oc_chat",
+                "message_type": "post",
+                "message_id": "msg_post_token",
+                "chat_type": "p2p",
+                "content": json.dumps(post_content),
+                "create_time": "1700000000000",
+            },
+        }
+        await channel._on_message(event)
+        raw = channel._enqueue_raw.call_args[0][0]
+        assert raw.text == "Look\nSee this"
+        assert raw.media_files == []
+        assert raw.content_annotations == ["[image in post - download failed]"]
+
+    async def test_post_message_with_only_image_keeps_message(self):
+        channel = self._make_channel()
+        channel._download_media = AsyncMock()
+        channel.config.include_attachments = False
+        post_content = {
+            "content": [[{"tag": "img", "image_key": "img_1"}]],
+        }
+        event = {
+            "sender": {
+                "sender_id": {"open_id": "ou_test"},
+                "sender_type": "user",
+            },
+            "message": {
+                "chat_id": "oc_chat",
+                "message_type": "post",
+                "message_id": "msg_post_img",
+                "chat_type": "p2p",
+                "content": json.dumps(post_content),
+                "create_time": "1700000000000",
+            },
+        }
+        await channel._on_message(event)
+        channel._download_media.assert_not_called()
+        raw = channel._enqueue_raw.call_args[0][0]
+        assert raw.text == ""
+        assert raw.content_annotations == ["[image in post]"]
 
     async def test_unsupported_msg_type_annotation(self):
         channel = self._make_channel()

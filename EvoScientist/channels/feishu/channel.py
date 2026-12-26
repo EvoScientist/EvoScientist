@@ -659,15 +659,15 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
         Returns the local file path on success, or None on failure.
         """
-        token = await self._ensure_token()
         resource_type = "image" if msg_type == "image" else "file"
         url = (
             f"{self.config.feishu_domain}"
             f"/open-apis/im/v1/messages/{message_id}"
             f"/resources/{file_key}?type={resource_type}"
         )
-        headers = {"Authorization": f"Bearer {token}"}
         try:
+            token = await self._ensure_token()
+            headers = {"Authorization": f"Bearer {token}"}
             resp = await self._http_client.get(url, headers=headers, timeout=30)
             if resp.status_code != 200:
                 logger.warning(f"Feishu media download failed: HTTP {resp.status_code}")
@@ -990,6 +990,16 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             text = content_data.get("text", "")
         elif msg_type == "post":
             text = self._extract_post_text(content_data)
+            for image_key in self._extract_post_images(content_data):
+                if self.config.include_attachments:
+                    local = await self._download_media(message_id, image_key, "image")
+                    if local:
+                        media_paths.append(local)
+                        annotations.append(f"[attachment: {local}]")
+                    else:
+                        annotations.append("[image in post - download failed]")
+                else:
+                    annotations.append("[image in post]")
         elif msg_type == "image" and self.config.include_attachments:
             image_key = content_data.get("image_key", "")
             if image_key:
@@ -1111,28 +1121,40 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
     @staticmethod
     def _extract_post_text(content: dict) -> str:
-        """Extract plain text from Feishu post (rich text) content."""
+        """Extract plain text from a received Feishu post message.
+
+        Received posts have ``title`` and ``content`` at the top level.
+        The locale key shape (``zh_cn`` and so on) is only used when
+        sending a post.
+        """
         parts: list[str] = []
-        # Post content has locale keys like "zh_cn", "en_us"
-        for locale_key in ("zh_cn", "en_us", "ja_jp"):
-            locale_content = content.get(locale_key)
-            if locale_content:
-                title = locale_content.get("title", "")
-                if title:
-                    parts.append(title)
-                for paragraph in locale_content.get("content", []):
-                    line_parts: list[str] = []
-                    for element in paragraph:
-                        tag = element.get("tag", "")
-                        if tag == "text":
-                            line_parts.append(element.get("text", ""))
-                        elif tag == "a":
-                            line_parts.append(element.get("text", ""))
-                        elif tag == "at":
-                            # Skip @mentions of the bot
-                            pass
-                    line = "".join(line_parts).strip()
-                    if line:
-                        parts.append(line)
-                break  # Use first available locale
+        title = content.get("title", "")
+        if title:
+            parts.append(title)
+        for paragraph in content.get("content", []):
+            line_parts: list[str] = []
+            for element in paragraph:
+                tag = element.get("tag", "")
+                if tag == "text":
+                    line_parts.append(element.get("text", ""))
+                elif tag == "a":
+                    line_parts.append(element.get("text", ""))
+                elif tag == "at":
+                    # Skip @mentions of the bot
+                    pass
+            line = "".join(line_parts).strip()
+            if line:
+                parts.append(line)
         return "\n".join(parts)
+
+    @staticmethod
+    def _extract_post_images(content: dict) -> list[str]:
+        """Return the image keys embedded in a received post message."""
+        image_keys: list[str] = []
+        for paragraph in content.get("content", []):
+            for element in paragraph:
+                if element.get("tag") == "img":
+                    image_key = element.get("image_key", "")
+                    if image_key:
+                        image_keys.append(image_key)
+        return image_keys
