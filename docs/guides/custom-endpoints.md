@@ -1,43 +1,75 @@
 # Custom OpenAI- & Anthropic-Compatible Endpoints
 
-Use `custom-openai` or `custom-anthropic` to connect EvoScientist to any compatible endpoint—vLLM, LM Studio, LiteLLM, or an internal company gateway—without disturbing your normal vendor provider settings. *(For Ollama, use the built-in `ollama` provider instead: `EvoSci config set provider ollama`. Also set `ollama_base_url` (e.g. `http://localhost:11434`) so the model pickers list your local models.)*
+Run EvoScientist on your own endpoint: vLLM, LM Studio, LiteLLM, or a company gateway. Pick the provider by the API your server speaks:
 
-*(One endpoint of each kind is supported at a time; multiple named endpoints are tracked in [#282](https://github.com/EvoScientist/EvoScientist/issues/282).)*
+| Provider | Base URL | Requests go to |
+|---|---|---|
+| `custom-openai` | **With** `/v1`, e.g. `http://localhost:8000/v1` (vLLM) or `http://localhost:1234/v1` (LM Studio) | `{base URL}/chat/completions` |
+| `custom-anthropic` | **Without** `/v1`, e.g. `https://example.com` | `{base URL}/v1/messages` |
+
+If your server speaks both, use `custom-openai`, or `custom-anthropic` if the model ID starts with `claude-`: it adds Claude's prompt caching. You can set one endpoint of each kind; multiple named endpoints are tracked in [#282](https://github.com/EvoScientist/EvoScientist/issues/282).
+
+*(For Ollama, use the built-in `ollama` provider instead: set `provider`, `model`, and `ollama_base_url`, e.g. `http://localhost:11434`.)*
 
 ## Quick Setup
+
+**OpenAI-compatible:**
 
 ```bash
 EvoSci config set provider custom-openai
 EvoSci config set custom_openai_base_url https://example.com/v1
-EvoSci config set custom_openai_api_key YOUR_API_KEY   # omit if your server needs no key
+EvoSci config set custom_openai_api_key YOUR_API_KEY
 EvoSci config set model YOUR_MODEL_ID
 ```
 
-For an Anthropic-compatible endpoint, use `custom-anthropic`, `custom_anthropic_base_url` (**without** `/v1`—the SDK appends it), and `custom_anthropic_api_key`. Trailing slashes are stripped automatically.
+**Anthropic-compatible:**
 
-If the base URL is missing, the error names the environment variable (`CUSTOM_OPENAI_BASE_URL` / `CUSTOM_ANTHROPIC_BASE_URL`) even when you configure everything with `EvoSci config set`—set `custom_openai_base_url` / `custom_anthropic_base_url` as shown above.
+```bash
+EvoSci config set provider custom-anthropic
+EvoSci config set custom_anthropic_base_url https://example.com
+EvoSci config set custom_anthropic_api_key YOUR_API_KEY
+EvoSci config set model YOUR_MODEL_ID
+```
 
-### All Settings & Environment Variables
+Most servers list their model IDs at `{base URL}/models` (`{base URL}/v1/models` for `custom-anthropic`). If your server needs no key, use `not-needed` as the key. `EvoSci onboard` and the Settings page of the WebUI and desktop app ask for the same values.
 
-| Config key | Environment variable | Required |
-|---|---|---|
-| `provider` | — | `custom-openai` or `custom-anthropic` |
-| `custom_openai_base_url` | `CUSTOM_OPENAI_BASE_URL` | Yes for `custom-openai` (e.g. `https://example.com/v1`) |
-| `custom_openai_api_key` | `CUSTOM_OPENAI_API_KEY` | Only if the endpoint enforces auth |
-| `custom_anthropic_base_url` | `CUSTOM_ANTHROPIC_BASE_URL` | Yes for `custom-anthropic` (e.g. `https://example.com`) |
-| `custom_anthropic_api_key` | `CUSTOM_ANTHROPIC_API_KEY` | Only if the endpoint enforces auth |
-| `model` | — | Yes |
+The background server keeps the settings it started with, so run `EvoSci server stop` next; your next session starts it again. If `EvoSci deploy` runs it, restart that command; if the desktop app does, use **Restart now** on the app's Settings page. Then send a test message: `EvoSci -p "Say hello"`.
 
-> **Precedence gotcha:** Exported environment variables always beat `config.yaml`. If an old `CUSTOM_OPENAI_BASE_URL` sits in your shell profile, it silently overrides `EvoSci config set`.
+An auxiliary model and fallbacks you set earlier stay as they are, so check `auxiliary_model`, `auxiliary_provider`, and `model_fallbacks` too.
 
-## How Model IDs Are Sent & Discovered
+> **Precedence gotcha:** Exported environment variables always beat `config.yaml`, so an old one in your shell profile silently overrides `EvoSci config set`. Examples: `CUSTOM_OPENAI_BASE_URL`, `CUSTOM_OPENAI_API_KEY`, `CUSTOM_ANTHROPIC_BASE_URL`, `CUSTOM_ANTHROPIC_API_KEY`, `EVOSCIENTIST_USE_RESPONSES_API`, `EVOSCIENTIST_REASONING_EFFORT`.
 
-- **Verbatim model IDs:** Whenever `provider` is explicitly `custom-openai` or `custom-anthropic`, EvoScientist sends your configured `model` string **verbatim**—even if that name also exists in another provider's short-name table (like `qwen3.5-27b`). *(If no provider is named at all, short names from other providers resolve to their registry IDs, e.g. `openai/gpt-6.1-terra`.)*
-- **Automatic model listing (`custom-openai`):** When `custom_openai_base_url` is set, `/model`, `/model-fallback add`, `EvoSci onboard`, and the WebUI picker (`GET /api/models`) query `GET {base_url}/models` (up to 500 IDs, bounded by a short timeout) and display what your server actually serves. If the probe fails or returns empty, pickers fall back to EvoScientist's built-in defaults.
-- **`custom-anthropic`:** Pickers show the built-in defaults; enter custom model IDs via **"Type a model name…"** in `EvoSci onboard` or `EvoSci config set model <id>`.
+## What Your Server Needs
 
-## Keyless Local Servers (vLLM, LM Studio, etc.)
+- **Streaming and tool calls:** EvoScientist needs both. On vLLM, start the server with `--enable-auto-tool-choice` and a `--tool-call-parser` ([vLLM docs](https://docs.vllm.ai/en/latest/features/tool_calling/#automatic-function-calling)).
+- **Room for a long prompt:** EvoScientist's instructions and tools alone take about 20,000 tokens, so load the model with a context window well above that.
 
-If your endpoint doesn't require authentication, leave the API key unset. EvoScientist passes a placeholder (`not-needed`) with a one-time warning and explicitly **never** falls back to `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, so your real vendor keys never leak to a third-party server.
+## Model IDs
 
-*(Note: `EvoSci onboard` does not validate keys for custom endpoints—a bad key surfaces on the first model request.)*
+- **Sent as written:** EvoScientist sends your `model` exactly as you set it, even if another provider has a model with the same name.
+- **Listed for `custom-openai`:** EvoScientist's model pickers, also in the WebUI and in [editors](acp.md), offer the IDs your server lists. If they can't read the list, they offer built-in names that your server may not have.
+- **Not listed for `custom-anthropic`:** The pickers offer built-in Claude names instead. Set any other ID with `EvoSci config set model YOUR_MODEL_ID` (for this provider, `/model` in the terminal takes only names EvoScientist knows), with **Type a model name...** in `EvoSci onboard`, or on the Settings page, which lists your server's IDs after **Test key**.
+- **Switching in a session:** Name the provider, e.g. `/model YOUR_MODEL_ID custom-openai`. Without it, `/model` may move you to another provider that has a model with that name. In the terminal, add `--save` to make it the default.
+
+## API Keys
+
+Both providers send the key as `Authorization: Bearer`. Without one, EvoScientist sends the placeholder `not-needed` and prints a warning. It **never** falls back to `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, so your vendor keys don't reach another server.
+
+`EvoSci onboard` doesn't tell you when a key is wrong. **Test key** on the Settings page does: it reads your server's model list and shows `Invalid API key` if the server answers `401` or `403`. A server that lists its models to anyone passes with any key.
+
+## Troubleshooting
+
+After changing a setting, restart the background server as in [Quick Setup](#quick-setup).
+
+| Symptom | Fix |
+|---|---|
+| `Error code: 401`, sometimes with `API key not configured` | The server refused your key. Set the right `custom_openai_api_key` or `custom_anthropic_api_key`. |
+| `Error code: 404` | Check the base URL against the table at the top, then the model ID. |
+| `Error code: 404` with a newer OpenAI model, e.g. `gpt-6-sol` | `custom-openai` calls these at `{base URL}/responses`. If your gateway has only `/chat/completions`, run `EvoSci config set use_responses_api false`. |
+| `Error code: 400` that names `reasoning_effort` | Your server doesn't take that setting or its value. Run `EvoSci config set reasoning_effort ""`, or clear it in `config.yaml`. |
+| `Model input still does not fit after recovery`, or an error about the context length | The model's context window is too small. Load the model with a larger one: the context length setting in LM Studio, `--max-model-len` on vLLM. If a long conversation caused it, you can also start a new one (`/new` in the terminal). |
+| `CUSTOM_OPENAI_BASE_URL` or `CUSTOM_ANTHROPIC_BASE_URL environment variable is required` | No base URL is set. Set it with `EvoSci config set` as in Quick Setup; you don't have to export the variable. |
+| `Connection error`, then retries | EvoScientist can't reach the base URL. Check the address and that the server is running. For a company certificate, see [Networks That Inspect TLS](install.md#networks-that-inspect-tls). |
+| Replies stop at 4,096 tokens on `custom-anthropic` | EvoScientist sets that limit for most IDs that don't start with `claude-`. If your server speaks both APIs, use `custom-openai`, which sets none. |
+
+`use_responses_api` and `reasoning_effort` are shared with your other providers.
