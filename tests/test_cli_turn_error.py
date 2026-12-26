@@ -7,7 +7,6 @@ from rich.console import Console
 
 from EvoScientist.cli import interactive
 from EvoScientist.llm.errors import ProviderStreamError
-from EvoScientist.middleware.error_normalization import MissingApiKeyError
 
 
 @pytest.fixture
@@ -17,17 +16,23 @@ def recorded(monkeypatch) -> Console:
     return console
 
 
-def test_missing_key_prints_the_onboarding_hint_and_returns(recorded):
-    # What reaches the loop: the guard's error, normalized at the model boundary.
-    missing = MissingApiKeyError(
+@pytest.mark.parametrize(
+    "message",
+    [
         "No Anthropic API key is set. Save it with "
         "`EvoSci config set anthropic_api_key <key>`, set the "
-        "ANTHROPIC_API_KEY environment variable, or run `EvoSci onboard`."
-    )
+        "ANTHROPIC_API_KEY environment variable, or run `EvoSci onboard`.",
+        "Error code: 401 - {'type': 'error', 'error': "
+        "{'type': 'authentication_error', 'message': 'invalid x-api-key'}}",
+    ],
+    ids=["missing", "refused"],
+)
+def test_a_key_error_prints_its_message_and_the_onboarding_hint(recorded, message):
+    # What reaches the loop: the error, normalized at the model boundary.
     exc = ProviderStreamError(
         provider="anthropic",
-        class_qualname="EvoScientist.middleware.error_normalization.MissingApiKeyError",
-        message=str(missing),
+        class_qualname="anthropic.AuthenticationError",
+        message=message,
     )
 
     # Returns instead of raising or ending the session, so the next prompt
@@ -35,7 +40,7 @@ def test_missing_key_prints_the_onboarding_hint_and_returns(recorded):
     assert interactive._print_turn_error(exc) is None
 
     out = recorded.export_text()
-    assert "Error: API key not configured." in out
+    assert f"Error: {message}" in out
     assert "Run EvoSci onboard to set up your API key." in out
 
 
@@ -44,4 +49,4 @@ def test_other_errors_print_their_message(recorded):
 
     out = recorded.export_text()
     assert "Error: Connection error. [x]" in out
-    assert "API key not configured" not in out
+    assert "onboard" not in out

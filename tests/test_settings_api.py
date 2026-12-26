@@ -286,11 +286,25 @@ class TestSetupNeeded:
         )
         assert server.get("/api/settings").json()["setup_needed"] is False
 
-    def test_custom_endpoint_needs_a_base_url(self, server, config_file):
+    @pytest.mark.parametrize("base_url", ["''", "' '"])
+    def test_custom_endpoint_needs_a_base_url(self, server, config_file, base_url):
         config_file.write_text(
-            "provider: custom-openai\ncustom_openai_api_key: k\n", encoding="utf-8"
+            "provider: custom-openai\ncustom_openai_api_key: k\n"
+            f"custom_openai_base_url: {base_url}\n",
+            encoding="utf-8",
         )
         assert server.get("/api/settings").json()["setup_needed"] is True
+
+    @pytest.mark.parametrize("provider", ["custom-openai", "custom-anthropic"])
+    def test_custom_endpoint_may_have_no_key(self, server, config_file, provider):
+        field = f"{provider.replace('-', '_')}_base_url"
+        config_file.write_text(
+            f"provider: {provider}\n{field}: https://llm.test\n", encoding="utf-8"
+        )
+        body = server.get("/api/settings").json()
+        assert body["setup_needed"] is False
+        # The WebUI's setup asks for a key only where this is true.
+        assert body["providers"][provider]["needs_key"] is False
 
     def test_minimax_has_a_default_address(self, server, config_file):
         config_file.write_text(
@@ -1085,17 +1099,50 @@ class TestRestartRules:
 
 
 class TestTestKeyStoredValues:
+    @pytest.mark.parametrize("typed", [{}, {"base_url": "https://llm.test"}])
     @pytest.mark.parametrize("provider", ["custom-openai", "custom-anthropic"])
-    def test_custom_endpoint_without_a_key_is_empty(
-        self, server, secret, config_file, provider
+    def test_custom_endpoint_without_a_key_is_checked_as_it_runs(
+        self, server, secret, config_file, provider, typed
     ):
-        field = KEY_SPECS[provider].base_url_field
-        config_file.write_text(f"{field}: https://llm.test/v1\n", encoding="utf-8")
-        body = server.post(
-            "/api/settings/test-key", json={"provider": provider}, headers=secret
-        ).json()
-        assert body["status"] == "empty"
-        assert body["ok"] is None
+        spec = KEY_SPECS[provider]
+        if not typed:
+            config_file.write_text(
+                f"{spec.base_url_field}: https://llm.test\n", encoding="utf-8"
+            )
+        with patch.object(
+            provider_keys, spec.check, return_value=KeyCheck("valid", "ok", ("m1",))
+        ) as check:
+            body = server.post(
+                "/api/settings/test-key",
+                json={"provider": provider, **typed},
+                headers=secret,
+            ).json()
+        check.assert_called_once_with("not-needed", base_url="https://llm.test")
+        assert body["models"] == ["m1"]
+
+    @pytest.mark.parametrize(
+        ("key", "answer"),
+        [
+            ({}, (None, "empty", "The endpoint asks for an API key")),
+            ({"key": "sk-wrong"}, (False, "invalid", "Invalid API key")),
+        ],
+    )
+    def test_custom_endpoint_that_wants_a_key(self, server, secret, key, answer):
+        with patch.object(
+            provider_keys,
+            "check_custom_openai",
+            return_value=KeyCheck("invalid", "Invalid API key"),
+        ):
+            body = server.post(
+                "/api/settings/test-key",
+                json={
+                    "provider": "custom-openai",
+                    "base_url": "https://llm.test",
+                    **key,
+                },
+                headers=secret,
+            ).json()
+        assert (body["ok"], body["status"], body["message"]) == answer
 
     def test_base_url_that_does_not_parse(self, server, secret):
         response = server.post(

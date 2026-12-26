@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
+from prompt_toolkit.formatted_text import fragment_list_to_text
 
 from EvoScientist.config import EvoScientistConfig
 from EvoScientist.config.onboard.wizard import _skills_workspace
@@ -2002,7 +2003,17 @@ class TestRunOnboard:
         assert final_config.provider == "anthropic"
         assert final_config.model == "claude-sonnet-4-6"
 
-    def test_auxiliary_same_provider_reuses_main_credentials(self):
+    @pytest.mark.parametrize(
+        ("provider", "connection"),
+        [
+            ("openai", {"openai_api_key": "sk-main-openai"}),
+            # The user's own endpoint may have no key.
+            ("custom-openai", {"custom_openai_base_url": "https://llm.test/v1"}),
+        ],
+    )
+    def test_auxiliary_same_provider_reuses_main_credentials(
+        self, provider, connection
+    ):
         """Same-provider co-pilot should not imply separate credentials exist."""
         from EvoScientist.config.onboard.wizard import run_onboard
 
@@ -2013,15 +2024,17 @@ class TestRunOnboard:
             patch("EvoScientist.config.onboard.wizard.save_config") as mock_save,
             patch("EvoScientist.config.onboard.wizard.console"),
             patch("EvoScientist.config.onboard.steps.console"),
+            patch(
+                "EvoScientist.config.onboard.steps.list_custom_openai_models",
+                return_value=[],
+            ),
         ):
             mock_load.return_value = EvoScientistConfig(
-                provider="openai",
-                model="gpt-6-luna",
-                openai_api_key="sk-main-openai",
+                provider=provider, model="gpt-6-luna", **connection
             )
             mock_q.select.return_value.ask.side_effect = [
                 "assemble",  # Auxiliary: Assemble
-                "openai",  # Same provider as the main model
+                provider,  # Same provider as the main model
                 "gpt-6-luna",  # Auxiliary model
             ]
             mock_q.confirm.return_value.ask.side_effect = [True]  # Save config
@@ -2032,9 +2045,11 @@ class TestRunOnboard:
 
         assert result is True
         final_config = mock_save.call_args_list[-1].args[0]
-        assert final_config.auxiliary_provider == "openai"
+        assert final_config.auxiliary_provider == provider
         assert final_config.auxiliary_model == "gpt-6-luna"
-        assert final_config.openai_api_key == "sk-main-openai"
+        for name, value in connection.items():
+            assert getattr(final_config, name) == value
+        mock_q.text.assert_not_called()
         mock_q.password.assert_not_called()
         assert mock_q.select.return_value.ask.call_count == 3
 
@@ -2169,7 +2184,17 @@ class TestRunOnboard:
         assert final_config.openai_auth_mode == "api_key"
         assert final_config.anthropic_auth_mode == "oauth"
 
-    def test_auxiliary_custom_provider_collects_base_url(self):
+    @pytest.mark.parametrize(
+        ("provider", "model", "example"),
+        [
+            ("custom-openai", "gpt-6-luna", "https://api.example.com/v1"),
+            # The Anthropic SDK adds /v1 itself, so an address with it fails.
+            ("custom-anthropic", "claude-haiku-5-5", "https://api.example.com"),
+        ],
+    )
+    def test_auxiliary_custom_provider_collects_base_url(
+        self, provider, model, example
+    ):
         """Regression for the custom-provider fix: a custom auxiliary provider
         collects its base URL (provider -> base URL -> key -> model order)."""
         from EvoScientist.config.onboard.wizard import run_onboard
@@ -2191,8 +2216,8 @@ class TestRunOnboard:
             mock_load.return_value = EvoScientistConfig()
             mock_q.select.return_value.ask.side_effect = [
                 "assemble",  # Auxiliary: Assemble
-                "custom-openai",  # Auxiliary provider
-                "gpt-6-luna",  # Auxiliary model (from the custom-openai registry)
+                provider,  # Auxiliary provider
+                model,  # Auxiliary model (from the provider's registry)
             ]
             mock_q.text.return_value.ask.side_effect = [
                 "https://my-endpoint/v1",  # Auxiliary base URL (custom provider)
@@ -2208,11 +2233,14 @@ class TestRunOnboard:
 
         assert result is True
         final_config = mock_save.call_args_list[-1].args[0]
-        assert final_config.auxiliary_provider == "custom-openai"
-        assert final_config.auxiliary_model == "gpt-6-luna"
+        assert final_config.auxiliary_provider == provider
+        assert final_config.auxiliary_model == model
         # Base URL must be collected for the custom auxiliary provider.
-        assert final_config.custom_openai_base_url == "https://my-endpoint/v1"
-        assert final_config.custom_openai_api_key == "sk-aux-custom"
+        prefix = provider.replace("-", "_")
+        assert getattr(final_config, f"{prefix}_base_url") == "https://my-endpoint/v1"
+        assert getattr(final_config, f"{prefix}_api_key") == "sk-aux-custom"
+        shown = fragment_list_to_text(mock_q.text.call_args.kwargs["placeholder"])
+        assert shown.split()[-1] == example
 
     def test_returns_false_on_cancel(self):
         """Test that run_onboard returns False when cancelled."""
@@ -2415,6 +2443,41 @@ class TestRunOnboard:
                 only_sections={"tavily"},
             )
             mock_validate.assert_not_called()
+
+    def test_unattended_run_insists_on_a_key_only_where_one_is_needed(
+        self, monkeypatch, capsys
+    ):
+        from EvoScientist.config.onboard.prompter import NonInteractivePrompter
+        from EvoScientist.config.onboard.wizard import run_onboard
+
+        monkeypatch.setenv("CUSTOM_OPENAI_BASE_URL", "https://llm.test/v1")
+        mock_q = MagicMock()
+
+        def onboard(provider: str, **flags) -> EvoScientistConfig:
+            answers = {"provider": provider, "model": "my-model", **flags}
+            prompter = NonInteractivePrompter(answers, strict=True)
+            run_onboard(skip_validation=True, prompter=prompter)
+            return mock_save.call_args.args[0]
+
+        with (
+            _patch_all_questionary(mock_q),
+            patch(
+                "EvoScientist.config.onboard.wizard.load_config",
+                side_effect=EvoScientistConfig,
+            ),
+            patch("EvoScientist.config.onboard.wizard.save_config") as mock_save,
+            patch("EvoScientist.config.onboard.wizard.console"),
+        ):
+            assert onboard("custom-openai").provider == "custom-openai"
+            assert "API Key: not set" in capsys.readouterr().out
+            saved = onboard("custom-openai", api_key="sk-given")
+            assert saved.custom_openai_api_key == "sk-given"
+            monkeypatch.setenv("CUSTOM_OPENAI_API_KEY", "sk-env")
+            onboard("custom-openai")
+            assert "not set" not in capsys.readouterr().out
+            with pytest.raises(RuntimeError, match="Pass --api-key"):
+                onboard("openrouter")
+        mock_q.password.assert_not_called()
 
 
 class TestOnboardCliErrorPresentation:

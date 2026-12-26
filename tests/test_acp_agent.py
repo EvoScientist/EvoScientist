@@ -896,6 +896,7 @@ async def test_model_option_lists_only_providers_that_can_run(
     for name in ("OPENAI_API_KEY", "OPENROUTER_API_KEY", "GOOGLE_API_KEY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-env")
+    config = replace(config, custom_anthropic_base_url="https://llm.test")
     monkeypatch.setattr(
         "EvoScientist.langgraph_dev.manager.serve_project",
         lambda _config, _folder: ServerResult(served=True),
@@ -910,7 +911,12 @@ async def test_model_option_lists_only_providers_that_can_run(
     response = await agent.new_session(cwd=str(tmp_path))
 
     model = next(o for o in response.config_options if o.id == "model")
-    assert {group.group for group in model.options} == {"anthropic", "deepseek"}
+    # The user's own endpoint needs an address, not a key.
+    assert {group.group for group in model.options} == {
+        "anthropic",
+        "custom-anthropic",
+        "deepseek",
+    }
     assert model.current_value == "anthropic:claude-sonnet-4-5"
 
 

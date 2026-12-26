@@ -61,6 +61,7 @@ from ._constants import (
     LOGO_LINES,
     WELCOME_SLOGANS,
     build_metadata,
+    is_key_error,
 )
 from .async_notifier import (
     AsyncTasksState,
@@ -3228,20 +3229,13 @@ def run_textual_interactive(
                         # channel too) in its own wording; the server's error
                         # event already showed it.
                         response = error_msg
-                    elif (
-                        "authentication" in error_msg.lower()
-                        or "api_key" in error_msg.lower()
-                    ):
-                        self._append_system(
-                            "Error: API key not configured.",
-                            style="red",
-                        )
-                        self._append_system(
-                            "Run EvoSci onboard to set up your API key.",
-                            style="dim",
-                        )
                     else:
                         self._append_system(f"Error: {exc}", style="red")
+                        if is_key_error(exc):
+                            self._append_system(
+                                "Run EvoSci onboard to set up your API key.",
+                                style="dim",
+                            )
                     # A failed stream resumes nothing: its pause is closed.
                     _answers.clear()
                     _hitl_resuming = False
