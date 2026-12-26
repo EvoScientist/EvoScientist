@@ -394,7 +394,8 @@ async def test_server_keeps_ended_cron_the_user_edits_while_its_run_starts(
 
     await ensure_workspace_assistants(workspace)
     cron = await _put_cron(workspace, "scheduler", "scheduled_task")
-    cron.update(schedule="0 9 1 1 * 0 2020", next_run_date=datetime.now(UTC))
+    due = datetime.now(UTC)
+    cron.update(schedule="0 9 1 1 * 0 2020", next_run_date=due)
 
     async def edit(conn, *, cron_id, **_run):
         await Crons.update(conn, cron_id=cron_id, schedule="0 14 * * *")
@@ -402,6 +403,7 @@ async def test_server_keeps_ended_cron_the_user_edits_while_its_run_starts(
     await _run_scheduler_round(monkeypatch, create_valid_run=edit)
 
     assert cron["enabled"] is True
+    assert cron["next_run_date"] > due
 
 
 @pytest.fixture
