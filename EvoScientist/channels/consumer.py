@@ -297,8 +297,9 @@ class InboundConsumer:
     max_concurrent:
         Maximum number of parallel inferences.
     max_pending:
-        Limit on waiting chats and on each chat's backlog. Prompt replies
-        and stops bypass these limits.
+        Limit on waiting chats and on each chat's backlog. Replies to
+        pending prompts and stops for queued answers bypass these limits.
+        Without a waiter, a stop follows the normal message limit.
     drain_timeout:
         Seconds to wait for in-flight workers to finish during ``stop()``.
     """
