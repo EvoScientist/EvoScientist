@@ -852,20 +852,12 @@ def cmd_interactive(
 
             elif msg_type == "ai":
                 thinking_text = ""
-                text_content = ""
+                text_content = msg.text.strip()
 
                 if isinstance(content, list):
                     for block in content:
-                        if not isinstance(block, dict):
-                            continue
-                        if block.get("type") == "thinking":
+                        if isinstance(block, dict) and block.get("type") == "thinking":
                             thinking_text += block.get("thinking", "")
-                        elif block.get("type") == "text":
-                            text_content += block.get("text", "")
-                else:
-                    text_content = content or ""
-
-                text_content = text_content.strip()
 
                 # Thinking panel (only when show_thinking is enabled)
                 if thinking_text.strip() and show_thinking:

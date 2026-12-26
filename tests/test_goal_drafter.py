@@ -60,7 +60,7 @@ class TestDrafterContext:
     def test_the_latest_plain_messages_are_kept_as_background(self):
         messages = [
             HumanMessage("first question"),
-            AIMessage("first answer"),
+            AIMessage([{"type": "thinking", "thinking": "Hm."}, "first answer"]),
             HumanMessage("second question"),
         ]
         context = drafter_context(messages)
@@ -238,7 +238,11 @@ class TestDraftPrompt:
 
 class TestDraft:
     async def test_a_new_goal_keeps_the_users_objective(self):
-        drafter, model = _drafter("Here you go:\n- the file exists\n- it has a title")
+        # As Gemini streams it: its thinking in a block, its text a bare string.
+        text = "Here you go:\n- the file exists\n- it has a title"
+        drafter, model = _drafter(
+            AIMessage([{"type": "thinking", "thinking": "Hm."}, text])
+        )
         outcome = await drafter.draft(
             {"kind": "create", "objective": "write the report"}
         )
