@@ -956,8 +956,8 @@ def _ensure_node_for_stdio(config: dict[str, Any]) -> None:
     race the server's health deadline with its progress hidden in the server
     log, so ``ensure_server`` runs this before spawning instead. The
     server, which outlives sessions, only puts on its PATH a private Node that
-    a session or ``EvoSci setup`` installed since it started, at its first MCP
-    load: the tool cache keeps that load while ``mcp.yaml`` is unchanged.
+    a session or ``EvoSci setup`` installed since it started, at its next MCP
+    load or retry.
     """
     missing = [
         name
@@ -1154,13 +1154,14 @@ def _filter_tools(tools: list, allowed_names: list[str] | None) -> list:
 
 def _route_tools(
     config: dict[str, Any],
-    server_tools: dict[str, list],
+    server_tools: dict[str, list | Exception],
 ) -> dict[str, list]:
     """Group filtered tools by target agent.
 
     Args:
         config: Full MCP config dict (server name -> server settings).
-        server_tools: server name -> list of LangChain tools from that server.
+        server_tools: server name -> list of LangChain tools from that server,
+            or the error it failed with.
 
     Returns:
         Dict mapping agent name -> list of tools. Key ``"main"`` targets the
@@ -1168,8 +1169,12 @@ def _route_tools(
     """
     by_agent: dict[str, list] = {}
 
-    for server_name, tools in server_tools.items():
-        server_cfg = config.get(server_name, {})
+    for server_name, server_cfg in config.items():
+        tools = server_tools.get(server_name)
+        if tools is None:
+            continue
+        if isinstance(tools, Exception):
+            tools = []
 
         # Apply tool name filter
         allowed = server_cfg.get("tools")  # None means all
@@ -1210,15 +1215,20 @@ def _get_tools_timeout(transport: str) -> float | None:
     return None
 
 
+class DiscoveryTimeout(TimeoutError):
+    """An MCP server did not return its tools in the time it had."""
+
+
 async def _load_tools(
     config: dict[str, Any],
     *,
     on_progress: ProgressCallback | None = None,
     timeout: float | None = None,
-) -> dict[str, list]:
+) -> dict[str, list | Exception]:
     """Connect to MCP servers and retrieve tools.
 
-    Returns a dict of server name -> list of LangChain tools.
+    Returns a dict of server name -> list of LangChain tools, or the error the
+    server failed with.
 
     Args:
         timeout: Seconds each server gets to return its tools before it is
@@ -1254,27 +1264,25 @@ async def _load_tools(
             # the actual MCP load.
             logger.debug("MCP progress callback raised", exc_info=True)
 
-    def _fail(name: str, detail: str) -> tuple[str, list]:
+    def _fail(name: str, error: Exception) -> tuple[str, Exception]:
         # When the caller wired up ``on_progress`` they own the
         # user-facing display; downgrade the logger so we don't
         # double-print.
         if on_progress is None:
-            logger.warning("MCP server %r: failed to load tools: %s", name, detail)
+            logger.warning("MCP server %r: failed to load tools: %s", name, error)
         else:
-            logger.debug("MCP server %r: failed to load tools: %s", name, detail)
-        _report("error", name, detail)
-        return name, []
+            logger.debug("MCP server %r: failed to load tools: %s", name, error)
+        _report("error", name, str(error))
+        return name, error
 
-    hint = "Run 'EvoSci setup' to install Node.js"
-    if paths.SERVER_PROCESS:
-        # The server keeps this load until it restarts.
-        hint += ", then 'EvoSci server stop' (the next session starts it again)"
-    skipped: dict[str, list] = {}
+    skipped: dict[str, Exception] = {}
     for name in unresolved:
         _report("start", name)
         command = config[name]["command"]
-        _fail(name, f"{command} was not found on PATH. {hint}")
-        skipped[name] = []
+        skipped[name] = FileNotFoundError(
+            f"{command} was not found on PATH. Run 'EvoSci setup' to install Node.js"
+        )
+        _fail(name, skipped[name])
     if not connections:
         return skipped
 
@@ -1284,7 +1292,7 @@ async def _load_tools(
     # better than the old serial loop.
     sem = asyncio.Semaphore(_MAX_CONCURRENT_CONNECTIONS)
 
-    async def _fetch(name: str) -> tuple[str, list]:
+    async def _fetch(name: str) -> tuple[str, list | Exception]:
         async with sem:
             _report("start", name)
             server_timeout = (
@@ -1309,10 +1317,8 @@ async def _load_tools(
                 # TimeoutError raised inside the discovery (a handshake,
                 # ``socket.timeout``) keeps its real error.
                 if isinstance(exc, TimeoutError) and deadline.expired():
-                    detail = f"timed out after {server_timeout}s"
-                else:
-                    detail = str(exc)
-                return _fail(name, detail)
+                    exc = DiscoveryTimeout(f"timed out after {server_timeout}s")
+                return _fail(name, exc)
 
     # ``return_exceptions=False`` is fine because ``_fetch`` already
     # swallows errors per server.
@@ -1345,6 +1351,44 @@ async def aload_mcp_tools(
         logger.warning("MCP tool loading failed: %s", exc)
         return {}
     return _route_tools(config, server_tools)
+
+
+def load_server_tools(
+    config: dict[str, Any],
+    *,
+    on_progress: ProgressCallback | None = None,
+    runtime: AsyncRuntime | None = None,
+) -> dict[str, list | Exception]:
+    """Sync version of :func:`_load_tools`, on *runtime* or one of its own.
+
+    A load that fails as a whole returns nothing.
+    """
+    if not config:
+        return {}
+
+    if runtime is None:
+        with AsyncRuntime(thread_name="evosci-mcp-runtime") as owned_runtime:
+            return load_server_tools(
+                config,
+                on_progress=on_progress,
+                runtime=owned_runtime,
+            )
+
+    try:
+        return runtime.run_sync(lambda: _load_tools(config, on_progress=on_progress))
+    except AsyncRuntimeError as exc:
+        # A bridge lifecycle/call-site error is not an MCP availability
+        # failure.  In particular, hiding a running-loop violation here makes
+        # callers cache an empty tool set for the rest of the process.
+        if "cannot block a running event loop" in str(exc):
+            raise AsyncRuntimeError(
+                "load_mcp_tools() cannot run inside an async context; use "
+                "`await aload_mcp_tools(config, on_progress=...)` instead"
+            ) from exc
+        raise
+    except Exception as exc:
+        logger.warning("MCP tool loading failed: %s", exc)
+        return {}
 
 
 def load_mcp_tools(
@@ -1380,33 +1424,6 @@ def load_mcp_tools(
     """
     if config is None:
         config = load_mcp_config()
-    if not config:
-        return {}
-
-    if runtime is None:
-        with AsyncRuntime(thread_name="evosci-mcp-runtime") as owned_runtime:
-            return load_mcp_tools(
-                config,
-                on_progress=on_progress,
-                runtime=owned_runtime,
-            )
-
-    try:
-        server_tools = runtime.run_sync(
-            lambda: _load_tools(config, on_progress=on_progress)
-        )
-    except AsyncRuntimeError as exc:
-        # A bridge lifecycle/call-site error is not an MCP availability
-        # failure.  In particular, hiding a running-loop violation here makes
-        # callers cache an empty tool set for the rest of the process.
-        if "cannot block a running event loop" in str(exc):
-            raise AsyncRuntimeError(
-                "load_mcp_tools() cannot run inside an async context; use "
-                "`await aload_mcp_tools(config, on_progress=...)` instead"
-            ) from exc
-        raise
-    except Exception as exc:
-        logger.warning("MCP tool loading failed: %s", exc)
-        return {}
-
-    return _route_tools(config, server_tools)
+    return _route_tools(
+        config, load_server_tools(config, on_progress=on_progress, runtime=runtime)
+    )

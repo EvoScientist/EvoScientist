@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
+from concurrent.futures import FIRST_COMPLETED, wait
+from types import SimpleNamespace
+
 import pytest
 
+from EvoScientist import paths
 from EvoScientist.langgraph_dev import factories
 from EvoScientist.langgraph_dev.assistants import served_graph_ids
 from EvoScientist.langgraph_dev.factories import GraphCache
+from EvoScientist.mcp.tool_cache import ToolCache
 from EvoScientist.paths import SessionDirs, Workspace
 
 
@@ -76,7 +83,6 @@ def test_graph_cache_drops_least_recently_used_run_folder_graphs(
 def test_graph_cache_builds_one_graph_at_a_time(monkeypatch, tmp_path):
     """Builds share process-wide state, so concurrent accesses never overlap
     them, and the same graph is not built twice."""
-    import threading
     import time
     from concurrent.futures import ThreadPoolExecutor
 
@@ -321,8 +327,9 @@ def test_graph_cache_restore_during_a_build_is_not_cached(
     assert builds == [("EvoScientist", dirs)]
 
 
+@pytest.mark.parametrize("cause", ["edit", "MCP server recovered"])
 def test_graph_cache_invalidation_during_a_build_is_not_cached(
-    builds, monkeypatch, tmp_path
+    builds, monkeypatch, tmp_path, cause
 ):
     """A concurrent access can observe an ``mcp.yaml`` edit first and
     invalidate the cache itself: the overlapping build's closing file check
@@ -333,7 +340,10 @@ def test_graph_cache_invalidation_during_a_build_is_not_cached(
     graphs.get("EvoScientist", dirs)
 
     def build_during_invalidation(graph_id, build_dirs):
-        _write_mcp_yaml("servers: {fs: {}}\n", 2)
+        if cause == "edit":
+            _write_mcp_yaml("servers: {fs: {}}\n", 2)
+        else:
+            monkeypatch.setattr(ToolCache, "version", object())
         graphs._drop_graphs_if_mcp_yaml_changed()
         builds.append((graph_id, build_dirs))
         return object()
@@ -344,3 +354,438 @@ def test_graph_cache_invalidation_during_a_build_is_not_cached(
     builds.clear()
     assert graphs.get("EvoScientist", other) is not stale
     assert builds == [("EvoScientist", other)]
+
+
+# ---------------------------------------------------------------------------
+# MCP servers that failed to load are retried
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def mcp(monkeypatch):
+    """A graph cache and the MCP servers behind it. A main graph is the tools it
+    was built with; other graphs load none.
+
+    ``answers`` maps a server's address to its tools, or to an async function that
+    returns them or the error it fails with; ``tried`` lists the attempts,
+    ``built`` the builds, ``now`` is the clock. ``hang`` is an answer that comes
+    once ``release`` is set; ``ended`` tells that such a server has stopped.
+    """
+    import EvoScientist.EvoScientist as agent
+    from EvoScientist.mcp import client, tool_cache
+    from EvoScientist.runtime import AsyncRuntime
+
+    mcp = SimpleNamespace(
+        graphs=GraphCache(), answers={}, tried=[], built=[], retries=[], now=0.0
+    )
+    mcp.hanging, mcp.release, mcp.ended = (threading.Event() for _ in range(3))
+    spawn = AsyncRuntime.spawn
+
+    async def list_tools(name, connection):
+        address = connection.get("url", name).rpartition("/")[2]
+        mcp.tried.append(address)
+        answer = mcp.answers[address]
+        if callable(answer):
+            answer = await answer()
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    async def hang():
+        mcp.hanging.set()
+        try:
+            while not mcp.release.is_set():
+                await asyncio.sleep(0.01)
+        finally:
+            await asyncio.sleep(0.1)  # a process takes a while to stop
+            mcp.ended.set()
+        return ["late_tool"]
+
+    def build(graph_id, _dirs):
+        mcp.built.append(graph_id)
+        main = graph_id == "EvoScientist"
+        return agent._load_mcp_tools_cached() if main else object()
+
+    def record(runtime, factory, *, name):
+        mcp.retries.append(spawn(runtime, factory, name=name))
+        return mcp.retries[-1]
+
+    def finish_retries():
+        for retry in mcp.retries:
+            assert retry.wait_settled(10)  # a URL server is cut off after 20 s
+
+    mcp.hang, mcp.finish_retries = hang, finish_retries
+    monkeypatch.setattr(client, "_list_server_tools", list_tools)
+    monkeypatch.setattr(tool_cache, "monotonic", lambda: mcp.now)
+    monkeypatch.setattr(agent, "_mcp_tools", None)
+    monkeypatch.setattr(factories, "_build", build)
+    monkeypatch.setattr(AsyncRuntime, "spawn", record)
+    yield mcp
+    agent.close_mcp_tools()
+    finish_retries()
+
+
+async def refused():
+    return ConnectionError("refused")
+
+
+def _write_servers(transport: str, *servers: str, tick: int = 1):
+    """A server's address is its name, unless given as ``name=address``."""
+    entry = "{}: {{transport: {}, url: 'http://x.test/{}', command: '{}'}}\n"
+    text = ""
+    for server in servers:
+        name, _, address = server.partition("=")
+        address = address or name
+        text += entry.format(name, transport, address, address)
+    _write_mcp_yaml(text, tick)
+
+
+def _mcp_warnings(caplog):
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelname == "WARNING" and r.name.startswith("EvoScientist.mcp.")
+    ]
+
+
+@pytest.mark.parametrize("used", ["built graph", "new run folder"])
+def test_a_server_that_comes_up_reaches_every_built_graph(
+    mcp, monkeypatch, tmp_path, used
+):
+    """Any use of a graph retries the failed server, and only it. Its tools go
+    where ``mcp.yaml`` lists it, so two of one name resolve as ever, and are
+    there for a graph that is built as soon as the retry is over."""
+    _write_servers("http", "down", "empty", "ok")
+    mcp.answers = {"down": refused, "empty": [], "ok": ["ok_tool"]}
+    a, b = (SessionDirs(Workspace(tmp_path / name)) for name in "ab")
+    for dirs in (a, b):
+        assert mcp.graphs.get("EvoScientist", dirs) == {"main": ["ok_tool"]}
+    keep = ToolCache._keep
+
+    def keep_after_a_build(*args):
+        mcp.graphs.get("EvoScientist", a)
+        keep(*args)
+
+    monkeypatch.setattr(ToolCache, "_keep", keep_after_a_build)
+
+    mcp.answers["down"] = ["down_tool"]
+    new = SessionDirs(a.workspace, a.workspace.runs_dir / "new")
+    mcp.now += 30
+    mcp.graphs.get("EvoScientist", a if used == "built graph" else new)
+    mcp.finish_retries()
+
+    for dirs in (a, b):
+        assert mcp.graphs.get("EvoScientist", dirs) == {
+            "main": ["down_tool", "ok_tool"]
+        }
+    assert sorted(mcp.tried) == ["down", "down", "empty", "ok"]
+
+
+def test_a_hanging_retry_holds_up_no_graph_and_no_other_retry(mcp, tmp_path):
+    _write_servers("http", "ok", "hung", "down")
+    mcp.answers = {"ok": ["ok_tool"], "hung": refused, "down": refused}
+    a, b = (SessionDirs(Workspace(tmp_path / name)) for name in "ab")
+    mcp.graphs.get("EvoScientist", a)
+
+    async def answer_beside_it():
+        while not mcp.hanging.is_set():
+            await asyncio.sleep(0.01)
+        return ["down_tool"]
+
+    mcp.answers.update(hung=mcp.hang, down=answer_beside_it)
+    mcp.now += 30
+    mcp.graphs.get("EvoScientist", a)
+    wait(mcp.retries, 10, FIRST_COMPLETED)
+
+    mcp.now += 300  # the running retry is not started again
+    for dirs in (a, b):
+        assert mcp.graphs.get("EvoScientist", dirs) == {
+            "main": ["ok_tool", "down_tool"]
+        }
+    mcp.release.set()
+    mcp.finish_retries()
+
+    tools = ["ok_tool", "late_tool", "down_tool"]
+    assert mcp.graphs.get("EvoScientist", b) == {"main": tools}
+    assert sorted(mcp.tried) == ["down", "down", "hung", "hung", "ok"]
+
+
+def test_retries_over_the_limit_take_turns(mcp, monkeypatch, tmp_path):
+    from EvoScientist.mcp import client
+
+    running = peak = 0
+
+    async def answer():
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.1)  # time for the other one to start
+        running -= 1
+        return ["tool"]
+
+    monkeypatch.setattr(client, "_MAX_CONCURRENT_CONNECTIONS", 1)
+    _write_servers("stdio", "a", "b")
+    mcp.answers = {"a": refused, "b": refused}
+    dirs = SessionDirs(Workspace(tmp_path))
+    mcp.graphs.get("EvoScientist", dirs)
+    mcp.answers = {"a": answer, "b": answer}
+    mcp.now += 30
+    mcp.graphs.get("EvoScientist", dirs)
+    mcp.finish_retries()
+    assert mcp.graphs.get("EvoScientist", dirs) == {"main": ["tool", "tool"]}
+    assert peak == 1
+
+
+@pytest.mark.parametrize(
+    ("edited", "used_first", "loaded"),
+    [
+        (("srv=right",), "EvoScientist", ["right"]),
+        (("srv=right",), "proactive", ["right"]),
+        (("srv=typo", "new"), "EvoScientist", ["typo", "new"]),
+    ],
+)
+def test_an_edit_loads_a_server_due_for_a_retry_once(
+    mcp, tmp_path, edited, used_first, loaded
+):
+    """Also when the first graph used after the edit has no MCP tools."""
+    _write_servers("http", "srv=typo")
+    mcp.answers = {"typo": refused, "right": ["tool"], "new": ["tool"]}
+    dirs = SessionDirs(Workspace(tmp_path))
+    mcp.graphs.get("EvoScientist", dirs)
+
+    _write_servers("http", *edited, tick=2)
+    mcp.now += 30
+    mcp.graphs.get(used_first, dirs)
+    mcp.finish_retries()
+    for _ in range(3):
+        assert mcp.graphs.get("EvoScientist", dirs) == {"main": ["tool"]}
+    assert sorted(mcp.tried) == sorted(["typo", *loaded])
+    assert mcp.built.count("EvoScientist") <= 3  # not built again and again
+
+
+def test_a_removed_server_is_forgotten_until_it_is_back(mcp, tmp_path):
+    """Also while only graphs without MCP tools are used, which are not built
+    again and again for it."""
+    _write_servers("http", "down")
+    mcp.answers = {"down": refused}
+    dirs = SessionDirs(Workspace(tmp_path))
+    mcp.graphs.get("EvoScientist", dirs)
+    _mcp_yaml().unlink()
+    for _ in range(4):
+        mcp.now += 300
+        mcp.graphs.get("proactive", dirs)
+        mcp.finish_retries()
+    assert mcp.tried == ["down"]
+    assert mcp.built.count("proactive") <= 2
+
+    mcp.answers["down"] = ["tool"]
+    _write_servers("http", "down", tick=2)
+    assert mcp.graphs.get("EvoScientist", dirs) == {"main": ["tool"]}
+
+
+def test_an_edit_ends_the_running_retries_first(mcp, tmp_path):
+    """Some servers can run only once at a time."""
+
+    async def run_once():
+        return ["srv_tool"] if mcp.ended.is_set() else await refused()
+
+    _write_servers("http", "ok", "srv")
+    mcp.answers = {"ok": ["ok_tool"], "srv": refused, "new": []}
+    dirs = SessionDirs(Workspace(tmp_path))
+    mcp.graphs.get("EvoScientist", dirs)
+    mcp.answers["srv"] = mcp.hang
+    mcp.now += 30
+    mcp.graphs.get("EvoScientist", dirs)
+    assert mcp.hanging.wait(20)
+
+    mcp.answers["srv"] = run_once
+    _write_servers("http", "ok", "srv", "new", tick=2)
+    assert mcp.graphs.get("EvoScientist", dirs) == {"main": ["ok_tool", "srv_tool"]}
+
+
+def test_an_edit_whose_load_broke_can_be_undone(mcp, monkeypatch, tmp_path, caplog):
+    from EvoScientist.mcp import client
+
+    def fail(*_args, **_kwargs):
+        raise TimeoutError("evosci-mcp-runtime tasks did not settle")
+
+    _write_servers("http", "down")
+    mcp.answers = {"down": refused}
+    dirs = SessionDirs(Workspace(tmp_path))
+    mcp.graphs.get("EvoScientist", dirs)
+    _write_servers("http", "other", tick=2)
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "load_server_tools", fail)
+        with pytest.raises(TimeoutError):
+            mcp.graphs.get("EvoScientist", dirs)
+    mcp.now += 30
+    mcp.graphs.get("proactive", dirs)
+    assert len(_mcp_warnings(caplog)) == 1  # the old servers are not retried
+
+    mcp.answers["down"] = ["tool"]
+    _write_servers("http", "down", tick=3)
+    assert mcp.graphs.get("EvoScientist", dirs) == {"main": ["tool"]}
+
+
+@pytest.mark.parametrize("used", ["built graph", "new project"])
+def test_a_key_saved_since_reaches_every_built_graph(mcp, monkeypatch, tmp_path, used):
+    """The key behind a server's ``${VAR}``: a retry reads ``mcp.yaml`` again, and
+    so does a new graph, which may come first."""
+    monkeypatch.delenv("MCP_KEY", raising=False)
+    _write_servers("http", "srv=${MCP_KEY}")
+    mcp.answers = {"": refused, "saved": ["tool"]}
+    a, b = (SessionDirs(Workspace(tmp_path / name)) for name in "ab")
+    mcp.graphs.get("EvoScientist", a)
+
+    monkeypatch.setenv("MCP_KEY", "saved")
+    if used == "built graph":
+        mcp.now += 30
+        mcp.graphs.get("EvoScientist", a)
+        mcp.finish_retries()
+    else:
+        mcp.graphs.get("EvoScientist", b)
+    for dirs in (a, b):
+        assert mcp.graphs.get("EvoScientist", dirs) == {"main": ["tool"]}
+    assert mcp.tried == ["", "saved"]
+
+
+@pytest.mark.parametrize(
+    ("mcp_yaml", "tools"), [("ok: [unclosed\n", {"main": ["ok_tool"]}), (None, {})]
+)
+def test_late_tools_do_not_hide_a_broken_or_removed_mcp_yaml(
+    mcp, tmp_path, mcp_yaml, tools
+):
+    """A broken file still costs no graph its tools: a new build finds none."""
+    _write_servers("http", "ok", "down")
+    mcp.answers = {"ok": ["ok_tool"], "down": refused}
+    dirs, new = (SessionDirs(Workspace(tmp_path / name)) for name in ("a", "new"))
+    mcp.graphs.get("EvoScientist", dirs)
+    mcp.answers["down"] = mcp.hang
+    mcp.now += 30
+    mcp.graphs.get("EvoScientist", dirs)
+    assert mcp.hanging.wait(20)
+
+    if mcp_yaml is None:
+        _mcp_yaml().unlink()
+    else:
+        _write_mcp_yaml(mcp_yaml, 2)
+    mcp.release.set()
+    mcp.finish_retries()
+    assert mcp.graphs.get("EvoScientist", dirs) == tools
+    assert mcp.graphs.get("EvoScientist", new) == {}
+    assert mcp.graphs.get("EvoScientist", dirs) == tools
+
+    _write_servers("http", "ok", "down", tick=3)
+    assert mcp.graphs.get("EvoScientist", dirs) == {"main": ["ok_tool", "late_tool"]}
+
+
+@pytest.mark.parametrize(
+    ("transport", "hangs", "waits", "reason"),
+    [
+        ("stdio", False, (30, 60, 120, 240, 300, 300), "no handshake"),
+        ("http", True, (30, 60, 120), "timed out after 0.05s"),
+        ("stdio", True, (30, 3600, 3600), "timed out after 0.1s"),
+    ],
+)
+def test_a_server_that_stays_down_is_retried_less_and_less(
+    mcp, monkeypatch, tmp_path, caplog, transport, hangs, waits, reason
+):
+    """The wait starts when an attempt ends, and no graph is built again. A stdio
+    server gets longer in a retry; if it hangs all the same it may be waiting for
+    a sign-in, and each start would open another page."""
+    from EvoScientist.mcp import client, tool_cache
+
+    async def fail():
+        mcp.now += 10
+        if hangs:
+            await asyncio.sleep(3600)
+        return TimeoutError("no handshake")  # its own limit, not ours
+
+    monkeypatch.setattr(paths, "SERVER_PROCESS", True)
+    monkeypatch.setattr(client, "_SERVER_GET_TOOLS_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(client, "_NETWORK_GET_TOOLS_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(tool_cache, "_STDIO_RETRY_TIMEOUT", 0.1)
+    _write_servers(transport, "down")
+    mcp.answers = {"down": fail}
+    dirs = SessionDirs(Workspace(tmp_path))
+    graph = mcp.graphs.get("EvoScientist", dirs)
+
+    for tries, pause in enumerate(waits, start=1):
+        for seconds, expected in ((pause - 1, tries), (1, tries + 1)):
+            mcp.now += seconds
+            assert mcp.graphs.get("EvoScientist", dirs) is graph
+            mcp.finish_retries()
+            assert len(mcp.tried) == expected
+    warnings = _mcp_warnings(caplog)
+    assert len(warnings) == len(mcp.tried)
+    assert "down" in warnings[-1]
+    assert reason in warnings[-1]
+
+
+@pytest.mark.parametrize(
+    ("part", "in_retry"),
+    [
+        ("EvoScientist.mcp.client._quiet_import_langchain_mcp", False),
+        ("EvoScientist.mcp.client._quiet_import_langchain_mcp", True),
+        ("threading.Thread.start", True),
+    ],
+)
+def test_a_load_that_breaks_is_tried_again(
+    mcp, monkeypatch, tmp_path, caplog, part, in_retry
+):
+    def fail(*_args):
+        raise RuntimeError("out of memory")
+
+    _write_servers("stdio", "srv")
+    mcp.answers = {"srv": refused}
+    dirs = SessionDirs(Workspace(tmp_path))
+    if in_retry:
+        mcp.graphs.get("EvoScientist", dirs)
+    mcp.answers["srv"] = ["tool"]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(part, fail)
+        mcp.now += 30
+        mcp.graphs.get("EvoScientist", dirs)
+        mcp.finish_retries()
+    assert "out of memory" in _mcp_warnings(caplog)[-1]
+    mcp.now += 60
+    mcp.graphs.get("EvoScientist", dirs)
+    mcp.finish_retries()
+    assert mcp.graphs.get("EvoScientist", dirs) == {"main": ["tool"]}
+
+
+async def test_a_stopping_server_ends_the_running_retries(mcp, monkeypatch, tmp_path):
+    """It does not wait for them: langgraph-api saves the runs only after the lifespan."""
+    from EvoScientist.langgraph_dev import server_record
+    from EvoScientist.langgraph_dev.http import app
+
+    monkeypatch.setattr(server_record, "mark_serving", lambda: None)
+    stopped, in_time = threading.Event(), []
+
+    async def slow_to_end():
+        mcp.hanging.set()
+        try:
+            await asyncio.sleep(60)
+        finally:
+            # A server that waits for this retry has not stopped by then.
+            in_time.append(stopped.wait(2))
+            mcp.ended.set()
+
+    _write_servers("stdio", "up", "down")
+    mcp.answers = {"up": ["tool"], "down": refused}
+    dirs = SessionDirs(Workspace(tmp_path))
+    async with app.router.lifespan_context(app):
+        await asyncio.to_thread(mcp.graphs.get, "EvoScientist", dirs)
+        mcp.answers["down"] = slow_to_end
+        mcp.now += 30
+        mcp.graphs.get("EvoScientist", dirs)
+        assert await asyncio.to_thread(mcp.hanging.wait, 20)
+    stopped.set()
+    assert await asyncio.to_thread(mcp.ended.wait, 20)
+    assert in_time == [True]
+
+    mcp.answers["down"] = ["late_tool"]  # a build that still comes starts no server
+    late = SessionDirs(Workspace(tmp_path / "late"))
+    late_build = await asyncio.to_thread(mcp.graphs.get, "EvoScientist", late)
+    assert late_build == {"main": ["tool"]}

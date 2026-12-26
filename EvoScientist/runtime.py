@@ -450,12 +450,18 @@ class AsyncRuntime:
     @staticmethod
     async def _drain() -> None:
         current = asyncio.current_task()
+        loop = asyncio.get_running_loop()
         pending = [task for task in asyncio.all_tasks() if task is not current]
         for task in pending:
-            task.cancel()
+            # Cython coroutines lack the attribute.
+            if getattr(task.get_coro(), "cr_suspended", True):
+                task.cancel()
+            else:
+                # After its first step. Cancelled before it, a task runs none of its
+                # cleanup, and anyio can wait for it for ever (agronholm/anyio#1458).
+                loop.call_soon(task.cancel)
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
-        loop = asyncio.get_running_loop()
         await loop.shutdown_asyncgens()
         # Cancelling a task awaiting ``to_thread`` / ``run_in_executor`` does
         # not stop its underlying callable.  Do not report a clean runtime
