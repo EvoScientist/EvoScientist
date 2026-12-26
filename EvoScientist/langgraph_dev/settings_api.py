@@ -272,14 +272,14 @@ def _masked(name: str, value: Any) -> Any:
 def setup_needed(config: EvoScientistConfig) -> bool:
     """Whether the selected provider cannot run with this configuration.
 
-    Follows the runtime: a key from the environment counts,
-    Ollama needs no key, OAuth mode needs none, and only the custom
+    Follows the runtime: a key from the environment counts, Ollama and the
+    custom endpoints need no key, OAuth mode needs none, and only the custom
     endpoints need a base URL (the others have a default address).
     """
     spec = PROVIDERS.get(config.provider)
     if spec is None:
         return True
-    if spec.needs_base_url and not getattr(config, spec.base_url_field or "", ""):
+    if spec.needs_base_url and not configured_base_url(spec, config):
         return True
     if not spec.needs_key:
         return False
@@ -650,6 +650,7 @@ def check_key_request(body: Any) -> tuple[int, dict[str, Any]]:
     environment) is tested, and only against the stored base
     URL. A variable the server copied from the file at start reads as the
     file's current value, so a key saved since then is the one tested.
+    With no key stored either, a custom endpoint gets the runtime's placeholder.
     Without ``base_url``, the stored base URL or the provider's default is
     used.
     """
@@ -689,8 +690,13 @@ def check_key_request(body: Any) -> tuple[int, dict[str, Any]]:
             }
     if base_url is None:
         base_url = configured_base_url(spec, effective)
+    keyless = not key and spec.needs_base_url
+    if keyless:
+        key = "not-needed"  # as the runtime sends
 
     result: KeyCheck = run_check(spec, key, base_url)
+    if keyless and result.status == "invalid":
+        result = KeyCheck("empty", "The endpoint asks for an API key")
     payload: dict[str, Any] = {
         "ok": result.ok,
         "status": result.status,

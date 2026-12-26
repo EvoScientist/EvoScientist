@@ -52,8 +52,7 @@ def provider_ready(config: Any, provider: str) -> bool:
         return False
     if spec.needs_base_url and not configured_base_url(spec, config):
         return False
-    if spec.needs_base_url or spec.key_field is None:
-        # A custom endpoint may need no key; Ollama has none.
+    if not spec.needs_key:
         return True
     return bool(
         getattr(config, spec.key_field, None) or os.environ.get(spec.key_env or "")
