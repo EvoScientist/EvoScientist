@@ -4,11 +4,15 @@ that register and unregister them."""
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
+from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock, patch
 
 import pytest
 
 from EvoScientist import local_secret, paths, sessions
 from EvoScientist.langgraph_dev import (
+    checkpointer,
     factories,
     registry,
     server_crons,
@@ -330,6 +334,74 @@ async def test_drop_system_cron_deletes_only_project_system_cron(
     kept = {cron["cron_id"]: cron for cron in runtime_store["crons"]}
     assert set(kept) == {task["cron_id"], others["cron_id"]}
     assert kept[task["cron_id"]]["enabled"] is True
+
+
+async def _run_scheduler_round(monkeypatch, **scheduler) -> None:
+    """One round of langgraph-api's cron scheduler, after the server's start."""
+    from langgraph_api import cron_scheduler
+    from langgraph_runtime.database import connect
+
+    monkeypatch.setattr(checkpointer, "capture_restart_baseline", lambda: None)
+    monkeypatch.setattr(
+        checkpointer, "create_checkpointer_for_langgraph_api", nullcontext
+    )
+    rounds = Mock(side_effect=[connect(), asyncio.CancelledError])
+    scheduler |= {"connect": rounds, "SLEEP_TIME": 0}
+    # This also takes back what the server's start sets on the module.
+    with patch.dict(vars(cron_scheduler), scheduler):
+        async with checkpointer.server_checkpointer():
+            with pytest.raises(asyncio.CancelledError):
+                await cron_scheduler.cron_scheduler()
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        pytest.param({"schedule": "0 9 1 1 * 0 2020"}, id="ended"),
+        pytest.param({"schedule": "not a cron"}, id="refused by croniter"),
+        pytest.param({"timezone": "Europe/Atlantis"}, id="unknown time zone"),
+    ],
+)
+async def test_server_pauses_cron_without_next_date_after_its_due_run(
+    runtime_store, workspace, monkeypatch, caplog, stored
+):
+    """The cron after it runs in the same round."""
+    await ensure_workspace_assistants(workspace)
+    broken = await _put_cron(workspace, "scheduler", "scheduled_task")
+    daily = await _put_cron(workspace, "scheduler", "scheduled_task")
+    due = datetime.now(UTC)
+    broken.update(stored, next_run_date=due)
+    daily.update(next_run_date=due - timedelta(days=2))
+
+    await _run_scheduler_round(monkeypatch)
+
+    started = [r["kwargs"]["config"]["configurable"] for r in runtime_store["runs"]]
+    assert [run["cron_id"] for run in started] == [
+        str(broken["cron_id"]),
+        str(daily["cron_id"]),
+    ]
+    assert broken["enabled"] is False
+    assert daily["enabled"] is True
+    assert daily["next_run_date"] > due
+    (warning,) = [r for r in caplog.records if r.name == server_crons.__name__]
+    assert str(broken["cron_id"]) in warning.getMessage()
+
+
+async def test_server_keeps_ended_cron_the_user_edits_while_its_run_starts(
+    runtime_store, workspace, monkeypatch
+):
+    from langgraph_runtime.ops import Crons
+
+    await ensure_workspace_assistants(workspace)
+    cron = await _put_cron(workspace, "scheduler", "scheduled_task")
+    cron.update(schedule="0 9 1 1 * 0 2020", next_run_date=datetime.now(UTC))
+
+    async def edit(conn, *, cron_id, **_run):
+        await Crons.update(conn, cron_id=cron_id, schedule="0 14 * * *")
+
+    await _run_scheduler_round(monkeypatch, create_valid_run=edit)
+
+    assert cron["enabled"] is True
 
 
 @pytest.fixture

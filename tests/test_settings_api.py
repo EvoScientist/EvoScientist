@@ -966,6 +966,7 @@ class TestServerCheckpointer:
         monkeypatch.setattr(
             checkpointer, "create_checkpointer_for_langgraph_api", saver
         )
+        monkeypatch.setattr(checkpointer, "pause_crons_without_next_date", lambda: None)
         monkeypatch.setattr(
             checkpointer,
             "capture_restart_baseline",
@@ -1004,6 +1005,7 @@ class TestServerCheckpointer:
         monkeypatch.setattr(
             checkpointer, "create_checkpointer_for_langgraph_api", saver
         )
+        monkeypatch.setattr(checkpointer, "pause_crons_without_next_date", lambda: None)
         # As the server reads it (the CLI passes it in LANGGRAPH_CHECKPOINTER).
         monkeypatch.setattr(
             config, "CHECKPOINTER_CONFIG", _parse.parse_checkpointer(json.dumps(served))
