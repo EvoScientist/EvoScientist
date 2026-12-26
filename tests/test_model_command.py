@@ -62,7 +62,7 @@ class TestExtractModelAndProvider:
         )
 
         # Unknown models are rejected for a registry provider. ``ollama`` and
-        # ``custom-openai`` are the exceptions: their ids are not in MODELS.
+        # the custom endpoints are the exceptions: their ids are not in MODELS.
         with pytest.raises(ValueError, match="Unknown model"):
             extract_model_and_provider(["my-custom-model", "anthropic"])
 
@@ -1202,8 +1202,8 @@ class TestModelCommandCustomOpenaiPicker:
 
         discovery.assert_not_called()
 
-    async def test_argument_accepts_discovered_name(self):
-        """``/model fake-agent custom-openai`` must not be rejected as unknown."""
+    @pytest.mark.parametrize("provider", ["custom-openai", "custom-anthropic"])
+    async def test_argument_accepts_a_name_only_the_endpoint_knows(self, provider):
         from EvoScientist.commands.implementation.model import ModelCommand
 
         ctx, cfg, ui = self._make_ctx_and_cfg(base_url="https://llm.test/v1")
@@ -1217,13 +1217,13 @@ class TestModelCommandCustomOpenaiPicker:
             patch("EvoScientist.EvoScientist.set_chat_model_instance"),
             patch("EvoScientist.cli.agent._load_agent", return_value=MagicMock()),
         ):
-            await ModelCommand().execute(ctx, ["fake-agent", "custom-openai"])
+            await ModelCommand().execute(ctx, ["fake-agent", provider])
 
         ui.append_system.assert_called()
         assert "Unknown model" not in ui.append_system.call_args[0][0]
         committed = set_cfg.call_args[0][0]
         assert committed.model == "fake-agent"
-        assert committed.provider == "custom-openai"
+        assert committed.provider == provider
 
 
 @pytest.mark.asyncio
