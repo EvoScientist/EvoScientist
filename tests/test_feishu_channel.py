@@ -51,29 +51,24 @@ class TestFeishuChannel:
 
     def test_extract_post_text(self):
         content = {
-            "zh_cn": {
-                "title": "Test Title",
-                "content": [
-                    [
-                        {"tag": "text", "text": "Hello "},
-                        {"tag": "a", "text": "world", "href": "http://example.com"},
-                    ],
-                    [{"tag": "text", "text": "Second line"}],
+            "title": "Test Title",
+            "content": [
+                [
+                    {"tag": "text", "text": "Hello "},
+                    {"tag": "a", "text": "world", "href": "http://example.com"},
                 ],
-            }
+                [{"tag": "code_block", "language": "PYTHON", "text": "print(1)"}],
+            ],
         }
         result = FeishuChannel._extract_post_text(content)
-        assert "Test Title" in result
-        assert "Hello world" in result
-        assert "Second line" in result
+        assert result == "Test Title\nHello world\nprint(1)"
 
     def test_extract_post_text_skips_at_mentions(self):
         content = {
-            "zh_cn": {
-                "content": [
-                    [{"tag": "text", "text": "Hi "}, {"tag": "at", "user_id": "bot"}],
-                ],
-            }
+            "title": "",
+            "content": [
+                [{"tag": "text", "text": "Hi "}, {"tag": "at", "user_id": "@_user_1"}],
+            ],
         }
         result = FeishuChannel._extract_post_text(content)
         assert result == "Hi"
@@ -297,13 +292,33 @@ class TestFeishuWebhookEvent:
         await channel._on_message(event)
         channel._enqueue_raw.assert_not_called()
 
-    async def test_post_message(self):
+    @pytest.mark.parametrize(
+        ("include_attachments", "status", "annotation"),
+        [
+            (True, 200, "[attachment: {path}]"),
+            (True, 404, "[image message - download failed]"),
+            (True, None, "[image message - download failed]"),  # no access token
+            (False, 200, "[image message]"),
+        ],
+    )
+    async def test_post_message(
+        self, tmp_path, monkeypatch, include_attachments, status, annotation
+    ):
         channel = self._make_channel()
+        channel.config.include_attachments = include_attachments
+        path = tmp_path / "plot.png"
+        monkeypatch.setattr(channel, "_media_path", lambda name: path)
+        channel._http_client.get = AsyncMock(
+            return_value=MagicMock(status_code=status, headers={}, content=b"png")
+        )
+        if status is None:
+            channel._ensure_token = AsyncMock(side_effect=ChannelError("no token"))
         post_content = {
-            "zh_cn": {
-                "title": "Test",
-                "content": [[{"tag": "text", "text": "Post body"}]],
-            }
+            "title": "Test",
+            "content": [
+                [{"tag": "text", "text": "Post body"}],
+                [{"tag": "img", "image_key": "img_1"}],
+            ],
         }
         event = {
             "sender": {
@@ -321,8 +336,11 @@ class TestFeishuWebhookEvent:
         }
         await channel._on_message(event)
         raw = channel._enqueue_raw.call_args[0][0]
-        assert "Test" in raw.text
-        assert "Post body" in raw.text
+        assert raw.text == "Test\nPost body"
+        assert raw.content_annotations == [annotation.format(path=path)]
+        downloaded = include_attachments and status == 200
+        assert raw.media_files == ([str(path)] if downloaded else [])
+        assert path.exists() == downloaded
 
     async def test_unsupported_msg_type_annotation(self):
         channel = self._make_channel()
