@@ -389,6 +389,14 @@ class TestMarkdownUtils:
         # The **literal** inside backticks should be literal
         assert "**literal**" in result
 
+    def test_code_block_survives_stray_backtick(self):
+        """#1058: a stray backtick before a code block must not swallow the block."""
+        reply = "Set ``timeout`` first:\n```py\nx = 1\n```\nThen call `run()`."
+        result = UnifiedFormatter("html").format(reply)
+        assert "x = 1" in result
+        assert "\x00" not in result
+        assert "<code>run()</code>" in result
+
     def test_placeholder_collision_with_user_input(self):
         """[B-28 variant] User input containing placeholder pattern."""
         text = "Normal text with \x00BLOCK0\x00 in it"
