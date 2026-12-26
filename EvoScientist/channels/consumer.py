@@ -421,7 +421,8 @@ class InboundConsumer:
                     break
                 if self._stopping:
                     break
-                await self._work_queue.put(msg)  # blocks when full (back-pressure)
+                await self._work_queue.put(msg)
+                self.bus.inbound.task_done()
         finally:
             if not self._stopping:
                 await self.stop()

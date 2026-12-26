@@ -367,6 +367,7 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         # Message buffers for debouncing, keyed by (chat_id, sender_id)
         self._message_buffers: dict[tuple[str, str], list[InboundMessage]] = {}
         self._debounce_tasks: dict[tuple[str, str], asyncio.Task] = {}
+        self._debounce_publications: set[asyncio.Task] = set()
 
         # Mention gating: "always" | "group" | "off"
         self.require_mention: str = getattr(config, "require_mention", "group")
@@ -478,9 +479,17 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         self._running = False
         self._stop_unfinished = True
 
-        # Cancel pending debounce timers, then flush buffered messages so they
-        # are not lost when stopping within the debounce window.
+        await self._typing_manager.stop_all()
+        await self._cleanup()
+        # Flush after cleanup so messages received while accepted work
+        # drained (e.g. from a transport reader) are not left buffered.
+        await self._flush_debounce_buffers()
+        self._stop_unfinished = False
+
+    async def _flush_debounce_buffers(self) -> None:
+        """Cancel pending debounce timers and flush all buffered messages."""
         pending_tasks = list(self._debounce_tasks.values())
+        self._debounce_tasks.clear()
         for task in pending_tasks:
             task.cancel()
         for task in pending_tasks:
@@ -490,7 +499,8 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
                 pass
             except Exception as e:
                 _logger.debug(f"{self.name} debounce task shutdown error: {e}")
-        self._debounce_tasks.clear()
+        if self._debounce_publications:
+            await asyncio.gather(*self._debounce_publications)
 
         for key in list(self._message_buffers.keys()):
             try:
@@ -499,10 +509,6 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
                 _logger.error(
                     f"{self.name} failed to flush buffered messages for {key}: {e}"
                 )
-
-        await self._typing_manager.stop_all()
-        await self._cleanup()
-        self._stop_unfinished = False
 
     async def _cleanup(self) -> None:
         """Channel-specific teardown. Override in subclasses."""
@@ -1220,12 +1226,17 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
 
         async def debounce_callback(_k=key, _w=wait):
             await asyncio.sleep(_w)
+            task = asyncio.current_task()
+            assert task is not None
+            self._debounce_publications.add(task)
             try:
                 await self._process_buffered_messages(_k)
             except Exception:
                 _logger.error(
                     f"{self.name} debounce flush error for {_k}", exc_info=True
                 )
+            finally:
+                self._debounce_publications.discard(task)
 
         self._debounce_tasks[key] = asyncio.create_task(debounce_callback())
 
