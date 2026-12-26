@@ -10,6 +10,7 @@ compatible endpoints) and convenient short names for common models.
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import warnings
@@ -17,12 +18,14 @@ from typing import Any
 from urllib.parse import urlparse
 
 from langchain.chat_models import init_chat_model
+from langchain_core.language_models import BaseChatModel
 
 from ..config.settings import (
     OPENROUTER_DEFAULT_APP_CATEGORIES,
     OPENROUTER_DEFAULT_APP_TITLE,
     OPENROUTER_DEFAULT_HTTP_REFERER,
 )
+from ..message_meta import encodable
 from .context_window import apply_known_context_window
 from .deepseek import EvoChatDeepSeek
 from .patches import (
@@ -30,6 +33,7 @@ from .patches import (
     _patch_anthropic_structured_output,
     _patch_anthropic_thinking_binding,
     _patch_openai_compat_content,
+    _patch_openrouter_native_finish_reason,
     _patch_openrouter_structured_output,
 )
 from .registry import (
@@ -372,6 +376,19 @@ def _fit_claude_effort(chat_model: Any) -> None:
         chat_model.reasoning_effort = fitted
 
 
+class _EncodableMixin:
+    """Leaves unpaired surrogates out of requests: the SDKs fail to encode them."""
+
+    def _convert_input(self, model_input: Any) -> Any:
+        return encodable(super()._convert_input(model_input))  # type: ignore[misc]
+
+
+@functools.cache
+def _encodable_class(cls: type) -> type:
+    """The mixin applied to *cls*, keeping the identity that libraries and traces read."""
+    return type(cls.__name__, (_EncodableMixin, cls), {"__module__": cls.__module__})
+
+
 def _apply_auto_config(
     provider: str,
     model_id: str,
@@ -662,6 +679,7 @@ def get_chat_model(
         if _app_categories:
             kwargs.setdefault("app_categories", _app_categories)
         _patch_openrouter_structured_output()
+        _patch_openrouter_native_finish_reason()
 
     # Anthropic-routed providers → route through Anthropic provider with base_url
     elif provider in _ANTHROPIC_ROUTED_PROVIDERS:
@@ -788,4 +806,6 @@ def get_chat_model(
 
     apply_known_context_window(chat_model)
 
+    if isinstance(chat_model, BaseChatModel):
+        chat_model.__class__ = _encodable_class(type(chat_model))
     return chat_model

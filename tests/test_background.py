@@ -207,6 +207,21 @@ def test_running_records_lists_only_running_across_threads(tmp_path):
     assert running_ids == {long_a, long_b}  # both threads, finished one excluded
 
 
+def test_the_server_reports_a_job_with_half_an_emoji_in_its_name(tmp_path):
+    """A stop asks first only when this route answers."""
+    from starlette.testclient import TestClient
+
+    from EvoScientist.langgraph_dev.http import app
+
+    client = TestClient(app, base_url="http://localhost")
+    pid = bg.launch(_sleep_cmd(600), str(tmp_path), "Training \ud83d")
+    try:
+        resp = client.get("/api/bg_processes/running")
+    finally:
+        bg.stop(pid)
+    assert resp.json() == {"running": [{"process_id": pid, "name": "Training \ufffd"}]}
+
+
 def test_running_records_empty_when_none_running(tmp_path):
     done = bg.launch(_true_cmd(), str(tmp_path))
     assert _wait_until(lambda: bg.poll_status(done) == "success")
