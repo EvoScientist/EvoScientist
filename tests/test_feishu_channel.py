@@ -525,6 +525,21 @@ class TestFeishuMarkdownConversion:
             for e in elements
         )
 
+    def test_underscores_inside_words_are_not_italic(self):
+        text = "Saved results_v2.csv, coef_ and _run_id, code in "
+        url = "https://x.example/my_repo"
+        assert _parse_inline_text(f"{text}[repo]({url}).") == [
+            {"tag": "text", "text": text},
+            {"tag": "a", "text": "repo", "href": url},
+            {"tag": "text", "text": "."},
+        ]
+
+    def test_italic_does_not_swallow_a_link(self):
+        url = "https://x.example/Python_(language)"
+        assert {"tag": "a", "text": "Python", "href": url} in _parse_inline_text(
+            f"_Source: [Python]({url})_"
+        )
+
     def test_heading(self):
         elements = _parse_inline_elements("## My Heading")
         assert any(

@@ -62,7 +62,8 @@ def _parse_inline_text(text: str) -> list[dict]:
         r"|\*\*(.+?)\*\*"  # bold
         r"|~~(.+?)~~"  # strikethrough
         rf"|{MARKDOWN_LINK}"  # link
-        r"|_(.+?)_"  # italic
+        # italic: not inside a word, and not across a link, which can't be nested
+        r"|(?<!\w)_((?:(?!\]\()[^_])+?)_(?!\w)"
     )
     pos = 0
     for m in pattern.finditer(text):
