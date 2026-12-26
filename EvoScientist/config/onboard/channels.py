@@ -482,6 +482,33 @@ def _step_channels(
                         " back to manual entry.[/yellow]"
                     )
 
+            if not _feishu_scanned:
+                # Manual entry (chosen, or fallen back to after a scan)
+                # still needs the region: a Lark app refused by the
+                # Feishu domain receives nothing, and nothing else in
+                # setup asks. Default to the domain already configured
+                # so re-running setup keeps the current region.
+                current_domain = getattr(config, "feishu_domain", "") or ""
+                region_choices = [
+                    Choice(title="Feishu (飞书, mainland China)", value="feishu"),
+                    Choice(title="Lark (overseas)", value="lark"),
+                ]
+                region = questionary.select(
+                    "Region:",
+                    choices=region_choices,
+                    default="lark" if "larksuite" in current_domain else "feishu",
+                    style=WIZARD_STYLE,
+                    qmark=f"  {QMARK}",
+                    use_indicator=True,
+                ).ask()
+                if region is None:
+                    raise KeyboardInterrupt()
+                updates["feishu_domain"] = (
+                    "https://open.larksuite.com"
+                    if region == "lark"
+                    else "https://open.feishu.cn"
+                )
+
         # WeChat: pick backend (wecom / wechatmp / personal), then prompt
         # backend-specific fields. Personal-WeChat has no static credentials —
         # we offer an interactive QR-scan that obtains and persists them.
