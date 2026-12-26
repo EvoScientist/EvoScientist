@@ -292,8 +292,8 @@ class InboundConsumer:
         Optional callback ``(msg: OutboundMessage) -> None`` invoked when
         the outbound message is published.
     inference_timeout:
-        Per-yield idle timeout in seconds for the agent stream.  If the
-        agent produces no event for this long, the inference is aborted.
+        Per-yield idle timeout in seconds for the agent stream. A queued
+        answer's first event gets one interval after the thread goes idle.
     max_concurrent:
         Number of worker coroutines (= max parallel inferences).
     max_pending:
@@ -357,6 +357,7 @@ class InboundConsumer:
             maxsize=max_pending + max_concurrent if max_pending > 0 else 0,
         )
         self._workers: list[asyncio.Task] = []
+        self._notice_tasks: set[asyncio.Task[None]] = set()
         self._stopping = False
         self._drain_timeout = drain_timeout
 
@@ -436,6 +437,10 @@ class InboundConsumer:
         self._stopping = True
         logger.info("Consumer stopping: draining in-flight messages...")
         pending_count = self.pending_count
+
+        for task in self._notice_tasks:
+            task.cancel()
+        await asyncio.gather(*self._notice_tasks, return_exceptions=True)
 
         # Send a None sentinel per worker so each exits its loop
         for _ in self._workers:
@@ -524,18 +529,36 @@ class InboundConsumer:
         if session_key in self._held:
             held = self._held[session_key]
             if limit > 0 and len(held) >= limit:
-                await self._reply(msg, BUSY_THREAD_GAVE_UP_NOTICE)
+                self._send_notice(msg, BUSY_THREAD_GAVE_UP_NOTICE)
                 return
             held.append(msg)
             if stop:
-                await self._reply(msg, BUSY_THREAD_WAIT_NOTICE)
+                self._send_notice(msg, BUSY_THREAD_WAIT_NOTICE)
             return
 
         if limit > 0 and self._work_queue.qsize() >= limit:
-            await self._reply(msg, READY_QUEUE_FULL_NOTICE)
+            self._send_notice(msg, READY_QUEUE_FULL_NOTICE)
             return
         self._work_queue.put_nowait(msg)
         self._held[session_key] = deque()
+
+    def _send_notice(self, msg: InboundMessage, text: str) -> None:
+        # Keep /stop responsive even if the outbound queue stalls. Bound
+        # pending notices separately from the work they describe.
+        limit = self._work_queue.maxsize or self.bus.outbound.maxsize
+        if limit > 0 and len(self._notice_tasks) >= limit:
+            logger.warning("Skipping channel notice: too many pending sends")
+            return
+
+        async def send() -> None:
+            try:
+                await self._reply(msg, text)
+            except Exception:
+                logger.exception("Failed to send channel notice")
+
+        task = asyncio.create_task(send())
+        self._notice_tasks.add(task)
+        task.add_done_callback(self._notice_tasks.discard)
 
     async def _run_turn(self, msg: InboundMessage) -> None:
         # An earlier turn may have claimed all of a bare mention's history.
@@ -577,7 +600,12 @@ class InboundConsumer:
                     logger.warning(
                         "Cannot confirm thread %s is busy", thread_id, exc_info=True
                     )
-                timer.reschedule(loop.time())
+                    timer.reschedule(loop.time())
+                else:
+                    # The gateway may still be reading a finished run back.
+                    # Allow one normal idle interval without overriding /stop.
+                    if not stopped:
+                        timer.reschedule(loop.time() + self._inference_timeout)
                 return
 
         # Keep the stream in the worker's task and context, including aclose.

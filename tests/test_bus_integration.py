@@ -175,13 +175,16 @@ async def test_full_ready_queue_gives_other_chat_a_turn(workspace):
         await task
 
 
-@pytest.mark.parametrize("phase", ["status", "notice", "full", "stream"])
+@pytest.mark.parametrize(
+    "phase", ["status", "notice", "full", "held", "backlog", "stream"]
+)
 async def test_queued_answer_can_be_stopped_without_blocking_other_chats(
     workspace, monkeypatch, phase
 ):
     from EvoScientist.channels.consumer import (
         BUSY_THREAD_GAVE_UP_NOTICE,
         BUSY_THREAD_WAIT_NOTICE,
+        READY_QUEUE_FULL_NOTICE,
         RESUME_WAIT_NOTICE,
     )
     from EvoScientist.channels.interaction import APPROVED_FEEDBACK
@@ -204,11 +207,14 @@ async def test_queued_answer_can_be_stopped_without_blocking_other_chats(
 
     gateway = FakeGraphGateway(stream=stream)
     gateway.idle = False
-    slots = 1 if phase == "full" else 2
+    congested = phase in ("full", "held", "backlog")
+    slots = 1 if congested else 2
     consumer = stub_consumer(
         workspace, gateway, max_concurrent=slots, max_pending=slots
     )
-    if phase == "status":
+    if congested:
+        consumer.bus.outbound = asyncio.Queue(maxsize=1)
+    elif phase == "status":
 
         async def read_status(target, thread_id, *, timeout):
             waiting.set()
@@ -248,18 +254,34 @@ async def test_queued_answer_can_be_stopped_without_blocking_other_chats(
             assert len(gateway.requests) == 1
             return
 
-        assert await receive() == RESUME_WAIT_NOTICE
-        if phase == "full":
-            await send("other", "second")
-            await send("overflow", "third")
+        if congested:
+            # Leave the wait notice in the only outbound slot until /stop
+            # closes the stream, even if another notice is waiting to send.
+            if phase == "full":
+                await send("other", "second")
+                await send("overflow", "third")
+                notices = [READY_QUEUE_FULL_NOTICE]
+            else:
+                await send("one")
+                notices = [BUSY_THREAD_WAIT_NOTICE]
+                if phase == "backlog":
+                    await send("overflow")
+                    notices.append(BUSY_THREAD_GAVE_UP_NOTICE)
             await send("/stop")
-            assert "try again" in (await receive()).lower()
-            assert await receive() == "Stop requested."
-            assert await receive() == "other"
-            await send("retry", "third")
-            assert await receive() == "retry"
+            await asyncio.wait_for(closed.wait(), 3)
+            assert await receive() == RESUME_WAIT_NOTICE
+
+            # Notices can arrive on either side of the stop acknowledgement.
+            replies = [await receive() for _ in range(len(notices) + 2)]
+            for notice in notices:
+                replies.remove(notice)
+            assert replies == ["Stop requested.", "other" if phase == "full" else "one"]
+            if phase == "full":
+                await send("retry", "third")
+                assert await receive() == "retry"
             return
 
+        assert await receive() == RESUME_WAIT_NOTICE
         await send("one")
         assert await receive() == BUSY_THREAD_WAIT_NOTICE
         await send("two")
