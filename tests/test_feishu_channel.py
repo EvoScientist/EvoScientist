@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sys
+import types
 from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -602,6 +603,56 @@ class TestFeishuWebSocketMode:
         channel = FeishuChannel(config)
         with pytest.raises(ChannelError, match="Invalid feishu_subscription_mode"):
             await channel.start()
+
+    async def test_start_passes_configured_domain_to_ws_client(self, monkeypatch):
+        """WebSocket mode connects through the configured domain, not Feishu's."""
+        captured = {}
+        ws_client_module = types.ModuleType("lark_oapi.ws.client")
+        ws_client_module.loop = None
+
+        class _FakeWsClient:
+            def __init__(self, app_id, app_secret, **kwargs):
+                captured.update(kwargs)
+
+            def start(self):
+                ws_client_module.loop.close()
+
+        ws = MagicMock()
+        ws.Client = _FakeWsClient
+        ws.client = ws_client_module
+        lark = MagicMock()
+        lark.ws = ws
+        exception_module = MagicMock()
+        exception_module.EventException = type("EventException", (Exception,), {})
+        core = MagicMock()
+        core.exception = exception_module
+        lark.core = core
+        for name, module in {
+            "lark_oapi": lark,
+            "lark_oapi.ws": ws,
+            "lark_oapi.ws.client": ws_client_module,
+            "lark_oapi.core": core,
+            "lark_oapi.core.exception": exception_module,
+        }.items():
+            monkeypatch.setitem(sys.modules, name, module)
+
+        channel = FeishuChannel(
+            FeishuConfig(
+                app_id="test-id",
+                app_secret="test-secret",
+                feishu_domain="https://open.larksuite.com",
+                subscription_mode="websocket",
+            )
+        )
+        monkeypatch.setattr(
+            channel, "_fetch_token", AsyncMock(return_value=("token", 7200))
+        )
+
+        await channel.start()
+        channel._lark_ws_thread.join(timeout=5)
+        await channel._cleanup()
+
+        assert captured["domain"] == "https://open.larksuite.com"
 
     async def test_on_lark_sdk_message_bridges_to_on_message(self):
         """Test that _on_lark_sdk_message enqueues event dict via queue."""
