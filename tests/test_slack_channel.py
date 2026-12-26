@@ -1,9 +1,13 @@
 """Tests for Slack channel implementation."""
 
+import asyncio
 import importlib.util
+from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from EvoScientist.channels.base import ChannelError
@@ -162,47 +166,192 @@ class TestSlackRetryErrorExtraction:
         assert ch._extract_retry_after(exc) == ch._rate_limit_delay
 
 
-@pytest.mark.skipif(
-    importlib.util.find_spec("slack_sdk") is None
-    or importlib.util.find_spec("aiohttp") is None,
-    reason="slack_sdk or aiohttp not installed",
-)
-@pytest.mark.parametrize(
-    "event_types", [("message", "app_mention"), ("app_mention", "message")]
-)
-async def test_channel_mention_is_answered_once_in_either_event_order(
-    monkeypatch, event_types
-):
+PROXY = "http://proxy.example:3128"
+
+
+@pytest.fixture
+async def slack(monkeypatch, tmp_path):
+    """A started channel on stand-ins for the two slack_sdk clients."""
+    pytest.importorskip("aiohttp")
+    pytest.importorskip("slack_sdk")
     web_client = AsyncMock()
     web_client.auth_test.return_value = {"user_id": "UBOT"}
     socket_client = AsyncMock(socket_mode_request_listeners=[])
+    client_options = []
+
+    def stand_in(client):
+        return lambda **options: client_options.append(options) or client
+
     monkeypatch.setattr(
-        "slack_sdk.web.async_client.AsyncWebClient", lambda **_: web_client
+        "slack_sdk.web.async_client.AsyncWebClient", stand_in(web_client)
     )
     monkeypatch.setattr(
-        "slack_sdk.socket_mode.aiohttp.SocketModeClient", lambda **_: socket_client
+        "slack_sdk.socket_mode.aiohttp.SocketModeClient", stand_in(socket_client)
     )
-    channel = SlackChannel(SlackConfig(bot_token="xoxb-test", app_token="xapp-test"))
+    channel = SlackChannel(
+        SlackConfig(bot_token="xoxb-test", app_token="xapp-test", proxy=PROXY)
+    )
+    channel.set_media_dir(tmp_path)
     await channel.start()
 
-    async def deliver(event_type, ts, text):
+    async def deliver(event_type, ts, text, **fields):
         event = {"type": event_type, "ts": ts, "text": text, "user": "U1"}
-        event |= {"channel": "C1", "channel_type": "channel"}
+        event |= {"channel": "C1", "channel_type": "channel"} | fields
         request = SimpleNamespace(
             type="events_api", envelope_id=ts, payload={"event": event}
         )
         for listener in socket_client.socket_mode_request_listeners:
             await listener(socket_client, request)
 
-    await deliver("message", "1.0", "<@UOTHER> not for the bot")
-    for event_type in event_types:
-        await deliver(event_type, "2.0", "<@UBOT> plot the loss")
-    await deliver("app_mention", "3.0", "<@UBOT> next")
-
-    received = channel.receive()
-    assert (await anext(received)).content == "plot the loss"
-    assert (await anext(received)).content == "next"
+    yield SimpleNamespace(
+        channel=channel,
+        web_client=web_client,
+        client_options=client_options,
+        deliver=deliver,
+        received=channel.receive(),
+    )
     await channel.stop()
+
+
+@pytest.mark.parametrize(
+    "event_types", [("message", "app_mention"), ("app_mention", "message")]
+)
+async def test_channel_mention_is_answered_once_in_either_event_order(
+    slack, event_types
+):
+    await slack.deliver("message", "1.0", "<@UOTHER> not for the bot")
+    for event_type in event_types:
+        await slack.deliver(event_type, "2.0", "<@UBOT> plot the loss")
+    await slack.deliver("app_mention", "3.0", "<@UBOT> next")
+
+    assert (await anext(slack.received)).content == "plot the loss"
+    assert (await anext(slack.received)).content == "next"
+
+
+async def test_only_files_stored_on_slack_are_downloaded(slack, monkeypatch):
+    requested = []
+
+    def respond(request):
+        requested.append((str(request.url), request.headers.get("Authorization")))
+        return httpx.Response(200, content=b"png")
+
+    client = partial(httpx.AsyncClient, transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_: client())
+    upload = "https://files.slack.com/files-pri/T1-F1/plot.png"
+    link = "https://docs.example.com/d/F2"
+    files = [
+        {
+            "id": "F1",
+            # Neither separator may end up in the name on disk.
+            "name": r"2025/q4\plot.png",
+            "url_private": "https://files.slack.com/files-pri/T1-F1/view",
+            "url_private_download": upload,
+        },
+        {"id": "F2", "name": "notes", "url_private": link},
+        # Shared through Slack Connect: no name and no address.
+        {"id": "F3", "name": None, "file_access": "check_file_info"},
+    ]
+    await slack.deliver("app_mention", "1.0", "<@UBOT> compare", files=files)
+
+    message = await anext(slack.received)
+    [saved] = map(Path, message.media)
+    assert saved.name == "slack_F1_2025_q4_plot.png"
+    assert saved.read_bytes() == b"png"
+    assert f"notes - not downloaded: {link}" in message.content
+    assert "unknown - not downloaded: no link" in message.content
+    assert requested == [(upload, "Bearer xoxb-test")]
+
+
+async def test_editing_a_mention_does_not_answer_it_again(slack):
+    # Dedup no longer knows the post, as after a restart.
+    await slack.deliver("app_mention", "1.0", "<@UBOT> plot it", edited={"ts": "2.0"})
+    await slack.deliver("app_mention", "3.0", "<@UBOT> next")
+
+    assert (await anext(slack.received)).content == "next"
+
+
+async def test_proxy_carries_both_slack_connections(slack):
+    assert [options.get("proxy") for options in slack.client_options] == [PROXY] * 2
+
+
+@pytest.mark.parametrize("ticks", [1, 50], ids=["quick turn", "long turn"])
+async def test_typing_hint_is_posted_once_and_deleted(slack, monkeypatch, ticks):
+    # A hint that repeats would do so at once.
+    monkeypatch.setattr(slack.channel._typing_manager, "_interval", 0)
+    posted, shown = [], set()
+
+    async def post(*, channel, text):
+        posted.append((channel, text))
+        ts = f"9.{len(posted)}"
+        shown.add((channel, ts))
+        # Slack shows a post before the client has its answer.
+        for _ in range(5):
+            await asyncio.sleep(0)
+        return {"ts": ts}
+
+    slack.web_client.chat_postMessage.side_effect = post
+    slack.web_client.chat_delete.side_effect = lambda *, channel, ts: shown.remove(
+        (channel, ts)
+    )
+
+    # Two messages in one chat and one in another, at the same time; then again.
+    for hook in (slack.channel.start_typing, slack.channel.stop_typing) * 2:
+        for chat_id in ("C1", "C1", "D1"):
+            await hook(chat_id)
+            for _ in range(ticks):
+                await asyncio.sleep(0)
+
+    assert sorted(posted) == [("C1", "\u2026")] * 2 + [("D1", "\u2026")] * 2
+    assert not shown
+
+
+async def no_answer(**_):
+    await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize("method", ["chat_postMessage", "chat_delete"])
+@pytest.mark.parametrize(
+    "answer", [RuntimeError("refused"), no_answer], ids=["refused", "no answer"]
+)
+async def test_failed_typing_hint_does_not_hold_the_turn(
+    slack, monkeypatch, method, answer
+):
+    call = getattr(slack.web_client, method)
+    call.side_effect = answer
+    with monkeypatch.context() as patch:
+        patch.setattr("EvoScientist.channels.slack.channel._HINT_TIMEOUT", 0.1)
+        await slack.channel.start_typing("C1")
+        await slack.channel.stop_typing("C1")
+
+    # The chat's next hint works again.
+    call.side_effect = None
+    slack.web_client.chat_postMessage.return_value = {"ts": "2.0"}
+    await slack.channel.start_typing("C1")
+    await slack.channel.stop_typing("C1")
+    slack.web_client.chat_delete.assert_awaited_with(channel="C1", ts="2.0")
+
+
+async def test_slow_slack_still_deletes_the_typing_hint(slack, monkeypatch):
+    clock = [100.0]
+    answered = []
+
+    async def two_seconds(**call):
+        clock[0] += 2
+        # A limit that has run out cancels the call here.
+        for _ in range(3):
+            await asyncio.sleep(0)
+        answered.append(call)
+        return {"ts": "1.0"}
+
+    slack.web_client.chat_postMessage.side_effect = two_seconds
+    slack.web_client.chat_delete.side_effect = two_seconds
+    with monkeypatch.context() as patch:
+        patch.setattr("EvoScientist.channels.slack.channel._HINT_TIMEOUT", 3)
+        patch.setattr(asyncio.get_running_loop(), "time", lambda: clock[0])
+        await slack.channel.start_typing("C1")
+        await slack.channel.stop_typing("C1")
+
+    assert answered[-1] == {"channel": "C1", "ts": "1.0"}
 
 
 @pytest.mark.skipif(

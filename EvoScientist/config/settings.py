@@ -669,6 +669,11 @@ class EvoScientistConfig:
         if self.auto_mode or self.dangerous_mode:
             self.auto_approve = True
 
+        # YAML reads an unquoted ``off`` as False.
+        for name in ("require_mention", "memory_observation_writer"):
+            if getattr(self, name) is False:
+                setattr(self, name, "off")
+
         _normalize_str_enum_fields(self)
         _normalize_literal_fields(self)
 
