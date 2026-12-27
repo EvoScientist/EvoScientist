@@ -607,6 +607,7 @@ def run_textual_interactive(
         from .clipboard import copy_selection_to_clipboard, get_clipboard_text
         from .widgets import (
             AssistantMessage,
+            ChatScreen,
             CompactingWidget,
             LoadingWidget,
             MCPLoaderWidget,
@@ -1108,6 +1109,9 @@ def run_textual_interactive(
             pass
 
         # ── Layout ─────────────────────────────────────────────
+
+        def get_default_screen(self) -> ChatScreen:
+            return ChatScreen()
 
         def compose(self) -> ComposeResult:
             with VerticalScroll(id="chat"):
