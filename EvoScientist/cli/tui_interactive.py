@@ -687,6 +687,8 @@ def run_textual_interactive(
             background: #1e1f26;
             padding: 0 2;
             color: #9ca3af;
+            text-wrap: nowrap;
+            text-overflow: ellipsis;
         }
         """
             + _COMPLETIONS_CSS
@@ -3934,6 +3936,7 @@ def run_textual_interactive(
                 return
             parts: list[tuple[str, str]] = []
             for msg in self._queued_messages:
+                msg = " ".join(msg.split())
                 preview = msg if len(msg) <= 60 else msg[:57] + "\u2026"
                 parts.append(("\u276f ", "bold"))
                 parts.append((preview, ""))
