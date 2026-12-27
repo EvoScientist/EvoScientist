@@ -14,7 +14,7 @@ import re
 import sys
 import threading
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar
@@ -426,33 +426,6 @@ def _unregister_stream_cancel_handle(
             _stream_cancel_handles.pop(scope_key, None)
 
 
-@asynccontextmanager
-async def _input_prompt_aside() -> AsyncIterator[None]:
-    """``in_terminal()`` that a stop can't leave half entered.
-
-    Cancelled while it waits for its turn, ``in_terminal()`` never gives the
-    terminal back, and the input prompt hangs when the user submits it. So
-    entering always finishes, and leaving always follows.
-
-    ``patch_stdout`` holds output back for a moment after each write. What the
-    turn printed for the question, such as the command to approve, has to get
-    its turn first, or it stays hidden until the question is answered.
-    """
-    from prompt_toolkit.application import (  # type: ignore[import-untyped]
-        in_terminal,
-    )
-
-    await asyncio.sleep(2 * getattr(sys.stdout, "sleep_between_writes", 0))
-    terminal = in_terminal()
-    entering = asyncio.ensure_future(terminal.__aenter__())
-    try:
-        await asyncio.shield(entering)
-        yield
-    finally:
-        await entering
-        await terminal.__aexit__(None, None, None)
-
-
 def _run_owned_questionary_prompt(
     question: Any,
     *,
@@ -467,6 +440,7 @@ def _run_owned_questionary_prompt(
     """
     from prompt_toolkit.application import (  # type: ignore[import-untyped]
         get_app_or_none,
+        in_terminal,
     )
 
     input_prompt = get_app_or_none()
@@ -474,7 +448,9 @@ def _run_owned_questionary_prompt(
     prompt_handle: RuntimeHandle[Any] | None = None
 
     async def _ask_over_input_prompt() -> Any:
-        async with _input_prompt_aside():
+        # patch_stdout prints late, and the command to approve has to show first.
+        await asyncio.sleep(2 * getattr(sys.stdout, "sleep_between_writes", 0))
+        async with in_terminal():
             return await question.ask_async()
 
     async def _ask() -> Any:

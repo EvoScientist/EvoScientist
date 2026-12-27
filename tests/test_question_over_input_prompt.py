@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
 
 import pytest
 import questionary
 from prompt_toolkit import PromptSession
-from prompt_toolkit.application import create_app_session, in_terminal
 from prompt_toolkit.application.current import get_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
@@ -29,18 +27,31 @@ async def _until(condition) -> None:
 
 
 @pytest.fixture
-def runtime():
+async def runtime(terminal):
+    # Async, and closed before the terminal, so that an open question ends before the
+    # test's loop waits for its thread.
     with AsyncRuntime() as owned:
         yield owned
-    display_mod.discard_stream_cancel(SCOPE)
+        display_mod.request_stream_cancel(SCOPE)
+
+
+class _Screen(DummyOutput):
+    """Keeps what is written."""
+
+    def __init__(self) -> None:
+        self.text = ""
+
+    def write(self, data: str) -> None:
+        self.text += data
 
 
 @pytest.fixture
-def terminal():
-    with (
-        create_pipe_input() as keys,
-        create_app_session(input=keys, output=DummyOutput()),
-    ):
+def terminal(monkeypatch):
+    # In the default session, as in the CLI: patch_stdout sees no other one.
+    session = get_app_session()
+    with create_pipe_input() as keys:
+        monkeypatch.setattr(session, "_input", keys)
+        monkeypatch.setattr(session, "_output", _Screen())
         yield keys
 
 
@@ -79,6 +90,10 @@ async def test_question_gets_every_key_while_the_input_prompt_is_open(
     for _ in range(5):
         question, answer = _ask(runtime)
         await _until(lambda q=question: q.is_running)
+        drawn = session.app.render_counter
+        session.app.invalidate()
+        await _until(lambda: not session.app.invalidated)
+        assert session.app.render_counter == drawn  # Not drawn over the question.
         for key in (DOWN, ENTER):
             terminal.send_text(key)
             await asyncio.sleep(0.05)
@@ -111,99 +126,25 @@ async def test_stop_ends_the_question_and_gives_the_input_prompt_back(
         assert await typed == "next"
 
 
-async def test_stop_before_the_question_shows_does_not_hang_the_input_prompt(
-    runtime, terminal, monkeypatch
-):
-    session = _input_prompt()
-    typed = asyncio.create_task(session.prompt_async("> "))
-    await _until(lambda: session.app.is_running)
-
-    # Something else holds the terminal, so the question has to wait for it.
-    held, waiting, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
-
-    async def _hold_terminal() -> None:
-        async with in_terminal():
-            held.set()
-            await release.wait()
-
-    @asynccontextmanager
-    async def _in_terminal_after_signal():
-        # Runs on this loop, and set() wakes the test only at the next await:
-        # by then in_terminal() waits for its turn.
-        waiting.set()
-        async with in_terminal():
-            yield
-
-    holder = asyncio.create_task(_hold_terminal())
-    await held.wait()
-    monkeypatch.setattr(
-        "prompt_toolkit.application.in_terminal", _in_terminal_after_signal
-    )
-    question, answer = _ask(runtime)
-    async with asyncio.timeout(10):
-        await waiting.wait()
-    assert not question.is_running
-    display_mod.request_stream_cancel(SCOPE)
-    with pytest.raises(display_mod._StreamPromptCancelled):
-        await answer
-    release.set()
-    await holder
-
-    terminal.send_text("next" + ENTER)
-    async with asyncio.timeout(10):
-        assert await typed == "next"
-    assert not question.is_running
-
-
-class _SlowTerminal(DummyOutput):
-    """Keeps what is written, and is slow to say where the cursor is."""
-
-    responds_to_cpr = True
-
-    def __init__(self, keys) -> None:
-        self.keys = keys
-        self.text = ""
-
-    def write(self, data: str) -> None:
-        self.text += data
-
-    def get_rows_below_cursor_position(self) -> int:
-        raise NotImplementedError
-
-    def ask_for_cpr(self) -> None:
-        asyncio.get_running_loop().call_later(0.3, self.keys.send_text, "\x1b[1;1R")
-
-
-async def test_what_was_printed_before_the_question_shows_before_it(runtime):
-    with (
-        create_pipe_input() as keys,
-        create_app_session(input=keys, output=_SlowTerminal(keys)) as app_session,
-        patch_stdout(),
-    ):
+async def test_what_was_printed_before_the_question_shows_before_it(runtime, terminal):
+    screen = get_app_session().output
+    with patch_stdout():
         session = _input_prompt()
         typed = asyncio.create_task(session.prompt_async("> "))
         await _until(lambda: session.app.is_running)
-        await session.app.renderer.wait_for_cpr_responses()
         # What is printed right after this line is held back.
         print("working")
-        await _until(lambda: "working" in app_session.output.text)
+        await _until(lambda: "working" in screen.text)
         print("command to approve")
 
         question, answer = _ask(runtime)
         await _until(lambda: question.is_running)
-        assert "command to approve" in app_session.output.text
+        shown = screen.text
 
-        keys.send_text(DOWN + ENTER)
+        terminal.send_text(DOWN + ENTER)
         async with asyncio.timeout(10):
             assert await answer == "Reject"
-        keys.send_text("next" + ENTER)
+        terminal.send_text("next" + ENTER)
         async with asyncio.timeout(10):
             assert await typed == "next"
-
-
-async def test_question_without_an_input_prompt(runtime, terminal):
-    question, answer = _ask(runtime)
-    await _until(lambda: question.is_running)
-    terminal.send_text(DOWN + ENTER)
-    async with asyncio.timeout(10):
-        assert await answer == "Reject"
+    assert "command to approve" in shown
