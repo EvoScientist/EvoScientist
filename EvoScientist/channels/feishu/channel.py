@@ -263,10 +263,10 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         "10003",  # invalid app_id
         "10014",  # invalid app_secret
         "99991401",  # permission denied
-        "99991663",  # no permission
         "99991672",  # feature not enabled
     )
     _rate_limit_patterns = ("99991400", "rate limit", "频率限制")
+    _REJECTED_TOKEN_CODE = 99991663  # access token invalid or expired
     _rate_limit_delay = 2.0
 
     def __init__(self, config: FeishuConfig):
@@ -558,6 +558,17 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         """Return a valid access token, refreshing if needed."""
         return await TokenMixin._ensure_token(self)
 
+    def _expire_rejected_token(self, code: int | None, headers: dict) -> None:
+        """Make the next ``_ensure_token`` fetch a new token if Feishu rejected this one.
+
+        A late rejection of an older token leaves a renewed one alone.
+        """
+        if (
+            code == self._REJECTED_TOKEN_CODE
+            and headers["Authorization"] == f"Bearer {self._access_token}"
+        ):
+            self._token_expires = 0
+
     # ── Send (template method overrides) ──────────────────────────
 
     async def _feishu_send(self, url: str, body: dict, headers: dict) -> None:
@@ -571,10 +582,16 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         data = resp.json()
         code = data.get("code")
         if code != 0:
+            self._expire_rejected_token(code, headers)
             raise RuntimeError(f"Feishu send failed ({code}): {data.get('msg', '')}")
 
     def _fallback_may_help(self, exc: RuntimeError) -> bool:
-        """False for a non-retryable or rate-limit error; a fallback would fail too."""
+        """False for a non-retryable, rate-limit or rejected-token error.
+
+        A fallback would fail too.
+        """
+        if str(self._REJECTED_TOKEN_CODE) in str(exc):
+            return False
         return self._extract_retry_after(exc) not in (None, self._rate_limit_delay)
 
     async def _send_chunk(
@@ -724,6 +741,7 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             )
         data = resp.json()
         if data.get("code") != 0:
+            self._expire_rejected_token(data.get("code"), headers)
             logger.error(f"Feishu upload failed: {data.get('msg')}")
             return None
         return data["data"]
