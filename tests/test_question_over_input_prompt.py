@@ -33,6 +33,8 @@ async def runtime(terminal):
     with AsyncRuntime() as owned:
         yield owned
         display_mod.request_stream_cancel(SCOPE)
+    # Else the stop would also cancel the next test's question.
+    display_mod.discard_stream_cancel(SCOPE)
 
 
 class _Screen(DummyOutput):
@@ -49,6 +51,8 @@ class _Screen(DummyOutput):
 def terminal(monkeypatch):
     # In the default session, as in the CLI: patch_stdout sees no other one.
     session = get_app_session()
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr(display_mod, "TYPING_PAUSE", 0)
     with create_pipe_input() as keys:
         monkeypatch.setattr(session, "_input", keys)
         monkeypatch.setattr(session, "_output", _Screen())
@@ -71,6 +75,7 @@ def _ask(runtime: AsyncRuntime):
         asyncio.to_thread(
             display_mod._run_owned_questionary_prompt,
             question,
+            [],
             runtime=runtime,
             cancel_scope=SCOPE,
         )
@@ -94,7 +99,8 @@ async def test_question_gets_every_key_while_the_input_prompt_is_open(
         session.app.invalidate()
         await _until(lambda: not session.app.invalidated)
         assert session.app.render_counter == drawn  # Not drawn over the question.
-        for key in (DOWN, ENTER):
+        # The second Enter must not answer the next question.
+        for key in (DOWN, ENTER * 2):
             terminal.send_text(key)
             await asyncio.sleep(0.05)
         async with asyncio.timeout(10):

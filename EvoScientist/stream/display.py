@@ -13,6 +13,7 @@ import os
 import re
 import sys
 import threading
+import time
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -40,6 +41,7 @@ from .state import (
 )
 from .utils import (
     EXECUTE_STATUS,
+    TYPING_PAUSE,
     DisplayLimits,
     ToolStatus,
     _tool_path_arg,
@@ -426,8 +428,48 @@ def _unregister_stream_cancel_handle(
             _stream_cancel_handles.pop(scope_key, None)
 
 
+async def _ask_when_typing_stops(question: Any, typed: list[Any]) -> Any:
+    """Ask *question* once nobody types.
+
+    What was typed while the agent worked is not an answer: it moves to *typed*.
+    """
+    from prompt_toolkit.application import get_app_session
+    from prompt_toolkit.input.typeahead import get_typeahead, store_typeahead
+    from prompt_toolkit.keys import Keys
+
+    if sys.stdin is None or not sys.stdin.isatty():
+        return await question.ask_async()  # Piped input is meant for the question.
+
+    terminal = get_app_session().input
+    opens_at = 0.0
+    with terminal.raw_mode():
+        while True:
+            keys = get_typeahead(terminal) + terminal.read_keys()
+            if any(press.key == Keys.ControlC for press in keys):
+                return None
+            # Flushed but not kept: a lone Escape would join the next key.
+            if keys or terminal.flush_keys():
+                if not opens_at:
+                    console.print(
+                        "[dim]  The question opens when you stop typing.[/dim]"
+                    )
+                opens_at = time.monotonic() + TYPING_PAUSE
+                typed += keys
+            elif time.monotonic() >= opens_at:
+                break
+            await asyncio.sleep(0.1)
+
+    answer = await question.ask_async()
+    keys = get_typeahead(terminal)  # Read together with the answer.
+    if any(press.key == Keys.ControlC for press in keys):
+        return None
+    store_typeahead(terminal, keys)
+    return answer
+
+
 def _run_owned_questionary_prompt(
     question: Any,
+    typed: list[Any],
     *,
     runtime: AsyncRuntime,
     cancel_scope: str | None,
@@ -451,11 +493,11 @@ def _run_owned_questionary_prompt(
         # patch_stdout prints late, and the command to approve has to show first.
         await asyncio.sleep(2 * getattr(sys.stdout, "sleep_between_writes", 0))
         async with in_terminal():
-            return await question.ask_async()
+            return await _ask_when_typing_stops(question, typed)
 
     async def _ask() -> Any:
         if input_loop is None:
-            return await question.ask_async()
+            return await _ask_when_typing_stops(question, typed)
         # The input prompt can only step aside on its own loop.
         return await asyncio.wrap_future(
             asyncio.run_coroutine_threadsafe(_ask_over_input_prompt(), input_loop)
@@ -2051,6 +2093,7 @@ def _run_streaming(
     if _media_sent is None:
         _media_sent = set()
     _MIN_THINKING_LEN = 200
+    typed: list[Any] = []  # Keys for the next input prompt, unless the turn is stopped.
 
     def _stopped_response() -> str:
         _, final_text = build_stopped_response_text(state.response_text)
@@ -2167,6 +2210,7 @@ def _run_streaming(
         step is still running, the thread's runs are cancelled and the pause is closed as
         stopped.
         """
+        typed.clear()
         _close_parked_turn(reason, stopped=True)
         return _stopped_response()
 
@@ -2487,6 +2531,7 @@ def _run_streaming(
                             question_runner=lambda question: (
                                 _run_owned_questionary_prompt(
                                     question,
+                                    typed,
                                     runtime=runtime,
                                     cancel_scope=cancel_scope,
                                 )
@@ -2520,6 +2565,7 @@ def _run_streaming(
                             if hitl_prompt_fn is not None or hitl_outcome_fn is not None
                             else lambda question: _run_owned_questionary_prompt(
                                 question,
+                                typed,
                                 runtime=runtime,
                                 cancel_scope=cancel_scope,
                             )
@@ -2560,6 +2606,12 @@ def _run_streaming(
 
             return (state.response_text or "").strip()
     finally:
+        if typed and not is_stream_cancel_requested(cancel_scope):
+            from prompt_toolkit.application import get_app_session
+            from prompt_toolkit.input.typeahead import get_typeahead, store_typeahead
+
+            terminal = get_app_session().input
+            store_typeahead(terminal, typed + get_typeahead(terminal))
         discard_stream_cancel(cancel_scope)
 
 
