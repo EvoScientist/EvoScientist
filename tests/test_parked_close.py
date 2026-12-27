@@ -767,7 +767,7 @@ async def test_a_stop_whose_cancel_fails_is_logged_not_raised(caplog):
 
     gateway.cancel = _failing_cancel
     with caplog.at_level(logging.WARNING, logger="EvoScientist"):
-        await close_stopped_pause(gateway, GraphTarget(), "t1")
+        assert await close_stopped_pause(gateway, GraphTarget(), "t1") is False
 
     assert len(caplog.records) == 1
     assert agent.updates == []
@@ -779,7 +779,7 @@ def _running_threads(threads_cls, state: dict):
     stream.run.status = "running"
     stream.run._add_run(None)
     return threads_cls(
-        threads=[{"thread_id": "t-srv"}],
+        threads=[{"thread_id": "t-srv", "status": "idle"}],
         states={"t-srv": state},
         streams={"t-srv": stream},
     )
@@ -815,7 +815,7 @@ async def test_cancel_stops_the_runs_waits_and_closes_the_pause(
     threads = _running_threads(_busy_for(2, base=writes), _parked_server_state())
     gateway = _server_gateway(threads)
 
-    await gateway.cancel(GraphTarget(), "t-srv")
+    assert await gateway.cancel(GraphTarget(), "t-srv") is True
 
     assert gateway.thread_store.client.runs.cancelled == [("t-srv", ["run-1"])]
     assert threads.order[:3] == ["busy", "busy", "idle"]
@@ -863,7 +863,7 @@ async def test_cancel_on_a_thread_with_nothing_pending_closes_nothing():
         "values": {"messages": [{"type": "human", "content": "go"}]},
     }
     threads = _ParkedServerThreads(
-        threads=[{"thread_id": "t-srv"}], states={"t-srv": state}
+        threads=[{"thread_id": "t-srv", "status": "idle"}], states={"t-srv": state}
     )
     gateway = _server_gateway(threads)
 
@@ -881,10 +881,22 @@ async def test_cancel_leaves_the_pause_when_the_run_does_not_stop_in_time(
     threads = _running_threads(_busy_for(10**6), _parked_server_state())
 
     with caplog.at_level(logging.WARNING, logger="EvoScientist"):
-        await _server_gateway(threads).cancel(GraphTarget(), "t-srv")
+        assert await _server_gateway(threads).cancel(GraphTarget(), "t-srv") is False
 
     assert "update" not in threads.order
     assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+
+async def test_failed_status_read_does_not_confirm_a_stop():
+    from EvoScientist.backends import stop_thread_runs
+
+    class _Offline(_ParkedServerThreads):
+        async def get(self, thread_id):
+            raise OSError("connection lost")
+
+    threads = _running_threads(_Offline, _parked_server_state())
+    assert not await stop_thread_runs(_server_gateway(threads), GraphTarget(), "t-srv")
+    assert threads.state_updates == []
 
 
 async def test_a_new_message_waits_for_a_busy_run_before_looking_for_a_pause(

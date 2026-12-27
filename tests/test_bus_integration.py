@@ -442,7 +442,7 @@ class TestBusInboundConsumer:
         )
 
         ack = await asyncio.wait_for(bus.consume_outbound(), timeout=1.0)
-        assert ack.content == "Stopped."
+        assert ack.content == "Stop requested."
         assert ack.reply_to == "msg-stop-active"
         assert display_mod.is_stream_cancel_requested(cancel_scope)
 

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Collection, Mapping
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Callable, Collection, Mapping
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias
 
 if TYPE_CHECKING:
@@ -127,6 +127,10 @@ class RunRequest:
     """Terminal process records to checkpoint with a notification message."""
     notified_async_runs: dict[str, str] | None = None
     """Map of async run IDs to task IDs announced in this notification message."""
+    on_stop_unconfirmed: Callable[[], None] | None = field(
+        default=None, compare=False, repr=False
+    )
+    """Notify a terminal that closing its stream did not confirm its run stopped."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,16 +305,16 @@ class GraphGateway(Protocol):
         has nothing in flight between turns and returns ``True`` at once.
         """
 
-    async def cancel(self, target: GraphTarget, thread_id: str) -> None:
+    async def cancel(self, target: GraphTarget, thread_id: str) -> bool:
         """Stop what runs on the thread and close what it left open as stopped.
 
         Closes a pause, and the calls a run cut mid-step left without a
         result; a clean thread with nothing running is left as it is. Raises
         when the thread could not be closed. A stop that does not settle
-        within a few seconds is logged: the runs may still be going, and the
+        within a few seconds returns ``False``: the runs may still be going, and the
         next message closes the pause once the thread is idle.
         A local backend's run is stopped by cancelling its task, so there it
-        only closes the thread.
+        only closes the thread. Returns ``True`` on confirmation.
         """
 
     async def queue_close(

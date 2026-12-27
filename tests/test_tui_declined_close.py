@@ -776,8 +776,9 @@ async def test_a_stop_while_the_channel_is_asked_closes_as_rejected(
     assert _close_waits(turn.gateway) == [0]
 
 
+@pytest.mark.parametrize("confirmed", [True, False])
 async def test_a_stop_while_the_channel_is_asked_cancels_a_busy_thread(
-    monkeypatch, workspace
+    monkeypatch, workspace, confirmed
 ):
     """The chat's /stop lands while the approval is asked: it cancels the
     runs rather than leaving the pause behind."""
@@ -795,6 +796,7 @@ async def test_a_stop_while_the_channel_is_asked_cancels_a_busy_thread(
     shown: list[str] = []
 
     def _record(app):
+        app._runtime_gateways.graph_gateway.stop_confirmed = confirmed
         monkeypatch.setattr(
             app, "_append_system", lambda text, **_k: shown.append(text)
         )
@@ -812,6 +814,7 @@ async def test_a_stop_while_the_channel_is_asked_cancels_a_busy_thread(
         )
     finally:
         display_mod.discard_stream_cancel("tui-stop-busy")
+    assert any("may still be running" in line for line in shown) is not confirmed
     assert _written(agent) == []
     assert len(turn.gateway.cancelled) == 1
 

@@ -748,7 +748,10 @@ async def test_cancel_before_the_run_leaves_the_thread_alone(
     assert (gateway.requests, gateway.cancelled) == ([], [])
 
 
-async def test_cancel_while_running_stops_the_thread(monkeypatch, tmp_path, config):
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_cancel_while_running_stops_the_thread(
+    monkeypatch, tmp_path, config, confirmed
+):
     hold = asyncio.Event()
     gateway = FakeGraphGateway(
         stream=scripted_stream([[{"type": "text", "content": "working"}]], hold=hold)
@@ -760,11 +763,13 @@ async def test_cancel_while_running_stops_the_thread(monkeypatch, tmp_path, conf
     async with asyncio.timeout(5):
         while not editor.updates:
             await asyncio.sleep(0.01)
+    gateway.stop_confirmed = confirmed
     await agent.cancel(session_id=sid)
     response = await asyncio.wait_for(turn, 5)
 
     assert response.stop_reason == "cancelled"
     assert gateway.cancelled == [sid]
+    assert ("may still be running" in str(editor.sent_to(sid))) is not confirmed
 
 
 @pytest.mark.parametrize("at", ["working", "Waiting for the other tasks"])

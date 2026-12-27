@@ -925,22 +925,29 @@ class EvoScientistAgent:
             raise asyncio.CancelledError
 
     async def _stop_thread(self, session: _Session) -> None:
-        from ..backends import close_stopped_pause, stop_thread_runs
+        from ..backends import STOP_UNCONFIRMED, close_stopped_pause, stop_thread_runs
 
         if session.phase in ("start", "late"):
             return  # what runs on the thread is another client's
         try:
             gateway = await self._ready_gateway()
             if session.phase == "permission":
-                await close_stopped_pause(gateway, session.target, session.session_id)
+                confirmed = await close_stopped_pause(
+                    gateway, session.target, session.session_id
+                )
             else:
-                await stop_thread_runs(gateway, session.target, session.session_id)
+                confirmed = await stop_thread_runs(
+                    gateway, session.target, session.session_id
+                )
         except Exception:
             logger.warning(
                 "Could not stop thread %s; the next message closes its pause",
                 session.session_id,
                 exc_info=True,
             )
+            confirmed = False
+        if not confirmed and session.cancelled:
+            session.notices.append(STOP_UNCONFIRMED)
 
     # --- the turn -----------------------------------------------------------
 

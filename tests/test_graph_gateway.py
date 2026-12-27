@@ -3246,7 +3246,11 @@ async def test_langgraph_server_gateway_repair_swallows_update_state_failure(
     )
 
 
-async def test_langgraph_server_gateway_cancels_only_its_run_on_consumer_abort():
+@pytest.mark.parametrize("status", ["interrupted", "running"])
+async def test_langgraph_server_gateway_cancels_only_its_run_on_consumer_abort(
+    monkeypatch, status
+):
+    monkeypatch.setattr("EvoScientist.gateway.server._CANCEL_SECONDS", 0.05)
     stream = FakeLangGraphThreadStream(
         "abc12345",
         events=[
@@ -3283,17 +3287,26 @@ async def test_langgraph_server_gateway_cancels_only_its_run_on_consumer_abort()
         async def cancel_many(self, *, thread_id: str, run_ids):
             cancel_calls.append((thread_id, list(run_ids)))
 
+        async def get(self, thread_id, run_id):
+            return {"status": status if run_id == "run-1" else "running"}
+
     client.runs = _FakeRunsClient()
 
     gateway = LangGraphServerGateway(
         LangGraphServerThreadStore(client=client),
     )
 
-    gen = gateway.stream_events(RunRequest(message="hi", thread_id="abc12345"))
+    import asyncio
+
+    warned = asyncio.Event()
+    gen = gateway.stream_events(
+        RunRequest(message="hi", thread_id="abc12345", on_stop_unconfirmed=warned.set)
+    )
     await gen.__anext__()
     await gen.aclose()
 
     assert cancel_calls == [("abc12345", ["run-1"])]
+    assert warned.is_set() == (status == "running")
 
 
 _PAUSE_VALUE = {

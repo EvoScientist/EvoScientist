@@ -2030,6 +2030,19 @@ def run_textual_interactive(
                     )
                     response_display.narration = None
 
+            _channel_turn = (
+                channel_hitl_fn is not None or channel_ask_user_fn is not None
+            )
+
+            def _warn_unconfirmed() -> None:
+                from ..backends import STOP_UNCONFIRMED
+
+                self._append_system(STOP_UNCONFIRMED, style="yellow")
+                if _channel_turn:
+                    _ch_mod.publish_to_channel_origin(
+                        thread_id_override or self._conversation_tid, STOP_UNCONFIRMED
+                    )
+
             async def _mark_cancelled_response() -> str:
                 previous_text = state.response_text or ""
                 current, final_segment, final_text = _stopped_response_after_narration(
@@ -2167,16 +2180,14 @@ def run_textual_interactive(
                 _tid = thread_id_override or self._conversation_tid
                 _target = GraphTarget(local_graph=agent, **self._dirs.metadata())
                 queued = reason in QUEUED_CLOSE_REASONS and not stopped
-                _channel_turn = (
-                    channel_hitl_fn is not None or channel_ask_user_fn is not None
-                )
 
                 async def _stop_runs() -> None:
                     # This also cancels the sub-agents left running at the pause.
                     for sa_w in detached_boxes.values():
                         sa_w.finalize()
                     detached_boxes.clear()
-                    await stop_thread_runs(graph_gateway, _target, _tid)
+                    if not await stop_thread_runs(graph_gateway, _target, _tid):
+                        _warn_unconfirmed()
 
                 async def _show_wait_notice() -> None:
                     self._append_system(REJECT_WAIT_NOTICE, style="yellow")
@@ -2245,6 +2256,8 @@ def run_textual_interactive(
                         and is_stream_cancel_requested(cancel_scope)
                     ):
                         await _stop_runs()
+                    elif stopped:
+                        _warn_unconfirmed()
                     # The close logged why (a close run on the server logs it there);
                     # the turn ends either way.
                     _channel_logger.debug(
@@ -2391,6 +2404,7 @@ def run_textual_interactive(
                                 goal_request=goal_request,
                                 bg_processes=bg_processes,
                                 notified_async_runs=notified_async_runs,
+                                on_stop_unconfirmed=_warn_unconfirmed,
                             )
                         ),
                         cancel_scope,

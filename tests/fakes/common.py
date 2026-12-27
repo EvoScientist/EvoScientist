@@ -382,6 +382,7 @@ class FakeGraphGateway(GraphGateway):
         self.idle_waits: list[tuple[str, float]] = []
         # The threads ``cancel`` was called for.
         self.cancelled: list[str] = []
+        self.stop_confirmed = True
         # ``queue_close`` calls as (thread_id, reason, interrupt_ids), and the
         # runs ``join_run`` waited for. A queued close closes the checkpoint
         # at once, as the server does on an idle thread; with ``hold_close``
@@ -546,8 +547,9 @@ class FakeGraphGateway(GraphGateway):
             return timeout > REJECT_WAIT_NOTICE_GRACE_SECONDS
         return self.idle
 
-    async def cancel(self, target: GraphTarget, thread_id: str) -> None:
+    async def cancel(self, target: GraphTarget, thread_id: str) -> bool:
         self.cancelled.append(thread_id)
+        return self.stop_confirmed
 
     async def queue_close(
         self,

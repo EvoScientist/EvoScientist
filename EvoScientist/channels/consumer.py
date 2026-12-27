@@ -575,6 +575,7 @@ class InboundConsumer:
         from ..backends import (
             QUEUED_CLOSE_NOTICE,
             QUEUED_CLOSE_REASONS,
+            STOP_UNCONFIRMED,
             close_parked_checkpoint,
             close_stopped_pause,
             is_interrupt_id,
@@ -597,9 +598,10 @@ class InboundConsumer:
                 on_busy=_notify,
             )
             return
+        confirmed = True
         try:
             if stopped:
-                await close_stopped_pause(
+                confirmed = await close_stopped_pause(
                     self.graph_gateway, self._target, thread_id, reason=reason
                 )
             else:
@@ -613,6 +615,9 @@ class InboundConsumer:
                 thread_id,
                 exc_info=True,
             )
+            confirmed = False
+        if stopped and not confirmed:
+            await self._reply(msg, STOP_UNCONFIRMED)
 
     async def _stream_with_hitl(
         self,

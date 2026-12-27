@@ -875,13 +875,18 @@ async def queue_pause_close(
         )
 
 
-async def stop_thread_runs(gateway, target, thread_id: str) -> None:
+STOP_UNCONFIRMED = (
+    "Stop requested, but the server has not confirmed it. The run may still be running."
+)
+
+
+async def stop_thread_runs(gateway, target, thread_id: str) -> bool:
     """Cancel the thread's runs and close its pause (``GraphGateway.cancel``).
 
-    A failure is logged, not raised: the turn ends either way.
+    Return whether the stop was confirmed. A failure still ends the turn.
     """
     try:
-        await gateway.cancel(target, thread_id)
+        return await gateway.cancel(target, thread_id)
     except Exception:
         logging.getLogger(__name__).warning(
             "Could not stop the runs on thread %s or close its pause; the "
@@ -889,12 +894,13 @@ async def stop_thread_runs(gateway, target, thread_id: str) -> None:
             thread_id,
             exc_info=True,
         )
+        return False
 
 
 async def close_stopped_pause(
     gateway, target, thread_id: str, *, reason: ParkedCloseReason = "rejected"
-) -> None:
-    """Close the pause a stop left open, without waiting.
+) -> bool:
+    """Report whether a stop at a pause was confirmed, without waiting for a sibling.
 
     A stop at an approval refuses it (``rejected``); one at a question
     withdraws it (``stopped``). When another task of the step is still
@@ -909,7 +915,8 @@ async def close_stopped_pause(
             gateway, target, thread_id, reason=reason, wait_seconds=0
         )
     except ThreadBusyError:
-        await stop_thread_runs(gateway, target, thread_id)
+        return await stop_thread_runs(gateway, target, thread_id)
+    return True
 
 
 def build_hitl_resume(interrupt_id: str, decisions: list[dict]) -> "Command":

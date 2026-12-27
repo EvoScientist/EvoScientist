@@ -2071,6 +2071,8 @@ def _run_streaming(
     _MIN_THINKING_LEN = 200
     typed: list[Any] = []  # Keys for the next input prompt, unless the turn is stopped.
 
+    stop_unconfirmed = threading.Event()
+
     def _stopped_response() -> str:
         _, final_text = build_stopped_response_text(state.response_text)
         state.response_text = final_text
@@ -2101,6 +2103,7 @@ def _run_streaming(
                 goal_request=goal_request,
                 bg_processes=bg_processes,
                 notified_async_runs=notified_async_runs,
+                on_stop_unconfirmed=stop_unconfirmed.set,
             )
         )
         try:
@@ -2277,7 +2280,10 @@ def _run_streaming(
             from .replay import late_results
 
             if stopped:
-                await close_stopped_pause(gateway, target, thread_id, reason=reason)
+                if not await close_stopped_pause(
+                    gateway, target, thread_id, reason=reason
+                ):
+                    stop_unconfirmed.set()
                 return
             if queued and not joined:
                 await queue_pause_close(
@@ -2338,9 +2344,14 @@ def _run_streaming(
             if queued and not closed:
                 from ..backends import stop_thread_runs
 
-                runtime.run_sync(lambda: stop_thread_runs(gateway, target, thread_id))
+                if not runtime.run_sync(
+                    lambda: stop_thread_runs(gateway, target, thread_id)
+                ):
+                    stop_unconfirmed.set()
                 _show_detached_ends(cut=True)
         except Exception:
+            if stopped:
+                stop_unconfirmed.set()
             # The close logged why (a close run on the server logs it there);
             # the turn ends either way.
             _logger.debug(
@@ -2459,6 +2470,10 @@ def _run_streaming(
                 except concurrent.futures.CancelledError:
                     if not is_stream_cancel_requested(cancel_scope):
                         raise
+                    # The runtime can stop waiting for cancellation before the
+                    # server's deadline. Do not lose the notice on loop shutdown.
+                    if stream_handle is not None and not stream_handle.wait_settled(0):
+                        stop_unconfirmed.set()
                     _stopped_response()
                 finally:
                     if stream_handle is not None:
@@ -2589,6 +2604,14 @@ def _run_streaming(
             terminal = get_app_session().input
             store_typeahead(terminal, typed + get_typeahead(terminal))
         discard_stream_cancel(cancel_scope)
+        if stop_unconfirmed.is_set():
+            from ..backends import STOP_UNCONFIRMED
+
+            console.print(f"[yellow]{STOP_UNCONFIRMED}[/yellow]")
+            if hitl_outcome_fn is not None or ask_user_prompt_fn is not None:
+                from ..cli.channel import publish_to_channel_origin
+
+                publish_to_channel_origin(thread_id, STOP_UNCONFIRMED)
 
 
 # ---------------------------------------------------------------------------

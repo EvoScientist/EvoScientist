@@ -96,6 +96,41 @@ def test_cancel_interrupts_stalled_stream_and_closes_it_in_consumer_task():
     assert result["response"] == "[Stopped.]"
 
 
+def test_unsettled_stream_warns_before_returning(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    started = threading.Event()
+    printed = []
+    monkeypatch.setattr(
+        display_mod.console, "print", lambda text, **kw: printed.append(str(text))
+    )
+
+    async def stream(_request):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+            yield {}
+        finally:
+            await asyncio.Event().wait()
+
+    with AsyncRuntime(cancellation_timeout=0) as runtime, ThreadPoolExecutor(1) as pool:
+        worker = pool.submit(
+            display_mod._run_streaming,
+            None,
+            "hello",
+            "t1",
+            False,
+            True,
+            runtime=runtime,
+            gateway=FakeGraphGateway(stream=stream),
+            cancel_scope="unsettled",
+        )
+        assert started.wait(2)
+        display_mod.request_stream_cancel("unsettled")
+        worker.result(timeout=2)
+        assert sum("may still be running" in line for line in printed) == 1
+
+
 def test_cancelled_stream_does_not_repaint_final_live_frame():
     """Late stream cleanup must not overwrite a newer frontend frame."""
     live = MagicMock()
