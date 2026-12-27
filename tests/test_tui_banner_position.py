@@ -1,17 +1,12 @@
 """Regression tests for issue #301: banner position after /new.
 
-PR #262 ("free-scrolling") replaced per-mount ``scroll_end()`` calls with an
-explicit anchor engaged at the end of every stream.  The anchor keeps the
-viewport pinned relative to the bottom of the previous content, so when the
-user runs ``/new`` after a long conversation, ``clear_chat`` removes every
-child while the container is still anchored.  Textual then computes a relative
-scroll position against empty content — ``scroll_y`` ends up negative
-(observed: ``-7``) and the welcome banner is pushed below the visible
-viewport.
+A turn anchors the chat to its end, and Textual keeps an anchored widget there
+also when its content fits: after ``/new`` had removed a long conversation,
+``scroll_y`` was negative (observed: ``-7``) and the welcome banner was pushed
+below the top.
 
-The fix in :meth:`EvoTextualInteractiveApp.clear_chat` resets the viewport to
-the top after the wipe.  These tests boot the real TUI class via Textual's
-pilot so they exercise the actual production code path.
+These tests boot the real TUI class via Textual's pilot so they exercise the
+actual production code path.
 """
 
 from __future__ import annotations
@@ -20,7 +15,14 @@ import pytest
 
 pytest.importorskip("textual")
 
-from tests.fakes.tui import capture_app
+from tests.fakes.common import FakeGraphGateway
+from tests.fakes.tui import (
+    FINISHED_REPLY,
+    capture_app,
+    finish_turns,
+    prepare_app,
+    submit,
+)
 
 # ---------------------------------------------------------------------------
 # Tests
@@ -30,13 +32,7 @@ from tests.fakes.tui import capture_app
 async def test_clear_chat_resets_scroll_after_long_anchored_conversation(
     monkeypatch, workspace
 ):
-    """Repro of issue #301: clear after a long anchored stream → banner on top.
-
-    Anchor is engaged (``_anchor_released`` False) at the end of every stream.
-    Without the fix, ``clear_chat`` leaves ``scroll_y`` at an invalid value
-    (negative or non-zero) because Textual keeps the relative scroll pinned to
-    the now-empty bottom of the previous content.
-    """
+    """Repro of issue #301: clear after a long anchored stream → banner on top."""
 
     from textual.containers import VerticalScroll
     from textual.widgets import Static
@@ -58,6 +54,7 @@ async def test_clear_chat_resets_scroll_after_long_anchored_conversation(
         assert chat.scroll_y > 0, "precondition: viewport must be scrolled"
 
         app.clear_chat()
+        assert chat.scroll_y == 0, "an empty window would be drawn first"
         app._append_system("New session: tid", style="green")
         await pilot.pause()
         await pilot.pause()
@@ -82,7 +79,7 @@ async def test_clear_chat_with_anchor_released_also_resets(monkeypatch, workspac
             await chat.mount(Static(f"msg {i}\n" * 2))
         await pilot.pause()
         chat.anchor()
-        chat.scroll_to(y=80, animate=False)
+        chat.scroll_to(y=80, animate=False, immediate=True)
         await pilot.pause()
 
         app.clear_chat()
@@ -98,14 +95,8 @@ async def test_clear_chat_then_full_user_turn_keeps_banner_at_top(
     monkeypatch, workspace
 ):
     """Repro of the user-reported scenario: clear → mount welcome banner →
-    mount new-session → mount user message → mount assistant reply, in a
-    normal-sized terminal where the resulting content fits in the viewport.
-
-    The original ``scroll_home`` fix was defeated by the anchor being
-    re-engaged on subsequent mounts (e.g. when ``append_system`` runs in
-    ``start_new_session``).  The current fix releases the anchor and forces
-    an immediate scroll, so the banner sits at ``scroll_y == 0`` after the
-    wipe even when more widgets are mounted afterwards.
+    mount new-session → a full turn, in a normal-sized terminal where the
+    resulting content fits in the viewport.
     """
 
     from textual.containers import VerticalScroll
@@ -136,21 +127,9 @@ async def test_clear_chat_then_full_user_turn_keeps_banner_at_top(
         await pilot.pause()
         await pilot.pause()
 
-        # User types "hello" — _run_turn mounts UserMessage then calls
-        # ``container.scroll_end(animate=False)`` (line 1305 in the
-        # real code).  In a tall viewport this still lands at scroll_y
-        # == 0 because content fits.
-        from EvoScientist.cli.widgets.assistant_message import AssistantMessage
-        from EvoScientist.cli.widgets.user_message import UserMessage
-
-        await chat.mount(UserMessage("hello"))
-        chat.scroll_end(animate=False)
-        await pilot.pause()
-
-        await chat.mount(
-            AssistantMessage("Hello. What research problem are we working on today?")
-        )
-        await pilot.pause()
+        prepare_app(app, workspace, FakeGraphGateway(events=FINISHED_REPLY))
+        await submit(app, "hello")
+        await finish_turns(app, pilot)
         await pilot.pause()
 
         _assert_banner_at_top(
@@ -163,91 +142,6 @@ async def test_clear_chat_then_full_user_turn_keeps_banner_at_top(
                 f"content={chat.content_size.height})"
             ),
         )
-
-
-async def test_short_turn_keeps_banner_at_top_after_layout_refresh(
-    monkeypatch, workspace
-):
-    """Regression for the second symptom of issue #301: after a short
-    user/assistant turn that fits in the viewport, end-of-stream
-    ``_anchor_chat`` must NOT leave the chat anchored.
-
-    Why: Textual's compositor (``textual._compositor``) writes ``scroll_y``
-    via ``set_reactive`` (bypassing the validator) whenever a widget is
-    anchored. If the anchored widget's content is shorter than the
-    viewport, ``scroll_y`` goes negative on the next layout pass and the
-    welcome banner drops below the visible region. The fix in
-    ``_anchor_chat`` only engages the anchor when content actually
-    overflows (``max_scroll_y > 0``).
-    """
-
-    from textual.containers import VerticalScroll
-    from textual.widgets import Static
-
-    from EvoScientist.cli.widgets.assistant_message import AssistantMessage
-    from EvoScientist.cli.widgets.user_message import UserMessage
-
-    app = await capture_app(monkeypatch, workspace)
-    # Tall terminal: welcome + a short exchange fits with room to spare,
-    # which is exactly the bug condition (content < viewport).
-    async with app.run_test(size=(80, 40)) as pilot:
-        await pilot.pause()
-        chat = app.query_one("#chat", VerticalScroll)
-        welcome = app.query_one("#welcome", Static)
-
-        await chat.mount(UserMessage("hi"))
-        await pilot.pause()
-        await chat.mount(AssistantMessage("Hi. What are you looking to work on today?"))
-        await pilot.pause()
-
-        # End-of-stream re-anchor (matches _stream_with_widgets).
-        app._anchor_chat(chat)
-        await pilot.pause()
-
-        # Any subsequent mount triggers a layout refresh — this is when
-        # the compositor would push scroll_y negative without the fix.
-        # In production this happens via Markdown re-renders, status-bar
-        # updates, the system "usage" line, etc.
-        await chat.mount(Static("trailing line\n"))
-        await pilot.pause()
-        await pilot.pause()
-
-        _assert_banner_at_top(chat, welcome, label="after short turn + trailing mount")
-
-
-async def test_long_turn_keeps_viewport_pinned_to_bottom(monkeypatch, workspace):
-    """When the conversation overflows, ``_anchor_chat`` must still engage
-    the anchor so streaming output remains visible. The issue #301 fix
-    only suppresses anchoring when content fits — long content must
-    continue to behave as before.
-    """
-
-    from textual.containers import VerticalScroll
-    from textual.widgets import Static
-
-    app = await capture_app(monkeypatch, workspace)
-    async with app.run_test(size=(80, 24)) as pilot:
-        await pilot.pause()
-        chat = app.query_one("#chat", VerticalScroll)
-
-        for i in range(50):
-            await chat.mount(Static(f"prior message {i}\n" * 2))
-        await pilot.pause()
-
-        app._anchor_chat(chat)
-        await pilot.pause()
-        assert chat.scroll_y == chat.max_scroll_y, (
-            "long content must anchor to bottom after _anchor_chat"
-        )
-
-        # Trailing mount must keep the viewport pinned to the new bottom.
-        await chat.mount(Static("trailing line\n"))
-        await pilot.pause()
-        await pilot.pause()
-        assert chat.scroll_y == chat.max_scroll_y, (
-            "anchored viewport must follow new bottom after trailing mount"
-        )
-        assert chat.scroll_y > 0, "long content must have positive scroll_y"
 
 
 # ---------------------------------------------------------------------------
@@ -266,7 +160,7 @@ def _assert_banner_at_top(chat, welcome, label: str = "") -> None:
     suffix = f" ({label})" if label else ""
     assert chat.children[0] is welcome, f"welcome must remain first child{suffix}"
     assert chat.scroll_y >= 0, (
-        f"banner must not be pushed above viewport{suffix}, scroll_y={chat.scroll_y}"
+        f"banner must not be pushed below the top{suffix}, scroll_y={chat.scroll_y}"
     )
     assert chat.scroll_y <= 1, (
         f"banner must stay at top{suffix}, scroll_y={chat.scroll_y}"

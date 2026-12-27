@@ -16,6 +16,7 @@ from ...stream.utils import (
     failure_summary,
     format_tool_compact_with_result,
 )
+from .chat_scroll import keep_start_in_view
 from .timestamp_mixin import show_timestamp_toast
 
 _SPINNER_FRAMES = "\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f"
@@ -283,6 +284,7 @@ class ToolCallWidget(Vertical):
                 output_w.update(
                     Text("  [click to expand diff]", style="dim italic"),
                 )
+            keep_start_in_view(self)
             return
 
         if not self._should_collapse():
@@ -301,6 +303,7 @@ class ToolCallWidget(Vertical):
             output_w.update(
                 Text("  [click to expand output]", style="dim italic"),
             )
+        keep_start_in_view(self)
 
     def _stop_timer(self) -> None:
         if self._timer_handle is not None:

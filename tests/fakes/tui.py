@@ -115,6 +115,8 @@ async def capture_app(monkeypatch, workspace, *, show_thinking: bool = False) ->
             "EvoTextualInteractiveApp was not captured — _no_run was never "
             "called, meaning the factory crashed before constructing the app."
         )
+    # Whatever the developer's TEXTUAL_ANIMATIONS says.
+    app.animation_level = "full"
     return app
 
 
