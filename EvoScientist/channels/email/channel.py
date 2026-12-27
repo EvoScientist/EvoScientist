@@ -95,6 +95,7 @@ class EmailChannel(Channel, PollingMixin):
         self._imap_generation: int = 0
         self._pending_imap: imaplib.IMAP4_SSL | imaplib.IMAP4 | None = None
         self._worker_state = threading.local()
+        self._processed_unseen_mids: set[bytes] = set()
 
     async def start(self) -> None:
         cfg = self.config
@@ -117,6 +118,7 @@ class EmailChannel(Channel, PollingMixin):
             self._imap_generation += 1
             active, self._imap = self._imap, None
             pending, self._pending_imap = self._pending_imap, None
+            self._processed_unseen_mids.clear()
         if pending is not None and pending is not active:
             self._interrupt_imap_socket(pending)
         if active is not None:
@@ -255,8 +257,13 @@ class EmailChannel(Channel, PollingMixin):
         for m in messages:
             mid = m.pop("_imap_mid", None)
             await self._process_email(m)
-            if self.config.mark_seen and mid is not None:
-                await loop.run_in_executor(None, self._mark_seen, mid, gen)
+            if mid is not None:
+                if self.config.mark_seen:
+                    await loop.run_in_executor(None, self._mark_seen, mid, gen)
+                else:
+                    with self._imap_lock:
+                        if self._imap_generation == gen:
+                            self._processed_unseen_mids.add(mid)
 
     def _fetch_unseen_for_poll(self, generation: int) -> list[dict]:
         return self._fetch_unseen(generation, mark_seen=False)
@@ -296,7 +303,16 @@ class EmailChannel(Channel, PollingMixin):
                 st, data = conn.search(None, "UNSEEN")
                 if st != "OK":
                     return []
-                for mid in data[0].split()[-20:]:
+                all_mids = data[0].split()
+                if not self.config.mark_seen:
+                    with self._imap_lock:
+                        self._processed_unseen_mids.intersection_update(all_mids)
+                        mids = [
+                            m for m in all_mids if m not in self._processed_unseen_mids
+                        ][-20:]
+                else:
+                    mids = all_mids[-20:]
+                for mid in mids:
                     if self._imap_generation != gen:
                         break
                     try:
@@ -377,7 +393,7 @@ class EmailChannel(Channel, PollingMixin):
                             "references": msg.get("References", ""),
                             "attachments": attachments,
                         }
-                        if not should_mark_seen and self.config.mark_seen:
+                        if mark_seen is False:
                             entry["_imap_mid"] = mid
                         results.append(entry)
                         if should_mark_seen:
@@ -387,8 +403,17 @@ class EmailChannel(Channel, PollingMixin):
                                 logger.error(f"IMAP store \\Seen failed: {e}")
                                 self._discard_imap(conn)
                                 break
+                        elif mark_seen is None and not self.config.mark_seen:
+                            with self._imap_lock:
+                                if self._imap_generation == gen:
+                                    self._processed_unseen_mids.add(mid)
                     except _LocalStorageError as e:
                         logger.error(f"IMAP fetch: {e}")
+                        continue
+                    except (OSError, EOFError, imaplib.IMAP4.error):
+                        raise
+                    except Exception as e:
+                        logger.error(f"IMAP message parse failed for {mid!r}: {e}")
                         continue
             except (OSError, EOFError, imaplib.IMAP4.error) as e:
                 logger.error(f"IMAP fetch: {e}")
@@ -418,7 +443,10 @@ class EmailChannel(Channel, PollingMixin):
         if not payload:
             return ""
         charset = part.get_content_charset() or "utf-8"
-        return payload.decode(charset, errors="replace")
+        try:
+            return payload.decode(charset, errors="replace")
+        except LookupError:
+            return payload.decode("utf-8", errors="replace")
 
     async def _process_email(self, m: dict) -> None:
         subject = m["subject"]

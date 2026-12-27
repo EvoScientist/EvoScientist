@@ -110,11 +110,13 @@ def _serve_session(
     on_fetch: tuple[threading.Event, threading.Event] | None = None,
     commands_seen: list[str] | None = None,
     stored_ids: list[str] | None = None,
+    seen_ids: list[str] | None = None,
 ) -> None:
     conn.settimeout(2.0)
     conn.sendall(b"* OK local fake IMAP ready\r\n")
     state = "NONAUTH"
     searches = 0
+    server_seen: set[str] = set()
     while not stop.is_set():
         try:
             line = _readline(conn)
@@ -166,15 +168,15 @@ def _serve_session(
                 return
             searches += 1
             if raw_messages is not None:
-                ids = (
-                    (" " + " ".join(raw_messages.keys())).encode()
-                    if raw_messages
-                    else b""
-                )
+                unseen = [k for k in raw_messages if k not in server_seen]
+                ids = (" " + " ".join(unseen)).encode() if unseen else b""
             else:
                 ids = (
                     b" 1"
-                    if (message_body is not None or raw_message is not None)
+                    if (
+                        (message_body is not None or raw_message is not None)
+                        and "1" not in server_seen
+                    )
                     else b""
                 )
             conn.sendall(b"* SEARCH" + ids + b"\r\n")
@@ -182,11 +184,16 @@ def _serve_session(
             if drop_after_first_search and searches == 1:
                 return
         elif cmd == "FETCH":
-            mid = parts[2].split()[0] if len(parts) > 2 else "1"
+            fetch_args = parts[2] if len(parts) > 2 else ""
+            mid = fetch_args.split()[0] if fetch_args else "1"
             if on_fetch is not None and mid == "2":
                 entered, release = on_fetch
                 entered.set()
                 release.wait(timeout=5.0)
+            if "PEEK" not in fetch_args.upper():
+                server_seen.add(mid)
+                if seen_ids is not None and mid not in seen_ids:
+                    seen_ids.append(mid)
             if raw_messages is not None and mid in raw_messages:
                 raw = raw_messages[mid]
             else:
@@ -202,8 +209,14 @@ def _serve_session(
                 + f"{tag} OK FETCH completed\r\n".encode()
             )
         elif cmd == "STORE":
-            if stored_ids is not None and len(parts) > 2:
-                stored_ids.append(parts[2].split()[0])
+            if len(parts) > 2:
+                mid = parts[2].split()[0]
+                if stored_ids is not None:
+                    stored_ids.append(mid)
+                if "\\SEEN" in parts[2].upper():
+                    server_seen.add(mid)
+                    if seen_ids is not None and mid not in seen_ids:
+                        seen_ids.append(mid)
             if silent_on_store:
                 stop.wait(timeout=5.0)
                 return
@@ -687,6 +700,7 @@ def test_stop_during_poll_once_never_marks_undelivered_messages_seen(monkeypatch
     fetch_entered = threading.Event()
     release_fetch = threading.Event()
     stored_ids: list[str] = []
+    seen_ids: list[str] = []
 
     server = _LocalIMAPServer(
         [
@@ -699,6 +713,7 @@ def test_stop_during_poll_once_never_marks_undelivered_messages_seen(monkeypatch
                 },
                 on_fetch=(fetch_entered, release_fetch),
                 stored_ids=stored_ids,
+                seen_ids=seen_ids,
             )
         ]
     )
@@ -726,6 +741,7 @@ def test_stop_during_poll_once_never_marks_undelivered_messages_seen(monkeypatch
         monkeypatch.setattr(EmailChannel, "_imap_timeout", 2.0)
         asyncio.run(_run())
         assert stored_ids == []
+        assert seen_ids == []
     finally:
         release_fetch.set()
         server.close()
@@ -737,6 +753,7 @@ def test_local_attachment_write_error_skips_only_failing_message_and_fetches_lat
     """An attachment write error on message 1 must not abort fetching message 2
     or drop the healthy IMAP session."""
     stored_ids: list[str] = []
+    seen_ids: list[str] = []
     server = _LocalIMAPServer(
         [
             lambda c, s: _serve_session(
@@ -747,6 +764,7 @@ def test_local_attachment_write_error_skips_only_failing_message_and_fetches_lat
                     "2": _sample_rfc822("second mail ok", "<m2@example.com>"),
                 },
                 stored_ids=stored_ids,
+                seen_ids=seen_ids,
             ),
         ]
     )
@@ -774,6 +792,101 @@ def test_local_attachment_write_error_skips_only_failing_message_and_fetches_lat
         assert msgs[0]["body"].strip() == "second mail ok"
         assert ch._imap is first_conn
         assert stored_ids == ["2"]
+        assert seen_ids == ["2"]
         assert server.connections == 1
+    finally:
+        server.close()
+
+
+def test_mark_seen_false_advances_past_20_unread_messages_without_marking_seen():
+    """With 21 unread messages and mark_seen=False, repeated polls must deliver
+    all 21 (including message 1) without setting \\Seen on the server."""
+    seen_ids: list[str] = []
+    raw_messages = {
+        str(i): _sample_rfc822(f"msg-{i}", f"<m{i}@example.com>") for i in range(1, 22)
+    }
+    server = _LocalIMAPServer(
+        [
+            lambda c, s: _serve_session(
+                c,
+                s,
+                raw_messages=raw_messages,
+                seen_ids=seen_ids,
+            )
+        ]
+    )
+
+    async def _run():
+        ch = EmailChannel(
+            EmailConfig(
+                imap_host=server.host,
+                imap_port=server.port,
+                imap_username="bot@example.com",
+                imap_password="secret",
+                imap_use_ssl=False,
+                mark_seen=False,
+            )
+        )
+        delivered: list[str] = []
+
+        async def _capture(m: dict) -> None:
+            delivered.append(m["body"].strip())
+
+        ch._process_email = _capture  # type: ignore[method-assign]
+        ch._connect_imap()
+        await ch._poll_once()
+        await ch._poll_once()
+        await ch._poll_once()
+        return delivered
+
+    try:
+        delivered = asyncio.run(_run())
+        assert len(delivered) == 21
+        assert "msg-1" in delivered
+        assert set(delivered) == {f"msg-{i}" for i in range(1, 22)}
+        assert seen_ids == []
+    finally:
+        server.close()
+
+
+def test_unknown_charset_does_not_abort_batch():
+    """An email declaring an unknown charset must not abort fetching later mail."""
+    bad_charset_raw = (
+        b"From: alice@example.com\r\n"
+        b"To: bot@example.com\r\n"
+        b"Subject: Bad Charset\r\n"
+        b"Message-ID: <bad-charset@example.com>\r\n"
+        b'Content-Type: text/plain; charset="x-unknown-encoding"\r\n'
+        b"\r\n"
+        b"hello with unknown charset\r\n"
+    )
+    server = _LocalIMAPServer(
+        [
+            lambda c, s: _serve_session(
+                c,
+                s,
+                raw_messages={
+                    "1": bad_charset_raw,
+                    "2": _sample_rfc822("second valid mail", "<m2@example.com>"),
+                },
+            )
+        ]
+    )
+    try:
+        ch = EmailChannel(
+            EmailConfig(
+                imap_host=server.host,
+                imap_port=server.port,
+                imap_username="bot@example.com",
+                imap_password="secret",
+                imap_use_ssl=False,
+                mark_seen=True,
+            )
+        )
+        ch._connect_imap()
+        msgs = ch._fetch_unseen()
+        bodies = [m["body"].strip() for m in msgs]
+        assert "second valid mail" in bodies
+        assert "hello with unknown charset" in bodies
     finally:
         server.close()
