@@ -8,10 +8,16 @@ from textual.errors import NoWidget
 from textual.geometry import Offset
 from textual.screen import Screen
 from textual.widget import Widget
+from textual.widgets import Tooltip
 
 
 class ChatScreen(Screen):
     """A screen that keeps the mouse over an answer from ending the app."""
+
+    def on_mount(self) -> None:
+        # A table cell's tooltip is its text. Read as markup, "[/path]" would raise.
+        self.query(Tooltip).remove()
+        self.mount(Tooltip(markup=False))
 
     def get_widget_and_offset_at(
         self, x: int, y: int
