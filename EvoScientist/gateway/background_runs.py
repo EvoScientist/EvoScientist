@@ -579,7 +579,8 @@ async def alaunch_background_run(
             thread_id,
             name=request.name,
         )
-        payload = request.run_payload(thread_id)
+        # Payload builders can resolve workspace paths and read memory files.
+        payload = await asyncio.to_thread(request.run_payload, thread_id)
         run_id = await _acreate_run(
             client,
             thread_id=thread_id,

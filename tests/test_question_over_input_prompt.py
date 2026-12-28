@@ -1,0 +1,182 @@
+"""A question asked while the classic CLI's input prompt is open gets every key."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+import questionary
+from prompt_toolkit import PromptSession
+from prompt_toolkit.application.current import get_app_session
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.patch_stdout import patch_stdout
+
+from EvoScientist.runtime import AsyncRuntime
+from EvoScientist.stream import display as display_mod
+
+DOWN = "\x1b[B"
+ENTER = "\r"
+SCOPE = "question-over-input-prompt"
+
+
+async def _until(condition) -> None:
+    async with asyncio.timeout(10):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+@pytest.fixture
+async def runtime(terminal):
+    # Async, and closed before the terminal, so that an open question ends before the
+    # test's loop waits for its thread.
+    with AsyncRuntime() as owned:
+        yield owned
+        display_mod.request_stream_cancel(SCOPE)
+    # Else the stop would also cancel the next test's question.
+    display_mod.discard_stream_cancel(SCOPE)
+
+
+class _Screen(DummyOutput):
+    """Keeps what is written."""
+
+    def __init__(self) -> None:
+        self.text = ""
+
+    def write(self, data: str) -> None:
+        self.text += data
+
+
+@pytest.fixture
+def terminal(monkeypatch):
+    # In the default session, as in the CLI: patch_stdout sees no other one.
+    session = get_app_session()
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr(display_mod, "TYPING_PAUSE", 0)
+    with create_pipe_input() as keys:
+        monkeypatch.setattr(session, "_input", keys)
+        monkeypatch.setattr(session, "_output", _Screen())
+        yield keys
+
+
+def _input_prompt() -> PromptSession:
+    # With its own output, the prompt works the same whatever TERM is.
+    session = PromptSession(output=get_app_session().output)
+    # Half a second after a key, a prompt collects what is left of an escape
+    # sequence. The Windows pipe input would also give it the question's keys.
+    session.app.ttimeoutlen = 0
+    return session
+
+
+def _ask(runtime: AsyncRuntime):
+    """Ask from a worker thread, as a turn of the classic CLI does."""
+    question = questionary.select("Approval required", choices=["Approve", "Reject"])
+    answer = asyncio.create_task(
+        asyncio.to_thread(
+            display_mod._run_owned_questionary_prompt,
+            question,
+            [],
+            runtime=runtime,
+            cancel_scope=SCOPE,
+        )
+    )
+    return question.application, answer
+
+
+async def test_question_gets_every_key_while_the_input_prompt_is_open(
+    runtime, terminal
+):
+    session = _input_prompt()
+    typed = asyncio.create_task(session.prompt_async("> "))
+    await _until(lambda: session.app.is_running)
+    terminal.send_text("dra")
+    await _until(lambda: session.default_buffer.text == "dra")
+
+    for _ in range(5):
+        question, answer = _ask(runtime)
+        await _until(lambda q=question: q.is_running)
+        drawn = session.app.render_counter
+        session.app.invalidate()
+        await _until(lambda: not session.app.invalidated)
+        assert session.app.render_counter == drawn  # Not drawn over the question.
+        # The second Enter must not answer the next question.
+        for key in (DOWN, ENTER * 2):
+            terminal.send_text(key)
+            await asyncio.sleep(0.05)
+        async with asyncio.timeout(10):
+            assert await answer == "Reject"
+
+    # The input prompt is back, with what was typed before the questions.
+    assert not typed.done()
+    terminal.send_text("ft" + ENTER)
+    async with asyncio.timeout(10):
+        assert await typed == "draft"
+
+
+async def test_stop_ends_the_question_and_gives_the_input_prompt_back(
+    runtime, terminal
+):
+    session = _input_prompt()
+    typed = asyncio.create_task(session.prompt_async("> "))
+    await _until(lambda: session.app.is_running)
+
+    question, answer = _ask(runtime)
+    await _until(lambda: question.is_running)
+    display_mod.request_stream_cancel(SCOPE)
+    with pytest.raises(display_mod._StreamPromptCancelled):
+        await answer
+    await _until(lambda: not question.is_running)
+
+    terminal.send_text("next" + ENTER)
+    async with asyncio.timeout(10):
+        assert await typed == "next"
+
+
+async def test_what_was_printed_before_the_question_shows_before_it(runtime, terminal):
+    screen = get_app_session().output
+    with patch_stdout():
+        session = _input_prompt()
+        typed = asyncio.create_task(session.prompt_async("> "))
+        await _until(lambda: session.app.is_running)
+        # What is printed right after this line is held back.
+        print("working")
+        await _until(lambda: "working" in screen.text)
+        print("command to approve")
+
+        question, answer = _ask(runtime)
+        await _until(lambda: question.is_running)
+        shown = screen.text
+
+        terminal.send_text(DOWN + ENTER)
+        async with asyncio.timeout(10):
+            assert await answer == "Reject"
+        terminal.send_text("next" + ENTER)
+        async with asyncio.timeout(10):
+            assert await typed == "next"
+    assert "command to approve" in shown
+
+
+async def test_typing_into_the_input_prompt_holds_the_question_back(
+    runtime, terminal, monkeypatch
+):
+    monkeypatch.setattr(display_mod, "TYPING_PAUSE", 0.5)
+    with patch_stdout():
+        session = _input_prompt()
+        line = asyncio.create_task(session.prompt_async("> "))
+        await _until(lambda: session.app.is_running)
+        terminal.send_text("pl")
+        await _until(lambda: session.default_buffer.text == "pl")
+
+        question, answer = _ask(runtime)
+        for key in "ot the loss" + ENTER:
+            await asyncio.sleep(0.1)
+            terminal.send_text(key)
+            assert not question.is_running
+        async with asyncio.timeout(10):
+            assert await line == "plot the loss"
+        assert not answer.done()
+
+        await _until(lambda: question.is_running)
+        terminal.send_text(DOWN + ENTER)
+        async with asyncio.timeout(10):
+            assert await answer == "Reject"
