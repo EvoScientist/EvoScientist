@@ -171,7 +171,7 @@ async def dev_server_reachable() -> bool:
 # Appended to the upstream grader prompt. Without it the grader either fails a
 # file criterion the transcript never mentions, or walks the whole workspace
 # looking for a missing file until the call budget ends the pass.
-_GRADER_FILE_CHECK_PROMPT = (
+GRADER_FILE_CHECK_PROMPT = (
     "\n\nYou have read-only `ls` and `read_file` tools rooted at {root}. "
     "The transcript is bounded and can omit or shorten earlier messages, so when a "
     "criterion is about a file, check that file on disk before you decide it either "
@@ -181,15 +181,6 @@ _GRADER_FILE_CHECK_PROMPT = (
     "is missing: fail that criterion and return your verdict without looking through "
     "other files or directories."
 )
-
-
-def grader_file_check_prompt(work_dir: str | None) -> str:
-    """The grader's file-check note; *work_dir* is the work folder's real
-    path on a sandboxed run, None otherwise."""
-    return _GRADER_FILE_CHECK_PROMPT.format(root=workspace_root_phrase(work_dir))
-
-
-GRADER_FILE_CHECK_PROMPT = grader_file_check_prompt(None)
 
 
 def _without_reasoning(messages: list) -> list:
@@ -994,7 +985,9 @@ def create_rubric_middleware(
         return EvoRubricMiddleware(
             model=model,
             system_prompt=GRADER_SYSTEM_PROMPT
-            + grader_file_check_prompt(sandboxed_work_dir(backend)),
+            + GRADER_FILE_CHECK_PROMPT.format(
+                root=workspace_root_phrase(sandboxed_work_dir(backend))
+            ),
             grader_middleware=[
                 *([model_retry] if model_retry is not None else []),
                 grader_fs,
