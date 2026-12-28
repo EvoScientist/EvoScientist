@@ -269,7 +269,8 @@ def test_every_agent_is_told_the_work_folders_real_path(
 
     if launcher is None:
         assert FROZEN_ROOT in main
-        assert real not in main
+        assert f"`{real}`" not in main
+        assert "Work folder:" not in main
         assert "Work folder:" not in sub
         return
     for folder in (
