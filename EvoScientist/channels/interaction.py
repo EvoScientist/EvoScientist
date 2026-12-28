@@ -276,7 +276,10 @@ def format_approval_prompt(
             f"     extra write path: `{path}`" for path in shown_extra_write_paths(req)
         )
     if asks_a_person(action_requests):
-        lines.append('"Approve all" does not cover calls with extra write paths.')
+        lines.append(
+            '"Approve all" approves this card too; later calls with extra write '
+            "paths still ask."
+        )
     if not with_buttons:
         lines.append("")
         lines.append("Reply: 1=Approve, 2=Reject, 3=Approve all")

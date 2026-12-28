@@ -485,7 +485,9 @@ async def test_an_approval_card_shows_extra_write_paths_in_full(surface):
         shown = f"`{path}`" if surface.startswith("channel") else path
         assert f"extra write path: {shown}" in lines
     assert "b" not in lines
-    assert "does not cover calls with extra write paths" in text
+    assert "approves this card too; later calls with extra write paths still ask" in (
+        " ".join(text.split())
+    )
 
 
 class TestConsumerHitlHelpers:

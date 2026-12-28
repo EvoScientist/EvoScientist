@@ -124,8 +124,8 @@ class ApprovalWidget(AnswerList):
                 yield Static(Text(f"extra write path: {path}"), classes="approval-path")
         if asks_a_person(self._action_requests):
             yield Static(
-                "Auto-approve for this session does not cover calls with "
-                "extra write paths.",
+                "Auto-approve for this session approves this card too; later "
+                "calls with extra write paths still ask.",
                 classes="approval-note",
             )
 

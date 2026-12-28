@@ -2009,7 +2009,8 @@ def _prompt_hitl_approval(
             panel_text.append(f"\n       extra write path: {path}", style="yellow")
     if asks_a_person(action_requests):
         panel_text.append(
-            '\n  "Approve all (session)" does not cover calls with extra write paths.',
+            '\n  "Approve all (session)" approves this card too; later calls with '
+            "extra write paths still ask.",
             style="dim",
         )
 
