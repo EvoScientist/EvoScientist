@@ -402,12 +402,12 @@ _CARD = [
         "name": "execute",
         "args": {
             "command": "git config --global user.x y && " + "echo padding " * 10,
-            "extra_write_paths": ["~", _LONG_PATH, "a\nb"],
+            "extra_write_paths": ["~", _LONG_PATH, "a[c]\nb"],
         },
     },
 ]
 # As the card shows them: a newline cannot make a second line.
-_SHOWN = ("~", _LONG_PATH, "a\\nb")
+_SHOWN = ("~", _LONG_PATH, "a[c]\\nb")
 
 
 async def _card_text(surface: str) -> str:
@@ -441,7 +441,7 @@ async def _card_text(surface: str) -> str:
     many = [f"~/folder-{n}" for n in range(25)]
     card = [
         _CARD[0],
-        {**_CARD[1], "args": {**_CARD[1]["args"], "extra_write_paths": [*_SHOWN[:2], "a\nb", *many]}},
+        {**_CARD[1], "args": {**_CARD[1]["args"], "extra_write_paths": [*_SHOWN[:2], "a[c]\nb", *many]}},
     ]  # fmt: skip
 
     class _Host(App):
@@ -461,6 +461,7 @@ async def _card_text(surface: str) -> str:
         # Every path and the options are on the card, and the chat reaches them.
         for row in [*widget.query(".approval-path"), *widget.query(".approval-option")]:
             assert widget.content_region.contains_region(row.region)
+            assert row.region.area >= len(str(row.render()))
         for option in widget.query(".approval-option"):
             assert app.screen.region.contains_region(option.region)
         return "\n".join(
@@ -1074,19 +1075,20 @@ class TestGraphsThatNeverPause:
     def test_autoskills_checks_its_commands_under_dangerous_mode(
         self, tmp_path, monkeypatch
     ):
-        from EvoScientist.backends import build_autoskill_agent_backend
+        from EvoScientist.config import EvoScientistConfig
+        from EvoScientist.memory.agents import autoskills
+        from EvoScientist.paths import Workspace
 
-        # dangerous_mode sets auto_approve: the server's own answer, read
-        # when a run carries no key, as a cron run does not.
         monkeypatch.setattr(
-            "EvoScientist.EvoScientist._ensure_config",
-            lambda: MagicMock(auto_approve=True, dangerous_mode=True),
+            autoskills,
+            "get_effective_config",
+            lambda: EvoScientistConfig(dangerous_mode=True, auto_approve=True),
         )
-        backend = build_autoskill_agent_backend(
-            memory_dir=tmp_path / "memories",
-            proposals_dir=tmp_path / "proposals",
-            skills_dir=tmp_path / "skills",
-        ).default
+        with patch.object(autoskills, "build_memory_agent_graph") as build:
+            autoskills.build_autoskills_graph(
+                workspace=Workspace(tmp_path / "ws"), memory_dir=tmp_path / "memories"
+            )
+        backend = build.call_args.kwargs["backend"].default
         ran = []
         backend._execute_prepared_command = lambda command, **_: ran.append(command)
 
