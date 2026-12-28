@@ -106,7 +106,10 @@ def _serve_session(
     message_body: str | None = None,
     raw_message: bytes | None = None,
     raw_messages: dict[str, bytes] | None = None,
+    mailbox_provider=None,
+    uidvalidity: str = "1",
     on_login: tuple[threading.Event, threading.Event] | None = None,
+    on_search: tuple[threading.Event, threading.Event] | None = None,
     on_fetch: tuple[threading.Event, threading.Event] | None = None,
     commands_seen: list[str] | None = None,
     stored_ids: list[str] | None = None,
@@ -117,6 +120,29 @@ def _serve_session(
     state = "NONAUTH"
     searches = 0
     server_seen: set[str] = set()
+
+    def _current_entries() -> list[tuple[str, str, bytes]]:
+        """Return [(seq_str, uid_str, raw_bytes), ...] for the current mailbox."""
+        if mailbox_provider is not None:
+            raw_list = mailbox_provider()
+            return [
+                (str(idx), str(uid), body)
+                for idx, (uid, body) in enumerate(raw_list, start=1)
+            ]
+        if raw_messages is not None:
+            return [
+                (str(idx), str(uid), body)
+                for idx, (uid, body) in enumerate(raw_messages.items(), start=1)
+            ]
+        if message_body is not None or raw_message is not None:
+            raw = (
+                raw_message
+                if raw_message is not None
+                else _sample_rfc822(message_body or "empty")
+            )
+            return [("1", "1", raw)]
+        return []
+
     while not stop.is_set():
         try:
             line = _readline(conn)
@@ -127,8 +153,15 @@ def _serve_session(
         parts = line.split(None, 2)
         tag = parts[0]
         cmd = parts[1].upper() if len(parts) > 1 else ""
+        arg = parts[2] if len(parts) > 2 else ""
+        is_uid = False
+        if cmd == "UID" and arg:
+            sub = arg.split(None, 1)
+            cmd = sub[0].upper()
+            arg = sub[1] if len(sub) > 1 else ""
+            is_uid = True
         if commands_seen is not None:
-            commands_seen.append(cmd)
+            commands_seen.append(f"UID {cmd}" if is_uid else cmd)
 
         if cmd == "CAPABILITY":
             conn.sendall(b"* CAPABILITY IMAP4rev1\r\n")
@@ -151,6 +184,9 @@ def _serve_session(
             else:
                 state = "SELECTED"
                 conn.sendall(b"* 1 EXISTS\r\n")
+                conn.sendall(
+                    f"* OK [UIDVALIDITY {uidvalidity}] UIDs valid\r\n".encode()
+                )
                 conn.sendall(f"{tag} OK [READ-WRITE] SELECT completed\r\n".encode())
         elif cmd == "NOOP":
             if silent_on_noop:
@@ -163,60 +199,67 @@ def _serve_session(
                     f"{tag} BAD command SEARCH illegal in state {state}, only allowed in states SELECTED\r\n".encode()
                 )
                 continue
+            if on_search is not None:
+                entered, release = on_search
+                entered.set()
+                release.wait(timeout=5.0)
             if silent_on_search:
                 stop.wait(timeout=5.0)
                 return
             searches += 1
-            if raw_messages is not None:
-                unseen = [k for k in raw_messages if k not in server_seen]
-                ids = (" " + " ".join(unseen)).encode() if unseen else b""
-            else:
-                ids = (
-                    b" 1"
-                    if (
-                        (message_body is not None or raw_message is not None)
-                        and "1" not in server_seen
-                    )
-                    else b""
-                )
+            entries = _current_entries()
+            unseen = [
+                (uid if is_uid else seq)
+                for seq, uid, _ in entries
+                if uid not in server_seen
+            ]
+            ids = (" " + " ".join(unseen)).encode() if unseen else b""
             conn.sendall(b"* SEARCH" + ids + b"\r\n")
             conn.sendall(f"{tag} OK SEARCH completed\r\n".encode())
             if drop_after_first_search and searches == 1:
                 return
         elif cmd == "FETCH":
-            fetch_args = parts[2] if len(parts) > 2 else ""
-            mid = fetch_args.split()[0] if fetch_args else "1"
-            if on_fetch is not None and mid == "2":
+            fetch_args = arg
+            target = fetch_args.split()[0] if fetch_args else "1"
+            if on_fetch is not None and target == "2":
                 entered, release = on_fetch
                 entered.set()
                 release.wait(timeout=5.0)
+            entries = _current_entries()
+            match = next(
+                (e for e in entries if (e[1] if is_uid else e[0]) == target),
+                None,
+            )
+            if match is None:
+                conn.sendall(f"{tag} OK FETCH completed\r\n".encode())
+                continue
+            seq, uid, raw = match
             if "PEEK" not in fetch_args.upper():
-                server_seen.add(mid)
-                if seen_ids is not None and mid not in seen_ids:
-                    seen_ids.append(mid)
-            if raw_messages is not None and mid in raw_messages:
-                raw = raw_messages[mid]
-            else:
-                raw = (
-                    raw_message
-                    if raw_message is not None
-                    else _sample_rfc822(message_body or "empty")
-                )
+                server_seen.add(uid)
+                if seen_ids is not None and uid not in seen_ids:
+                    seen_ids.append(uid)
+            uid_prefix = f"UID {uid} " if is_uid else ""
             conn.sendall(
-                f"* {mid} FETCH (BODY[] {{{len(raw)}}}\r\n".encode()
+                f"* {seq} FETCH ({uid_prefix}BODY[] {{{len(raw)}}}\r\n".encode()
                 + raw
                 + b")\r\n"
                 + f"{tag} OK FETCH completed\r\n".encode()
             )
         elif cmd == "STORE":
-            if len(parts) > 2:
-                mid = parts[2].split()[0]
+            if arg:
+                target = arg.split()[0]
+                entries = _current_entries()
+                match = next(
+                    (e for e in entries if (e[1] if is_uid else e[0]) == target),
+                    None,
+                )
+                uid = match[1] if match is not None else target
                 if stored_ids is not None:
-                    stored_ids.append(mid)
-                if "\\SEEN" in parts[2].upper():
-                    server_seen.add(mid)
-                    if seen_ids is not None and mid not in seen_ids:
-                        seen_ids.append(mid)
+                    stored_ids.append(uid)
+                if "\\SEEN" in arg.upper():
+                    server_seen.add(uid)
+                    if seen_ids is not None and uid not in seen_ids:
+                        seen_ids.append(uid)
             if silent_on_store:
                 stop.wait(timeout=5.0)
                 return
@@ -889,4 +932,173 @@ def test_unknown_charset_does_not_abort_batch():
         assert "second valid mail" in bodies
         assert "hello with unknown charset" in bodies
     finally:
+        server.close()
+
+
+def test_mark_seen_false_delivers_new_mail_after_expunge_and_respects_uidvalidity():
+    """With mark_seen=False, tracking UIDs (scoped by UIDVALIDITY) delivers a new
+    message that reuses sequence number 1 after an expunge, preserves progress
+    across ordinary reconnects, and resets progress if UIDVALIDITY changes."""
+    mailbox: list[tuple[str, bytes]] = [
+        ("101", _sample_rfc822("message A", "<a@example.com>")),
+    ]
+    seen_ids: list[str] = []
+    server = _LocalIMAPServer(
+        [
+            lambda c, s: _serve_session(
+                c,
+                s,
+                mailbox_provider=lambda: list(mailbox),
+                uidvalidity="1",
+                seen_ids=seen_ids,
+            ),
+            lambda c, s: _serve_session(
+                c,
+                s,
+                mailbox_provider=lambda: list(mailbox),
+                uidvalidity="1",
+                seen_ids=seen_ids,
+            ),
+            lambda c, s: _serve_session(
+                c,
+                s,
+                mailbox_provider=lambda: list(mailbox),
+                uidvalidity="2",
+                seen_ids=seen_ids,
+            ),
+        ]
+    )
+
+    async def _run():
+        ch = EmailChannel(
+            EmailConfig(
+                imap_host=server.host,
+                imap_port=server.port,
+                imap_username="bot@example.com",
+                imap_password="secret",
+                imap_use_ssl=False,
+                mark_seen=False,
+            )
+        )
+        delivered: list[str] = []
+
+        async def _capture(m: dict) -> None:
+            delivered.append(m["body"].strip())
+
+        ch._process_email = _capture  # type: ignore[method-assign]
+        ch._connect_imap()
+
+        # Poll 1: delivers message A (seq 1, UID 101).
+        await ch._poll_once()
+        assert delivered == ["message A"]
+
+        # Another client expunges message A and message B arrives at seq 1 (UID 102).
+        mailbox[:] = [("102", _sample_rfc822("message B", "<b@example.com>"))]
+        await ch._poll_once()
+        assert delivered == ["message A", "message B"]
+
+        # Ordinary reconnect with same UIDVALIDITY=1 preserves progress (no duplicate).
+        ch._discard_imap()
+        await ch._poll_once()
+        assert delivered == ["message A", "message B"]
+
+        # Reconnect with new UIDVALIDITY=2 resets cache even if UID 102 is reused.
+        mailbox[:] = [("102", _sample_rfc822("message C", "<c@example.com>"))]
+        ch._discard_imap()
+        await ch._poll_once()
+        assert delivered == ["message A", "message B", "message C"]
+        assert seen_ids == []
+
+    try:
+        asyncio.run(_run())
+    finally:
+        server.close()
+
+
+def test_stop_interrupts_active_socket_blocked_in_search(monkeypatch):
+    """stop() must interrupt an active IMAP socket blocked in SEARCH instead of
+    waiting for the full socket timeout."""
+    search_entered = threading.Event()
+    release_search = threading.Event()
+    server = _LocalIMAPServer(
+        [
+            lambda c, s: _serve_session(
+                c,
+                s,
+                silent_on_search=True,
+                on_search=(search_entered, release_search),
+            )
+        ]
+    )
+
+    async def _run():
+        ch = EmailChannel(
+            EmailConfig(
+                imap_host=server.host,
+                imap_port=server.port,
+                imap_username="bot@example.com",
+                imap_password="secret",
+                imap_use_ssl=False,
+                poll_interval=0.05,
+            )
+        )
+        await ch.start()
+        assert await asyncio.to_thread(search_entered.wait, 3.0)
+        t0 = time.monotonic()
+        await ch.stop()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.8, f"stop() waited {elapsed:.2f}s for active SEARCH"
+
+    try:
+        monkeypatch.setattr(EmailChannel, "_imap_timeout", 2.0)
+        asyncio.run(_run())
+    finally:
+        release_search.set()
+        server.close()
+
+
+def test_stale_poll_worker_does_not_prune_new_generation_processed_ids():
+    """A stale poll worker from generation N must not prune IDs recorded by a
+    restarted generation N+1 when mark_seen=False."""
+    search_entered = threading.Event()
+    release_search = threading.Event()
+    server = _LocalIMAPServer(
+        [
+            lambda c, s: _serve_session(
+                c,
+                s,
+                raw_messages={"101": _sample_rfc822("old", "<old@example.com>")},
+                on_search=(search_entered, release_search),
+            )
+        ]
+    )
+    try:
+        ch = EmailChannel(
+            EmailConfig(
+                imap_host=server.host,
+                imap_port=server.port,
+                imap_username="bot@example.com",
+                imap_password="secret",
+                imap_use_ssl=False,
+                mark_seen=False,
+            )
+        )
+        ch._connect_imap()
+        gen0 = ch._imap_generation
+        worker = threading.Thread(
+            target=ch._fetch_unseen_for_poll, args=(gen0,), daemon=True
+        )
+        worker.start()
+        assert search_entered.wait(timeout=3.0)
+
+        # Simulate stop + restart recording a new generation's processed UID.
+        with ch._imap_lock:
+            ch._imap_generation += 1
+            ch._processed_unseen_mids.add(b"999")
+
+        release_search.set()
+        worker.join(timeout=3.0)
+        assert b"999" in ch._processed_unseen_mids
+    finally:
+        release_search.set()
         server.close()

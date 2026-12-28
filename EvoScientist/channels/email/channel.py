@@ -96,6 +96,7 @@ class EmailChannel(Channel, PollingMixin):
         self._pending_imap: imaplib.IMAP4_SSL | imaplib.IMAP4 | None = None
         self._worker_state = threading.local()
         self._processed_unseen_mids: set[bytes] = set()
+        self._imap_uidvalidity: bytes | None = None
 
     async def start(self) -> None:
         cfg = self.config
@@ -113,18 +114,41 @@ class EmailChannel(Channel, PollingMixin):
         await self._start_polling()
 
     async def _cleanup(self) -> None:
-        await self._stop_polling()
         with self._imap_lock:
             self._imap_generation += 1
             active, self._imap = self._imap, None
             pending, self._pending_imap = self._pending_imap, None
             self._processed_unseen_mids.clear()
+            self._imap_uidvalidity = None
         if pending is not None and pending is not active:
             self._interrupt_imap_socket(pending)
         if active is not None:
+            self._interrupt_imap_socket(active)
+        await self._stop_polling()
+        if active is not None:
             loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, self._close_active_imap, active)
+            loop.run_in_executor(None, self._discard_imap, active)
         logger.info("Email channel stopped")
+
+    @staticmethod
+    def _read_uidvalidity(
+        conn: imaplib.IMAP4_SSL | imaplib.IMAP4,
+    ) -> bytes | None:
+        response_fn = getattr(conn, "response", None)
+        if not callable(response_fn):
+            return None
+        try:
+            _, values = response_fn("UIDVALIDITY")
+        except Exception:
+            return None
+        if not values or values[0] is None:
+            return None
+        val = values[0]
+        if isinstance(val, bytes):
+            return val.strip() or None
+        if isinstance(val, str):
+            return val.strip().encode("ascii", errors="ignore") or None
+        return None
 
     @staticmethod
     def _interrupt_imap_socket(
@@ -138,16 +162,6 @@ class EmailChannel(Channel, PollingMixin):
                 sock.shutdown(socket.SHUT_RDWR)
             with contextlib.suppress(Exception):
                 sock.close()
-
-    def _close_active_imap(
-        self,
-        active: imaplib.IMAP4_SSL | imaplib.IMAP4,
-    ) -> None:
-        try:
-            active.close()
-            active.logout()
-        except Exception:
-            self._discard_imap(active)
 
     def _discard_imap(
         self, conn: imaplib.IMAP4_SSL | imaplib.IMAP4 | None = None
@@ -209,12 +223,21 @@ class EmailChannel(Channel, PollingMixin):
             status, data = conn.select(cfg.imap_mailbox)
             if status != "OK":
                 raise imaplib.IMAP4.error(f"SELECT {cfg.imap_mailbox} failed: {data}")
+            uidvalidity = self._read_uidvalidity(conn)
             with self._imap_lock:
                 if self._pending_imap is conn:
                     self._pending_imap = None
                 if self._imap_generation != gen:
                     stale = True
                 else:
+                    if (
+                        uidvalidity is not None
+                        and self._imap_uidvalidity is not None
+                        and uidvalidity != self._imap_uidvalidity
+                    ):
+                        self._processed_unseen_mids.clear()
+                    if uidvalidity is not None:
+                        self._imap_uidvalidity = uidvalidity
                     self._imap = conn
                     stale = False
             if stale:
@@ -256,13 +279,17 @@ class EmailChannel(Channel, PollingMixin):
             return
         for m in messages:
             mid = m.pop("_imap_mid", None)
+            msg_uidvalidity = m.pop("_imap_uidvalidity", None)
             await self._process_email(m)
             if mid is not None:
                 if self.config.mark_seen:
                     await loop.run_in_executor(None, self._mark_seen, mid, gen)
                 else:
                     with self._imap_lock:
-                        if self._imap_generation == gen:
+                        if (
+                            self._imap_generation == gen
+                            and self._imap_uidvalidity == msg_uidvalidity
+                        ):
                             self._processed_unseen_mids.add(mid)
 
     def _fetch_unseen_for_poll(self, generation: int) -> list[dict]:
@@ -298,14 +325,24 @@ class EmailChannel(Channel, PollingMixin):
                 if self._imap_generation != gen or self._imap is None:
                     return []
                 conn = self._imap
+                uidvalidity = self._imap_uidvalidity
             results = []
+            use_uid = not self.config.mark_seen
             try:
-                st, data = conn.search(None, "UNSEEN")
+                if use_uid:
+                    st, data = conn.uid("SEARCH", None, "UNSEEN")
+                else:
+                    st, data = conn.search(None, "UNSEEN")
                 if st != "OK":
                     return []
-                all_mids = data[0].split()
-                if not self.config.mark_seen:
+                all_mids = data[0].split() if data and data[0] else []
+                if use_uid:
                     with self._imap_lock:
+                        if (
+                            self._imap_generation != gen
+                            or self._imap_uidvalidity != uidvalidity
+                        ):
+                            return []
                         self._processed_unseen_mids.intersection_update(all_mids)
                         mids = [
                             m for m in all_mids if m not in self._processed_unseen_mids
@@ -316,8 +353,15 @@ class EmailChannel(Channel, PollingMixin):
                     if self._imap_generation != gen:
                         break
                     try:
-                        st, msg_data = conn.fetch(mid, "(BODY.PEEK[])")
-                        if st != "OK":
+                        if use_uid:
+                            st, msg_data = conn.uid("FETCH", mid, "(BODY.PEEK[])")
+                        else:
+                            st, msg_data = conn.fetch(mid, "(BODY.PEEK[])")
+                        if (
+                            st != "OK"
+                            or not msg_data
+                            or not isinstance(msg_data[0], tuple)
+                        ):
                             continue
                         msg = email_lib.message_from_bytes(msg_data[0][1])
                         from_name, from_addr = parseaddr(msg.get("From", ""))
@@ -395,6 +439,7 @@ class EmailChannel(Channel, PollingMixin):
                         }
                         if mark_seen is False:
                             entry["_imap_mid"] = mid
+                            entry["_imap_uidvalidity"] = uidvalidity
                         results.append(entry)
                         if should_mark_seen:
                             try:
@@ -403,9 +448,12 @@ class EmailChannel(Channel, PollingMixin):
                                 logger.error(f"IMAP store \\Seen failed: {e}")
                                 self._discard_imap(conn)
                                 break
-                        elif mark_seen is None and not self.config.mark_seen:
+                        elif mark_seen is None and use_uid:
                             with self._imap_lock:
-                                if self._imap_generation == gen:
+                                if (
+                                    self._imap_generation == gen
+                                    and self._imap_uidvalidity == uidvalidity
+                                ):
                                     self._processed_unseen_mids.add(mid)
                     except _LocalStorageError as e:
                         logger.error(f"IMAP fetch: {e}")
