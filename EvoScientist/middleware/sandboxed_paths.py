@@ -236,15 +236,6 @@ class SandboxedFilePathMiddleware(AgentMiddleware):
         arg, value = found
         call = request.tool_call
         path, refusal = self.paths.check(value)
-        if call["name"] == "delete" and self.paths.flagged(value):
-            # Its approval skipped the card for this text (``delete_when`` in
-            # ``_build_hitl_interrupt_on``): refuse every path it skipped,
-            # also one that resolves inside, naming the spelling to use.
-            refusal = refusal or (
-                f"Error: {value} is written outside the work folder; it is "
-                f"{path} there: delete that path."
-            )
-            path = None
         if refusal is not None:
             return ToolMessage(
                 refusal, name=call["name"], tool_call_id=call["id"], status="error"

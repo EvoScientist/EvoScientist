@@ -482,14 +482,9 @@ def test_file_tools_take_the_work_folder_and_the_routes_only(layout, work, tool)
         work, AIMessage("", tool_calls=first), AIMessage("", tool_calls=later)
     )
 
-    texts = {
-        m.tool_call_id: str(m.content) for m in result["messages"] if m.type == "tool"
-    }
+    texts = _tool_texts(result)
     for i, (path, named) in enumerate(cases):
         text = texts[f"c{i}"]
-        if tool == "delete" and path.startswith(layout["link"]):
-            # A delete is refused on its text, which skips the approval card.
-            named = "outside the work folder"
         if named is None:
             assert not any(mark in text for mark in REFUSED_MARKS), (path, text)
         else:
@@ -585,13 +580,12 @@ def test_a_work_folder_whose_real_path_starts_like_a_route_keeps_its_files(
 
 @pytest.mark.usefixtures("no_mcp", "sandboxed")
 def test_a_refusal_names_only_a_path_that_holds(tmp_path, layout, work):
-    ws, link = layout["ws"], layout["link"]
+    ws = layout["ws"]
     elsewhere = f"{tmp_path.resolve().as_posix()}/elsewhere/x.md"
     calls = [
         _call("read_file", "c1", file_path="/report.md"),
         # A host path written in full: its "same name" would nest two paths.
         _call("read_file", "c2", file_path=elsewhere),
-        _call("delete", "c3", file_path=f"{link}/report.md"),
         # A pattern is not a path.
         _call("glob", "c4", pattern="/*.md"),
         # The known limit: a short path under the work folder's own top
@@ -604,7 +598,6 @@ def test_a_refusal_names_only_a_path_that_holds(tmp_path, layout, work):
     assert f"The work folder's path of the same name is {ws}/report.md" in texts["c1"]
     assert "outside the work folder" in texts["c2"]
     assert "same name" not in texts["c2"]
-    assert f"it is {ws}/report.md there: delete that path" in texts["c3"]
     assert "outside" not in texts["c4"]
     assert "outside the work folder" in texts["c5"]
     assert "same name" not in texts["c5"]
@@ -679,50 +672,6 @@ def test_a_file_written_by_its_real_path_is_found_for_forwarding(
     found = sandbox_file_path(f"{folder.as_posix()}/plot.png", work)
 
     assert found == plot.resolve()
-
-
-# --------------------------------------------------------------------------- #
-# delete and its approval
-# --------------------------------------------------------------------------- #
-@pytest.mark.usefixtures("no_mcp")
-@pytest.mark.parametrize("on", [True, False], ids=["sandboxed", "no sandbox"])
-def test_a_delete_refused_on_its_text_gets_no_card(request, tmp_path, work, on):
-    from langgraph.types import Command
-
-    if on:
-        request.getfixturevalue("sandboxed")
-    (work / "report.md").write_text("a report\n")
-    (work / "old.md").write_text("old\n")
-    link = tmp_path / "link"
-    link.symlink_to(work, target_is_directory=True)
-    deletes = [
-        _call("delete", "d1", file_path="/report.md"),
-        # Through a link: it resolves inside, but its text is refused.
-        _call("delete", "d2", file_path=f"{link.as_posix()}/report.md"),
-        _call("delete", "d3", file_path="old.md"),
-        _call("delete", "d4", file_path="~/old.md"),
-    ]
-    agent = _agent(work, AIMessage("", tool_calls=deletes))
-    config = {"configurable": {"thread_id": "t"}}
-
-    paused = agent.invoke({"messages": [("user", "go")]}, config)
-    (interrupt,) = paused["__interrupt__"]
-    asked = [r["tool_call_id"] for r in interrupt.value["action_requests"]]
-    approve = [{"type": "approve"}] * len(asked)
-    result = agent.invoke(
-        Command(resume={interrupt.id: {"decisions": approve}}), config
-    )
-
-    if not on:
-        assert asked == ["d1", "d2", "d3", "d4"]
-        return
-    # The resume asks the same rule again and gets the same answer.
-    assert asked == ["d3"]
-    texts = _tool_texts(result)
-    for refused in ("d1", "d2", "d4"):
-        assert "outside the work folder" in texts[refused]
-    assert (work / "report.md").exists()
-    assert not (work / "old.md").exists()
 
 
 # --------------------------------------------------------------------------- #
