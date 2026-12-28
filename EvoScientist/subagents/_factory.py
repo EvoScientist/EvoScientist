@@ -22,7 +22,7 @@ from typing import Any
 from ..paths import Workspace
 
 # Async research agents relay a recursive delete to the orchestrator.
-_GUARDED_ASYNC_SUBAGENTS = frozenset({"writing-agent", "data-analysis-agent"})
+_RELAYS_DELETE = frozenset({"writing-agent", "data-analysis-agent"})
 
 
 def build_async_subagent_graph(
@@ -127,7 +127,7 @@ def build_async_subagent_graph(
         workspace,
         work_dir=work_dir,
         never_pauses=True,
-        refuse_delete=name in _GUARDED_ASYNC_SUBAGENTS,
+        refuse_delete=name in _RELAYS_DELETE,
     )
 
     subagents = []
