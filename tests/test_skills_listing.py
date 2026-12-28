@@ -119,6 +119,10 @@ async def test_each_skill_lists_the_folder_it_is_served_from(tiers, mode):
     assert _line(only_global) in text
     assert _line(only_builtin) in text
     assert "Changed files" not in text
+    # The workspace copy over a global skill: /skills/ reads the files it
+    # lacks from the global folder.
+    assert f"  -> Files not copied here: `{global_demo.as_posix()}`" in text
+    assert text.count("Files not copied here") == 1
     # The note, once: write_file saves a skill's files there.
     assert text.count(f"`{tiers.workspace.as_posix()}/<name>/`") == 1
     # Reads stay on /skills/: read_file can't reach a global or built-in skill

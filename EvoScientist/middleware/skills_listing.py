@@ -51,15 +51,25 @@ class SkillsListingMiddleware(SkillsMiddleware):
             return super().format_skills_list(skills)
         backend, _ = self._backend._get_backend_and_key(skills[0]["path"])
         workspace = backend.primary_dir.as_posix()
+        lower = backend.lower_dirs
         entries = []
         for skill in skills:
             entry = super().format_skills_list([skill])
             if directory := skill.get("directory"):
                 entry += f"\n  -> Skill directory: `{directory}`"
                 # Looked up on each model call, for files written in this run.
-                changed = f"{workspace}/{os.path.basename(directory)}"
-                if changed != directory and os.path.isdir(changed):
-                    entry += f"\n  -> Changed files, use these first: `{changed}`"
+                name = os.path.basename(directory)
+                changed = f"{workspace}/{name}"
+                if changed != directory:
+                    if os.path.isdir(changed):
+                        entry += f"\n  -> Changed files, use these first: `{changed}`"
+                # The workspace copy may hold only some files (write_file of
+                # SKILL.md); /skills/ reads the rest from the tier below.
+                elif under := next(
+                    (f"{f.as_posix()}/{name}" for f in lower if (f / name).is_dir()),
+                    None,
+                ):
+                    entry += f"\n  -> Files not copied here: `{under}`"
             entries.append(entry)
         note = SKILL_PATHS_NOTE.format(primary_dir=workspace)
         return "\n".join(entries) + "\n\n" + note

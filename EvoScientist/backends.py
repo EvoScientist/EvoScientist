@@ -3275,6 +3275,15 @@ class MergedSkillsBackend(BackendProtocol):
             self._secondary: Path(secondary_dir).absolute(),
         }
 
+    @property
+    def lower_dirs(self) -> tuple[Path, ...]:
+        """The global and built-in folders, as configured, in read order."""
+        return tuple(
+            folder
+            for backend, folder in self._folders.items()
+            if backend not in (None, self._primary)
+        )
+
     def skill_folder(self, skill_file: str) -> Path | None:
         """The folder a skill is served from, as configured: a mapped network
         drive resolves to a path commands cannot use."""
