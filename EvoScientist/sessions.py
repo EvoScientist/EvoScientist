@@ -26,6 +26,7 @@ WebUI / langgraph-dev checkpointer:
 import asyncio
 import logging
 import sqlite3
+import time
 import uuid
 from collections.abc import AsyncIterator, MutableMapping
 from contextlib import asynccontextmanager
@@ -1387,20 +1388,38 @@ _BINDING_ROW = f"""
     ORDER BY checkpoint_id DESC
     LIMIT 1
 """
+# ``metadata`` is stored after the ``checkpoint`` BLOB, so reading it from a row
+# costs as much as reading the whole checkpoint. The queries over all threads
+# find their rows in the primary key index and read only those.
+_UUID_THREAD = "thread_id LIKE '________-____-____-____-____________'"
 _BINDING_ROWS = f"""
-    SELECT thread_id,
-           json_extract(metadata, '$.workspace_dir'),
-           json_extract(metadata, '$.run_dir')
+    SELECT c.thread_id,
+           json_extract(c.metadata, '$.workspace_dir'),
+           json_extract(c.metadata, '$.run_dir')
     FROM (
-        SELECT thread_id, metadata,
-               ROW_NUMBER() OVER (
-                   PARTITION BY thread_id ORDER BY checkpoint_id DESC
-               ) AS newest
-        FROM checkpoints
-        WHERE {_STAMPED_ROOT_ROW}
-          AND thread_id LIKE '________-____-____-____-____________'
+        SELECT DISTINCT thread_id FROM checkpoints
+        WHERE checkpoint_ns = '' AND {_UUID_THREAD}
+    ) AS t
+    CROSS JOIN checkpoints AS c
+    WHERE c.rowid = (
+        SELECT rowid FROM checkpoints
+        WHERE thread_id = t.thread_id AND {_STAMPED_ROOT_ROW}
+        ORDER BY checkpoint_id DESC
+        LIMIT 1
     )
-    WHERE newest = 1
+"""
+# Each UUID thread's newest root-namespace row, as ``c``. ``CROSS JOIN`` keeps
+# SQLite from scanning ``checkpoints`` first.
+_NEWEST_ROOT_ROWS = f"""
+    (
+        SELECT thread_id, MAX(checkpoint_id) AS checkpoint_id FROM checkpoints
+        WHERE checkpoint_ns = '' AND {_UUID_THREAD}
+        GROUP BY thread_id
+    ) AS newest
+    CROSS JOIN checkpoints AS c
+        ON c.thread_id = newest.thread_id
+        AND c.checkpoint_ns = ''
+        AND c.checkpoint_id = newest.checkpoint_id
 """
 
 
@@ -1547,20 +1566,26 @@ async def _purge_internal_worker_threads() -> None:
         async with aiosqlite.connect(db_path, timeout=30.0) as conn:
             if not await _table_exists(conn, "checkpoints"):
                 return
+            async with conn.execute(
+                f"""
+                SELECT c.thread_id FROM {_NEWEST_ROOT_ROWS}
+                WHERE json_extract(c.metadata, '$.graph_id') LIKE 'evomemory-%'
+                """
+            ) as cur:
+                workers = await cur.fetchall()
+            if not workers:
+                return
             if await _table_exists(conn, "writes"):
-                await conn.execute(
-                    """
-                    DELETE FROM writes WHERE thread_id IN (
-                        SELECT DISTINCT thread_id FROM checkpoints
-                        WHERE json_extract(metadata, '$.graph_id') LIKE 'evomemory-%'
-                    )
-                    """
+                await conn.executemany(
+                    "DELETE FROM writes WHERE thread_id = ?", workers
                 )
-            cur = await conn.execute(
+            cur = await conn.executemany(
                 """
                 DELETE FROM checkpoints
-                WHERE json_extract(metadata, '$.graph_id') LIKE 'evomemory-%'
-                """
+                WHERE thread_id = ?
+                  AND json_extract(metadata, '$.graph_id') LIKE 'evomemory-%'
+                """,
+                workers,
             )
             await conn.commit()
             if cur.rowcount:
@@ -1608,6 +1633,32 @@ async def restore_workspace_threads(workspace_key: str) -> bool:
     """Add one project's threads to the runtime's registry (at its
     registration); see :func:`_restore_webui_threads_to_global_store`."""
     return await _restore_webui_threads_to_global_store({workspace_key}, remove=False)
+
+
+async def _with_run_fields(conn: aiosqlite.Connection, row: Any) -> Any:
+    """*row* of the restore query with the assistant and model of the thread's
+    last run, when a state update (``graph_id`` but no ``assistant_id``) is
+    newer. A thread only the CLI wrote has neither ID on any row, so looking for
+    one would read the whole thread."""
+    thread_id, updated_at, assistant_id, graph_id, model, agent_name = row
+    if graph_id is None or assistant_id is not None:
+        return row
+    async with conn.execute(
+        """
+        SELECT json_extract(metadata, '$.assistant_id'),
+               json_extract(metadata, '$.model')
+        FROM checkpoints
+        WHERE thread_id = ? AND checkpoint_ns = ''
+          AND json_extract(metadata, '$.assistant_id') IS NOT NULL
+        ORDER BY checkpoint_id DESC
+        LIMIT 1
+        """,
+        (thread_id,),
+    ) as cur:
+        run = await cur.fetchone()
+    if run is None:
+        return row
+    return thread_id, updated_at, run[0], graph_id, model or run[1], agent_name
 
 
 async def _restore_webui_threads_to_global_store(
@@ -1678,28 +1729,22 @@ async def _restore_webui_threads_to_global_store(
                 # UUID regex: 8-4-4-4-12 hex groups. The WebUI's thread list
                 # filters on graph_id (and workspace_dir for one project); an
                 # input.respond answer resumes on the thread's assistant_id.
-                # Every metadata field is MAX-aggregated: an interop thread
-                # mixes CLI rows (no assistant_id/graph_id) with WebUI rows,
-                # and a bare column under GROUP BY would let SQLite pick an
-                # arbitrary row's NULL. The folders are the thread's binding.
-                query = """
-                    SELECT thread_id,
-                           MAX(json_extract(metadata, '$.updated_at')) as updated_at,
-                           MAX(json_extract(metadata, '$.assistant_id')) as assistant_id,
-                           MAX(json_extract(metadata, '$.graph_id')) as graph_id,
-                           MAX(json_extract(metadata, '$.model')) as model,
-                           MAX(json_extract(metadata, '$.agent_name')) as agent_name
-                    FROM checkpoints
-                    WHERE thread_id LIKE '________-____-____-____-____________'
-                      AND (
-                          json_extract(metadata, '$.graph_id') IS NULL
-                          OR json_extract(metadata, '$.graph_id') NOT LIKE 'evomemory-%'
-                      )
-                    GROUP BY thread_id
+                # The fields come from the thread's newest root row; the folders
+                # are the thread's binding.
+                query = f"""
+                    SELECT c.thread_id,
+                           json_extract(c.metadata, '$.updated_at') AS updated_at,
+                           json_extract(c.metadata, '$.assistant_id'),
+                           json_extract(c.metadata, '$.graph_id') AS graph_id,
+                           json_extract(c.metadata, '$.model'),
+                           json_extract(c.metadata, '$.agent_name')
+                    FROM {_NEWEST_ROOT_ROWS}
+                    WHERE graph_id IS NULL OR graph_id NOT LIKE 'evomemory-%'
                     ORDER BY updated_at DESC
                 """
                 async with conn.execute(query) as cur:
                     rows = list(await cur.fetchall())
+                rows = [await _with_run_fields(conn, row) for row in rows]
                 async with conn.execute(_BINDING_ROWS) as cur:
                     async for tid, workspace_dir, run_dir in cur:
                         bindings[tid] = (workspace_dir, run_dir)
@@ -2009,9 +2054,16 @@ async def create_checkpointer_for_langgraph_api() -> AsyncIterator[PruningCheckp
         str(get_db_path()), keep_per_ns=keep
     ) as saver:
         await saver.setup()
+        started = time.monotonic()
         await _upgrade_stored_dirs_safely()
+        upgraded = time.monotonic()
+        _logger.info("Stored folder upgrade took %.1f s.", upgraded - started)
         await _purge_internal_worker_threads()
-        if await _restore_webui_threads_to_global_store():
+        purged = time.monotonic()
+        _logger.info("Memory-worker purge took %.1f s.", purged - upgraded)
+        threads_restored = await _restore_webui_threads_to_global_store()
+        _logger.info("Thread restore took %.1f s.", time.monotonic() - purged)
+        if threads_restored:
             await _sweep_orphaned_runs_in_global_store()
         await _clear_stored_cron_users_in_global_store()
         yield saver
