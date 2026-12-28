@@ -10,6 +10,7 @@ import pytest
 from EvoScientist.config import EvoScientistConfig
 from EvoScientist.config.onboard.wizard import _skills_workspace
 from EvoScientist.paths import Workspace
+from tests.fakes.common import plain
 
 
 @contextmanager
@@ -547,6 +548,23 @@ class TestStepOAuthAuthMode:
         ]
         mock_confirm.assert_called_once()
         assert mock_confirm.call_args.args[0] == login_prompt
+
+    def test_declined_install_names_the_package_with_its_extra(self, capsys):
+        from EvoScientist.config.onboard import steps as onboard_steps
+
+        with (
+            patch(
+                "EvoScientist.ccproxy_manager.is_ccproxy_available", return_value=False
+            ),
+            patch("EvoScientist.config.onboard.prompter.install_navigation_keys"),
+            patch("EvoScientist.config.onboard.steps.questionary") as mock_q,
+        ):
+            mock_q.select.return_value.ask.return_value = "oauth"
+            mock_q.confirm.return_value.ask.return_value = False
+            result = onboard_steps._step_anthropic_auth_mode(EvoScientistConfig())
+        assert result == "api_key"
+        shown = plain(capsys.readouterr().out)
+        assert 'pip install "evoscientist[oauth]"' in shown
 
 
 class TestStepOpenAIAuthMode:
@@ -1781,6 +1799,19 @@ class TestStepMcpServersNpxFailure:
         assert "url-server" in added_names
         assert "url-server" in result
         assert "npx-server" not in result
+
+    def test_no_choice_shows_how_to_add_a_server_later(self, capsys):
+        from EvoScientist.config.onboard.steps import _step_mcp_servers
+
+        with (
+            patch(
+                "EvoScientist.mcp.registry.fetch_marketplace_index",
+                return_value=self._make_test_servers(),
+            ),
+            patch("EvoScientist.config.onboard.steps._checkbox_ask", return_value=[]),
+        ):
+            assert _step_mcp_servers() == []
+        assert "-- [args]" in plain(capsys.readouterr().out)
 
     def test_npx_failure_returns_empty_when_all_npx(self):
         """When all selected servers are npx-based and npx fails, return []."""

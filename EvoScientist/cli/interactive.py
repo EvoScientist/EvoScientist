@@ -863,7 +863,7 @@ def cmd_interactive(
                 if thinking_text.strip() and show_thinking:
                     console.print(
                         Panel(
-                            thinking_text.strip(),
+                            Text(thinking_text.strip()),
                             title="[bold blue]\U0001f4ad Thinking[/bold blue]",
                             border_style="blue",
                             expand=False,
@@ -930,7 +930,7 @@ def cmd_interactive(
                 )
                 console.print(
                     f"[dim]Workspace:[/dim] [cyan]"
-                    f"{_shorten_path(str(state['dirs'].work_dir))}[/cyan]\n"
+                    f"{escape(_shorten_path(str(state['dirs'].work_dir)))}[/cyan]\n"
                 )
                 _print_pending_skill_proposals_notice()
 
@@ -981,7 +981,7 @@ def cmd_interactive(
                 )
                 console.print(
                     f"[dim]Workspace:[/dim] [cyan]"
-                    f"{_shorten_path(str(state['dirs'].work_dir))}[/cyan]"
+                    f"{escape(_shorten_path(str(state['dirs'].work_dir)))}[/cyan]"
                 )
                 console.print()
                 await _render_history(thread_id)
@@ -1202,7 +1202,7 @@ def cmd_interactive(
                         thread_id=state["thread_id"],
                         dirs=state["dirs"],
                         checkpointer=checkpointer,
-                        append_system=lambda t, s="dim": console.print(t, style=s),
+                        append_system=rich_ui.append_system,
                         start_new_session_cb=_on_start_new_session,
                         handle_session_resume_cb=_on_handle_session_resume,
                         await_agent_ready=_await_agent_ready,

@@ -2,9 +2,10 @@
 
 from typing import Any
 
-from rich.table import Table
+from rich.markup import escape
+from rich.text import Text
 
-from ..stream.console import console
+from ..stream.console import PlainTable, console
 
 
 def _mcp_list_servers() -> None:
@@ -18,12 +19,12 @@ def _mcp_list_servers() -> None:
     if not config and not skipped:
         console.print("[dim]No MCP servers configured.[/dim]")
         console.print(
-            "[dim]Add one with:[/dim] /mcp add <name> <command-or-url> [args...]"
+            "[dim]Add one with:[/dim] /mcp add <name> <command-or-url> \\[args...]"
         )
         console.print()
         return
 
-    table = Table(title="MCP Servers", show_header=True)
+    table = PlainTable(title="MCP Servers", show_header=True)
     table.add_column("Server", style="cyan")
     table.add_column("Transport", style="green")
     table.add_column("Tools", style="yellow")
@@ -87,7 +88,7 @@ def _mcp_edit_server_fields(
         edit_mcp_server(name, **fields)
         console.print(f"[green]Updated MCP server:[/green] [cyan]{name}[/cyan]")
         for k, v in fields.items():
-            console.print(f"  [dim]{k}:[/dim] {v}")
+            console.print(f"  [dim]{k}:[/dim] {escape(str(v))}")
         if show_reload_hint:
             console.print("[dim]Reload with /new to apply.[/dim]")
         return True
@@ -120,10 +121,9 @@ def _mcp_remove_server(name: str, *, show_reload_hint: bool = False) -> bool:
 
 def _render_mcp_server_config_table(name: str, server: dict[str, Any]) -> None:
     """Render one MCP server config table."""
-    table = Table(
-        title=f"MCP Server: {name}",
+    table = PlainTable(
+        title=Text(f"MCP Server: {name}", "bold cyan"),
         show_header=True,
-        title_style="bold cyan",
     )
     table.add_column("Setting", style="cyan")
     table.add_column("Value")
@@ -143,7 +143,7 @@ def _render_mcp_server_config_table(name: str, server: dict[str, Any]) -> None:
             table.add_row(f"env: {k}", str(v))
 
     tools = server.get("tools")
-    table.add_row("tools", ", ".join(tools) if tools else "[dim](all)[/dim]")
+    table.add_row("tools", ", ".join(tools) if tools else Text("(all)", "dim"))
     expose_to = server.get("expose_to", ["main"])
     if isinstance(expose_to, str):
         expose_to = [expose_to]

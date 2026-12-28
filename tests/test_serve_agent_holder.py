@@ -31,7 +31,7 @@ from EvoScientist.config import EvoScientistConfig
 from EvoScientist.gateway import RuntimeGateways, ThreadStore
 from EvoScientist.paths import SessionDirs, Workspace
 from EvoScientist.runtime import AsyncRuntime
-from tests.fakes.common import FakeGraphGateway, FakeThreadStore
+from tests.fakes.common import FakeGraphGateway, FakeThreadStore, plain
 from tests.fakes.serve import runtime_state
 
 
@@ -585,7 +585,7 @@ async def test_serve_resume_callback_load_failure_does_not_sync_or_adopt():
     assert runtime.thread_id == "old-tid"
 
 
-def test_serve_channel_new_and_resume_switch_threads():
+def test_serve_channel_new_and_resume_switch_threads(capsys):
     """A channel ``/new`` leaves serve on the new thread once the command
     hook has run; ``/resume`` still switches back."""
     thread_store = FakeThreadStore(
@@ -630,7 +630,12 @@ def test_serve_channel_new_and_resume_switch_threads():
         _send("/resume old-tid")
         assert state.thread_id == runtime.thread_id == "old-tid"
 
+        _send("/mcp add")
+
     run_streaming.assert_not_called()
+    shown = plain(capsys.readouterr().out)
+    assert "[serve] New thread: new-tid" in shown
+    assert "Usage: /mcp add <name> <command-or-url> [args...]" in shown
 
 
 def test_serve_process_message_reports_slash_dispatch_error_without_fallback():

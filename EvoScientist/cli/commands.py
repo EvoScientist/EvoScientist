@@ -1511,7 +1511,7 @@ def _make_serve_start_new_session_cb(
         await _apply_serve_resume_state(
             runtime_state, channel_runtime, thread_id=new_tid, dirs=root
         )
-        console.print(f"[dim][serve] New thread: {new_tid}[/dim]")
+        console.print(f"[dim]\\[serve] New thread: {new_tid}[/dim]")
 
     return _cb
 
@@ -1791,7 +1791,7 @@ def _make_serve_proactive_switch(
 
         runtime_state.async_runtime.run_sync(_go)
         console.print(
-            f"[dim][serve] Continuing thread {thread_id} (proactive push)[/dim]"
+            f"[dim]\\[serve] Continuing thread {thread_id} (proactive push)[/dim]"
         )
 
     return _switch
@@ -2013,7 +2013,9 @@ def _serve_process_message(
                     thread_id=runtime_state.thread_id,
                     dirs=dirs,
                     checkpointer=None,
-                    append_system=lambda t, s="dim": console.print(t, style=s),
+                    append_system=lambda t, s="dim": console.print(
+                        t, style=s, markup=False
+                    ),
                     start_new_session_cb=start_new_session_cb
                     or _make_serve_start_new_session_cb(
                         runtime_state,
@@ -2787,7 +2789,7 @@ def mcp_config(
     status = _show_mcp_config(name or "", show_blank_line=False)
     if status == "empty":
         console.print(
-            "[dim]Add one with:[/dim] EvoSci mcp add <name> <transport> <command-or-url> [args...]"
+            "[dim]Add one with:[/dim] EvoSci mcp add <name> <command-or-url> \\[args...]"
         )
         return
     if status == "missing":

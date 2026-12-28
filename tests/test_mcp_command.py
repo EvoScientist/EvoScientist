@@ -8,7 +8,7 @@ import pytest
 from rich.console import Console
 
 from EvoScientist.paths import SessionDirs
-from tests.fakes.common import TEST_WORKSPACE
+from tests.fakes.common import TEST_WORKSPACE, plain, printed
 
 
 def _ctx():
@@ -31,16 +31,47 @@ class TestMCPCommandDispatch:
         msgs = [c.args[0] for c in ui.append_system.call_args_list]
         assert any("No MCP servers configured" in m for m in msgs)
 
-    async def test_list_subcommand(self):
+    @pytest.mark.parametrize("view", ["list", "config"])
+    async def test_views_show_square_brackets(self, view):
+        """A tool filter may hold a pattern such as "read_[a-z]*"."""
+        from typer.testing import CliRunner
+
+        from EvoScientist.cli import app
         from EvoScientist.commands.implementation.mcp import MCPCommand
 
         ctx, ui = _ctx()
         cfg = {
-            "srv1": {"transport": "stdio", "tools": ["foo"], "expose_to": ["main"]},
+            "srv[a]": {"transport": "stdio", "tools": ["read_[a-z]*"]},
+            "srv2": {"transport": "stdio"},
         }
         with patch("EvoScientist.mcp.load_mcp_config", return_value=cfg):
-            await MCPCommand().execute(ctx, ["list"])
-        ui.mount_renderable.assert_called_once()
+            await MCPCommand().execute(ctx, [view])
+            output = CliRunner().invoke(app, ["mcp", view]).output
+        tables = [printed(c.args[0]) for c in ui.mount_renderable.call_args_list]
+        for shown in ("".join(tables), plain(output)):
+            assert shown.count("srv[a]") == 1
+            assert "read_[a-z]*" in shown
+            assert "(all)" in shown
+            assert "[dim]" not in shown
+
+    @pytest.mark.parametrize("view", ["list", "config"])
+    def test_empty_cli_views_show_how_to_add_a_server(self, view):
+        from typer.testing import CliRunner
+
+        from EvoScientist.cli import app
+
+        output = CliRunner().invoke(app, ["mcp", view]).output
+        assert "mcp add <name> <command-or-url> [args...]" in plain(output)
+
+    def test_an_edit_is_shown_as_typed(self):
+        from typer.testing import CliRunner
+
+        from EvoScientist.cli import app
+
+        edit = ["mcp", "edit", "srv", "--tools", "read_[a-z]*"]
+        with patch("EvoScientist.mcp.edit_mcp_server"):
+            output = CliRunner().invoke(app, edit).output
+        assert "read_[a-z]*" in plain(output)
 
     async def test_add_subcommand_dispatches(self):
         from EvoScientist.commands.implementation.mcp import MCPCommand

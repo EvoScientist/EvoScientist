@@ -1,10 +1,21 @@
 """Tests for the Rich CLI CommandUI adapter."""
 
-from unittest.mock import MagicMock
+import io
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from langchain_core.messages import AIMessage
 from rich.console import Console
 from rich.table import Table
+
+from tests.fakes.common import (
+    FakeGraphGateway,
+    FakeThreadStore,
+    plain,
+    status_snapshot,
+)
 
 
 def _make_ui(**kwargs):
@@ -31,10 +42,21 @@ class TestBasicIO:
     def test_append_system_forwards_style(self):
         ui, console = _make_ui()
         ui.append_system("hello", style="green")
-        console.print.assert_called_once_with("hello", style="green")
-        console.print.reset_mock()
+        assert console.print.call_args.kwargs["style"] == "green"
         ui.append_system("info")
-        console.print.assert_called_once_with("info", style="dim")
+        assert console.print.call_args.kwargs["style"] == "dim"
+
+    async def test_square_brackets_are_shown(self):
+        from EvoScientist.cli.rich_command_ui import RichCLICommandUI
+
+        out = io.StringIO()
+        ui = RichCLICommandUI(Console(file=out, width=200))
+        ui.append_system("Usage: /mcp add <name> <command-or-url> [args...]")
+        await ui.wait_for_model_pick([("qwen[fast]", "qwen", "custom")], None, None)
+        shown = plain(out.getvalue())
+        assert "<command-or-url> [args...]" in shown
+        assert "qwen[fast]" in shown
+        assert "/model <name> [provider] [--save]" in shown
 
     def test_mount_renderable_preserves_type(self):
         ui, console = _make_ui()
@@ -304,3 +326,36 @@ class TestPhaseCMigrated:
         result = await ui.wait_for_mcp_browse([MagicMock()], {"configured"}, "")
         assert result is sentinel_entries
         picker.assert_called_once()
+
+
+def test_new_and_resume_show_square_brackets(monkeypatch, tmp_path, capsys):
+    from EvoScientist.cli import interactive
+    from EvoScientist.config import EvoScientistConfig
+    from EvoScientist.gateway import RuntimeGateways
+    from EvoScientist.paths import SessionDirs, Workspace
+
+    root = tmp_path / "proj [old]"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    thinking = {"type": "thinking", "thinking": "dir [/s] in [a-z]*"}
+    store = FakeThreadStore(
+        resolved_thread_id="tid", messages=[AIMessage(content=[thinking])]
+    )
+    typed = AsyncMock(side_effect=["/new", "/resume tid", EOFError])
+    for name, fake in {
+        "PromptSession": lambda **_kw: SimpleNamespace(prompt_async=typed),
+        "patch_stdout": lambda **_kw: nullcontext(),
+        "get_checkpointer": nullcontext,
+        "_load_agent": lambda **_kw: object(),
+        "create_runtime_gateways_for_config": lambda *_a, **_kw: RuntimeGateways(
+            graph_gateway=FakeGraphGateway(thread_store=store), thread_store=store
+        ),
+        "build_session_status_snapshot": AsyncMock(return_value=status_snapshot()),
+    }.items():
+        monkeypatch.setattr(interactive, name, fake)
+    interactive.cmd_interactive(
+        dirs=SessionDirs(Workspace(root)), config=EvoScientistConfig()
+    )
+    shown = plain(capsys.readouterr().out)
+    assert shown.count("Workspace: proj [old]") == 2
+    assert "dir [/s] in [a-z]*" in shown
