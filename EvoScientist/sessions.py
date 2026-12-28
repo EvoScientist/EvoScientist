@@ -1388,38 +1388,43 @@ _BINDING_ROW = f"""
     ORDER BY checkpoint_id DESC
     LIMIT 1
 """
-# ``metadata`` is stored after the ``checkpoint`` BLOB, so reading it from a row
-# costs as much as reading the whole checkpoint. The queries over all threads
-# find their rows in the primary key index and read only those.
-_UUID_THREAD = "thread_id LIKE '________-____-____-____-____________'"
+# A state update the local gateway writes (``/compact``, interrupted-turn
+# recovery) carries neither key.
+_OWNED_ROOT_ROW = (
+    "checkpoint_ns = '' AND (json_extract(metadata, '$.graph_id') IS NOT NULL "
+    "OR json_extract(metadata, '$.agent_name') IS NOT NULL)"
+)
+
+
+def _newest_rows(condition: str) -> str:
+    """FROM clause for each UUID thread's newest root row matching *condition*,
+    as ``c``.
+
+    ``metadata`` is stored after the ``checkpoint`` BLOB, so reading it from a
+    row costs as much as reading the whole checkpoint. This finds the threads
+    in the primary key index and reads each one's rows newest first, up to the
+    match. ``CROSS JOIN`` keeps SQLite from scanning ``checkpoints`` first.
+    """
+    return f"""
+        (
+            SELECT DISTINCT thread_id FROM checkpoints
+            WHERE checkpoint_ns = ''
+              AND thread_id LIKE '________-____-____-____-____________'
+        ) AS t
+        CROSS JOIN checkpoints AS c ON c.rowid = (
+            SELECT rowid FROM checkpoints
+            WHERE thread_id = t.thread_id AND {condition}
+            ORDER BY checkpoint_id DESC
+            LIMIT 1
+        )
+    """
+
+
 _BINDING_ROWS = f"""
     SELECT c.thread_id,
            json_extract(c.metadata, '$.workspace_dir'),
            json_extract(c.metadata, '$.run_dir')
-    FROM (
-        SELECT DISTINCT thread_id FROM checkpoints
-        WHERE checkpoint_ns = '' AND {_UUID_THREAD}
-    ) AS t
-    CROSS JOIN checkpoints AS c
-    WHERE c.rowid = (
-        SELECT rowid FROM checkpoints
-        WHERE thread_id = t.thread_id AND {_STAMPED_ROOT_ROW}
-        ORDER BY checkpoint_id DESC
-        LIMIT 1
-    )
-"""
-# Each UUID thread's newest root-namespace row, as ``c``. ``CROSS JOIN`` keeps
-# SQLite from scanning ``checkpoints`` first.
-_NEWEST_ROOT_ROWS = f"""
-    (
-        SELECT thread_id, MAX(checkpoint_id) AS checkpoint_id FROM checkpoints
-        WHERE checkpoint_ns = '' AND {_UUID_THREAD}
-        GROUP BY thread_id
-    ) AS newest
-    CROSS JOIN checkpoints AS c
-        ON c.thread_id = newest.thread_id
-        AND c.checkpoint_ns = ''
-        AND c.checkpoint_id = newest.checkpoint_id
+    FROM {_newest_rows(_STAMPED_ROOT_ROW)}
 """
 
 
@@ -1568,7 +1573,7 @@ async def _purge_internal_worker_threads() -> None:
                 return
             async with conn.execute(
                 f"""
-                SELECT c.thread_id FROM {_NEWEST_ROOT_ROWS}
+                SELECT c.thread_id FROM {_newest_rows(_OWNED_ROOT_ROW)}
                 WHERE json_extract(c.metadata, '$.graph_id') LIKE 'evomemory-%'
                 """
             ) as cur:
@@ -1729,8 +1734,8 @@ async def _restore_webui_threads_to_global_store(
                 # UUID regex: 8-4-4-4-12 hex groups. The WebUI's thread list
                 # filters on graph_id (and workspace_dir for one project); an
                 # input.respond answer resumes on the thread's assistant_id.
-                # The fields come from the thread's newest root row; the folders
-                # are the thread's binding.
+                # The fields come from the thread's newest root row that names its
+                # graph or agent; the folders are the thread's binding.
                 query = f"""
                     SELECT c.thread_id,
                            json_extract(c.metadata, '$.updated_at') AS updated_at,
@@ -1738,7 +1743,7 @@ async def _restore_webui_threads_to_global_store(
                            json_extract(c.metadata, '$.graph_id') AS graph_id,
                            json_extract(c.metadata, '$.model'),
                            json_extract(c.metadata, '$.agent_name')
-                    FROM {_NEWEST_ROOT_ROWS}
+                    FROM {_newest_rows(_OWNED_ROOT_ROW)}
                     WHERE graph_id IS NULL OR graph_id NOT LIKE 'evomemory-%'
                     ORDER BY updated_at DESC
                 """

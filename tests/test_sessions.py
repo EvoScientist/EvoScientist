@@ -2450,6 +2450,17 @@ class TestRestoreWebuiThreadsToGlobalStore(unittest.IsolatedAsyncioTestCase):
             self._make_db_with_threads(
                 db, [cli_thread], assistant_id=None, graph_id=None
             )
+            # A later local state update (/compact) names no graph or agent.
+            self._make_db_with_threads(
+                db,
+                [cli_thread],
+                assistant_id=None,
+                graph_id=None,
+                workspace_dir=None,
+                model=None,
+                agent_name=None,
+                ckpt_prefix="later",
+            )
             # Crashed memory-worker residue: stamps BOTH.
             self._make_db_with_threads(
                 db, [worker_residue], graph_id="evomemory-turn-worker"
