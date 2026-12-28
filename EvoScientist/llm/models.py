@@ -10,6 +10,7 @@ compatible endpoints) and convenient short names for common models.
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import warnings
@@ -17,19 +18,25 @@ from typing import Any
 from urllib.parse import urlparse
 
 from langchain.chat_models import init_chat_model
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import BaseMessage
+from langchain_core.prompt_values import ChatPromptValue
 
 from ..config.settings import (
     OPENROUTER_DEFAULT_APP_CATEGORIES,
     OPENROUTER_DEFAULT_APP_TITLE,
     OPENROUTER_DEFAULT_HTTP_REFERER,
 )
+from ..message_meta import encodable
 from .context_window import apply_known_context_window
 from .deepseek import EvoChatDeepSeek
 from .patches import (
+    _from_anthropic_compatible,
     _patch_anthropic_strip_foreign_reasoning,
     _patch_anthropic_structured_output,
     _patch_anthropic_thinking_binding,
     _patch_openai_compat_content,
+    _patch_openrouter_native_finish_reason,
     _patch_openrouter_structured_output,
 )
 from .registry import (
@@ -379,6 +386,40 @@ def _fit_claude_effort(chat_model: Any) -> None:
         chat_model.reasoning_effort = fitted
 
 
+class _SendableMixin:
+    """Leaves out of requests what makes them fail: unpaired surrogates, which the
+    SDKs cannot encode, and the content blocks of another provider's model."""
+
+    def _convert_input(self, model_input: Any) -> Any:
+        prompt = encodable(super()._convert_input(model_input))  # type: ignore[misc]
+        return ChatPromptValue(
+            messages=[_readable_by(self, message) for message in prompt.to_messages()]
+        )
+
+
+def _readable_by(model: Any, message: BaseMessage) -> BaseMessage:
+    """*message*, as plain text if *model* cannot take its content blocks."""
+    writer = message.response_metadata.get("model_provider")
+    sdks = {cls.__module__.partition(".")[0] for cls in type(model).__mro__}
+    foreign = writer and f"langchain_{writer}" not in sdks
+    # Claude refuses thinking that another model signed, or none did.
+    if foreign or (
+        _from_anthropic_compatible(message) and "claude" in model.model.lower()
+    ):
+        # The metadata names the format that the content had. Claude refuses a
+        # reply of nothing but whitespace.
+        return message.model_copy(
+            update={"content": message.text.rstrip(), "response_metadata": {}}
+        )
+    return message
+
+
+@functools.cache
+def _sendable_class(cls: type) -> type:
+    """The mixin applied to *cls*, keeping the identity that libraries and traces read."""
+    return type(cls.__name__, (_SendableMixin, cls), {"__module__": cls.__module__})
+
+
 def _apply_auto_config(
     provider: str,
     model_id: str,
@@ -669,6 +710,7 @@ def get_chat_model(
         if _app_categories:
             kwargs.setdefault("app_categories", _app_categories)
         _patch_openrouter_structured_output()
+        _patch_openrouter_native_finish_reason()
 
     # Anthropic-routed providers → route through Anthropic provider with base_url
     elif provider in _ANTHROPIC_ROUTED_PROVIDERS:
@@ -795,4 +837,6 @@ def get_chat_model(
 
     apply_known_context_window(chat_model)
 
+    if isinstance(chat_model, BaseChatModel):
+        chat_model.__class__ = _sendable_class(type(chat_model))
     return chat_model
