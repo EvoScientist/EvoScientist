@@ -454,6 +454,39 @@ class TestUnifiedFormatterLinks:
         text = "[a](https://a.example/y_(z) then\n1) next"
         assert UnifiedFormatter(fmt).format(text).endswith(" then\n1) next")
 
+    @pytest.mark.parametrize(
+        ("fmt", "text", "expected"),
+        [
+            pytest.param(
+                "html",
+                "_See [**a** b](https://x.example/P_(q_r)?a=1&b=~~c~~)_",
+                '<i>See <a href="https://x.example/P_(q_r)?a=1&amp;b=~~c~~">'
+                "<b>a</b> b</a></i>",
+                id="html",
+            ),
+            pytest.param(
+                "html",
+                '[x](https://x.example/"a")',
+                '<a href="https://x.example/&quot;a&quot;">x</a>',
+                id="html-quote",
+            ),
+            pytest.param(
+                "html",
+                '[x](https://x.example/ "title")',
+                '<a href="https://x.example/">x</a>',
+                id="html-title",
+            ),
+            pytest.param(
+                "slack_mrkdwn",
+                "~~[x](https://x.example/~~a~~)~~",
+                "~<https://x.example/~~a~~|x>~",
+                id="slack",
+            ),
+        ],
+    )
+    def test_url_is_kept_out_of_the_inline_rules(self, fmt, text, expected):
+        assert UnifiedFormatter(fmt).format(text) == expected
+
 
 # ═══════════════════════════════════════════════════════════════════
 # 5. Channel base class

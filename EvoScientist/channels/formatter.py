@@ -21,6 +21,7 @@ from typing import ClassVar
 
 _PLACEHOLDER_PREFIX = "\x00BLOCK"
 _INLINE_PREFIX = "\x00INLINE"
+_URL_PREFIX = "\x00URL"
 
 # A formatting rule: (regex_pattern, replacement)
 InlineRule = tuple[str, str]
@@ -38,6 +39,7 @@ def convert_markdown(
     inline_code_formatter: Callable[[str], str],
     inline_rules: list[InlineRule],
     escape_fn: Callable[[str], str] | None = None,
+    link_url_formatter: Callable[[str], str] | None = None,
 ) -> str:
     """Convert Markdown to a channel-specific format.
 
@@ -56,6 +58,9 @@ def convert_markdown(
         Optional function applied to the non-code text *before* inline
         rules.  Useful for HTML-escaping (Telegram) or other channel-
         specific character escaping.
+    link_url_formatter:
+        Optional ``(url) -> str`` applied to a link's URL after escaping.
+        Inline rules never run on the URL itself.
 
     Returns
     -------
@@ -91,11 +96,24 @@ def convert_markdown(
     if escape_fn is not None:
         text = escape_fn(text)
 
-    # 4. Apply inline formatting rules
+    # 4. Protect link URLs, leaving the label to the inline rules
+    link_urls: list[str] = []
+
+    def _save_link_url(m: re.Match) -> str:
+        url = m.group(2)
+        idx = len(link_urls)
+        link_urls.append(link_url_formatter(url) if link_url_formatter else url)
+        return f"[{m.group(1)}]({_URL_PREFIX}{idx}\x00)"
+
+    text = re.sub(MARKDOWN_LINK, _save_link_url, text)
+
+    # 5. Apply inline formatting rules
     for pattern, replacement in inline_rules:
         text = re.sub(pattern, replacement, text, flags=re.MULTILINE)
 
-    # 5. Restore code blocks and inline code
+    # 6. Restore link URLs, then the code blocks and inline code
+    for idx, url in enumerate(link_urls):
+        text = text.replace(f"{_URL_PREFIX}{idx}\x00", url)
     for idx, html in enumerate(code_blocks):
         text = text.replace(f"{_PLACEHOLDER_PREFIX}{idx}\x00", html)
     for idx, code in enumerate(inline_codes):
@@ -131,6 +149,11 @@ def _html_code_block(lang: str, code: str) -> str:
 
 def _html_inline_code(code: str) -> str:
     return f"<code>{_escape_html(code)}</code>"
+
+
+def _html_link_url(url: str) -> str:
+    # Drop a Markdown link title, then keep any other quote inside the href.
+    return re.sub(r'\s+"[^"]*"$', "", url).replace('"', "&quot;")
 
 
 _HTML_INLINE_RULES: list[InlineRule] = [
@@ -247,6 +270,7 @@ class UnifiedFormatter:
             "inline_code_formatter": _html_inline_code,
             "inline_rules": _HTML_INLINE_RULES,
             "escape_fn": _escape_html,
+            "link_url_formatter": _html_link_url,
         },
         "slack_mrkdwn": {
             "code_block_formatter": _slack_code_block,
