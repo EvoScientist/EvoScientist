@@ -726,12 +726,13 @@ def test_a_chats_stop_ends_a_follow_up_turn(
 
 
 @pytest.mark.parametrize(
-    "pause", [_CHAINED_AGENT, _QUESTION], ids=["approval", "question"]
+    "pause", [_CHAINED_AGENT, _QUESTION, None], ids=["approval", "question", "idle"]
 )
-def test_leaving_the_classic_cli_ends_the_chats_prompt(
+def test_leaving_the_classic_cli_ends_its_chat_turns(
     monkeypatch, workspace, tmp_path, pause
 ):
-    """The turn that asked held the exit forever, or went on during it."""
+    """The turn that asked held the exit forever, or went on during it. Nor may
+    the next message start one."""
     import threading
 
     from EvoScientist.channels.bus.message_bus import MessageBus
@@ -746,12 +747,29 @@ def test_leaving_the_classic_cli_ends_the_chats_prompt(
         async def _send_chunk(self, *args):
             asked.set()
 
+        async def stop(self):
+            # Time enough for the message to be taken.
+            for _ in range(25):
+                if channel_mod._message_queue.empty():
+                    break
+                await asyncio.sleep(0.02)
+
     async def ctrl_d(*args, **kwargs):
-        assert await asyncio.to_thread(asked.wait, 5)
+        assert pause is None or await asyncio.to_thread(asked.wait, 5)
+        channel_mod._register_channel_request(late)
+        channel_mod._message_queue.put(late)
         raise EOFError
 
     manager = ChannelManager(MessageBus(), media_dir=tmp_path, health_port=0)
     manager.register(Chat())
+    late = channel_mod.ChannelMessage(
+        msg_id="m2",
+        content="next",
+        sender="u1",
+        channel_type="stub",
+        chat_id="c1",
+        bus_ref=manager.bus,
+    )
     monkeypatch.setattr(ChannelManager, "from_config", lambda *_, **__: manager)
     for name in ("_manager", "_bus_loop", "_bus_thread"):
         monkeypatch.setattr(channel_mod, name, None)
@@ -764,7 +782,8 @@ def test_leaving_the_classic_cli_ends_the_chats_prompt(
     channel_mod.restore_channel_origin(
         "tid", channel_type="stub", chat_id="c1", sender="u1", metadata=None
     )
-    _queue_exits("tid", with_agent=False)
+    if pause is not None:
+        _queue_exits("tid", with_agent=False)
     channel_mod._start_channels_bus_mode(
         SimpleNamespace(), None, "tid", media_dir=tmp_path
     )
@@ -773,9 +792,12 @@ def test_leaving_the_classic_cli_ends_the_chats_prompt(
     finally:
         channel_mod._channels_stop()
         channel_mod.forget_channel_origin("tid")
+        channel_mod._complete_channel_request("m2")
+        left = list(channel_mod._message_queue.queue)
+        channel_mod._message_queue.queue.clear()
 
-    assert asked.is_set()
-    assert len(gateway.requests) == 1
+    assert len(gateway.requests) == (0 if pause is None else 1)
+    assert left == [late]
 
 
 @pytest.mark.parametrize("ctrl_c", [True, False], ids=["ctrl-c", "quit"])

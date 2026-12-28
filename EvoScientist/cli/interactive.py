@@ -1457,7 +1457,7 @@ def cmd_interactive(
 
             async def _check_channel_queue() -> None:
                 """Poll the channel + notification queues and dispatch."""
-                while True:
+                while state["running"]:
                     try:
                         msg = _message_queue.get_nowait()
                     except queue.Empty:
