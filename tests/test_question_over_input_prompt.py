@@ -154,3 +154,29 @@ async def test_what_was_printed_before_the_question_shows_before_it(runtime, ter
         async with asyncio.timeout(10):
             assert await typed == "next"
     assert "command to approve" in shown
+
+
+async def test_typing_into_the_input_prompt_holds_the_question_back(
+    runtime, terminal, monkeypatch
+):
+    monkeypatch.setattr(display_mod, "TYPING_PAUSE", 0.5)
+    with patch_stdout():
+        session = _input_prompt()
+        line = asyncio.create_task(session.prompt_async("> "))
+        await _until(lambda: session.app.is_running)
+        terminal.send_text("pl")
+        await _until(lambda: session.default_buffer.text == "pl")
+
+        question, answer = _ask(runtime)
+        for key in "ot the loss" + ENTER:
+            await asyncio.sleep(0.1)
+            terminal.send_text(key)
+            assert not question.is_running
+        async with asyncio.timeout(10):
+            assert await line == "plot the loss"
+        assert not answer.done()
+
+        await _until(lambda: question.is_running)
+        terminal.send_text(DOWN + ENTER)
+        async with asyncio.timeout(10):
+            assert await answer == "Reject"

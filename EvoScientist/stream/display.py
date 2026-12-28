@@ -485,23 +485,44 @@ def _run_owned_questionary_prompt(
         in_terminal,
     )
 
-    input_prompt = get_app_or_none()
-    input_loop = input_prompt.loop if input_prompt is not None else None
     prompt_handle: RuntimeHandle[Any] | None = None
 
+    async def _wait_for_typing_pause(input_prompt: Any) -> None:
+        # Only the input prompt sees the keys it reads. Half-typed text counts
+        # as typing: its last key may be older than this wait.
+        last_key = time.monotonic() if input_prompt.current_buffer.text else 0.0
+
+        def _saw_key(_: Any) -> None:
+            nonlocal last_key
+            last_key = time.monotonic()
+
+        input_prompt.key_processor.before_key_press += _saw_key
+        try:
+            # patch_stdout prints late, and the command to approve has to show first.
+            await asyncio.sleep(0.4)
+            if last_key:
+                console.print("[dim]  The question opens when you stop typing.[/dim]")
+            while time.monotonic() - last_key < TYPING_PAUSE:
+                await asyncio.sleep(0.1)
+        finally:
+            input_prompt.key_processor.before_key_press -= _saw_key
+
     async def _ask_over_input_prompt() -> Any:
-        # patch_stdout prints late, and the command to approve has to show first.
-        await asyncio.sleep(2 * getattr(sys.stdout, "sleep_between_writes", 0))
         async with in_terminal():
             return await _ask_when_typing_stops(question, typed)
 
     async def _ask() -> Any:
-        if input_loop is None:
-            return await _ask_when_typing_stops(question, typed)
-        # The input prompt can only step aside on its own loop.
-        return await asyncio.wrap_future(
-            asyncio.run_coroutine_threadsafe(_ask_over_input_prompt(), input_loop)
-        )
+        # Submitting a line or closing a picker can change which prompt is open.
+        while (input_prompt := get_app_or_none()) is not None:
+            await _wait_for_typing_pause(input_prompt)
+            if get_app_or_none() is input_prompt:
+                # The input prompt can only step aside on its own loop.
+                return await asyncio.wrap_future(
+                    asyncio.run_coroutine_threadsafe(
+                        _ask_over_input_prompt(), input_prompt.loop
+                    )
+                )
+        return await _ask_when_typing_stops(question, typed)
 
     def _register(handle: RuntimeHandle[Any]) -> None:
         nonlocal prompt_handle
