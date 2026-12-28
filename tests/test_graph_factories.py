@@ -755,7 +755,9 @@ def test_a_load_that_breaks_is_tried_again(
     assert mcp.graphs.get("EvoScientist", dirs) == {"main": ["tool"]}
 
 
-async def test_a_stopping_server_ends_the_running_retries(mcp, monkeypatch, tmp_path):
+async def test_a_stopping_server_ends_the_running_retries(
+    mcp, monkeypatch, tmp_path, caplog
+):
     """It does not wait for them: langgraph-api saves the runs only after the lifespan."""
     from EvoScientist.langgraph_dev import server_record
     from EvoScientist.langgraph_dev.http import app
@@ -772,8 +774,8 @@ async def test_a_stopping_server_ends_the_running_retries(mcp, monkeypatch, tmp_
             in_time.append(stopped.wait(2))
             mcp.ended.set()
 
-    _write_servers("stdio", "up", "down")
-    mcp.answers = {"up": ["tool"], "down": refused}
+    _write_servers("stdio", "up", "down", "other")
+    mcp.answers = {"up": ["tool"], "down": refused, "other": refused}
     dirs = SessionDirs(Workspace(tmp_path))
     async with app.router.lifespan_context(app):
         await asyncio.to_thread(mcp.graphs.get, "EvoScientist", dirs)
@@ -781,11 +783,16 @@ async def test_a_stopping_server_ends_the_running_retries(mcp, monkeypatch, tmp_
         mcp.now += 30
         mcp.graphs.get("EvoScientist", dirs)
         assert await asyncio.to_thread(mcp.hanging.wait, 20)
+        assert await asyncio.to_thread(mcp.retries[1].wait_settled, 20)
     stopped.set()
     assert await asyncio.to_thread(mcp.ended.wait, 20)
     assert in_time == [True]
 
-    mcp.answers["down"] = ["late_tool"]  # a build that still comes starts no server
+    # A build that still comes starts no server, nor does it warn about one.
+    mcp.answers["down"] = mcp.answers["other"] = ["late_tool"]
+    mcp.now += 60
+    caplog.clear()
     late = SessionDirs(Workspace(tmp_path / "late"))
     late_build = await asyncio.to_thread(mcp.graphs.get, "EvoScientist", late)
     assert late_build == {"main": ["tool"]}
+    assert _mcp_warnings(caplog) == []

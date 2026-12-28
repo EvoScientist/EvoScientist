@@ -151,7 +151,10 @@ class GraphCache:
     builds first made against it bind no MCP tools and are cached until the
     file is fixed. Each access also retries the MCP servers that failed to load
     and are due again; one that answers counts as an edit, and so does another
-    value of a ``${VAR}`` in the file, once a retry or a build reads it.
+    value of a ``${VAR}`` in the file, once a retry or a build reads it. A
+    build that reloads changed servers is not cached itself: the cache sees that
+    the tools were replaced while it ran, but not that this graph has the new
+    ones.
     """
 
     RUN_FOLDER_GRAPHS = 32

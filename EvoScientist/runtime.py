@@ -30,6 +30,9 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 AsyncFactory = Callable[[], Awaitable[T]]
 
+# A stdio MCP server that ignores SIGTERM takes 2 s to end.
+_CLEANUP_SECONDS = 3.0
+
 
 class AsyncRuntimeError(RuntimeError):
     """Base error raised by :class:`AsyncRuntime`."""
@@ -451,17 +454,27 @@ class AsyncRuntime:
     async def _drain() -> None:
         current = asyncio.current_task()
         loop = asyncio.get_running_loop()
-        pending = [task for task in asyncio.all_tasks() if task is not current]
-        for task in pending:
-            # Cython coroutines lack the attribute.
-            if getattr(task.get_coro(), "cr_suspended", True):
-                task.cancel()
-            else:
-                # After its first step. Cancelled before it, a task runs none of its
-                # cleanup, and anyio can wait for it for ever (agronholm/anyio#1458).
-                loop.call_soon(task.cancel)
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+        cancelled: set[asyncio.Task[Any]] = set()
+        timers: list[asyncio.TimerHandle] = []
+
+        def cancel_tasks() -> None:
+            for task in asyncio.all_tasks() - cancelled - {current}:
+                cancelled.add(task)
+                # Cython coroutines lack the attribute.
+                if getattr(task.get_coro(), "cr_suspended", True):
+                    task.cancel()
+                else:
+                    # After its first step. Cancelled before it, a task runs none of its
+                    # cleanup, and anyio can wait for it for ever (agronholm/anyio#1458).
+                    loop.call_soon(task.cancel)
+                    # That step may start a task that nobody ends, so look again. Not at
+                    # once: a cleanup may need tasks of its own.
+                    timers.append(loop.call_later(_CLEANUP_SECONDS, cancel_tasks))
+
+        cancel_tasks()
+        await asyncio.gather(*cancelled, return_exceptions=True)
+        for timer in timers:
+            timer.cancel()
         await loop.shutdown_asyncgens()
         # Cancelling a task awaiting ``to_thread`` / ``run_in_executor`` does
         # not stop its underlying callable.  Do not report a clean runtime

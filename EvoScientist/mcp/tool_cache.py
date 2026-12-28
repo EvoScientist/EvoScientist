@@ -11,7 +11,7 @@ from functools import partial
 from time import monotonic
 from typing import Any
 
-from ..runtime import AsyncRuntime
+from ..runtime import AsyncRuntime, AsyncRuntimeClosedError
 from . import client
 
 logger = logging.getLogger(__name__)
@@ -78,7 +78,9 @@ class ToolCache:
                 retry = partial(self._retry, name, wait)
                 try:
                     self._retries.spawn(retry, name=name)
-                except Exception as exc:  # no thread, or closed meanwhile
+                except AsyncRuntimeClosedError:
+                    return  # the server stops, or another configuration took over
+                except Exception as exc:  # no thread
                     logger.warning("MCP server %r: retry failed: %s", name, exc)
                     self._keep(name, exc, wait)
 
