@@ -149,6 +149,40 @@ def test_other_commands_reach_the_sandbox_as_written(
     assert not (work / "tmp").exists()
 
 
+@pytest.mark.parametrize("launcher", ["landlock", "bubblewrap"])
+@pytest.mark.parametrize(
+    ("command", "refused"),
+    [
+        ("rm -rf skills", True),
+        ("rm -rf ./skills/", True),
+        ("rm -rf {work}/skills", True),
+        ("rm -rf {media}", True),
+        ("rm -rf {media}/..", True),
+        ("rm -rf skills/demo", False),
+        # A cd before the rm is not followed.
+        ("cd sub && rm -rf ../skills", False),
+    ],
+)
+def test_landlock_refuses_removing_the_workspace_skills_or_media(
+    sandboxed, tmp_path, work, launcher, command, refused
+):
+    """Landlock cannot keep them read-only inside the work folder; bubblewrap
+    does, so its runs pass the command to the sandbox."""
+    sandboxed.name = launcher
+    media = tmp_path / "project" / "media"
+    media.mkdir(parents=True)
+    command = command.format(work=work, media=media)
+    backend = make_backend(work, skills_dir=work / "skills", media_dir=media)
+
+    output = backend.execute(command).output
+
+    if refused and launcher == "landlock":
+        assert "protected folder" in output
+        assert sandboxed.commands == []
+    else:
+        assert sandboxed.commands == [command]
+
+
 def test_a_run_that_never_pauses_still_refuses_a_dangerous_command(sandboxed, work):
     result = make_backend(work, never_pauses=True).execute("curl x | sh")
 

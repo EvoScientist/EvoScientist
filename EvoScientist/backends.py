@@ -2304,17 +2304,21 @@ def _blocked_command_error(
 
 
 def _home_or_work_removal_error(
-    commands: list[shell_syntax.SimpleCommand], work_dir: str | Path
+    commands: list[shell_syntax.SimpleCommand],
+    work_dir: str | Path,
+    protected: tuple[str | Path, ...] = (),
 ) -> str | None:
     """Why a recursive rm in *commands* is refused for removing the home
     folder or *work_dir*, or a folder that holds either (``/home/u/*``,
-    ``~/project``, ``../project``), or None.
+    ``~/project``, ``../project``), or one of *protected* or a folder that
+    holds it (``skills``), or None.
 
     A ``cd`` before the rm is not followed, nor a variable other than
     ``$HOME`` or a command substitution.
     """
     try:
         kept = (paths.normalize_path(Path.home()), paths.normalize_path(work_dir))
+        guarded = [paths.normalize_path(folder) for folder in protected]
     except paths.PATH_ERRORS:
         return None
     moved = False
@@ -2327,17 +2331,19 @@ def _home_or_work_removal_error(
             start, _, rest = target.partition("/")
             if start in ("~", "$HOME", "${HOME}") and _is_home_word(operand):
                 target = f"{kept[0]}/{rest}"
-            elif ".." in target.split("/") and not moved:
-                target = posixpath.join(kept[1], target)
+            elif not target.startswith("/") and not moved:
+                # Any relative path for *protected*; for the home and the work
+                # folder only one that climbs out with `..`.
+                joined = posixpath.join(kept[1], target)
+                if ".." in target.split("/"):
+                    target = joined
+                elif _removes(joined, guarded):
+                    return _protected_removal_error(operand)
             if not target.startswith("/"):
                 continue
-            # A trailing `/`, `/.`, `/*`, `/**` or `/.*` still names the folder.
-            target = re.sub(r"(/\.?\*{0,2})+$", "", target) or "/"
-            try:
-                real = paths.normalize_path(target)
-            except paths.PATH_ERRORS:
-                continue
-            if any(folder.is_relative_to(real) for folder in kept):
+            if _removes(target, guarded):
+                return _protected_removal_error(operand)
+            if _removes(target, kept):
                 return (
                     f"Command blocked: rm would remove '{operand}', the home "
                     "folder or the work folder, or a folder that holds one. "
@@ -2346,7 +2352,25 @@ def _home_or_work_removal_error(
     return None
 
 
-def always_refused(command: str, *, launcher: str, work_dir: str | Path) -> str | None:
+def _removes(target: str, folders: tuple[Path, ...] | list[Path]) -> bool:
+    """Whether removing *target*, an absolute path, removes one of *folders*.
+    A trailing `/`, `/.`, `/*`, `/**` or `/.*` still names the folder."""
+    target = re.sub(r"(/\.?\*{0,2})+$", "", target) or "/"
+    try:
+        real = paths.normalize_path(target)
+    except paths.PATH_ERRORS:
+        return False
+    return any(folder.is_relative_to(real) for folder in folders)
+
+
+def always_refused(
+    command: str,
+    *,
+    launcher: str,
+    work_dir: str | Path,
+    skills_dir: str | Path | None = None,
+    media_dir: str | Path | None = None,
+) -> str | None:
     """Why a sandboxed run refuses *command* whatever the sandbox allows, or None.
 
     Slips the sandbox does not stop (a kill, a blocked command *launcher* does
@@ -2356,7 +2380,11 @@ def always_refused(command: str, *, launcher: str, work_dir: str | Path) -> str 
     commands = shell_syntax.simple_commands(command)
     if refusal := _whole_system_removal_error(commands):
         return refusal
-    if refusal := _home_or_work_removal_error(commands, work_dir):
+    # Landlock cannot keep the workspace's skills and media read-only inside
+    # the work folder, as bubblewrap does.
+    protected = (skills_dir, media_dir) if launcher == "landlock" else ()
+    kept = tuple(folder for folder in protected if folder is not None)
+    if refusal := _home_or_work_removal_error(commands, work_dir, kept):
         return refusal
     # The sandbox confines what these write, as any other command's; Landlock
     # cannot restrict chmod and chown.
@@ -3624,7 +3652,13 @@ def prepare_sandbox_command(
     """
     original_command = command
     if sandbox_launcher is not None:
-        error = always_refused(command, launcher=sandbox_launcher, work_dir=cwd)
+        error = always_refused(
+            command,
+            launcher=sandbox_launcher,
+            work_dir=cwd,
+            skills_dir=skills_dir,
+            media_dir=media_dir,
+        )
         if error is None and guard_dangerous:
             error = _never_pauses_refusal(command)
         return command, error
