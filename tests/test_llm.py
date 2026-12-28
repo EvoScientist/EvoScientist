@@ -323,6 +323,13 @@ class TestThirdPartyRouting:
             ),
             (
                 "requesty",
+                "bedrock/claude-sonnet-4-6@eu-central-1",
+                "bedrock/claude-sonnet-4-6@eu-central-1",
+                "https://router.requesty.ai/v1/chat/completions",
+                {"requesty": {"auto_cache": True}},
+            ),
+            (
+                "requesty",
                 "google/gemini-3.5-flash",
                 "google/gemini-3.5-flash",
                 "https://router.requesty.ai/v1/chat/completions",

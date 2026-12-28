@@ -267,15 +267,15 @@ def _supports_openrouter_anthropic_prompt_cache(
 ) -> bool:
     """Return whether EvoScientist should declare Claude caching for a router.
 
-    On OpenRouter and Requesty this covers Claude ids under ``anthropic/`` or
-    ``~anthropic/``. Opper addresses Claude by bare pool id (``claude-sonnet-4-6``)
-    or by a route-pinned ``provider/claude-...`` id, so it matches on the short
-    name. Implicit caching is handled upstream for most providers, but Claude
-    prompt caching needs the explicit declaration.
+    OpenRouter lists Claude under ``anthropic/`` or ``~anthropic/``. Requesty
+    (``bedrock/claude-...``) and Opper (``aws/claude-...``, bare ``claude-...``)
+    take other forms too, so they match on the short name. Implicit caching is
+    handled upstream for most providers, but Claude prompt caching needs the
+    explicit declaration.
     """
-    if provider == "opper":
+    if provider in ("opper", "requesty"):
         return model_id.rsplit("/", 1)[-1].startswith("claude-")
-    return provider in ("openrouter", "requesty") and model_id.startswith(
+    return provider == "openrouter" and model_id.startswith(
         ("anthropic/", "~anthropic/")
     )
 
