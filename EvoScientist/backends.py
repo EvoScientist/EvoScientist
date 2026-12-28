@@ -2994,6 +2994,15 @@ def _file_mutation_lock(
         return _FILE_MUTATION_LOCKS.setdefault(key, threading.Lock())
 
 
+def _same_path(a: Path, b: Path) -> bool:
+    """Whether two resolved paths name one file. When one does not exist yet
+    they compare without case, since the disk may ignore it."""
+    try:
+        return a.samefile(b)
+    except OSError:
+        return str(a).casefold() == str(b).casefold()
+
+
 class _EncodableTextMixin:
     """Refuse text UTF-8 cannot store before deepagents opens the file:
     its ``FilesystemBackend`` truncates first, so the file would be left empty.
@@ -3017,6 +3026,23 @@ class _EncodableTextMixin:
             return EditResult(error=f"Error editing file '{file_path}': {error}")
         with _file_mutation_lock(self._resolve_path, file_path):
             return super().edit(file_path, old_string, new_string, replace_all)
+
+
+def _named_link(resolve: Callable[[str], Path], file_path: str) -> Path | None:
+    """The link that the last part of *file_path* names, or None if it is none.
+
+    *resolve* follows that link, so only its folder is resolved. *file_path*
+    must not need any mapping, since its folder alone could map elsewhere.
+    """
+    path = Path(file_path)
+    try:
+        link = resolve(path.parent.as_posix()) / path.name
+        # Reads Windows junctions too; Path.is_junction needs Python 3.12.
+        os.readlink(link)
+    except (OSError, RuntimeError, ValueError):
+        # Resolving the path itself reports what is wrong with it.
+        return None
+    return link
 
 
 class WritableFilesystemBackend(_EncodableTextMixin, FilesystemBackend):
@@ -3640,17 +3666,21 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         alias or Git Bash path and let the parent resolve real absolute paths
         as-is.
         """
+        if not self._dangerous:
+            media_path = self._media_path(key)
+            if media_path is not None:
+                return media_path
+        return super()._resolve_path(self._workspace_key(key))
+
+    def _workspace_key(self, key: str) -> str:
+        """*key* mapped as ``_resolve_path`` describes, before links are followed."""
         key = paths.host_file_tool_path(key)
         drive_path = paths.git_bash_drive_path(key)
         if self._dangerous:
-            return super()._resolve_path(drive_path or key)
+            return drive_path or key
 
         if drive_path is not None and self._working_relative(drive_path) is not None:
             key = drive_path
-
-        media_path = self._media_path(key)
-        if media_path is not None:
-            return media_path
 
         cwd_str = self.cwd.as_posix().rstrip("/")
         ws_name = Path(cwd_str).name  # e.g. "workspace", "my-project"
@@ -3666,7 +3696,7 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
                 pass
             else:
                 virtual = relative.as_posix()
-                return super()._resolve_path("/" if virtual == "." else "/" + virtual)
+                return "/" if virtual == "." else "/" + virtual
 
         if _is_windows() and _DRIVE_PATH_RE.match(key):
             relative = self._working_relative(key)
@@ -3680,19 +3710,21 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
                     key,
                 )
             virtual = relative.as_posix()
-            return super()._resolve_path("/" if virtual == "." else "/" + virtual)
+            return "/" if virtual == "." else "/" + virtual
 
         # Auto-strip /<ws_name>/ prefix to prevent nesting, unless the
         # workspace has its own <ws_name>: then the path is that folder, kept
         # out of the system path correction below (a workspace named "tmp").
         ws_prefix = f"/{ws_name}/"
+        if key == ws_prefix:
+            key = f"/{ws_name}"
         if key.startswith(ws_prefix):
             if (self.cwd / ws_name).is_dir():
-                return super()._resolve_path(key)
+                return key
             key = key[len(ws_prefix) - 1 :]  # "/<ws>/main.py" → "/main.py"
         elif key == f"/{ws_name}":
-            if (self.cwd / ws_name).exists():
-                return super()._resolve_path(key)
+            if os.path.lexists(self.cwd / ws_name):
+                return key
             key = "/"
 
         # A host path that names the workspace by its folder name maps into it;
@@ -3708,19 +3740,24 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
             elif key.endswith(f"/{ws_name}"):
                 key = "/"
 
-        return super()._resolve_path(key)
+        return key
 
     def _working_relative(self, drive_path: str) -> Path | None:
         """A Windows *drive_path* relative to the working folder, or None.
 
         Compared as written, then resolved: the working folder is the resolved
         one, so a junction, a ``subst`` drive or an 8.3 short name of it only
-        matches once resolved.
+        matches once resolved. The folder is resolved first, so that ``delete``
+        still sees a link in the last name.
         """
         path = Path(drive_path)
         try:
             return path.relative_to(self.cwd)
         except ValueError:
+            pass
+        try:
+            return (path.parent.resolve() / path.name).relative_to(self.cwd)
+        except (ValueError, OSError, RuntimeError):
             pass
         try:
             return path.resolve().relative_to(self.cwd)
@@ -3791,9 +3828,15 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         # Resolve once and delete exactly that path: resolving again could
         # name the workspace root if a folder named like it went away in
         # between. A ValueError (path traversal) is raised, as the parent's
-        # delete raises it.
+        # delete raises it. A link is removed itself, also one that would not
+        # resolve because it loops or leaves the workspace.
         try:
-            resolved = self._resolve_path(file_path)
+            key = self._workspace_key(file_path)
+            link = _named_link(super()._resolve_path, key)
+            if link is not None and not self._is_workspace_or_above(link):
+                link.unlink()
+                return DeleteResult(path=file_path)
+            resolved = super()._resolve_path(key)
         except (OSError, RuntimeError) as e:
             return DeleteResult(error=f"Error deleting '{file_path}': {e}")
         if self._is_workspace_or_above(resolved):
@@ -3840,6 +3883,41 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
 
     def _in_media(self, file_path: str) -> bool:
         return not self._dangerous and self._media_relative(file_path) is not None
+
+    _OWN_FILES_ERROR = (
+        "Blocked: this path belongs to EvoScientist itself (its settings, global "
+        "skills, memories and data), which file tools do not change. Ask the "
+        "user to change settings with `EvoSci config set` and MCP servers with "
+        "`EvoSci mcp add`. Profile notes can be edited under /memories/profile/. "
+        "Writes under /skills/ go to the workspace's own skills folder."
+    )
+
+    def _is_own_file(self, file_path: str) -> bool:
+        """Whether *file_path* is in EvoScientist's config, data or memories
+        folder, which a workspace such as the home folder can contain.
+
+        Writes there need no approval, yet ``config.yaml`` can turn approvals
+        off and ``mcp.yaml`` names commands EvoScientist runs.
+        """
+        if self._dangerous:
+            return False
+        try:
+            target = self._resolve_path(file_path)
+        except (OSError, RuntimeError, ValueError):
+            # The write or edit reports the path itself.
+            return False
+        # Either file may be a link to one elsewhere in the workspace.
+        for name in ("config.yaml", "mcp.yaml"):
+            if _same_path(target, sandbox.resolved(paths.CONFIG_DIR / name)):
+                return True
+        for folder in (paths.CONFIG_DIR, paths.DATA_DIR, paths.MEMORIES_DIR):
+            own = sandbox.resolved(folder)
+            # A workspace inside one of these folders reaches only its own files.
+            if any(_same_path(parent, own) for parent in self.cwd.parents):
+                continue
+            if any(_same_path(p, own) for p in (target, *target.parents)):
+                return True
+        return False
 
     def _tool_paths(self, items: list | None) -> list | None:
         """Spell dangerous-mode result paths the way the file tools accept them."""
@@ -3894,6 +3972,8 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
     def write(self, file_path: str, content: str) -> WriteResult:
         if self._in_media(file_path):
             return WriteResult(error=self._MEDIA_READ_ONLY_ERROR)
+        if self._is_own_file(file_path):
+            return WriteResult(error=self._OWN_FILES_ERROR)
         return super().write(file_path, content)
 
     def edit(
@@ -3905,6 +3985,8 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
     ) -> EditResult:
         if self._in_media(file_path):
             return EditResult(error=self._MEDIA_READ_ONLY_ERROR)
+        if self._is_own_file(file_path):
+            return EditResult(error=self._OWN_FILES_ERROR)
         return super().edit(file_path, old_string, new_string, replace_all)
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
