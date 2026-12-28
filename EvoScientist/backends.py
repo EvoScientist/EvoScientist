@@ -4613,8 +4613,8 @@ def sandbox_file_path(
             routed, key = CompositeBackend(
                 default=backend, routes=routes
             )._get_backend_and_key(validate_path(paths.file_tool_path(path)))
-        except ValueError:
-            return None
+        except ValueError:  # ``..``: no route takes it
+            routed = backend
         if routed is not backend:
             return _routed_file_path(routed, key, tool_name=tool_name)
     try:
@@ -4627,12 +4627,13 @@ def sandbox_file_path(
     if media_dir is not None:
         roots.append(Path(media_dir).resolve())
     real = resolved.resolve() if resolved is not None else None
-    if (real is None or not real.exists()) and Path(path).is_absolute():
+    if real is None or not real.exists():
         # A sandboxed run hands the tool the resolved spelling of a path
-        # written through a link or in another case, which the mapping above
-        # reads as a workspace path of that name: the file is there instead.
+        # written through a link, in another case or with ``..``, which the
+        # mapping above reads as a workspace path of that name or refuses:
+        # the file is there instead.
         with contextlib.suppress(*paths.PATH_ERRORS):
-            if (normalized := paths.normalize_path(path)).exists():
+            if (normalized := paths.normalize_path(Path(work_dir, path))).exists():
                 real = normalized
     if real is None:
         return None

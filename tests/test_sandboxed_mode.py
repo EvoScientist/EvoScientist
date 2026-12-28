@@ -759,21 +759,22 @@ def test_a_sub_agents_file_tools_are_checked_too(layout, work):
     )
 
 
-@pytest.mark.parametrize("spelling", ["as written", "through a link"])
-def test_a_file_written_by_its_real_path_is_found_for_forwarding(
-    tmp_path, work, spelling
-):
+@pytest.mark.parametrize(
+    "path", ["{work}/plot.png", "{link}/plot.png", "docs/../plot.png"]
+)
+def test_a_file_written_by_its_real_path_is_found_for_forwarding(tmp_path, work, path):
     """Media forwarding and ACP's locations read the model's path; a sandboxed
     run wrote the file at its resolved spelling."""
     from EvoScientist.backends import sandbox_file_path
+    from EvoScientist.EvoScientist import file_tool_routes
 
     plot = work / "plot.png"
     plot.write_bytes(b"png")
     link = tmp_path / "link"
     link.symlink_to(work, target_is_directory=True)
-    folder = work if spelling == "as written" else link
 
-    found = sandbox_file_path(f"{folder.as_posix()}/plot.png", work)
+    routes = file_tool_routes(Workspace(work))
+    found = sandbox_file_path(path.format(work=work, link=link), work, routes=routes)
 
     assert found == plot.resolve()
 
