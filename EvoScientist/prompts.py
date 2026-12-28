@@ -294,13 +294,13 @@ When using the `execute` tool for shell commands:
 
 # Sandboxed run: real paths for commands and file tools alike. ``{work_dir}``
 # is the work folder's real path (the run folder in --mode=run).
-_SHELL_GUIDELINES_SANDBOXED_HEADER = """# Shell Execution Guidelines
+_SHELL_GUIDELINES_REAL_PATHS_HEADER = """# Shell Execution Guidelines
 
 **Paths**: Your work folder is `{work_dir}`. Commands and file tools take the same paths: a path in the work folder, written in full or relative to it (`report.md` and `{work_dir}/report.md` are the same file). File tools reach the work folder, `/skills/` and `/memories/`; reach any other file with commands.
 
-**Skills and memories in commands**: `/skills/` and `/memories/` exist only for the file tools. In commands, use the real folders: skills are in {skills_dirs} (the first that has a skill wins), memories in `{memories_dir}`.
+**Skills and memories in commands**: `/skills/` and `/memories/` exist only for the file tools. In commands, use the real folders: skills are in {skills_dirs} (the first that has a skill wins), memories in `{memories_dir}`. `/large_tool_results/` and `/conversation_history/` are folders in the work folder: in commands, leave out the leading `/`.
 
-**Sandbox**: Commands run in a sandbox. They can read anywhere, but write only in the work folder and a few folders of EvoScientist's own. When a command must write elsewhere, write in the work folder instead, ask the user to add the folder to `sandbox_writable_paths` in their config, or, where a person approves commands, call `execute` again with `extra_write_paths`.{landlock}
+**Sandbox**: Commands run in a sandbox. They can read anywhere, but write only in the work folder, `$TMPDIR` (not `/tmp`) and a few other folders. When a command must write elsewhere, write in the work folder instead, ask the user to add the folder to `sandbox_writable_paths` in their config, or, where a person approves commands, call `execute` again with `extra_write_paths`.{landlock}
 
 When using the `execute` tool for shell commands:
 
@@ -322,7 +322,7 @@ class SandboxedRun:
 
 
 def _sandboxed_shell_guidelines(run: SandboxedRun) -> str:
-    header = _SHELL_GUIDELINES_SANDBOXED_HEADER.format(
+    header = _SHELL_GUIDELINES_REAL_PATHS_HEADER.format(
         work_dir=run.work_dir,
         skills_dirs=", ".join(f"`{folder}`" for folder in run.skills_dirs),
         memories_dir=run.memories_dir,
