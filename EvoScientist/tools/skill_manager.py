@@ -1,7 +1,7 @@
 """Skill management tool (LangChain @tool wrapper)."""
 
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from langchain_core.tools import BaseTool, tool
 
@@ -12,16 +12,19 @@ def make_skill_manager_tool(
     workspace: Workspace,
     *,
     work_dir: str | Path | None = None,
-    sandboxed: bool = False,
+    backend: Any = None,
 ) -> BaseTool:
     """Build the ``skill_manager`` tool for one workspace.
 
     ``work_dir`` is where the agent works (relative and virtual source paths
-    resolve against it); it defaults to the workspace root. ``sandboxed``:
-    the agent's run is sandboxed, so an absolute source is a real path and
-    a relative one is found in ``work_dir`` only, never in the process's
-    folder (on the server, unrelated to the workspace).
+    resolve against it); it defaults to the workspace root. On a sandboxed
+    run of ``backend`` an absolute source is a real path and a relative one
+    is found in ``work_dir`` only, never in the process's folder (on the
+    server, unrelated to the workspace).
     """
+    from ..backends import sandboxed_shell
+
+    sandboxed = sandboxed_shell(backend) is not None
 
     @tool(parse_docstring=True)
     def skill_manager(
@@ -111,10 +114,8 @@ def make_skill_manager_tool(
                 return f"Failed to install skill: {result['error']}"
 
             # Success path — batch and single-install shapes handled uniformly.
-            # Report ``Path: /skills/<name>``: the sandbox-visible virtual mount
-            # segment (a directory name), not the host filesystem path. Surfacing
-            # ``result['path']`` (e.g. ``/home/.../EvoScientist/skills/<name>``)
-            # invited ``cd <host-path> && …`` chains that fail in the sandbox.
+            # ``Path`` is for the file tools; for commands, the skills listing
+            # names the real folder.
             entries = result["installed"] if result.get("batch") else [result]
             blocks = []
             for entry in entries:
@@ -219,10 +220,8 @@ def make_skill_manager_tool(
                     f"Skill not found: {name}. "
                     f"Use action='list' with include_system=True to see all available skills."
                 )
-            # ``Path`` reports the sandbox-visible virtual mount segment (the skill's
-            # directory name under ``/skills/``), not the host filesystem path.
-            # Surfacing the host path (e.g. ``/home/.../EvoScientist/skills/<name>``)
-            # invited ``cd <host-path> && …`` chains that fail in the sandbox.
+            # ``Path`` is for the file tools; for commands, the skills listing
+            # names the real folder.
             lines = [
                 f"Name: {info.name}",
                 f"Description: {info.description}",

@@ -48,7 +48,6 @@ def build_async_subagent_graph(
     # at package import.
     from deepagents import create_deep_agent
 
-    from EvoScientist.backends import sandboxed_shell
     from EvoScientist.config import apply_config_to_env, get_effective_config
     from EvoScientist.EvoScientist import (
         SUBAGENTS_CONFIG,
@@ -79,9 +78,7 @@ def build_async_subagent_graph(
     tool_registry = {
         "think_tool": think_tool,
         "skill_manager": make_skill_manager_tool(
-            workspace,
-            work_dir=work_dir,
-            sandboxed=sandboxed_shell(backend) is not None,
+            workspace, work_dir=work_dir, backend=backend
         ),
     }
     if os.environ.get("TAVILY_API_KEY"):

@@ -298,9 +298,7 @@ def close_mcp_tools() -> None:
 # =============================================================================
 
 
-def _configured_system_prompt(
-    cfg, work_dir: str | Path, backend=None, workspace: Workspace | None = None
-) -> str:
+def _configured_system_prompt(cfg, work_dir: str | Path, backend=None) -> str:
     from .backends import sandboxed_shell
     from .prompts import SandboxedRun
 
@@ -310,12 +308,9 @@ def _configured_system_prompt(
     shell = sandboxed_shell(backend)
     sandboxed = None
     if shell is not None:
-        # The skills folders as configured, in the order /skills/ searches them.
-        workspace_skills = workspace.skills_dir if workspace is not None else None
-        skills = (workspace_skills, _paths_mod.GLOBAL_SKILLS_DIR, SKILLS_DIR)
         sandboxed = SandboxedRun(
             work_dir=shell.cwd.as_posix(),
-            skills_dirs=tuple(Path(d).as_posix() for d in skills if d is not None),
+            skills_dirs=shell.skills_dirs,
             memories_dir=Path(_paths_mod.MEMORIES_DIR).as_posix(),
             launcher=str(shell.command_sandbox.state.launcher),
         )
@@ -708,7 +703,6 @@ def _build_base_kwargs(
     chat_model=None,
 ):
     """Build agent kwargs *without* MCP (fast, no subprocess spawning)."""
-    from .backends import sandboxed_shell
     from .tools import make_skill_manager_tool, tavily_search, think_tool
     from .utils import load_subagents
 
@@ -719,11 +713,7 @@ def _build_base_kwargs(
         tool_registry["tavily_search"] = tavily_search
     base_tools = [
         think_tool,
-        make_skill_manager_tool(
-            workspace,
-            work_dir=work_dir,
-            sandboxed=sandboxed_shell(base_backend) is not None,
-        ),
+        make_skill_manager_tool(workspace, work_dir=work_dir, backend=base_backend),
     ]
 
     subs = load_subagents(
@@ -756,9 +746,7 @@ def _build_base_kwargs(
         "backend": base_backend,
         "subagents": subs,
         "middleware": base_middleware,
-        "system_prompt": _configured_system_prompt(
-            cfg, work_dir, base_backend, workspace
-        ),
+        "system_prompt": _configured_system_prompt(cfg, work_dir, base_backend),
         "skills": list(DEFAULT_SKILL_SOURCES),
     }
 
@@ -787,7 +775,6 @@ def load_mcp_and_build_kwargs(
         chat_model: Explicit chat model to bind instead of
             ``_ensure_chat_model()`` (which would write module globals).
     """
-    from .backends import sandboxed_shell
     from .tools import make_skill_manager_tool, tavily_search, think_tool
     from .utils import load_subagents
 
@@ -812,11 +799,7 @@ def load_mcp_and_build_kwargs(
         tool_registry["tavily_search"] = tavily_search
     base_tools = [
         think_tool,
-        make_skill_manager_tool(
-            workspace,
-            work_dir=work_dir,
-            sandboxed=sandboxed_shell(base_backend) is not None,
-        ),
+        make_skill_manager_tool(workspace, work_dir=work_dir, backend=base_backend),
     ]
 
     # Fresh tool registry — start from base tools + MCP tools
@@ -867,9 +850,7 @@ def load_mcp_and_build_kwargs(
         "backend": base_backend,
         "subagents": subs,
         "middleware": base_middleware,
-        "system_prompt": _configured_system_prompt(
-            cfg, work_dir, base_backend, workspace
-        ),
+        "system_prompt": _configured_system_prompt(cfg, work_dir, base_backend),
         "skills": list(DEFAULT_SKILL_SOURCES),
     }
 
