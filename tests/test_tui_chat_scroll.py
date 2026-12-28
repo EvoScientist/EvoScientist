@@ -10,7 +10,14 @@ import pytest
 pytest.importorskip("textual")
 
 from langchain_core.messages import AIMessage, HumanMessage
-from textual.events import MouseDown, MouseMove, MouseScrollUp, MouseUp
+from textual.events import (
+    MouseDown,
+    MouseMove,
+    MouseScrollDown,
+    MouseScrollUp,
+    MouseUp,
+)
+from textual.widget import Widget
 from textual.widgets import Static
 
 from EvoScientist.cli.channel import ChannelMessage, _register_channel_request
@@ -383,46 +390,78 @@ async def test_a_dialog_stays_in_view_when_a_box_opens(monkeypatch, workspace, b
         assert all(in_view if before else in_view[-1:])
 
 
-async def test_quick_scrolls_add_up(monkeypatch, workspace):
-    """A wheel notch goes on from where the glide before it was heading. End, and Page
-    Down at the end, get there with another key at the same time."""
+async def _long_chat(pilot) -> Widget:
+    """Rows to scroll through. The view is at the end, and followed."""
+    chat = pilot.app.query_one("#chat")
+    chat.anchor()
+    await chat.mount(Static("line\n" * 80))
+    await _until(pilot, lambda: chat.scroll_y)
+    return chat
+
+
+@pytest.mark.parametrize(
+    ("start", "goal", "notch"),
+    [(-20, -30, MouseScrollUp), (-30, -20, MouseScrollDown), (-10, 0, MouseScrollUp)],
+    ids=["up", "down", "to-the-end"],
+)
+async def test_a_wheel_notch_goes_on_from_where_a_glide_was_heading(
+    monkeypatch, workspace, start, goal, notch
+):
+    """*start* and *goal* are counted from the end of the chat."""
     app = await capture_app(monkeypatch, workspace)
     async with app.run_test(size=SIZE) as pilot:
-        chat, text = app.query_one("#chat"), Static("line\n" * 80)
-        await chat.mount(text)
-        await _until(pilot, lambda: chat.max_scroll_y)
-        chat.scroll_to(y=30, animate=False, immediate=True)
-        halfway = {"duration": 60, "easing": lambda t: 0.5, "immediate": True}
-        chat.scroll_to(y=20, **halfway)
-        await _until(pilot, lambda: chat.scroll_y == 25)
-        chat.scroll_up(animate=False, immediate=True)
-        assert chat.scroll_y == 19
-        chat.scroll_to(y=29, **halfway)
-        await _until(pilot, lambda: chat.scroll_y == 24)
-        chat.scroll_down(animate=False, immediate=True)
-        assert chat.scroll_y == 30
-        chat.anchor()
-        end = chat.max_scroll_y
-        chat.scroll_to(y=end - 10, animate=False, immediate=True)
-        chat.scroll_to(y=end, **halfway)
-        await _until(pilot, lambda: chat.scroll_y == end - 5)
-        await _mouse(pilot, chat, MouseScrollUp)
-        await _until(pilot, lambda: chat.scroll_y != end - 5)
-        assert chat.scroll_y == end - app.scroll_sensitivity_y
-        for back in (chat.action_scroll_end, chat.action_page_down):
-            chat.action_page_up()
-            back()
-            await chat.wait_for_refresh()
-            await pilot.wait_for_scheduled_animations()
-            assert chat.scroll_y == end
+        chat = await _long_chat(pilot)
+        end, step = chat.max_scroll_y, app.scroll_sensitivity_y
+        halfway = {"duration": 60, "easing": lambda t: 0.5}
+        place = end + goal + (-step if notch is MouseScrollUp else step)
+        chat.scroll_to(y=end + start, animate=False, immediate=True)
+        with app.batch_update():  # holds the layout, which ends a glide to the end
+            chat.scroll_to(y=end + goal, **halfway, immediate=True)
+            await _wait(lambda: chat.scroll_y == end + (start + goal) / 2)
+            await _mouse(pilot, chat, notch)
+            await _wait(lambda: chat.scroll_y == place)
+        await chat.mount(Static("line"))
+        await _until(pilot, lambda: chat.max_scroll_y > end)
+        assert chat.scroll_y == place
+
+
+async def test_page_down_moves_by_a_page(monkeypatch, workspace):
+    app = await capture_app(monkeypatch, workspace)
+    async with app.run_test(size=SIZE) as pilot:
+        chat = await _long_chat(pilot)
         chat.scroll_home(animate=False, immediate=True)
         chat.action_page_down()
         await chat.wait_for_refresh()
         await pilot.wait_for_scheduled_animations()
         assert chat.scroll_y == chat.container_size.height
-        # A layout is due for more than a page, and comes ahead of the keys' turn.
+
+
+@pytest.mark.parametrize(("key", "above"), [("scroll_end", 1), ("page_down", 0)])
+async def test_a_key_right_after_page_up_gets_back_to_the_end(
+    monkeypatch, workspace, key, above
+):
+    """The view starts *above* rows from the end. Only at the end does Page Down do
+    what End does."""
+    app = await capture_app(monkeypatch, workspace)
+    async with app.run_test(size=SIZE) as pilot:
+        chat = await _long_chat(pilot)
+        chat.scroll_to(y=chat.max_scroll_y - above, animate=False, immediate=True)
+        chat.action_page_up()
+        getattr(chat, f"action_{key}")()
+        await chat.wait_for_refresh()
+        await pilot.wait_for_scheduled_animations()
+        assert chat.is_vertical_scroll_end
+
+
+async def test_page_down_right_after_end_stays_at_the_end(monkeypatch, workspace):
+    """A layout is due for more than a page, and comes ahead of the keys' turn."""
+    app = await capture_app(monkeypatch, workspace)
+    async with app.run_test(size=SIZE) as pilot:
+        chat = await _long_chat(pilot)
+        end = chat.max_scroll_y
+        chat.scroll_home(animate=False, immediate=True)
         with app.batch_update():
-            text.update("line\n" * 160)
+            await chat.mount(Static("line\n" * 80))
             await pilot.pause()
             chat.action_scroll_end()
             chat.action_page_down()
