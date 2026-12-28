@@ -18,6 +18,7 @@ import typer
 from rich.markup import escape
 from rich.table import Table
 
+from ..channels.logging_caps import scrub_url_secrets
 from ..commands.base import (
     ChannelRuntime,
     Command,
@@ -32,6 +33,7 @@ from ..gateway import (
     ThreadBusyError,
 )
 from ..llm.context_window import DEFAULT_CONTEXT_WINDOW_FALLBACK, resolve_context_window
+from ..llm.errors import _redact_api_keys
 from ..paths import (
     SessionDirs,
     Workspace,
@@ -40,6 +42,7 @@ from ..paths import (
 )
 from ..runtime import AsyncRuntime
 from ..stream.console import console
+from ..stream.utils import truncate
 from . import (
     acp_cmd,  # noqa: F401 — registers `EvoSci acp`
     async_notifier,
@@ -83,7 +86,6 @@ from .mcp_ui import (
     _mcp_remove_server,
     _show_mcp_config,
 )
-from .tui_logging import message_with_reason
 
 if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
@@ -3685,10 +3687,26 @@ def _handled_failure_on_one_line(record: logging.LogRecord) -> logging.LogRecord
     The record itself keeps its traceback for other handlers.
     """
     markers = _HANDLED_FAILURES.get(record.name, ())
-    if not any(marker in record.getMessage() for marker in markers):
+    if not record.exc_info or not any(
+        marker in record.getMessage() for marker in markers
+    ):
         return record
+
+    from ..middleware.model_retry import _iter_tree
+
+    reasons: dict[str, str] = {}
+    try:
+        for exc in _iter_tree(record.exc_info[1]):
+            text = " ".join(map(str.strip, str(exc).splitlines()))
+            text = _redact_api_keys(scrub_url_secrets(text))
+            reason = f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+            # Once per text: a wrapper often repeats that of the error it wraps.
+            reasons.setdefault(text or reason, reason)
+    except Exception:  # an error that cannot be read is printed in full
+        return record
+    line = f"{record.getMessage()}: {' Caused by: '.join(reasons.values())}"
     short = copy.copy(record)
-    short.msg = " ".join(map(str.strip, message_with_reason(record).splitlines()))
+    short.msg = truncate(line, 1000, "... (truncated)")
     short.args = None
     short.exc_info = None
     short.exc_text = None
@@ -3702,7 +3720,6 @@ def _configure_logging():
     from ..channels.logging_caps import (
         quiet_credential_url_loggers,
         redact_root_handlers,
-        scrub_url_secrets,
     )
     from ..config import get_effective_config
 

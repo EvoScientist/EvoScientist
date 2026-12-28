@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from itertools import pairwise
 
 import pytest
 import typer
@@ -246,7 +247,7 @@ def console_log(monkeypatch):
     def install(log_level: str) -> io.StringIO:
         printed = io.StringIO()
         # rich ignores a width alone on a dumb terminal.
-        console = Console(file=printed, width=500, height=25)
+        console = Console(file=printed, width=2000, height=25)
         config = SimpleNamespace(log_level=log_level)
         monkeypatch.setattr(commands, "console", console)
         monkeypatch.setattr(cfg_mod, "get_effective_config", lambda *_a: config)
@@ -270,13 +271,17 @@ class UnreadableError(Exception):
         raise AttributeError("status_code")
 
 
-def _fail_a_tool(exc: Exception) -> None:
+def _fail_a_tool(*chain: Exception) -> None:
+    """A tool raises the first error, which was raised from the next, and so on."""
     from types import SimpleNamespace
 
     from EvoScientist.middleware.tool_error_handler import ToolErrorHandlerMiddleware
 
+    for raised, cause in pairwise(chain):
+        raised.__cause__ = cause
+
     def tool(_request):
-        raise exc
+        raise chain[0]
 
     request = SimpleNamespace(tool_call={"name": "task", "args": {}, "id": "c1"})
     ToolErrorHandlerMiddleware().wrap_tool_call(request, tool)
@@ -298,15 +303,37 @@ def _fail_a_tool(exc: Exception) -> None:
             "Tool 'task' raised an exception: FileNotFoundError: my  notes.txt",
         ),
         (
-            # Reading its text raises, which must not escape from the log call.
-            lambda: _fail_a_tool(UnreadableError()),
-            "Tool 'task' raised an exception: UnreadableError",
+            # A text is printed once, also when the wrapper has hidden the key in it.
+            lambda: _fail_a_tool(
+                RuntimeError("<redacted> failed"),
+                OSError("sk-lab-123456\n failed"),
+                TimeoutError("no answer"),
+            ),
+            "Tool 'task' raised an exception: RuntimeError: <redacted> failed"
+            " Caused by: TimeoutError: no answer",
+        ),
+        (
+            # A text that the message holds too, and errors without a text.
+            lambda: _fail_a_tool(
+                ExceptionGroup("all", [KeyError("task"), OSError(), TimeoutError()])
+            ),
+            "Tool 'task' raised an exception: ExceptionGroup: all (3 sub-exceptions)"
+            " Caused by: KeyError: 'task' Caused by: OSError Caused by: TimeoutError",
+        ),
+        (
+            # Cut inside the password, the URL would no longer look like one.
+            lambda: _fail_a_tool(
+                ValueError(f"{'x' * 940} http://me:{'p' * 99}@proxy/ {'y' * 5_000}")
+            ),
+            f"Tool 'task' raised an exception: ValueError: {'x' * 940}"
+            " http://***@pro... (truncated)",
         ),
     ],
 )
 def test_a_handled_failure_takes_one_line_on_the_console_only(
-    console_log, caplog, fail, line
+    console_log, caplog, monkeypatch, fail, line
 ):
+    monkeypatch.setenv("LAB_API_KEY", "sk-lab-123456")
     printed = console_log("WARNING")
     # First, so its formatting leaves the traceback's text on the record.
     logging.getLogger().handlers.insert(0, caplog.handler)
@@ -315,6 +342,18 @@ def test_a_handled_failure_takes_one_line_on_the_console_only(
     record = caplog.records[0]
     assert line.startswith(f"{record.getMessage()}: ")
     assert record.exc_info is not None
+
+
+def test_a_failure_that_cannot_be_read_is_printed_in_full(console_log):
+    printed = console_log("WARNING")
+    _fail_a_tool(UnreadableError())
+    assert "<exception str() failed>" in _plain(printed.getvalue())
+
+
+def test_a_handled_failure_logged_without_its_exception_is_printed(console_log):
+    printed = console_log("WARNING")
+    logging.getLogger(GRADER).error("RubricMiddleware grader failed (m)")
+    assert _plain(printed.getvalue()).strip() == "RubricMiddleware grader failed (m)"
 
 
 @pytest.mark.parametrize(
