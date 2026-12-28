@@ -327,10 +327,13 @@ def _apply_openrouter_anthropic_prompt_cache(
     # The OpenAI client rejects parameters it doesn't know, so these two go in the
     # body, as documented at https://docs.requesty.ai/features/auto-caching and
     # https://docs.opper.ai/build/gateway/prompt-caching.
-    if provider == "requesty":
-        kwargs.setdefault("extra_body", {})["requesty"] = {"auto_cache": True}
-    elif provider == "opper":
-        kwargs.setdefault("extra_body", {})["cache_control"] = {"type": "ephemeral"}
+    if provider in ("requesty", "opper"):
+        body = dict(kwargs.get("extra_body") or {})
+        if provider == "requesty":
+            body["requesty"] = {"auto_cache": True, **body.get("requesty", {})}
+        else:
+            body.setdefault("cache_control", {"type": "ephemeral"})
+        kwargs["extra_body"] = body
     elif not _has_cache_control_override(kwargs):
         kwargs.setdefault("model_kwargs", {})["cache_control"] = {"type": "ephemeral"}
 

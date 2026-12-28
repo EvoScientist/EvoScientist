@@ -387,6 +387,48 @@ class TestThirdPartyRouting:
 
         assert sent == [(url, sent_model, declared), (url, sent_model, {})]
 
+    @pytest.mark.parametrize(
+        ("provider", "given", "expected"),
+        [
+            ("requesty", None, {"requesty": {"auto_cache": True}}),
+            (
+                "requesty",
+                {"requesty": {"auto_cache": False}},
+                {"requesty": {"auto_cache": False}},
+            ),
+            (
+                "requesty",
+                {"top_k": 5, "requesty": {"tags": ["lab"]}},
+                {"top_k": 5, "requesty": {"auto_cache": True, "tags": ["lab"]}},
+            ),
+            (
+                "opper",
+                {"top_k": 5},
+                {"top_k": 5, "cache_control": {"type": "ephemeral"}},
+            ),
+            (
+                "opper",
+                {"cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                {"cache_control": {"type": "ephemeral", "ttl": "1h"}},
+            ),
+        ],
+    )
+    def test_router_claude_prompt_cache_keeps_the_callers_extra_body(
+        self, monkeypatch, provider, given, expected
+    ):
+        """What the caller sets wins, and the caller's own dict stays as it was."""
+        import copy
+
+        monkeypatch.setenv(f"{provider.upper()}_API_KEY", "router-key")
+        before = copy.deepcopy(given)
+
+        model = get_chat_model(
+            "anthropic/claude-sonnet-4-6", provider=provider, extra_body=given
+        )
+
+        assert model.extra_body == expected
+        assert given == before
+
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_opper_forwards_explicit_reasoning_effort(self, mock_init, monkeypatch):
         """An explicit effort reaches Opper's compat request unchanged."""
