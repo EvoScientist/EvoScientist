@@ -402,12 +402,13 @@ _CARD = [
         "name": "execute",
         "args": {
             "command": "git config --global user.x y && " + "echo padding " * 10,
-            "extra_write_paths": ["~", _LONG_PATH, "a[c]\nb"],
+            "extra_write_paths": ["~", _LONG_PATH, "a[c]\nb", r"a[c]\nb"],
         },
     },
 ]
-# As the card shows them: a newline cannot make a second line.
-_SHOWN = ("~", _LONG_PATH, "a[c]\\nb")
+# As the card shows them: a newline cannot make a second line, nor look like
+# a name holding a backslash.
+_SHOWN = ("~", _LONG_PATH, "a[c]\\nb", r"a[c]\\nb")
 
 
 async def _card_text(surface: str) -> str:
@@ -441,7 +442,7 @@ async def _card_text(surface: str) -> str:
     many = [f"~/folder-{n}" for n in range(25)]
     card = [
         _CARD[0],
-        {**_CARD[1], "args": {**_CARD[1]["args"], "extra_write_paths": [*_SHOWN[:2], "a[c]\nb", *many]}},
+        {**_CARD[1], "args": {**_CARD[1]["args"], "extra_write_paths": [*_SHOWN[:2], "a[c]\nb", r"a[c]\nb", *many]}},
     ]  # fmt: skip
 
     class _Host(App):

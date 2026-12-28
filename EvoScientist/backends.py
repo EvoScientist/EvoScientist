@@ -389,13 +389,15 @@ def is_extra_write_paths_call(call: Any) -> bool:
 def shown_extra_write_paths(request: Any) -> list[str]:
     """An action request's ``extra_write_paths`` as an approval card shows
     them: in full, one per line, control characters escaped so one path
-    cannot print as more lines; a malformed value as it came."""
+    cannot print as more lines, and backslashes too, so a name cannot look
+    like another's escape; a malformed value as it came."""
     if not is_extra_write_paths_call(request):
         return []
     value = request["args"][EXTRA_WRITE_PATHS]
     shown = [str(path) for path in value] if isinstance(value, list) else [str(value)]
     return [
-        "".join(c if c.isprintable() else repr(c)[1:-1] for c in path) for path in shown
+        "".join(c if c.isprintable() and c != "\\" else repr(c)[1:-1] for c in path)
+        for path in shown
     ]
 
 
