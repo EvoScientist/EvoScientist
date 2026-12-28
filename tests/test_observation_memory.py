@@ -2456,31 +2456,6 @@ def test_observation_linker_does_not_launch_when_observations_disabled(
     launch_call.assert_not_called()
 
 
-async def test_async_observation_linker_does_not_launch_when_observations_disabled(
-    tmp_path,
-    monkeypatch,
-):
-    context = linker_context(
-        memory_dir=tmp_path / "memories",
-        workspace_dir=tmp_path / "workspace",
-        observation_ids=("O-1",),
-    )
-    event_loop_thread = threading.get_ident()
-
-    def disabled_config():
-        assert threading.get_ident() != event_loop_thread
-        return EvoScientistConfig(memory_observations_enabled=False)
-
-    monkeypatch.setattr(memory_launch, "get_effective_config", disabled_config)
-    launch_call = MagicMock()
-    monkeypatch.setattr(memory_launch, "alaunch_background_run", launch_call)
-
-    run = await memory_launch.alaunch_observation_linker(context)
-
-    assert run is None
-    launch_call.assert_not_called()
-
-
 def test_observation_linker_launch_hooks_track_running_status(tmp_path):
     run = _observation_linker_run()
 
@@ -2892,10 +2867,7 @@ def test_memory_worker_marks_active_status(tmp_path, monkeypatch):
     assert status.observations_recorded == 1
 
 
-@pytest.mark.parametrize("linker", [False, True], ids=["worker", "linker"])
-async def test_async_memory_launch_offloads_blocking_work(
-    tmp_path, monkeypatch, linker
-):
+async def test_async_memory_worker_offloads_blocking_work(tmp_path, monkeypatch):
     monkeypatch.setattr(
         background_runs, "default_background_run_url", lambda: "http://x"
     )
@@ -2944,20 +2916,13 @@ async def test_async_memory_launch_offloads_blocking_work(
         "spawn_background_run_status_thread",
         lambda run, **kwargs: spawned.append(run),
     )
-    folders = {
-        "memory_dir": tmp_path / "memories",
-        "workspace_dir": tmp_path / "workspace",
-    }
-    if linker:
-        await memory_launch.alaunch_observation_linker(
-            linker_context(**folders, observation_ids=("O-1",))
-        )
-        assert worker_activity.observation_linker_status().is_running is True
-        assert [name for name, _ in call_threads] == ["health"]
-    else:
-        await memory_launch.alaunch_memory_worker(memory_source_context(**folders))
-        assert worker_activity.memory_worker_status().is_running is True
-        assert [name for name, _ in call_threads] == ["health", "snapshot"]
+    context = memory_source_context(
+        memory_dir=tmp_path / "memories",
+        workspace_dir=tmp_path / "workspace",
+    )
+    await memory_launch.alaunch_memory_worker(context)
+    assert worker_activity.memory_worker_status().is_running is True
+    assert [name for name, _ in call_threads] == ["health", "snapshot"]
     assert all(thread_id != event_loop_thread for _name, thread_id in call_threads)
     assert [(run.url, run.thread_id, run.run_id) for run in spawned] == [
         ("http://x", "worker-thread", "run-1")

@@ -347,15 +347,3 @@ def launch_observation_linker(
         observation_linker_launch_request(context),
         hooks=_observation_linker_launch_hooks(context.memory_dir),
     )
-
-
-async def alaunch_observation_linker(
-    context: ObservationLinkerContext,
-) -> BackgroundRun | None:
-    """Launch one asynchronous observation-linking pass."""
-    if not await asyncio.to_thread(_observation_linking_enabled):
-        return None
-    return await alaunch_background_run(
-        await asyncio.to_thread(observation_linker_launch_request, context),
-        hooks=_observation_linker_launch_hooks(context.memory_dir),
-    )
