@@ -3267,28 +3267,21 @@ class MergedSkillsBackend(BackendProtocol):
         self._secondary = ReadOnlyFilesystemBackend(
             root_dir=secondary_dir, virtual_mode=True
         )
-        # Each tier's folder as passed in; the backends keep it resolved.
-        self._configured = [
-            (backend, Path(folder).absolute())
-            for backend, folder in (
-                (self._primary, primary_dir),
-                (self._global, global_dir),
-                (self._secondary, secondary_dir),
-            )
-            if backend is not None
-        ]
+        # As configured: the backends keep their folders resolved.
+        self.primary_dir = Path(primary_dir).absolute()
+        self._folders = {
+            self._primary: self.primary_dir,
+            self._global: global_dir and Path(global_dir).absolute(),
+            self._secondary: Path(secondary_dir).absolute(),
+        }
 
-    def configured_file_path(self, file_path: str) -> Path | None:
-        """The file ``read`` serves, under its tier's folder as configured: how
-        the operator and commands name it (a mapped network drive resolves to a
-        server path, a linked home to its target). Mapped by the serving tier,
-        since tiers may overlap once resolved."""
-        serving = self._serving(file_path)
+    def skill_folder(self, skill_file: str) -> Path | None:
+        """The folder a skill is served from, as configured: a mapped network
+        drive resolves to a path commands cannot use."""
+        serving = self._serving(skill_file)
         if serving is None:
             return None
-        backend, path = serving
-        folder = next(folder for tier, folder in self._configured if tier is backend)
-        return folder / path.relative_to(backend.cwd)
+        return self._folders[serving[0]] / posixpath.dirname(skill_file).lstrip("/")
 
     def _backends(self):
         """Yield backends in priority order: primary → global → secondary."""
@@ -3298,11 +3291,7 @@ class MergedSkillsBackend(BackendProtocol):
         yield self._secondary
 
     def file_path(self, file_path: str, *, tool_name: str | None = None) -> Path | None:
-        """The write's primary file, otherwise the tier that ``read`` serves.
-
-        Re-read only when multiple tiers hold the file to preserve fallback
-        behavior without adding a second read in the single-tier case.
-        """
+        """The write's primary file, otherwise the tier that ``read`` serves."""
         if tool_name == "write_file":
             try:
                 path = self._primary._resolve_path(file_path)
@@ -3313,12 +3302,16 @@ class MergedSkillsBackend(BackendProtocol):
         return serving[1] if serving is not None else None
 
     def _serving(self, file_path: str) -> tuple[FilesystemBackend, Path] | None:
-        """The tier ``read`` serves *file_path* from, and the file there."""
+        """The tier ``read`` serves *file_path* from, and the file there.
+
+        Re-read only when multiple tiers hold the file to preserve fallback
+        behavior without adding a second read in the single-tier case.
+        """
         found = []
         for backend in self._backends():
             try:
                 path = backend._resolve_path(file_path)
-            except (ValueError, OSError):
+            except (ValueError, OSError, RuntimeError):  # RuntimeError: a link loop
                 continue
             if path.is_file():
                 found.append((backend, path))

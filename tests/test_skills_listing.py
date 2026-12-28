@@ -19,10 +19,7 @@ from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
 from EvoScientist.backends import MergedSkillsBackend
-from EvoScientist.middleware.skills_listing import (
-    SKILL_PATHS_NOTE,
-    SkillsListingMiddleware,
-)
+from EvoScientist.middleware.skills_listing import SkillsListingMiddleware
 
 _SEEN: list[list[BaseMessage]] = []
 
@@ -121,7 +118,9 @@ async def test_each_skill_lists_the_folder_it_is_served_from(tiers, mode):
     assert _line(global_demo) not in text
     assert _line(only_global) in text
     assert _line(only_builtin) in text
-    assert text.count(SKILL_PATHS_NOTE) == 1
+    assert "Changed files" not in text
+    # The note, once: write_file saves a skill's files there.
+    assert text.count(f"`{tiers.workspace.as_posix()}/<name>/`") == 1
     # Reads stay on /skills/: read_file can't reach a global or built-in skill
     # by its real folder.
     assert "`read_file` under `/skills/<name>/`" in text
@@ -133,7 +132,7 @@ async def test_each_skill_lists_the_folder_it_is_served_from(tiers, mode):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes and symlinks")
-@pytest.mark.parametrize("case", ["unreadable", "link_outside_tier"])
+@pytest.mark.parametrize("case", ["unreadable", "link_outside_tier", "link_loop"])
 async def test_workspace_copy_the_file_tools_refuse_lists_the_global_folder(
     tiers, tmp_path, case
 ):
@@ -142,6 +141,8 @@ async def test_workspace_copy_the_file_tools_refuse_lists_the_global_folder(
         if os.geteuid() == 0:
             pytest.skip("root reads mode-000 files")
         (_skill(tiers.workspace, "demo") / "SKILL.md").chmod(0)
+    elif case == "link_loop":
+        (tiers.workspace / "demo").symlink_to(tiers.workspace / "demo")
     else:
         (tiers.workspace / "demo").symlink_to(_skill(tmp_path / "elsewhere", "demo"))
 
@@ -149,6 +150,32 @@ async def test_workspace_copy_the_file_tools_refuse_lists_the_global_folder(
 
     assert _line(global_demo) in text
     assert text.count("Skill directory:") == 1
+
+
+@pytest.mark.parametrize(("tier", "mode"), [("global_", "sync"), ("builtin", "async")])
+async def test_files_written_to_another_tiers_skill_are_listed(tiers, tier, mode):
+    """write_file saves them in the workspace, where read_file finds them first.
+    The run that writes them needs the line too."""
+    demo = _skill(getattr(tiers, tier), "demo")
+    changed = (tiers.workspace / "demo").as_posix()
+    write = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "write_file",
+                "args": {"file_path": "/skills/demo/scripts/run.py", "content": "new"},
+                "id": "call-1",
+            }
+        ],
+    )
+    agent = _agent(_backend(tiers), responses=[write, AIMessage(content="ok")])
+
+    after = await _listing(agent, mode)
+
+    line = f"  -> Changed files, use these first: `{changed}`"
+    assert line not in _system_text(_SEEN[0])
+    assert _line(demo) in after
+    assert line in after
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
@@ -174,7 +201,7 @@ async def test_no_folder_keeps_deepagents_listing(tiers, case, mode):
     expected = "- **demo**" if case == "loaded_before_the_upgrade" else "No skills"
     assert expected in text
     assert tiers.global_.resolve().as_posix() not in text
-    assert SKILL_PATHS_NOTE not in text
+    assert "skill directory" not in text.lower()
 
 
 async def test_main_agent_and_sync_subagent_list_folders_once(tiers):
@@ -220,9 +247,12 @@ async def test_linked_tier_lists_folders_by_its_configured_path(
 ):
     """Stands in for a mapped network drive, which resolves to a server path;
     a link into another tier still lists the tier that served the skill."""
+    real_workspace = tiers.workspace
+    tiers.workspace = tmp_path / "linked-workspace"
+    tiers.workspace.symlink_to(real_workspace)
     real = tmp_path / "real-global"
     if target == "inside_the_workspace_tier":
-        real = tiers.workspace / "shared"
+        real = real_workspace / "shared"
     _skill(real, "demo")
     tiers.global_ = tmp_path / "linked-global"
     tiers.global_.symlink_to(real)
@@ -230,15 +260,22 @@ async def test_linked_tier_lists_folders_by_its_configured_path(
     text = await _listing(_agent(_backend(tiers)), "sync")
 
     assert _line(tiers.global_ / "demo") in text
+    assert f"`{tiers.workspace.as_posix()}/<name>/`" in text
     assert real.as_posix() not in text
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlinks")
-async def test_symlinked_skill_folder_loads_under_the_server_blocking_guard(tiers):
+@pytest.mark.parametrize("link", ["folder", "skill_md"])
+async def test_link_inside_a_tier_loads_under_the_server_blocking_guard(tiers, link):
     from langgraph_runtime_inmem.queue import _enable_blockbuster
 
     real = _skill(tiers.global_ / "store", "linked")
-    (tiers.global_ / "linked").symlink_to(real)
+    folder = tiers.global_ / "linked"
+    if link == "folder":
+        folder.symlink_to(real)
+    else:
+        folder.mkdir()
+        (folder / "SKILL.md").symlink_to(real / "SKILL.md")
     middleware = SkillsListingMiddleware(backend=_backend(tiers), sources=["/skills/"])
 
     guard = _enable_blockbuster()
@@ -248,7 +285,7 @@ async def test_symlinked_skill_folder_loads_under_the_server_blocking_guard(tier
     finally:
         guard.deactivate()
 
-    assert _line(real) in text
+    assert _line(folder) in text
 
 
 def test_sync_subagents_with_skills_get_the_listing(workspace):
