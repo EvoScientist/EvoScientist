@@ -837,9 +837,9 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         result = text
         for key in self._mention_names:
             # "@_user_1" also starts "@_user_10", which is someone else
-            result = re.sub(rf"{re.escape(key)}(?!\d) ?", "", result)
-        # Keep the first line's indentation when the mention had its own line
-        return re.sub(r"\A(?:\s*\n|\s+)", "", result).rstrip()
+            result = re.sub(rf" ?{re.escape(key)}(?!\d) ?", " ", result)
+        # Drop what the mention left at the start, but not the indentation of code
+        return re.sub(r"\A(?:\s*\n| (?! ))", "", result).rstrip()
 
     # ── Event decryption ─────────────────────────────────────────
 
@@ -972,8 +972,6 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             # Without the bot's open_id, any mention counts, so the bot still answers
             was_mentioned = bool(bot_mentions if bot_open_id else mentions)
             bot_keys = [m["key"] for m in bot_mentions if m.get("key")]
-        # Placeholders are numbered per message, so never keep the last message's
-        self._mention_names = bot_keys
 
         # Parse content JSON
         content_str = message.get("content", "{}")
@@ -1071,6 +1069,9 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         except (ValueError, TypeError, OSError):
             timestamp = datetime.now()
 
+        # Placeholders are numbered per message, so never keep the last message's.
+        # Set after the downloads: another message may arrive while they run.
+        self._mention_names = bot_keys
         await self._enqueue_raw(
             RawIncoming(
                 sender_id=sender_id,

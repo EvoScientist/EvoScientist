@@ -118,6 +118,12 @@ class TestFeishuErrorPatterns:
         assert delay == channel._rate_limit_delay
 
 
+_BOT = {"tag": "at", "user_id": "@_user_1"}
+_ALICE = {"tag": "at", "user_id": "@_user_2"}
+_CODE = "    if x:\n        return 1"
+_CODE_BLOCK = {"tag": "code_block", "text": _CODE}
+
+
 class TestFeishuWebhookEvent:
     """Test _on_message parsing with mocked bus."""
 
@@ -225,32 +231,7 @@ class TestFeishuWebhookEvent:
             received.append(channel._queue.get_nowait().content)
         assert received == delivered
 
-    @pytest.mark.parametrize("chat_type", ["group", "p2p"])
-    @pytest.mark.parametrize(
-        ("intro", "expected"),
-        [
-            (
-                [
-                    {"tag": "at", "user_id": "@_user_1"},
-                    {"tag": "text", "text": " ask "},
-                    {"tag": "at", "user_id": "@_user_2"},
-                ],
-                "ask @_user_2\n",
-            ),
-            ([{"tag": "at", "user_id": "@_user_1"}], ""),
-        ],
-        ids=["with-text", "mention-only"],
-    )
-    async def test_post_code_block_keeps_its_indentation(
-        self, chat_type, intro, expected
-    ):
-        channel = self._make_channel()
-        del channel._enqueue_raw  # run the real inbound pipeline
-        channel._http_client.post = AsyncMock()
-        code = "    if x:\n        return 1"
-        if chat_type == "p2p":
-            intro = intro[2:]  # nobody mentions the bot in a direct chat
-            expected = "@_user_2\n" if intro else ""
+    def _post_event(self, chat_type: str, *paragraphs: list) -> dict:
         mentions = [
             {"key": "@_user_1", "id": {"open_id": "ou_bot"}},
             {"key": "@_user_2", "id": {"open_id": "ou_alice"}},
@@ -259,15 +240,51 @@ class TestFeishuWebhookEvent:
         event["message"] |= {
             "chat_type": chat_type,
             "message_type": "post",
-            "content": json.dumps(
-                {
-                    "title": "",
-                    "content": [intro, [{"tag": "code_block", "text": code}]],
-                }
-            ),
+            "message_id": "msg_post",
+            "content": json.dumps({"title": "", "content": paragraphs}),
         }
-        await channel._on_message(event)
-        assert channel._queue.get_nowait().content == expected + code
+        return event
+
+    @pytest.mark.parametrize(
+        ("chat_type", "paragraphs", "expected"),
+        [
+            (
+                "group",
+                [[_BOT, {"tag": "text", "text": " ask "}, _ALICE], [_CODE_BLOCK]],
+                f"ask @_user_2\n{_CODE}",
+            ),
+            ("group", [[_BOT], [_CODE_BLOCK]], _CODE),
+            ("group", [[_CODE_BLOCK], [_BOT]], _CODE),
+            (
+                "group",
+                [[{"tag": "text", "text": "a"}, _BOT, {"tag": "text", "text": " b"}]],
+                "a b",
+            ),
+            ("p2p", [[_CODE_BLOCK]], _CODE),
+        ],
+        ids=["mention-and-text", "mention-first", "mention-last", "inline", "direct"],
+    )
+    async def test_post_keeps_its_spacing(self, chat_type, paragraphs, expected):
+        channel = self._make_channel()
+        del channel._enqueue_raw  # run the real inbound pipeline
+        channel._http_client.post = AsyncMock()
+        await channel._on_message(self._post_event(chat_type, *paragraphs))
+        assert channel._queue.get_nowait().content == expected
+
+    async def test_message_during_a_download_keeps_the_mention_keys_apart(self):
+        channel = self._make_channel()
+        del channel._enqueue_raw  # run the real inbound pipeline
+        channel._http_client.post = AsyncMock()
+
+        async def download(*args):
+            await channel._on_message(self._group_event("no mention", []))
+
+        channel._download_media = download
+        text = {"tag": "text", "text": " what is this?"}
+        await channel._on_message(
+            self._post_event("group", [_BOT, text], [{"tag": "img"}])
+        )
+        assert channel._queue.get_nowait().content.startswith("what is this?")
 
     async def test_group_placeholder_is_not_kept_for_the_next_message(self):
         channel = self._make_channel()
