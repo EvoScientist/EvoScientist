@@ -359,6 +359,28 @@ def test_a_linked_evoscientist_folder_in_an_extra_path_is_refused(tmp_path, home
         bw.Bubblewrap().wrap(["true"], scope, ws)
 
 
+def test_an_extra_path_that_is_writable_already_gets_no_mount(tmp_path, home):
+    """A program that replaces the file would fail on one (EBUSY)."""
+    evo, ws, home = evo_folders(home), resolved(tmp_path / "ws"), resolved(home)
+    ssh, gitconfig = home / ".ssh", home / ".gitconfig"
+
+    def over(path, *extra, work=ws):
+        """The mounts on *path* when a command in *work* names *extra*."""
+        folders = SessionFolders(work, None, None)
+        scope = scope_of(evo, folders, extra=[str(p) for p in extra])
+        args = bw.arguments(["true"], scope, [])
+        # Each mount is an option, then its path twice.
+        return [args[i - 1] for i, a in enumerate(args) if a == str(path)][::2]
+
+    assert over(gitconfig, gitconfig, work=home) == []
+    assert over(ws / "report.csv", ws / "report.csv", ssh) == []
+    assert over(ssh / "config", ssh / "config", ssh) == []
+    assert over(ssh, ssh / "config", ssh) == ["--bind"]
+    # Writable by a mount of its own, inside a folder that is not.
+    assert over(ssh / "known_hosts", ssh / "known_hosts") == ["--bind-try"]
+    assert over(ssh / "known_hosts", ssh) == []
+
+
 def test_an_extra_path_that_does_not_exist_is_refused(tmp_path, home):
     folders = SessionFolders(tmp_path / "ws", None, None)
     scope = scope_of(evo_folders(home), folders, extra=[str(tmp_path / "missing")])
@@ -618,10 +640,13 @@ def test_writes_land_only_in_the_scope(
 @pytest.mark.parametrize(
     ("gitconfig", "named"),
     [
-        ("a file", "~"),
-        ("a link into the home folder", "~"),
-        ("a link into a home folder reached through a link", "~"),
-        ("a file", "~/.ssh"),
+        ("a file", ["~"]),
+        ("a link into the home folder", ["~"]),
+        ("a link into a home folder reached through a link", ["~"]),
+        ("a file", ["~/.ssh"]),
+        # The file named too, before or after its folder.
+        ("a file", ["~/.gitconfig", "~"]),
+        ("a file", ["~/.ssh", "~/.ssh/known_hosts"]),
     ],
 )
 def test_programs_replace_protected_files_inside_an_extra_path(
@@ -654,11 +679,11 @@ def test_programs_replace_protected_files_inside_an_extra_path(
         f'ssh-keygen -R example.com -f "{known}" > /dev/null 2>&1 && echo SSH; '
         f'touch "{evo["CONFIG_DIR"]}/x" "{evo["DATA_DIR"]}/x" 2>&1; '
     )
-    if named == "~":
+    if "~" in named:
         command += "git config --global user.probe x && echo GIT"
     launch = box.wrap(
         agent_shell.prepare(command, None),
-        extra_write_paths=[os.path.expanduser(named)],
+        extra_write_paths=[os.path.expanduser(path) for path in named],
     )
     proc = subprocess.Popen(
         launch.args, env=launch.env, cwd=work, pass_fds=launch.pass_fds,
@@ -671,7 +696,7 @@ def test_programs_replace_protected_files_inside_an_extra_path(
 
     assert "SSH" in out.split(), out
     assert "example.com" not in known.read_text()
-    if named == "~":
+    if "~" in named:
         assert "GIT" in out.split(), out
         assert "probe = x" in (home / ".gitconfig").read_text()
     # EvoScientist's folders stay read-only inside the extra path.

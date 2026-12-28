@@ -157,15 +157,19 @@ def arguments(
     # own would stay under the extra bind, and a program that replaces the
     # file (`git config --global`, `ssh-keygen -R`) would fail with EBUSY.
     extras = [e.path for e in scope.extra]
-    args += _protect(
-        [e for e in scope.protected if not _inside(e.path, extras)], mounts
-    )
+    kept = tuple(e for e in scope.protected if not _inside(e.path, extras))
+    args += _protect(kept, mounts)
     for entry in scope.reopened:
-        if not _inside(entry.path, extras):
+        if not _inside(entry.path.parent, extras):
             args += _bind("--bind-try", entry)
     if scope.extra:
+        before = dataclasses.replace(scope, protected=kept, extra=())
         for entry in scope.extra:
-            args += _bind("--bind", entry)
+            # As above: no mount of its own where it is writable already.
+            if not (
+                _inside(entry.path.parent, extras) or _writable(entry.path, before)
+            ):
+                args += _bind("--bind", entry)
         evo = [e for e in scope.protected if e.role in EVO_ROLES]
         args += _protect(evo, mounts)
         for entry in scope.reopened:
