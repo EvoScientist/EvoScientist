@@ -3207,6 +3207,13 @@ class ReadOnlyFilesystemBackend(FilesystemBackend):
     modify them.
     """
 
+    def _resolve_path(self, key: str) -> Path:
+        """Takes a full path under the folder too: the messages of a sandboxed
+        run, which the memory workers read, name files that way."""
+        with contextlib.suppress(ValueError):
+            key = "/" + Path(key).relative_to(self.cwd).as_posix()
+        return super()._resolve_path(key)
+
     def write(self, file_path: str, content: str) -> WriteResult:
         return WriteResult(
             error="This directory is read-only. Write operations are not permitted here."

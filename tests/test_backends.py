@@ -2762,6 +2762,10 @@ class TestMemoryFilesystemBackend:
         assert profile.read_text(encoding="utf-8") == "new profile\n"
         assert uploads[0].error is not None
         assert "read-only" in uploads[0].error
+        # By its real path, as a sandboxed run's messages name it.
+        full = f"{workspace.resolve().as_posix()}/README.md"
+        assert backend.read(full).file_data["content"] == "workspace text\n"
+        assert backend.grep("text", path=workspace.resolve().as_posix()).matches
         assert not (workspace / "created.txt").exists()
 
 
