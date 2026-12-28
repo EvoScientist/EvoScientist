@@ -501,7 +501,11 @@ def _summary_saved(messages: Sequence[object]) -> bool:
 
 def _hands_in_summary(response: Any) -> bool:
     """Whether the model response calls ``record_execution_summary`` with
-    arguments the tool accepts."""
+    arguments the tool accepts; a call that was cut off never runs."""
+    from ...middleware.error_normalization import _truncated_message
+
+    if _truncated_message(response) is not None:
+        return False
     for message in getattr(response, "result", []):
         if not isinstance(message, AIMessage):
             continue
