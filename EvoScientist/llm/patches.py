@@ -41,6 +41,7 @@ from typing import Any
 from langchain_core.messages import AIMessage, BaseMessage
 
 from ..message_meta import encodable
+from .registry import _is_mandatory_thinking_kimi
 
 
 # ---------------------------------------------------------------------------
@@ -642,6 +643,16 @@ def _normalize_anthropic_replay_messages(
     return cleaned if changed else messages
 
 
+def _fill_missing_thinking(formatted: list[dict[str, Any]]) -> None:
+    """Put an empty thinking block in the tool-call turns that have none, such as
+    another model's: Kimi refuses them."""
+    for message in formatted:
+        blocks = message["content"]
+        types = [block["type"] for block in blocks if isinstance(block, dict)]
+        if "tool_use" in types and "thinking" not in types:
+            blocks.insert(0, {"type": "thinking", "thinking": "", "signature": ""})
+
+
 def _patch_anthropic_strip_foreign_reasoning() -> None:
     global _anthropic_foreign_reasoning_patched
     if _anthropic_foreign_reasoning_patched:
@@ -657,6 +668,8 @@ def _patch_anthropic_strip_foreign_reasoning() -> None:
             system, formatted = _orig(
                 _normalize_anthropic_replay_messages(messages), *args, **kwargs
             )
+            if _is_mandatory_thinking_kimi(kwargs.get("model") or ""):
+                _fill_missing_thinking(formatted)
             # It reads a streamed call's arguments again, from their raw JSON.
             return system, encodable(formatted)
 
@@ -778,11 +791,8 @@ def _patch_anthropic_structured_output() -> None:
             method: str = "function_calling",
             **kwargs: Any,
         ) -> Any:
-            if method == "function_calling":
-                from .models import _is_mandatory_thinking_kimi
-
-                if _is_mandatory_thinking_kimi(self.model):
-                    method = "json_schema"
+            if method == "function_calling" and _is_mandatory_thinking_kimi(self.model):
+                method = "json_schema"
             return _orig(self, schema, method=method, **kwargs)
 
         ChatAnthropic.with_structured_output = _patched
@@ -1474,6 +1484,19 @@ def _patch_langgraph_sanitise_objects() -> None:
 _patch_langgraph_sanitise_objects()
 
 
+def _from_anthropic_compatible(message: BaseMessage) -> bool:
+    """Whether a model named other than Claude wrote *message* over Anthropic's
+    protocol. A reply without a model name counts as Claude's."""
+    metadata = message.response_metadata
+    model = str(metadata.get("model_name") or "").lower()
+    return (
+        metadata.get("model_provider") == "anthropic"
+        and bool(model)
+        and "claude" not in model
+        and "anthropic" not in model
+    )
+
+
 # ---------------------------------------------------------------------------
 # Patch: deepagents (0.7.30+) drops the ``thinking`` blocks of messages kept
 # across a summary whenever they are tagged ``model_provider == "anthropic"``.
@@ -1496,14 +1519,7 @@ def _patch_deepagents_bound_reasoning_claude_only() -> None:
 
     @functools.wraps(_orig)
     def _patched(message: AIMessage) -> frozenset[str]:
-        metadata = message.response_metadata
-        model = str(metadata.get("model_name") or "").lower()
-        if (
-            metadata.get("model_provider") == "anthropic"
-            and model
-            and "claude" not in model
-            and "anthropic" not in model
-        ):
+        if _from_anthropic_compatible(message):
             return frozenset()
         return _orig(message)
 
