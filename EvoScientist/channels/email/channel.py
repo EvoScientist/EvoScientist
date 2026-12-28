@@ -44,8 +44,8 @@ def _strip_html(text: str) -> str:
     return html.unescape(text).strip()
 
 
-# The name each provider's mail servers sign their ``Authentication-Results``
-# header with, by IMAP host.
+# The name each provider's mail servers put at the start of their
+# ``Authentication-Results`` header, by IMAP host.
 _AUTH_SERVERS = {
     "imap.gmail.com": "mx.google.com",
     "imap.googlemail.com": "mx.google.com",
@@ -81,18 +81,18 @@ def _sender_verified(msg, auth_server: str) -> bool:
         return False
     # Servers add their header on top; the sender can have written lower ones.
     header = str(results[0])
-    # A quoted address is the sender's text, and could imitate a result.
-    if '"@' in header:
+    # A quoted address or an escape is the sender's text, and could imitate a
+    # result.
+    if '"@' in header or "\\" in header:
         return False
     server, checks = _parse_auth_results(header)
     if server != auth_server.lower():
         return False
-    address = senders[0][1]
-    # The allow list matches each part of an id split at "|", so an address
-    # quoted into the sender's own would count as that address.
-    if "|" in address:
+    # Gmail breaks its lines after a ";" only: any other break is the sender's
+    # first line, which started with a space.
+    if server == "mx.google.com" and re.search(r"[^;\s]\s*\n", header):
         return False
-    domain = address.rpartition("@")[2].lower()
+    domain = senders[0][1].rpartition("@")[2].lower()
     dmarc = [c for c in checks if c[0] == "dmarc" and c[1] in ("pass", "fail")]
     if dmarc:
         _, result, props = dmarc[0]
@@ -162,7 +162,8 @@ class EmailChannel(Channel, PollingMixin):
             logger.warning(
                 "Email: the sender's address is not verified, so a forged From "
                 "header passes email_allowed_senders. To check it, see "
-                "email_auth_server in EvoScientist/channels/README.md."
+                "email_auth_server in https://github.com/EvoScientist/EvoScientist"
+                "/blob/main/EvoScientist/channels/README.md#email-imap--smtp"
             )
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, self._connect_imap)
@@ -177,10 +178,15 @@ class EmailChannel(Channel, PollingMixin):
 
     def _auth_server(self) -> str:
         """The mail server whose sender check is trusted; empty for no check."""
-        name = self.config.auth_server.strip()
-        if name.lower() == "off":
+        # YAML reads an unquoted ``off`` as false and ``on`` as true.
+        name = str(self.config.auth_server).strip().lower()
+        if name in ("off", "false"):
             return ""
-        return name or _AUTH_SERVERS.get(self.config.imap_host.strip().lower(), "")
+        known = _AUTH_SERVERS.get(self.config.imap_host.strip().lower(), "")
+        if name in ("on", "true"):
+            # No header can match this text, so all mail is refused.
+            return known or "an unknown server (name it in email_auth_server)"
+        return name or known
 
     async def _cleanup(self) -> None:
         await self._stop_polling()
@@ -236,24 +242,29 @@ class EmailChannel(Channel, PollingMixin):
                 if st != "OK":
                     continue
                 msg = email_lib.message_from_bytes(msg_data[0][1])
-                from_name, from_addr = parseaddr(msg.get("From", ""))
-                auth_server = self._auth_server()
-                if (
-                    self._restricts_senders()
-                    and auth_server
-                    and not _sender_verified(msg, auth_server)
-                ):
-                    # Mail from anyone else is dropped later in any case.
-                    if from_addr in self.config.allowed_senders:
+                from_name, from_addr = parseaddr(str(msg.get("From", "")))
+                if self._restricts_senders():
+                    auth_server = self._auth_server()
+                    listed = from_addr in self.config.allowed_senders
+                    accepted = listed and (
+                        not auth_server or _sender_verified(msg, auth_server)
+                    )
+                    if listed and not accepted:
                         logger.warning(
-                            f"Email from {from_addr} ignored: {auth_server} did not "
-                            "verify its sender. If that address really sent it, set "
-                            "up DKIM or DMARC for its domain, or turn the check off "
-                            "with `EvoSci config set email_auth_server off`."
+                            f"Email from {from_addr} ignored: no result from "
+                            f"{auth_server} verifies its sender. If that address "
+                            "really sent it, set up DKIM or DMARC for its domain, or "
+                            "turn the check off with `EvoSci config set "
+                            "email_auth_server off` and restart. Then have the email "
+                            "sent again."
                         )
-                    if self.config.mark_seen:
-                        self._imap.store(mid, "+FLAGS", "\\Seen")
-                    continue
+                    if not accepted:
+                        self._trace_event(
+                            "inbound_refused", sender_id=from_addr, listed=listed
+                        )
+                        if self.config.mark_seen:
+                            self._imap.store(mid, "+FLAGS", "\\Seen")
+                        continue
                 body = self._extract_body(msg)
                 if len(body) > self.config.max_body_chars:
                     body = body[: self.config.max_body_chars] + "\n[...truncated]"

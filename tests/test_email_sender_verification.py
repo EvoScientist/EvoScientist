@@ -105,26 +105,52 @@ async def test_verified_sender_is_accepted(header):
 
 @pytest.mark.parametrize("header", [DMARC, f"{GMAIL} dkim=pass header.i=@example.com"])
 async def test_a_check_of_the_parent_domain_is_accepted(header):
-    for sender, accepted in (("a@mail.example.com", True), ("a@notexample.com", False)):
+    for sender, accepted in (("a@Mail.Example.com", True), ("a@notexample.com", False)):
         config = {"sender": sender, "allowed_senders": {sender}}
         assert await _accepts([header], **config) is accepted
 
 
-async def test_off_in_config_yaml_turns_the_check_off():
+async def test_verified_sender_with_an_unencoded_name_is_accepted():
+    config = {"imap_host": "imap.gmail.com", "imap_username": "u"}
+    channel = EmailChannel(EmailConfig(allowed_senders={"a@example.com"}, **config))
+    message = f"{DMARC}\r\nFrom: Älice <a@example.com>\r\n\r\nrun it"
+    assert await _run(channel, message) == "a@example.com"
+
+
+@pytest.mark.parametrize(
+    ("value", "trusted"),
+    [
+        ("off", None),
+        ("on", "mx.google.com"),
+        ("'on'", "mx.google.com"),
+        ("mx.example.org", "mx.example.org"),
+    ],
+)
+async def test_email_auth_server_in_config_yaml(value, trusted):
     import yaml
 
     from EvoScientist.channels.email import create_from_config
     from EvoScientist.config.settings import EvoScientistConfig
 
-    settings = yaml.safe_load("email_auth_server: off")
+    settings = yaml.safe_load(f"email_auth_server: {value}")
     config = EvoScientistConfig(
         email_imap_host="imap.gmail.com",
         email_imap_username="u",
         email_allowed_senders="a@example.com",
         **settings,
     )
-    channel = create_from_config(config)
-    assert await _run(channel, "From: a@example.com\r\n\r\nrun it")
+    for server in ("mx.google.com", "mx.example.org"):
+        header = DMARC.replace("mx.google.com", server)
+        message = f"{header}\r\nFrom: a@example.com\r\n\r\nrun it"
+        delivered = await _run(create_from_config(config), message)
+        assert bool(delivered) is (trusted in (None, server))
+
+
+@pytest.mark.parametrize("value", ["on", True])
+async def test_on_for_an_unknown_provider_accepts_nobody(value):
+    config = {"imap_host": "mail.example.org", "auth_server": value}
+    header = DMARC.replace("mx.google.com", str(value).lower())
+    assert not await _accepts([header], **config)
 
 
 @pytest.mark.parametrize(
@@ -134,6 +160,7 @@ async def test_off_in_config_yaml_turns_the_check_off():
         [f"{GMAIL} dmarc=fail header.from=example.com; dkim=pass header.d=example.com"],
         [f"{GMAIL} dmarc=pass header.from=evil.net"],
         [f"{GMAIL} dkim=pass header.d=evil.net"],
+        [f"{GMAIL} dkim=pass header.d=mail.example.com"],
         [f"{GMAIL} dkim=pass header.d=com"],
         [f"{GMAIL} dkim=fail header.d=example.com"],
         [f"{GMAIL} spf=pass smtp.mailfrom=example.com"],
@@ -142,11 +169,17 @@ async def test_off_in_config_yaml_turns_the_check_off():
         [f"{GMAIL} spf=none", DMARC],
         [f"{GMAIL} spf=none (x; dmarc=pass header.from=example.com ;)"],
         [f'{GMAIL} spf=none reason="x; dmarc=pass header.from=example.com ;"'],
-        # An escaped quote: the "address" ends later than it seems to.
         [
-            f'{GMAIL} spf=pass smtp.mailfrom="x\\" ; dmarc=pass'
-            ' header.from=example.com ; \\""@e.net'
+            f'{GMAIL} spf=pass smtp.mailfrom="x" ; dmarc=pass'
+            ' header.from=example.com ; ""@e.net'
         ],
+        # An escaped quote: the quoted text ends later than it seems to.
+        [
+            f'{GMAIL} dkim=pass header.d=evil.net header.s="x\\" header.d=example.com'
+            ' \\"y"'
+        ],
+        # The sender's first line, folded into the server's header.
+        [f"{GMAIL}\r\n       spf=pass\r\n X-A:; dmarc=pass header.from=example.com"],
         [f"{DMARC}; dmarc=fail header.from=example.com"],
         [DMARC, "From: a@example.com"],
         [DMARC.replace("=example.com", "=com")],
@@ -156,6 +189,7 @@ async def test_off_in_config_yaml_turns_the_check_off():
         "dmarc fails",
         "dmarc for another domain",
         "signed by another domain",
+        "signed by a subdomain",
         "signed by a top-level domain",
         "bad signature",
         "only spf",
@@ -165,19 +199,40 @@ async def test_off_in_config_yaml_turns_the_check_off():
         "result in a comment",
         "result in a quoted value",
         "result in a quoted address",
+        "domain after an escaped quote",
+        "sender's line folded into the header",
         "two dmarc results",
         "two senders",
         "dmarc for a top-level domain",
     ],
 )
-async def test_unverified_sender_is_ignored(headers):
+async def test_unverified_sender_is_ignored(headers, caplog):
     assert not await _accepts(headers)
+    assert "a@example.com" in caplog.text
 
 
-async def test_allowed_address_quoted_into_another_sender_is_ignored():
+async def test_attachments_from_outside_the_list_are_not_saved(tmp_path):
+    """The server verified this sender: only the allow list refuses it."""
+    from email.message import EmailMessage
+
+    mail = EmailMessage()
+    mail["Authentication-Results"] = "mx.google.com; dmarc=pass header.from=evil.net"
+    mail["From"] = "b@evil.net"
+    mail.set_content("hi")
+    mail.add_attachment(b"x", maintype="application", subtype="pdf", filename="x.pdf")
+    config = {"imap_host": "imap.gmail.com", "imap_username": "u"}
+    channel = EmailChannel(EmailConfig(allowed_senders={"a@example.com"}, **config))
+    channel.set_media_dir(tmp_path)
+    assert await _run(channel, mail.as_string()) is None
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("config", [{}, {"auth_server": "off"}])
+async def test_allowed_address_quoted_into_another_sender_is_ignored(config):
     """The server did verify this sender: it is someone at evil.net."""
     header = f"{GMAIL} dmarc=pass header.from=evil.net"
-    assert not await _accepts([header], sender='"x|a@example.com|y"@evil.net')
+    sender = '"x|a@example.com|y"@evil.net'
+    assert not await _accepts([header], sender=sender, **config)
 
 
 @pytest.mark.parametrize(
