@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ollama
 import pytest
 from rich.console import Console
 
@@ -17,23 +18,33 @@ def recorded(monkeypatch) -> Console:
 
 
 @pytest.mark.parametrize(
-    "message",
+    ("message", "status_code"),
     [
-        "No Anthropic API key is set. Save it with "
-        "`EvoSci config set anthropic_api_key <key>`, set the "
-        "ANTHROPIC_API_KEY environment variable, or run `EvoSci onboard`.",
-        "{'type': 'error', 'error': "
-        "{'type': 'authentication_error', 'message': 'invalid x-api-key'}}",
-        "Error code: 401 - {'error': 'Unauthorized'}",
+        (
+            "No Anthropic API key is set. Save it with "
+            "`EvoSci config set anthropic_api_key <key>`, set the "
+            "ANTHROPIC_API_KEY environment variable, or run `EvoSci onboard`.",
+            None,
+        ),
+        (
+            "{'type': 'error', 'error': "
+            "{'type': 'authentication_error', 'message': 'invalid x-api-key'}}",
+            None,
+        ),
+        ("Error code: 401 - {'error': 'Unauthorized'}", None),
+        ("User not found.", 401),
     ],
-    ids=["missing", "refused", "refused by vLLM"],
+    ids=["missing", "refused", "refused by vLLM", "refused by OpenRouter"],
 )
-def test_a_key_error_prints_its_message_and_the_onboarding_hint(recorded, message):
+def test_a_key_error_prints_its_message_and_the_onboarding_hint(
+    recorded, message, status_code
+):
     # What reaches the loop: the error, normalized at the model boundary.
     exc = ProviderStreamError(
         provider="anthropic",
         class_qualname="anthropic.AuthenticationError",
         message=message,
+        status_code=status_code,
     )
 
     # Returns instead of raising or ending the session, so the next prompt
@@ -45,9 +56,18 @@ def test_a_key_error_prints_its_message_and_the_onboarding_hint(recorded, messag
     assert "Run EvoSci onboard to set up your API key." in out
 
 
-def test_other_errors_print_their_message(recorded):
-    interactive._print_turn_error(RuntimeError("Connection error. [x]"))
+@pytest.mark.parametrize(
+    "exc",
+    [
+        RuntimeError("Connection error. [x]"),
+        # An Ollama cloud model needs `ollama signin`; there is no key to set.
+        ollama.ResponseError("unauthorized", 401),
+    ],
+    ids=["no connection", "Ollama not signed in"],
+)
+def test_other_errors_print_their_message(recorded, exc):
+    interactive._print_turn_error(exc)
 
     out = recorded.export_text()
-    assert "Error: Connection error. [x]" in out
+    assert f"Error: {exc}" in out
     assert "onboard" not in out
