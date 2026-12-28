@@ -29,11 +29,9 @@ STUB_RUNTIME = type(
 
 
 def fresh_sandbox(monkeypatch, tmp_path: Path) -> Iterator[None]:
-    """Per-process caches start empty, no launcher is listed, and the TMPDIR
-    folder goes under ``tmp_path``. Use it as an autouse fixture."""
-    sandbox._opted_in.cache_clear()
-    launcher_mod.pick.cache_clear()
-    sandbox._session_sandbox.cache_clear()
+    """The TMPDIR folder goes under ``tmp_path``, and no background process
+    outlives the test. Use it as an autouse fixture (``_sandbox_off`` in
+    ``conftest.py`` empties the caches)."""
     monkeypatch.setattr(sandbox, "_started_groups", set())
     # The developer's own TMPDIR would hold the folder otherwise.
     monkeypatch.delenv("TMPDIR", raising=False)
@@ -41,7 +39,6 @@ def fresh_sandbox(monkeypatch, tmp_path: Path) -> Iterator[None]:
     root.mkdir()
     monkeypatch.setattr(sandbox, "TMP_ROOT", str(root))
     monkeypatch.setattr(sandbox, "_tmpdir", None)
-    monkeypatch.setattr(launcher_mod, "LAUNCHERS", {})
     monkeypatch.setattr("EvoScientist.setup.research_env.agent_python", lambda: None)
     bg._PROCESSES.clear()
     yield
@@ -51,9 +48,6 @@ def fresh_sandbox(monkeypatch, tmp_path: Path) -> Iterator[None]:
         except Exception:
             pass
     bg._PROCESSES.clear()
-    sandbox._opted_in.cache_clear()
-    launcher_mod.pick.cache_clear()
-    sandbox._session_sandbox.cache_clear()
 
 
 class StandIn:

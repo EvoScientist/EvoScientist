@@ -8,6 +8,7 @@ command that slipped through never reaches the host."""
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -46,8 +47,8 @@ def _execute(work: Path, command: str) -> str:
 def _background(work: Path, command: str) -> str:
     tool = _make_run_in_background(work_dir=work, skills_dir=None, dangerous=False)
     out = tool.func(command, runtime=STUB_RUNTIME)
-    text = out if isinstance(out, str) else out.update["messages"][0].content
-    return "" if text.startswith("Started background process") else text
+    # A refusal is plain text; a started job may have exited by now.
+    return out if isinstance(out, str) else ""
 
 
 REFUSED = [
@@ -156,17 +157,21 @@ def test_a_run_that_never_pauses_still_refuses_a_dangerous_command(sandboxed, wo
     assert sandboxed.commands == []
 
 
-def test_autoskills_commands_use_the_proposal_folders_real_path(sandboxed, tmp_path):
-    proposals = tmp_path / "proposals"
-    proposals.mkdir()
-    command = "python -m py_compile /autoskill-proposals/x/a.py"
+@pytest.mark.parametrize("on", [True, False], ids=["sandboxed", "no sandbox"])
+def test_autoskills_commands_use_the_proposal_folders_real_path(request, tmp_path, on):
+    launcher = request.getfixturevalue("sandboxed") if on else None
+    skill = tmp_path / "proposals" / "x"
+    skill.mkdir(parents=True)
+    (skill / "a.txt").write_text("a skill")
+    command = "cat /autoskill-proposals/x/a.txt"
 
-    backend = AutoskillProposalSandboxBackend(root_dir=str(proposals))
-    (proposals / "x").mkdir()
+    backend = AutoskillProposalSandboxBackend(root_dir=str(skill.parent))
+    output = backend.execute(command).output
 
-    backend.execute(command)
-
-    assert sandboxed.commands == [command]
+    if on:
+        assert launcher.commands == [command]
+    else:
+        assert output == "a skill"
     # Its file tools keep /autoskill-proposals/, which routes to this folder.
     assert [e["path"] for e in backend.ls("/").entries] == ["/x/"]
 
@@ -190,7 +195,7 @@ def test_the_background_log_is_named_by_its_real_path(sandboxed, work):
     tool = _make_run_in_background(work_dir=work, skills_dir=None, dangerous=False)
 
     text = tool.func("echo done", runtime=STUB_RUNTIME).update["messages"][0].content
-    log = text.split("Output -> ")[1].split(". Poll")[0]
+    log = re.search(r"Output -> (.+?\.log)\.", text)[1]
     wait_for(Path(log))
     backend = make_backend(work)
 
@@ -703,19 +708,51 @@ def test_a_refusal_names_only_a_path_that_holds(tmp_path, layout, work):
     assert "same name" not in texts["c5"]
 
 
+def _served_agent(monkeypatch, name: str, work: Path, reply: AIMessage):
+    """The graph the server runs for *name*, whose model gives *reply*, then ``done``."""
+    import EvoScientist.EvoScientist as evo
+    from EvoScientist.subagents._factory import build_async_subagent_graph
+    from EvoScientist.subagents.expert_container_async import (
+        build_expert_container_async_graph,
+    )
+
+    CALLS.clear()
+    monkeypatch.setenv("EVOSCIENTIST_MEMORY_WORKERS_ENABLED", "false")
+    monkeypatch.setattr(evo, "_config", None)
+    model = _Recording(messages=iter([reply, AIMessage("done")]))
+    for ensure in ("_ensure_chat_model", "_ensure_auxiliary_chat_model"):
+        monkeypatch.setattr(evo, ensure, lambda *args, **kwargs: model)
+    if name == "EvoScientist":
+        return evo.build_main_graph(Workspace(work), work_dir=work)
+    if name == "expert":
+        return build_expert_container_async_graph(Workspace(work))
+    return build_async_subagent_graph(name, workspace=Workspace(work))
+
+
 @pytest.mark.usefixtures("no_mcp", "sandboxed")
-async def test_the_check_runs_on_an_async_run(layout, work):
+@pytest.mark.parametrize(
+    "name",
+    ["EvoScientist", "writing-agent", "data-analysis-agent", "scheduler", "expert"],
+)
+async def test_the_servers_agents_take_real_paths_too(monkeypatch, layout, work, name):
+    from langgraph_runtime_inmem.queue import _enable_blockbuster
+
     calls = [
         _call("read_file", "c1", file_path="/report.md"),
-        _call("read_file", "c2", file_path="report.md"),
+        _call("read_file", "c2", file_path=f"{layout['link']}/report.md"),
     ]
-    agent = _agent(work, AIMessage("", tool_calls=calls))
+    agent = _served_agent(monkeypatch, name, work, AIMessage("", tool_calls=calls))
+    payload = {"messages": [("user", "go")], "skill_name": "demo"}
 
-    texts = _tool_texts(await agent.ainvoke({"messages": [("user", "go")]}, UNATTENDED))
+    guard = _enable_blockbuster()
+    try:
+        texts = _tool_texts(await agent.ainvoke(payload, UNATTENDED))
+    finally:
+        guard.deactivate()
 
-    assert f"{layout['ws']}/report.md" in texts["c1"]
-    assert "outside the work folder" in texts["c1"]
+    assert f"outside the work folder {layout['ws']}" in texts["c1"]
     assert "a report" in texts["c2"]
+    assert f"Work folder: {layout['ws']}" in str(CALLS[0][0].content)
 
 
 @pytest.mark.usefixtures("no_mcp", "sandboxed")
@@ -800,13 +837,17 @@ def two_skills(monkeypatch, tmp_path, work) -> Path:
     return Path(paths.GLOBAL_SKILLS_DIR, "my-skill")
 
 
-@pytest.mark.usefixtures("no_mcp")
 @pytest.mark.parametrize("on", [True, False], ids=["sandboxed", "no sandbox"])
+@pytest.mark.parametrize("mcp", [{}, {"code-agent": []}], ids=["no MCP", "with MCP"])
 def test_the_agent_installs_a_skill_by_real_paths_on_a_sandboxed_run(
-    request, work, two_skills, on
+    request, monkeypatch, work, two_skills, on, mcp
 ):
     if on:
         request.getfixturevalue("sandboxed")
+    # An agent with MCP tools is built on its own path.
+    monkeypatch.setattr(
+        "EvoScientist.EvoScientist._load_mcp_tools_cached", lambda **kwargs: mcp
+    )
     sources = {"c1": "/my-skill", "c3": (work / "my-skill").as_posix()}
     # One install a reply: two installs of one skill at once collide.
     replies = [
@@ -819,6 +860,7 @@ def test_the_agent_installs_a_skill_by_real_paths_on_a_sandboxed_run(
     texts = _tool_texts(_run(work, *replies))
 
     assert "Successfully installed" in texts["c3"]
+    assert "Successfully installed" in texts["c2"]
     if on:
         assert "Path does not exist: /my-skill" in texts["c1"]
         # The work folder's, not the one in the process's folder.
