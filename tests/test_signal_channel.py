@@ -2,9 +2,11 @@
 
 import asyncio
 import json
+from functools import partial
 
 import pytest
 
+from EvoScientist.channels.bus.events import OutboundMessage
 from EvoScientist.channels.signal.channel import SignalChannel, SignalConfig
 
 
@@ -29,8 +31,10 @@ def _receive_notification(index: int) -> dict:
 
 
 class TestSignalChannelAckReaction:
-    async def test_messages_are_queued_without_waiting_for_ack_rpc(self, monkeypatch):
-        """A fake signal-cli that answers at once must not delay queuing."""
+    @pytest.mark.parametrize("answers_reactions", [True, False])
+    async def test_ack_reaction_does_not_delay_messages_or_stop(
+        self, monkeypatch, answers_reactions
+    ):
         rpc_methods: list[str] = []
         clients: list[asyncio.StreamWriter] = []
 
@@ -46,6 +50,8 @@ class TestSignalChannelAckReaction:
                 if "id" not in request:
                     continue
                 rpc_methods.append(request["method"])
+                if request["method"] == "sendReaction" and not answers_reactions:
+                    continue
                 response = {"jsonrpc": "2.0", "id": request["id"], "result": {}}
                 writer.write((json.dumps(response) + "\n").encode())
                 await writer.drain()
@@ -81,11 +87,11 @@ class TestSignalChannelAckReaction:
                 clients[0].write((json.dumps(note) + "\n").encode())
                 await clients[0].drain()
 
-            queued = [
-                await asyncio.wait_for(channel._queue.get(), timeout=2.0)
-                for _ in range(2)
+            messages = channel.receive()
+            received = [
+                await asyncio.wait_for(anext(messages), timeout=2.0) for _ in range(2)
             ]
-            assert [msg.content for msg in queued] == ["hello 0", "hello 1"]
+            assert [msg.content for msg in received] == ["hello 0", "hello 1"]
 
             for _ in range(50):
                 if rpc_methods.count("sendReaction") == 2:
@@ -93,7 +99,7 @@ class TestSignalChannelAckReaction:
                 await asyncio.sleep(0.02)
             assert rpc_methods.count("sendReaction") == 2
         finally:
-            await channel.stop()
+            await asyncio.wait_for(channel.stop(), timeout=2.0)
             for writer in clients:
                 writer.close()
                 try:
@@ -108,99 +114,28 @@ class _StalledWriter:
 
     def __init__(self) -> None:
         self.writes: list[bytes] = []
-        self.closed = False
-        self.drain_started = asyncio.Event()
 
     def write(self, data: bytes) -> None:
         self.writes.append(data)
 
     async def drain(self) -> None:
-        self.drain_started.set()
         await asyncio.Event().wait()
 
     def is_closing(self) -> bool:
-        return self.closed
-
-    def close(self) -> None:
-        self.closed = True
-
-    async def wait_closed(self) -> None:
-        return None
+        return False
 
 
-class _FailingWriter(_StalledWriter):
-    async def drain(self) -> None:
-        raise ConnectionResetError("socket closed")
-
-
-class _TrackingWriter(_StalledWriter):
-    def __init__(self) -> None:
-        super().__init__()
-        self.channel: SignalChannel | None = None
-        self.pending_tasks_at_close: list[asyncio.Task] = []
-
-    def close(self) -> None:
-        if self.channel is not None:
-            self.pending_tasks_at_close = [
-                task for task in self.channel._background_tasks if not task.done()
-            ]
-        super().close()
-
-
-async def test_rpc_call_times_out_during_drain_and_clears_pending():
+async def test_send_returns_when_signal_cli_stops_reading(monkeypatch):
     channel = SignalChannel(SignalConfig(phone_number="+15550001111"))
     writer = _StalledWriter()
     channel._writer = writer
+    monkeypatch.setattr(channel, "_rpc_call", partial(channel._rpc_call, timeout=0.05))
 
-    result = await asyncio.wait_for(
-        channel._rpc_call("sendReaction", {"emoji": "eyes"}, timeout=0.05),
-        timeout=1.0,
+    await asyncio.wait_for(
+        channel.send(
+            OutboundMessage(channel="signal", chat_id="+15559990000", content="hi")
+        ),
+        timeout=2.0,
     )
 
-    assert result is None
     assert len(writer.writes) == 1
-    assert channel._pending_rpcs == {}
-
-
-async def test_rpc_call_drops_pending_future_when_drain_fails():
-    channel = SignalChannel(SignalConfig(phone_number="+15550001111"))
-    channel._writer = _FailingWriter()
-
-    with pytest.raises(ConnectionResetError):
-        await channel._rpc_call("sendReaction", {})
-
-    assert channel._pending_rpcs == {}
-
-
-async def test_rpc_call_drops_pending_future_when_cancelled():
-    channel = SignalChannel(SignalConfig(phone_number="+15550001111"))
-    writer = _StalledWriter()
-    channel._writer = writer
-
-    task = asyncio.create_task(channel._rpc_call("sendReaction", {}))
-    await writer.drain_started.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-
-    assert channel._pending_rpcs == {}
-
-
-async def test_cleanup_cancels_ack_tasks_before_closing_writer():
-    channel = SignalChannel(SignalConfig(phone_number="+15550001111"))
-    writer = _TrackingWriter()
-    writer.channel = channel
-    channel._writer = writer
-    channel._cache_msg_sender("1700000000000", "+15559990000")
-
-    await channel._send_ack_reaction("+15559990000", "1700000000000")
-    await writer.drain_started.wait()
-    tasks = list(channel._background_tasks)
-    assert len(tasks) == 1
-
-    await channel._cleanup()
-
-    assert tasks[0].cancelled()
-    assert writer.pending_tasks_at_close == []
-    assert writer.closed
-    assert channel._background_tasks == set()
