@@ -109,6 +109,7 @@ async def test_each_skill_lists_the_folder_it_is_served_from(tiers, mode):
     workspace_demo = _skill(tiers.workspace, "demo")
     global_demo = _skill(tiers.global_, "demo")
     (global_demo / "scripts").mkdir()
+    builtin_demo = _skill(tiers.builtin, "demo")
     only_global = _skill(tiers.global_, "solo-global")
     only_builtin = _skill(tiers.builtin, "solo-builtin")
 
@@ -119,9 +120,12 @@ async def test_each_skill_lists_the_folder_it_is_served_from(tiers, mode):
     assert _line(only_global) in text
     assert _line(only_builtin) in text
     assert "Changed files" not in text
-    # The workspace copy over a global skill: /skills/ reads the files it
-    # lacks from the global folder.
-    assert f"  -> Files not copied here: `{global_demo.as_posix()}`" in text
+    # The workspace copy over a global and a built-in skill: /skills/ reads
+    # each file it lacks from the first of them that has it.
+    assert (
+        f"  -> Files not copied here: `{global_demo.as_posix()}`, "
+        f"`{builtin_demo.as_posix()}`"
+    ) in text
     assert text.count("Files not copied here") == 1
     # The note, once: write_file saves a skill's files there.
     assert text.count(f"`{tiers.workspace.as_posix()}/<name>/`") == 1
@@ -156,23 +160,39 @@ async def test_workspace_copy_the_file_tools_refuse_lists_the_global_folder(
     assert text.count("Skill directory:") == 1
 
 
-@pytest.mark.parametrize(("tier", "mode"), [("global_", "sync"), ("builtin", "async")])
-async def test_files_written_to_another_tiers_skill_are_listed(tiers, tier, mode):
+@pytest.mark.parametrize(
+    ("tier", "mode", "source"),
+    [
+        ("global_", "sync", "/skills/"),
+        ("builtin", "async", "/skills/"),
+        # A source below the tier's root: the skill's folder keeps its parent.
+        ("global_", "sync", "/skills/team/"),
+    ],
+)
+async def test_files_written_to_another_tiers_skill_are_listed(
+    tiers, tier, mode, source
+):
     """write_file saves them in the workspace, where read_file finds them first.
     The run that writes them needs the line too."""
-    demo = _skill(getattr(tiers, tier), "demo")
-    changed = (tiers.workspace / "demo").as_posix()
+    rel = source.removeprefix("/skills/")
+    demo = _skill(getattr(tiers, tier) / rel, "demo")
+    changed = (tiers.workspace / rel / "demo").as_posix()
     write = AIMessage(
         content="",
         tool_calls=[
             {
                 "name": "write_file",
-                "args": {"file_path": "/skills/demo/scripts/run.py", "content": "new"},
+                "args": {"file_path": f"{source}demo/scripts/run.py", "content": "new"},
                 "id": "call-1",
             }
         ],
     )
-    agent = _agent(_backend(tiers), responses=[write, AIMessage(content="ok")])
+    backend = _backend(tiers)
+    agent = _agent(
+        backend,
+        middleware=[SkillsListingMiddleware(backend=backend, sources=[source])],
+        responses=[write, AIMessage(content="ok")],
+    )
 
     after = await _listing(agent, mode)
 

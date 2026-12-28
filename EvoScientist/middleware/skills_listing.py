@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import posixpath
 
 from deepagents.middleware.skills import SkillMetadata, SkillsMiddleware
 
@@ -58,18 +59,21 @@ class SkillsListingMiddleware(SkillsMiddleware):
             if directory := skill.get("directory"):
                 entry += f"\n  -> Skill directory: `{directory}`"
                 # Looked up on each model call, for files written in this run.
-                name = os.path.basename(directory)
-                changed = f"{workspace}/{name}"
+                # The skill's folder inside its tier (`team/demo` for a
+                # `/skills/team/` source).
+                _, key = self._backend._get_backend_and_key(skill["path"])
+                rel = posixpath.dirname(key).lstrip("/")
+                changed = f"{workspace}/{rel}"
                 if changed != directory:
                     if os.path.isdir(changed):
                         entry += f"\n  -> Changed files, use these first: `{changed}`"
                 # The workspace copy may hold only some files (write_file of
-                # SKILL.md); /skills/ reads the rest from the tier below.
-                elif under := next(
-                    (f"{f.as_posix()}/{name}" for f in lower if (f / name).is_dir()),
-                    None,
-                ):
-                    entry += f"\n  -> Files not copied here: `{under}`"
+                # SKILL.md); /skills/ reads each other file from the first
+                # tier below that has it.
+                elif under := [
+                    f"`{f.as_posix()}/{rel}`" for f in lower if (f / rel).is_dir()
+                ]:
+                    entry += f"\n  -> Files not copied here: {', '.join(under)}"
             entries.append(entry)
         note = SKILL_PATHS_NOTE.format(primary_dir=workspace)
         return "\n".join(entries) + "\n\n" + note
