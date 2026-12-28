@@ -312,7 +312,7 @@ def _graded(work: Path) -> list[list]:
     from EvoScientist.middleware.rubric import create_rubric_middleware
     from tests.fakes.rubric import PASS, MainModel, ScriptedGrader
 
-    grader = ScriptedGrader(verdicts=[PASS], preamble=[_NESTED_READS])
+    grader = ScriptedGrader(verdicts=[_NESTED_READS, PASS])
     agent = create_agent(
         model=MainModel(messages=iter([AIMessage("done")])),
         tools=[],
