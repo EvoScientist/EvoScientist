@@ -138,7 +138,7 @@ async def test_the_granting_answer_holds_and_the_next_call_silences_the_turn(tmp
 
 
 async def test_calls_without_an_id_are_each_answered(tmp_path):
-    """Their approvals have an empty ``tool_call_id``, as the stream guide documents."""
+    """An approval shows the id as it came, empty if there was none (stream guide)."""
     agent = _agent(
         tmp_path,
         [
@@ -146,9 +146,9 @@ async def test_calls_without_an_id_are_each_answered(tmp_path):
                 "",
                 tool_calls=[
                     _call(None, "execute", command="echo a > a.txt"),
-                    _call("", "execute", command="echo b > b.txt"),
+                    _call(" ", "execute", command="echo b > b.txt"),
                     _call("", "execute", command="echo x > x.txt"),
-                    _call("", "write_file", file_path="/w.txt", content="w"),
+                    _call(" ", "write_file", file_path="/w.txt", content="w"),
                 ],
             ),
             AIMessage("Done."),
@@ -156,7 +156,8 @@ async def test_calls_without_an_id_are_each_answered(tmp_path):
     )
     parked = await agent.ainvoke({"messages": [("user", "go")]}, config=_config())
     (interrupt,) = parked["__interrupt__"]
-    assert [r["tool_call_id"] for r in interrupt.value["action_requests"]] == [""] * 3
+    ids = [r["tool_call_id"] for r in interrupt.value["action_requests"]]
+    assert ids == ["", " ", ""]
 
     done = await agent.ainvoke(
         _resume(interrupt, APPROVE, REJECT, _edit("echo edited > e.txt")),
@@ -165,7 +166,7 @@ async def test_calls_without_an_id_are_each_answered(tmp_path):
     assert _written(tmp_path) == ["a.txt", "e.txt", "w.txt"]
     # The history shows a result only when it has an id.
     results = {m.tool_call_id for m in done["messages"] if m.type == "tool"}
-    assert len(results - {""}) == 3
+    assert len(results - {" "}) == 3
 
 
 async def test_a_sync_subagent_sees_the_parents_grant(tmp_path):

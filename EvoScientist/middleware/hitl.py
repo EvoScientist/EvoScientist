@@ -17,6 +17,8 @@ from uuid import uuid4
 from langchain.agents.middleware import HumanInTheLoopMiddleware
 from langchain_core.messages import ToolMessage
 
+from .tool_history_repair import _is_blank_tool_call_id
+
 if TYPE_CHECKING:
     from langchain.agents.middleware.human_in_the_loop import (
         ActionRequest,
@@ -71,6 +73,6 @@ class ToolCallApprovalMiddleware(HumanInTheLoopMiddleware):
     ) -> tuple[ToolCall | None, ToolMessage | None]:
         # LangChain drops an edit of a call without an id, and one result
         # answers every call with the same id.
-        if not tool_call.get("id"):
+        if _is_blank_tool_call_id(tool_call.get("id")):
             tool_call = {**tool_call, "id": str(uuid4())}
         return super()._process_decision(decision, tool_call, config)
