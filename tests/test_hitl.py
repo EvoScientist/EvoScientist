@@ -480,7 +480,9 @@ async def test_an_approval_card_shows_extra_write_paths_in_full(surface):
     # Each on a line of its own (a panel's border aside), not cut.
     lines = [line.strip(" │") for line in text.splitlines()]
     for path in _SHOWN:
-        assert f"extra write path: {path}" in lines
+        # Code in a channel: Markdown would take the underscores out of a name.
+        shown = f"`{path}`" if surface.startswith("channel") else path
+        assert f"extra write path: {shown}" in lines
     assert "b" not in lines
     assert "does not cover calls with extra write paths" in text
 

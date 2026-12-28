@@ -273,7 +273,7 @@ def format_approval_prompt(
         else:
             lines.append(f"  {i}. {name}")
         lines.extend(
-            f"     extra write path: {path}" for path in shown_extra_write_paths(req)
+            f"     extra write path: `{path}`" for path in shown_extra_write_paths(req)
         )
     if asks_a_person(action_requests):
         lines.append('"Approve all" does not cover calls with extra write paths.')
