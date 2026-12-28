@@ -344,8 +344,9 @@ class ActionVerdict:
 HITL_SUPPRESSED_KEY = "hitl_suppressed"
 
 # Per-run ``configurable`` key carrying a session's "approve all" grant. Read
-# only by the HITL ``when`` predicate: an explicit human grant approves
-# everything, so unlike ``hitl_suppressed`` it does not arm the backend guard.
+# only by the HITL ``when`` predicate: an explicit human grant approves every
+# call but one with ``extra_write_paths``, so unlike ``hitl_suppressed`` it
+# does not arm the backend guard.
 HITL_APPROVE_ALL_KEY = "hitl_approve_all"
 
 # Per-run ``configurable`` key set by the gateways on every call of a run that
@@ -372,30 +373,17 @@ current_extra_write_paths: contextvars.ContextVar[tuple[str, ...]] = (
 )
 
 
-def carries_extra_write_paths(args: Any) -> bool:
-    """Whether a tool call's *args* carry ``extra_write_paths``: the key with
-    any value but ``None`` or ``[]``, a malformed one included, so such a
-    call is asked about or refused, never answered automatically."""
-    return (
-        isinstance(args, dict)
-        and EXTRA_WRITE_PATHS in args
-        and args[EXTRA_WRITE_PATHS] is not None
-        and args[EXTRA_WRITE_PATHS] != []
-    )
-
-
-# The tools the field belongs to (``run_in_background`` refuses it).
-EXTRA_WRITE_PATHS_TOOLS = ("execute", "run_in_background")
-
-
-def is_extra_write_paths_call(request: Any) -> bool:
-    """Whether an action request (``{"name", "args"}``) is a call with
-    ``extra_write_paths``; the key on another tool is not the field."""
-    return (
-        isinstance(request, dict)
-        and request.get("name") in EXTRA_WRITE_PATHS_TOOLS
-        and carries_extra_write_paths(request.get("args"))
-    )
+def is_extra_write_paths_call(call: Any) -> bool:
+    """Whether a tool call or action request carries ``extra_write_paths``,
+    with any value but ``None`` or ``[]``: a malformed one is refused, never
+    dropped. The key on another tool is not the field."""
+    if not isinstance(call, dict) or call.get("name") not in (
+        "execute",
+        "run_in_background",
+    ):
+        return False
+    args = call.get("args")
+    return isinstance(args, dict) and args.get(EXTRA_WRITE_PATHS) not in (None, [])
 
 
 def shown_extra_write_paths(request: Any) -> list[str]:

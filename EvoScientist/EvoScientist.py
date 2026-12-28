@@ -1309,14 +1309,12 @@ def _hitl_when(request) -> bool:
     holding one is asked about whole, so the resume answers every call.
     """
     from .backends import is_hitl_approve_all
-    from .middleware.extra_write_paths import holds_extra_write_paths
+    from .middleware.extra_write_paths import approval_override
 
     if not _hitl_when_served(request):
         return False
     config = getattr(getattr(request, "runtime", None), "config", None)
-    return not is_hitl_approve_all(config) or holds_extra_write_paths(
-        getattr(request, "state", None)
-    )
+    return not is_hitl_approve_all(config) or approval_override(request) is True
 
 
 def _hitl_when_served(request) -> bool:
@@ -1324,8 +1322,9 @@ def _hitl_when_served(request) -> bool:
 
     No server run has a use for the session grant (the server gateway drops
     it), so a client that sends the key anyway is still asked. A call with
-    ``extra_write_paths`` is always asked about, unless they were refused:
-    then the tool returns the refusal without a card.
+    ``extra_write_paths`` is always asked about, unless they were refused
+    (then the tool returns the refusal without a card), and so is every other
+    gated call of its reply.
     """
     from .backends import is_hitl_suppressed
     from .middleware.extra_write_paths import approval_override

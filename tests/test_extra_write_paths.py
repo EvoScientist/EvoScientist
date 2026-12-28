@@ -9,8 +9,10 @@ import sys
 from pathlib import Path
 
 import pytest
+from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
+from langchain_core.tools import StructuredTool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
@@ -29,6 +31,12 @@ APPROVE = {"type": "approve"}
 REJECT = {"type": "reject", "message": "not this one"}
 
 
+def _off_the_loop() -> None:
+    # The server refuses filesystem calls on its event loop.
+    with pytest.raises(RuntimeError):
+        asyncio.get_running_loop()
+
+
 class Recording:
     """Runs the command in place and records the extra paths of each one."""
 
@@ -42,10 +50,13 @@ class Recording:
         return None
 
     def check(self, scope):
+        # Deciding the state runs git and reads the config: off the loop too.
+        _off_the_loop()
         return ()
 
     def refusal(self, scope):
-        return self.refused
+        _off_the_loop()
+        return self.refused if scope.extra else None
 
     def wrap(self, argv, scope, cwd):
         self.extra.append(tuple(str(e.path) for e in scope.extra))
@@ -150,9 +161,10 @@ async def test_the_field_is_offered_only_where_a_person_can_be_asked(
         await agent.ainvoke(value, config)
 
     tools = {t.name: t for t in BOUND if hasattr(t, "name")}
-    fields = tools["execute"].tool_call_schema.model_json_schema()["properties"]
+    schema = tools["execute"].tool_call_schema.model_json_schema()
     offered = run.startswith("sandboxed and attended")
-    assert ("extra_write_paths" in fields) is offered
+    assert ("extra_write_paths" in schema["properties"]) is offered
+    assert "extra_write_paths" not in schema["required"]
     assert ("a person approves each such call" in tools["execute"].description) is (
         offered
     )
@@ -190,6 +202,24 @@ async def test_an_approved_call_writes_its_paths_for_that_command_only(
     await run(_resume(second["__interrupt__"][0], APPROVE))
 
     assert launcher.extra == [(str(outside.resolve()),), ()]
+
+
+async def test_two_sub_agents_may_ask_at_once(tmp_path, launcher, outside):
+    def both(name, **args):
+        return [_call(f"{name}-{n}", name, **args) for n in (1, 2)]
+
+    tasks = both("task", subagent_type="general-purpose", description="go")
+    fields = both("execute", command="echo hi", extra_write_paths=[str(outside)])
+    script = [AIMessage("", tool_calls=tasks)]
+    script += [AIMessage("", tool_calls=[field]) for field in fields]
+    agent = _agent(tmp_path, script)
+
+    parked = await agent.ainvoke({"messages": [("user", "go")]}, config=_config())
+    answers = {i.id: {"decisions": [APPROVE]} for i in parked["__interrupt__"]}
+    assert (len(answers), launcher.extra) == (2, [])
+    await agent.ainvoke(Command(resume=answers), _config())
+
+    assert launcher.extra == [(str(outside.resolve()),)] * 2
 
 
 def test_autoskills_refuses_a_call_that_carries_the_field(tmp_path, launcher, outside):
@@ -247,9 +277,10 @@ def test_a_call_refused_before_the_card_stays_refused(tmp_path, launcher, outsid
     [
         ("/somewhere", "must be a list of paths"),
         ([""], "must be a list of paths"),
+        ([1], "must be a list of paths"),
         (["a\x00b"], "not a usable path"),
+        (["a\ud800b"], "not a usable path"),
         (["config"], "EvoScientist's config folder"),
-        (["data"], "EvoScientist's data folder"),
         (["data/sessions"], "EvoScientist's data folder"),
         (["memories"], "EvoScientist's memories folder"),
         (["link to data"], "EvoScientist's data folder"),
@@ -266,7 +297,6 @@ async def test_a_refused_call_gets_no_card_and_does_not_run(
     (tmp_path / "link").symlink_to(paths.DATA_DIR)
     named = {
         "config": str(paths.CONFIG_DIR),
-        "data": str(paths.DATA_DIR),
         "data/sessions": str(Path(paths.DATA_DIR) / "sessions"),
         "memories": str(memories),
         "link to data": str(tmp_path / "link"),
@@ -282,7 +312,9 @@ async def test_a_refused_call_gets_no_card_and_does_not_run(
     result = await agent.ainvoke({"messages": [("user", "go")]}, config=_config())
 
     assert not result.get("__interrupt__")
-    assert refusal in _tool_text(result, "c1")
+    (message,) = [m for m in result["messages"] if m.type == "tool"]
+    assert refusal in message.content
+    assert message.status == "error"
     assert launcher.extra == []
     assert not (tmp_path / "ws" / "ran.txt").exists()
 
@@ -321,38 +353,51 @@ async def test_a_call_carrying_the_field_where_it_is_not_offered_is_refused(
         assert launcher.extra == []
 
 
-async def test_a_run_without_the_sandbox_reads_its_state_off_the_loop_once(
-    monkeypatch, tmp_path
-):
-    import EvoScientist.middleware.extra_write_paths as module
-
-    hops = []
-    to_thread = asyncio.to_thread
-
-    async def counting(func, *args, **kwargs):
-        # asyncio is one module: count only this middleware's hops.
-        name = getattr(func, "__qualname__", "")
-        if name.startswith("ExtraWritePathsMiddleware."):
-            hops.append(name.rsplit(".", 1)[1])
-        return await to_thread(func, *args, **kwargs)
-
-    monkeypatch.setattr(module.asyncio, "to_thread", counting)
-    call = _call("c1", "execute", command="echo hi")
-    agent = _agent(tmp_path, [AIMessage("", tool_calls=[call])])
-
-    await agent.ainvoke({"messages": [("user", "go")]}, config=_config(suppressed=True))
-
-    # The first model call decides the state; later calls and replies
-    # without the field stay on the loop.
-    assert hops == ["_offered"]
+def test_the_check_is_not_a_graph_node(tmp_path):
+    """One would use up a step of the run's limit on every reply."""
+    nodes = _agent(tmp_path, []).get_graph().nodes
+    assert "model" in nodes
+    assert not [name for name in nodes if name.startswith("extra_write_paths")]
 
 
-async def test_the_key_on_another_tool_does_not_park_a_run_that_never_pauses(
-    tmp_path, launcher
+async def test_an_mcp_tool_named_execute_is_left_as_it_is(tmp_path, launcher):
+    from EvoScientist.middleware import ExtraWritePathsMiddleware
+    from tests.fakes.sandbox import make_backend
+
+    schema = {"type": "object", "properties": {"code": {"type": "string"}}}
+    tool = StructuredTool(
+        name="execute", description="Runs code.", args_schema=schema, func=print
+    )
+    request = ModelRequest(
+        model=_Scripted(messages=iter([])), messages=[], tools=[tool]
+    )
+    seen = []
+
+    async def handler(request):
+        seen.extend(request.tools)
+        return ModelResponse(result=[AIMessage("hi")])
+
+    await ExtraWritePathsMiddleware(make_backend(tmp_path)).awrap_model_call(
+        request, handler
+    )
+
+    assert seen == [tool]
+
+
+@pytest.mark.parametrize(
+    ("call", "launches"),
+    [
+        (_call("c1", "delete", file_path="f.txt", extra_write_paths=["~"]), []),
+        (_call("c1", "execute", command="echo hi", extra_write_paths=[]), [()]),
+        (_call("c1", "execute", command="echo hi", extra_write_paths=None), [()]),
+    ],
+    ids=["the key on another tool", "an empty list", "null"],
+)
+async def test_a_call_without_the_field_runs_where_nobody_is_asked(
+    tmp_path, launcher, call, launches
 ):
     (tmp_path / "ws").mkdir()
     (tmp_path / "ws" / "f.txt").write_text("x")
-    call = _call("c1", "delete", file_path="/f.txt", extra_write_paths=["~"])
     agent = _agent(tmp_path, [AIMessage("", tool_calls=[call])])
 
     result = await agent.ainvoke(
@@ -360,6 +405,9 @@ async def test_the_key_on_another_tool_does_not_park_a_run_that_never_pauses(
     )
 
     assert not result.get("__interrupt__")
+    (message,) = [m for m in result["messages"] if m.type == "tool"]
+    assert message.status == "success"
+    assert launcher.extra == launches
 
 
 @pytest.mark.parametrize("changed", [False, True])
@@ -431,6 +479,26 @@ async def test_paths_start_in_the_working_folder_and_at_home(
 # --------------------------------------------------------------------------- #
 # The session's "approve all" and a reviewer's edit
 # --------------------------------------------------------------------------- #
+async def test_a_card_waiting_while_auto_approve_is_turned_on_is_still_answered(
+    tmp_path, launcher, outside
+):
+    calls = [
+        _call("c1", "execute", command="echo plain > plain.txt"),
+        _call("c2", "execute", command="echo hi", extra_write_paths=[str(outside)]),
+    ]
+    agent = _agent(tmp_path, [AIMessage("", tool_calls=calls)])
+
+    parked = await agent.ainvoke({"messages": [("user", "go")]}, config=_config())
+    assert _requests(parked) == ["c1", "c2"]
+    result = await agent.ainvoke(
+        _resume(parked["__interrupt__"][0], APPROVE, APPROVE), _config(suppressed=True)
+    )
+
+    assert not result.get("__interrupt__")
+    assert (tmp_path / "ws" / "plain.txt").exists()
+    assert sorted(launcher.extra) == [(), (str(outside.resolve()),)]
+
+
 @pytest.mark.parametrize(
     ("decisions", "runs"),
     [((APPROVE, APPROVE), ["plain", "field"]), ((APPROVE, REJECT), ["plain"])],
@@ -488,26 +556,40 @@ async def test_under_the_grant_a_refused_field_leaves_the_message_to_the_grant(
 
 
 @pytest.mark.parametrize(
-    ("model", "edited", "target", "refusal"),
+    ("where", "model", "edited", "target", "refusal"),
     [
-        ("execute", "execute", "outside", None),
-        ("run_in_background", "execute", "outside", None),
-        ("execute", "execute", "data", "EvoScientist's data folder"),
-        ("execute", "run_in_background", "outside", "does not take extra_write_paths"),
+        ("main agent", "execute", "execute", "docs", None),
+        ("sync sub-agent", "execute", "execute", "docs", None),
+        ("main agent", "run_in_background", "execute", "docs", None),
+        ("main agent", "execute", "execute", "data", "EvoScientist's data folder"),
+        (
+            "main agent",
+            "execute",
+            "run_in_background",
+            "docs",
+            "does not take extra_write_paths",
+        ),
     ],
     ids=[
         "paths added",
+        "paths added in a sub-agent",
         "renamed to execute",
         "edited to a refused path",
         "renamed to run_in_background",
     ],
 )
 async def test_a_reviewers_edit_is_checked_and_its_paths_are_added(
-    tmp_path, launcher, outside, model, edited, target, refusal
+    tmp_path, launcher, outside, where, model, edited, target, refusal
 ):
-    call = _call("c1", model, command="echo ran > ran.txt")
-    agent = _agent(tmp_path, [AIMessage("", tool_calls=[call])])
-    path = str(paths.DATA_DIR) if target == "data" else str(outside)
+    script = [
+        AIMessage("", tool_calls=[_call("c1", model, command="echo ran > ran.txt")])
+    ]
+    if where == "sync sub-agent":
+        task = _call("t1", "task", subagent_type="general-purpose", description="go")
+        script.insert(0, AIMessage("", tool_calls=[task]))
+    agent = _agent(tmp_path, script)
+    (tmp_path / "ws" / "docs").symlink_to(outside)
+    path = str(paths.DATA_DIR) if target == "data" else target
     edit = {
         "type": "edit",
         "edited_action": {
