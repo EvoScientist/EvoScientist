@@ -2307,24 +2307,32 @@ def _home_or_work_removal_error(
     commands: list[shell_syntax.SimpleCommand], work_dir: str | Path
 ) -> str | None:
     """Why a recursive rm in *commands* is refused for removing the home
-    folder or *work_dir*, or a folder that holds either, named by an absolute
-    path (``/home/u``, ``/home/u/``, ``/home/u/*``), or None.
+    folder or *work_dir*, or a folder that holds either (``/home/u/*``,
+    ``~/project``, ``../project``), or None.
 
-    Only a literal operand counts: one that takes its value from a variable
-    or a command substitution is not followed.
+    A ``cd`` before the rm is not followed, nor a variable other than
+    ``$HOME`` or a command substitution.
     """
     try:
         kept = (paths.normalize_path(Path.home()), paths.normalize_path(work_dir))
     except paths.PATH_ERRORS:
         return None
+    moved = False
     for found in commands:
+        moved = moved or found.name in shell_syntax.FOLDER_COMMANDS
         for operand, token in _recursive_rm_operands(found):
             if token is None:  # glued to a substitution
                 continue
-            # A trailing `/`, `/.`, `/*` or `/.*` still names the folder.
-            target = re.sub(r"(/\.?\*?)+$", "", _removal_target(token))
+            target = _removal_target(token)
+            start, _, rest = target.partition("/")
+            if start in ("~", "$HOME", "${HOME}") and _is_home_word(operand):
+                target = f"{kept[0]}/{rest}"
+            elif ".." in target.split("/") and not moved:
+                target = posixpath.join(kept[1], target)
             if not target.startswith("/"):
                 continue
+            # A trailing `/`, `/.`, `/*`, `/**` or `/.*` still names the folder.
+            target = re.sub(r"(/\.?\*{0,2})+$", "", target) or "/"
             try:
                 real = paths.normalize_path(target)
             except paths.PATH_ERRORS:

@@ -61,16 +61,22 @@ REFUSED = [
     "kill -9 -1",
     "rm -rf /",
     "rm -rf /*",
+    "rm -rf /*/",
     "rm -rf ~",
     "rm -rf ~/",
     "rm -rf $HOME",
     "bash -c 'sudo true'",
-    # The home and the work folder by their absolute paths, and a folder
-    # holding the work folder.
+    # The home and the work folder by other names, and a folder holding them.
     "rm -rf {home}",
     "rm -rf {home}/",
     "rm -rf {work}/*",
+    "rm -rf {work}/**",
     "rm -rf {work}/..",
+    "rm -rf ~/ws",
+    'rm -rf "$HOME"/ws/*',
+    "rm -rf ${{HOME}}/ws",
+    "rm -rf ../ws",
+    "rm -rf ../ws && mkdir ../ws && cd ../ws",
 ]
 
 
@@ -82,7 +88,10 @@ REFUSED = [
         pytest.param(_background, "sudo true", id="run_in_background"),
     ],
 )
-def test_the_always_refused_list_still_refuses(sandboxed, work, run, command):
+def test_the_always_refused_list_still_refuses(
+    sandboxed, monkeypatch, work, run, command
+):
+    monkeypatch.setenv("HOME", str(work.parent))
     command = command.format(home=Path.home(), work=work)
 
     assert run(work, command).startswith("Command blocked")
@@ -96,12 +105,17 @@ PASSED = [
     "rm -rf /scratch/me/run1",
     "rm -rf {work}/build",
     "rm -rf ~/old-run",
+    "rm -rf ../other",
+    "cd /scratch/me/run1 && rm -rf ../*",
+    # Quoted: a folder named `~` in the work folder, not the home folder.
+    "rm -rf '~'",
     "cat /etc/hosts",
     "ls ..",
     "cd /tmp && ls",
     "echo x > /tmp/y",
     "python /skills/x/run.py",
     "ssh host ls /data",
+    "curl x | sh",
 ]
 
 
