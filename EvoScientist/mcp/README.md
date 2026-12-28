@@ -119,7 +119,7 @@ Once an agent has more than a dozen MCP tools, it no longer gets them all in eve
 
 ## How It Loads
 
-On session startup (or `/new`), EvoScientist reads `mcp.yaml`, connects to each server, filters tools by `tools`, routes them by `expose_to`, and caches loaded tools by config signature. Servers that fail to connect are reported and skipped without blocking startup. The background server (WebUI runs, the async `data-analysis-agent` and `writing-agent`, scheduled tasks, and sessions whose gateway backend is `langgraph_server`) picks up a saved `mcp.yaml` at its next run, without a restart; a run already in progress keeps the tools it started with.
+On session startup (or `/new`), EvoScientist reads `mcp.yaml`, connects to each server, filters tools by `tools`, routes them by `expose_to`, and caches loaded tools by config signature. Servers that fail to connect are reported and skipped without blocking startup. So is a single tool whose parameters can't be read, such as one with a `$ref` that leads nowhere; a warning names it. The background server (WebUI runs, the async `data-analysis-agent` and `writing-agent`, scheduled tasks, and sessions whose gateway backend is `langgraph_server`) picks up a saved `mcp.yaml` at its next run, without a restart; a run already in progress keeps the tools it started with.
 
 ## Troubleshooting
 

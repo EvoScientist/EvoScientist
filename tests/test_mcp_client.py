@@ -2333,6 +2333,9 @@ _OLD_SERVER = textwrap.dedent(
                 send(mid, result={"nextCursor": "", "tools": [
                     {"name": "broken", "inputSchema": {
                         "type": "object", "$ref": "#/$defs/Gone"}},
+                    {"name": "half", "inputSchema": {
+                        "type": "object",
+                        "properties": {"repo": {"$ref": "#/$defs/Gone"}}}},
                     {"name": "link", "inputSchema": {
                         "type": "object", "$ref": "#/$defs/Link",
                         "$defs": {"Link": {
@@ -2371,8 +2374,6 @@ def old_server(tmp_path):
             "transport": "stdio",
             "command": sys.executable,
             "args": [str(script), str(tmp_path)],
-            # The other two cannot be read, which must not cost these.
-            "tools": ["pid", "refuse", "idle", "work"],
         }
     }
 
@@ -2394,6 +2395,14 @@ class TestLoadedTools:
     async def test_server_that_wants_initialize_first_loads(self, old_server):
         tools = (await mcp_client.aload_mcp_tools(old_server))["main"]
         assert [tool.name for tool in tools] == ["pid", "refuse", "idle", "work"]
+
+    async def test_a_warning_names_each_tool_left_out(self, old_server, caplog):
+        """No model could be sent them, and a search that finds one would fail."""
+        await mcp_client.aload_mcp_tools(old_server)
+        skipped = [m for m in caplog.messages if "skipping" in m]
+        for message, tool in zip(skipped, ("broken", "half", "link"), strict=True):
+            assert message.startswith(f"MCP server 'old': skipping tool '{tool}'")
+        assert "Reference '#/$defs/Gone' not found." in skipped[0]
 
     async def test_tool_search_can_read_the_tools(self, old_server):
         """It shows the user's name for a server, whose own may be a default, and

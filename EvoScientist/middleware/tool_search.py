@@ -10,7 +10,7 @@ while the search is on.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import Any
 from uuid import uuid4
 
@@ -27,6 +27,7 @@ from langchain_core.tools import BaseTool
 from .proactive_mode import _read_proactive_mode
 from .session_mcp import session_tools
 from .tool_history_repair import _is_blank_tool_call_id
+from .utils import _tool_name
 
 # Up to this many MCP tools are listed like the built-in ones.
 MCP_TOOL_THRESHOLD = 12
@@ -85,6 +86,31 @@ _SEARCH_DESCRIPTION = (
 )
 
 
+def _searched(mcp_tools: Iterable[BaseTool]) -> dict[str, BaseTool]:
+    """*mcp_tools* and the editor's by name, or nothing if they are few enough to list."""
+    if _read_proactive_mode():
+        # The turn is given no tools, but its reply could still call one.
+        return {}
+    # Of two tools with one name, the agent runs its own, not the editor's.
+    tools = {
+        tool.name: tool
+        for tool in (*session_tools(), *mcp_tools)
+        if tool.name not in BUILT_IN_TOOLS
+    }
+    # The search cannot share the names of its two tools with an MCP tool.
+    if len(tools) <= MCP_TOOL_THRESHOLD or {"tool_search", "call_tool"} & tools.keys():
+        return {}
+    return tools
+
+
+def listed_tools(tools: Sequence[Any]) -> list[Any]:
+    """*tools* without the MCP tools that the model has to search for."""
+    searched = _searched(
+        tool for tool in tools if "mcp" in (getattr(tool, "metadata", None) or {})
+    )
+    return [tool for tool in tools if _tool_name(tool) not in searched]
+
+
 class McpToolSearchMiddleware(ToolSearchMiddleware):
     """Hides *mcp_tools* and the editor's MCP tools behind a search."""
 
@@ -100,24 +126,10 @@ class McpToolSearchMiddleware(ToolSearchMiddleware):
         with suppress_langchain_beta_warning():
             retriever = BM25ToolRetriever(k=_FOUND_PER_SEARCH)
         super().__init__(
-            searchable_tools=self._searchable, loading="dispatch", retriever=retriever
+            searchable_tools=lambda state, runtime: [*_searched(mcp_tools).values()],
+            loading="dispatch",
+            retriever=retriever,
         )
-        self._mcp_tools = mcp_tools
-
-    def _searchable(self, state: Any, runtime: Any) -> list[BaseTool]:
-        if _read_proactive_mode():
-            # The turn is given no tools, but its reply could still call one.
-            return []
-        # Of two tools with one name, the agent runs its own, not the editor's.
-        tools = {
-            tool.name: tool
-            for tool in (*session_tools(), *self._mcp_tools)
-            if tool.name not in BUILT_IN_TOOLS
-        }
-        # The search cannot share the names of its two tools with an MCP tool.
-        if len(tools) <= MCP_TOOL_THRESHOLD or any(t.name in tools for t in self.tools):
-            return []
-        return list(tools.values())
 
     def prepare_request(
         self, request: ModelRequest, catalog: Mapping[str, BaseTool]
@@ -142,16 +154,27 @@ class McpToolSearchMiddleware(ToolSearchMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> Any:
-        async def with_ids(request: ModelRequest) -> ModelResponse:
+        async def repaired(request: ModelRequest) -> ModelResponse:
             response = await handler(request)
+            # While the search is off, ``call_tool`` can be an MCP server's tool.
+            searching = any(tool is self.tools[1] for tool in request.tools)
             for message in response.result:
                 for call in getattr(message, "tool_calls", ()):
+                    if call["name"] != "call_tool":
+                        continue
                     # Some models leave the id blank, and LangChain then refuses
                     # the call instead of running the tool.
-                    if call["name"] == "call_tool" and _is_blank_tool_call_id(
-                        call["id"]
-                    ):
+                    if _is_blank_tool_call_id(call["id"]):
                         call["id"] = f"call_{uuid4().hex}"
+                    # Others put the tool's arguments beside its name, where
+                    # LangChain does not read them.
+                    args = call["args"]
+                    if searching and not args.get("arguments"):
+                        args["arguments"] = {
+                            key: args.pop(key)
+                            for key in [*args]
+                            if key not in ("name", "arguments")
+                        }
             return response
 
-        return await super().awrap_model_call(request, with_ids)
+        return await super().awrap_model_call(request, repaired)

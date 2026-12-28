@@ -1313,7 +1313,7 @@ class _V3EventProcessor:
             )
 
         if isinstance(payload, AIMessage | AIMessageChunk):
-            return self._process_whole_message(payload, subagent, namespace)
+            return self._process_whole_message(payload, subagent, namespace, live=True)
         return []
 
     def _process_protocol_message_payload(
@@ -1442,6 +1442,8 @@ class _V3EventProcessor:
         msg: AIMessage | AIMessageChunk,
         subagent: _SubagentInfo | None,
         namespace: tuple[str, ...],
+        *,
+        live: bool = False,
     ) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
         additional = msg.additional_kwargs
@@ -1460,7 +1462,7 @@ class _V3EventProcessor:
         if not isinstance(msg, AIMessageChunk) or msg.chunk_position == "last":
             self._end_text_message(subagent)
 
-        events.extend(self._emit_tool_calls(msg, subagent, namespace))
+        events.extend(self._emit_tool_calls(msg, subagent, namespace, live=live))
 
         if subagent is None:
             events.extend(self._usage_event(msg))
@@ -1475,6 +1477,8 @@ class _V3EventProcessor:
         msg: AIMessage,
         subagent: _SubagentInfo | None,
         namespace: tuple[str, ...],
+        *,
+        live: bool = False,
     ) -> list[dict[str, Any]]:
         """The message's tool calls that were not emitted yet."""
         events: list[dict[str, Any]] = []
@@ -1486,6 +1490,9 @@ class _V3EventProcessor:
             if tool_call is None:
                 continue
             tool_name, args, tool_call_id = tool_call
+            if live and tool_name == "call_tool":
+                # As with a streamed call: its tool is shown when it starts.
+                continue
             events.extend(
                 self._emit_tool_call_once(
                     namespace=namespace,

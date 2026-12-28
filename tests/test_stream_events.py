@@ -13,7 +13,12 @@ from langgraph.types import Command, Interrupt
 
 from EvoScientist.backends import CustomSandboxBackend
 from EvoScientist.middleware.ask_user import AskUserMiddleware
-from EvoScientist.stream.events import stream_agent_events
+from EvoScientist.stream.emitter import StreamEventEmitter
+from EvoScientist.stream.events import (
+    _SubagentRegistry,
+    _V3EventProcessor,
+    stream_agent_events,
+)
 from EvoScientist.stream.summarization import (
     _extract_summary_message_text,
     _find_summarization_event_payload,
@@ -1120,13 +1125,19 @@ class TestV3ProtocolStreaming:
             ("call_tool", {"name": "find", "arguments": {"q": "x"}}, "error"),
         ],
     )
-    async def test_a_call_through_tool_search_shows_what_runs(self, ran, args, status):
+    @pytest.mark.parametrize("streamed", [True, False])
+    async def test_a_call_through_tool_search_shows_what_runs(
+        self, ran, args, status, streamed
+    ):
         """The model writes ``call_tool``; the agent then runs the tool it names."""
         written = {"name": "find", "arguments": {"q": "x"}}
+        call = {"name": "call_tool", "args": written, "id": "tc1"}
         output = ToolMessage("said", tool_call_id="tc1", name=ran, status=status)
         agent = FakeV3Agent(
             [
-                message_tool_call_block("call_tool", written),
+                message_tool_call_block("call_tool", written)
+                if streamed
+                else whole_message(AIMessage("", tool_calls=[call])),
                 tool_started(ran, args),
                 tool_finished(output),
             ]
@@ -1136,6 +1147,22 @@ class TestV3ProtocolStreaming:
         assert (call["name"], call["args"]) == (ran, args)
         shown = (result["name"], result["content"], result["success"])
         assert shown == (ran, "said", status == "success")
+
+    def test_a_refused_call_is_shown_when_a_turn_is_read_back(self):
+        """Saved messages report no start of a tool, which shows the call live."""
+        call = {"name": "call_tool", "args": {"name": "find"}, "id": "tc1"}
+        output = ToolMessage("no", tool_call_id="tc1", name="call_tool", status="error")
+        processor = _V3EventProcessor(StreamEventEmitter(), _SubagentRegistry(), None)
+
+        events = processor.complete_turn_from_messages(
+            [AIMessage("", tool_calls=[call]), output], []
+        )
+
+        shown = [(e["type"], e["name"], e["id"]) for e in events]
+        assert shown == [
+            ("tool_call", "call_tool", "tc1"),
+            ("tool_result", "call_tool", "tc1"),
+        ]
 
     async def test_subagent_projection_routes_namespaced_events(self):
         """DeepAgents subagent projection supplies identity for namespaced events."""

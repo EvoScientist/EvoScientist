@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from langchain_core.exceptions import ContextOverflowError
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool
@@ -141,6 +142,23 @@ async def test_few_mcp_tools_are_listed(main_agent):
     assert not offered.keys() & SEARCH
 
 
+async def test_only_listed_tools_take_up_context(main_agent):
+    """The others are still in the request that the summarization measures."""
+    tools = [
+        tool.model_copy(update={"description": "word " * 4_000}) for tool in _tools(13)
+    ]
+    window = {"max_input_tokens": 64_000}
+
+    run, model = main_agent(AIMessage("done"), mcp=tools)
+    model.profile = window
+    assert (await run())[-1].text == "done"
+
+    run, model = main_agent(AIMessage("done"), mcp=tools[1:])
+    model.profile = window
+    with pytest.raises(ContextOverflowError):
+        await run()
+
+
 async def test_an_editor_tool_does_not_hide_the_agents_own(main_agent):
     """Of two tools with one name the agent runs its own: the one to describe."""
     editor = [_mcp_tool("github_tool_0", "editor")]
@@ -207,12 +225,21 @@ async def test_an_mcp_tool_may_have_a_name_of_the_search(main_agent, name):
     assert _results(messages) == [(name, f"{name} ran with {{'text': 'hi'}}")]
 
 
-@pytest.mark.parametrize("blank", ["", " "])
-async def test_a_call_without_an_id_runs(main_agent, blank):
-    """Some models, Kimi and Zhipu among them, now and then leave the id blank."""
+@pytest.mark.parametrize(
+    "slip",
+    [
+        {"id": ""},
+        {"id": " "},
+        {"args": {"name": "github_tool_3", "text": "hi"}},
+        {"args": {"name": "github_tool_3", "arguments": None, "text": "hi"}},
+    ],
+)
+async def test_a_call_with_a_slip_runs(main_agent, slip):
+    """Some models, Kimi and Zhipu among them, now and then leave the id blank;
+    others put the tool's arguments beside its name."""
     dispatch = {"name": "github_tool_3", "arguments": {"text": "hi"}}
     reply = _call("call_tool", **dispatch)
-    reply.tool_calls[0]["id"] = blank
+    reply.tool_calls[0].update(slip)
     run, model = main_agent(reply, AIMessage("done"), mcp=_tools(13))
 
     messages = await run()

@@ -155,6 +155,7 @@ class _Server:
                         await mcp_client._langchain_tool(mcp_tool, client, self.name)
                         for mcp_tool in await client.list_tools()
                     ]
+                    tools = [tool for tool in tools if tool]
                     for tool in tools:
                         tool.coroutine = self._guarded(left, client, tool.coroutine)
                     self.tools = [tool for tool in tools if self._take_name(tool)]

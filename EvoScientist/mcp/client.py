@@ -238,9 +238,14 @@ def _without_empty(schema: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in schema.items() if v or k not in ("properties", "required")}
 
 
-async def _langchain_tool(mcp_tool: Any, client: Any, server: str) -> Any:
-    """The LangChain tool for *mcp_tool* of the server the user calls *server*."""
+async def _langchain_tool(mcp_tool: Any, client: Any, server: str) -> Any | None:
+    """The LangChain tool for *mcp_tool* of the server the user calls *server*.
+
+    ``None`` if LangChain cannot read its parameters: every model call with the
+    tool would fail, and so would every search that finds it.
+    """
     from langchain.mcp import as_langchain_tool
+    from langchain_core.utils.function_calling import convert_to_openai_tool
     from langchain_core.utils.json_schema import dereference_refs
 
     tool = await as_langchain_tool(mcp_tool, client)
@@ -256,12 +261,22 @@ async def _langchain_tool(mcp_tool: Any, client: Any, server: str) -> Any:
         with contextlib.suppress(Exception):
             schema = _without_empty(dereference_refs(schema))
     tool.args_schema = {"properties": {}, **schema}
+    try:
+        convert_to_openai_tool(tool)
+    except Exception as exc:
+        logger.warning(
+            "MCP server %r: skipping tool %r, its parameters cannot be read: %r",
+            server,
+            tool.name,
+            exc,
+        )
+        return None
     return _with_server_message(tool)
 
 
 async def _server_tool(
     mcp_tool: Any, client: Any, server: str, connection: dict[str, Any]
-) -> Any:
+) -> Any | None:
     """The LangChain tool for *mcp_tool*, with its own connection for each call.
 
     Overlapping calls on one FastMCP client share its session, and so a stdio
@@ -270,6 +285,8 @@ async def _server_tool(
     from langchain.mcp import as_langchain_tool
 
     tool = await _langchain_tool(mcp_tool, client, server)
+    if tool is None:
+        return None
 
     async def call(**arguments: Any) -> Any:
         own = await as_langchain_tool(mcp_tool, _fastmcp_client(connection))
@@ -316,8 +333,9 @@ async def _list_server_tools(name: str, connection: dict[str, Any]) -> list:
     try:
         async with client:
             return [
-                await _server_tool(tool, client, name, connection)
-                for tool in await client.list_tools()
+                tool
+                for mcp_tool in await client.list_tools()
+                if (tool := await _server_tool(mcp_tool, client, name, connection))
             ]
     except BaseException:
         await asyncio.shield(client.close())
