@@ -837,9 +837,9 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         result = text
         for key in self._mention_names:
             # "@_user_1" also starts "@_user_10", which is someone else
-            result = re.sub(rf"{re.escape(key)}(?!\d)", "", result)
-        # Clean up extra whitespace left behind
-        return re.sub(r"  +", " ", result).strip()
+            result = re.sub(rf"{re.escape(key)}(?!\d) ?", "", result)
+        # Keep the first line's indentation when the mention had its own line
+        return re.sub(r"\A(?:\s*\n|\s+)", "", result).rstrip()
 
     # ── Event decryption ─────────────────────────────────────────
 
@@ -992,6 +992,8 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             text = self._extract_post_text(content_data)
             for paragraph in content_data.get("content", []):
                 for element in paragraph:
+                    if element.get("tag") == "media":
+                        annotations.append("[media message]")
                     if element.get("tag") != "img":
                         continue
                     if not self.config.include_attachments:
@@ -1136,10 +1138,11 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             parts.append(title)
         for paragraph in content.get("content", []):
             line = "".join(
-                element.get("text", "")
+                # A mention's user_id is the same placeholder as in a text message
+                element.get("user_id" if element.get("tag") == "at" else "text", "")
                 for element in paragraph
-                if element.get("tag") in ("text", "a", "code_block")
-            ).strip()
-            if line:
+                if element.get("tag") in ("text", "a", "at", "code_block")
+            )
+            if line.strip():
                 parts.append(line)
         return "\n".join(parts)

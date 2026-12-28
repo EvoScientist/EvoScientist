@@ -63,15 +63,20 @@ class TestFeishuChannel:
         result = FeishuChannel._extract_post_text(content)
         assert result == "Test Title\nHello world\nprint(1)"
 
-    def test_extract_post_text_skips_at_mentions(self):
+    def test_extract_post_text_keeps_mentions(self):
         content = {
             "title": "",
             "content": [
-                [{"tag": "text", "text": "Hi "}, {"tag": "at", "user_id": "@_user_1"}],
+                [
+                    {"tag": "text", "text": "ask "},
+                    {"tag": "at", "user_id": "@_user_2", "user_name": "Alice"},
+                    {"tag": "text", "text": " about it"},
+                ],
+                [{"tag": "text", "text": " "}],
             ],
         }
         result = FeishuChannel._extract_post_text(content)
-        assert result == "Hi"
+        assert result == "ask @_user_2 about it"
         assert FeishuChannel._extract_post_text({}) == ""
 
     def test_strip_mention_multiple(self):
@@ -220,6 +225,50 @@ class TestFeishuWebhookEvent:
             received.append(channel._queue.get_nowait().content)
         assert received == delivered
 
+    @pytest.mark.parametrize("chat_type", ["group", "p2p"])
+    @pytest.mark.parametrize(
+        ("intro", "expected"),
+        [
+            (
+                [
+                    {"tag": "at", "user_id": "@_user_1"},
+                    {"tag": "text", "text": " ask "},
+                    {"tag": "at", "user_id": "@_user_2"},
+                ],
+                "ask @_user_2\n",
+            ),
+            ([{"tag": "at", "user_id": "@_user_1"}], ""),
+        ],
+        ids=["with-text", "mention-only"],
+    )
+    async def test_post_code_block_keeps_its_indentation(
+        self, chat_type, intro, expected
+    ):
+        channel = self._make_channel()
+        del channel._enqueue_raw  # run the real inbound pipeline
+        channel._http_client.post = AsyncMock()
+        code = "    if x:\n        return 1"
+        if chat_type == "p2p":
+            intro = intro[2:]  # nobody mentions the bot in a direct chat
+            expected = "@_user_2\n" if intro else ""
+        mentions = [
+            {"key": "@_user_1", "id": {"open_id": "ou_bot"}},
+            {"key": "@_user_2", "id": {"open_id": "ou_alice"}},
+        ]
+        event = self._group_event("", mentions)
+        event["message"] |= {
+            "chat_type": chat_type,
+            "message_type": "post",
+            "content": json.dumps(
+                {
+                    "title": "",
+                    "content": [intro, [{"tag": "code_block", "text": code}]],
+                }
+            ),
+        }
+        await channel._on_message(event)
+        assert channel._queue.get_nowait().content == expected + code
+
     async def test_group_placeholder_is_not_kept_for_the_next_message(self):
         channel = self._make_channel()
         bot = {"key": "@_user_1", "id": {"open_id": "ou_bot"}}
@@ -293,16 +342,28 @@ class TestFeishuWebhookEvent:
         channel._enqueue_raw.assert_not_called()
 
     @pytest.mark.parametrize(
-        ("include_attachments", "status", "annotation"),
+        ("include_attachments", "status", "token_error", "annotation"),
         [
-            (True, 200, "[attachment: {path}]"),
-            (True, 404, "[image message - download failed]"),
-            (True, None, "[image message - download failed]"),  # no access token
-            (False, 200, "[image message]"),
+            (True, 200, None, "[attachment: {path}]"),
+            (True, 404, None, "[image message - download failed]"),
+            (
+                True,
+                200,
+                ChannelError("no token"),
+                "[image message - download failed]",
+            ),
+            (False, 200, None, "[image message]"),
         ],
+        ids=["downloaded", "download-failed", "no-token", "attachments-off"],
     )
     async def test_post_message(
-        self, tmp_path, monkeypatch, include_attachments, status, annotation
+        self,
+        tmp_path,
+        monkeypatch,
+        include_attachments,
+        status,
+        token_error,
+        annotation,
     ):
         channel = self._make_channel()
         channel.config.include_attachments = include_attachments
@@ -311,8 +372,7 @@ class TestFeishuWebhookEvent:
         channel._http_client.get = AsyncMock(
             return_value=MagicMock(status_code=status, headers={}, content=b"png")
         )
-        if status is None:
-            channel._ensure_token = AsyncMock(side_effect=ChannelError("no token"))
+        channel._ensure_token = AsyncMock(side_effect=token_error)
         post_content = {
             "title": "Test",
             "content": [
@@ -338,9 +398,24 @@ class TestFeishuWebhookEvent:
         raw = channel._enqueue_raw.call_args[0][0]
         assert raw.text == "Test\nPost body"
         assert raw.content_annotations == [annotation.format(path=path)]
-        downloaded = include_attachments and status == 200
+        downloaded = annotation.startswith("[attachment")
         assert raw.media_files == ([str(path)] if downloaded else [])
         assert path.exists() == downloaded
+
+    async def test_post_with_only_a_video_is_annotated(self):
+        channel = self._make_channel()
+        event = self._group_event("", [])
+        event["message"] |= {
+            "chat_type": "p2p",
+            "message_type": "post",
+            "content": json.dumps(
+                {"title": "", "content": [[{"tag": "media", "file_key": "file_1"}]]}
+            ),
+        }
+        await channel._on_message(event)
+        raw = channel._enqueue_raw.call_args[0][0]
+        assert raw.content_annotations == ["[media message]"]
+        channel._http_client.get.assert_not_called()
 
     async def test_unsupported_msg_type_annotation(self):
         channel = self._make_channel()
