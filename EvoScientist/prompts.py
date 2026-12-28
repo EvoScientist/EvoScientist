@@ -249,8 +249,8 @@ WRITING_GUIDELINES = """# Writing Guidelines
 # that matters to the agent.
 
 # Mode-independent core of the shell guidelines. ``{log_path}`` is the manual-
-# background redirect target: virtual ``/output.log`` (sandbox) or real
-# ``./output.log`` (dangerous mode, where ``/`` is the host root).
+# background redirect target: virtual ``/output.log``, or ``./output.log`` where
+# ``/`` is the host root (dangerous mode and a sandboxed run).
 _SHELL_GUIDELINES_CORE = """**Short commands** (< 30 seconds): Run directly
 ```bash
 python script.py
@@ -542,7 +542,7 @@ def get_system_prompt(
     2. :data:`EXPERIMENT_WORKFLOW`
     3. :data:`REPORT_TEMPLATE`
     4. :data:`WRITING_GUIDELINES`
-    5. :data:`SHELL_GUIDELINES` (or :data:`SHELL_GUIDELINES_DANGEROUS`)
+    5. :data:`SHELL_GUIDELINES` (or those of the modes below)
     6. :data:`DELEGATION_STRATEGY`
     7. :data:`ASYNC_NOTIFICATIONS`
 
@@ -554,7 +554,7 @@ def get_system_prompt(
 
     Args:
         dangerous: When True, use the real-filesystem shell guidance
-            (no virtual workspace) instead of the sandboxed default.
+            (no virtual workspace) instead of the default.
         cwd: Real absolute working directory shown to the agent in
             dangerous mode. Falls back to ``.`` when not provided.
         bash_on_windows: The agent's commands run in Git Bash on Windows

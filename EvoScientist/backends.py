@@ -2347,21 +2347,11 @@ def _home_or_work_removal_error(
 
 
 def always_refused(command: str, *, launcher: str, work_dir: str | Path) -> str | None:
-    """Why a sandboxed run refuses *command* whatever the sandbox allows, or
-    None.
+    """Why a sandboxed run refuses *command* whatever the sandbox allows, or None.
 
-    Matched as written, with nothing rewritten first:
-
-    - the commands of :data:`BLOCKED_COMMANDS` that *launcher* does not
-      confine, wherever a command starts;
-    - a kill by lookup, of -1 or of 0;
-    - a recursive rm of the root, a drive or the home folder (``~``,
-      ``$HOME``), and one whose literal absolute operand is the home folder,
-      *work_dir* or a folder holding either, once resolved.
-
-    These are slips the sandbox does not stop (signals are not confined) or
-    cannot undo: the work folder, and with a workspace at home the home
-    folder, are writable in the sandbox.
+    Slips the sandbox does not stop (a kill, a blocked command *launcher* does
+    not confine) or cannot undo (removing the home or the work folder).
+    Matched as written, with nothing rewritten first.
     """
     commands = shell_syntax.simple_commands(command)
     if refusal := _whole_system_removal_error(commands):
@@ -3745,7 +3735,7 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
     Features:
     - Inherits all file operations (ls, read, write, edit, grep, glob)
     - Inherits shell command execution with output truncation and timeout
-    - Adds command validation to prevent directory traversal and dangerous operations
+    - Checks each command first (see :func:`prepare_sandbox_command`)
     - Adds path sanitization to auto-correct common LLM path mistakes
     - Compatible with LangGraph checkpointer (no locks on the instance)
     """
@@ -3791,9 +3781,9 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
                 research sub-agents (writing / data-analysis) that have no
                 interactive approval path. Bypassed when ``dangerous=True``.
                 Defaults to False.
-            skills_dir: The workspace skills tier. ``/skills/...`` paths in
-                commands resolve through it first, and it is allowlisted for
-                command validation.
+            skills_dir: The workspace skills tier. In commands that are
+                rewritten, ``/skills/...`` paths resolve through it first,
+                and it is allowlisted for command validation.
             media_dir: The workspace's media folder, when ``root_dir`` is a
                 ``--mode=run`` folder outside it. Channel attachments are
                 referenced by their real path there, and file tools and
@@ -3852,7 +3842,7 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
 
         Intercepts all file operations (read, write, edit, ls, grep, glob).
         ``/`` is the workspace root, so any other path is the workspace path
-        as written (``/tmp/x`` is the workspace's ``tmp/x``, as in commands).
+        as written (``/tmp/x`` is the workspace's ``tmp/x``).
         Paths that name the workspace itself are mapped into it:
           1. /Users/.../<cwd>/file.py      → /file.py (full cwd match — safest)
           2. /<ws_name>/file.py            → /file.py (unless <cwd>/<ws_name> is a folder)
@@ -4261,14 +4251,11 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
 
     def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
         """
-        Execute shell command in sandbox environment.
+        Execute a shell command in the work folder.
 
-        Commands are validated before execution to prevent:
-        - Directory traversal (../)
-        - Access to paths outside workspace
-        - Dangerous system commands
+        :func:`prepare_sandbox_command` checks it first.
 
-        The validated command is handed to the owned process runner so
+        The checked command is handed to the owned process runner so
         cancelling an agent turn can terminate the complete process tree.
         """
         # Preserve LocalShellBackend's public validation contract.  This
@@ -4594,10 +4581,10 @@ def sandbox_file_path(
     file in that route's tier, found as the agent's composite backend routes
     it, or None when that tier keeps no file on disk. Any other path is
     mapped the way :class:`CustomSandboxBackend` rooted at *work_dir* does,
-    so a host-looking path names the workspace file at that path as written,
-    not the host file. Outside dangerous mode the result
-    lies inside *work_dir* or *media_dir* once resolved; anything else, or a
-    path the sandbox refuses, gives None.
+    so a host-looking path names the workspace file at that path as written;
+    when there is none, the file at its real path. Outside dangerous mode the
+    result lies inside *work_dir* or *media_dir* once resolved; anything else,
+    or a path the sandbox refuses, gives None.
     """
     from deepagents.backends import CompositeBackend
     from deepagents.backends.utils import validate_path

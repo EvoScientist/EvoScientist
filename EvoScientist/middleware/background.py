@@ -2,8 +2,8 @@
 
 Mirrors deepagents' ``AsyncSubAgentMiddleware`` shape (a middleware that owns a set of
 tools). The tools are wrappers over :mod:`EvoScientist.background`, which holds the live,
-process-level registry. They reuse the sandbox's ``validate_command`` so a background
-launch cannot bypass the same safety checks as ``execute``.
+process-level registry. They check a command with ``prepare_sandbox_command``, so a
+background launch cannot bypass the same safety checks as ``execute``.
 
 Lifecycle mirror: each tool also writes a snapshot of the affected process(es) into the
 ``bg_processes`` thread-state channel (a merge-reducer dict keyed by ``process_id``,
@@ -132,9 +132,10 @@ def _make_run_in_background(
 ):
     """Build the ``run_in_background`` tool bound to a work directory and sandbox policy.
 
-    Processes start in ``work_dir``; ``/skills/...`` paths resolve through
-    ``skills_dir`` first, and ``media_dir`` (set for a ``--mode=run`` folder)
-    is reachable, as they are for ``execute``.
+    Processes start in ``work_dir``. In commands that are rewritten,
+    ``/skills/...`` paths resolve through ``skills_dir`` first, and
+    ``media_dir`` (set for a ``--mode=run`` folder) is reachable, as they are
+    for ``execute``.
 
     ``dangerous`` is captured from ``cfg.dangerous_mode`` at assembly (the agent is
     rebuilt when config changes, so the captured value never goes stale).
