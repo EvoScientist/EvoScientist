@@ -1643,8 +1643,9 @@ async def restore_workspace_threads(workspace_key: str) -> bool:
 async def _with_run_fields(conn: aiosqlite.Connection, row: Any) -> Any:
     """*row* of the restore query with the assistant and model of the thread's
     last run, when a state update (``graph_id`` but no ``assistant_id``) is
-    newer. A thread only the CLI wrote has neither ID on any row, so looking for
-    one would read the whole thread."""
+    newer. A CLI row is returned as it is, with no assistant even if the server
+    ran the thread before: looking back would read every checkpoint of a thread
+    only the CLI wrote."""
     thread_id, updated_at, assistant_id, graph_id, model, agent_name = row
     if graph_id is None or assistant_id is not None:
         return row
@@ -1675,9 +1676,10 @@ async def _restore_webui_threads_to_global_store(
     ``.langgraph_ops.pckl``) and is cleared on every start — if the pickle
     is absent or corrupt, the WebUI sidebar is empty even though all
     checkpoint data sits safely in SQLite. This rebuilds it: with *remove*,
-    entries whose threads have no checkpoint rows at all are dropped;
-    surviving entries are normalized in place, and missing threads are
-    appended as stub dicts that satisfy ``POST /threads/search``.
+    entries whose threads have no root row naming a graph or agent, or only a
+    memory worker's, are dropped; surviving entries are normalized in place,
+    and missing threads are appended as stub dicts that satisfy
+    ``POST /threads/search``.
 
     Restore scope — UUID-format graph threads bound to a project in *scope*
     (workspace keys; by default :func:`_known_workspace_keys`), in any run
@@ -1731,11 +1733,10 @@ async def _restore_webui_threads_to_global_store(
             # ghost-removal pass below must still run: every UUID entry the
             # .pckl registry loaded is then stale by definition.
             if await _table_exists(conn, "checkpoints"):
-                # UUID regex: 8-4-4-4-12 hex groups. The WebUI's thread list
-                # filters on graph_id (and workspace_dir for one project); an
-                # input.respond answer resumes on the thread's assistant_id.
-                # The fields come from the thread's newest root row that names its
-                # graph or agent; the folders are the thread's binding.
+                # The WebUI's thread list filters on graph_id (and workspace_dir for
+                # one project); an input.respond answer resumes on the thread's
+                # assistant_id. The fields come from the thread's newest root row that
+                # names its graph or agent; the folders are the thread's binding.
                 query = f"""
                     SELECT c.thread_id,
                            json_extract(c.metadata, '$.updated_at') AS updated_at,
