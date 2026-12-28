@@ -23,6 +23,7 @@ from ._linux import (
     failed_start,
     gpu_nodes,
     make_missing_folders,
+    missing_extra,
     read_report,
 )
 from .launcher import SandboxRefused, Wrapped
@@ -91,7 +92,7 @@ class Bubblewrap:
         )
 
     def refusal(self, scope: WriteScope) -> str | None:
-        return _replaceable_link(scope)
+        return missing_extra(scope) or _replaceable_link(scope)
 
     def wrap(self, argv: list[str], scope: WriteScope, cwd: Path) -> Wrapped:
         # A link made after the session's check.

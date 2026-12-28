@@ -359,6 +359,13 @@ def test_a_linked_evoscientist_folder_in_an_extra_path_is_refused(tmp_path, home
         bw.Bubblewrap().wrap(["true"], scope, ws)
 
 
+def test_an_extra_path_that_does_not_exist_is_refused(tmp_path, home):
+    folders = SessionFolders(tmp_path / "ws", None, None)
+    scope = scope_of(evo_folders(home), folders, extra=[str(tmp_path / "missing")])
+
+    assert "does not exist" in bw.Bubblewrap().refusal(scope)
+
+
 # --------------------------------------------------------------------------- #
 # Availability
 # --------------------------------------------------------------------------- #

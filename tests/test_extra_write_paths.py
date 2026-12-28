@@ -254,7 +254,6 @@ def test_a_call_refused_before_the_card_stays_refused(tmp_path, launcher, outsid
         (["memories"], "EvoScientist's memories folder"),
         (["link to data"], "EvoScientist's data folder"),
         (["/"], "the filesystem root"),
-        (["missing"], "does not exist"),
         (["launcher"], "the stand-in cannot"),
     ],
 )
@@ -271,15 +270,12 @@ async def test_a_refused_call_gets_no_card_and_does_not_run(
         "data/sessions": str(Path(paths.DATA_DIR) / "sessions"),
         "memories": str(memories),
         "link to data": str(tmp_path / "link"),
-        "missing": str(outside / "missing"),
         "launcher": str(outside),
     }
     if isinstance(value, list):
         value = [named.get(v, v) for v in value]
     if refusal == "the stand-in cannot":
         launcher.refused = refusal
-    if refusal == "does not exist" and not sys.platform.startswith("linux"):
-        pytest.skip("a missing path may be named outside Linux")
     call = _call("c1", "execute", command="echo ran > ran.txt", extra_write_paths=value)
     agent = _agent(tmp_path, [AIMessage("", tool_calls=[call])])
 

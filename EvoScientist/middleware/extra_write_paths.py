@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import functools
 import os
-import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, NotRequired
@@ -139,12 +138,6 @@ def extra_write_paths_problem(value: Any, backend: Any) -> str | tuple[str, ...]
             return (
                 f"The command did not run: {shown} is EvoScientist's {folder} "
                 "folder or lies inside it, which commands may never write."
-            )
-        if sys.platform.startswith("linux") and not os.path.exists(path):
-            return (
-                f"The command did not run: {shown} in extra_write_paths does "
-                "not exist, and a path is never widened to its parent. For a "
-                "program that creates or replaces a file there, name its folder."
             )
         resolved.append(str(path))
     refused = shell.command_sandbox.refusal(resolved)

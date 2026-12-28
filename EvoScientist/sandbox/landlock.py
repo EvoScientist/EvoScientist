@@ -30,6 +30,7 @@ from ._linux import (
     failed_start,
     gpu_nodes,
     make_missing_folders,
+    missing_extra,
     read_report,
 )
 from .launcher import SandboxRefused, Wrapped
@@ -380,9 +381,10 @@ def _extra_refusal(scope: WriteScope) -> str | None:
     """Why Landlock cannot grant ``extra_write_paths`` safely: a missing
     path, or one that overlaps EvoScientist's config, data or memories
     folder outside its reopened entries."""
+    missing = missing_extra(scope)
+    if missing is not None:
+        return missing
     for entry in scope.extra:
-        if not os.path.exists(entry.path):
-            return f"{entry.path} in extra_write_paths does not exist; create it first."
         if any(_within(entry.path, r.path) for r in scope.reopened):
             continue
         for p in scope.protected:
