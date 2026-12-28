@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
 
+from EvoScientist.channels.base import Channel, ChannelError
+from EvoScientist.channels.bus.message_bus import MessageBus
+from EvoScientist.channels.channel_manager import ChannelManager
+from EvoScientist.channels.config import BaseChannelConfig
 from EvoScientist.cli import channel as channel_cli
 
 
@@ -116,3 +121,28 @@ def test_get_channel_startup_results_without_manager():
     channel_cli._manager = None
 
     assert channel_cli.get_channel_startup_results() == []
+
+
+def test_channel_thread_ends_what_a_channel_left_running(monkeypatch, tmp_path):
+    left_running = []
+
+    class Refused(Channel):
+        name = "refused"
+
+        async def start(self):
+            left_running.append(asyncio.create_task(asyncio.Event().wait()))
+            raise ChannelError("refused")
+
+        async def _send_chunk(self, *_):
+            pass
+
+    manager = ChannelManager(MessageBus(), media_dir=tmp_path, health_port=0)
+    manager.register(Refused(BaseChannelConfig()))
+    monkeypatch.setattr(ChannelManager, "from_config", lambda *_, **__: manager)
+
+    channel_cli._start_channels_bus_mode(
+        SimpleNamespace(), None, "thread-1", media_dir=tmp_path
+    )
+    channel_cli._bus_thread.join(timeout=5)
+
+    assert [task.cancelled() for task in left_running] == [True]

@@ -1083,6 +1083,11 @@ def _start_channels_bus_mode(
                 "Bus thread terminated with error: %s", e, exc_info=True
             )
         finally:
+            # As asyncio.run does: end what the channels left running.
+            leftover = asyncio.all_tasks(loop)
+            for task in leftover:
+                task.cancel()
+            loop.run_until_complete(asyncio.gather(*leftover, return_exceptions=True))
             _channel_logger.debug("Bus thread event loop closed")
             loop.close()
 

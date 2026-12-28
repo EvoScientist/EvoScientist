@@ -11,8 +11,7 @@ from ..config import BaseChannelConfig
 
 logger = logging.getLogger(__name__)
 
-# Seconds to wait for each of Slack's answers about the typing hint, while the
-# chat's next turn or a stop waits too.
+# Seconds the end of a typing hint may hold up the chat's next turn or a stop.
 _HINT_TIMEOUT = 3
 
 
@@ -44,6 +43,7 @@ class SlackChannel(Channel):
         self._socket_client = None
         self._web_client = None
         self._typing_posts: dict[str, asyncio.Task] = {}
+        self._hint_cleanups: set[asyncio.Task] = set()
 
     async def start(self) -> None:
         if not self.config.bot_token:
@@ -154,13 +154,18 @@ class SlackChannel(Channel):
         """Delete the "…", also when its post is still on the way."""
         post = self._typing_posts.pop(chat_id, None)
         if post:
-            try:
-                async with asyncio.timeout(_HINT_TIMEOUT):
-                    ts = (await post)["ts"]
-                async with asyncio.timeout(_HINT_TIMEOUT):
-                    await self._web_client.chat_delete(channel=chat_id, ts=ts)
-            except Exception as e:
-                logger.debug(f"Slack typing hint failed: {type(e).__name__}: {e}")
+            cleanup = asyncio.create_task(self._delete_hint(chat_id, post))
+            self._hint_cleanups.add(cleanup)
+            cleanup.add_done_callback(self._hint_cleanups.discard)
+            # Unlike asyncio.timeout, this leaves the cleanup running.
+            await asyncio.wait({cleanup}, timeout=_HINT_TIMEOUT)
+
+    async def _delete_hint(self, chat_id: str, post: asyncio.Task) -> None:
+        try:
+            ts = (await post)["ts"]
+            await self._web_client.chat_delete(channel=chat_id, ts=ts)
+        except Exception as e:
+            logger.debug(f"Slack typing hint failed: {type(e).__name__}: {e}")
 
     # ── Send (template method overrides) ──────────────────────────
 

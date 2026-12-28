@@ -1,6 +1,7 @@
 """Tests for Slack channel implementation."""
 
 import asyncio
+import gc
 import importlib.util
 from functools import partial
 from pathlib import Path
@@ -316,6 +317,10 @@ async def no_answer(**_):
 async def test_failed_typing_hint_does_not_hold_the_turn(
     slack, monkeypatch, method, answer
 ):
+    unhandled = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda _, context: unhandled.append(context)
+    )
     call = getattr(slack.web_client, method)
     call.side_effect = answer
     with monkeypatch.context() as patch:
@@ -329,29 +334,35 @@ async def test_failed_typing_hint_does_not_hold_the_turn(
     await slack.channel.start_typing("C1")
     await slack.channel.stop_typing("C1")
     slack.web_client.chat_delete.assert_awaited_with(channel="C1", ts="2.0")
+    # asyncio reports a failure that nobody handled once its task is collected.
+    gc.collect()
+    assert not unhandled
 
 
-async def test_slow_slack_still_deletes_the_typing_hint(slack, monkeypatch):
-    clock = [100.0]
-    answered = []
+@pytest.mark.parametrize("late", ["chat_postMessage", "chat_delete"])
+async def test_typing_hint_goes_however_late_slack_answers(slack, monkeypatch, late):
+    monkeypatch.setattr("EvoScientist.channels.slack.channel._HINT_TIMEOUT", 0)
+    answer, answered = asyncio.Event(), []
 
-    async def two_seconds(**call):
-        clock[0] += 2
-        # A limit that has run out cancels the call here.
-        for _ in range(3):
-            await asyncio.sleep(0)
-        answered.append(call)
-        return {"ts": "1.0"}
+    def reply(method):
+        async def call(**_):
+            if method == late:
+                await answer.wait()
+            answered.append(method)
+            return {"ts": "1.0"}
 
-    slack.web_client.chat_postMessage.side_effect = two_seconds
-    slack.web_client.chat_delete.side_effect = two_seconds
-    with monkeypatch.context() as patch:
-        patch.setattr("EvoScientist.channels.slack.channel._HINT_TIMEOUT", 3)
-        patch.setattr(asyncio.get_running_loop(), "time", lambda: clock[0])
-        await slack.channel.start_typing("C1")
-        await slack.channel.stop_typing("C1")
+        return call
 
-    assert answered[-1] == {"channel": "C1", "ts": "1.0"}
+    for method in ("chat_postMessage", "chat_delete"):
+        getattr(slack.web_client, method).side_effect = reply(method)
+    await slack.channel.start_typing("C1")
+    await slack.channel.stop_typing("C1")
+    assert late not in answered
+
+    answer.set()
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert answered == ["chat_postMessage", "chat_delete"]
 
 
 @pytest.mark.skipif(
