@@ -29,6 +29,8 @@ from acp.schema import (
 from acp.schema import SessionUpdateSessionMessage as SessionMessage
 from acp.schema import SessionUpdateSubagentUpdate as SubagentUpdate
 
+from ..stream.utils import BACKGROUND_AGENT_TOOLS, format_tool_compact
+
 SessionUpdate = (
     AgentMessageChunk
     | AgentThoughtChunk
@@ -80,11 +82,8 @@ def tool_title(name: str, args: Mapping[str, Any]) -> str:
     if name == "task" and args.get("subagent_type"):
         return f"task: {args['subagent_type']}"
     if args and (
-        tool_kind(name) in ("search", "fetch")
-        or name in ("start_async_task", "update_async_task")
+        tool_kind(name) in ("search", "fetch") or name in BACKGROUND_AGENT_TOOLS
     ):
-        from ..stream.utils import format_tool_compact
-
         return format_tool_compact(name, dict(args))
     for key in _PATH_ARGS:
         if args.get(key):

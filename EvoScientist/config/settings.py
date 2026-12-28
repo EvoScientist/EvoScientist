@@ -26,13 +26,14 @@ from . import store
 logger = logging.getLogger(__name__)
 
 # Tools that run shell commands and need manual HITL approval (subject to
-# shell_allow_list). Single source of truth for every interrupt consumer
-# (stream/display.py, channels/interaction.py) — keep aligned with
-# `HITL_INTERRUPT_ON` in EvoScientist.py.
+# shell_allow_list). With HITL_ALWAYS_PROMPT_TOOLS, the single source of truth
+# for the graph and for every interrupt consumer.
 HITL_SHELL_TOOLS = ("execute", "run_in_background")
 
 # The other armed tools must always prompt: no allow-list carve-outs (their args
-# carry paths or instructions, not commands). Keep aligned with HITL_INTERRUPT_ON.
+# carry paths or instructions, not commands). A background agent runs commands
+# with nobody to ask, so the instructions it gets are what the user approves: at
+# the start and at every follow-up.
 HITL_ALWAYS_PROMPT_TOOLS = (
     "delete",
     "schedule_task",

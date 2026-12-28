@@ -15,14 +15,11 @@ from textual.message import Message  # type: ignore[import-untyped]
 from textual.widget import Widget  # type: ignore[import-untyped]
 from textual.widgets import Static  # type: ignore[import-untyped]
 
-from ...stream.utils import BACKGROUND_AGENT_TOOLS, approval_target
+from ...stream.utils import approval_target
 
 if TYPE_CHECKING:
     from textual import events
     from textual.app import ComposeResult
-
-# Max length for truncated shell command display
-_COMMAND_TRUNCATE_LENGTH: int = 120
 
 
 class ApprovalWidget(Widget):
@@ -113,22 +110,14 @@ class ApprovalWidget(Widget):
             title = f">>> {count} Tool Calls Require Approval <<<"
         yield Static(title, classes="approval-title")
 
-        # Show each action request as a compact line
-        for req in self._action_requests:
+        for i, req in enumerate(self._action_requests, 1):
             name = req.get("name", "")
-            args = req.get("args", {})
-            command = approval_target(name, args) if isinstance(args, dict) else ""
-            if command:
-                cmd_str = str(command)
-                if (
-                    name not in BACKGROUND_AGENT_TOOLS
-                    and len(cmd_str) > _COMMAND_TRUNCATE_LENGTH
-                ):
-                    cmd_str = cmd_str[:_COMMAND_TRUNCATE_LENGTH] + "..."
-                label = Text(cmd_str, style="bold #f59e0b")
-            else:
-                label = Text(name, style="bold")
-            yield Static(label, classes="approval-command")
+            target = approval_target(name, req.get("args"))
+            if count > 1:
+                target = f"{i}. {name}: {target}"
+            yield Static(
+                Text(target or name, style="bold #f59e0b"), classes="approval-command"
+            )
 
         # Options as Static text (not buttons)
         with Container(classes="approval-options"):
@@ -138,7 +127,7 @@ class ApprovalWidget(Widget):
                 yield widget
 
         yield Static(
-            "↑/↓ navigate · Enter select · y/n/a quick keys · Esc reject",
+            "↑/↓ navigate · Enter select · y/n/a · Esc reject · PgUp/PgDn scroll",
             classes="approval-help",
         )
 
@@ -212,4 +201,5 @@ class ApprovalWidget(Widget):
 
     def on_blur(self, event: events.Blur) -> None:
         """Re-focus to keep focus trapped until decision is made."""
-        self.call_after_refresh(self.focus)
+        # Not scrolled: a long card's options would leave the screen.
+        self.call_after_refresh(self.focus, scroll_visible=False)

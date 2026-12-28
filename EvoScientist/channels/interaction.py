@@ -266,8 +266,7 @@ def format_approval_prompt(
     lines = ["⚠️ Approval Required\n"]
     for i, req in enumerate(action_requests, 1):
         name = req.get("name", "")
-        args = req.get("args", {})
-        target = approval_target(name, args) if isinstance(args, dict) else ""
+        target = approval_target(name, req.get("args"))
         if target:
             lines.append(f"  {i}. {name}: {target}")
         else:

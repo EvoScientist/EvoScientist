@@ -699,10 +699,13 @@ def get_channel_origin(thread_id: str | None) -> _ChannelOrigin | None:
 
 def channel_origin_message(thread_id: str | None) -> ChannelMessage | None:
     """A message standing for the chat remembered for ``thread_id``, to ask it
-    for an approval in a turn no chat message started. ``None`` without one."""
+    for approvals and answers in a turn no chat message started. ``None``
+    without one, or once its channel was stopped."""
     origin = get_channel_origin(thread_id)
     bus = getattr(_manager, "bus", None)
     if origin is None or bus is None:
+        return None
+    if _manager.get_channel(origin.channel_type) is None:
         return None
     return ChannelMessage(
         msg_id=str(uuid.uuid4()),
@@ -713,6 +716,30 @@ def channel_origin_message(thread_id: str | None) -> ChannelMessage | None:
         bus_ref=bus,
         chat_id=origin.chat_id,
     )
+
+
+def origin_prompt_options(thread_id: str | None) -> dict[str, Any]:
+    """``run_streaming`` options that send a turn's approvals and questions to
+    the chat remembered for ``thread_id``. Empty without one: the terminal asks."""
+    chat = channel_origin_message(thread_id)
+    if chat is None:
+        return {}
+
+    def hitl_outcome(action_requests: list, human_budget_exhausted: bool):
+        console.print("[dim italic]Waiting for channel user approval...[/]")
+        return channel_hitl_prompt(
+            action_requests, chat, human_budget_exhausted=human_budget_exhausted
+        )
+
+    def ask_user(ask_user_data: dict) -> dict:
+        console.print("[dim italic]Waiting for channel user input...[/]")
+        return channel_ask_user_prompt(ask_user_data, chat)
+
+    return {
+        "approve_all_at_start": channel_session_granted(chat),
+        "hitl_outcome_fn": hitl_outcome,
+        "ask_user_prompt_fn": ask_user,
+    }
 
 
 def forget_channel_origin(thread_id: str | None) -> None:
@@ -1093,6 +1120,11 @@ def _start_channels_bus_mode(
                     await consumer
                 except asyncio.CancelledError:
                     pass
+                # A turn's thread may still wait for a chat's answer here.
+                while waiting := asyncio.all_tasks() - {asyncio.current_task()}:
+                    for task in waiting:
+                        task.cancel()
+                    await asyncio.wait(waiting, timeout=1)
 
         try:
             loop.run_until_complete(_run())

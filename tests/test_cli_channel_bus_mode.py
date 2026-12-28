@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 
 import pytest
 
+from EvoScientist.channels.bus.message_bus import MessageBus
+from EvoScientist.channels.channel_manager import ChannelManager
 from EvoScientist.cli import channel as channel_cli
+from tests.fakes.common import StubChannel, no_config_rule
 
 
 @pytest.fixture(autouse=True)
@@ -116,3 +120,44 @@ def test_get_channel_startup_results_without_manager():
     channel_cli._manager = None
 
     assert channel_cli.get_channel_startup_results() == []
+
+
+def test_stopping_the_channels_ends_an_approval_that_waits(monkeypatch, tmp_path):
+    """The turn that asked held serve's exit until the prompt timed out."""
+    asked = threading.Event()
+
+    class Chat(StubChannel):
+        async def _send_chunk(self, *args):
+            asked.set()
+
+    manager = ChannelManager(MessageBus(), media_dir=tmp_path, health_port=0)
+    manager.register(Chat())
+    monkeypatch.setattr(ChannelManager, "from_config", lambda *_, **__: manager)
+    no_config_rule(monkeypatch)
+    msg = channel_cli.ChannelMessage(
+        msg_id="m1",
+        content="",
+        sender="u1",
+        channel_type="stub",
+        chat_id="c1",
+        bus_ref=manager.bus,
+    )
+    outcomes = []
+    turn = threading.Thread(
+        target=lambda: outcomes.append(
+            channel_cli.channel_hitl_prompt([{"name": "execute"}], msg)
+        ),
+        daemon=True,
+    )
+
+    channel_cli._start_channels_bus_mode(
+        SimpleNamespace(), None, "tid", media_dir=tmp_path
+    )
+    try:
+        turn.start()
+        assert asked.wait(timeout=5)
+    finally:
+        channel_cli._channels_stop()
+    turn.join(timeout=5)
+
+    assert [outcome.decisions for outcome in outcomes] == [None]

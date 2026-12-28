@@ -1833,8 +1833,15 @@ async def test_after_a_spent_budget_a_config_rule_approval_is_not_held(
     assert _closed(agent) == [ROUND_LIMIT]
 
 
-async def test_a_long_approval_opens_with_its_options_on_screen(monkeypatch, tmp_path):
-    """In a short chat the approval itself is what makes the chat scroll."""
+@pytest.mark.parametrize("before", ["", "A line.\n\n" * 40], ids=["short", "full"])
+async def test_a_long_approval_keeps_its_options_on_screen(
+    monkeypatch, tmp_path, before
+):
+    """The approval, or text of the same turn, is what makes the chat scroll.
+    A smaller terminal must not hide the options either."""
+    from textual.events import Resize
+    from textual.geometry import Size
+
     no_config_rule(monkeypatch)
     brief = "\n".join(f"Step {n}" for n in range(45))
     args = {"subagent_type": "writing-agent", "description": brief}
@@ -1845,6 +1852,16 @@ async def test_a_long_approval_opens_with_its_options_on_screen(monkeypatch, tmp
         "action_requests": [{"name": call["name"], "args": args}],
     }
 
+    chats = []
+
+    async def stream(_request):
+        if before:
+            yield {"type": "text", "content": before}
+            while not chats[0].max_scroll_y:
+                await asyncio.sleep(0.01)
+        for event in ({"type": "tool_call", **call}, pause, DONE):
+            yield event
+
     def options_shown(app):
         chat = app.query_one("#chat").region
         options = list(app.query(".approval-option"))
@@ -1853,12 +1870,23 @@ async def test_a_long_approval_opens_with_its_options_on_screen(monkeypatch, tmp
             for option in options
         )
 
+    def shown_at_both_sizes(app):
+        if not options_shown(app):
+            return False
+        if app.size.height == 30:
+            return app.query_one("#chat").region.height < 30
+        app._driver._size = smaller = Size(120, 30)
+        app.post_message(Resize(smaller, smaller))
+        return False
+
     await ctrl_c_turn(
         monkeypatch,
         tmp_path,
-        [[{"type": "tool_call", **call}, pause, DONE]],
+        None,
         None,
         hold=None,
-        when=options_shown,
+        when=shown_at_both_sizes,
+        prepare=lambda app: chats.append(app.query_one("#chat")),
+        stream=stream,
         size=(120, 45),
     )

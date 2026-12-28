@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -143,6 +144,22 @@ def test_origin_remembers_sender_distinct_from_chat_id():
     assert origin.sender == "alice"  # human handle preserved for display
     assert channel_cli.get_channel_origin("never-registered") is None
     assert channel_cli.get_channel_origin(None) is None
+
+
+def test_a_stopped_channels_chat_is_not_asked(monkeypatch):
+    """Its approval would run out unseen; the terminal asks instead."""
+    channels = {"imessage": object()}
+    manager = SimpleNamespace(bus=object(), get_channel=channels.get)
+    monkeypatch.setattr(channel_cli, "_manager", manager)
+    channel_cli.restore_channel_origin(
+        "tid-stop", channel_type="imessage", chat_id="1", sender="u", metadata=None
+    )
+    try:
+        assert channel_cli.origin_prompt_options("tid-stop")
+        channels.clear()
+        assert channel_cli.origin_prompt_options("tid-stop") == {}
+    finally:
+        channel_cli.forget_channel_origin("tid-stop")
 
 
 def test_publish_returns_false_when_bus_down(monkeypatch):

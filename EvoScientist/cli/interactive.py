@@ -1367,6 +1367,7 @@ def cmd_interactive(
                         configurable_extra=_run_configurable_extra(
                             "followup", target_thread_id or state["thread_id"]
                         ),
+                        **_ch_mod.origin_prompt_options(_notif_tid),
                         on_stream_event=_handle_stream_status_event,
                         status_footer_builder=_stream_status_footer,
                         gateway=runtime_gateways.graph_gateway,
@@ -1838,6 +1839,8 @@ def cmd_interactive(
                     except Exception as e:
                         _print_turn_error(e)
             finally:
+                # First: a turn that waits for a chat's answer cannot be cancelled.
+                await asyncio.to_thread(_ch_mod._channels_stop, runtime=channel_runtime)
                 queue_task.cancel()
                 try:
                     await queue_task

@@ -40,7 +40,6 @@ from .state import (
     _parse_todo_items,
 )
 from .utils import (
-    BACKGROUND_AGENT_TOOLS,
     EXECUTE_STATUS,
     TYPING_PAUSE,
     DisplayLimits,
@@ -1767,12 +1766,8 @@ def _prompt_hitl_approval(
     panel_text = Text()
     for i, req in enumerate(action_requests):
         name = req.get("name", "")
-        args = req.get("args", {})
-        args = args if isinstance(args, dict) else {}
-        if name in BACKGROUND_AGENT_TOOLS:
-            desc = f"{name}: {approval_target(name, args)}"
-        else:
-            desc = format_tool_compact(name, args)
+        target = approval_target(name, req.get("args"))
+        desc = f"{name}: {target}" if target else name
         if panel_text.plain:
             panel_text.append("\n")
         panel_text.append(f"  {i + 1}. {desc}", style="yellow")

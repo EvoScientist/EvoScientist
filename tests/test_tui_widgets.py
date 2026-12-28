@@ -291,18 +291,32 @@ class TestToolCallWidget(unittest.TestCase):
 
 @pytest.mark.skipif(not _has_textual, reason="textual not installed")
 @pytest.mark.parametrize(
-    ("name", "args", "shown"),
+    ("requests", "shown"),
     [
-        ("execute", {"command": "ls [a-z]*"}, "ls [a-z]*"),
-        ("delete", {"file_path": "/results/run-3"}, "/results/run-3"),
+        ([("execute", {"command": "ls [a-z]*"})], ["ls [a-z]*"]),
+        ([("execute", {"command": "make x " * 40})], ["make x " * 40]),
         (
-            "start_async_task",
-            {"subagent_type": "a", "description": "# Task\nCite [/p]\n" + "x " * 99},
-            "a: # Task Cite [/p] " + "x " * 99,
+            [
+                (
+                    "start_async_task",
+                    {
+                        "subagent_type": "a",
+                        "description": "# Task\nCite [/p]\n" + "x " * 99,
+                    },
+                )
+            ],
+            ["a: # Task Cite [/p] " + "x " * 99],
+        ),
+        (
+            [
+                ("execute", {"command": "ls"}),
+                ("delete", {"file_path": "/results/run-3"}),
+            ],
+            ["1. execute: ls", "2. delete: /results/run-3"],
         ),
     ],
 )
-async def test_approval_widget_shows_what_is_approved(name, args, shown):
+async def test_approval_widget_shows_what_is_approved(requests, shown):
     from textual.app import App
     from textual.widgets import Static
 
@@ -310,14 +324,43 @@ async def test_approval_widget_shows_what_is_approved(name, args, shown):
 
     class Host(App):
         def compose(self):
-            yield ApprovalWidget([{"name": name, "args": args}])
+            yield ApprovalWidget([{"name": n, "args": a} for n, a in requests])
 
     app = Host()
     async with app.run_test():
-        line = app.query_one(".approval-command", Static)
-        # What is on screen: a clipped or cut-off line would miss some of it.
-        rows = [line.render_line(y).text for y in range(line.region.height)]
-        assert " ".join(rows).split() == shown.split()
+        for line, text in zip(
+            app.query(".approval-command").results(Static), shown, strict=True
+        ):
+            # What is on screen: a clipped or cut-off line would miss some of it.
+            rows = [line.render_line(y).text for y in range(line.region.height)]
+            assert " ".join(rows).split() == text.split()
+
+
+@pytest.mark.skipif(not _has_textual, reason="textual not installed")
+async def test_approval_keeps_its_options_on_screen_when_the_terminal_loses_focus():
+    from textual import events
+    from textual.app import App
+    from textual.containers import VerticalScroll
+
+    from EvoScientist.cli.widgets.approval_widget import ApprovalWidget
+
+    class Host(App):
+        def compose(self):
+            with VerticalScroll():
+                yield ApprovalWidget(
+                    [{"name": "execute", "args": {"command": "make\n" * 60}}]
+                )
+
+    app = Host()
+    async with app.run_test() as pilot:
+        chat = app.query_one(VerticalScroll)
+        chat.scroll_end(animate=False)
+        await pilot.pause()
+        app.post_message(events.AppBlur())
+        await pilot.pause()
+        await pilot.wait_for_scheduled_animations()
+        assert app.query_one(ApprovalWidget).has_focus
+        assert chat.is_vertical_scroll_end
 
 
 @unittest.skipUnless(_has_textual, "textual not installed")

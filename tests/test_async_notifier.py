@@ -521,67 +521,242 @@ def test_serve_keeps_notifications_while_the_thread_is_busy(monkeypatch, refused
     drain_notifications()
 
 
-def test_serve_asks_the_threads_chat_to_approve_a_chained_agent(monkeypatch):
-    """Nobody may be at serve's terminal when a finished task starts the next."""
-    from types import SimpleNamespace
+_CHAINED_AGENT = {
+    "type": "interrupt",
+    "interrupt_id": "i1",
+    "action_requests": [
+        {
+            "name": "start_async_task",
+            "args": {"subagent_type": "writing-agent", "description": "Write it"},
+        }
+    ],
+}
+_QUESTION = {
+    "type": "ask_user",
+    "interrupt_id": "i1",
+    "tool_call_id": "c1",
+    "questions": [{"question": "Which format?", "type": "text"}],
+}
 
-    from langgraph.types import Command
 
+@pytest.fixture
+def slack_chat(monkeypatch):
+    """Thread ``tid`` belongs to a Slack chat. Yields what the chat is sent;
+    ``reply`` answers its first prompt."""
     from EvoScientist.cli import channel as channel_mod
     from EvoScientist.stream import display
-    from tests.fakes.common import BusLoopThread, no_config_rule
-    from tests.fakes.tui import scripted_stream
+    from tests.fakes.common import BusLoopThread, StubChannel, no_config_rule
 
-    asked = []
+    chat = SimpleNamespace(sent=[], reply="1", registry=channel_mod._reply_registry)
 
     class Bus:
         async def publish_outbound(self, message):
-            asked.append((message.channel, message.chat_id, message.content))
+            chat.sent.append(message)
 
-            async def approve():
-                while "telegram:c1" not in channel_mod._reply_registry:
+            async def reply():
+                while "slack:c1" not in channel_mod._reply_registry:
                     await asyncio.sleep(0.01)
-                channel_mod._reply_registry.try_resolve("telegram:c1", "1")
+                channel_mod._reply_registry.try_resolve("slack:c1", chat.reply)
 
-            if len(asked) == 1:
-                self.reply = asyncio.create_task(approve())
+            if chat.reply and len(chat.sent) == 1:
+                self.reply = asyncio.create_task(reply())
 
-    start = {
-        "type": "interrupt",
-        "interrupt_id": "i1",
-        "action_requests": [
-            {
-                "name": "start_async_task",
-                "args": {"subagent_type": "writing-agent", "description": "Write it"},
-            }
-        ],
-    }
-    gateway = FakeGraphGateway(
-        stream=scripted_stream([[start], [{"type": "done", "content": "started"}]]),
-        state_values={"bg_processes": {"p1": {"status": "running"}}},
+    manager = SimpleNamespace(
+        bus=Bus(),
+        get_channel=lambda name: StubChannel(),
+        record_message=lambda *a: None,
+        is_running=True,
+        running_channels=lambda: ["slack"],
     )
     no_config_rule(monkeypatch)
     monkeypatch.setattr(display, "_session_auto_approve", False)
     monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
-    manager = SimpleNamespace(
-        bus=Bus(), get_channel=lambda name: None, record_message=lambda *a: None
-    )
     monkeypatch.setattr(channel_mod, "_manager", manager)
     channel_mod.restore_channel_origin(
-        "tid", channel_type="telegram", chat_id="c1", sender="u1", metadata=None
+        "tid",
+        channel_type="slack",
+        chat_id="c1",
+        sender="u1",
+        metadata={"thread_ts": "1.1"},
     )
-    _queue_exits("tid", with_agent=False)
     try:
         with BusLoopThread() as loop:
             monkeypatch.setattr(channel_mod, "_bus_loop", loop)
-            _serve_drain(gateway)
+            yield chat
     finally:
         channel_mod.forget_channel_origin("tid")
 
-    channel, chat, prompt = asked[0]
-    assert (channel, chat) == ("telegram", "c1")
-    assert "writing-agent: Write it" in prompt
-    assert isinstance(gateway.requests[1].message, Command)
+
+def _follow_up_turn(surface, monkeypatch, workspace, gateway, during=None) -> None:
+    """The turn that a finished background task starts on thread ``tid``."""
+    _queue_exits("tid", with_agent=False)
+    if surface == "serve":
+        _serve_drain(gateway)
+        return
+    if surface == "cli":
+
+        async def prompt(*args, **kwargs):
+            for _ in range(250):
+                if len(gateway.requests) == 2:
+                    break
+                await asyncio.sleep(0.02)
+            raise EOFError
+
+        _rich_session(monkeypatch, workspace, gateway, prompt)
+        return
+
+    from tests.fakes.tui import capture_app, prepare_app
+
+    async def tui():
+        app = await capture_app(monkeypatch, workspace)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            prepare_app(app, workspace, gateway)
+            app._conversation_tid = "tid"
+            await app._consume_notifications_tui()
+            turn = app._run_task
+            if during is not None:
+                await during(app)
+            await asyncio.wait_for(turn, timeout=10)
+
+    asyncio.run(tui())
+
+
+@pytest.mark.parametrize("surface", ["serve", "cli", "tui"])
+@pytest.mark.parametrize(
+    ("pause", "said", "answer"),
+    [
+        (
+            _CHAINED_AGENT,
+            "writing-agent: Write it",
+            {"decisions": [{"type": "approve"}]},
+        ),
+        (_QUESTION, "Which format?", {"answers": ["1"], "status": "answered"}),
+    ],
+    ids=["approval", "question"],
+)
+def test_a_follow_up_turn_asks_the_threads_chat(
+    monkeypatch, workspace, slack_chat, surface, pause, said, answer
+):
+    """Nobody may be at the terminal when a finished task starts the next."""
+    from tests.fakes.tui import scripted_stream
+
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[pause], [{"type": "done", "content": "started"}]]),
+        state_values={"bg_processes": {"p1": {"status": "running"}}},
+        generated_thread_ids=["tid"],
+    )
+
+    _follow_up_turn(surface, monkeypatch, workspace, gateway)
+
+    prompt = slack_chat.sent[0]
+    assert (prompt.channel, prompt.chat_id) == ("slack", "c1")
+    assert prompt.metadata["thread_ts"] == "1.1"
+    assert said in prompt.content
+    assert gateway.requests[1].message.resume == {"i1": answer}
+
+
+@pytest.mark.parametrize("surface", ["serve", "cli", "tui"])
+def test_a_follow_up_turn_keeps_the_chats_approve_all(
+    monkeypatch, workspace, slack_chat, surface
+):
+    """The grant reaches the run, so its sub-agents do not ask either."""
+    from EvoScientist.backends import HITL_APPROVE_ALL_KEY
+    from EvoScientist.channels.interaction import ApprovalPolicy
+    from EvoScientist.cli import channel as channel_mod
+    from tests.fakes.tui import scripted_stream
+
+    policy = ApprovalPolicy()
+    policy.grant_session("slack:c1")
+    monkeypatch.setattr(channel_mod, "_approval_policy", policy)
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[_CHAINED_AGENT], [{"type": "done", "content": "ok"}]]),
+        state_values={"bg_processes": {"p1": {"status": "running"}}},
+        generated_thread_ids=["tid"],
+    )
+
+    _follow_up_turn(surface, monkeypatch, workspace, gateway)
+
+    assert gateway.requests[0].configurable_extra[HITL_APPROVE_ALL_KEY] is True
+    assert not any("Approval Required" in m.content for m in slack_chat.sent)
+
+
+def test_leaving_the_classic_cli_ends_the_chats_prompt(
+    monkeypatch, workspace, tmp_path
+):
+    """The turn that asked held the exit forever."""
+    import threading
+
+    from EvoScientist.channels.bus.message_bus import MessageBus
+    from EvoScientist.channels.channel_manager import ChannelManager
+    from EvoScientist.cli import channel as channel_mod
+    from tests.fakes.common import StubChannel, no_config_rule
+    from tests.fakes.tui import scripted_stream
+
+    asked = threading.Event()
+
+    class Chat(StubChannel):
+        async def _send_chunk(self, *args):
+            asked.set()
+
+    async def ctrl_d(*args, **kwargs):
+        assert await asyncio.to_thread(asked.wait, 5)
+        raise EOFError
+
+    manager = ChannelManager(MessageBus(), media_dir=tmp_path, health_port=0)
+    manager.register(Chat())
+    monkeypatch.setattr(ChannelManager, "from_config", lambda *_, **__: manager)
+    for name in ("_manager", "_bus_loop", "_bus_thread"):
+        monkeypatch.setattr(channel_mod, name, None)
+    no_config_rule(monkeypatch)
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[_CHAINED_AGENT]]),
+        state_values={"bg_processes": {"p1": {"status": "running"}}},
+        generated_thread_ids=["tid"],
+    )
+    channel_mod.restore_channel_origin(
+        "tid", channel_type="stub", chat_id="c1", sender="u1", metadata=None
+    )
+    _queue_exits("tid", with_agent=False)
+    channel_mod._start_channels_bus_mode(
+        SimpleNamespace(), None, "tid", media_dir=tmp_path
+    )
+    try:
+        _rich_session(monkeypatch, workspace, gateway, ctrl_d)
+    finally:
+        channel_mod._channels_stop()
+        channel_mod.forget_channel_origin("tid")
+
+    assert asked.is_set()
+    assert len(gateway.requests) == 1
+
+
+@pytest.mark.parametrize("ctrl_c", [True, False], ids=["ctrl-c", "quit"])
+def test_ending_a_tui_follow_up_turn_ends_the_chats_prompt(
+    monkeypatch, workspace, slack_chat, ctrl_c
+):
+    """Its thread would hold the app's exit until the prompt times out."""
+    from tests.fakes.tui import scripted_stream
+
+    slack_chat.reply = None
+
+    async def end(app):
+        while "slack:c1" not in slack_chat.registry:
+            await asyncio.sleep(0.01)
+        if ctrl_c:
+            app.action_request_quit()
+        else:
+            app._run_task.cancel()
+
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[_CHAINED_AGENT]]),
+        state_values={"bg_processes": {"p1": {"status": "running"}}},
+    )
+
+    _follow_up_turn("tui", monkeypatch, workspace, gateway, during=end)
+
+    assert "slack:c1" not in slack_chat.registry
+    assert len(gateway.requests) == 1
 
 
 async def test_serve_idle_reader_retries_a_failed_notification_stream_only_once(
@@ -779,8 +954,9 @@ async def test_tui_notification_turn_carries_the_mark(monkeypatch, workspace, st
     assert gateway.updated_states == []
 
 
-def test_rich_notification_turn_carries_the_mark(monkeypatch, workspace):
-    import asyncio
+def _rich_session(monkeypatch, workspace, gateway, prompt) -> None:
+    """Run the classic CLI on ``gateway`` until ``prompt`` raises ``EOFError``;
+    its real queue poll delivers what is queued meanwhile."""
     from contextlib import asynccontextmanager, nullcontext
 
     from EvoScientist.cli import interactive
@@ -788,22 +964,9 @@ def test_rich_notification_turn_carries_the_mark(monkeypatch, workspace):
     from EvoScientist.gateway import RuntimeGateways
     from EvoScientist.paths import SessionDirs
 
-    gateway = FakeGraphGateway(
-        state_values=_notification_state("running"),
-        generated_thread_ids=["tid"],
-    )
-
     @asynccontextmanager
     async def checkpointer():
         yield None
-
-    async def prompt(*args, **kwargs):
-        # The real queue poll delivers the notice while the prompt waits.
-        for _ in range(250):
-            if gateway.requests:
-                break
-            await asyncio.sleep(0.02)
-        raise EOFError
 
     monkeypatch.setattr(
         interactive, "PromptSession", lambda **kw: SimpleNamespace(prompt_async=prompt)
@@ -826,10 +989,27 @@ def test_rich_notification_turn_carries_the_mark(monkeypatch, workspace):
         lambda: SimpleNamespace(model_name="test"),
     )
     monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
-    _queue_exits("tid", with_agent=True)
     interactive.cmd_interactive(
         dirs=SessionDirs(workspace), config=EvoScientistConfig()
     )
+
+
+def test_rich_notification_turn_carries_the_mark(monkeypatch, workspace):
+    gateway = FakeGraphGateway(
+        state_values=_notification_state("running"),
+        generated_thread_ids=["tid"],
+    )
+
+    async def prompt(*args, **kwargs):
+        # The real queue poll delivers the notice while the prompt waits.
+        for _ in range(250):
+            if gateway.requests:
+                break
+            await asyncio.sleep(0.02)
+        raise EOFError
+
+    _queue_exits("tid", with_agent=True)
+    _rich_session(monkeypatch, workspace, gateway, prompt)
     assert gateway.requests[0].bg_processes == {"p1": {"status": "success"}}
     _assert_only_revision_delivered(gateway.requests[0])
 
@@ -2189,13 +2369,7 @@ async def test_bg_reader_reserves_process_id_across_concurrent_polls():
 def test_rich_keeps_notifications_while_the_thread_is_busy(
     monkeypatch, workspace, refused
 ):
-    import asyncio
-    from contextlib import asynccontextmanager, nullcontext
-
-    from EvoScientist.cli import interactive
-    from EvoScientist.config import EvoScientistConfig
-    from EvoScientist.gateway import RuntimeGateways, ThreadBusyError
-    from EvoScientist.paths import SessionDirs
+    from EvoScientist.gateway import ThreadBusyError
 
     refusals: list[object] = []
 
@@ -2216,10 +2390,6 @@ def test_rich_keeps_notifications_while_the_thread_is_busy(
     gateway.idle = refused
     sent_while_busy: list[int] = []
 
-    @asynccontextmanager
-    async def checkpointer():
-        yield None
-
     async def prompt(*args, **kwargs):
         # The real queue poll reaches the notice while the prompt waits.
         for _ in range(250):
@@ -2234,31 +2404,8 @@ def test_rich_keeps_notifications_while_the_thread_is_busy(
             await asyncio.sleep(0.02)
         raise EOFError
 
-    monkeypatch.setattr(
-        interactive, "PromptSession", lambda **kw: SimpleNamespace(prompt_async=prompt)
-    )
-    monkeypatch.setattr(interactive, "patch_stdout", lambda **_kw: nullcontext())
-    monkeypatch.setattr(interactive, "get_checkpointer", checkpointer)
-    monkeypatch.setattr(interactive, "_load_agent", lambda **kw: object())
-    monkeypatch.setattr(
-        interactive,
-        "create_runtime_gateways_for_config",
-        lambda *a, **kw: RuntimeGateways(
-            graph_gateway=gateway, thread_store=gateway.thread_store
-        ),
-    )
-    monkeypatch.setattr(
-        "EvoScientist.update_check.is_update_available", lambda: (False, None)
-    )
-    monkeypatch.setattr(
-        "EvoScientist.cli.status_bar._get_default_chat_model",
-        lambda: SimpleNamespace(model_name="test"),
-    )
-    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
     _queue_exits("tid", with_agent=False)
-    interactive.cmd_interactive(
-        dirs=SessionDirs(workspace), config=EvoScientistConfig()
-    )
+    _rich_session(monkeypatch, workspace, gateway, prompt)
     if not refused:
         assert sent_while_busy == [0]
     # Kept, then delivered once the thread is idle (a refused turn: sent again).

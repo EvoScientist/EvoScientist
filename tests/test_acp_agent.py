@@ -3002,3 +3002,29 @@ async def test_the_config_is_not_read_while_a_server_starts(
     await asyncio.wait_for(opening, 5)
 
     assert reads_during_start == [False]
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "shown"),
+    [
+        ("execute", {"command": "make\nmake test"}, []),
+        (
+            "start_async_task",
+            {"subagent_type": "a", "description": "Plot it\nthen upload it"},
+            ["a: Plot it\nthen upload it"],
+        ),
+    ],
+)
+async def test_permission_shows_the_instructions_its_title_cuts(
+    monkeypatch, tmp_path, config, tool, args, shown
+):
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[_approval(tool, args), DONE], [DONE]])
+    )
+    editor = FakeEditor("allow")
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    content = editor.asked[0].tool_call.content or []
+    assert [block.content.text for block in content] == shown
