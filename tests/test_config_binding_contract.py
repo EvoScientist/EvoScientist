@@ -9,7 +9,10 @@ Every config field must fall into exactly one of two binding regimes:
    iterates all fields, so the default failure mode is a spurious restart
    hint, never silent staleness. The fields in ``_FINGERPRINT_FILE_FIELDS``
    are covered through ``config.yaml``: the server reads them from the file,
-   so a change there counts and a command-line override does not.
+   so a change there counts and a command-line override does not. The
+   ``RELOADED_FIELDS`` are the other way round: a running server takes a
+   change in the file without a restart, so only a value set another way
+   (an environment variable) counts.
 2. **excluded with a named channel** — the field never reaches graph
    construction in the server process because it configures a client-side
    process or is delivered per call/per run by another channel. Every
@@ -28,6 +31,7 @@ from dataclasses import fields as dataclass_fields
 from EvoScientist.config.settings import (
     CLIENT_ONLY_FIELDS,
     CLIENT_ONLY_PREFIXES,
+    RELOADED_FIELDS,
     EvoScientistConfig,
     save_config,
 )
@@ -206,6 +210,20 @@ class TestFingerprintCoverage:
                 assert _server_config_fingerprint(EvoScientistConfig()) != baseline, (
                     field_name
                 )
+            finally:
+                save_config(EvoScientistConfig())
+
+    def test_reloaded_fields_change_fingerprint_unless_saved(self):
+        """A running server takes these from config.yaml without a restart:
+        a value saved there is no drift, the same value set another way is."""
+        baseline = _server_config_fingerprint(EvoScientistConfig())
+        for field_name in sorted(RELOADED_FIELDS):
+            changed = EvoScientistConfig()
+            setattr(changed, field_name, _mutate(getattr(changed, field_name)))
+            assert _server_config_fingerprint(changed) != baseline, field_name
+            save_config(changed)
+            try:
+                assert _server_config_fingerprint(changed) == baseline, field_name
             finally:
                 save_config(EvoScientistConfig())
 

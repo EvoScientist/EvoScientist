@@ -15,7 +15,9 @@ the routes run them in a thread.
 - :func:`capture_restart_baseline` records the file when the server starts,
   before it builds any graph; :func:`pending_restart` names the fields that
   changed since then, except
-  :data:`~EvoScientist.config.settings.LIVE_FIELDS`, which apply at once.
+  :data:`~EvoScientist.config.settings.LIVE_FIELDS`, which apply without
+  one (the reloaded ones to graphs built after the change, see
+  ``GraphCache``).
   Graphs are also built later (another project, a new run folder, one the
   cache dropped), and those can already use part of a saved change; a
   restart applies it to every graph.
@@ -186,6 +188,43 @@ def pending_restart(mapping: dict[str, Any], shadowed: set[str]) -> list[str]:
         and name not in shadowed
         and name not in LIVE_FIELDS
     )
+
+
+def held_until_restart(
+    current: EvoScientistConfig, fresh: EvoScientistConfig, mapping: dict[str, Any]
+) -> dict[str, Any]:
+    """The model settings of *current* the server keeps in place of *fresh*'s.
+
+    A move to another provider whose API key, base URL or auth mode was saved
+    since the server started (:func:`pending_restart`) waits for the restart:
+    the server still has that provider's old ones in its environment. The main
+    and the auxiliary model are held each with its provider.
+    """
+    shadowed = {n for n, s in config_sources(mapping).items() if s["shadowed"]}
+    pending = set(pending_restart(mapping, shadowed))
+    held: dict[str, Any] = {}
+    for model, provider in (
+        ("model", "provider"),
+        ("auxiliary_model", "auxiliary_provider"),
+    ):
+        old = getattr(current, provider) or current.provider
+        new = getattr(fresh, provider) or fresh.provider
+        if new != old and pending & _provider_setup_fields(new):
+            held[model] = getattr(current, model)
+            held[provider] = getattr(current, provider)
+    return {
+        name: value for name, value in held.items() if getattr(fresh, name) != value
+    }
+
+
+def _provider_setup_fields(provider: str) -> set[str]:
+    """The settings the server copies into its environment for *provider* at
+    start: its key, its base URL and its auth mode."""
+    prefix = provider.replace("-", "_")
+    names = {f"{prefix}_api_key", f"{prefix}_base_url", f"{prefix}_auth_mode"}
+    if (spec := PROVIDERS.get(provider)) is not None:
+        names |= {spec.key_field, spec.base_url_field} - {None}
+    return names
 
 
 # =============================================================================

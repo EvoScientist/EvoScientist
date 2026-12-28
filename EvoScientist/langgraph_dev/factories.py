@@ -136,6 +136,10 @@ def _build(graph_id: str, dirs: SessionDirs) -> Any:
     return graph
 
 
+# The stamp of a ``config.yaml`` not read yet: no file has it.
+_UNREAD = (-1, -1)
+
+
 class GraphCache:
     """Built graphs by (graph, project, run folder).
 
@@ -154,7 +158,11 @@ class GraphCache:
     value of a ``${VAR}`` in the file, once a retry or a build reads it. A
     build that reloads changed servers is not cached itself: the cache sees that
     the tools were replaced while it ran, but not that this graph has the new
-    ones.
+    ones. A ``config.yaml`` edit that changes one of the
+    :data:`~EvoScientist.config.settings.RELOADED_FIELDS` (the models, the
+    fallback chain, the recursion limit) is taken into the active config
+    and drops every cached graph too; a file that does not parse changes
+    nothing.
     """
 
     RUN_FOLDER_GRAPHS = 32
@@ -171,6 +179,9 @@ class GraphCache:
         # Bumped on every invalidation, so a build that overlapped an
         # ``mcp.yaml`` edit can tell its result is stale.
         self._generation = 0
+        # ``(mtime_ns, size)`` of ``config.yaml`` at the last look, None
+        # when there was none; ``_UNREAD`` makes the next look read it.
+        self._config_stamp: tuple[int, int] | None = _UNREAD
 
     def _mcp_yaml_changed(self) -> bool:
         """Whether ``mcp.yaml`` changed since the cached graphs were built.
@@ -226,6 +237,74 @@ class GraphCache:
             return False
         return previous is None or digest != previous[2]
 
+    def _config_yaml_changed(self) -> bool:
+        """Whether ``config.yaml``'s modification time or size changed
+        since the last look; always on the first. Called under
+        ``self._lock``.
+        """
+        from ..config.settings import get_config_path
+
+        try:
+            stat = get_config_path().stat()
+        except OSError:
+            stamp = None
+        else:
+            stamp = (stat.st_mtime_ns, stat.st_size)
+        previous, self._config_stamp = self._config_stamp, stamp
+        return stamp != previous
+
+    def _reload_config_if_changed(self) -> None:
+        """Take a changed ``config.yaml`` into the active config, and drop
+        the cached graphs when one of its reloaded settings changed.
+
+        A file that does not parse is skipped: reading it would give the
+        defaults. A model whose provider's key, base URL or auth mode changed
+        since the start stays as it is (``settings_api.held_until_restart``).
+        The swap holds the build lock, so no build reads the config halfway
+        through it.
+        """
+        from dataclasses import replace
+
+        from ..config import store
+        from ..config.settings import get_effective_config
+        from ..EvoScientist import _ensure_config, reload_active_config
+        from .settings_api import held_until_restart
+
+        with self._lock:
+            if not self._config_yaml_changed():
+                return
+        try:
+            before = store.read_config_bytes()
+            mapping = store.parse_config_mapping(before)
+        except (store.ConfigParseError, OSError):
+            logger.warning("config.yaml does not parse; the server keeps its settings.")
+            return
+        with self._build_lock:
+            fresh = get_effective_config()
+            if store.read_config_bytes() != before:
+                # Written again while it was read: the next access reads it
+                # again, whatever its stamp.
+                with self._lock:
+                    self._config_stamp = _UNREAD
+                return
+            if held := held_until_restart(_ensure_config(), fresh, mapping):
+                logger.info(
+                    "config.yaml moves to a provider whose key, base URL or auth"
+                    " mode changed; %s stay until the server restarts.",
+                    ", ".join(sorted(held)),
+                )
+                fresh = replace(fresh, **held)
+            changed = reload_active_config(fresh)
+            if not changed:
+                return
+            with self._lock:
+                self._generation += 1
+                self._graphs.clear()
+        logger.info(
+            "config.yaml changed %s; graphs are built again with it.",
+            ", ".join(changed),
+        )
+
     def _cached(self, key: tuple[str, str, str | None]) -> Any:
         with self._lock:
             graph = self._graphs.get(key)
@@ -255,6 +334,7 @@ class GraphCache:
             dirs = SessionDirs(dirs.workspace)
         run_dir = dirs.run_dir.as_posix() if dirs.run_dir is not None else None
         key = (graph_id, dirs.workspace.key, run_dir)
+        self._reload_config_if_changed()
         self._drop_graphs_if_mcp_yaml_changed()
         if (graph := self._cached(key)) is not None:
             return graph

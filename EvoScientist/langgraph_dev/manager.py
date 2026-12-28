@@ -48,6 +48,7 @@ from EvoScientist.config.settings import (
     _ENV_MAPPINGS,
     ENV_ORIGINS_VAR,
     LIVE_FIELDS,
+    RELOADED_FIELDS,
     _same_value,
     config_value_origin,
     env_origin,
@@ -699,7 +700,9 @@ _SUBAGENTS_DIR = _PACKAGE_DIR / "subagents"
 _FINGERPRINT_FILE_FIELDS = frozenset({"auto_approve", "auto_mode", "enable_ask_user"})
 # The port is compared on its own; the live-applied settings take effect
 # without a restart.
-_UNFINGERPRINTED_FIELDS = frozenset({"langgraph_dev_port"}) | LIVE_FIELDS
+_UNFINGERPRINTED_FIELDS = frozenset({"langgraph_dev_port"}) | (
+    LIVE_FIELDS - RELOADED_FIELDS
+)
 
 
 def _server_config_fingerprint(config: EvoScientistConfig) -> str:
@@ -726,7 +729,9 @@ def _server_config_fingerprint(config: EvoScientistConfig) -> str:
     :data:`_FINGERPRINT_FILE_FIELDS`, and the fields a command-line flag of
     this session set that a lasting server does not get, come from
     ``config.yaml``, not from ``config``, so every caller hashes what the
-    server reads.
+    server reads. The :data:`~EvoScientist.config.settings.RELOADED_FIELDS`
+    count only where ``config`` differs from ``config.yaml``: a running
+    server takes the file's values without a restart.
     """
     from EvoScientist.config.settings import load_config
 
@@ -735,6 +740,13 @@ def _server_config_fingerprint(config: EvoScientistConfig) -> str:
     for field in dataclass_fields(EvoScientistConfig):
         name = field.name
         if is_client_only(name) or name in _UNFINGERPRINTED_FIELDS:
+            continue
+        if name in RELOADED_FIELDS:
+            # The server takes a change in the file without a restart; a value
+            # set another way (an environment variable) is still drift.
+            value = getattr(config, name, None)
+            saved = _same_value(name, value, getattr(file_config, name, None))
+            parts.append((name, None if saved else str(value)))
             continue
         from_file = name in _FINGERPRINT_FILE_FIELDS or _withheld_flag(
             _ENV_MAPPINGS.get(name, "")

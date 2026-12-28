@@ -439,6 +439,23 @@ class TestPatch:
         assert response.json()["restart_required"] is False
         assert field not in server.get("/api/settings").json()["restart_fields"]
 
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("model", "gpt-5.5"),
+            ("model_fallbacks", "deepseek-chat:deepseek"),
+            ("recursion_limit", 900),
+        ],
+    )
+    def test_reloaded_fields_apply_without_restart(self, server, secret, field, value):
+        with _no_checks():
+            response = server.patch(
+                "/api/settings", json={field: value}, headers=secret
+            )
+        assert response.status_code == 200
+        assert response.json()["restart_required"] is False
+        assert field not in server.get("/api/settings").json()["restart_fields"]
+
     def test_scheduler_timezone_still_needs_a_restart(self, server, secret):
         """Scheduled tasks read it from the server's cached configuration."""
         with _no_checks():
