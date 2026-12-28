@@ -906,6 +906,13 @@ def test_expert_container_factory_installs_per_run_summarization(
     _assert_per_run_summarization(kwargs["middleware"], mock_backend.return_value)
     assert kwargs["backend"] is mock_backend.return_value
 
+    from EvoScientist.middleware.skills_listing import SkillsListingMiddleware
+
+    listing = [
+        m for m in kwargs["middleware"] if isinstance(m, SkillsListingMiddleware)
+    ]
+    assert [m.sources for m in listing] == [kwargs["skills"]]
+
 
 # ---------------------------------------------------------------------------
 # End-to-end: smaller-window run summarizes instead of overflowing

@@ -333,7 +333,8 @@ def _inject_subagent_middleware(
     path doesn't fall back to the global-writing ``_ensure_chat_model()``.
 
     *backend*, when provided, also installs the per-run summarization
-    subclass. ``_ensure_general_purpose_subagent`` materializes
+    subclass, and the skills listing for a spec with ``skills``.
+    ``_ensure_general_purpose_subagent`` materializes
     ``general-purpose`` as an explicit spec, so deepagents does not build
     the auto-GP and the parent's middleware is not inherited by name.
     The spec's own list has to carry the subclass; deepagents' name merge
@@ -1206,10 +1207,8 @@ def _get_default_middleware(
     # Main agent only: /skill-name input only comes from the user.
     if not for_async_subagent:
         mw.append(SkillPinMiddleware())
-    # Every run rescans, async sub-agent threads included (continued with
-    # update_async_task), so the folders the skills listing names match the
-    # files read_file serves; sync sub-agents never inherit skills_metadata,
-    # so each task call rescans anyway.
+    # Async sub-agent threads are continued too (update_async_task); a sync
+    # sub-agent never inherits skills_metadata, so it rescans anyway.
     mw.append(SkillsReloadMiddleware())
 
     # SummarizationMiddleware with per-run context limits (#466): deepagents

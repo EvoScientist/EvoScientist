@@ -293,7 +293,7 @@ def test_sync_subagents_with_skills_get_the_listing(workspace):
     from tests.fakes.common import _mock_config
 
     backend = SimpleNamespace()
-    with_skills = {"name": "a", "skills": ["/skills/"]}
+    with_skills = {"name": "a", "skills": ["/skills/team/"]}
     without = {"name": "b"}
     _inject_subagent_middleware(
         [with_skills, without],
@@ -306,7 +306,7 @@ def test_sync_subagents_with_skills_get_the_listing(workspace):
     listing = [
         m for m in with_skills["middleware"] if isinstance(m, SkillsListingMiddleware)
     ]
-    assert [m.sources for m in listing] == [["/skills/"]]
+    assert [m.sources for m in listing] == [["/skills/team/"]]
     assert not any(
         isinstance(m, SkillsListingMiddleware) for m in without["middleware"]
     )
