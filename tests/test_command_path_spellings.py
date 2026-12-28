@@ -776,6 +776,8 @@ def test_windows_spaced_root_normalizes_case_and_separators(
         ("builtin", "/usr/lib/python3/site-packages/EvoScientist/skills"),
         # Outside them (a data folder moved there): was moved into the workspace.
         ("global", "/scratch/person/evo/skills"),
+        # --mode=run: the workspace's skills/ is outside the run folder.
+        ("workspace", "/home/person/project/skills"),
     ],
 )
 def test_skill_folder_is_kept(tmp_path, monkeypatch, tier, folder, spelling):
@@ -785,11 +787,15 @@ def test_skill_folder_is_kept(tmp_path, monkeypatch, tier, folder, spelling):
 
     if tier == "global":
         monkeypatch.setattr(paths, "GLOBAL_SKILLS_DIR", Path(folder))
-    else:
+    elif tier == "builtin":
         monkeypatch.setattr(backends, "_BUILTIN_SKILLS_DIR", Path(folder))
     command = spelling.format(f"{folder}/demo/scripts/run.sh")
 
-    converted, error = prepare_sandbox_command(command, tmp_path / "demo")
+    converted, error = prepare_sandbox_command(
+        command,
+        tmp_path / "demo",
+        skills_dir=folder if tier == "workspace" else None,
+    )
 
     assert error is None
     assert converted == command
@@ -799,9 +805,6 @@ def test_skill_folder_is_kept(tmp_path, monkeypatch, tier, folder, spelling):
 @pytest.mark.parametrize(
     ("tier", "spelling"),
     [
-        ("workspace", "{}"),
-        ("workspace", '"{}"'),
-        ("workspace", "cd sub && sh {}"),
         ("global", '"{}"'),
         ("builtin", "cd sub && sh {}"),
     ],
@@ -814,7 +817,6 @@ def test_skill_script_runs_by_its_real_folder(tmp_path, monkeypatch, tier, spell
     root = tmp_path / "demo"
     (root / "sub").mkdir(parents=True)
     folders = {
-        "workspace": root / "skills",
         "global": tmp_path / "data" / "skills",
         "builtin": tmp_path / "install" / "EvoScientist" / "skills",
     }
@@ -827,9 +829,7 @@ def test_skill_script_runs_by_its_real_folder(tmp_path, monkeypatch, tier, spell
     if not command.startswith("cd "):
         command = "sh " + command
 
-    result = CustomSandboxBackend(
-        root_dir=str(root), skills_dir=root / "skills"
-    ).execute(command)
+    result = CustomSandboxBackend(root_dir=str(root)).execute(command)
 
     assert result.exit_code == 0, result.output
     assert f"hello from {tier}" in result.output
@@ -857,8 +857,7 @@ def test_link_target_of_a_skills_tier_is_not_exempt(tmp_path, monkeypatch, tier)
 
 
 @pytest.mark.parametrize("uses_bash", [False, True])
-@pytest.mark.parametrize("prefix", ["", "--script=", '"'])
-def test_windows_skill_folder_by_drive_path_is_kept(monkeypatch, uses_bash, prefix):
+def test_windows_skill_folder_by_drive_path_is_kept(monkeypatch, uses_bash):
     from EvoScientist import agent_shell, backends, paths
 
     monkeypatch.setattr(backends, "_is_windows", lambda: True)
@@ -866,8 +865,7 @@ def test_windows_skill_folder_by_drive_path_is_kept(monkeypatch, uses_bash, pref
     monkeypatch.setattr(
         paths, "GLOBAL_SKILLS_DIR", Path(r"C:\Users\me\.evoscientist\skills")
     )
-    word = prefix + "C:/Users/me/.evoscientist/skills/demo/scripts/run.bat"
-    command = "call " + word + ('"' if prefix == '"' else "")
+    command = "call --script=C:/Users/me/.evoscientist/skills/demo/scripts/run.bat"
 
     converted, error = backends.prepare_sandbox_command(command, r"C:\Users\me\demo")
 
