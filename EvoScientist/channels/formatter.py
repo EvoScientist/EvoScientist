@@ -23,6 +23,9 @@ _PLACEHOLDER_PREFIX = "\x00BLOCK"
 _INLINE_PREFIX = "\x00INLINE"
 _URL_PREFIX = "\x00URL"
 
+# A NUL starts a code block placeholder: a span that crossed one would lose the block.
+_INLINE_CODE_RE = re.compile(r"`([^`\x00]+)`")
+
 # A formatting rule: (regex_pattern, replacement)
 InlineRule = tuple[str, str]
 
@@ -90,7 +93,7 @@ def convert_markdown(
         inline_codes.append(formatted)
         return f"{_INLINE_PREFIX}{idx}\x00"
 
-    text = re.sub(r"`([^`]+)`", _save_inline, text)
+    text = _INLINE_CODE_RE.sub(_save_inline, text)
 
     # 3. Optional escaping of remaining text
     if escape_fn is not None:
