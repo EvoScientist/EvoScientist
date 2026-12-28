@@ -84,6 +84,8 @@ async def _until(pilot, condition) -> None:
 
 
 async def _mouse(pilot, widget, *events, offset=(2, 1)) -> None:
+    # A busy machine may not have laid it out yet.
+    await _wait(lambda: widget.region)
     x, y = widget.region.offset + offset
     for event in events:
         await pilot.pause(0.05)
