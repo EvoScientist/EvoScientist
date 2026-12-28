@@ -146,18 +146,26 @@ def test_origin_remembers_sender_distinct_from_chat_id():
     assert channel_cli.get_channel_origin(None) is None
 
 
-def test_a_stopped_channels_chat_is_not_asked(monkeypatch):
-    """Its approval would run out unseen; the terminal asks instead."""
-    channels = {"imessage": object()}
+@pytest.mark.parametrize("failed", [True, False], ids=["failed", "removed"])
+def test_a_stopped_channels_chat_is_not_asked(monkeypatch, failed):
+    """Its approval would run out unseen; the terminal asks instead. A channel
+    that failed stays registered."""
+    channel = SimpleNamespace(_running=True)
+    channels = {"imessage": channel}
     manager = SimpleNamespace(bus=object(), get_channel=channels.get)
     monkeypatch.setattr(channel_cli, "_manager", manager)
     channel_cli.restore_channel_origin(
         "tid-stop", channel_type="imessage", chat_id="1", sender="u", metadata=None
     )
     try:
-        assert channel_cli.origin_prompt_options("tid-stop")
-        channels.clear()
-        assert channel_cli.origin_prompt_options("tid-stop") == {}
+        with channel_cli.origin_prompt_options("tid-stop") as options:
+            assert options
+        if failed:
+            channel._running = False
+        else:
+            channels.clear()
+        with channel_cli.origin_prompt_options("tid-stop") as options:
+            assert options == {}
     finally:
         channel_cli.forget_channel_origin("tid-stop")
 

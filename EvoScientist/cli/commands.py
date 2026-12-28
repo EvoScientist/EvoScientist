@@ -2165,24 +2165,25 @@ def _serve_drain_notifications(
             console.print(line_text, style=line_style, markup=False)
         meta = _serve_turn_metadata(runtime_state.dirs, model, tid, channel_runtime)
         try:
-            response = run_streaming(
-                ui_backend="cli",
-                agent=runtime_state.agent,
-                message=text,
-                bg_processes=bg_processes,
-                notified_async_runs=notified_async_runs,
-                thread_id=tid,
-                show_thinking=show_thinking,
-                interactive=True,
-                metadata=meta,
-                configurable_extra=active_teams_configurable_extra(channel_runtime),
-                gateway=gateway,
-                runtime=runtime_state.async_runtime,
-                # Nobody may be at serve's terminal to answer.
-                **origin_prompt_options(tid),
-                # Nobody can stop this turn, and no chat is served meanwhile.
-                queue_close_only=True,
-            )
+            # Nobody may be at serve's terminal to answer.
+            with origin_prompt_options(tid) as chat_options:
+                response = run_streaming(
+                    ui_backend="cli",
+                    agent=runtime_state.agent,
+                    message=text,
+                    bg_processes=bg_processes,
+                    notified_async_runs=notified_async_runs,
+                    thread_id=tid,
+                    show_thinking=show_thinking,
+                    interactive=True,
+                    metadata=meta,
+                    configurable_extra=active_teams_configurable_extra(channel_runtime),
+                    gateway=gateway,
+                    runtime=runtime_state.async_runtime,
+                    **chat_options,
+                    # No chat is served meanwhile.
+                    queue_close_only=True,
+                )
         except ThreadBusyError:
             # The thread turned busy after the check.
             requeue()

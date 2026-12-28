@@ -543,27 +543,33 @@ _QUESTION = {
 def slack_chat(monkeypatch):
     """Thread ``tid`` belongs to a Slack chat. Yields what the chat is sent;
     ``reply`` answers its first prompt."""
+    from EvoScientist.channels.bus.events import InboundMessage
+    from EvoScientist.channels.bus.message_bus import MessageBus
     from EvoScientist.cli import channel as channel_mod
     from EvoScientist.stream import display
     from tests.fakes.common import BusLoopThread, StubChannel, no_config_rule
 
     chat = SimpleNamespace(sent=[], reply="1", registry=channel_mod._reply_registry)
 
-    class Bus:
+    class Bus(MessageBus):
         async def publish_outbound(self, message):
             chat.sent.append(message)
 
             async def reply():
                 while "slack:c1" not in channel_mod._reply_registry:
                     await asyncio.sleep(0.01)
-                channel_mod._reply_registry.try_resolve("slack:c1", chat.reply)
+                await self.publish_inbound(
+                    InboundMessage("slack", "u1", "c1", chat.reply)
+                )
 
             if chat.reply and len(chat.sent) == 1:
                 self.reply = asyncio.create_task(reply())
 
+    channel = StubChannel()
+    channel._running = True
     manager = SimpleNamespace(
         bus=Bus(),
-        get_channel=lambda name: StubChannel(),
+        get_channel=lambda name: channel,
         record_message=lambda *a: None,
         is_running=True,
         running_channels=lambda: ["slack"],
@@ -582,12 +588,23 @@ def slack_chat(monkeypatch):
     try:
         with BusLoopThread() as loop:
             monkeypatch.setattr(channel_mod, "_bus_loop", loop)
+            consumer = loop.create_task(
+                channel_mod._bus_inbound_consumer(manager.bus, manager)
+            )
             yield chat
+
+            async def stop_consumer():
+                consumer.cancel()
+                await consumer
+
+            asyncio.run_coroutine_threadsafe(stop_consumer(), loop).result(timeout=5)
     finally:
         channel_mod.forget_channel_origin("tid")
 
 
-def _follow_up_turn(surface, monkeypatch, workspace, gateway, during=None) -> None:
+def _follow_up_turn(
+    surface, monkeypatch, workspace, gateway, during=None, ended=lambda: False
+) -> None:
     """The turn that a finished background task starts on thread ``tid``."""
     _queue_exits("tid", with_agent=False)
     if surface == "serve":
@@ -597,7 +614,7 @@ def _follow_up_turn(surface, monkeypatch, workspace, gateway, during=None) -> No
 
         async def prompt(*args, **kwargs):
             for _ in range(250):
-                if len(gateway.requests) == 2:
+                if len(gateway.requests) == 2 or ended():
                     break
                 await asyncio.sleep(0.02)
             raise EOFError
@@ -681,10 +698,40 @@ def test_a_follow_up_turn_keeps_the_chats_approve_all(
     assert not any("Approval Required" in m.content for m in slack_chat.sent)
 
 
-def test_leaving_the_classic_cli_ends_the_chats_prompt(
-    monkeypatch, workspace, tmp_path
+@pytest.mark.parametrize("surface", ["serve", "cli", "tui"])
+def test_a_chats_stop_ends_a_follow_up_turn(
+    monkeypatch, workspace, slack_chat, surface
 ):
-    """The turn that asked held the exit forever."""
+    """The agent went on after the chat was told "Stopped."."""
+    from tests.fakes.tui import scripted_stream
+
+    slack_chat.reply = "/stop"
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[_QUESTION], [{"type": "done", "content": "went on"}]]),
+        state_values={"bg_processes": {"p1": {"status": "running"}}},
+        generated_thread_ids=["tid"],
+    )
+
+    _follow_up_turn(
+        surface,
+        monkeypatch,
+        workspace,
+        gateway,
+        # The question, "Stopped." and the turn's own last message.
+        ended=lambda: len(slack_chat.sent) == 3,
+    )
+
+    assert "Stopped." in [message.content for message in slack_chat.sent]
+    assert len(gateway.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "pause", [_CHAINED_AGENT, _QUESTION], ids=["approval", "question"]
+)
+def test_leaving_the_classic_cli_ends_the_chats_prompt(
+    monkeypatch, workspace, tmp_path, pause
+):
+    """The turn that asked held the exit forever, or went on during it."""
     import threading
 
     from EvoScientist.channels.bus.message_bus import MessageBus
@@ -710,7 +757,7 @@ def test_leaving_the_classic_cli_ends_the_chats_prompt(
         monkeypatch.setattr(channel_mod, name, None)
     no_config_rule(monkeypatch)
     gateway = FakeGraphGateway(
-        stream=scripted_stream([[_CHAINED_AGENT]]),
+        stream=scripted_stream([[pause], [{"type": "done", "content": "went on"}]]),
         state_values={"bg_processes": {"p1": {"status": "running"}}},
         generated_thread_ids=["tid"],
     )

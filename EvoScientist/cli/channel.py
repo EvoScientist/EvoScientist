@@ -18,7 +18,8 @@ import queue
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -97,7 +98,7 @@ _RESPONSE_TIMEOUT = 600.0
 _LATE_RESPONSE_TIMEOUT = 86400.0
 _LATE_RESPONSE_NOTICE = "Still working on it. I'll send the result when it's ready."
 _channel_request_lock = threading.Lock()
-_channel_requests: dict[str, dict[str, str]] = {}
+_channel_requests: dict[str, dict[str, Any]] = {}
 _session_requests: dict[str, list[str]] = {}
 _cancelled_channel_messages: set[str] = set()
 
@@ -172,6 +173,33 @@ def _register_channel_request(msg: ChannelMessage) -> None:
         _session_requests.setdefault(session_key, []).append(msg.msg_id)
 
 
+@contextmanager
+def chat_can_stop_turn(chat: ChannelMessage) -> Iterator[None]:
+    """Let *chat*'s ``/stop`` end a turn that no chat message started. Such a
+    turn runs in the default stream scope, so the terminal can stop it too."""
+    _register_channel_request(chat)
+    with _channel_request_lock:
+        _channel_requests[chat.msg_id].update(cancel_scope=None, state="active")
+    try:
+        yield
+    finally:
+        _complete_channel_request(chat.msg_id, discard_cancel_scope=False)
+
+
+def stop_channel_turns() -> None:
+    """Stop every running turn that a chat can stop."""
+    from ..stream.display import request_stream_cancel
+
+    with _channel_request_lock:
+        scopes = [
+            slot["cancel_scope"]
+            for slot in _channel_requests.values()
+            if slot["state"] == "active"
+        ]
+    for scope in scopes:
+        request_stream_cancel(scope)
+
+
 def _claim_channel_request(msg: ChannelMessage) -> bool:
     """Mark a queued request active. Returns False if it was cancelled first."""
     with _channel_request_lock:
@@ -227,7 +255,7 @@ def _cancel_channel_session(channel_type: str, chat_id: str) -> tuple[int, int]:
     with _channel_request_lock:
         request_ids: list[str] = []
         cancelled_ids: list[str] = []
-        active_scopes: list[str] = []
+        active_scopes: list[str | None] = []
         with _response_lock:
             for msg_id in tuple(_session_requests.get(session_key, ())):
                 request_slot = _channel_requests.get(msg_id)
@@ -700,12 +728,12 @@ def get_channel_origin(thread_id: str | None) -> _ChannelOrigin | None:
 def channel_origin_message(thread_id: str | None) -> ChannelMessage | None:
     """A message standing for the chat remembered for ``thread_id``, to ask it
     for approvals and answers in a turn no chat message started. ``None``
-    without one, or once its channel was stopped."""
+    without one, or once its channel stopped or failed."""
     origin = get_channel_origin(thread_id)
     bus = getattr(_manager, "bus", None)
     if origin is None or bus is None:
         return None
-    if _manager.get_channel(origin.channel_type) is None:
+    if not _channels_is_running(origin.channel_type):
         return None
     return ChannelMessage(
         msg_id=str(uuid.uuid4()),
@@ -718,12 +746,15 @@ def channel_origin_message(thread_id: str | None) -> ChannelMessage | None:
     )
 
 
-def origin_prompt_options(thread_id: str | None) -> dict[str, Any]:
+@contextmanager
+def origin_prompt_options(thread_id: str | None) -> Iterator[dict[str, Any]]:
     """``run_streaming`` options that send a turn's approvals and questions to
-    the chat remembered for ``thread_id``. Empty without one: the terminal asks."""
+    the chat remembered for ``thread_id``, which can also stop the turn.
+    Empty without one: the terminal asks."""
     chat = channel_origin_message(thread_id)
     if chat is None:
-        return {}
+        yield {}
+        return
 
     def hitl_outcome(action_requests: list, human_budget_exhausted: bool):
         console.print("[dim italic]Waiting for channel user approval...[/]")
@@ -735,11 +766,12 @@ def origin_prompt_options(thread_id: str | None) -> dict[str, Any]:
         console.print("[dim italic]Waiting for channel user input...[/]")
         return channel_ask_user_prompt(ask_user_data, chat)
 
-    return {
-        "approve_all_at_start": channel_session_granted(chat),
-        "hitl_outcome_fn": hitl_outcome,
-        "ask_user_prompt_fn": ask_user,
-    }
+    with chat_can_stop_turn(chat):
+        yield {
+            "approve_all_at_start": channel_session_granted(chat),
+            "hitl_outcome_fn": hitl_outcome,
+            "ask_user_prompt_fn": ask_user,
+        }
 
 
 def forget_channel_origin(thread_id: str | None) -> None:

@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Coroutine
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
@@ -3539,7 +3540,9 @@ def run_textual_interactive(
             response = ""
             load_failed = False
             chat_prompts: dict[str, Any] = {}
+            stoppable: AbstractContextManager[None] = nullcontext()
             if chat is not None:
+                stoppable = _ch_mod.chat_can_stop_turn(chat)
                 ask = {"msg": chat, "stop": threading.Event()}
                 self._stop_channel_prompt = partial(
                     _ch_mod.stop_channel_interaction, **ask
@@ -3583,20 +3586,21 @@ def run_textual_interactive(
                     load_failed = True
                     return ""
 
-                response = await self._stream_with_widgets(
-                    message_to_send,
-                    display_text=user_text,
-                    file_warnings=file_warnings,
-                    skip_user_message=skip_user_message,
-                    thread_id_override=thread_id_override,
-                    rubric_mode=rubric_mode,
-                    goal_request=goal_request,
-                    bg_processes=bg_processes,
-                    notified_async_runs=notified_async_runs,
-                    on_request_sent=on_request_sent,
-                    on_request_refused=on_request_refused,
-                    **chat_prompts,
-                )
+                with stoppable:
+                    response = await self._stream_with_widgets(
+                        message_to_send,
+                        display_text=user_text,
+                        file_warnings=file_warnings,
+                        skip_user_message=skip_user_message,
+                        thread_id_override=thread_id_override,
+                        rubric_mode=rubric_mode,
+                        goal_request=goal_request,
+                        bg_processes=bg_processes,
+                        notified_async_runs=notified_async_runs,
+                        on_request_sent=on_request_sent,
+                        on_request_refused=on_request_refused,
+                        **chat_prompts,
+                    )
             except asyncio.CancelledError:
                 if self._stop_channel_prompt is not None:
                     # As in ``_process_channel_message``: closing the app must
