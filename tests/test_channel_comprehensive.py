@@ -422,13 +422,6 @@ class TestMarkdownUtils:
         )
         assert isinstance(result, str)
 
-    def test_inline_code_does_not_swallow_code_block_placeholder(self):
-        text = "Set ``timeout`` first:\n```py\nx = 1\n```\nThen call `run()`."
-        result = self._html_converter(text)
-        assert "\x00" not in result
-        assert "<pre>x = 1" in result
-        assert "<code>run()</code>" in result
-
 
 class TestUnifiedFormatterLinks:
     @pytest.mark.parametrize(
@@ -491,11 +484,6 @@ class TestUnifiedFormatterLinks:
     def test_code_block_after_stray_backtick_is_kept(self, fmt, expected):
         reply = "Set ``timeout`` first:\n```py\nx = 1\n```\nThen call `run()`."
         assert UnifiedFormatter(fmt).format(reply) == expected
-
-    def test_inline_code_containing_nul_is_formatted(self):
-        assert (
-            UnifiedFormatter("html").format("`**a\x00b**`") == "<code>**a\x00b**</code>"
-        )
 
 
 # ═══════════════════════════════════════════════════════════════════

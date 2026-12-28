@@ -22,12 +22,8 @@ from typing import ClassVar
 _PLACEHOLDER_PREFIX = "\x00BLOCK"
 _INLINE_PREFIX = "\x00INLINE"
 
-# Inline code spans. A span must not swallow a code block placeholder left
-# between stray backticks, or the block is lost and never restored; other
-# NUL characters are still valid inside inline code.
-_INLINE_CODE_RE = re.compile(
-    rf"`((?:(?!{re.escape(_PLACEHOLDER_PREFIX)}\d+\x00)[^`])+)`"
-)
+# A NUL starts a code block placeholder: a span that crossed one would lose the block.
+_INLINE_CODE_RE = re.compile(r"`([^`\x00]+)`")
 
 # A formatting rule: (regex_pattern, replacement)
 InlineRule = tuple[str, str]
