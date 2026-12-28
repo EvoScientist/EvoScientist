@@ -157,18 +157,18 @@ def test_autoskills_commands_use_the_proposal_folders_real_path(sandboxed, tmp_p
     assert [e["path"] for e in backend.ls("/").entries] == ["/x/"]
 
 
-def test_a_listing_leaves_out_skills_configured_through_a_link(
+def test_a_listing_names_skills_configured_through_a_link_by_their_route(
     sandboxed, tmp_path, work
 ):
     (work / "skills" / "demo").mkdir(parents=True)
-    (work / "report.md").write_text("")
+    (work / "skills-old").mkdir()
     link = tmp_path / "link"
     link.symlink_to(work, target_is_directory=True)
     backend = make_backend(link, skills_dir=link / "skills")
 
-    listed = [e["path"] for e in backend.ls(work.resolve().as_posix()).entries]
+    listed = {e["path"] for e in backend.ls(work.resolve().as_posix()).entries}
 
-    assert listed == [f"{work.resolve().as_posix()}/report.md"]
+    assert listed == {"/skills/", f"{work.resolve().as_posix()}/skills-old/"}
 
 
 def test_the_background_log_is_named_by_its_real_path(sandboxed, work):
@@ -432,7 +432,10 @@ FILE_TOOL_CASES = [
     ("report.md", None),
     ("/skills/demo/SKILL.md", None),
     ("/memories/profile/note.md", None),
+    ("/skills", None),
     ("/large_tool_results/r1", None),
+    ("/conversation_history/r1", None),
+    ("/blobs/r1", None),
     ("{link}/report.md", None),
     # Whether these also name the work folder's path of the same name
     # depends on the work folder's top folder (tmp_path is under /tmp on CI):
@@ -444,10 +447,18 @@ FILE_TOOL_CASES = [
     # Not expanded by the file tools: never a folder called `~` in the work folder.
     ("~/x", "outside the work folder {ws}"),
     ("../x", "outside the work folder {ws}"),
+    ("..", "outside the work folder {ws}"),
     ("{global}/gdemo/SKILL.md", "use /skills/gdemo/SKILL.md"),
     ("{memories}/profile/note.md", "use /memories/profile/note.md"),
     ("{ws}/skills/demo/SKILL.md", "use /skills/demo/SKILL.md"),
 ]
+# What a route's refusal says instead where the route cannot do what the tool
+# asks: /skills/ has no delete, and writes the workspace's skills/ only.
+ROUTE_REFUSALS = {
+    ("delete", "/skills/"): "skill_manager(action=",
+    ("write_file", "/skills/gdemo/"): "belongs to an installed skill",
+    ("edit_file", "/skills/gdemo/"): "belongs to an installed skill",
+}
 
 
 def _args(tool: str, path: str) -> dict:
@@ -487,19 +498,37 @@ def test_file_tools_take_the_work_folder_and_the_routes_only(layout, work, tool)
         text = texts[f"c{i}"]
         if named is None:
             assert not any(mark in text for mark in REFUSED_MARKS), (path, text)
-        else:
-            assert named.format(**layout) in text, (path, text)
-            assert text.startswith("Error:"), (path, text)
+            continue
+        route = next(
+            (
+                said
+                for (t, r), said in ROUTE_REFUSALS.items()
+                if t == tool and r in named
+            ),
+            None,
+        )
+        assert (route or named.format(**layout)) in text, (path, text)
+        assert text.startswith("Error:"), (path, text)
 
 
 @pytest.mark.usefixtures("no_mcp", "sandboxed")
-def test_listings_name_workspace_files_by_their_real_path(layout, work):
+def test_listings_name_workspace_files_by_their_real_path(monkeypatch, layout, work):
+    from deepagents.backends import filesystem
+
+    # ripgrep honours a .gitignore above tmp_path, which may leave out skills/.
+    monkeypatch.setattr(filesystem, "_resolve_ripgrep_path", lambda: None)
     ws = layout["ws"]
     calls = [
         _call("ls", "c1", path=ws),
         _call("glob", "c2", pattern="**/SKILL.md"),
         _call("grep", "c3", pattern="a report"),
         _call("write_file", "c4", file_path="notes.md", content="x"),
+        # The route finds nothing here: skills/ is a part of the folder.
+        _call("grep", "c6", pattern="name: demo", path=ws),
+        _call("grep", "c9", pattern="name: demo", glob="skills/**"),
+        # The searched folder written in the pattern too.
+        _call("glob", "c7", pattern=f"{ws}/*.md"),
+        _call("grep", "c8", pattern="a report", path=ws, glob=f"{ws}/*.md"),
     ]
     listed = f"{ws}/report.md"
 
@@ -513,10 +542,13 @@ def test_listings_name_workspace_files_by_their_real_path(layout, work):
     )
 
     assert listed in texts["c1"]
-    # The workspace's skills/ is listed by its route only.
-    assert f"{ws}/skills" not in texts["c1"] + texts["c2"]
-    assert texts["c2"].count("/skills/demo/SKILL.md") == 1
-    assert listed in texts["c3"]
+    # The workspace's skills/ is named by its route.
+    assert "'/skills/'" in texts["c1"]
+    for search in ("c2", "c6", "c9"):
+        assert "/skills/demo/SKILL.md" in texts[search]
+        assert f"{ws}/skills" not in texts[search]
+    for search in ("c3", "c7", "c8"):
+        assert listed in texts[search]
     # deepagents' own result names the path it was handed.
     assert f"{ws}/notes.md" in texts["c4"]
     assert "a report" in texts["c5"]
@@ -534,6 +566,7 @@ def test_a_spelling_resolution_does_not_fold_is_found_by_file_identity(
     calls = [
         _call("read_file", "c1", file_path=f"{link}/report.md"),
         _call("read_file", "c2", file_path=f"{link}/skills/demo/SKILL.md"),
+        _call("ls", "c3", path=link),
     ]
     agent = _agent(work, AIMessage("", tool_calls=calls))
     # Once the agent is built: resolution keeps the link, as it keeps the case
@@ -546,6 +579,7 @@ def test_a_spelling_resolution_does_not_fold_is_found_by_file_identity(
     # The workspace's skills/ found that way still goes by its route.
     assert "use /skills/demo/SKILL.md" in texts["c2"]
     assert ws not in texts["c2"]
+    assert f"{ws}/report.md" in texts["c3"]
 
 
 @pytest.mark.usefixtures("no_mcp", "sandboxed")
@@ -555,6 +589,7 @@ def test_a_work_folder_whose_real_path_starts_like_a_route_keeps_its_files(
     """As a work folder at ``/skills/project``: the work folder's own top
     folder is made a route prefix here, since no test can write there."""
     import EvoScientist.EvoScientist as evo
+    from EvoScientist.middleware import sandboxed_paths
 
     (work / "report.md").write_text("a report\n")
     ws = work.resolve().as_posix()
@@ -565,6 +600,7 @@ def test_a_work_folder_whose_real_path_starts_like_a_route_keeps_its_files(
         "file_tool_routes",
         lambda workspace: {top: routes(workspace)["/memories/"], **routes(workspace)},
     )
+    monkeypatch.setattr(sandboxed_paths, "_AS_WRITTEN", ("/skills", top))
     calls = [
         _call("read_file", "c1", file_path="report.md"),
         _call("read_file", "c2", file_path=f"{ws}/report.md"),
@@ -576,6 +612,56 @@ def test_a_work_folder_whose_real_path_starts_like_a_route_keeps_its_files(
     assert "a report" in texts["c1"]
     assert "a report" in texts["c2"]
     assert "report.md" in texts["c3"]
+
+
+@pytest.mark.usefixtures("no_mcp", "sandboxed")
+@pytest.mark.parametrize(
+    "work_dir", ["src", "src/pkg/skills", "src/pkg/skills/my-skill"]
+)
+def test_an_installed_skill_in_or_around_the_work_folder_is_edited_in_place(
+    monkeypatch, tmp_path, work_dir
+):
+    """As in a checkout of EvoScientist, in the folder of the installed skills
+    and in one skill's own folder."""
+    skill = tmp_path / "src" / "pkg" / "skills" / "my-skill"
+    monkeypatch.setattr(paths, "GLOBAL_SKILLS_DIR", skill.parent)
+    _skill(skill, "notes.md")
+    file = f"{skill.resolve().as_posix()}/SKILL.md"
+    edit = _call(
+        "edit_file", "c1", file_path=file, old_string="my-skill", new_string="mine"
+    )
+
+    texts = _tool_texts(
+        _run(
+            tmp_path / work_dir,
+            AIMessage("", tool_calls=[edit]),
+            AIMessage("", tool_calls=[_call("glob", "c2", pattern="*.md", path=".")]),
+        )
+    )
+
+    assert "name: mine" in (skill / "SKILL.md").read_text(), texts["c1"]
+    assert file in texts["c2"]
+
+
+@pytest.mark.usefixtures("no_mcp", "sandboxed")
+def test_a_folder_named_by_a_link_is_the_folder_it_leads_to(tmp_path, layout, work):
+    (work / "docs").mkdir()
+    for link, folder in {"a": "skills", "b": tmp_path, "c": "docs"}.items():
+        (work / link).symlink_to(folder, target_is_directory=True)
+    calls = [
+        _call("ls", "c1", path=layout["link"]),
+        _call("ls", "c2", path="a"),
+        _call("ls", "c3", path="b"),
+        # delete gets the link itself.
+        _call("delete", "c4", file_path="c"),
+    ]
+
+    texts = _tool_texts(_run(work, AIMessage("", tool_calls=calls)))
+
+    assert f"{layout['ws']}/report.md" in texts["c1"]
+    assert "use /skills/" in texts["c2"]
+    assert "outside the work folder" in texts["c3"]
+    assert texts["c4"] == f"Deleted {layout['ws']}/c"
 
 
 @pytest.mark.usefixtures("no_mcp", "sandboxed")
@@ -625,12 +711,15 @@ def test_a_run_folder_reaches_the_projects_media_only(work):
     (work / "media").mkdir()
     (work / "media" / "photo.txt").write_text("an attachment\n")
     (work / "report.md").write_text("a report\n")
-    media = (work / "media" / "photo.txt").as_posix()
+    folder = (work / "media").as_posix()
+    media = f"{folder}/photo.txt"
     calls = [
         _call("read_file", "c1", file_path=media),
         _call("write_file", "c2", file_path=media, content="x"),
         _call("read_file", "c3", file_path=(work / "report.md").as_posix()),
         _call("write_file", "c4", file_path="out.md", content="x"),
+        # The searched folder written in the pattern too.
+        _call("glob", "c5", pattern=f"{folder}/*.txt", path=folder),
     ]
 
     texts = _tool_texts(_run(work, AIMessage("", tool_calls=calls), run_dir=run))
@@ -638,6 +727,7 @@ def test_a_run_folder_reaches_the_projects_media_only(work):
     assert "an attachment" in texts["c1"]
     assert "media folder holds channel attachments" in texts["c2"]
     assert f"outside the work folder {run.resolve().as_posix()}" in texts["c3"]
+    assert media in texts["c5"]
     assert (run / "out.md").read_text() == "x"
 
 

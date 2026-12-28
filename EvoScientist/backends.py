@@ -4109,15 +4109,9 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         return False
 
     def _tool_paths(self, items: list | None) -> list | None:
-        """Spell result paths the way the file tools accept them.
-
-        Dangerous mode: host paths with the Windows ``/C:/...`` alias. A
-        sandboxed run: each workspace entry by its real path, leaving out the
-        workspace's ``skills/`` and the memories folder, which the file tools
-        reach (and list) through their routes. AutoSkills keeps its own
-        vocabulary: its file tools reach its folder as
-        ``/autoskill-proposals/``.
-        """
+        """Spell result paths the way the file tools accept them: on a
+        sandboxed run by the real path, or by the route of their folder.
+        AutoSkills keeps its own vocabulary (``/autoskill-proposals/``)."""
         if not items:
             return items
         if self._dangerous:
@@ -4127,24 +4121,43 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         if not self.sandboxed or self._AUTOSKILL:
             return items
         root = self.cwd.as_posix()
+        folders = [(route, posixpath.join(f, "")) for route, f in self.tool_folders]
         shown = []
         for item in items:
-            path = root + item["path"].rstrip("/")
-            if not any(
-                path == f or path.startswith(f + "/") for f in self._routed_folders
-            ):
-                shown.append({**item, "path": root + item["path"]})
+            real = root + item["path"]
+            route, folder = next(f for f in folders if f"{real}/".startswith(f[1]))
+            shown.append(
+                {**item, "path": route + real[len(folder) :] if route else real}
+            )
         return shown
 
     @functools.cached_property
-    def _routed_folders(self) -> tuple[str, ...]:
-        """The workspace's ``skills/`` and the memories folder, resolved as
-        the work folder is, for leaving them out of listings."""
-        return tuple(
-            Path(folder).resolve().as_posix()
-            for folder in (self._skills_dir, paths.MEMORIES_DIR)
-            if folder is not None
-        )
+    def tool_folders(self) -> tuple[tuple[str | None, Path], ...]:
+        """The folders the file tools reach on a sandboxed run, resolved, the
+        nearest first, each with its route (None: by its real path). A global
+        or built-in skills folder inside the work folder is the work folder's:
+        its route cannot write it."""
+        own = self._skills_dir and Path(self._skills_dir).resolve()
+        skills = [Path(folder).resolve() for folder in self.skills_dirs]
+        routed = [f for f in skills if f == own or not f.is_relative_to(self.cwd)]
+        folders = [
+            *(("/skills/", folder) for folder in routed),
+            ("/memories/", Path(paths.MEMORIES_DIR).resolve()),
+            (None, self.cwd),
+            *([(None, self._media_real)] if self._media_real else []),
+        ]
+        return tuple(sorted(folders, key=lambda f: -len(f[1].parts)))
+
+    def _searched_pattern(self, pattern: str | None, path: str | None) -> str | None:
+        """A glob pattern that starts with the searched folder's real path, as
+        the search reads it: anchored to that folder."""
+        if not pattern or self._dangerous or not self.sandboxed:
+            return pattern
+        searched = "" if path in (None, "/") else path
+        folder = posixpath.join(self.cwd.as_posix(), searched, "")
+        if pattern.startswith(folder):
+            return "/" + pattern[len(folder) :]
+        return pattern
 
     def ls(self, path: str) -> LsResult:
         if self._in_media(path):
@@ -4154,6 +4167,7 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         return result
 
     def glob(self, pattern: str, path: str | None = None) -> GlobResult:
+        pattern = self._searched_pattern(pattern, path)
         if path is not None and self._in_media(path):
             return self._media_view.glob(pattern, path)
         result = super().glob(pattern, path)
@@ -4170,6 +4184,7 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         context_lines: int = 0,
         ignore_case: bool = False,
     ) -> GrepResult:
+        glob = self._searched_pattern(glob, path)
         if path is not None and self._in_media(path):
             return self._media_view.grep(
                 pattern,
@@ -4273,12 +4288,9 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         return self._sandbox
 
     @property
-    def media_dirs(self) -> tuple[Path, ...]:
-        """The run's media folder as configured and as resolved; none outside
-        ``--mode=run``."""
-        if self._media_dir is None:
-            return ()
-        return tuple(dict.fromkeys((self._media_dir, self._media_real)))
+    def skills_dirs(self) -> tuple[str, ...]:
+        """The skills folders as configured, in the order ``/skills/`` searches them."""
+        return _skills_roots(self._skills_dir)
 
     @property
     def sandboxed(self) -> bool:
@@ -4527,15 +4539,6 @@ def session_sandboxed(dirs: paths.SessionDirs, *, dangerous: bool) -> bool:
         dirs.sandbox_media_dir,
         dangerous=dangerous,
     ).state.on
-
-
-def route_folders(backend: Any) -> tuple[Path, ...]:
-    """The resolved folders a file-tool route *backend* serves."""
-    if isinstance(backend, MergedSkillsBackend):
-        return tuple(tier.cwd for tier in backend._backends())
-    if isinstance(backend, FilesystemBackend):
-        return (backend.cwd,)
-    return ()
 
 
 def sandboxed_work_dir(backend: Any) -> str | None:
