@@ -49,6 +49,7 @@ from tests.fakes.tui import (
     approval_interrupt,
     assistant_texts,
     capture_app,
+    choices_interrupt,
     ctrl_c_turn,
     parked_agent,
     scripted_stream,
@@ -1042,7 +1043,7 @@ async def test_approve_all_then_ctrl_c_at_once_grants_nothing(monkeypatch, works
 # The pause, the call it is parked at, and how a Ctrl+C closes it.
 _APPROVAL = (approval_interrupt(1), {}, REJECTED)
 _QUESTION = (
-    ASK,
+    choices_interrupt(["yes"]),
     {"name": "ask_user", "next": ("tools",)},
     ("did not finish", "stopped", False),
 )
@@ -1084,10 +1085,9 @@ async def test_ctrl_c_while_a_dialog_mounts_leaves_no_widget_behind(
     assert turn.input_off is False
 
 
+@pytest.mark.parametrize("was_open", [False, True], ids=["new", "was open"])
 @pytest.mark.parametrize(
-    ("pause", "call", "expected", "was_open"),
-    [(*_APPROVAL, False), (*_APPROVAL, True), (*_QUESTION, False)],
-    ids=["approval", "approval that was open", "question"],
+    ("pause", "call", "expected"), [_APPROVAL, _QUESTION], ids=["approval", "question"]
 )
 async def test_ctrl_c_while_a_dialog_waits_for_the_typing_to_stop(
     monkeypatch, workspace, pause, call, expected, was_open
@@ -1103,7 +1103,7 @@ async def test_ctrl_c_while_a_dialog_waits_for_the_typing_to_stop(
         return app.query_one("#input-row").border_title
 
     def _paste_and_press(app):
-        if app._approval_future is None:
+        if not (app._approval_future or app._ask_user_future):
             return False
         _paste(app)
         app.post_message(Key("ctrl+c", None))  # before the turn has run again
@@ -1119,6 +1119,7 @@ async def test_ctrl_c_while_a_dialog_waits_for_the_typing_to_stop(
         prepare=None if was_open else _paste,
         press=not was_open,
     )
+    assert turn.cancel_requests == 1
     assert len(turn.gateway.requests) == 1
     assert _closed(agent) == [expected]
     assert not turn.input_title

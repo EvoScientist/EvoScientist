@@ -140,6 +140,21 @@ def approval_interrupt(n: int) -> dict:
     }
 
 
+def choices_interrupt(*questions: list[str]) -> dict:
+    """The stream event for multiple-choice questions, each a list of choices."""
+    return {
+        **ASK,
+        "questions": [
+            {
+                "question": f"{choices[0]}?",
+                "type": "multiple_choice",
+                "choices": [{"value": choice} for choice in choices],
+            }
+            for choices in questions
+        ],
+    }
+
+
 def widget_answers(monkeypatch, app, *answers) -> None:
     """The approval widget gives *answers*, one per wait."""
     monkeypatch.setattr(app, "_wait_for_approval", AsyncMock(side_effect=list(answers)))

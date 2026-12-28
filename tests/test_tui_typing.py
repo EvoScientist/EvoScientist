@@ -9,18 +9,19 @@ import pytest
 
 pytest.importorskip("textual")
 
-from textual.events import Event, Key, Paste
+from textual.events import AppBlur, Event, Key, Paste
 
 import EvoScientist.cli.tui_interactive as tui_mod
 from EvoScientist.cli import clipboard
+from EvoScientist.cli.widgets.ask_user_widget import AskUserWidget
 from tests.fakes.common import FakeGraphGateway, no_config_rule
 from tests.fakes.tui import (
     APPROVE,
-    ASK,
     DONE,
     FINISHED_REPLY,
     approval_interrupt,
     capture_app,
+    choices_interrupt,
     finish_turns,
     pausing_stream,
     prepare_app,
@@ -40,11 +41,34 @@ async def _until(condition, seconds=10) -> None:
             await asyncio.sleep(0.01)
 
 
+def _shown(app) -> str:
+    return " ".join(str(widget.render()) for widget in app.query("Static"))
+
+
+def _typing_at(app, pilot, clock, dialog):
+    """Types what is no answer: *dialog* waits for a pause, and opens again."""
+
+    async def _type(*typed):
+        for key in typed:
+            if isinstance(key, Event):
+                app.post_message(key)
+            else:
+                await pilot.press(key)
+        await _until(lambda: app.query_one("#input-row").border_title)
+        assert not app.query(f"{dialog}:focus-within")
+        assert "Esc" not in _shown(app)
+        clock.now += 2
+        await _until(lambda: app.query(f"{dialog}:focus-within"))
+        assert "Esc" in _shown(app)
+
+    return _type
+
+
 @pytest.mark.parametrize(
     ("pause", "dialog", "keys", "answer"),
     [
-        # The input holds a draft, so the arrow keys have to pick an answer. They
-        # start where they do without one: Down goes to "Reject".
+        # The input holds a draft, so the arrow keys have to pick an answer. Down
+        # goes to the second one, as it does without a draft.
         (
             approval_interrupt(1),
             "ApprovalWidget",
@@ -52,10 +76,10 @@ async def _until(condition, seconds=10) -> None:
             {"decisions": APPROVE},
         ),
         (
-            ASK,
+            choices_interrupt(["PDF", "LaTeX"]),
             "AskUserWidget",
-            ["o", "k", "enter"],
-            {"answers": ["ok"], "status": "answered"},
+            ["down", "enter"],
+            {"answers": ["LaTeX"], "status": "answered"},
         ),
     ],
     ids=["approval", "question"],
@@ -112,6 +136,13 @@ async def test_a_dialog_opens_two_seconds_after_the_last_key(
             # Not even Tab brings the list back: it would take the arrow keys.
             await pilot.press("tab")
             assert not completions.display
+            # It gives way to typing, and every key counts again.
+            await pilot.press("x")
+            await _type("backspace")
+            await _type()
+            assert not app.query(f"{dialog}:focus-within")
+            clock.now += 0.5
+            await _until(lambda: app.query(f"{dialog}:focus-within"))
             await pilot.press(*keys)
             await _until(lambda runs=runs: len(gateway.requests) == runs)
 
@@ -132,7 +163,7 @@ async def test_a_dialog_opens_two_seconds_after_the_last_key(
         # An input method hands over a phrase only once it is complete.
         ("", ["\u4f60", "\u597d", "enter"], ["\u4f60\u597d"]),
         ("", [Paste("plot it"), "enter"], ["plot it"]),
-        ("now ", ["ctrl+v", "enter"], ["now plot it"]),
+        ("now ", [Key("ctrl+v", None), Key("enter", None)], ["now plot it"]),
         ("", ["a", "n", "y", "enter"], ["any"]),
         ("", ["3", "backspace", "n", "o", "enter"], ["no"]),
         # Both of them quick keys, but the first has no time to answer.
@@ -169,19 +200,7 @@ async def test_an_open_approval_gives_way_to_typing(
     gateway = FakeGraphGateway(stream=pausing_stream(TWO_APPROVALS))
     async with app.run_test(size=(80, 32)) as pilot:
         prepare_app(app, workspace, gateway)
-        row = app.query_one("#input-row")
-
-        async def _type(*typed):
-            for key in typed:
-                if isinstance(key, Event):
-                    app.post_message(key)
-                else:
-                    await pilot.press(key)
-            await _until(lambda: row.border_title)
-            assert not app.query("ApprovalWidget:focus-within")
-            clock.now += 2
-            await _until(lambda: app.query("ApprovalWidget:focus-within"))
-
+        _type = _typing_at(app, pilot, clock, "ApprovalWidget")
         await _type("g", "o", "enter", *draft)
         await _type(*keys)
         await _type("k", "enter")  # Nothing is left from the first time.
@@ -194,13 +213,69 @@ async def test_an_open_approval_gives_way_to_typing(
         await pilot.press("y")
         await _until(lambda: len(gateway.requests) == 2)
 
-        # Over a draft, Down and Enter refuse as they do without one.
+        # Over a draft, Up goes to "Reject" as Down does: it can be for the draft.
         await _until(lambda: app.query("ApprovalWidget:focus-within"))
         await _type("x")
-        await pilot.press("down", "enter")
+        await pilot.press("up", "enter")
         await finish_turns(app, pilot)
     assert gateway.requests[1].message.resume == {"approval-1": {"decisions": APPROVE}}
     assert [request.message for request in gateway.requests[2:]] == [*sent, "k"]
+
+
+async def test_an_open_question_gives_way_to_typing(monkeypatch, workspace):
+    """While it shows choices. In a text field, typing is the answer."""
+    no_config_rule(monkeypatch)
+    monkeypatch.setattr(clipboard, "get_clipboard_text", lambda: "a paste")
+    app = await capture_app(monkeypatch, workspace)
+    clock = SimpleNamespace(now=0, monotonic=lambda: clock.now)
+    monkeypatch.setattr(tui_mod, "time", clock)
+    questions = choices_interrupt(["delete all", "keep"], ["loss"], ["PDF"])
+    script = [[questions], *[FINISHED_REPLY] * 4]
+    gateway = FakeGraphGateway(stream=pausing_stream(script))
+    compose = AskUserWidget.compose
+
+    def _type_while_it_mounts(self):
+        app.post_message(Key("t", "t"))
+        return compose(self)
+
+    monkeypatch.setattr(AskUserWidget, "compose", _type_while_it_mounts)
+    async with app.run_test(size=(80, 32)) as pilot:
+        prepare_app(app, workspace, gateway)
+        _type = _typing_at(app, pilot, clock, "AskUserWidget")
+        await pilot.press("g", "o", "enter", *"plo")
+        await _until(lambda: app.query_one("#input-row").border_title)
+        clock.now += 2
+        await _until(lambda: "Waits until you stop typing" in _shown(app))
+        assert "delete all" in _shown(app)
+        await _type()
+        # It opened over a draft. Not every terminal tells when it has the focus again.
+        await _type(AppBlur(), "enter")
+        await _type(Key("ctrl+v", None), Key("enter", None))
+        await _type("j")
+        # At once. The next question opens over the same draft.
+        await _type(Key("down", None), Key("enter", None), Key("enter", None))
+        assert "loss?" in _shown(app)
+        await _type("k")
+        assert "your message" in _shown(app)
+        await pilot.press("up", "enter")
+        assert "your message" not in _shown(app)
+        # A click or Shift+Tab doesn't leave a text field, which has its own Ctrl+V.
+        app.copy_to_clipboard("1")
+        await pilot.press("f")
+        await pilot.click(".ask-question-text")
+        for key in ("shift+tab", "ctrl+v", "enter"):
+            app.post_message(Key(key, None))
+        await _until(lambda: "PDF?" in _shown(app))
+        for key in ("up", "enter", *"speed", "enter"):
+            app.post_message(Key(key, key if len(key) == 1 else None))
+        await finish_turns(app, pilot)
+    answer = {"answers": ["keep", "f1", "speed"], "status": "answered"}
+    assert gateway.requests[1].message.resume == {"question-1": answer}
+    assert [request.message for request in gateway.requests[2:]] == [
+        "plot",
+        "a paste",
+        "j",
+    ]
 
 
 @pytest.mark.parametrize(

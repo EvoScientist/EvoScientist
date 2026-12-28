@@ -8,30 +8,28 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from textual import events
 from textual.binding import Binding, BindingType
 from textual.containers import Container  # type: ignore[import-untyped]
 from textual.message import Message  # type: ignore[import-untyped]
-from textual.widget import Widget  # type: ignore[import-untyped]
-from textual.widgets import Static, TextArea  # type: ignore[import-untyped]
+from textual.widgets import Static  # type: ignore[import-untyped]
 
-from .chat_input import ChatTextArea
+from .answer_list import AnswerList
 
 if TYPE_CHECKING:
+    from textual import events
     from textual.app import ComposeResult
 
 # Max length for truncated shell command display
 _COMMAND_TRUNCATE_LENGTH: int = 120
 
 
-class ApprovalWidget(Widget):
+class ApprovalWidget(AnswerList):
     """Widget that displays pending tool approvals and collects user decisions.
 
     Keyboard-driven: y/n or 1/2 quick keys, a/3 or arrow keys to navigate,
     Enter to confirm. Posts ``ApprovalWidget.Decided`` when user chooses.
     """
 
-    can_focus = True
     can_focus_children = False
 
     DEFAULT_CSS = """
@@ -63,11 +61,6 @@ class ApprovalWidget(Widget):
         background: $primary;
         text-style: bold;
     }
-    ApprovalWidget .approval-help {
-        height: 1;
-        color: $text-muted;
-        text-style: italic;
-    }
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [
@@ -83,16 +76,6 @@ class ApprovalWidget(Widget):
         Binding("a", "pick_auto", "Auto-approve", show=False, priority=True),
         Binding("escape", "select_reject", "Reject", show=False),
     ]
-    _BOUND: ClassVar[frozenset[str]] = frozenset(b.key for b in BINDINGS)
-    # The input's keys go on with a draft, except those the chat or the app needs.
-    _DRAFT_KEYS: ClassVar[frozenset[str]] = (
-        frozenset(
-            b.key
-            for b in Binding.make_bindings([*TextArea.BINDINGS, *ChatTextArea.BINDINGS])
-        )
-        - _BOUND
-        - {"pageup", "pagedown", "ctrl+c", "super+c", "ctrl+v"}
-    )
 
     class Decided(Message):
         """Posted when the user approves, rejects, or auto-approves."""
@@ -107,10 +90,8 @@ class ApprovalWidget(Widget):
             self.auto_approve_session = auto_approve_session
 
     def __init__(self, action_requests: list, **kwargs) -> None:
-        super().__init__(disabled=True, **kwargs)  # until open()
+        super().__init__(**kwargs)
         self._action_requests = action_requests
-        self._selected = 0
-        self._draft = False
         self._option_widgets: list[Static] = []
 
     @staticmethod
@@ -153,13 +134,12 @@ class ApprovalWidget(Widget):
                 self._option_widgets.append(widget)
                 yield widget
 
-        yield Static(classes="approval-help")
+        yield self._help
 
     def open(self, *, draft: bool) -> None:
         """Take the keyboard. With a *draft* in the input, letters still go there,
         and so does Enter until an arrow key has picked an answer."""
-        # Nothing is picked over a draft, but Down goes to "Reject" either way.
-        self._pick(-3 if draft else 0, draft=draft)
+        self._pick(-1 if draft else 0, draft=draft)
         self.disabled = False
         # Not focus(), which waits: a key would find neither this nor the input.
         self.screen.set_focus(self)
@@ -168,21 +148,11 @@ class ApprovalWidget(Widget):
         self._selected = option
         self._draft = draft
         self._update_options()
-        self.query_one(".approval-help", Static).update(
+        self._help.update(
             "↑/↓ then Enter to answer · Esc reject · other keys go to your message"
             if draft
             else "↑/↓/a navigate · Enter select · y/n quick keys · Esc reject"
         )
-
-    def takes(self, event: events.Key | events.Paste) -> bool:
-        """Whether the event is for the approval and not text for the input."""
-        if isinstance(event, events.Paste):
-            return False
-        if event.key == "enter":
-            return self._selected >= 0
-        if self._draft:
-            return not (event.is_printable or event.key in self._DRAFT_KEYS)
-        return not event.is_printable or event.key in self._BOUND
 
     def _update_options(self) -> None:
         n = len(self._action_requests)
@@ -203,11 +173,11 @@ class ApprovalWidget(Widget):
                 widget.add_class("approval-option-selected")
 
     def action_move_up(self) -> None:
-        self._selected = (self._selected - 1) % 3
+        self._move(-1, 3)
         self._update_options()
 
     def action_move_down(self) -> None:
-        self._selected = (self._selected + 1) % 3
+        self._move(1, 3)
         self._update_options()
 
     def action_select(self) -> None:

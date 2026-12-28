@@ -23,6 +23,7 @@ ENTER = "\r"
 ESCAPE = "\x1b"
 CTRL_C = "\x03"
 CTRL_D = "\x04"
+CTRL_P = "\x10"  # Up, for a list.
 BACKSPACE = "\x7f"
 NEW_LINE = ESCAPE + ENTER  # Alt+Enter
 PASTE_START, PASTE_END = ESCAPE + "[200~", ESCAPE + "[201~"
@@ -221,11 +222,18 @@ def test_an_open_choice_gives_way_to_typing(
 @pytest.mark.parametrize(
     ("typed_ahead", "keys", "resumed", "sent"),
     [
-        # Down goes to "Reject", as it does without a draft.
+        # Over a draft, either arrow key goes to "Reject".
         ("plot", ESCAPE + SHIFT_PAGE_UP + ESCAPE + DOWN + ENTER, [], "plot it"),
+        ("plot", UP + ENTER, [], "plot it"),
+        ("plot", CTRL_P + ENTER, [], "plot it"),
         (UP, ENTER, [{"i1": APPROVED}], " it"),
     ],
-    ids=["an arrow key picks an answer over a draft", "an arrow key is no draft"],
+    ids=[
+        "Down over a draft",
+        "Up over a draft",
+        "Ctrl+P over a draft",
+        "an arrow key is no draft",
+    ],
 )
 def test_an_open_choice_is_answered(
     monkeypatch, terminal, typed_ahead, keys, resumed, sent

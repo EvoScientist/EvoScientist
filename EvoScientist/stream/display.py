@@ -476,6 +476,14 @@ def _give_way_to_typing(question: Any, typed: list[Any]) -> Any:
     for key in ("j", "k"):
         bindings.add(key, eager=True)(_typed)
     bindings.add("enter", eager=True, filter=nothing_picked)(_typed)
+
+    @bindings.add("up", eager=True, filter=nothing_picked)
+    @bindings.add("c-p", eager=True, filter=nothing_picked)
+    def _to_second(event: Any) -> None:
+        # The key can be meant for the draft, and an approval's last choice is for
+        # the whole session.
+        choices.pointed_at = 1
+
     for key in _EDITING_KEYS:
         bindings.add(key, eager=True, filter=draft)(_typed)
 
@@ -568,7 +576,7 @@ async def _ask_when_typing_stops(question: Any, typed: list[Any]) -> Any:
             return None
         if choices is not None:
             # An unfinished line gets the next Enter, unless an arrow key picks a
-            # choice. Down goes to the second one either way.
+            # choice: from none, Up and Down go to the second one.
             choices.pointed_at = -choices.choice_count if _ends_unfinished(typed) else 0
         question.application.erase_when_done = False
         answer = await question.ask_async()
