@@ -441,6 +441,14 @@ def _is_text(press: Any) -> bool:
     return press.key == Keys.BracketedPaste or not isinstance(press.key, Keys)
 
 
+def _choices_in(app: Any) -> Any:
+    """The list of choices that *app* shows, or None if it takes text."""
+    from questionary.prompts.common import InquirerControl
+
+    controls = app.layout.find_all_controls()
+    return next((c for c in controls if isinstance(c, InquirerControl)), None)
+
+
 def _give_way_to_typing(question: Any, typed: list[Any]) -> Any:
     """Make a list of choices end with ``_TYPING`` at a key that is text, or goes on
     with a draft in *typed*, and leave the key unread.
@@ -450,11 +458,9 @@ def _give_way_to_typing(question: Any, typed: list[Any]) -> Any:
     from prompt_toolkit.filters import Condition
     from prompt_toolkit.key_binding import KeyBindings, merge_key_bindings
     from prompt_toolkit.keys import Keys
-    from questionary.prompts.common import InquirerControl
 
     app = question.application
-    controls = app.layout.find_all_controls()
-    choices = next((c for c in controls if isinstance(c, InquirerControl)), None)
+    choices = _choices_in(app)
     if choices is None:
         return None
     bindings = KeyBindings()
@@ -605,6 +611,8 @@ def _run_owned_questionary_prompt(
         get_app_or_none,
         in_terminal,
     )
+    from prompt_toolkit.input.typeahead import get_typeahead
+    from prompt_toolkit.key_binding.key_processor import KeyPress
 
     prompt_handle: RuntimeHandle[Any] | None = None
 
@@ -628,9 +636,22 @@ def _run_owned_questionary_prompt(
         finally:
             input_prompt.key_processor.before_key_press -= _saw_key
 
-    async def _ask_over_input_prompt() -> Any:
+    async def _ask_over_input_prompt(input_prompt: Any) -> Any:
+        # What is typed goes on with the line in the input prompt. A picker would
+        # take it for an answer.
+        takes_text = _choices_in(input_prompt) is None
+        line = input_prompt.current_buffer.text
+        ahead = [KeyPress(char) for char in line[-1:]] if takes_text else typed
+        start = len(ahead)
         async with in_terminal():
-            return await _ask_when_typing_stops(question, typed)
+            answer = await _ask_when_typing_stops(question, ahead)
+        # Read together with the answer. A second Enter would send the line.
+        typed.extend(get_typeahead(input_prompt.input))
+        if takes_text and answer is not None:
+            # The input prompt runs already, so it does not look at the typeahead.
+            input_prompt.key_processor.feed_multiple(ahead[start:])
+            input_prompt.key_processor.process_keys()
+        return answer
 
     async def _ask() -> Any:
         # Submitting a line or closing a picker can change which prompt is open.
@@ -640,7 +661,7 @@ def _run_owned_questionary_prompt(
                 # The input prompt can only step aside on its own loop.
                 return await asyncio.wrap_future(
                     asyncio.run_coroutine_threadsafe(
-                        _ask_over_input_prompt(), input_prompt.loop
+                        _ask_over_input_prompt(input_prompt), input_prompt.loop
                     )
                 )
         return await _ask_when_typing_stops(question, typed)

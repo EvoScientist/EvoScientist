@@ -15,6 +15,7 @@ from prompt_toolkit.patch_stdout import patch_stdout
 from EvoScientist.runtime import AsyncRuntime
 from EvoScientist.stream import display as display_mod
 
+CTRL_C = "\x03"
 DOWN = "\x1b[B"
 ENTER = "\r"
 SCOPE = "question-over-input-prompt"
@@ -68,14 +69,14 @@ def _input_prompt() -> PromptSession:
     return session
 
 
-def _ask(runtime: AsyncRuntime):
+def _ask(runtime: AsyncRuntime, typed: list | None = None):
     """Ask from a worker thread, as a turn of the classic CLI does."""
     question = questionary.select("Approval required", choices=["Approve", "Reject"])
     answer = asyncio.create_task(
         asyncio.to_thread(
             display_mod._run_owned_questionary_prompt,
             question,
-            [],
+            [] if typed is None else typed,
             runtime=runtime,
             cancel_scope=SCOPE,
         )
@@ -180,3 +181,69 @@ async def test_typing_into_the_input_prompt_holds_the_question_back(
         terminal.send_text(DOWN + ENTER)
         async with asyncio.timeout(10):
             assert await answer == "Reject"
+
+
+@pytest.mark.parametrize(
+    ("held", "keys"),
+    [("plot it", ENTER), ("plot ", "it" + ENTER), ("", "plot it" + ENTER)],
+    ids=["an Enter", "the rest", "all of it"],
+)
+async def test_an_open_question_gives_way_to_typing(runtime, terminal, held, keys):
+    """What is typed goes on with the line that the input prompt holds."""
+    session = _input_prompt()
+    line = asyncio.create_task(session.prompt_async("> "))
+    await _until(lambda: session.app.is_running)
+    terminal.send_text(held)
+    await _until(lambda: session.default_buffer.text == held)
+
+    question, answer = _ask(runtime)
+    await _until(lambda: question.is_running)
+    terminal.send_text(keys)
+    await _until(lambda: not question.is_running)
+    await _until(lambda: question.is_running)
+    terminal.send_text(DOWN + ENTER)
+    async with asyncio.timeout(10):
+        assert await answer == "Reject"
+        assert await line == "plot it"
+
+
+async def test_ctrl_c_at_a_question_that_came_back_sends_nothing(runtime, terminal):
+    session = _input_prompt()
+    line = asyncio.create_task(session.prompt_async("> "))
+    await _until(lambda: session.app.is_running)
+    terminal.send_text("plot ")
+    await _until(lambda: session.default_buffer.text == "plot ")
+
+    question, answer = _ask(runtime)
+    await _until(lambda: question.is_running)
+    terminal.send_text("it" + ENTER)
+    await _until(lambda: not question.is_running)
+    await _until(lambda: question.is_running)
+    terminal.send_text(CTRL_C)
+    async with asyncio.timeout(10):
+        assert await answer is None
+        await _until(lambda: session.app.is_running)
+        terminal.send_text("now" + ENTER)
+        assert await line == "plot now"
+
+
+async def test_a_picker_does_not_take_what_is_typed_at_the_question(runtime, terminal):
+    picker = questionary.select("Delete which?", choices=["one", "two"])
+    picker.application.ttimeoutlen = 0  # As for the input prompt.
+    picked = asyncio.create_task(picker.ask_async())
+    await _until(lambda: picker.application.is_running)
+
+    typed = []
+    question, answer = _ask(runtime, typed)
+    await _until(lambda: question.is_running)
+    terminal.send_text("j" + ENTER)
+    await _until(lambda: not question.is_running)
+    await _until(lambda: question.is_running)
+    terminal.send_text(DOWN + ENTER + "k")  # The last one is typed too early.
+    async with asyncio.timeout(10):
+        assert await answer == "Reject"
+        assert [press.data for press in typed] == ["j", ENTER, "k"]
+        await asyncio.sleep(0.2)
+        assert not picked.done()
+        terminal.send_text(ENTER)
+        assert await picked == "one"
