@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from rich.text import Text
 from textual.binding import Binding, BindingType
 from textual.containers import Container  # type: ignore[import-untyped]
 from textual.message import Message  # type: ignore[import-untyped]
@@ -129,9 +130,10 @@ class ApprovalWidget(Widget):
                 cmd_str = str(command)
                 if len(cmd_str) > _COMMAND_TRUNCATE_LENGTH:
                     cmd_str = cmd_str[:_COMMAND_TRUNCATE_LENGTH] + "..."
-                label = f"[bold #f59e0b]{cmd_str}[/bold #f59e0b]"
+                # Read as markup, "[a-z]*" would show as "*", and "[/s]" would raise.
+                label = Text(cmd_str, style="bold #f59e0b")
             else:
-                label = f"[bold]{name}[/bold]"
+                label = Text(name, style="bold")
             yield Static(label, classes="approval-command")
 
         # Options as Static text (not buttons)
