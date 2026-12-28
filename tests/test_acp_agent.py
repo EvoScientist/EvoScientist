@@ -296,7 +296,11 @@ async def test_ask_mode_follows_the_allow_list_and_no_blanket_approval(
         ("delete", {"paths": ["/x"]}, False),
         ("schedule_task", {"paths": ["/x"]}, False),
         ("start_async_task", {"paths": ["/x"]}, False),
-        ("execute", {"command": "echo", "extra_write_paths": ["/x", "~/y"]}, False),
+        (
+            "execute",
+            {"command": "echo", "extra_write_paths": ["/x, /y", "~/y", '/q"r']},
+            False,
+        ),
     ],
 )
 async def test_permission_offers_a_session_grant_except_for_always_ask_tools(
@@ -312,9 +316,12 @@ async def test_permission_offers_a_session_grant_except_for_always_ask_tools(
 
     kinds = {option.kind for option in editor.asked[0].options}
     assert ("allow_always" in kinds) is grantable
-    # The paths in full, also where only the title is shown (a folded call).
+    # The paths in full, also where only the title is shown (a folded call),
+    # each quoted: a path may hold ", " or a quote.
     if "extra_write_paths" in args:
-        assert editor.asked[0].tool_call.title.endswith("(also writes /x, ~/y)")
+        assert editor.asked[0].tool_call.title.endswith(
+            '(also writes "/x, /y", "~/y", "/q\\"r")'
+        )
 
 
 @pytest.mark.parametrize(

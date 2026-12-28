@@ -1250,8 +1250,10 @@ class EvoScientistAgent:
         extra = shown_extra_write_paths(request)
         title = tool_title(name, args)
         if extra:
-            # Also on a sub-agent's call folded onto its task's card.
-            title += f" (also writes {', '.join(extra)})"
+            # Also on a sub-agent's call folded onto its task's card. Quoted:
+            # a path may hold ", " too (backslashes are escaped already).
+            quoted = ", ".join('"' + path.replace('"', '\\"') + '"' for path in extra)
+            title += f" (also writes {quoted})"
         # A sub-agent's call is asked in its child session, which showed it;
         # without child sessions it is shown on its ``task``, and only the
         # title changes, so the task card keeps its kind and input.
