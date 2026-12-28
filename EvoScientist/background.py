@@ -32,6 +32,8 @@ from typing import TYPE_CHECKING, Any, Final
 
 import psutil
 
+from .message_meta import encodable
+
 if TYPE_CHECKING:
     from .sandbox import Sandbox
 
@@ -352,7 +354,7 @@ def launch(
 
     proc = BgProcess(
         process_id=process_id,
-        name=name or command[:40],
+        name=encodable(name or command[:40]),
         command=command,
         popen=popen,
         pid=pid,

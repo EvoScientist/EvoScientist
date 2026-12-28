@@ -23,6 +23,8 @@ import subprocess
 import sys
 from typing import TYPE_CHECKING, Any
 
+from ..message_meta import encodable
+
 if TYPE_CHECKING:
     from textual.app import App
 
@@ -154,7 +156,7 @@ def copy_selection_to_clipboard(app: App) -> None:
             continue
         text, _ = result
         if text.strip():
-            selected_texts.append(text)
+            selected_texts.append(encodable(text))
 
     if not selected_texts:
         return

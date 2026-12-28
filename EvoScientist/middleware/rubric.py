@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import warnings
 from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Annotated, Any, NotRequired
@@ -21,10 +22,12 @@ import httpx
 from deepagents.middleware.rubric import (
     GRADER_SYSTEM_PROMPT,
     RUBRIC_GRADER_MESSAGE_SOURCE,
-    GraderResponse,
+    CriterionEval,
+    CriterionFail,
     RubricMiddleware,
     RubricState,
 )
+from deepagents.middleware.rubric import GraderResponse as _UpstreamGraderResponse
 from langchain.agents import create_agent
 from langchain.agents.middleware.types import (
     AgentMiddleware,
@@ -35,6 +38,7 @@ from langchain.agents.structured_output import ProviderStrategy, ToolStrategy
 from langchain_core.messages import AIMessage
 from langgraph.errors import GraphBubbleUp
 from langgraph_sdk.errors import NotFoundError
+from pydantic import Field, TypeAdapter, WithJsonSchema
 
 from ..message_meta import message_source
 from ..rubric_session import thread_goal
@@ -47,26 +51,32 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-# Read-only slice of the filesystem tools handed to the grader. A rubric names
-# its deliverables, so reading them is enough; ``grep``/``glob`` invited
-# whole-workspace scans (15s timeouts per call on large workspaces).
-GRADER_TOOLS = ("ls", "read_file")
+# Read-only slice of the filesystem tools handed to the grader, each with its path
+# argument. A rubric names its deliverables, so reading them is enough; ``grep``/``glob``
+# invited whole-workspace scans (15s timeouts per call on large workspaces).
+GRADER_TOOLS = {"ls": "path", "read_file": "file_path"}
 
-# Structured-output strategy per OpenRouter model family. langchain picks the
-# grader's strategy from the model profile plus a model-name regex table, and
-# OpenRouter breaks each family differently: Gemini tool schemas lose the
-# criteria ``oneOf`` (every entry comes back null), Anthropic JSON mode returns
-# non-JSON, OpenAI's strict JSON mode rejects that ``oneOf`` with a 400; Muse
-# Spark answers only through JSON mode and Qwen only through a tool call. Verified
-# live 2026-09-04, 2026-09-26 and 2026-10-16. Passed explicitly because a
-# profile pin loses to the name regex (``anthropic/claude-fable-5``).
-_OPENROUTER_GRADER_STRATEGY: dict[str, type[ProviderStrategy] | type[ToolStrategy]] = {
-    "google/": ProviderStrategy,
-    "anthropic/": ToolStrategy,
-    "openai/": ToolStrategy,
-    "meta/muse-spark": ProviderStrategy,
-    "qwen/": ToolStrategy,
-}
+# OpenRouter families that give the verdict in JSON mode; the others call a tool,
+# since in JSON mode many models answer at once, without opening a file. Most Claude 5.x
+# reject a forced tool call and Muse Spark rarely makes one; both do open files first.
+_OPENROUTER_JSON_MODE_GRADERS = ("claude", "muse-spark")
+
+# A link, or a file name by its usual ending (captured). ``Node.js``, ``response.json()``
+# and ``J.R. Smith`` name no file. ASCII, as Chinese puts no space around either one; a
+# backslash ends a link, as the text of a verdict has its line breaks escaped.
+_LINK_OR_FILE = re.compile(
+    r"(?:://|www\.)[!-\[\]-~]+"
+    r"|\S\.(md|txt|log|rst|tex|bib|pdf|docx|pptx|html|csv|tsv|xlsx|jsonl?|ya?ml|toml"
+    r"|xml|parquet|np[yz]|h5|hdf5|mat|nc|pkl|pth?|ckpt|safetensors|py|ipynb|[rq]md"
+    r"|(?<!\b\w\.)r|jl|sh|sql|cpp|png|jpe?g|tiff?|eps|svg|gif|webp|zip|gz)"
+    r"(?!_*[a-z0-9]|\(\))",
+    re.ASCII | re.IGNORECASE,
+)
+_OPEN_FILES_FIRST = (
+    "A previous attempt was rejected because it called neither `ls` nor `read_file` "
+    "before its verdict. The first call of this attempt must be `ls` or `read_file`, "
+    "not `GraderResponse`."
+)
 
 # Model calls one grader attempt may spend before the run fails closed with
 # ``grader_error``. Without it a parse-error retry loop inherits the graph's
@@ -171,40 +181,6 @@ GRADER_FILE_CHECK_PROMPT = (
     "other files or directories."
 )
 
-# OpenRouter ids for which neither strategy yields a verdict (re-probed 2026-09-22,
-# sonnet-5.5 probed 2026-09-29, qwen3.8-flash and muse-wonder 2026-10-16,
-# fable-5.2 2026-11-09): these Claude routes reject forced ``tool_choice`` and
-# their JSON mode rejects the grader schema's ``oneOf``; qwen3.8-flash returns
-# no parsable verdict either way, and muse-wonder's JSON mode often runs away
-# into an unparsable reply hundreds of thousands of tokens long. Exact ids, not
-# families: ``anthropic/claude-fable-5`` and the native ``claude-fable-5-1`` /
-# ``claude-opus-5-5`` grade fine.
-_OPENROUTER_UNGRADABLE_IDS = (
-    "anthropic/claude-fable-5.2",
-    "anthropic/claude-fable-5.1",
-    "anthropic/claude-opus-5.5",
-    "anthropic/claude-sonnet-5.5",
-    "qwen/qwen3.8-flash",
-    "meta/muse-wonder",
-)
-
-
-def _warn_if_grader_unsupported(model: BaseChatModel) -> None:
-    from EvoScientist.llm.errors import _provider_from_model
-
-    if _provider_from_model(model) != "openrouter":
-        return
-    model_id = (getattr(model, "model_name", None) or "").lower()
-    if model_id in _OPENROUTER_UNGRADABLE_IDS:
-        logger.warning(
-            "rubric: grader model %s via OpenRouter cannot return "
-            "structured verdicts; rubric runs will end in grader_error. Set "
-            "auxiliary_model to another model (claude-haiku-5.5, GPT and Gemini "
-            "grade through OpenRouter), or use this model's native provider if "
-            "it has one.",
-            model_id,
-        )
-
 
 def _without_reasoning(messages: list) -> list:
     """Drop reasoning: the transcript shows each block only as a ``(reasoning)``
@@ -226,17 +202,48 @@ def _without_reasoning(messages: list) -> list:
     return cleaned
 
 
+# Upstream has one shape for a passed criterion and one for a failed one. Some
+# providers only ever fill the first, so a failed check came back as passed, and
+# others reject the union.
+_CRITERION_SCHEMA = TypeAdapter(CriterionFail).json_schema() | {
+    "title": "Criterion",
+    "description": "Verdict on one criterion. `gap` is empty when it passed.",
+}
+_CRITERION_SCHEMA["properties"]["passed"] = {"type": "boolean"}
+
+
+class GraderResponse(_UpstreamGraderResponse):
+    """The verdict on the work."""
+
+    criteria: Annotated[
+        list[CriterionEval],
+        WithJsonSchema({"type": "array", "items": _CRITERION_SCHEMA}),
+    ] = Field(description=_UpstreamGraderResponse.model_fields["criteria"].description)
+    _opened_files: bool = False
+    _told_to_open_files: bool = False
+
+
+def _decided_blind(state: Any, graded: GraderResponse) -> bool:
+    """Whether a verdict about files comes from a grader that opened none."""
+    if graded._opened_files:
+        return False
+    if graded._told_to_open_files:
+        # ``failed`` twice: the checklist itself cannot be graded, files or not.
+        return graded.result != "failed"
+    text = f"{state['rubric']}\n{state.get('_rubric_evaluations')}\n{graded}"
+    return any(match[1] for match in _LINK_OR_FILE.finditer(text))
+
+
 def _grader_strategy(model: BaseChatModel) -> ProviderStrategy | ToolStrategy | None:
     """Explicit grader strategy on OpenRouter routes; ``None`` defers to langchain."""
     from EvoScientist.llm.errors import _provider_from_model
 
     if _provider_from_model(model) != "openrouter":
         return None
-    model_id = (getattr(model, "model_name", None) or "").lower()
-    for prefix, strategy in _OPENROUTER_GRADER_STRATEGY.items():
-        if model_id.startswith(prefix):
-            return strategy(GraderResponse)
-    return None
+    model_id = (getattr(model, "model_name", None) or model.model).lower()
+    if any(family in model_id for family in _OPENROUTER_JSON_MODE_GRADERS):
+        return ProviderStrategy(GraderResponse)
+    return ToolStrategy(GraderResponse)
 
 
 # How a marked run picks its checklist: the input text, the checklists saved
@@ -331,12 +338,11 @@ class EvoRubricMiddleware(RubricMiddleware):
     ``_ensure_grader`` mirrors upstream except for the model and
     ``response_format``: a bare ``GraderResponse`` there lets langchain choose
     the strategy, which is wrong on OpenRouter (see
-    ``_OPENROUTER_GRADER_STRATEGY``) and native DeepSeek (see
+    ``_OPENROUTER_JSON_MODE_GRADERS``) and native DeepSeek (see
     ``structured_output_for``).
     """
 
     state_schema = EvoRubricState
-    _warned_unsupported = False
 
     def __init__(
         self,
@@ -356,12 +362,6 @@ class EvoRubricMiddleware(RubricMiddleware):
         self._task_status = task_status
         self._process_status = process_status
         self._server_available = server_available
-
-    def _warn_unsupported_once(self, state: Any) -> None:
-        if self._warned_unsupported or not state.get("rubric"):
-            return
-        self._warned_unsupported = True
-        _warn_if_grader_unsupported(self._model)
 
     def _ungraded_run_update(self, state: Any) -> tuple[bool, dict[str, Any] | None]:
         """Whether this run must not be graded, and the update that drops its rubric."""
@@ -384,7 +384,6 @@ class EvoRubricMiddleware(RubricMiddleware):
 
     def _start_of_run(self, state: Any) -> dict[str, Any] | None:
         if not self._require_run_marker:
-            self._warn_unsupported_once(state)
             return super()._reset_for_new_rubric({**state, "_active_rubric": None})
         config = rubric_run_config()
         if config is None:
@@ -407,7 +406,6 @@ class EvoRubricMiddleware(RubricMiddleware):
             update.update(self._select_for_thread(state, view))
         else:
             update.update(self._select_for_followup(view))
-        self._warn_unsupported_once({**view, **update})
         return update or None
 
     def _select_for_thread(self, state: Any, view: Any) -> dict[str, Any]:
@@ -735,6 +733,48 @@ class EvoRubricMiddleware(RubricMiddleware):
             {**state, "messages": _without_reasoning(messages)}, iteration, correction
         )
 
+    @staticmethod
+    def _extract_graded(result):
+        graded = RubricMiddleware._extract_graded(result)
+        request, *replies = result["messages"]
+        graded._told_to_open_files = _OPEN_FILES_FIRST in request.text
+        # A file opened in the same turn as the verdict was not read before it, and a
+        # call that lacks its path opens nothing.
+        *earlier, _verdict = (m for m in replies if isinstance(m, AIMessage))
+        graded._opened_files = any(
+            isinstance(call["args"].get(GRADER_TOOLS.get(call["name"])), str)
+            for m in earlier
+            for call in m.tool_calls
+        )
+        return graded
+
+    @staticmethod
+    def _usability_correction(state, graded):
+        """Upstream grades once more when this returns a correction."""
+        if _decided_blind(state, graded):
+            return _OPEN_FILES_FIRST
+        return RubricMiddleware._usability_correction(state, graded)
+
+    @staticmethod
+    def _log_coverage_retry(state, iteration, correction):
+        # Upstream warns, and the CLI prints warnings: the user would see this note.
+        logger.info("rubric: grading pass %s once more: %s", iteration + 1, correction)
+
+    def _finalize_evaluation(self, graded, state, runtime, grading_run_id, iteration):
+        if _decided_blind(state, graded):
+            return self._end_ungraded(
+                runtime,
+                state,
+                grading_run_id,
+                iteration,
+                "the grader decided about files without opening any, and grading once "
+                "more did not help; if this keeps happening, set auxiliary_model to "
+                "another model",
+            )
+        return super()._finalize_evaluation(
+            graded, state, runtime, grading_run_id, iteration
+        )
+
     def _final_cleanup(self, state: Any) -> dict[str, Any]:
         """The checklist belongs to the run that carried it; ``next`` to its own grading."""
         update: dict[str, Any] = {"rubric": None, "_rubric_grading": None}
@@ -778,7 +818,7 @@ class EvoRubricMiddleware(RubricMiddleware):
         return {**update, **self._final_cleanup(state)}
 
     def _end_ungraded(self, runtime, state, grading_run_id, iteration, reason):
-        """End a grading the grader was never called for, as a ``grader_error``."""
+        """End a grading that has no verdict to go by, as a ``grader_error``."""
         logger.warning("rubric: grading ended without a verdict: %s", reason)
         evaluation: RubricEvaluation = {
             "grading_run_id": grading_run_id,
@@ -853,9 +893,9 @@ class _GraderCallBudget(AgentMiddleware):
 
     Counts the ``AIMessage``s already in the request, so the budget is per
     grader invocation by construction and no per-run state is needed. Raised
-    on the first attempt it surfaces as ``grader_error``; raised on the
-    coverage retry, upstream ``_grade`` swallows it and downgrades the first
-    (unusable) verdict to ``needs_revision`` instead. Both terminate.
+    on the first attempt it surfaces as ``grader_error``; raised on the retry
+    of an unusable verdict, upstream ``_grade`` swallows it and that first
+    verdict decides how the grading ends. Both terminate.
     """
 
     name = "rubric_grader_budget"
