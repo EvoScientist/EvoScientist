@@ -4139,8 +4139,8 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         True on a graph built with ``never_pauses``, and per call on a run
         with HITL suppressed (``auto_mode`` or ``auto_approve``, which
         ``dangerous_mode`` sets). Such a run has the dangerous-command check
-        on its commands. A person's own "approve all" or allow list does not
-        count: that run can still pause.
+        on its commands, unless the backend is ``dangerous``. A person's own
+        "approve all" or allow list does not count: that run can still pause.
         """
         return self._never_pauses or is_hitl_suppressed()
 

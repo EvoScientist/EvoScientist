@@ -240,7 +240,7 @@ def decisions_after_human_approval(
     decided those — or no verdict) are approved. The session-grant fast-path
     in :meth:`ApprovalPolicy.decision_snapshot` never prompts, so an
     explicit "Approve all" grant keeps its blanket semantics and does not
-    come through here.
+    come through here, except for a card that holds ``extra_write_paths``.
     """
     if not policy_rejections:
         return approve_decisions(action_requests)
@@ -384,7 +384,7 @@ def _resolve_one_action_request(req: dict, settings: ApprovalSettings) -> dict |
     :func:`~EvoScientist.backends.resolve_action_decision`: allow-list
     token-boundary match, dangerous commands rejected with a reason under
     ``auto_approve``. ``None`` covers PROMPT verdicts, always-prompt tools,
-    and malformed requests.
+    calls with ``extra_write_paths``, and malformed requests.
     """
     from ..backends import is_extra_write_paths_call
     from ..config.settings import HITL_ALWAYS_PROMPT_TOOLS, HITL_SHELL_TOOLS
@@ -494,9 +494,10 @@ class ApprovalPolicy:
 
         A session grant approves everything with no rejections (an explicit
         interactive choice that never prompts, so its blanket semantics are
-        preserved), except a card that holds ``extra_write_paths``. Empty requests return ``([], {})`` before the grant
-        branch: :func:`approve_decisions` floors its length at 1, which
-        would produce one decision for zero requests and trip
+        preserved), except a card that holds ``extra_write_paths``. Empty
+        requests return ``([], {})`` before the grant branch:
+        :func:`approve_decisions` floors its length at 1, which would produce
+        one decision for zero requests and trip
         ``HumanInTheLoopMiddleware``'s count check.
         """
         from ..backends import asks_a_person
@@ -516,8 +517,8 @@ class ApprovalPolicy:
     ) -> list[dict] | None:
         """Return ``decisions`` when the policy can auto-resolve; ``None`` to prompt.
 
-        A session grant approves everything (explicit interactive choice).
-        Otherwise the config policy's per-request decisions are returned
+        A session grant approves everything (explicit interactive choice),
+        except a card that holds ``extra_write_paths``. Otherwise the config policy's per-request decisions are returned
         as-is: approve-all under ``dangerous_mode`` / allow-list /
         ``auto_approve`` rules — and, critically, REJECT decisions with a
         reason for dangerous commands under ``auto_approve``.

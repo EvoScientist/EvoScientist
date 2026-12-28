@@ -1247,7 +1247,7 @@ class EvoScientistAgent:
         assert self._conn is not None
         name = str(request.get("name") or "")
         args = request.get("args") if isinstance(request.get("args"), Mapping) else {}
-        extra = shown_extra_write_paths({"name": name, "args": dict(args)})
+        extra = shown_extra_write_paths(request)
         title = tool_title(name, args)
         if extra:
             # Also on a sub-agent's call folded onto its task's card.
