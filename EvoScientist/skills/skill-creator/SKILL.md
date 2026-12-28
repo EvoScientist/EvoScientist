@@ -384,7 +384,7 @@ Take `best_description` from the JSON output and update the skill's SKILL.md fro
 
 ### Install
 
-Once the skill is ready, install it by its folder's full path (`pwd` inside the folder prints it):
+Once the skill is ready, install it by its folder's full path (`pwd` inside the folder prints it; in `cmd.exe`, `cd` without an argument does):
 
 ```
 skill_manager(action="install", source="<full path of the skill folder>")
