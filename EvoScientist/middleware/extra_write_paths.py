@@ -127,6 +127,13 @@ def _check(
     return list(dict.fromkeys(found))
 
 
+def _saved(request: ModelRequest) -> bool:
+    """Whether the state holds verdicts from an earlier reply."""
+    return bool(
+        (getattr(request, "state", None) or {}).get("extra_write_paths_verdicts")
+    )
+
+
 def _verdict(call: dict[str, Any], state: Any) -> str | list[str] | None:
     """The verdict kept for *call* before the card, if any."""
     return (state.get("extra_write_paths_verdicts") or {}).get(call["id"])
@@ -201,11 +208,13 @@ class ExtraWritePathsMiddleware(AgentMiddleware):
         return request.override(tools=[_extended(tool) for tool in request.tools])
 
     def _checked(
-        self, response: ModelResponse
+        self, response: ModelResponse, saved: bool
     ) -> ModelResponse | ExtendedModelResponse:
         """Keep each verdict, and put the resolved paths on the call, so the
         card shows the folders that will be bound. Not an ``after_model``
-        hook: that is a graph node, one more step and checkpoint per reply."""
+        hook: that is a graph node, one more step and checkpoint per reply.
+        Each reply replaces the *saved* verdicts, also with none: a later call
+        may reuse an earlier call's id."""
         verdicts: dict[str, str | list[str]] = {}
 
         def checked(call: Any) -> Any:
@@ -222,7 +231,7 @@ class ExtraWritePathsMiddleware(AgentMiddleware):
             else m
             for m in response.result
         ]
-        if not verdicts:
+        if not verdicts and not saved:
             return response
         return ExtendedModelResponse(
             model_response=replace(response, result=result),
@@ -234,7 +243,8 @@ class ExtraWritePathsMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelResponse | ExtendedModelResponse:
-        return self._checked(handler(self._with_field(request)))
+        response = handler(self._with_field(request))
+        return self._checked(response, _saved(request))
 
     async def awrap_model_call(
         self,
@@ -242,7 +252,7 @@ class ExtraWritePathsMiddleware(AgentMiddleware):
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse | ExtendedModelResponse:
         response = await handler(await asyncio.to_thread(self._with_field, request))
-        return await asyncio.to_thread(self._checked, response)
+        return await asyncio.to_thread(self._checked, response, _saved(request))
 
     def _paths(self, request: ToolCallRequest) -> tuple[str, ...] | ToolMessage:
         """The paths to add for a call that carries the field, or its refusal."""

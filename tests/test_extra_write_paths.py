@@ -560,6 +560,7 @@ async def test_under_the_grant_a_refused_field_leaves_the_message_to_the_grant(
     [
         ("main agent", "execute", "execute", "docs", None),
         ("sync sub-agent", "execute", "execute", "docs", None),
+        ("after a refused call with the same id", "execute", "execute", "docs", None),
         ("main agent", "run_in_background", "execute", "docs", None),
         ("main agent", "execute", "execute", "data", "EvoScientist's data folder"),
         (
@@ -573,6 +574,7 @@ async def test_under_the_grant_a_refused_field_leaves_the_message_to_the_grant(
     ids=[
         "paths added",
         "paths added in a sub-agent",
+        "an earlier refusal under a reused id",
         "renamed to execute",
         "edited to a refused path",
         "renamed to run_in_background",
@@ -587,6 +589,12 @@ async def test_a_reviewers_edit_is_checked_and_its_paths_are_added(
     if where == "sync sub-agent":
         task = _call("t1", "task", subagent_type="general-purpose", description="go")
         script.insert(0, AIMessage("", tool_calls=[task]))
+    elif where.startswith("after a refused call"):
+        # Refused before any card; the later call reuses its id.
+        refused = _call(
+            "c1", "execute", command="echo x", extra_write_paths=[str(paths.DATA_DIR)]
+        )
+        script.insert(0, AIMessage("", tool_calls=[refused]))
     agent = _agent(tmp_path, script)
     (tmp_path / "ws" / "docs").symlink_to(outside)
     path = str(paths.DATA_DIR) if target == "data" else target
