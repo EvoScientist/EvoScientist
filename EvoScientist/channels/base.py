@@ -157,7 +157,8 @@ def classify_media(ext: str) -> str | None:
 def media_path(media_dir: Path, filename: str) -> Path:
     """Ensure *media_dir* exists and return a path inside it."""
     media_dir.mkdir(parents=True, exist_ok=True)
-    return media_dir / filename.replace("\\", "_").replace("/", "_")
+    # All that Windows refuses in a name, the separators included.
+    return media_dir / re.sub(r'[\x00-\x1f\\/:*?"<>|]', "_", filename)
 
 
 # Fixed allowance for prefixes added by current and future channel callers.
