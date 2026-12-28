@@ -62,7 +62,8 @@ def _parse_inline_text(text: str) -> list[dict]:
         r"|\*\*(.+?)\*\*"  # bold
         r"|~~(.+?)~~"  # strikethrough
         rf"|{MARKDOWN_LINK}"  # link
-        r"|_(.+?)_"  # italic
+        # italic: not inside a word, and not across a link, which can't be nested
+        r"|(?<!\w)_((?:(?!\]\()[^_])+?)_(?!\w)"
     )
     pos = 0
     for m in pattern.finditer(text):
@@ -659,15 +660,15 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
         Returns the local file path on success, or None on failure.
         """
-        token = await self._ensure_token()
         resource_type = "image" if msg_type == "image" else "file"
         url = (
             f"{self.config.feishu_domain}"
             f"/open-apis/im/v1/messages/{message_id}"
             f"/resources/{file_key}?type={resource_type}"
         )
-        headers = {"Authorization": f"Bearer {token}"}
         try:
+            token = await self._ensure_token()
+            headers = {"Authorization": f"Bearer {token}"}
             resp = await self._http_client.get(url, headers=headers, timeout=30)
             if resp.status_code != 200:
                 logger.warning(f"Feishu media download failed: HTTP {resp.status_code}")
@@ -837,9 +838,9 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         result = text
         for key in self._mention_names:
             # "@_user_1" also starts "@_user_10", which is someone else
-            result = re.sub(rf"{re.escape(key)}(?!\d)", "", result)
-        # Clean up extra whitespace left behind
-        return re.sub(r"  +", " ", result).strip()
+            result = re.sub(rf" ?{re.escape(key)}(?!\d) ?", " ", result)
+        # Drop what the mention left at the start, but not the indentation of code
+        return re.sub(r"\A(?:\s*\n| (?! ))", "", result).rstrip()
 
     # ── Event decryption ─────────────────────────────────────────
 
@@ -972,8 +973,6 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             # Without the bot's open_id, any mention counts, so the bot still answers
             was_mentioned = bool(bot_mentions if bot_open_id else mentions)
             bot_keys = [m["key"] for m in bot_mentions if m.get("key")]
-        # Placeholders are numbered per message, so never keep the last message's
-        self._mention_names = bot_keys
 
         # Parse content JSON
         content_str = message.get("content", "{}")
@@ -990,6 +989,23 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             text = content_data.get("text", "")
         elif msg_type == "post":
             text = self._extract_post_text(content_data)
+            for paragraph in content_data.get("content", []):
+                for element in paragraph:
+                    if element.get("tag") == "media":
+                        annotations.append("[media message]")
+                    if element.get("tag") != "img":
+                        continue
+                    if not self.config.include_attachments:
+                        annotations.append("[image message]")
+                        continue
+                    local = await self._download_media(
+                        message_id, element.get("image_key", ""), "image"
+                    )
+                    if local:
+                        media_paths.append(local)
+                        annotations.append(f"[attachment: {local}]")
+                    else:
+                        annotations.append("[image message - download failed]")
         elif msg_type == "image" and self.config.include_attachments:
             image_key = content_data.get("image_key", "")
             if image_key:
@@ -1054,6 +1070,9 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         except (ValueError, TypeError, OSError):
             timestamp = datetime.now()
 
+        # Placeholders are numbered per message, so never keep the last message's.
+        # Set after the downloads: another message may arrive while they run.
+        self._mention_names = bot_keys
         await self._enqueue_raw(
             RawIncoming(
                 sender_id=sender_id,
@@ -1111,28 +1130,21 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
     @staticmethod
     def _extract_post_text(content: dict) -> str:
-        """Extract plain text from Feishu post (rich text) content."""
+        """Extract plain text from a received Feishu post (rich text).
+
+        Only a post being sent is wrapped in a locale key such as "zh_cn".
+        """
         parts: list[str] = []
-        # Post content has locale keys like "zh_cn", "en_us"
-        for locale_key in ("zh_cn", "en_us", "ja_jp"):
-            locale_content = content.get(locale_key)
-            if locale_content:
-                title = locale_content.get("title", "")
-                if title:
-                    parts.append(title)
-                for paragraph in locale_content.get("content", []):
-                    line_parts: list[str] = []
-                    for element in paragraph:
-                        tag = element.get("tag", "")
-                        if tag == "text":
-                            line_parts.append(element.get("text", ""))
-                        elif tag == "a":
-                            line_parts.append(element.get("text", ""))
-                        elif tag == "at":
-                            # Skip @mentions of the bot
-                            pass
-                    line = "".join(line_parts).strip()
-                    if line:
-                        parts.append(line)
-                break  # Use first available locale
+        title = content.get("title", "")
+        if title:
+            parts.append(title)
+        for paragraph in content.get("content", []):
+            line = "".join(
+                # A mention's user_id is the same placeholder as in a text message
+                element.get("user_id" if element.get("tag") == "at" else "text", "")
+                for element in paragraph
+                if element.get("tag") in ("text", "a", "at", "code_block")
+            )
+            if line.strip():
+                parts.append(line)
         return "\n".join(parts)

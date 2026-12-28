@@ -53,6 +53,7 @@ from ..rubric_session import (
 )
 from ..sessions import get_checkpointer
 from ..stream.state import ResearchPhase, StreamState
+from ..stream.utils import TYPING_PAUSE
 from ._agent_loader import BackgroundAgentLoader, MCPProgressTracker
 from ._constants import (
     DANGEROUS_BANNER_LABEL,
@@ -115,10 +116,6 @@ _channel_logger = logging.getLogger(__name__)
 # How long an approval widget waits for the user before the approval counts
 # as unanswered.
 _APPROVAL_WIDGET_TIMEOUT = 300.0
-
-# A dialog takes the keyboard, so it opens only after no key was pressed for
-# this long (seconds).
-_TYPING_PAUSE = 2.0
 
 
 def _shorten_path(path: str) -> str:
@@ -1661,7 +1658,7 @@ def run_textual_interactive(
             row = self.query_one("#input-row")
             row.border_title = f"{dialog} is waiting. It opens when you stop typing."
             try:
-                while time.monotonic() - self._last_typed < _TYPING_PAUSE:
+                while time.monotonic() - self._last_typed < TYPING_PAUSE:
                     await asyncio.sleep(0.1)
             finally:
                 row.border_title = None
