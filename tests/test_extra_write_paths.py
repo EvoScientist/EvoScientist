@@ -50,8 +50,7 @@ class Recording:
         return None
 
     def check(self, scope):
-        # Deciding the state runs git and reads the config: off the loop too.
-        _off_the_loop()
+        # The build decides the state; the server builds graphs in a thread.
         return ()
 
     def refusal(self, scope):
