@@ -2314,7 +2314,9 @@ class TestRestoreWebuiThreadsToGlobalStore(unittest.IsolatedAsyncioTestCase):
             self._make_db_with_threads(db, [mine])
             self._make_db_with_threads(db, [other_ws], workspace_dir="/elsewhere")
             self._make_db_with_threads(db, [worker], graph_id="evomemory-turn-worker")
-            self._make_db_with_threads(db, [subagent], graph_id="writing-agent")
+            self._make_db_with_threads(
+                db, [subagent], graph_id="writing-agent", agent_name=None
+            )
             self._make_db_with_threads(db, [legacy_no_ws], workspace_dir=None)
             with (
                 patch(
@@ -2364,7 +2366,7 @@ class TestRestoreWebuiThreadsToGlobalStore(unittest.IsolatedAsyncioTestCase):
             db = os.path.join(td, "sessions.db")
             self._make_db_with_threads(db, [keep_main, keep_cli])
             self._make_db_with_threads(
-                db, [drop_worker], graph_id="evomemory-turn-worker"
+                db, [drop_worker], graph_id="evomemory-turn-worker", agent_name=None
             )
             self._make_db_with_threads(db, [keep_subagent], graph_id="writing-agent")
             con = sqlite3.connect(db)
