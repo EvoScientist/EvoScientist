@@ -239,7 +239,7 @@ async def test_only_files_stored_on_slack_are_downloaded(slack, monkeypatch):
     client = partial(httpx.AsyncClient, transport=httpx.MockTransport(respond))
     monkeypatch.setattr(httpx, "AsyncClient", lambda **_: client())
     upload = "https://files.slack.com/files-pri/T1-F1/plot.png"
-    link = "https://docs.example.com/d/F2"
+    link = "https://files.slack.com.example.org/d/F2"
     files = [
         {
             "id": "F1",
