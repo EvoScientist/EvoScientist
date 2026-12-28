@@ -268,6 +268,7 @@ async def _serve_handler(monkeypatch, workspace, msg, gateway):
 async def _tui_handler(monkeypatch, workspace, msg, gateway):
     from unittest.mock import AsyncMock, MagicMock
 
+    from EvoScientist.cli.widgets.user_message import UserMessage
     from EvoScientist.gateway import RuntimeGateways
     from EvoScientist.paths import SessionDirs
     from tests.fakes.tui import capture_app
@@ -283,6 +284,7 @@ async def _tui_handler(monkeypatch, workspace, msg, gateway):
             app, "_await_agent_ready", AsyncMock(return_value=MagicMock())
         )
         await app._process_channel_message(msg)
+        assert str(app.query_one(UserMessage).render()) == f"> {msg.content}"
 
 
 _ALL_CASES = [
@@ -307,7 +309,7 @@ _WIRING_CASES = ["unchanged", "modified", "initial-unchanged", "initial-modified
     + [(case, _tui_handler) for case in _WIRING_CASES],
 )
 async def test_channel_question_answer_attachments(
-    monkeypatch, workspace, handler, case
+    monkeypatch, workspace, capsys, handler, case
 ):
     import queue
 
@@ -344,6 +346,7 @@ async def test_channel_question_answer_attachments(
         media=inbound.media,
         bus_ref=bus,
         channel_ref=channel,
+        is_group=True,
     )
     channel_mod._register_channel_request(msg)
     gateway = FakeGraphGateway(
@@ -358,7 +361,9 @@ async def test_channel_question_answer_attachments(
         )
         await asyncio.wait_for(reply, timeout=5)
         assert len(gateway.requests) == 2
-        assert gateway.requests[0].message == msg.content
+        # Only the agent sees who wrote in the group; the terminal shows the text.
+        assert gateway.requests[0].message == f"[from: user] {msg.content}"
+        assert "[from:" not in capsys.readouterr().out
         assert sent == _expected(workspace.root, case)
         assert channel_mod._message_queue.empty()
         assert channel_mod._reply_registry._pending == {}

@@ -627,10 +627,15 @@ class ModelCallBoundaryMiddleware(AgentMiddleware):
         )
 
     @staticmethod
-    def _status(response: ModelResponse) -> str:
-        from .error_normalization import _error_finished_message
+    def _status(request: ModelRequest, response: ModelResponse) -> str:
+        """``error`` for a reply that the layers around this one refuse."""
+        from .error_normalization import _check_truncated_output
 
-        return "error" if _error_finished_message(response) is not None else "clean"
+        try:
+            _check_truncated_output(request, response)
+        except Exception:
+            return "error"
+        return "clean"
 
     async def awrap_model_call(
         self,
@@ -643,7 +648,7 @@ class ModelCallBoundaryMiddleware(AgentMiddleware):
         except BaseException:
             self._end(request, call, "failed")
             raise
-        self._end(request, call, self._status(response))
+        self._end(request, call, self._status(request, response))
         return response
 
     def wrap_model_call(
@@ -657,5 +662,5 @@ class ModelCallBoundaryMiddleware(AgentMiddleware):
         except BaseException:
             self._end(request, call, "failed")
             raise
-        self._end(request, call, self._status(response))
+        self._end(request, call, self._status(request, response))
         return response

@@ -22,7 +22,7 @@ from typing import Any
 from .base import RawIncoming
 from .bus.events import InboundMessage, OutboundMessage
 from .debug import emit_debug_event_if
-from .interaction import is_slash_command
+from .interaction import GROUP_HISTORY_HEADER, is_slash_command
 
 _logger = logging.getLogger(__name__)
 
@@ -77,7 +77,7 @@ class DedupCache:
         ttl_seconds: float = _DEDUP_TTL,
         clock: Callable[[], float] | None = None,
     ) -> None:
-        self._seen: OrderedDict[str, float] = OrderedDict()
+        self._seen: OrderedDict[str | tuple[str, str], float] = OrderedDict()
         self._max = max_size
         self._trim = trim_to
         self._ttl = ttl_seconds
@@ -85,7 +85,7 @@ class DedupCache:
 
     # ── public API ──────────────────────────────────────────────────
 
-    def is_duplicate(self, msg_id: str) -> bool:
+    def is_duplicate(self, msg_id: str | tuple[str, str]) -> bool:
         """Return ``True`` if *msg_id* has been seen before.
 
         First-time IDs are recorded and ``False`` is returned.
@@ -186,7 +186,7 @@ class GroupHistoryBuffer:
                 buf.popleft()
             if not buf and self._buffers.get(chat_id) is buf:
                 self._buffers.pop(chat_id)
-            lines = ["[Chat messages since your last reply - for context]"]
+            lines = [GROUP_HISTORY_HEADER]
             lines.extend(f"[from: {e.sender_id}] {e.text}" for e in entries[-limit:])
             lines.append("[/Chat context]")
             return "\n".join(lines)
@@ -346,7 +346,11 @@ def _trace_named_event(
 
 
 class DedupMiddleware(InboundMiddleware):
-    """Message deduplication using a bounded TTL cache."""
+    """Message deduplication using a bounded TTL cache.
+
+    A message is identified by its chat and its ID: on Telegram an ID is
+    unique only within one chat.
+    """
 
     def __init__(
         self,
@@ -367,7 +371,7 @@ class DedupMiddleware(InboundMiddleware):
         raw: RawIncoming,
         context: dict[str, Any],
     ) -> RawIncoming | None:
-        if raw.message_id and self._cache.is_duplicate(raw.message_id):
+        if raw.message_id and self._cache.is_duplicate((raw.chat_id, raw.message_id)):
             _trace_context_event(
                 context,
                 "middleware_dedup_drop",

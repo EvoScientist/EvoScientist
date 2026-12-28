@@ -50,6 +50,7 @@ import yaml
 from .. import paths
 from ..git_cli import GitNotFoundError, run_git
 from ..git_cli import clone_repo as _clone_repo
+from ..message_meta import encodable
 from ..paths import Workspace, resolve_virtual_path
 
 _logger = logging.getLogger(__name__)
@@ -445,7 +446,7 @@ def _parse_skill_md(skill_md_path: Path, *, source: str = "") -> SkillInfo:
         # ``name`` cannot desync the registry from the skill folder.
         return SkillInfo(
             name=parent.name if declares_actor else name,
-            description=description,
+            description=encodable(str(description)),
             path=parent,
             source=source,
             tags=tags or [],

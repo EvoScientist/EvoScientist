@@ -425,7 +425,9 @@ class TestPendingReplyRegistry:
 
 
 class TestConsumerUnrecognizedRefeed:
-    async def test_unrecognized_reply_rejects_and_refeeds(self, monkeypatch, tmp_path):
+    async def test_unrecognized_reply_rejects_and_refeeds_chat_thread(
+        self, monkeypatch, tmp_path
+    ):
         from unittest.mock import MagicMock
 
         from EvoScientist.channels.bus.events import (
@@ -448,7 +450,7 @@ class TestConsumerUnrecognizedRefeed:
         async def _fake_stream(request):
             nonlocal stream_calls
             stream_calls += 1
-            if stream_calls == 1:
+            if request.message == "do the thing":
                 # First turn hits a HITL interrupt.
                 yield {
                     "type": "interrupt",
@@ -465,7 +467,7 @@ class TestConsumerUnrecognizedRefeed:
 
         gateway = FakeGraphGateway(
             stream=_fake_stream,
-            generated_thread_ids=["thread-original", "thread-reply"],
+            generated_thread_ids=["thread-dm", "thread-original", "thread-reply"],
         )
         consumer = InboundConsumer(
             bus=bus,
@@ -482,6 +484,12 @@ class TestConsumerUnrecognizedRefeed:
 
         task = asyncio.create_task(consumer.run())
         try:
+            await bus.publish_inbound(
+                BusInbound(channel="stub", sender_id="u2", chat_id="dm-1", content="dm")
+            )
+            dm_response = await asyncio.wait_for(bus.consume_outbound(), timeout=5.0)
+            assert dm_response.content == "handled: dm"
+
             await bus.publish_inbound(
                 BusInbound(
                     channel="stub",
@@ -523,10 +531,11 @@ class TestConsumerUnrecognizedRefeed:
             assert response.metadata == {"origin": "reply"}
 
             # The refeed reached the stream path as its own request.
-            assert stream_calls == 2
-            assert gateway.requests[0].thread_id == "thread-original"
+            assert stream_calls == 3
+            assert gateway.requests[0].thread_id == "thread-dm"
+            assert gateway.requests[1].thread_id == "thread-original"
             assert gateway.requests[-1].message == "actually, summarize the report"
-            assert gateway.requests[-1].thread_id == "thread-reply"
+            assert gateway.requests[-1].thread_id == "thread-original"
             assert gateway.requests[-1].media == ["file-report.pdf"]
         finally:
             await consumer.stop()
@@ -555,7 +564,7 @@ class TestApprovalEmptyReply:
 class TestReplyInterceptionSkipsThreadCreation:
     async def test_consumed_reply_creates_no_thread(self):
         """A registry-consumed reply must not create a graph thread or touch
-        the sender-session LRU."""
+        the chat-session LRU."""
         from unittest.mock import AsyncMock, MagicMock
 
         from EvoScientist.channels.bus.events import InboundMessage as BusInbound

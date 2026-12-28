@@ -195,6 +195,71 @@ class TestGetChatModel:
         assert call_kwargs["model"] == model_id
         assert call_kwargs["model_provider"] == "anthropic"
 
+    def test_an_unpaired_surrogate_does_not_stop_the_request(self, monkeypatch):
+        """A ``\\ud83d`` escape, in a tool call or a skill description, leaves one."""
+        import copy
+        import json
+
+        import anthropic
+        from langchain_core.messages import (
+            AIMessage,
+            HumanMessage,
+            SystemMessage,
+            ToolMessage,
+        )
+
+        httpx = _anthropic_httpx()
+        sent = []
+
+        def refuse(request):
+            sent.append(json.loads(request.content))
+            return httpx.Response(418)
+
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+        # A small max_tokens keeps the SDK from requiring streaming.
+        model = get_chat_model("claude-sonnet-5-5", max_tokens=1024)
+        model._client = anthropic.Anthropic(
+            api_key="sk-test",
+            http_client=httpx.Client(transport=httpx.MockTransport(refuse)),
+        )
+        for half, pair in (
+            ("half \ud83d", "\ud83d\ude80"),
+            ("half \ufffd", "\U0001f680"),
+        ):
+            args = {half: [half]}
+            call = {"name": "write_file", "args": args}
+            # A streamed call keeps its raw JSON, which is read again when sent.
+            streamed = {
+                "type": "tool_use",
+                "id": "c2",
+                "name": "write_file",
+                "input": {},
+                "partial_json": json.dumps(args),
+                "caller": {"type": "direct"},
+            }
+            history = [
+                SystemMessage(pair),
+                HumanMessage(half),
+                AIMessage(half, tool_calls=[{**call, "id": "c1"}]),
+                ToolMessage(half, tool_call_id="c1"),
+                AIMessage([streamed], tool_calls=[{**call, "id": "c2"}]),
+                ToolMessage(half, tool_call_id="c2"),
+            ]
+            before = copy.deepcopy(history)
+            with pytest.raises(anthropic.APIStatusError):
+                model.invoke(history)
+            assert history == before, "the history was changed"
+
+        assert sent[0] == sent[1]
+        assert sent[0]["messages"][-2]["content"][0]["input"] == args
+        assert "\U0001f680" in str(sent[0])
+
+    def test_a_model_keeps_the_identity_that_traces_record(self):
+        from langchain_ollama import ChatOllama
+
+        model = get_chat_model("llama3.3", provider="ollama")
+        assert model.lc_id() == ChatOllama.lc_id()
+
 
 # =============================================================================
 # Test Ollama provider
