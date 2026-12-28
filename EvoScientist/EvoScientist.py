@@ -1201,7 +1201,6 @@ def _get_default_middleware(
                 work_dir=work_dir,
                 skills_dir=workspace.skills_dir,
                 dangerous=cfg.dangerous_mode,
-                guard_dangerous=False,
                 media_dir=_run_media_dir(workspace, work_dir),
             )
         )
