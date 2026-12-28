@@ -33,7 +33,7 @@ EvoSci config set model YOUR_MODEL_ID
 
 Most servers list their model IDs at `{base URL}/models` (`{base URL}/v1/models` for `custom-anthropic`). If your server needs no key, use `not-needed` as the key. `EvoSci onboard` and the Settings page of the WebUI and desktop app ask for the same values.
 
-The background server keeps the settings it started with, so run `EvoSci server stop` next; your next session starts it again. If `EvoSci deploy` runs it, restart that command; if the desktop app does, use **Restart now** on the app's Settings page. Then send a test message: `EvoSci -p "Say hello"`.
+The background server keeps the settings it started with, so run `EvoSci server stop` next; your next session starts it again. If `EvoSci deploy` runs it, restart that command; if the desktop app does, use **Restart now** on the app's Settings page. Restart `EvoSci serve` too if it is running. Then send a test message: `EvoSci -p "Say hello"`.
 
 An auxiliary model and fallbacks you set earlier stay as they are, so check `auxiliary_model`, `auxiliary_provider`, and `model_fallbacks` too.
 
@@ -42,14 +42,14 @@ An auxiliary model and fallbacks you set earlier stay as they are, so check `aux
 ## What Your Server Needs
 
 - **Streaming and tool calls:** EvoScientist needs both. On vLLM, start the server with `--enable-auto-tool-choice` and a `--tool-call-parser` ([vLLM docs](https://docs.vllm.ai/en/latest/features/tool_calling/#automatic-function-calling)).
-- **Room for a long prompt:** EvoScientist's instructions and tools alone take about 20,000 tokens, so load the model with a context window well above that.
+- **Room for a long prompt:** EvoScientist's instructions and tools alone take about 20,000 tokens, so load the model with a context window well above that. EvoScientist doesn't read the window from your server: it summarizes a long conversation at about 170,000 tokens, or for models it knows, at 85% of their usual window or earlier. If your server's window is smaller, a long conversation can fail before that; start a new one then (`/new` in the terminal).
 
 ## Model IDs
 
 - **Sent as written:** EvoScientist sends your `model` exactly as you set it, even if another provider has a model with the same name.
 - **Listed for `custom-openai`:** EvoScientist's model pickers, also in the WebUI and in [editors](acp.md), offer the IDs your server lists. If they can't read the list, they offer built-in names that your server may not have.
 - **Not listed for `custom-anthropic`:** The pickers offer built-in Claude names instead. Set any other ID with `EvoSci config set model YOUR_MODEL_ID` (for this provider, `/model` in the terminal takes only names EvoScientist knows), with **Type a model name...** in `EvoSci onboard`, or on the Settings page, which lists your server's IDs after **Test key**.
-- **Switching in a session:** Name the provider, e.g. `/model YOUR_MODEL_ID custom-openai`. Without it, `/model` may move you to another provider that has a model with that name. In the terminal, add `--save` to make it the default.
+- **Switching in a session:** Name the provider, e.g. `/model YOUR_MODEL_ID custom-openai`. Without it, `/model` may move you to another provider that has a model with that name, and the terminal answers `Unknown model` for an ID EvoScientist doesn't know. In the terminal, add `--save` to make it the default.
 
 ## API Keys
 
@@ -66,7 +66,7 @@ After changing a setting, restart the background server as in [Quick Setup](#qui
 | `Error code: 401`, sometimes with `API key not configured` | The server refused your key. Set the right `custom_openai_api_key` or `custom_anthropic_api_key`. |
 | `Error code: 404` | Check the base URL against the table at the top, then the model ID. |
 | `Error code: 404` with a newer OpenAI model, e.g. `gpt-6-sol` | `custom-openai` calls these at `{base URL}/responses`. If your gateway has only `/chat/completions`, run `EvoSci config set use_responses_api false`. |
-| `Error code: 400` that names `reasoning_effort` | Your server doesn't take that setting or its value. Run `EvoSci config set reasoning_effort ""`, or clear it in `config.yaml`. |
+| `Error code: 400` that names `reasoning_effort` | Your server doesn't take that setting or its value. Run `EvoSci config set reasoning_effort ""` (in Windows PowerShell 5.1: `'""'`), or clear it in `config.yaml`. |
 | `Model input still does not fit after recovery`, or an error about the context length | The model's context window is too small. Load the model with a larger one: the context length setting in LM Studio, `--max-model-len` on vLLM. If a long conversation caused it, you can also start a new one (`/new` in the terminal). |
 | `CUSTOM_OPENAI_BASE_URL` or `CUSTOM_ANTHROPIC_BASE_URL environment variable is required` | No base URL is set. Set it with `EvoSci config set` as in Quick Setup; you don't have to export the variable. |
 | `Connection error`, then retries | EvoScientist can't reach the base URL. Check the address and that the server is running. For a company certificate, see [Networks That Inspect TLS](install.md#networks-that-inspect-tls). |
