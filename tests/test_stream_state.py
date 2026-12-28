@@ -181,9 +181,10 @@ class TestStreamState:
 
     def test_handle_error(self):
         state = StreamState()
+        state.handle_event({"type": "text", "content": "Half an answer"})
         state.handle_event({"type": "error", "message": "boom"})
-        assert "[Error] boom" in state.response_text
-        assert state.is_processing is False
+        assert state.response_text == "Half an answer"
+        assert state.compute_phase() == "idle"
 
     def test_full_event_sequence(self, sample_events):
         state = StreamState()

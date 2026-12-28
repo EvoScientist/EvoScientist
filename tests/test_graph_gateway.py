@@ -494,26 +494,33 @@ def test_cmd_run_passes_local_graph_gateway(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("message", "about_the_key"),
-    [("provider unavailable [x]", False), ("400 - reason: API_KEY_INVALID", True)],
+    ("message", "event_first", "about_the_key"),
+    [
+        ("provider unavailable [x]", False, False),
+        ("400 - reason: API_KEY_INVALID", True, True),
+    ],
 )
 def test_cmd_run_converts_stream_failure_to_controlled_exit(
-    monkeypatch, message, about_the_key
+    monkeypatch, message, event_first, about_the_key
 ):
     from EvoScientist.cli import interactive
+    from EvoScientist.stream import display
+
+    provider_error = RuntimeError(message)
+
+    async def fail(_request):
+        yield {"type": "text", "content": "Half an answer"}
+        if event_first:  # as the gateways do
+            yield {"type": "error", "message": message}
+        raise provider_error
 
     runtime_gateways = RuntimeGateways(
         thread_store=FakeThreadStore(),
-        graph_gateway=FakeGraphGateway(),
-    )
-    provider_error = RuntimeError(message)
-    monkeypatch.setattr(
-        interactive,
-        "run_streaming",
-        MagicMock(side_effect=provider_error),
+        graph_gateway=FakeGraphGateway(stream=fail),
     )
     console = Console(record=True, width=200)
     monkeypatch.setattr(interactive, "console", console)
+    monkeypatch.setattr(display, "console", console)
 
     with pytest.raises(typer.Exit) as exc_info:
         interactive.cmd_run(
@@ -528,7 +535,8 @@ def test_cmd_run_converts_stream_failure_to_controlled_exit(
     assert exc_info.value.exit_code == 1
     assert exc_info.value.__cause__ is provider_error
     out = console.export_text()
-    assert f"Error: {message}" in out
+    assert f"Error: {message}" in out.splitlines()
+    assert out.count(message) == 1
     assert ("EvoSci onboard" in out) is about_the_key
 
 

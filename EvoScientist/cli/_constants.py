@@ -54,7 +54,8 @@ LOGO_GRADIENT = ["#1a237e", "#1565c0", "#1e88e5", "#42a5f5", "#64b5f6", "#90caf9
 def is_key_error(exc: Exception) -> bool:
     """Whether an error's text is about an API key, missing or refused."""
     text = str(exc).lower()
-    return "authentication" in text or "api_key" in text
+    signs = ("authentication", "api_key", "error code: 401")
+    return any(sign in text for sign in signs)
 
 
 def build_metadata(dirs: SessionDirs, model: str | None) -> dict:

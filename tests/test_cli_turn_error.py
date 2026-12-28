@@ -22,10 +22,11 @@ def recorded(monkeypatch) -> Console:
         "No Anthropic API key is set. Save it with "
         "`EvoSci config set anthropic_api_key <key>`, set the "
         "ANTHROPIC_API_KEY environment variable, or run `EvoSci onboard`.",
-        "Error code: 401 - {'type': 'error', 'error': "
+        "{'type': 'error', 'error': "
         "{'type': 'authentication_error', 'message': 'invalid x-api-key'}}",
+        "Error code: 401 - {'error': 'Unauthorized'}",
     ],
-    ids=["missing", "refused"],
+    ids=["missing", "refused", "refused by vLLM"],
 )
 def test_a_key_error_prints_its_message_and_the_onboarding_hint(recorded, message):
     # What reaches the loop: the error, normalized at the model boundary.

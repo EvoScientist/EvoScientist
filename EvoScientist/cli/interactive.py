@@ -394,7 +394,8 @@ def _print_turn_error(exc: Exception) -> None:
     It returns, so an interactive session stays open and ``/model`` can still
     switch to a model that has a key (#782).
     """
-    console.print(f"[red]Error: {escape(str(exc))}[/red]")
+    if not getattr(exc, "already_shown", False):
+        console.print(f"[red]Error: {escape(str(exc))}[/red]")
     if is_key_error(exc):
         console.print(
             "[dim]Run [bold]EvoSci onboard[/bold] to set up your API key.[/dim]"
@@ -1278,12 +1279,11 @@ def cmd_interactive(
                         )
                         await _acknowledge_rubric(ready_agent, state["thread_id"])
                     except (ThreadBusyError, PauseNotClosedError) as e:
-                        # An expected refusal: the chat gets its wording
-                        # (the live view already shows the error event).
+                        # An expected refusal: the chat gets its wording.
                         response = str(e)
                     except Exception as e:
                         response = f"Error: {e}"
-                        console.print(f"[red]Channel error: {e}[/red]")
+                        _print_turn_error(e)
 
                     await pending_channel_sends.settle_async()
                     _set_channel_response(msg.msg_id, response)

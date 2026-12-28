@@ -1274,15 +1274,16 @@ async def test_input_typed_during_the_notifier_idle_check_keeps_its_turn(
 async def test_a_refused_turn_returns_the_refusal_as_is(
     refusal_type, monkeypatch, workspace
 ):
-    """A channel turn hosted by the TUI replies with the refusal's own wording."""
+    """A channel turn hosted by the TUI replies with the refusal's own wording,
+    and the screen shows it once."""
     from EvoScientist import gateway as gateway_mod
     from EvoScientist.gateway import RuntimeGateways
 
     refusal = "The message was not sent."
 
     async def refuse(_request):
+        yield {"type": "error", "message": refusal}  # as the gateways do
         raise getattr(gateway_mod, refusal_type)(refusal)
-        yield
 
     app = await capture_app(monkeypatch, workspace)
     gateway = FakeGraphGateway(stream=refuse)
@@ -1296,25 +1297,28 @@ async def test_a_refused_turn_returns_the_refusal_as_is(
         )
         response = await app._stream_with_widgets("hello")
 
-    assert response == refusal
+        assert response == refusal
+        assert system_lines(app).count(f"Error: {refusal}") == 1
 
 
 @pytest.mark.parametrize(
-    ("message", "hint"),
+    ("message", "event_first", "hint"),
     [
         (
             "Error code: 401 - {'error': {'code': 'invalid_api_key'}}",
+            True,
             ["Run EvoSci onboard to set up your API key."],
         ),
-        ("Connection error.", []),
+        ("Connection error.", False, []),
     ],
 )
-async def test_a_failed_turn_shows_its_message_and_for_a_key_the_hint(
-    monkeypatch, workspace, message, hint
+async def test_a_failed_turn_shows_its_message_once_and_for_a_key_the_hint(
+    monkeypatch, workspace, message, event_first, hint
 ):
     async def fail(_request):
+        if event_first:  # as the gateways do
+            yield {"type": "error", "message": message}
         raise RuntimeError(message)
-        yield
 
     app = await capture_app(monkeypatch, workspace)
     async with app.run_test(size=(80, 24)) as pilot:

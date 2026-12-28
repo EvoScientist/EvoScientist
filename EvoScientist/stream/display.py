@@ -2626,6 +2626,13 @@ def _run_streaming(
             # from Live's final frame (transient=False). No need to re-print.
 
             return (state.response_text or "").strip()
+    except Exception as exc:
+        # Shown here for every caller, so none repeats it.
+        if not console.is_terminal:
+            console.line()  # Live leaves its last line open there.
+        console.print(Text(f"Error: {exc}", style="red"))
+        exc.already_shown = True
+        raise
     finally:
         if typed and not is_stream_cancel_requested(cancel_scope):
             from prompt_toolkit.application import get_app_session
