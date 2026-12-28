@@ -645,8 +645,9 @@ def _run_owned_questionary_prompt(
         start = len(ahead)
         async with in_terminal():
             answer = await _ask_when_typing_stops(question, ahead)
-        # Read together with the answer. A second Enter would send the line.
-        typed.extend(get_typeahead(input_prompt.input))
+        # Of what was read together with the answer, only the text: a second Enter
+        # would send the line or answer the next picker.
+        ahead.extend(filter(_is_text, get_typeahead(input_prompt.input)))
         if takes_text and answer is not None:
             # The input prompt runs already, so it does not look at the typeahead.
             input_prompt.key_processor.feed_multiple(ahead[start:])

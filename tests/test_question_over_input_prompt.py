@@ -207,6 +207,27 @@ async def test_an_open_question_gives_way_to_typing(runtime, terminal, held, key
         assert await line == "plot it"
 
 
+async def test_text_typed_right_after_the_answer_goes_on_with_the_line(
+    runtime, terminal
+):
+    session = _input_prompt()
+    line = asyncio.create_task(session.prompt_async("> "))
+    await _until(lambda: session.app.is_running)
+    terminal.send_text("dra")
+    await _until(lambda: session.default_buffer.text == "dra")
+
+    typed = []
+    question, answer = _ask(runtime, typed)
+    await _until(lambda: question.is_running)
+    # In one read. The second Enter is not kept: the next picker would take it.
+    terminal.send_text(DOWN + ENTER * 2 + "ft")
+    async with asyncio.timeout(10):
+        assert await answer == "Reject"
+        assert not typed
+        terminal.send_text(ENTER)
+        assert await line == "draft"
+
+
 async def test_ctrl_c_at_a_question_that_came_back_sends_nothing(runtime, terminal):
     session = _input_prompt()
     line = asyncio.create_task(session.prompt_async("> "))
