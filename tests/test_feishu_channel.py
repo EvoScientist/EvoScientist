@@ -51,32 +51,32 @@ class TestFeishuChannel:
 
     def test_extract_post_text(self):
         content = {
-            "zh_cn": {
-                "title": "Test Title",
-                "content": [
-                    [
-                        {"tag": "text", "text": "Hello "},
-                        {"tag": "a", "text": "world", "href": "http://example.com"},
-                    ],
-                    [{"tag": "text", "text": "Second line"}],
+            "title": "Test Title",
+            "content": [
+                [
+                    {"tag": "text", "text": "Hello "},
+                    {"tag": "a", "text": "world", "href": "http://example.com"},
                 ],
-            }
+                [{"tag": "code_block", "language": "PYTHON", "text": "print(1)"}],
+            ],
         }
         result = FeishuChannel._extract_post_text(content)
-        assert "Test Title" in result
-        assert "Hello world" in result
-        assert "Second line" in result
+        assert result == "Test Title\nHello world\nprint(1)"
 
-    def test_extract_post_text_skips_at_mentions(self):
+    def test_extract_post_text_keeps_mentions(self):
         content = {
-            "zh_cn": {
-                "content": [
-                    [{"tag": "text", "text": "Hi "}, {"tag": "at", "user_id": "bot"}],
+            "title": "",
+            "content": [
+                [
+                    {"tag": "text", "text": "ask "},
+                    {"tag": "at", "user_id": "@_user_2", "user_name": "Alice"},
+                    {"tag": "text", "text": " about it"},
                 ],
-            }
+                [{"tag": "text", "text": " "}],
+            ],
         }
         result = FeishuChannel._extract_post_text(content)
-        assert result == "Hi"
+        assert result == "ask @_user_2 about it"
         assert FeishuChannel._extract_post_text({}) == ""
 
     def test_strip_mention_multiple(self):
@@ -116,6 +116,12 @@ class TestFeishuErrorPatterns:
         channel = FeishuChannel(FeishuConfig())
         delay = channel._extract_retry_after(Exception(message))
         assert delay == channel._rate_limit_delay
+
+
+_BOT = {"tag": "at", "user_id": "@_user_1"}
+_ALICE = {"tag": "at", "user_id": "@_user_2"}
+_CODE = "    if x:\n        return 1"
+_CODE_BLOCK = {"tag": "code_block", "text": _CODE}
 
 
 class TestFeishuWebhookEvent:
@@ -225,6 +231,61 @@ class TestFeishuWebhookEvent:
             received.append(channel._queue.get_nowait().content)
         assert received == delivered
 
+    def _post_event(self, chat_type: str, *paragraphs: list) -> dict:
+        mentions = [
+            {"key": "@_user_1", "id": {"open_id": "ou_bot"}},
+            {"key": "@_user_2", "id": {"open_id": "ou_alice"}},
+        ]
+        event = self._group_event("", mentions)
+        event["message"] |= {
+            "chat_type": chat_type,
+            "message_type": "post",
+            "message_id": "msg_post",
+            "content": json.dumps({"title": "", "content": paragraphs}),
+        }
+        return event
+
+    @pytest.mark.parametrize(
+        ("chat_type", "paragraphs", "expected"),
+        [
+            (
+                "group",
+                [[_BOT, {"tag": "text", "text": " ask "}, _ALICE], [_CODE_BLOCK]],
+                f"ask @_user_2\n{_CODE}",
+            ),
+            ("group", [[_BOT], [_CODE_BLOCK]], _CODE),
+            ("group", [[_CODE_BLOCK], [_BOT]], _CODE),
+            (
+                "group",
+                [[{"tag": "text", "text": "a"}, _BOT, {"tag": "text", "text": " b"}]],
+                "a b",
+            ),
+            ("p2p", [[_CODE_BLOCK]], _CODE),
+        ],
+        ids=["mention-and-text", "mention-first", "mention-last", "inline", "direct"],
+    )
+    async def test_post_keeps_its_spacing(self, chat_type, paragraphs, expected):
+        channel = self._make_channel()
+        del channel._enqueue_raw  # run the real inbound pipeline
+        channel._http_client.post = AsyncMock()
+        await channel._on_message(self._post_event(chat_type, *paragraphs))
+        assert channel._queue.get_nowait().content == expected
+
+    async def test_message_during_a_download_keeps_the_mention_keys_apart(self):
+        channel = self._make_channel()
+        del channel._enqueue_raw  # run the real inbound pipeline
+        channel._http_client.post = AsyncMock()
+
+        async def download(*args):
+            await channel._on_message(self._group_event("no mention", []))
+
+        channel._download_media = download
+        text = {"tag": "text", "text": " what is this?"}
+        await channel._on_message(
+            self._post_event("group", [_BOT, text], [{"tag": "img"}])
+        )
+        assert channel._queue.get_nowait().content.startswith("what is this?")
+
     async def test_group_placeholder_is_not_kept_for_the_next_message(self):
         channel = self._make_channel()
         bot = {"key": "@_user_1", "id": {"open_id": "ou_bot"}}
@@ -297,13 +358,44 @@ class TestFeishuWebhookEvent:
         await channel._on_message(event)
         channel._enqueue_raw.assert_not_called()
 
-    async def test_post_message(self):
+    @pytest.mark.parametrize(
+        ("include_attachments", "status", "token_error", "annotation"),
+        [
+            (True, 200, None, "[attachment: {path}]"),
+            (True, 404, None, "[image message - download failed]"),
+            (
+                True,
+                200,
+                ChannelError("no token"),
+                "[image message - download failed]",
+            ),
+            (False, 200, None, "[image message]"),
+        ],
+        ids=["downloaded", "download-failed", "no-token", "attachments-off"],
+    )
+    async def test_post_message(
+        self,
+        tmp_path,
+        monkeypatch,
+        include_attachments,
+        status,
+        token_error,
+        annotation,
+    ):
         channel = self._make_channel()
+        channel.config.include_attachments = include_attachments
+        path = tmp_path / "plot.png"
+        monkeypatch.setattr(channel, "_media_path", lambda name: path)
+        channel._http_client.get = AsyncMock(
+            return_value=MagicMock(status_code=status, headers={}, content=b"png")
+        )
+        channel._ensure_token = AsyncMock(side_effect=token_error)
         post_content = {
-            "zh_cn": {
-                "title": "Test",
-                "content": [[{"tag": "text", "text": "Post body"}]],
-            }
+            "title": "Test",
+            "content": [
+                [{"tag": "text", "text": "Post body"}],
+                [{"tag": "img", "image_key": "img_1"}],
+            ],
         }
         event = {
             "sender": {
@@ -321,8 +413,26 @@ class TestFeishuWebhookEvent:
         }
         await channel._on_message(event)
         raw = channel._enqueue_raw.call_args[0][0]
-        assert "Test" in raw.text
-        assert "Post body" in raw.text
+        assert raw.text == "Test\nPost body"
+        assert raw.content_annotations == [annotation.format(path=path)]
+        downloaded = annotation.startswith("[attachment")
+        assert raw.media_files == ([str(path)] if downloaded else [])
+        assert path.exists() == downloaded
+
+    async def test_post_with_only_a_video_is_annotated(self):
+        channel = self._make_channel()
+        event = self._group_event("", [])
+        event["message"] |= {
+            "chat_type": "p2p",
+            "message_type": "post",
+            "content": json.dumps(
+                {"title": "", "content": [[{"tag": "media", "file_key": "file_1"}]]}
+            ),
+        }
+        await channel._on_message(event)
+        raw = channel._enqueue_raw.call_args[0][0]
+        assert raw.content_annotations == ["[media message]"]
+        channel._http_client.get.assert_not_called()
 
     async def test_unsupported_msg_type_annotation(self):
         channel = self._make_channel()
@@ -523,6 +633,21 @@ class TestFeishuMarkdownConversion:
         assert any(
             e.get("style") == ["italic"] and e["text"] == "italic text"
             for e in elements
+        )
+
+    def test_underscores_inside_words_are_not_italic(self):
+        text = "Saved results_v2.csv, coef_ and _run_id, code in "
+        url = "https://x.example/my_repo"
+        assert _parse_inline_text(f"{text}[repo]({url}).") == [
+            {"tag": "text", "text": text},
+            {"tag": "a", "text": "repo", "href": url},
+            {"tag": "text", "text": "."},
+        ]
+
+    def test_italic_does_not_swallow_a_link(self):
+        url = "https://x.example/Python_(language)"
+        assert {"tag": "a", "text": "Python", "href": url} in _parse_inline_text(
+            f"_Source: [Python]({url})_"
         )
 
     def test_heading(self):
