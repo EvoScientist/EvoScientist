@@ -1519,6 +1519,8 @@ def run_textual_interactive(
                 if refused:
                     # Retried with the requeued batch; the answer comes then.
                     return
+                if sent and stopped:
+                    response = response or "Interrupted by user"
                 if _ch_mod.publish_to_channel_origin(effective_tid, response or ""):
                     # Mirror a normal channel turn's closing "Replied to" line
                     # so the forwarded notification reads as terminated.

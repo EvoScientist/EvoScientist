@@ -1832,6 +1832,7 @@ def cmd_interactive(
                     except Exception as e:
                         _print_turn_error(e)
             finally:
+                state["running"] = False
                 # First: a turn that waits for a chat's answer cannot be cancelled,
                 # and it would go on with the answer that the channels' end gives.
                 _ch_mod.stop_channel_turns()

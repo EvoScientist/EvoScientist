@@ -267,6 +267,11 @@ class TestApprovalPromptFormat:
                 {"name": "n", "cron": "0 3 * * *", "timezone": "UTC", "prompt": "Go"},
                 "n [0 3 * * * UTC]: Go",
             ),
+            (
+                "schedule_task",
+                {"name": "n", "cron": "0 3 * * *", "prompt": "Go", "rubric": "- Done"},
+                "n [0 3 * * *]: Go\nChecked against:\n- Done",
+            ),
         ],
     )
     def test_shows_what_the_call_does(self, name, args, shown):

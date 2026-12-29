@@ -187,7 +187,7 @@ def chat_can_stop_turn(chat: ChannelMessage) -> Iterator[None]:
 
 
 def stop_channel_turns() -> None:
-    """Stop every running turn that a chat can stop."""
+    """Stop every running turn that a chat or a finished task started."""
     from ..stream.display import request_stream_cancel
 
     with _channel_request_lock:
@@ -196,7 +196,7 @@ def stop_channel_turns() -> None:
             for slot in _channel_requests.values()
             if slot["state"] == "active"
         ]
-    for scope in scopes:
+    for scope in {None, *scopes}:
         request_stream_cancel(scope)
 
 

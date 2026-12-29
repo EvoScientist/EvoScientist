@@ -236,7 +236,9 @@ def approval_target(name: str, args: dict | None) -> str:
         return f"{_text_arg(args, 'message')} (task {_text_arg(args, 'task_id')})"
     if name == "schedule_task":
         when = f"{_text_arg(args, 'cron')} {_text_arg(args, 'timezone')}".strip()
-        return f"{_text_arg(args, 'name')} [{when}]: {_text_arg(args, 'prompt')}"
+        target = f"{_text_arg(args, 'name')} [{when}]: {_text_arg(args, 'prompt')}"
+        rubric = _text_arg(args, "rubric").strip()
+        return f"{target}\nChecked against:\n{rubric}" if rubric else target
     return _text_arg(args, "file_path" if name == "delete" else "command")
 
 

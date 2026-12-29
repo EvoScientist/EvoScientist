@@ -703,6 +703,7 @@ def test_a_chats_stop_ends_a_follow_up_turn(
     monkeypatch, workspace, slack_chat, surface
 ):
     """The agent went on after the chat was told "Stopped."."""
+    from EvoScientist.cli import channel as channel_mod
     from tests.fakes.tui import scripted_stream
 
     slack_chat.reply = "/stop"
@@ -723,16 +724,21 @@ def test_a_chats_stop_ends_a_follow_up_turn(
 
     assert "Stopped." in [message.content for message in slack_chat.sent]
     assert len(gateway.requests) == 1
+    # A later one finds no turn to stop.
+    assert channel_mod._cancel_channel_session("slack", "c1") == (0, 0)
 
 
 @pytest.mark.parametrize(
-    "pause", [_CHAINED_AGENT, _QUESTION, None], ids=["approval", "question", "idle"]
+    ("pause", "ctrl_c"),
+    [(_CHAINED_AGENT, False), (_QUESTION, False), (None, False), (None, True)],
+    ids=["approval", "question", "idle", "idle-ctrl-c"],
 )
 def test_leaving_the_classic_cli_ends_its_chat_turns(
-    monkeypatch, workspace, tmp_path, pause
+    monkeypatch, workspace, tmp_path, pause, ctrl_c
 ):
     """The turn that asked held the exit forever, or went on during it. Nor may
     the next message start one."""
+    import signal
     import threading
 
     from EvoScientist.channels.bus.message_bus import MessageBus
@@ -756,8 +762,13 @@ def test_leaving_the_classic_cli_ends_its_chat_turns(
 
     async def ctrl_d(*args, **kwargs):
         assert pause is None or await asyncio.to_thread(asked.wait, 5)
-        channel_mod._register_channel_request(late)
-        channel_mod._message_queue.put(late)
+        try:
+            if ctrl_c:
+                signal.raise_signal(signal.SIGINT)
+                await asyncio.sleep(5)
+        finally:
+            channel_mod._register_channel_request(late)
+            channel_mod._message_queue.put(late)
         raise EOFError
 
     manager = ChannelManager(MessageBus(), media_dir=tmp_path, health_port=0)
@@ -800,11 +811,63 @@ def test_leaving_the_classic_cli_ends_its_chat_turns(
     assert left == [late]
 
 
+@pytest.mark.parametrize("from_chat", [True, False], ids=["chat", "follow-up"])
+def test_leaving_the_classic_cli_first_ends_the_running_turn(
+    monkeypatch, workspace, from_chat
+):
+    """It went on working until the channels had stopped. No chat owns the
+    follow-up's thread."""
+    import threading
+
+    from EvoScientist.cli import channel as channel_mod
+
+    working, ended = threading.Event(), threading.Event()
+    ended_by_then = []
+
+    async def stream(_request):
+        working.set()
+        try:
+            await asyncio.sleep(10)
+            yield {"type": "done", "content": "went on"}
+        finally:
+            ended.set()
+
+    async def ctrl_d(*args, **kwargs):
+        assert await asyncio.to_thread(working.wait, 5)
+        raise EOFError
+
+    monkeypatch.setattr(
+        channel_mod, "_channels_stop", lambda **_: ended_by_then.append(ended.wait(1))
+    )
+    gateway = FakeGraphGateway(
+        stream=stream,
+        state_values={"bg_processes": {"p1": {"status": "running"}}},
+        generated_thread_ids=["tid"],
+    )
+    if from_chat:
+        msg = channel_mod.ChannelMessage(
+            msg_id="m1", content="hi", sender="u1", channel_type="stub", chat_id="c1"
+        )
+        channel_mod._register_channel_request(msg)
+        channel_mod._message_queue.put(msg)
+    else:
+        _queue_exits("tid", with_agent=False)
+
+    try:
+        _rich_session(monkeypatch, workspace, gateway, ctrl_d)
+    finally:
+        channel_mod.forget_channel_origin("tid")
+
+    assert ended_by_then == [True]
+
+
 @pytest.mark.parametrize("ctrl_c", [True, False], ids=["ctrl-c", "quit"])
 def test_ending_a_tui_follow_up_turn_ends_the_chats_prompt(
     monkeypatch, workspace, slack_chat, ctrl_c
 ):
-    """Its thread would hold the app's exit until the prompt times out."""
+    """Its thread would hold the app's exit until the prompt times out, and the
+    chat would not hear that its request is over."""
+    from EvoScientist.cli import channel as channel_mod
     from tests.fakes.tui import scripted_stream
 
     slack_chat.reply = None
@@ -824,6 +887,11 @@ def test_ending_a_tui_follow_up_turn_ends_the_chats_prompt(
 
     _follow_up_turn("tui", monkeypatch, workspace, gateway, during=end)
 
+    if ctrl_c:
+        # The bus loop has sent what the turn left it.
+        done = asyncio.run_coroutine_threadsafe(asyncio.sleep(0), channel_mod._bus_loop)
+        done.result(timeout=5)
+        assert slack_chat.sent[-1].content == "Interrupted by user"
     assert "slack:c1" not in slack_chat.registry
     assert len(gateway.requests) == 1
 
