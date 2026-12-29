@@ -400,10 +400,18 @@ def test_extra_write_paths_landlock_cannot_grant_are_refused(
         path.mkdir(parents=True, exist_ok=True)
     scope = scope_of(evo, SessionFolders(ws, None, None), extra=[str(path)])
 
+    # Asked before a person approves the paths, then again at the launch.
+    refusal = _launcher().refusal(scope)
     if refused:
+        assert refused in refusal
+        if "overlaps" in refused:
+            assert (
+                "bubblewrap, where it can run, keeps that folder read-only" in refusal
+            )
         with pytest.raises(sandbox.SandboxRefused, match=refused):
             _launcher().wrap(["true"], scope, ws)
     else:
+        assert refusal is None
         assert str(resolved(path)) in _granted(_launcher(), scope, ws)
 
 
@@ -618,7 +626,7 @@ def work(monkeypatch, tmp_path, home):
 
 
 def _run(work: Path, body: str, **kwargs):
-    # From a file: execute's checks refuse absolute paths in the command.
+    # As a script the agent wrote and runs.
     (work / "probe.sh").write_text(body)
     backend = make_backend(work, **kwargs)
     # A row that only expects success passes with the sandbox off too.
@@ -709,6 +717,31 @@ def test_writes_land_only_in_the_scope(
     else:
         assert result.exit_code != 0
         assert "Permission denied" in result.output
+
+
+@pytest.mark.parametrize(
+    ("command", "outcome"),
+    [
+        ("cat /etc/hosts > /dev/null", "runs"),
+        ("ls .. > /dev/null", "runs"),
+        ("rm -rf {outside}", "Permission denied"),
+        ("touch /tmp/evo-sandbox-probe-$$", "Permission denied"),
+        # Landlock cannot restrict them, so their text is refused.
+        ("touch run.sh && chmod +x run.sh", "Command blocked"),
+    ],
+)
+def test_a_sandboxed_run_passes_commands_as_written(tmp_path, work, command, outcome):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    result = make_backend(work).execute(command.format(outside=outside))
+
+    if outcome == "runs":
+        assert result.exit_code == 0, result.output
+    else:
+        assert outcome in result.output
+    assert outside.exists()
+    assert not (work / "tmp").exists()
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")

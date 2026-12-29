@@ -126,6 +126,6 @@ def test_cli_reports_runtime_close_timeout_without_raw_exception(monkeypatch):
     result = CliRunner().invoke(app, ["sessions", "stats"])
 
     assert result.exit_code == 1
-    assert "Async runtime shutdown did not complete" in result.output
-    assert "executor work still active" in result.output
-    assert not isinstance(result.exception, TimeoutError)
+    assert "Async runtime shutdown did not complete" in result.stderr
+    assert "executor work still active" in result.stderr
+    assert isinstance(result.exception, SystemExit)

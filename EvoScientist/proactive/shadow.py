@@ -131,11 +131,11 @@ def build_shadow_graph(
 ) -> CompiledStateGraph:
     """Build the shadow agent for a conversation's folders.
 
-    Blocking (the agent build reads the filesystem and may load MCP tools):
-    call it off the event loop. *chat_model* gets the tool-strip spy, so pass
-    a model built for the shadow, not one shared with other agents. Both
-    ``config`` and ``chat_model`` are explicit, so ``create_cli_agent`` writes
-    none of its cached module globals.
+    Blocking (the agent build reads the filesystem): call it off the event
+    loop. *chat_model* gets the tool-strip spy, so pass a model built for the
+    shadow, not one shared with other agents. Both ``config`` and
+    ``chat_model`` are explicit and no MCP tools are loaded, so
+    ``create_cli_agent`` writes none of its cached module globals.
     """
     from langgraph.checkpoint.memory import InMemorySaver
 
@@ -148,6 +148,7 @@ def build_shadow_graph(
         config=shadow_cfg(cfg),
         chat_model=chat_model,
         workspace=dirs.workspace,
+        load_mcp=False,  # the model is offered no tools
     )
 
 
