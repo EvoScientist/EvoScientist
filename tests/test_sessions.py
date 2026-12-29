@@ -2565,7 +2565,7 @@ class TestRestoreWebuiThreadsToGlobalStore(unittest.IsolatedAsyncioTestCase):
         import sys
         from unittest.mock import MagicMock, patch
 
-        from EvoScientist.sessions import _restore_webui_threads_to_global_store
+        from EvoScientist.sessions import restore_workspace_threads
 
         tid = "11111111-1111-1111-1111-111111111111"
         store: dict = {"threads": []}
@@ -2583,9 +2583,8 @@ class TestRestoreWebuiThreadsToGlobalStore(unittest.IsolatedAsyncioTestCase):
             with (
                 patch("EvoScientist.sessions.get_db_path", return_value=_mock_path(db)),
                 patch.dict(sys.modules, {"langgraph_runtime_inmem.database": fake}),
-                self._patch_workspace(),
             ):
-                await _restore_webui_threads_to_global_store()
+                await restore_workspace_threads(Workspace(self._WS).key)
 
         assert [t["metadata"] for t in store["threads"]] == [
             {
