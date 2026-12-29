@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import logging
 import queue
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
 
 from ..base import Channel, ChannelError, RawIncoming
 from ..capabilities import FEISHU as FEISHU_CAPS
-from ..config import BaseChannelConfig
+from ..config import BaseChannelConfig, secret_field
 from ..formatter import MARKDOWN_LINK
 from ..mixins import TokenMixin, WebhookMixin
 
@@ -62,7 +63,8 @@ def _parse_inline_text(text: str) -> list[dict]:
         r"|\*\*(.+?)\*\*"  # bold
         r"|~~(.+?)~~"  # strikethrough
         rf"|{MARKDOWN_LINK}"  # link
-        r"|_(.+?)_"  # italic
+        # italic: not inside a word, and not across a link, which can't be nested
+        r"|(?<!\w)_((?:(?!\]\()[^_])+?)_(?!\w)"
     )
     pos = 0
     for m in pattern.finditer(text):
@@ -242,9 +244,9 @@ def _markdown_to_feishu_post(text: str) -> dict | None:
 @dataclass
 class FeishuConfig(BaseChannelConfig):
     app_id: str = ""
-    app_secret: str = ""
-    verification_token: str = ""
-    encrypt_key: str = ""
+    app_secret: str = secret_field()
+    verification_token: str = secret_field()
+    encrypt_key: str = secret_field()
     webhook_port: int = 9000
     text_chunk_limit: int = 4096
     feishu_domain: str = "https://open.feishu.cn"
@@ -348,7 +350,22 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         else:
             await self._start_webhook_mode()
 
+    def _can_verify_events(self) -> bool:
+        return bool(self.config.encrypt_key or self.config.verification_token)
+
     async def _start_webhook_mode(self) -> None:
+        if not self._can_verify_events():
+            raise ChannelError(
+                "Feishu webhook mode needs a Verification Token or an Encrypt Key, "
+                "or anyone who finds the webhook URL could send the agent messages. "
+                "Copy the token from the app's Encryption Strategy page (under Events "
+                "& Callbacks), then run `EvoSci config set feishu_verification_token "
+                "<token>`. If the app has an Encrypt Key, also run `EvoSci config set "
+                "feishu_encrypt_key <key>`. Or use the long connection, which needs "
+                "neither: run `EvoSci config set feishu_subscription_mode websocket`, "
+                "restart, then select it for the app's events in the Feishu console."
+            )
+
         try:
             import httpx  # noqa: F401
             from aiohttp import web  # noqa: F401
@@ -660,15 +677,15 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
         Returns the local file path on success, or None on failure.
         """
-        token = await self._ensure_token()
         resource_type = "image" if msg_type == "image" else "file"
         url = (
             f"{self.config.feishu_domain}"
             f"/open-apis/im/v1/messages/{message_id}"
             f"/resources/{file_key}?type={resource_type}"
         )
-        headers = {"Authorization": f"Bearer {token}"}
         try:
+            token = await self._ensure_token()
+            headers = {"Authorization": f"Bearer {token}"}
             resp = await self._http_client.get(url, headers=headers, timeout=30)
             if resp.status_code != 200:
                 logger.warning(f"Feishu media download failed: HTTP {resp.status_code}")
@@ -838,9 +855,9 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         result = text
         for key in self._mention_names:
             # "@_user_1" also starts "@_user_10", which is someone else
-            result = re.sub(rf"{re.escape(key)}(?!\d)", "", result)
-        # Clean up extra whitespace left behind
-        return re.sub(r"  +", " ", result).strip()
+            result = re.sub(rf" ?{re.escape(key)}(?!\d) ?", " ", result)
+        # Drop what the mention left at the start, but not the indentation of code
+        return re.sub(r"\A(?:\s*\n| (?! ))", "", result).rstrip()
 
     # ── Event decryption ─────────────────────────────────────────
 
@@ -872,6 +889,13 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         """Handle POST /webhook/event from Feishu."""
         from aiohttp import web
 
+        # On a shared webhook server the route stays up when start() refuses.
+        if not self._can_verify_events():
+            logger.warning(
+                "Feishu event rejected: no Encrypt Key or Verification Token is set"
+            )
+            return web.Response(status=403)
+
         try:
             body = await request.json()
         except Exception:
@@ -895,22 +919,42 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
                 logger.exception("Feishu event decryption failed")
                 return web.Response(status=400)
 
+        # A v2 event has the token in its header, a URL check or v1 event in the body.
+        expected = self.config.verification_token
+        token = (body.get("header") or body).get("token")
+        if expected and not (
+            isinstance(token, str)
+            and hmac.compare_digest(token.encode(), expected.encode())
+        ):
+            logger.warning(
+                "Feishu event rejected: its token does not match, or it is encrypted "
+                "and feishu_encrypt_key is not set"
+            )
+            return web.Response(status=403)
+
         # ── URL verification challenge ──
         if body.get("type") == "url_verification":
             challenge = body.get("challenge", "")
             return web.json_response({"challenge": challenge})
 
+        # With an Encrypt Key set, Feishu signs all other requests.
+        if self.config.encrypt_key:
+            headers = request.headers
+            signed = (
+                headers.get("X-Lark-Request-Timestamp", "")
+                + headers.get("X-Lark-Request-Nonce", "")
+                + self.config.encrypt_key
+            )
+            digest = hashlib.sha256(signed.encode() + await request.read()).hexdigest()
+            sent = headers.get("X-Lark-Signature", "")
+            if not hmac.compare_digest(digest.encode(), sent.encode()):
+                logger.warning("Feishu event signature mismatch")
+                return web.Response(status=403)
+
         # ── v2 event schema ──
         schema = body.get("schema")
         if schema == "2.0":
             header = body.get("header", {})
-
-            # Verify token if configured
-            if self.config.verification_token:
-                token = header.get("token", "")
-                if token != self.config.verification_token:
-                    logger.warning("Feishu event token mismatch")
-                    return web.Response(status=403)
 
             event_type = header.get("event_type", "")
             logger.info(f"Feishu v2 event received: {event_type}")
@@ -922,12 +966,6 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
         # ── v1 event schema (legacy) ──
         elif "event" in body:
-            if self.config.verification_token:
-                token = body.get("token", "")
-                if token != self.config.verification_token:
-                    logger.warning("Feishu event token mismatch (v1)")
-                    return web.Response(status=403)
-
             event = body["event"]
             msg_type = event.get("type", "")
             logger.info(f"Feishu v1 event received: type={msg_type}")
@@ -973,8 +1011,6 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             # Without the bot's open_id, any mention counts, so the bot still answers
             was_mentioned = bool(bot_mentions if bot_open_id else mentions)
             bot_keys = [m["key"] for m in bot_mentions if m.get("key")]
-        # Placeholders are numbered per message, so never keep the last message's
-        self._mention_names = bot_keys
 
         # Parse content JSON
         content_str = message.get("content", "{}")
@@ -991,6 +1027,23 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             text = content_data.get("text", "")
         elif msg_type == "post":
             text = self._extract_post_text(content_data)
+            for paragraph in content_data.get("content", []):
+                for element in paragraph:
+                    if element.get("tag") == "media":
+                        annotations.append("[media message]")
+                    if element.get("tag") != "img":
+                        continue
+                    if not self.config.include_attachments:
+                        annotations.append("[image message]")
+                        continue
+                    local = await self._download_media(
+                        message_id, element.get("image_key", ""), "image"
+                    )
+                    if local:
+                        media_paths.append(local)
+                        annotations.append(f"[attachment: {local}]")
+                    else:
+                        annotations.append("[image message - download failed]")
         elif msg_type == "image" and self.config.include_attachments:
             image_key = content_data.get("image_key", "")
             if image_key:
@@ -1055,6 +1108,9 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         except (ValueError, TypeError, OSError):
             timestamp = datetime.now()
 
+        # Placeholders are numbered per message, so never keep the last message's.
+        # Set after the downloads: another message may arrive while they run.
+        self._mention_names = bot_keys
         await self._enqueue_raw(
             RawIncoming(
                 sender_id=sender_id,
@@ -1112,28 +1168,21 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
     @staticmethod
     def _extract_post_text(content: dict) -> str:
-        """Extract plain text from Feishu post (rich text) content."""
+        """Extract plain text from a received Feishu post (rich text).
+
+        Only a post being sent is wrapped in a locale key such as "zh_cn".
+        """
         parts: list[str] = []
-        # Post content has locale keys like "zh_cn", "en_us"
-        for locale_key in ("zh_cn", "en_us", "ja_jp"):
-            locale_content = content.get(locale_key)
-            if locale_content:
-                title = locale_content.get("title", "")
-                if title:
-                    parts.append(title)
-                for paragraph in locale_content.get("content", []):
-                    line_parts: list[str] = []
-                    for element in paragraph:
-                        tag = element.get("tag", "")
-                        if tag == "text":
-                            line_parts.append(element.get("text", ""))
-                        elif tag == "a":
-                            line_parts.append(element.get("text", ""))
-                        elif tag == "at":
-                            # Skip @mentions of the bot
-                            pass
-                    line = "".join(line_parts).strip()
-                    if line:
-                        parts.append(line)
-                break  # Use first available locale
+        title = content.get("title", "")
+        if title:
+            parts.append(title)
+        for paragraph in content.get("content", []):
+            line = "".join(
+                # A mention's user_id is the same placeholder as in a text message
+                element.get("user_id" if element.get("tag") == "at" else "text", "")
+                for element in paragraph
+                if element.get("tag") in ("text", "a", "at", "code_block")
+            )
+            if line.strip():
+                parts.append(line)
         return "\n".join(parts)

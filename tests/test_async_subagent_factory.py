@@ -82,7 +82,7 @@ def test_factory_requests_async_safe_middleware(
             "name": "writing-agent",
             "system_prompt": "",
             "tools": [],
-            "skills": None,
+            "skills": ["/skills/"],
         }
     ]
     # ``create_deep_agent(...).with_config({...})`` chain — return something
@@ -96,7 +96,8 @@ def test_factory_requests_async_safe_middleware(
     # The contract: factory MUST pass async-safe mode, the source agent name,
     # and its backend — the backend is what makes the per-run
     # SummarizationMiddleware subclass replace the frozen-window built-in in
-    # the deployed graph (#466).
+    # the deployed graph (#466) — and the spec's own skills, which the skills
+    # listing lists (#884).
     mock_get_mw.assert_called_once_with(
         workspace=workspace,
         work_dir=None,
@@ -106,6 +107,7 @@ def test_factory_requests_async_safe_middleware(
         model_retry_honors_run_key=True,
         backend=mock_backend.return_value,
         chat_model=mock_chat.return_value,
+        skills=["/skills/"],
     )
     subagents = mock_create.call_args.kwargs["subagents"]
     assert subagents[0]["name"] == "general-purpose"

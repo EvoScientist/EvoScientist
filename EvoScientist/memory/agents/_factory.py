@@ -59,6 +59,7 @@ def memory_agent_middleware(
     from ...EvoScientist import _model_retry_middleware
     from ...middleware.error_normalization import ErrorNormalizationMiddleware
     from ...middleware.tool_error_handler import ToolErrorHandlerMiddleware
+    from ...middleware.tool_history_repair import ToolHistoryRepairMiddleware
 
     middleware: list[AgentMiddleware] = [
         # Workers and the linker share the server's run slots between turns, so
@@ -69,6 +70,7 @@ def memory_agent_middleware(
         # Inside the retry: provider-SDK exceptions reach it normalized.
         ErrorNormalizationMiddleware(),
         ToolErrorHandlerMiddleware(),
+        ToolHistoryRepairMiddleware(),
         *extra_middleware,
     ]
     excluded = frozenset(excluded_tools)

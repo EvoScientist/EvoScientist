@@ -1,10 +1,12 @@
-"""Tests for /install-skill and /uninstall-skill commands."""
+"""Tests for /skills, /install-skill and /uninstall-skill commands."""
 
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from EvoScientist.paths import SessionDirs
+from tests.fakes.common import printed
 
 
 def _ctx(workspace):
@@ -15,6 +17,17 @@ def _ctx(workspace):
     return CommandContext(
         agent=None, thread_id="tid", ui=ui, dirs=SessionDirs(workspace)
     ), ui
+
+
+async def test_skills_table_shows_square_brackets(workspace):
+    from EvoScientist.commands.implementation.skills import SkillsCommand
+    from EvoScientist.tools.skills_manager import SkillInfo
+
+    skill = SkillInfo("demo", "Sort [a-z] files", Path("demo"), "workspace")
+    ctx, ui = _ctx(workspace)
+    with patch("EvoScientist.tools.skills_manager.list_skills", return_value=[skill]):
+        await SkillsCommand().execute(ctx, [])
+    assert "Sort [a-z] files" in printed(ui.mount_renderable.call_args.args[0])
 
 
 class TestInstallSkill:

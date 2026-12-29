@@ -906,6 +906,13 @@ def test_expert_container_factory_installs_per_run_summarization(
     _assert_per_run_summarization(kwargs["middleware"], mock_backend.return_value)
     assert kwargs["backend"] is mock_backend.return_value
 
+    from EvoScientist.middleware.skills_listing import SkillsListingMiddleware
+
+    listing = [
+        m for m in kwargs["middleware"] if isinstance(m, SkillsListingMiddleware)
+    ]
+    assert [m.sources for m in listing] == [kwargs["skills"]]
+
 
 # ---------------------------------------------------------------------------
 # End-to-end: smaller-window run summarizes instead of overflowing
@@ -940,6 +947,7 @@ async def test_smaller_window_run_triggers_summarization(tmp_path):
     run_model.profile = {"max_input_tokens": 20_000}
 
     messages = _e2e_messages()
+    messages[0].content += " \ud83d"  # half an emoji, which UTF-8 cannot encode
     handler = AsyncMock(return_value=MagicMock())
     with (
         _patched_config({"model": "small-model"}),
@@ -957,7 +965,9 @@ async def test_smaller_window_run_triggers_summarization(tmp_path):
     # ...and the evicted messages were offloaded to the backend.
     history_files = list((tmp_path / "conversation_history").glob("*.md"))
     assert len(history_files) == 1, "offload silently skipped — no history file"
-    assert "question 0" in history_files[0].read_text()
+    history = history_files[0].read_text(encoding="utf-8")
+    assert "question 0" in history
+    assert "\ufffd" in history
 
 
 # ---------------------------------------------------------------------------

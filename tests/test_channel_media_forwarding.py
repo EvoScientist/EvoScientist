@@ -150,7 +150,7 @@ def _rich_sent(events, work_dir, received_media=None) -> list[str]:
         gateway=FakeGraphGateway(events=events),
         _state=display_mod.StreamState(),
     )
-    return sent
+    return [path.source for path in sent]
 
 
 async def _tui_sent(monkeypatch, workspace, events, received_media=None) -> list[str]:
@@ -167,7 +167,7 @@ async def _tui_sent(monkeypatch, workspace, events, received_media=None) -> list
         on_media_cb=sent.append,
         received_files=display_mod.received_media_state(received_media),
     )
-    return sent
+    return [path.source for path in sent]
 
 
 class TestRichLoop:
@@ -369,7 +369,7 @@ async def _consumer_turn(consumer, media=None) -> list:
 
 
 def _queued_media(queued) -> list[str]:
-    return [path for out in queued for path in out.media]
+    return [path.source for out in queued for path in out.media]
 
 
 class TestStandaloneConsumer:
@@ -392,7 +392,7 @@ class TestStandaloneConsumer:
         events = _file_tool_turn("write_file", {"file_path": "/fig.png"})
         consumer = stub_consumer(workspace, FakeGraphGateway(events=events))
         queued = await _consumer_turn(consumer)
-        assert [(out.content, out.media) for out in queued] == [
+        assert [(out.content, [p.source for p in out.media]) for out in queued] == [
             ("", [str((workspace.root / "fig.png").resolve())]),
             ("finished", []),
         ]

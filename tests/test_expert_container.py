@@ -216,7 +216,10 @@ class TestBuildExpertSubagentSpecs:
         skills_dir = tmp_path / "skills"
         skills_dir.mkdir()
         # Two expert skills + one utility skill.
-        _write_expert_skill_file(skills_dir, "expert-a")
+        # YAML reads these two escapes as two halves, not as one emoji.
+        _write_expert_skill_file(
+            skills_dir, "expert-a", description=r'"Launch \ud83d\ude80"'
+        )
         _write_expert_skill_file(skills_dir, "expert-b")
         util = skills_dir / "util-c"
         util.mkdir()
@@ -248,8 +251,10 @@ description: Not an expert
                 tool_registry=registry, workspace=Workspace(tmp_path)
             )
 
-        names = sorted(s["name"] for s in specs)
-        assert names == ["expert-a", "expert-b"]
+        assert sorted((s["name"], s["description"]) for s in specs) == [
+            ("expert-a", "Launch \U0001f680"),
+            ("expert-b", "A test expert skill"),
+        ]
         for s in specs:
             assert s["_async"] is False
             assert s["skills"] == ["/skills/"]

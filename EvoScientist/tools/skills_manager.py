@@ -34,6 +34,7 @@ Usage:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -50,6 +51,7 @@ import yaml
 from .. import paths
 from ..git_cli import GitNotFoundError, run_git
 from ..git_cli import clone_repo as _clone_repo
+from ..message_meta import encodable
 from ..paths import Workspace, resolve_virtual_path
 
 _logger = logging.getLogger(__name__)
@@ -445,7 +447,7 @@ def _parse_skill_md(skill_md_path: Path, *, source: str = "") -> SkillInfo:
         # ``name`` cannot desync the registry from the skill folder.
         return SkillInfo(
             name=parent.name if declares_actor else name,
-            description=description,
+            description=encodable(str(description)),
             path=parent,
             source=source,
             tags=tags or [],
@@ -579,6 +581,8 @@ def resolve_remote_head(
 
 def _is_github_url(source: str) -> bool:
     """Check if the source looks like a GitHub URL or shorthand."""
+    if source.startswith(("/", "~", ".")) or Path(source).is_absolute():
+        return False  # A local path, also in a folder named github.com
     if "github.com" in source.lower():
         return True
     if "://" in source:
@@ -586,8 +590,8 @@ def _is_github_url(source: str) -> bool:
     # Check for owner/repo@skill shorthand
     if "@" in source and "/" in source.split("@")[0]:
         return True
-    # Check for owner/repo format (but not local paths like ./foo or /foo)
-    if "/" in source and not source.startswith((".", "/")):
+    # Check for owner/repo format
+    if "/" in source:
         parts = source.split("/")
         # GitHub shorthand: exactly 2 parts, both non-empty, no extensions
         if len(parts) == 2 and all(parts) and "." not in parts[0]:
@@ -667,6 +671,8 @@ def install_skill(
     *,
     workspace: Workspace,
     work_dir: str | Path | None = None,
+    sandboxed: bool = False,
+    from_cwd: bool = True,
 ) -> dict:
     """Install a skill from a local path or GitHub URL.
 
@@ -677,8 +683,13 @@ def install_skill(
             (~/.evoscientist/skills/). If False, install to the workspace
             skills tier.
         workspace: The workspace whose skills tier receives a local install.
-        work_dir: Folder that virtual source paths (``/my-skill``) resolve
-            against. Defaults to the workspace root.
+        work_dir: Folder that relative and virtual source paths
+            (``/my-skill``) resolve against. Defaults to the workspace root.
+        sandboxed: The session is a sandboxed run, whose paths are real: an
+            absolute source is a host path, never a workspace one.
+        from_cwd: On a sandboxed run, look for a relative source in the
+            process's folder before the work folder: a person's command
+            does, the agent's tool does not.
 
     Returns:
         Dictionary with installation result:
@@ -694,6 +705,8 @@ def install_skill(
             global_install,
             workspace=workspace,
             work_dir=Path(work_dir) if work_dir is not None else workspace.root,
+            sandboxed=sandboxed,
+            from_cwd=from_cwd,
         )
     finally:
         _notify_skills_changed()
@@ -706,6 +719,8 @@ def _install_skill_impl(
     *,
     workspace: Workspace,
     work_dir: Path,
+    sandboxed: bool,
+    from_cwd: bool,
 ) -> dict:
     dest_dir = dest_dir or (
         str(paths.GLOBAL_SKILLS_DIR) if global_install else str(workspace.skills_dir)
@@ -721,16 +736,10 @@ def _install_skill_impl(
     if _is_github_url(source):
         return _install_from_github(source, dest_dir)
     else:
-        # Check if local path exists
-        source_path = Path(source).expanduser().resolve()
+        source_path = _local_source(
+            source, work_dir, sandboxed=sandboxed, from_cwd=from_cwd
+        )
         if not source_path.exists():
-            # Fallback: try resolving as a virtual workspace path
-            try:
-                if resolve_virtual_path(work_dir, source).exists():
-                    return _install_from_local(source, dest_dir, work_dir=work_dir)
-            except Exception:
-                pass
-
             # If not local and not a GitHub URL, try remote lookup in EvoSkills
             # This handles /install-skill skill-name shorthand. A path-shaped
             # source can never match an index name, so a mistyped path goes
@@ -754,7 +763,34 @@ def _install_skill_impl(
                     # is the real cause; "Path does not exist" would hide it.
                     return {"success": False, "error": str(e)}
 
-        return _install_from_local(source, dest_dir, work_dir=work_dir)
+        return _install_from_local(source, source_path, dest_dir)
+
+
+def _local_source(
+    source: str, work_dir: Path, *, sandboxed: bool, from_cwd: bool
+) -> Path:
+    """The folder a local source names.
+
+    Without the sandbox: from the process's folder, else as a workspace path
+    with ``/`` as the work folder (``/my-skill``). On a sandboxed run, whose
+    paths are real: an absolute source as it is; a relative one from the
+    process's folder when *from_cwd* (a person's command), then from the work
+    folder.
+    """
+    path = Path(os.path.expanduser(source))
+    if not sandboxed:
+        found = path.resolve()
+        if not found.exists():
+            with contextlib.suppress(Exception):
+                found = resolve_virtual_path(work_dir, source)
+        # Git Bash's ``pwd`` gives ``/c/my-skill``.
+        if not found.exists() and (drive := paths.git_bash_drive_path(source)):
+            return Path(drive)
+        return found
+    if from_cwd and path.exists():
+        return path.resolve()
+    # An absolute path joined to a base is itself.
+    return (work_dir / path).resolve()
 
 
 def _looks_like_path(source: str) -> bool:
@@ -763,18 +799,10 @@ def _looks_like_path(source: str) -> bool:
     return source.startswith((".", "~")) or "/" in source or os.sep in source
 
 
-def _install_from_local(source: str, dest_dir: str, *, work_dir: Path) -> dict:
+def _install_from_local(source: str, source_path: Path, dest_dir: str) -> dict:
     """Install a skill from a local directory path."""
-    source_path = Path(source).expanduser().resolve()
-
     if not source_path.exists():
-        # Fallback: try resolving as a virtual workspace path
-        try:
-            source_path = resolve_virtual_path(work_dir, source)
-        except Exception:
-            pass
-        if not source_path.exists():
-            return {"success": False, "error": f"Path does not exist: {source}"}
+        return {"success": False, "error": f"Path does not exist: {source}"}
 
     if not source_path.is_dir():
         return {"success": False, "error": f"Not a directory: {source}"}

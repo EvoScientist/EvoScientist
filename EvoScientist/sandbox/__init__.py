@@ -354,8 +354,10 @@ class Sandbox:
 
     @functools.cached_property
     def state(self) -> SandboxState:
-        """Decided on first read: no git runs and no folder is created
-        before a command needs them."""
+        """Decided on first read, which is when an agent is built: the
+        state picks the run's mode (real paths or the rewritten ones), so
+        the git lookup, the commands' temporary folder and the launcher's
+        check run then, not at the first command."""
         if not _opted_in():
             return self._off(
                 Code.NOT_ENABLED,
@@ -429,6 +431,13 @@ class Sandbox:
             research_env=env_dir(),
             extra=extra,
         )
+
+    def refusal(self, extra_write_paths: Sequence[str]) -> str | None:
+        """Why the launcher would refuse a command given ``extra_write_paths``
+        (absolute paths), or None. Only for a sandbox that is on."""
+        session = self._session
+        assert session is not None
+        return session.launcher.refusal(self._scope(extra_write_paths))
 
     def wrap(
         self, launch: ShellLaunch, *, extra_write_paths: Sequence[str] = ()
