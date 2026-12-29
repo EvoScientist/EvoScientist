@@ -27,7 +27,7 @@ Connect EvoScientist to messaging platforms so they share the same agent core, m
 ## How Messages Are Handled
 
 - **Deduplication & debounce:** Duplicate platform message IDs are ignored, and rapid consecutive messages from the same sender in the same chat are merged before reaching the agent.
-- **Access control (`*_allowed_senders`, `*_allowed_channels`):** Empty allows everyone—**always set an allowlist on any persistent deployment.** Tokens are never logged at `INFO` level, and webhook channels verify request signatures when configured.
+- **Access control (`*_allowed_senders`, `*_allowed_channels`):** Empty allows everyone, so **always set an allowlist on any persistent deployment.** Tokens are never logged at `INFO` level, and channels with a public webhook (WeCom, Official Account, Feishu webhook mode) refuse to start without the keys that prove a message comes from the platform.
 - **Direct messages (`dm_policy`):** `allowlist` (default) applies `*_allowed_senders` to DMs too. `open` lets anyone DM the bot even when an allowlist is set; group messages are still checked.
 - **Group mention gating (`require_mention`):** With `group` (default), the bot replies in group chats only when `@mentioned`; DMs need no mention. `always` requires a mention in DMs too; `off` replies to every message. With `group` or `always`, recent group messages are buffered so the agent has context when mentioned. In groups the agent also sees the sender's ID (`[from: <id>] …`), except on a message that starts with `/skill-name`.
 - **Formatting & chunking:** Outbound Markdown is converted to each platform's native format, split cleanly without breaking code blocks when possible, and retried on transient network errors.
@@ -57,7 +57,7 @@ Connect EvoScientist to messaging platforms so they share the same agent core, m
 
 ## Per-Channel Setup
 
-Each block below shows the `config.yaml` keys. `EvoSci channel setup` asks for each platform's main credentials and allowed senders; set the other keys with `EvoSci config set`, such as `*_allowed_channels`, `*_proxy`, and the WeCom / Official Account Token and EncodingAESKey (`wechat_wecom_token` / `wechat_wecom_encoding_aes_key`, `wechat_mp_token` / `wechat_mp_encoding_aes_key`).
+Each block below shows the `config.yaml` keys. `EvoSci channel setup` asks for each platform's main credentials and allowed senders; set the other keys with `EvoSci config set`, such as `*_allowed_channels` and `*_proxy`.
 
 ### Telegram
 - **Extra:** `telegram`
@@ -96,14 +96,14 @@ Each block below shows the `config.yaml` keys. `EvoSci channel setup` asks for e
 - **Extra:** `feishu`
 - **Setup:** Create a custom app on [Feishu Open Platform](https://open.feishu.cn/app) (or [Lark](https://open.larksuite.com/app)), copy **App ID** and **App Secret**, enable event `im.message.receive_v1` and permission `im:message:send_as_bot`, and publish. Pick a subscription mode (the default is `webhook`):
   - **WebSocket mode (`feishu_subscription_mode: "websocket"`):** Select **Long Connection (长连接)** in Event Subscriptions—no public IP or tunnel needed. Easiest for most setups.
-  - **Webhook mode (`webhook`, default):** Point the callback URL to `http://<host>:9000/webhook/event` (use `ngrok`/`natapp` locally) and set `feishu_verification_token` / `feishu_encrypt_key`.
+  - **Webhook mode (`webhook`, default):** Set `feishu_verification_token`, plus `feishu_encrypt_key` if the app has an Encrypt Key (both are on the app's **Encryption Strategy** page); the bot refuses to start with neither. Once it runs, point the callback URL to `http://<host>:9000/webhook/event` (use `ngrok`/`natapp` locally).
   ```yaml
   channel_enabled: "feishu"
   feishu_app_id: "cli_..."
   feishu_app_secret: "..."
   feishu_subscription_mode: "websocket"   # default: "webhook"
   feishu_verification_token: ""           # webhook mode only
-  feishu_encrypt_key: ""                  # webhook mode only (optional)
+  feishu_encrypt_key: ""                  # webhook mode, if the app has one
   feishu_domain: "https://open.feishu.cn" # https://open.larksuite.com for Lark
   feishu_allowed_senders: ""              # open_id
   feishu_proxy: ""
@@ -124,7 +124,7 @@ Each block below shows the `config.yaml` keys. `EvoSci channel setup` asks for e
   wechat_personal_group_allowed: ""
   wechat_allowed_senders: ""
   ```
-- **WeCom (`wechat_backend: "wecom"`):** In the [WeCom Admin Console](https://work.weixin.qq.com) → **App Management**, create a custom app and copy the **Corp ID**, **AgentId**, and **Secret**. In the app's **Receive Messages → Set API Receive**, set the URL to `http://<host>:9000/wechat/callback` and copy the **Token** and **EncodingAESKey**. **Add your server's public IP to Trusted IP** (otherwise calls fail with error `60020`).
+- **WeCom (`wechat_backend: "wecom"`):** In the [WeCom Admin Console](https://work.weixin.qq.com) → **App Management**, create a custom app and copy the **Corp ID**, **AgentId**, and **Secret**. In the app's **Receive Messages → Set API Receive**, set the URL to `http://<host>:9000/wechat/callback` and copy the **Token** and **EncodingAESKey**; the bot refuses to start without them, and has to be running when you save the page. **Add your server's public IP to Trusted IP** (otherwise calls fail with error `60020`).
   ```yaml
   channel_enabled: "wechat"
   wechat_backend: "wecom"
@@ -136,7 +136,7 @@ Each block below shows the `config.yaml` keys. `EvoSci channel setup` asks for e
   wechat_allowed_senders: ""
   wechat_proxy: ""
   ```
-- **Official Account (`wechat_backend: "wechatmp"`):** Requires a verified service account (plain-text replies only). On [mp.weixin.qq.com](https://mp.weixin.qq.com) → **Settings & Development → Basic Configuration**, copy the AppID and AppSecret into `wechat_mp_app_id` / `wechat_mp_app_secret`. Under **Server Configuration**, set the URL to `http://<host>:9000/wechat/callback` and choose a Token and EncodingAESKey for `wechat_mp_token` / `wechat_mp_encoding_aes_key`.
+- **Official Account (`wechat_backend: "wechatmp"`):** Requires a verified service account (plain-text replies only). On the [WeChat Developer Platform](https://developers.weixin.qq.com/platform) → **My Business → Service Account → Basic Information**, copy the AppID and AppSecret into `wechat_mp_app_id` / `wechat_mp_app_secret`, and add your server's public IP to the API IP allow list (otherwise calls fail with error `40164`). Under **Domain & Message Push**, choose a Token and EncodingAESKey and put them in `wechat_mp_token` / `wechat_mp_encoding_aes_key`; the bot refuses to start without them. Once it runs, set the URL to `http://<host>/wechat/callback` (WeChat calls only port 80, or 443 for `https://`, so put a proxy or tunnel in front of port `9000`), select **Safe Mode (安全模式)** and save.
 
 ### DingTalk
 - **Extra:** None.
