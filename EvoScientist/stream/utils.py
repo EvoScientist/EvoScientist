@@ -214,9 +214,37 @@ def _tool_path_arg(args: dict | None) -> str:
 
 
 def _text_arg(args: dict, key: str, default: str = "") -> str:
-    """A tool argument as text: a model can send ``null`` or another type."""
+    """A tool argument as text: a model can send ``null``, another type, or half
+    of an emoji, which no output can encode."""
     value = args.get(key)
-    return default if value is None else str(value)
+    return default if value is None else str(value).encode("utf-8", "replace").decode()
+
+
+BACKGROUND_AGENT_TOOLS = ("start_async_task", "update_async_task")
+
+
+def approval_target(name: str, args: dict | None) -> str:
+    """What a call that needs approval acts on: a command, a path, or the
+    instructions of a background agent or scheduled task. Empty when it has none."""
+    if not isinstance(args, dict):
+        return ""
+    # By tool name: an extra argument must not hide what the call does.
+    if name == "start_async_task":
+        agent = _text_arg(args, "subagent_type")
+        brief = _text_arg(args, "description")
+        return f"{agent}: {brief}" if agent and brief else agent or brief
+    if name == "update_async_task":
+        message, task = _text_arg(args, "message"), _text_arg(args, "task_id")
+        return f"{message} (task {task})" if task else message
+    if name == "schedule_task":
+        title, prompt = _text_arg(args, "name"), _text_arg(args, "prompt")
+        if not (title or prompt):
+            return ""
+        when = f"{_text_arg(args, 'cron')} {_text_arg(args, 'timezone')}".strip()
+        target = f"{title} [{when}]: {prompt}"
+        rubric = _text_arg(args, "rubric").strip()
+        return f"{target}\nChecked against:\n{rubric}" if rubric else target
+    return _text_arg(args, "file_path" if name == "delete" else "command")
 
 
 def _is_memory_path(path: str) -> bool:
@@ -325,6 +353,13 @@ def format_tool_compact(name: str, args: dict | None) -> str:
                     task_desc = task_desc[:47] + "\u2026"
                 return f"Cooking with {sa_type} — {task_desc}"
             return f"Cooking with {sa_type}"
+
+    # Background agents: the start of the instructions
+    if name_lower in BACKGROUND_AGENT_TOOLS:
+        target = approval_target(name_lower, args).split("\n")[0]
+        if len(target) > 60:
+            target = target[:57] + "\u2026"
+        return f"{name}({target})"
 
     # Web search
     if name_lower in ("tavily_search", "internet_search"):

@@ -293,3 +293,33 @@ async def test_agent_shell_notices_are_shown_in_the_app(monkeypatch, workspace):
         assert shown.markup is False
     # For the turns' own backend: the --dangerous note depends on it.
     assert asked == [("local",)]
+
+
+@pytest.mark.parametrize("smaller", [(80, 24), (40, 80)])
+async def test_a_pinned_chat_stays_at_the_top_while_it_fits(
+    monkeypatch, workspace, smaller
+):
+    """As when a larger window, or an answered approval, leaves room to spare."""
+    from textual.widgets import Static
+
+    app = await capture_app(monkeypatch, workspace)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        chat = app.query_one("#chat")
+        await chat.mount(Static("word " * 800))
+        await pilot.pause()
+        chat.anchor()
+        await pilot.resize_terminal(80, 80)
+        await pilot.pause()
+        assert (chat.max_scroll_y, chat.scroll_y) == (0, 0)
+
+        await pilot.resize_terminal(*smaller)
+        await pilot.pause()
+        assert chat.scroll_y == chat.max_scroll_y > 0
+
+        # Output that is opened later must not move the view.
+        await pilot.resize_terminal(80, 80)
+        await pilot.pause()
+        await chat.mount(Static("a line\n" * 60))
+        await pilot.pause()
+        assert chat.scroll_y == 0 < chat.max_scroll_y
