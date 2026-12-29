@@ -11,7 +11,8 @@ from urllib.parse import quote_plus
 
 from ..base import Channel, ChannelError, RawIncoming, attachment_filename
 from ..capabilities import DINGTALK as DINGTALK_CAPS
-from ..config import BaseChannelConfig
+from ..config import BaseChannelConfig, secret_field
+from ..logging_caps import register_secret
 from ..mixins import TokenMixin, WebSocketMixin
 
 logger = logging.getLogger(__name__)
@@ -27,7 +28,7 @@ FILE_DOWNLOAD_URL = "https://api.dingtalk.com/v1.0/robot/messageFiles/download"
 @dataclass
 class DingTalkConfig(BaseChannelConfig):
     client_id: str = ""
-    client_secret: str = ""
+    client_secret: str = secret_field()
     text_chunk_limit: int = 4096
 
 
@@ -109,6 +110,9 @@ class DingTalkChannel(Channel, WebSocketMixin, TokenMixin):
         )
         data = resp.json()
         endpoint, ticket = data.get("endpoint"), data.get("ticket")
+        # A new ticket on every reconnect: the slot keeps the registry bounded.
+        # Registered before the error below, which quotes the response.
+        register_secret(ticket, slot=f"{self.name}:ticket")
         if not endpoint or not ticket:
             raise ChannelError(f"DingTalk gateway failed: {data}")
         return f"{endpoint}?ticket={quote_plus(ticket)}"

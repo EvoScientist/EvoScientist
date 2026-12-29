@@ -87,6 +87,7 @@ READ_ONLY_FIELDS: frozenset[str] = frozenset(
         "wechat_personal_dm_policy",
         "wechat_personal_group_policy",
         "wechat_personal_group_allowed",
+        "email_auth_server",
     }
 ) | frozenset(
     f.name for f in fields(EvoScientistConfig) if f.name.endswith("_allowed_senders")

@@ -8,19 +8,18 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from rich.text import Text
 from textual.binding import Binding, BindingType
 from textual.containers import Container  # type: ignore[import-untyped]
 from textual.message import Message  # type: ignore[import-untyped]
 from textual.widgets import Static  # type: ignore[import-untyped]
 
+from ...stream.utils import approval_target
 from .answer_list import AnswerList
 
 if TYPE_CHECKING:
     from textual import events
     from textual.app import ComposeResult
-
-# Max length for truncated shell command display
-_COMMAND_TRUNCATE_LENGTH: int = 120
 
 
 class ApprovalWidget(AnswerList):
@@ -35,7 +34,6 @@ class ApprovalWidget(AnswerList):
     DEFAULT_CSS = """
     ApprovalWidget {
         height: auto;
-        max-height: 12;
         margin: 1 0;
         padding: 0 1;
         background: $surface;
@@ -47,7 +45,7 @@ class ApprovalWidget(AnswerList):
         color: $warning;
     }
     ApprovalWidget .approval-command {
-        height: 1;
+        height: auto;
         margin: 0 0 0 2;
     }
     ApprovalWidget .approval-options {
@@ -94,15 +92,6 @@ class ApprovalWidget(AnswerList):
         self._action_requests = action_requests
         self._option_widgets: list[Static] = []
 
-    @staticmethod
-    def _extract_command(args: dict) -> str:
-        """Pull the display-worthy target out of a tool's args dict.
-
-        Checks `command`/`path` first, then deepagents 0.7.0's `delete`
-        tool key `file_path` — without it, `delete` shows no target.
-        """
-        return args.get("command", args.get("path", args.get("file_path", "")))
-
     def compose(self) -> ComposeResult:
         self._option_widgets = []
         count = len(self._action_requests)
@@ -113,19 +102,14 @@ class ApprovalWidget(AnswerList):
             title = f">>> {count} Tool Calls Require Approval <<<"
         yield Static(title, classes="approval-title")
 
-        # Show each action request as a compact line
-        for req in self._action_requests:
+        for i, req in enumerate(self._action_requests, 1):
             name = req.get("name", "")
-            args = req.get("args", {})
-            command = self._extract_command(args) if isinstance(args, dict) else ""
-            if command:
-                cmd_str = str(command)
-                if len(cmd_str) > _COMMAND_TRUNCATE_LENGTH:
-                    cmd_str = cmd_str[:_COMMAND_TRUNCATE_LENGTH] + "..."
-                label = f"[bold #f59e0b]{cmd_str}[/bold #f59e0b]"
-            else:
-                label = f"[bold]{name}[/bold]"
-            yield Static(label, classes="approval-command")
+            target = approval_target(name, req.get("args"))
+            if count > 1:
+                target = f"{i}. {name}: {target}"
+            yield Static(
+                Text(target or name, style="bold #f59e0b"), classes="approval-command"
+            )
 
         # Options as Static text (not buttons)
         with Container(classes="approval-options"):
@@ -142,7 +126,8 @@ class ApprovalWidget(AnswerList):
         self._pick(-1 if draft else 0, draft=draft)
         self.disabled = False
         # Not focus(), which waits: a key would find neither this nor the input.
-        self.screen.set_focus(self)
+        # Not scrolled, as in on_blur().
+        self.screen.set_focus(self, scroll_visible=False)
 
     def _pick(self, option: int, *, draft: bool) -> None:
         self._selected = option
@@ -151,7 +136,7 @@ class ApprovalWidget(AnswerList):
         self._help.update(
             "↑/↓ then Enter to answer · Esc reject · other keys go to your message"
             if draft
-            else "↑/↓/a navigate · Enter select · y/n quick keys · Esc reject"
+            else "↑/↓/a navigate · Enter select · y/n · Esc reject · PgUp/PgDn scroll"
         )
 
     def _update_options(self) -> None:
@@ -214,4 +199,5 @@ class ApprovalWidget(AnswerList):
 
     def on_blur(self, event: events.Blur) -> None:
         """Re-focus to keep focus trapped until decision is made."""
-        self.call_after_refresh(self.focus)
+        # Not scrolled: a long card's options would leave the screen.
+        self.call_after_refresh(self.focus, scroll_visible=False)

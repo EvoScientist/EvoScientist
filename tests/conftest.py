@@ -320,6 +320,14 @@ def _restore_logging_setup():
 
 
 @pytest.fixture(autouse=True)
+def _fresh_secret_registry(monkeypatch):
+    """Building a channel registers its secrets for the whole process."""
+    from EvoScientist.channels import logging_caps
+
+    monkeypatch.setattr(logging_caps, "_registry", logging_caps._SecretRegistry())
+
+
+@pytest.fixture(autouse=True)
 def _fresh_process_workspace():
     """``process_workspace()`` and ``process_session_dirs()`` are read once
     per process; tests change env/cwd."""

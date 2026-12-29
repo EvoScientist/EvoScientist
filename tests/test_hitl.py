@@ -1,8 +1,10 @@
 """Tests for HITL (Human-in-the-Loop) approval mechanism."""
 
 import asyncio
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from langgraph.types import Interrupt
 
 from EvoScientist.stream.emitter import StreamEvent, StreamEventEmitter
@@ -381,11 +383,11 @@ class TestConsumerHitlHelpers:
         prompt = format_approval_prompt(
             [
                 {"name": "execute", "args": {"command": "ls"}},
-                {"name": "write_file", "args": {"path": "/out.txt"}},
+                {"name": "delete", "args": {"file_path": "/out.txt"}},
             ]
         )
         assert "1. execute: ls" in prompt
-        assert "2. write_file: /out.txt" in prompt
+        assert "2. delete: /out.txt" in prompt
 
     def test_should_auto_approve_delete_not_cleared(self):
         """delete has no `command` arg, so shell_allow_list must never clear it
@@ -560,6 +562,44 @@ class TestResolveHitlApprovalWithPromptFn:
             disp._session_auto_approve = original
 
 
+@pytest.mark.parametrize(
+    ("name", "arg"), [("start_async_task", "description"), ("execute", "command")]
+)
+def test_cli_approval_shows_all_that_is_approved(name, arg, monkeypatch, capsys):
+    from EvoScientist.cli.tui_runtime import run_streaming
+    from tests.fakes.common import FakeGraphGateway, no_config_rule
+    from tests.fakes.tui import scripted_stream
+
+    half_an_emoji = "\ud83d"
+    text = f"# Task\nAnalyse the results {half_an_emoji}\nthen delete the raw data"
+    call = {"name": name, "args": {arg: text}}
+    pause = [
+        {"type": "tool_call", "id": "c1", **call},
+        {"type": "interrupt", "interrupt_id": "i1", "action_requests": [call]},
+    ]
+    no_config_rule(monkeypatch)
+    monkeypatch.setattr("EvoScientist.stream.display._session_auto_approve", False)
+    # A real prompt needs a terminal, which Windows CI does not have.
+    prompt = SimpleNamespace(ask_async=AsyncMock(return_value="Approve"))
+    monkeypatch.setattr("questionary.select", lambda *args, **kwargs: prompt)
+
+    run_streaming(
+        ui_backend="cli",
+        agent=None,
+        message="hello",
+        thread_id="t1",
+        show_thinking=False,
+        interactive=True,
+        gateway=FakeGraphGateway(
+            stream=scripted_stream([pause, [{"type": "done", "content": "ok"}]])
+        ),
+    )
+
+    shown = capsys.readouterr().out
+    for line in text.replace(half_an_emoji, "?").splitlines():
+        assert line in shown
+
+
 # =============================================================================
 # _build_hitl_interrupt_on
 # =============================================================================
@@ -585,6 +625,7 @@ class TestInterruptOnWiring:
         """The graph is always armed — no ``auto_approve`` gate at construction.
         Each entry is an ``InterruptOnConfig`` carrying a ``when`` predicate."""
         from EvoScientist.EvoScientist import (
+            HITL_INTERRUPT_ON,
             _build_hitl_interrupt_on,
             _hitl_when,
             _hitl_when_served,
@@ -592,12 +633,7 @@ class TestInterruptOnWiring:
 
         for honor, predicate in ((True, _hitl_when), (False, _hitl_when_served)):
             cfg = _build_hitl_interrupt_on(honor_approve_all=honor)
-            assert set(cfg) == {
-                "execute",
-                "run_in_background",
-                "schedule_task",
-                "delete",
-            }
+            assert set(cfg) == set(HITL_INTERRUPT_ON)
             for entry in cfg.values():
                 assert entry["when"] is predicate
                 assert "approve" in entry["allowed_decisions"]

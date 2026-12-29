@@ -115,6 +115,8 @@ async def capture_app(monkeypatch, workspace, *, show_thinking: bool = False) ->
             "EvoTextualInteractiveApp was not captured — _no_run was never "
             "called, meaning the factory crashed before constructing the app."
         )
+    # Whatever the developer's TEXTUAL_ANIMATIONS says.
+    app.animation_level = "full"
     return app
 
 
@@ -214,6 +216,7 @@ async def ctrl_c_turn(
     again_when=None,
     stream=None,
     press=True,
+    size=(80, 24),
 ):
     """Run a turn as the app's turn task and press Ctrl+C once ``when(app)``
     holds; with ``again_when``, press it a second time once that holds.
@@ -223,7 +226,7 @@ async def ctrl_c_turn(
         stream=stream or scripted_stream(script, hold=hold), checkpoint=agent
     )
     try:
-        async with app.run_test(size=(80, 24)) as pilot:
+        async with app.run_test(size=size) as pilot:
             await pilot.pause()
             app._runtime_gateways = RuntimeGateways(
                 thread_store=gateway.thread_store, graph_gateway=gateway

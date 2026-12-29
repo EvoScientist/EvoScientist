@@ -34,6 +34,7 @@ from acp.schema import (
     AllowedOutcome,
     CloseSessionResponse,
     ConfigOptionUpdate,
+    ContentToolCallContent,
     CurrentModeUpdate,
     DeleteSessionResponse,
     Implementation,
@@ -52,6 +53,7 @@ from acp.schema import (
 )
 
 from ..middleware.events import NoOpSink
+from ..stream.utils import approval_target
 from .options import (
     MODE_ASK,
     MODE_AUTO,
@@ -67,6 +69,7 @@ from .translate import (
     ChildSessions,
     Translator,
     agent_message,
+    text,
     tool_kind,
     tool_title,
 )
@@ -1255,6 +1258,7 @@ class EvoScientistAgent:
                 title=f"{event.get('subagent') or 'sub-agent'}: {title}",
             )
         else:
+            target = approval_target(name, dict(args))
             tool_call = ToolCallUpdate(
                 tool_call_id=str(
                     request.get("tool_call_id") or event.get("interrupt_id")
@@ -1262,6 +1266,11 @@ class EvoScientistAgent:
                 title=title,
                 kind=tool_kind(name),
                 raw_input=dict(args),
+                # An editor shows only this and the title, which cuts long
+                # instructions.
+                content=None
+                if target in title
+                else [ContentToolCallContent(type="content", content=text(target))],
             )
         options = [PermissionOption(option_id=_ALLOW, name="Allow", kind="allow_once")]
         if name not in HITL_ALWAYS_PROMPT_TOOLS:

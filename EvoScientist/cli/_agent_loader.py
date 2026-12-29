@@ -168,8 +168,7 @@ class BackgroundAgentLoader(Generic[AgentT]):
 
         Idempotent.  State transitions (setting ``self.agent``, calling
         ``on_success`` / ``on_failure``) are handled exclusively by
-        :meth:`_on_done`, which fires before this ``await`` resumes
-        (asyncio guarantees done-callbacks run in registration order).
+        :meth:`_on_done`.
         """
         if self.agent is not None:
             return self.agent
@@ -178,6 +177,9 @@ class BackgroundAgentLoader(Generic[AgentT]):
                 "BackgroundAgentLoader.await_ready called before start()"
             )
         await self._task
+        if self.agent is None:
+            # A task that was done already returns before its callbacks ran.
+            await asyncio.sleep(0)
         if self.agent is None:
             raise RuntimeError("BackgroundAgentLoader completed without an agent")
         return self.agent

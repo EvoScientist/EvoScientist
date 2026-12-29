@@ -11,9 +11,12 @@ import inspect
 import logging
 import os
 import re
+import shutil
 import sys
+import tempfile
 import threading
 import time
+import weakref
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -45,6 +48,7 @@ from .utils import (
     DisplayLimits,
     ToolStatus,
     _tool_path_arg,
+    approval_target,
     failure_summary,
     format_tool_compact,
     format_tool_compact_with_result,
@@ -79,6 +83,41 @@ _MEDIA_EXTENSIONS = {
 # File tool results that may name a media file to send to the channel.
 _MEDIA_TOOLS = ("write_file", "read_file")
 _MEDIA_RESULT_EVENTS = ("tool_result", "subagent_tool_result")
+
+
+class MediaSnapshot(str):
+    """An attachment copy kept alive by the senders that still need its path.
+
+    A completed send deletes it immediately. If a send never starts or stops
+    waiting, the last reference (or process exit) releases the copy instead.
+    """
+
+    source: str
+    delete: weakref.finalize
+
+
+def _snapshot_media_file(path: str) -> MediaSnapshot | None:
+    """Keep the original filename in a separate directory per delivery."""
+    folder = None
+    try:
+        folder = tempfile.mkdtemp(prefix="evosci-media-")
+        copy = shutil.copyfile(path, Path(folder, Path(path).name))
+    except OSError:
+        _logger.warning(
+            "Could not copy media file %s for delivery", path, exc_info=True
+        )
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
+        return None
+
+    snapshot = MediaSnapshot(str(copy))
+    snapshot.source = path
+    snapshot.delete = weakref.finalize(
+        snapshot, shutil.rmtree, folder, ignore_errors=True
+    )
+    return snapshot
+
+
 _T = TypeVar("_T")
 _QuestionRunner = Callable[[Any], Any]
 
@@ -233,8 +272,13 @@ def forward_media_result(
         state_now = _file_state(real_path)
         if state_now and received_files.get(state_now[0]) == state_now[1]:
             return
+    snapshot = _snapshot_media_file(real_path)
+    if snapshot is None:
+        state.failed_media_copies.add(real_path)
+        return
+    state.failed_media_copies.discard(real_path)
     media_sent.add(path)
-    send_fn(real_path)
+    send_fn(snapshot)
 
 
 class _ApprovalUnanswered(Exception):
@@ -1952,8 +1996,8 @@ def _prompt_hitl_approval(
     panel_text = Text()
     for i, req in enumerate(action_requests):
         name = req.get("name", "")
-        args = req.get("args", {})
-        desc = format_tool_compact(name, args if isinstance(args, dict) else {})
+        target = approval_target(name, req.get("args"))
+        desc = f"{name}: {target}" if target else name
         if panel_text.plain:
             panel_text.append("\n")
         panel_text.append(f"  {i + 1}. {desc}", style="yellow")
@@ -2185,7 +2229,7 @@ def _run_streaming(
         on_todo: Optional sync callback receiving todo items list.
             Called at most once per round, at the first successful
             write_todos result that leaves a non-empty list.
-        on_file_write: Optional sync callback receiving the real filesystem path
+        on_file_write: Optional sync callback receiving the path of a temporary copy
             when the agent or a sub-agent writes or reads a media file
             (image/pdf/audio/video) via write_file or read_file.
         work_dir: The folder the agent works in; virtual paths in tool calls
@@ -2261,7 +2305,7 @@ def _run_streaming(
     def _stopped_response() -> str:
         _, final_text = build_stopped_response_text(state.response_text)
         state.response_text = final_text
-        return final_text
+        return state.with_media_notice(final_text)
 
     from ..backends import approve_all_configurable_extra
     from ..rubric_session import merge_configurable_extra
@@ -2538,7 +2582,7 @@ def _run_streaming(
         finally:
             if close_handle is not None:
                 _unregister_stream_cancel_handle(cancel_scope, close_handle)
-        text = (state.response_text or "").strip()
+        text = state.with_media_notice((state.response_text or "").strip())
         if not at_limit or hitl_outcome_fn is None:
             return text
         from ..channels.hitl_budget import channel_response_with_budget_stop
@@ -2767,7 +2811,7 @@ def _run_streaming(
             # Everything (tools, thinking, todos, response) is already on screen
             # from Live's final frame (transient=False). No need to re-print.
 
-            return (state.response_text or "").strip()
+            return state.with_media_notice((state.response_text or "").strip())
     finally:
         if typed and not is_stream_cancel_requested(cancel_scope):
             from prompt_toolkit.application import get_app_session
