@@ -13,7 +13,7 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from rich.markup import escape as escape_markup
+from rich.text import Text
 from textual.binding import Binding, BindingType
 from textual.message import Message
 from textual.widget import Widget
@@ -149,7 +149,7 @@ class AskUserWidget(Widget):
         # Unused slots stay hidden.
         self._choice_widgets = []
         for _ in range(12):
-            cw = Static("", classes="ask-choice")
+            cw = Static("", classes="ask-choice", markup=False)
             cw.display = False
             self._choice_widgets.append(cw)
             yield cw
@@ -212,12 +212,10 @@ class AskUserWidget(Widget):
                 )
 
         # Question text
-        suffix = (
-            " [dim](required)[/dim]" if self._required else " [dim](optional)[/dim]"
-        )
+        suffix = " (required)" if self._required else " (optional)"
         if self._question_w:
             self._question_w.update(
-                f"[bold]{index + 1}. {escape_markup(q_text)}[/bold]{suffix}"
+                Text.assemble((f"{index + 1}. {q_text}", "bold"), (suffix, "dim"))
             )
 
         # Reset all choice slots
@@ -236,7 +234,7 @@ class AskUserWidget(Widget):
             # Show choice options + Other
             for i, choice in enumerate(self._choices):
                 if i < len(self._choice_widgets):
-                    label = escape_markup(choice.get("value", str(choice)))
+                    label = choice.get("value", str(choice))
                     cursor = f"{_CURSOR} " if i == 0 else "  "
                     self._choice_widgets[i].update(f"{cursor}{label}")
                     self._choice_widgets[i].display = True
@@ -344,7 +342,7 @@ class AskUserWidget(Widget):
             if i >= len(self._choice_widgets):
                 break
             if i < len(self._choices):
-                label = escape_markup(self._choices[i].get("value", ""))
+                label = self._choices[i].get("value", "")
             else:
                 label = OTHER_CHOICE_LABEL
             cursor = f"{_CURSOR} " if i == self._selected_choice else "  "

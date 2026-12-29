@@ -1,6 +1,8 @@
 """Tests for Feishu channel implementation."""
 
 import asyncio
+import base64
+import hashlib
 import json
 import sys
 from typing import ClassVar
@@ -32,6 +34,21 @@ class TestFeishuChannel:
         with pytest.raises(ChannelError, match="app_secret"):
             await channel.start()
 
+    async def test_start_refuses_webhook_without_verification(self):
+        channel = FeishuChannel(FeishuConfig(app_id="id", app_secret="secret"))
+        with pytest.raises(ChannelError, match="config set feishu_encrypt_key"):
+            await channel.start()
+
+    @pytest.mark.parametrize("key", ["encrypt_key", "verification_token"])
+    async def test_start_accepts_webhook_with_either_key(self, key):
+        channel = FeishuChannel(
+            FeishuConfig(app_id="id", app_secret="secret", **{key: "k"})
+        )
+        channel._start_webhook_server = AsyncMock()  # type: ignore[method-assign]
+        channel._refresh_token = AsyncMock()  # type: ignore[method-assign]
+        await channel.start()
+        assert channel._running is True
+
     async def test_stop_when_not_running(self):
         config = FeishuConfig(app_id="test-id", app_secret="test-secret")
         channel = FeishuChannel(config)
@@ -51,32 +68,32 @@ class TestFeishuChannel:
 
     def test_extract_post_text(self):
         content = {
-            "zh_cn": {
-                "title": "Test Title",
-                "content": [
-                    [
-                        {"tag": "text", "text": "Hello "},
-                        {"tag": "a", "text": "world", "href": "http://example.com"},
-                    ],
-                    [{"tag": "text", "text": "Second line"}],
+            "title": "Test Title",
+            "content": [
+                [
+                    {"tag": "text", "text": "Hello "},
+                    {"tag": "a", "text": "world", "href": "http://example.com"},
                 ],
-            }
+                [{"tag": "code_block", "language": "PYTHON", "text": "print(1)"}],
+            ],
         }
         result = FeishuChannel._extract_post_text(content)
-        assert "Test Title" in result
-        assert "Hello world" in result
-        assert "Second line" in result
+        assert result == "Test Title\nHello world\nprint(1)"
 
-    def test_extract_post_text_skips_at_mentions(self):
+    def test_extract_post_text_keeps_mentions(self):
         content = {
-            "zh_cn": {
-                "content": [
-                    [{"tag": "text", "text": "Hi "}, {"tag": "at", "user_id": "bot"}],
+            "title": "",
+            "content": [
+                [
+                    {"tag": "text", "text": "ask "},
+                    {"tag": "at", "user_id": "@_user_2", "user_name": "Alice"},
+                    {"tag": "text", "text": " about it"},
                 ],
-            }
+                [{"tag": "text", "text": " "}],
+            ],
         }
         result = FeishuChannel._extract_post_text(content)
-        assert result == "Hi"
+        assert result == "ask @_user_2 about it"
         assert FeishuChannel._extract_post_text({}) == ""
 
     def test_strip_mention_multiple(self):
@@ -116,6 +133,12 @@ class TestFeishuErrorPatterns:
         channel = FeishuChannel(FeishuConfig())
         delay = channel._extract_retry_after(Exception(message))
         assert delay == channel._rate_limit_delay
+
+
+_BOT = {"tag": "at", "user_id": "@_user_1"}
+_ALICE = {"tag": "at", "user_id": "@_user_2"}
+_CODE = "    if x:\n        return 1"
+_CODE_BLOCK = {"tag": "code_block", "text": _CODE}
 
 
 class TestFeishuWebhookEvent:
@@ -225,6 +248,61 @@ class TestFeishuWebhookEvent:
             received.append(channel._queue.get_nowait().content)
         assert received == delivered
 
+    def _post_event(self, chat_type: str, *paragraphs: list) -> dict:
+        mentions = [
+            {"key": "@_user_1", "id": {"open_id": "ou_bot"}},
+            {"key": "@_user_2", "id": {"open_id": "ou_alice"}},
+        ]
+        event = self._group_event("", mentions)
+        event["message"] |= {
+            "chat_type": chat_type,
+            "message_type": "post",
+            "message_id": "msg_post",
+            "content": json.dumps({"title": "", "content": paragraphs}),
+        }
+        return event
+
+    @pytest.mark.parametrize(
+        ("chat_type", "paragraphs", "expected"),
+        [
+            (
+                "group",
+                [[_BOT, {"tag": "text", "text": " ask "}, _ALICE], [_CODE_BLOCK]],
+                f"ask @_user_2\n{_CODE}",
+            ),
+            ("group", [[_BOT], [_CODE_BLOCK]], _CODE),
+            ("group", [[_CODE_BLOCK], [_BOT]], _CODE),
+            (
+                "group",
+                [[{"tag": "text", "text": "a"}, _BOT, {"tag": "text", "text": " b"}]],
+                "a b",
+            ),
+            ("p2p", [[_CODE_BLOCK]], _CODE),
+        ],
+        ids=["mention-and-text", "mention-first", "mention-last", "inline", "direct"],
+    )
+    async def test_post_keeps_its_spacing(self, chat_type, paragraphs, expected):
+        channel = self._make_channel()
+        del channel._enqueue_raw  # run the real inbound pipeline
+        channel._http_client.post = AsyncMock()
+        await channel._on_message(self._post_event(chat_type, *paragraphs))
+        assert channel._queue.get_nowait().content == expected
+
+    async def test_message_during_a_download_keeps_the_mention_keys_apart(self):
+        channel = self._make_channel()
+        del channel._enqueue_raw  # run the real inbound pipeline
+        channel._http_client.post = AsyncMock()
+
+        async def download(*args):
+            await channel._on_message(self._group_event("no mention", []))
+
+        channel._download_media = download
+        text = {"tag": "text", "text": " what is this?"}
+        await channel._on_message(
+            self._post_event("group", [_BOT, text], [{"tag": "img"}])
+        )
+        assert channel._queue.get_nowait().content.startswith("what is this?")
+
     async def test_group_placeholder_is_not_kept_for_the_next_message(self):
         channel = self._make_channel()
         bot = {"key": "@_user_1", "id": {"open_id": "ou_bot"}}
@@ -297,13 +375,44 @@ class TestFeishuWebhookEvent:
         await channel._on_message(event)
         channel._enqueue_raw.assert_not_called()
 
-    async def test_post_message(self):
+    @pytest.mark.parametrize(
+        ("include_attachments", "status", "token_error", "annotation"),
+        [
+            (True, 200, None, "[attachment: {path}]"),
+            (True, 404, None, "[image message - download failed]"),
+            (
+                True,
+                200,
+                ChannelError("no token"),
+                "[image message - download failed]",
+            ),
+            (False, 200, None, "[image message]"),
+        ],
+        ids=["downloaded", "download-failed", "no-token", "attachments-off"],
+    )
+    async def test_post_message(
+        self,
+        tmp_path,
+        monkeypatch,
+        include_attachments,
+        status,
+        token_error,
+        annotation,
+    ):
         channel = self._make_channel()
+        channel.config.include_attachments = include_attachments
+        path = tmp_path / "plot.png"
+        monkeypatch.setattr(channel, "_media_path", lambda name: path)
+        channel._http_client.get = AsyncMock(
+            return_value=MagicMock(status_code=status, headers={}, content=b"png")
+        )
+        channel._ensure_token = AsyncMock(side_effect=token_error)
         post_content = {
-            "zh_cn": {
-                "title": "Test",
-                "content": [[{"tag": "text", "text": "Post body"}]],
-            }
+            "title": "Test",
+            "content": [
+                [{"tag": "text", "text": "Post body"}],
+                [{"tag": "img", "image_key": "img_1"}],
+            ],
         }
         event = {
             "sender": {
@@ -321,8 +430,26 @@ class TestFeishuWebhookEvent:
         }
         await channel._on_message(event)
         raw = channel._enqueue_raw.call_args[0][0]
-        assert "Test" in raw.text
-        assert "Post body" in raw.text
+        assert raw.text == "Test\nPost body"
+        assert raw.content_annotations == [annotation.format(path=path)]
+        downloaded = annotation.startswith("[attachment")
+        assert raw.media_files == ([str(path)] if downloaded else [])
+        assert path.exists() == downloaded
+
+    async def test_post_with_only_a_video_is_annotated(self):
+        channel = self._make_channel()
+        event = self._group_event("", [])
+        event["message"] |= {
+            "chat_type": "p2p",
+            "message_type": "post",
+            "content": json.dumps(
+                {"title": "", "content": [[{"tag": "media", "file_key": "file_1"}]]}
+            ),
+        }
+        await channel._on_message(event)
+        raw = channel._enqueue_raw.call_args[0][0]
+        assert raw.content_annotations == ["[media message]"]
+        channel._http_client.get.assert_not_called()
 
     async def test_unsupported_msg_type_annotation(self):
         channel = self._make_channel()
@@ -525,6 +652,21 @@ class TestFeishuMarkdownConversion:
             for e in elements
         )
 
+    def test_underscores_inside_words_are_not_italic(self):
+        text = "Saved results_v2.csv, coef_ and _run_id, code in "
+        url = "https://x.example/my_repo"
+        assert _parse_inline_text(f"{text}[repo]({url}).") == [
+            {"tag": "text", "text": text},
+            {"tag": "a", "text": "repo", "href": url},
+            {"tag": "text", "text": "."},
+        ]
+
+    def test_italic_does_not_swallow_a_link(self):
+        url = "https://x.example/Python_(language)"
+        assert {"tag": "a", "text": "Python", "href": url} in _parse_inline_text(
+            f"_Source: [Python]({url})_"
+        )
+
     def test_heading(self):
         elements = _parse_inline_elements("## My Heading")
         assert any(
@@ -693,11 +835,34 @@ class TestFeishuWebSocketMode:
 class _FakeFeishuRequest:
     """Minimal stand-in for aiohttp.web.Request for _handle_event tests."""
 
-    def __init__(self, json_body):
-        self._json = json_body
+    def __init__(self, json_body, encrypt_key=None):
+        self._body = json.dumps(json_body, indent=1).encode()
+        self.headers = {}
+        if encrypt_key:
+            signed = f"1n{encrypt_key}".encode() + self._body
+            self.headers = {
+                "X-Lark-Request-Timestamp": "1",
+                "X-Lark-Request-Nonce": "n",
+                "X-Lark-Signature": hashlib.sha256(signed).hexdigest(),
+            }
+
+    async def read(self):
+        return self._body
 
     async def json(self):
-        return self._json
+        return json.loads(self._body)
+
+
+def _encrypted(event: dict, encrypt_key: str) -> dict:
+    """The body Feishu sends for *event* when the app has an Encrypt Key."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    data = json.dumps(event).encode()
+    pad = 16 - len(data) % 16
+    key, iv = hashlib.sha256(encrypt_key.encode()).digest(), b"i" * 16
+    aes = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+    blob = iv + aes.update(data + bytes([pad]) * pad) + aes.finalize()
+    return {"encrypt": base64.b64encode(blob).decode()}
 
 
 class TestFeishuWebhookSignatureBypass:
@@ -706,7 +871,7 @@ class TestFeishuWebhookSignatureBypass:
 
     FORGED_V2_EVENT: ClassVar[dict] = {
         "schema": "2.0",
-        "header": {"event_type": "im.message.receive_v1", "token": ""},
+        "header": {"event_type": "im.message.receive_v1", "token": "any"},
         "event": {
             "sender": {"sender_id": {"open_id": "attacker"}, "sender_type": "user"},
             "message": {
@@ -718,11 +883,14 @@ class TestFeishuWebhookSignatureBypass:
         },
     }
 
-    def _make_channel_with_encrypt_key(self) -> FeishuChannel:
+    def _make_channel_with_encrypt_key(
+        self, verification_token: str = ""
+    ) -> FeishuChannel:
         config = FeishuConfig(
             app_id="id",
             app_secret="secret",
             encrypt_key="my-encrypt-key",
+            verification_token=verification_token,
         )
         channel = FeishuChannel(config)
         channel._running = True
@@ -732,8 +900,12 @@ class TestFeishuWebhookSignatureBypass:
         channel._on_message = AsyncMock()  # type: ignore[assignment]
         return channel
 
-    def _make_channel_without_encrypt_key(self) -> FeishuChannel:
-        config = FeishuConfig(app_id="id", app_secret="secret")
+    def _make_channel_without_encrypt_key(
+        self, verification_token: str = ""
+    ) -> FeishuChannel:
+        config = FeishuConfig(
+            app_id="id", app_secret="secret", verification_token=verification_token
+        )
         channel = FeishuChannel(config)
         channel._running = True
         channel._http_client = MagicMock()
@@ -757,22 +929,51 @@ class TestFeishuWebhookSignatureBypass:
             assert resp.status == 403, f"body={junk!r} should be rejected"
         channel._on_message.assert_not_called()
 
-    async def test_encrypted_body_decrypts_and_processes(self):
-        """A valid encrypted body → 200, agent reached (no behavior change)."""
-        channel = self._make_channel_with_encrypt_key()
-        decrypted_event = self.FORGED_V2_EVENT
-        with patch.object(
-            FeishuChannel, "_decrypt_event", return_value=decrypted_event
-        ):
-            resp = await channel._handle_event(
-                _FakeFeishuRequest({"encrypt": "encrypted-blob"})
-            )
-        assert resp.status == 200
-        channel._on_message.assert_called_once()
+    @pytest.mark.parametrize(
+        ("event", "token", "signed_with", "status"),
+        [
+            (FORGED_V2_EVENT, "", "my-encrypt-key", 200),
+            (FORGED_V2_EVENT, "any", "my-encrypt-key", 200),
+            (FORGED_V2_EVENT, "other", "my-encrypt-key", 403),
+            (FORGED_V2_EVENT, "", "other-key", 403),
+            (FORGED_V2_EVENT, "", None, 403),
+            # Feishu does not sign the URL check.
+            ({"type": "url_verification", "challenge": "c"}, "", None, 200),
+        ],
+    )
+    async def test_encrypted_body_needs_a_matching_signature_and_token(
+        self, event, token, signed_with, status
+    ):
+        channel = self._make_channel_with_encrypt_key(token)
+        body = _encrypted(event, "my-encrypt-key")
+        resp = await channel._handle_event(_FakeFeishuRequest(body, signed_with))
+        assert resp.status == status
+        if "challenge" in event:
+            assert resp.text == '{"challenge": "c"}'
+        elif status == 200:
+            channel._on_message.assert_awaited_once_with(event["event"])
+        if status != 200 or "challenge" in event:
+            channel._on_message.assert_not_called()
 
-    async def test_plaintext_accepted_when_encrypt_key_not_configured(self):
-        """No-regression: plaintext mode keeps working when no encrypt_key."""
-        channel = self._make_channel_without_encrypt_key()
-        resp = await channel._handle_event(_FakeFeishuRequest(self.FORGED_V2_EVENT))
-        assert resp.status == 200
-        channel._on_message.assert_called_once()
+    @pytest.mark.parametrize(
+        ("configured", "sent", "status"),
+        [("tok", "tok", 200), ("tok", "other", 403), ("", "", 403)],
+        ids=["matching token", "wrong token", "nothing to check against"],
+    )
+    async def test_plaintext_needs_a_matching_verification_token(
+        self, configured, sent, status
+    ):
+        """A shared webhook server serves the route even if start() refused
+        the config, so the handler refuses too."""
+        channel = self._make_channel_without_encrypt_key(configured)
+        event = {
+            **self.FORGED_V2_EVENT,
+            "header": {**self.FORGED_V2_EVENT["header"], "token": sent},
+        }
+        resp = await channel._handle_event(_FakeFeishuRequest(event))
+        assert resp.status == status
+        assert channel._on_message.await_count == (status == 200)
+        challenge = {"type": "url_verification", "challenge": "c", "token": sent}
+        resp = await channel._handle_event(_FakeFeishuRequest(challenge))
+        assert resp.status == status
+        assert (resp.text == '{"challenge": "c"}') == (status == 200)

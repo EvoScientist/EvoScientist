@@ -21,7 +21,7 @@ from ..paths import Workspace
 from .boundary import is_loopback_host
 
 # Seconds a registration may take: it restores the project's threads, which
-# reads every checkpoint in sessions.db.
+# reads a checkpoint or more of every thread in sessions.db.
 REGISTRATION_TIMEOUT = 120.0
 # A move rewrites a project's threads: seconds, but not bounded.
 MOVE_TIMEOUT = 30 * 60.0

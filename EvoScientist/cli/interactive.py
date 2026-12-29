@@ -852,20 +852,12 @@ def cmd_interactive(
 
             elif msg_type == "ai":
                 thinking_text = ""
-                text_content = ""
+                text_content = msg.text.strip()
 
                 if isinstance(content, list):
                     for block in content:
-                        if not isinstance(block, dict):
-                            continue
-                        if block.get("type") == "thinking":
+                        if isinstance(block, dict) and block.get("type") == "thinking":
                             thinking_text += block.get("thinking", "")
-                        elif block.get("type") == "text":
-                            text_content += block.get("text", "")
-                else:
-                    text_content = content or ""
-
-                text_content = text_content.strip()
 
                 # Thinking panel (only when show_thinking is enabled)
                 if thinking_text.strip() and show_thinking:
@@ -1349,29 +1341,31 @@ def cmd_interactive(
                 await _refresh_status_snapshot(text, reset_streaming_text=True)
                 ready_agent = await _await_agent_ready()
                 try:
-                    response = await run_streaming_async(
-                        ui_backend=state["ui_backend"],
-                        agent=ready_agent,
-                        message=text,
-                        bg_processes=bg_processes,
-                        notified_async_runs=notified_async_runs,
-                        # Falls back to live state["thread_id"] if no override is
-                        # passed (legacy / direct-call paths). Dedup reader has no
-                        # fallback and returns {} for a falsey id; the asymmetry
-                        # is intentional — we'd rather inject into the live thread
-                        # than drop the notification entirely.
-                        thread_id=target_thread_id or state["thread_id"],
-                        show_thinking=show_thinking,
-                        interactive=True,
-                        metadata=meta,
-                        configurable_extra=_run_configurable_extra(
-                            "followup", target_thread_id or state["thread_id"]
-                        ),
-                        on_stream_event=_handle_stream_status_event,
-                        status_footer_builder=_stream_status_footer,
-                        gateway=runtime_gateways.graph_gateway,
-                        runtime=async_runtime,
-                    )
+                    with _ch_mod.origin_prompt_options(_notif_tid) as chat_options:
+                        response = await run_streaming_async(
+                            ui_backend=state["ui_backend"],
+                            agent=ready_agent,
+                            message=text,
+                            bg_processes=bg_processes,
+                            notified_async_runs=notified_async_runs,
+                            # Falls back to live state["thread_id"] if no override is
+                            # passed (legacy / direct-call paths). Dedup reader has no
+                            # fallback and returns {} for a falsey id; the asymmetry
+                            # is intentional: we'd rather inject into the live thread
+                            # than drop the notification entirely.
+                            thread_id=target_thread_id or state["thread_id"],
+                            show_thinking=show_thinking,
+                            interactive=True,
+                            metadata=meta,
+                            configurable_extra=_run_configurable_extra(
+                                "followup", target_thread_id or state["thread_id"]
+                            ),
+                            **chat_options,
+                            on_stream_event=_handle_stream_status_event,
+                            status_footer_builder=_stream_status_footer,
+                            gateway=runtime_gateways.graph_gateway,
+                            runtime=async_runtime,
+                        )
                 except ThreadBusyError:
                     # The thread turned busy after the check.
                     _requeue()
@@ -1455,7 +1449,7 @@ def cmd_interactive(
 
             async def _check_channel_queue() -> None:
                 """Poll the channel + notification queues and dispatch."""
-                while True:
+                while state["running"]:
                     try:
                         msg = _message_queue.get_nowait()
                     except queue.Empty:
@@ -1621,6 +1615,7 @@ def cmd_interactive(
                 # that lands meanwhile must not move this turn, nor lend
                 # it the new thread's checklist operations.
                 turn_thread_id = state["thread_id"]
+                _ch_mod.ask_at_terminal(turn_thread_id)
                 turn_extra = _run_configurable_extra("thread", turn_thread_id)
                 try:
                     await _run_serialized_turn(
@@ -1838,6 +1833,11 @@ def cmd_interactive(
                     except Exception as e:
                         _print_turn_error(e)
             finally:
+                state["running"] = False
+                # First: a turn that waits for a chat's answer cannot be cancelled,
+                # and it would go on with the answer that the channels' end gives.
+                _ch_mod.stop_channel_turns()
+                await asyncio.to_thread(_ch_mod._channels_stop, runtime=channel_runtime)
                 queue_task.cancel()
                 try:
                     await queue_task
