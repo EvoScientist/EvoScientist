@@ -35,6 +35,7 @@ from .config import (
     apply_config_to_env,
     get_effective_config,
 )
+from .config.settings import HITL_ALWAYS_PROMPT_TOOLS, HITL_SHELL_TOOLS
 from .memory import MemorySourceType
 from .paths import (
     SessionDirs,
@@ -65,12 +66,9 @@ DEFAULT_SKILL_SOURCES = ("/skills/",)
 
 # Tools requiring human approval on attended agents (deepagents 0.7.0 ships a
 # recursive `delete` FS tool that would otherwise bypass the execute blocklist).
-HITL_INTERRUPT_ON: dict[str, bool] = {
-    "execute": True,
-    "run_in_background": True,
-    "schedule_task": True,
-    "delete": True,
-}
+HITL_INTERRUPT_ON: dict[str, bool] = dict.fromkeys(
+    (*HITL_SHELL_TOOLS, *HITL_ALWAYS_PROMPT_TOOLS), True
+)
 
 # =============================================================================
 # Lazy state — initialized on first use, not at import time
