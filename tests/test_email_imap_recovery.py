@@ -1102,3 +1102,193 @@ def test_stale_poll_worker_does_not_prune_new_generation_processed_ids():
     finally:
         release_search.set()
         server.close()
+
+
+def _attachment_rfc822(body: str, msg_id: str, filename: str = "file.bin") -> bytes:
+    msg = EmailMessage()
+    msg["From"] = "alice@example.com"
+    msg["To"] = "bot@example.com"
+    msg["Subject"] = f"Subject {msg_id}"
+    msg["Message-ID"] = msg_id
+    msg.set_content(body)
+    msg.add_attachment(
+        b"payload-bytes",
+        maintype="application",
+        subtype="octet-stream",
+        filename=filename,
+    )
+    return msg.as_bytes()
+
+
+def test_mark_seen_true_rotates_past_20_failing_attachments_to_deliver_older_mail(
+    monkeypatch, tmp_path
+):
+    """With mark_seen=True, 21 unread messages, and persistent attachment-write
+    failures on messages 2-21, a subsequent poll must rotate past the failing
+    window so valid text-only message 1 is fetched and marked Seen while the
+    failing messages stay unread and retryable once storage recovers."""
+    raw_messages: dict[str, bytes] = {
+        "1": _sample_rfc822("valid-oldest", "<msg-1@example.com>")
+    }
+    for i in range(2, 22):
+        raw_messages[str(i)] = _attachment_rfc822(
+            f"attach-{i}", f"<msg-{i}@example.com>", f"f{i}.bin"
+        )
+
+    seen_ids: list[str] = []
+    server = _LocalIMAPServer(
+        [
+            lambda c, s: _serve_session(
+                c,
+                s,
+                raw_messages=raw_messages,
+                seen_ids=seen_ids,
+            )
+        ]
+    )
+    try:
+        ch = EmailChannel(
+            EmailConfig(
+                imap_host=server.host,
+                imap_port=server.port,
+                imap_username="bot@example.com",
+                imap_password="secret",
+                imap_use_ssl=False,
+                mark_seen=True,
+            )
+        )
+        ch._media_path = lambda name: tmp_path / name
+
+        orig_write_bytes = Path.write_bytes
+        disk_broken = [True]
+
+        def flaky_write_bytes(self: Path, data: bytes) -> int:
+            if disk_broken[0]:
+                raise OSError("disk full")
+            return orig_write_bytes(self, data)
+
+        monkeypatch.setattr(Path, "write_bytes", flaky_write_bytes)
+
+        published: list[str] = []
+
+        async def _record(m: dict) -> None:
+            published.append(m["body"].strip())
+
+        ch._process_email = _record  # type: ignore[method-assign]
+
+        async def _run() -> None:
+            ch._connect_imap()
+            try:
+                # Poll 1 attempts newest 20 (messages 2..21), all fail attachment writes.
+                await ch._poll_once()
+                assert published == []
+                assert seen_ids == []
+
+                # Poll 2 rotates past the 20 failed messages and delivers valid message 1.
+                await ch._poll_once()
+                assert published == ["valid-oldest"]
+                assert seen_ids == ["1"]
+
+                # Storage recovers: Poll 3 retries all 20 previously failed messages.
+                disk_broken[0] = False
+                await ch._poll_once()
+                assert len(published) == 21
+                assert len(seen_ids) == 21
+            finally:
+                await ch._cleanup()
+
+        asyncio.run(_run())
+    finally:
+        server.close()
+
+
+def test_failed_messages_rotate_in_bounded_batches_when_over_20_fail(
+    monkeypatch, tmp_path
+):
+    """When more than 20 messages fail persistently, retries remain bounded to
+    20 per poll and rotate fairly across all deferred messages."""
+    raw_messages: dict[str, bytes] = {
+        "1": _sample_rfc822("valid-msg-1", "<msg-1@example.com>")
+    }
+    for i in range(2, 27):
+        raw_messages[str(i)] = _attachment_rfc822(
+            f"attach-{i}", f"<msg-{i}@example.com>", f"f{i}.bin"
+        )
+
+    commands_seen: list[str] = []
+    seen_ids: list[str] = []
+    server = _LocalIMAPServer(
+        [
+            lambda c, s: _serve_session(
+                c,
+                s,
+                raw_messages=raw_messages,
+                commands_seen=commands_seen,
+                seen_ids=seen_ids,
+            )
+        ]
+    )
+    try:
+        ch = EmailChannel(
+            EmailConfig(
+                imap_host=server.host,
+                imap_port=server.port,
+                imap_username="bot@example.com",
+                imap_password="secret",
+                imap_use_ssl=False,
+                mark_seen=True,
+            )
+        )
+        ch._media_path = lambda name: tmp_path / name
+
+        orig_write_bytes = Path.write_bytes
+        disk_broken = [True]
+
+        def flaky_write_bytes(self: Path, data: bytes) -> int:
+            if disk_broken[0]:
+                raise OSError("disk full")
+            return orig_write_bytes(self, data)
+
+        monkeypatch.setattr(Path, "write_bytes", flaky_write_bytes)
+
+        published: list[str] = []
+
+        async def _record(m: dict) -> None:
+            published.append(m["body"].strip())
+
+        ch._process_email = _record  # type: ignore[method-assign]
+
+        async def _run() -> None:
+            ch._connect_imap()
+            try:
+                # Poll 1: fetches newest 20 (7..26), all fail.
+                commands_seen.clear()
+                await ch._poll_once()
+                assert commands_seen.count("FETCH") == 20
+                assert published == []
+
+                # Poll 2: fetches fresh 1..6 + 14 deferred (bounded to 20); msg 1 succeeds.
+                commands_seen.clear()
+                await ch._poll_once()
+                assert commands_seen.count("FETCH") == 20
+                assert published == ["valid-msg-1"]
+                assert seen_ids == ["1"]
+
+                # Storage recovers: Poll 3 & Poll 4 drain the remaining 25 in bounded batches.
+                disk_broken[0] = False
+                commands_seen.clear()
+                await ch._poll_once()
+                assert commands_seen.count("FETCH") == 20
+                assert len(published) == 21
+
+                commands_seen.clear()
+                await ch._poll_once()
+                assert commands_seen.count("FETCH") == 5
+                assert len(published) == 26
+                assert len(seen_ids) == 26
+            finally:
+                await ch._cleanup()
+
+        asyncio.run(_run())
+    finally:
+        server.close()

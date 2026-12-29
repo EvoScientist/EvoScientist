@@ -87,6 +87,7 @@ class EmailChannel(Channel, PollingMixin):
     )
 
     _imap_timeout: float = 30
+    _fetch_batch_limit: int = 20
 
     def __init__(self, config: EmailConfig):
         super().__init__(config)
@@ -96,6 +97,7 @@ class EmailChannel(Channel, PollingMixin):
         self._pending_imap: imaplib.IMAP4_SSL | imaplib.IMAP4 | None = None
         self._worker_state = threading.local()
         self._processed_unseen_mids: set[bytes] = set()
+        self._deferred_unseen_mids: dict[bytes, None] = {}
         self._imap_uidvalidity: bytes | None = None
 
     async def start(self) -> None:
@@ -119,6 +121,7 @@ class EmailChannel(Channel, PollingMixin):
             active, self._imap = self._imap, None
             pending, self._pending_imap = self._pending_imap, None
             self._processed_unseen_mids.clear()
+            self._deferred_unseen_mids.clear()
             self._imap_uidvalidity = None
         if pending is not None and pending is not active:
             self._interrupt_imap_socket(pending)
@@ -236,6 +239,7 @@ class EmailChannel(Channel, PollingMixin):
                         and uidvalidity != self._imap_uidvalidity
                     ):
                         self._processed_unseen_mids.clear()
+                        self._deferred_unseen_mids.clear()
                     if uidvalidity is not None:
                         self._imap_uidvalidity = uidvalidity
                     self._imap = conn
@@ -306,6 +310,23 @@ class EmailChannel(Channel, PollingMixin):
             logger.error(f"IMAP store \\Seen failed: {e}")
             self._discard_imap(conn)
 
+    def _defer_failed_mid(
+        self, mid: bytes, gen: int, uidvalidity: bytes | None
+    ) -> None:
+        with self._imap_lock:
+            if self._imap_generation != gen or self._imap_uidvalidity != uidvalidity:
+                return
+            self._deferred_unseen_mids.pop(mid, None)
+            self._deferred_unseen_mids[mid] = None
+
+    def _clear_deferred_mid(
+        self, mid: bytes, gen: int, uidvalidity: bytes | None
+    ) -> None:
+        with self._imap_lock:
+            if self._imap_generation != gen or self._imap_uidvalidity != uidvalidity:
+                return
+            self._deferred_unseen_mids.pop(mid, None)
+
     def _fetch_unseen(
         self,
         generation: int | None = None,
@@ -336,19 +357,30 @@ class EmailChannel(Channel, PollingMixin):
                 if st != "OK":
                     return []
                 all_mids = data[0].split() if data and data[0] else []
-                if use_uid:
-                    with self._imap_lock:
-                        if (
-                            self._imap_generation != gen
-                            or self._imap_uidvalidity != uidvalidity
-                        ):
-                            return []
+                with self._imap_lock:
+                    if (
+                        self._imap_generation != gen
+                        or self._imap_uidvalidity != uidvalidity
+                    ):
+                        return []
+                    if use_uid:
                         self._processed_unseen_mids.intersection_update(all_mids)
-                        mids = [
+                        candidates = [
                             m for m in all_mids if m not in self._processed_unseen_mids
-                        ][-20:]
-                else:
-                    mids = all_mids[-20:]
+                        ]
+                    else:
+                        candidates = list(all_mids)
+                    candidate_set = set(candidates)
+                    for stale_mid in list(self._deferred_unseen_mids):
+                        if stale_mid not in candidate_set:
+                            del self._deferred_unseen_mids[stale_mid]
+                    fresh = [
+                        m for m in candidates if m not in self._deferred_unseen_mids
+                    ]
+                    mids = fresh[-self._fetch_batch_limit :]
+                    remaining = self._fetch_batch_limit - len(mids)
+                    if remaining > 0 and self._deferred_unseen_mids:
+                        mids.extend(list(self._deferred_unseen_mids)[:remaining])
                 for mid in mids:
                     if self._imap_generation != gen:
                         break
@@ -362,6 +394,7 @@ class EmailChannel(Channel, PollingMixin):
                             or not msg_data
                             or not isinstance(msg_data[0], tuple)
                         ):
+                            self._defer_failed_mid(mid, gen, uidvalidity)
                             continue
                         msg = email_lib.message_from_bytes(msg_data[0][1])
                         from_name, from_addr = parseaddr(msg.get("From", ""))
@@ -441,6 +474,7 @@ class EmailChannel(Channel, PollingMixin):
                             entry["_imap_mid"] = mid
                             entry["_imap_uidvalidity"] = uidvalidity
                         results.append(entry)
+                        self._clear_deferred_mid(mid, gen, uidvalidity)
                         if should_mark_seen:
                             try:
                                 conn.store(mid, "+FLAGS", "\\Seen")
@@ -457,11 +491,13 @@ class EmailChannel(Channel, PollingMixin):
                                     self._processed_unseen_mids.add(mid)
                     except _LocalStorageError as e:
                         logger.error(f"IMAP fetch: {e}")
+                        self._defer_failed_mid(mid, gen, uidvalidity)
                         continue
                     except (OSError, EOFError, imaplib.IMAP4.error):
                         raise
                     except Exception as e:
                         logger.error(f"IMAP message parse failed for {mid!r}: {e}")
+                        self._defer_failed_mid(mid, gen, uidvalidity)
                         continue
             except (OSError, EOFError, imaplib.IMAP4.error) as e:
                 logger.error(f"IMAP fetch: {e}")
