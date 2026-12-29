@@ -291,7 +291,12 @@ async def test_ask_mode_follows_the_allow_list_and_no_blanket_approval(
 
 @pytest.mark.parametrize(
     ("tool", "grantable"),
-    [("execute", True), ("delete", False), ("schedule_task", False)],
+    [
+        ("execute", True),
+        ("delete", False),
+        ("schedule_task", False),
+        ("start_async_task", False),
+    ],
 )
 async def test_permission_offers_a_session_grant_except_for_always_ask_tools(
     monkeypatch, tmp_path, config, tool, grantable
@@ -896,6 +901,7 @@ async def test_model_option_lists_only_providers_that_can_run(
     for name in ("OPENAI_API_KEY", "OPENROUTER_API_KEY", "GOOGLE_API_KEY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-env")
+    config = replace(config, custom_anthropic_base_url="https://llm.test")
     monkeypatch.setattr(
         "EvoScientist.langgraph_dev.manager.serve_project",
         lambda _config, _folder: ServerResult(served=True),
@@ -910,7 +916,12 @@ async def test_model_option_lists_only_providers_that_can_run(
     response = await agent.new_session(cwd=str(tmp_path))
 
     model = next(o for o in response.config_options if o.id == "model")
-    assert {group.group for group in model.options} == {"anthropic", "deepseek"}
+    # The user's own endpoint needs an address, not a key.
+    assert {group.group for group in model.options} == {
+        "anthropic",
+        "custom-anthropic",
+        "deepseek",
+    }
     assert model.current_value == "anthropic:claude-sonnet-4-5"
 
 
@@ -2997,3 +3008,29 @@ async def test_the_config_is_not_read_while_a_server_starts(
     await asyncio.wait_for(opening, 5)
 
     assert reads_during_start == [False]
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "shown"),
+    [
+        ("execute", {"command": "make\nmake test"}, []),
+        (
+            "start_async_task",
+            {"subagent_type": "a", "description": "Plot it\nthen upload it"},
+            ["a: Plot it\nthen upload it"],
+        ),
+    ],
+)
+async def test_permission_shows_the_instructions_its_title_cuts(
+    monkeypatch, tmp_path, config, tool, args, shown
+):
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[_approval(tool, args), DONE], [DONE]])
+    )
+    editor = FakeEditor("allow")
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+
+    await agent.prompt(session_id=sid, prompt=_text("go"))
+
+    content = editor.asked[0].tool_call.content or []
+    assert [block.content.text for block in content] == shown

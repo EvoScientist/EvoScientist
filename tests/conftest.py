@@ -35,6 +35,9 @@ def pytest_configure(config):
     os.environ["USERPROFILE"] = str(_test_home)
     for name in ("XDG_CONFIG_HOME", "EVOSCIENTIST_DATA_DIR"):
         os.environ.pop(name, None)
+    # The shared Rich console takes its width from COLUMNS when it is created;
+    # pin it so printed output wraps the same everywhere.
+    os.environ["COLUMNS"] = "200"
 
 
 def pytest_unconfigure(config):
@@ -317,6 +320,14 @@ def _restore_logging_setup():
         logging.getLogger(name).setLevel(level)
     for handler, formatter in formatters:
         handler.setFormatter(formatter)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_secret_registry(monkeypatch):
+    """Building a channel registers its secrets for the whole process."""
+    from EvoScientist.channels import logging_caps
+
+    monkeypatch.setattr(logging_caps, "_registry", logging_caps._SecretRegistry())
 
 
 @pytest.fixture(autouse=True)

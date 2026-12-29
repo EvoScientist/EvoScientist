@@ -9,7 +9,7 @@ from typing import ClassVar
 
 from ..base import Channel, ChannelError, RawIncoming, attachment_filename
 from ..capabilities import QQ as QQ_CAPS
-from ..config import BaseChannelConfig
+from ..config import BaseChannelConfig, secret_field
 from ..formatter import UnifiedFormatter
 
 logger = logging.getLogger(__name__)
@@ -78,7 +78,7 @@ def _build_qq_keyboard(buttons: list[dict]) -> dict | None:
 @dataclass
 class QQConfig(BaseChannelConfig):
     app_id: str = ""
-    app_secret: str = ""
+    app_secret: str = secret_field()
     text_chunk_limit: int = 4096
 
 

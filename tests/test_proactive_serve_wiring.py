@@ -20,7 +20,7 @@ from EvoScientist.gateway import RuntimeGateways
 from EvoScientist.gateway.composite import CompositeGraphGateway
 from EvoScientist.paths import SessionDirs, Workspace
 from EvoScientist.runtime import AsyncRuntime
-from tests.fakes.common import FakeGraphGateway, FakeThreadStore
+from tests.fakes.common import FakeGraphGateway, FakeThreadStore, plain
 
 
 @pytest.fixture(autouse=True)
@@ -357,7 +357,7 @@ async def test_a_failed_server_move_turns_proactive_off_for_the_session():
     assert "did not register" in proactive.unavailable_reason
 
 
-def test_a_push_to_the_restored_thread_resumes_it_in_its_folders(workspace):
+def test_a_push_to_the_restored_thread_resumes_it_in_its_folders(workspace, capsys):
     import asyncio
 
     state = _state(SessionDirs(Workspace("/fresh-ws")))
@@ -377,6 +377,8 @@ def test_a_push_to_the_restored_thread_resumes_it_in_its_folders(workspace):
     apply.assert_awaited_once_with(
         state, runtime, thread_id="restored-tid", dirs=SessionDirs(workspace)
     )
+    shown = plain(capsys.readouterr().out)
+    assert "[serve] Continuing thread restored-tid" in shown
 
 
 def test_serve_restores_then_reconciles_and_deletes_the_cron_when_it_stops(

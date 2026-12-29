@@ -574,7 +574,7 @@ def _models_listed(models: tuple[str, ...]) -> KeyCheck:
     # key, so the message says what was actually checked.
     return KeyCheck(
         "valid",
-        f"The endpoint listed {len(models)} model(s) with this key",
+        f"The endpoint listed {len(models)} model(s)",
         models,
     )
 
@@ -698,7 +698,8 @@ class KeySpec:
 
     @property
     def needs_key(self) -> bool:
-        return self.key_field is not None
+        # The user's own endpoint may take requests without a key.
+        return self.key_field is not None and not self.needs_base_url
 
     @property
     def has_check(self) -> bool:

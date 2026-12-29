@@ -10,6 +10,7 @@ from collections import Counter
 
 import questionary
 from questionary import Choice
+from rich.markup import escape
 
 from ..mcp.registry import (
     MCPServerEntry,
@@ -144,7 +145,7 @@ def _cmd_install_mcp(args: str = "") -> None:
     try:
         servers = fetch_marketplace_index()
     except Exception as e:
-        console.print(f"[red]Failed to fetch server index: {e}[/red]")
+        console.print(f"[red]Failed to fetch server index: {escape(str(e))}[/red]")
         console.print()
         return
 
@@ -172,7 +173,7 @@ def _cmd_install_mcp(args: str = "") -> None:
 
         # Tag match — fall through to browser
         if args.lower() not in get_all_tags(servers):
-            console.print(f"[red]No server or tag found matching: {args}[/red]")
+            console.print(f"[red]No server or tag found matching: {escape(args)}[/red]")
             close = [s.name for s in servers if args.lower() in s.name.lower()]
             if close:
                 console.print(f"[dim]Did you mean: {', '.join(close)}?[/dim]")
@@ -192,7 +193,7 @@ def _cmd_install_mcp(args: str = "") -> None:
         return
 
     def _print(text: str, style: str = "") -> None:
-        console.print(f"[{style}]{text}[/{style}]" if style else text)
+        console.print(text, style=style, markup=False)
 
     count = install_mcp_servers(selected, print_fn=_print)
     if count:

@@ -7,7 +7,12 @@ import pytest
 from rich.table import Table
 
 from EvoScientist.paths import SessionDirs
-from tests.fakes.common import TEST_WORKSPACE, FakeGraphGateway, FakeThreadStore
+from tests.fakes.common import (
+    TEST_WORKSPACE,
+    FakeGraphGateway,
+    FakeThreadStore,
+    printed,
+)
 
 
 def _ctx(**overrides):
@@ -41,7 +46,7 @@ class TestThreadsCommand:
         threads = [
             {
                 "thread_id": "current",
-                "preview": "foo",
+                "preview": "what does dir [/s] do?",
                 "message_count": 5,
                 "model": "claude",
                 "updated_at": None,
@@ -61,7 +66,8 @@ class TestThreadsCommand:
         table = ui.mount_renderable.call_args.args[0]
         assert isinstance(table, Table)
         model = next(col for col in table.columns if col.header == "Model")
-        assert list(model.cells) == ["claude", ""]
+        assert [str(cell) for cell in model.cells] == ["claude", ""]
+        assert "what does dir [/s] do?" in printed(table)
         # Footer hint (ported from the pre-migration inline /threads handler)
         footer = ui.append_system.call_args.args[0]
         assert "/resume" in footer
@@ -94,7 +100,7 @@ class TestThreadsCommand:
     def _workspace_cells(ui) -> list[str]:
         table = ui.mount_renderable.call_args.args[0]
         column = next(col for col in table.columns if col.header == "Workspace")
-        return list(column.cells)
+        return [str(cell) for cell in column.cells]
 
     @staticmethod
     def _workspace_threads(tmp_path) -> list[dict]:
