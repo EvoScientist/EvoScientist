@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from EvoScientist.backends import CustomSandboxBackend
+from EvoScientist.backends import STOP_UNCONFIRMED, CustomSandboxBackend
 from EvoScientist.cancellation import current_cancel_event
 from EvoScientist.runtime import AsyncRuntime
 from EvoScientist.stream import display as display_mod
@@ -96,7 +96,8 @@ def test_cancel_interrupts_stalled_stream_and_closes_it_in_consumer_task():
     assert result["response"] == "[Stopped.]"
 
 
-def test_unsettled_stream_warns_before_returning(monkeypatch):
+@pytest.mark.parametrize("unsettled", [False, True])
+def test_stopped_stream_warns_the_terminal_and_chat(monkeypatch, unsettled):
     from concurrent.futures import ThreadPoolExecutor
 
     started = threading.Event()
@@ -105,15 +106,23 @@ def test_unsettled_stream_warns_before_returning(monkeypatch):
         display_mod.console, "print", lambda text, **kw: printed.append(str(text))
     )
 
-    async def stream(_request):
+    publish = MagicMock()
+    monkeypatch.setattr("EvoScientist.cli.channel.publish_to_channel_origin", publish)
+
+    async def stream(request):
         started.set()
         try:
             await asyncio.Event().wait()
             yield {}
         finally:
-            await asyncio.Event().wait()
+            if unsettled:
+                await asyncio.Event().wait()
+            request.on_stop_unconfirmed()
 
-    with AsyncRuntime(cancellation_timeout=0) as runtime, ThreadPoolExecutor(1) as pool:
+    with (
+        AsyncRuntime(cancellation_timeout=0 if unsettled else 2) as runtime,
+        ThreadPoolExecutor(1) as pool,
+    ):
         worker = pool.submit(
             display_mod._run_streaming,
             None,
@@ -123,12 +132,14 @@ def test_unsettled_stream_warns_before_returning(monkeypatch):
             True,
             runtime=runtime,
             gateway=FakeGraphGateway(stream=stream),
+            hitl_outcome_fn=MagicMock(),
             cancel_scope="unsettled",
         )
         assert started.wait(2)
         display_mod.request_stream_cancel("unsettled")
         worker.result(timeout=2)
         assert sum("may still be running" in line for line in printed) == 1
+        publish.assert_called_once_with("t1", STOP_UNCONFIRMED)
 
 
 def test_cancelled_stream_does_not_repaint_final_live_frame():
@@ -236,8 +247,12 @@ def test_cancel_terminates_active_shell_process_tree(tmp_path):
     else:
         command = "printf started > started.txt; sleep 10; printf late > forbidden.txt"
 
+    def _execute():
+        # The cancelled stream no longer receives the worker's result.
+        result["response"] = backend.execute(command)
+
     async def _events():
-        result["response"] = await asyncio.to_thread(backend.execute, command)
+        await asyncio.to_thread(_execute)
         if False:
             yield {}
 
@@ -267,6 +282,36 @@ def test_cancel_terminates_active_shell_process_tree(tmp_path):
     assert not worker.is_alive()
     assert result["response"].exit_code == 130
     assert not forbidden.exists()
+
+
+async def test_ctrl_c_does_not_cancel_the_stream_cleanup_twice():
+    scope = "scope:ctrl-c"
+    started = asyncio.Event()
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    confirmed = asyncio.Event()
+
+    async def events():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+            yield {}
+        finally:
+            closing.set()
+            await release.wait()
+            confirmed.set()
+
+    task = asyncio.create_task(
+        anext(display_mod.iter_with_stream_cancel(events(), scope))
+    )
+    await started.wait()
+    display_mod.request_stream_cancel(scope)
+    task.cancel()
+    await closing.wait()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert confirmed.is_set()
 
 
 async def test_stream_cancel_binding_can_close_in_different_task_context():

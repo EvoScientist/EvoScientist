@@ -1705,6 +1705,21 @@ class LangGraphServerGateway:
             return None
         return resolved_run_id
 
+    async def _stop_pending_resume(self, request: RunRequest) -> None:
+        """The answer hasn't started, so the paused step still owns the thread."""
+        from ..backends import stop_thread_runs
+
+        warn = request.on_stop_unconfirmed
+        if warn is None:
+            return
+        try:
+            confirmed = await stop_thread_runs(self, request.target, request.thread_id)
+        except asyncio.CancelledError:
+            warn()
+            raise
+        if not confirmed:
+            warn()
+
     async def _stop_stream_run(
         self, request: RunRequest, run_id: str | None, request_id: str | None
     ) -> None:
@@ -1716,8 +1731,13 @@ class LangGraphServerGateway:
             return
         try:
             async with asyncio.timeout(_CANCEL_SECONDS):
-                stopped_id = await self._cancel_incomplete_run(
-                    request.thread_id, run_id, request_id
+                # A run can finish between the stop and cancel_many (404).
+                # Its status still confirms the stop when we know its id.
+                stopped_id = (
+                    await self._cancel_incomplete_run(
+                        request.thread_id, run_id, request_id
+                    )
+                    or run_id
                 )
                 if stopped_id is not None:
                     while True:
@@ -1727,6 +1747,9 @@ class LangGraphServerGateway:
                         if run["status"] not in _ACTIVE_RUN_STATUSES:
                             return
                         await asyncio.sleep(_IDLE_POLL_SECONDS)
+        except asyncio.CancelledError:
+            warn()
+            raise
         except NotFoundError:
             return  # The run is gone.
         except Exception:
@@ -2220,6 +2243,10 @@ class LangGraphServerGateway:
             existing_summarization_event = _find_summarization_event_payload(
                 state_values
             )
+        except asyncio.CancelledError:
+            if not new_message:
+                await self._stop_pending_resume(request)
+            raise
         except (ThreadBusyError, PauseNotClosedError) as exc:
             yield emitter.error(str(exc)).data
             raise
@@ -2795,12 +2822,13 @@ class LangGraphServerGateway:
                 yield event
             raise
         finally:
-            if (
-                run_attempted
-                and not run_completed
-                and not emitted_interrupt
-                and not run_cleaned_up
-                and not run_ended
-            ):
-                await self._stop_stream_run(request, run_id, request_id)
+            if not (run_completed or emitted_interrupt or run_cleaned_up or run_ended):
+                if (
+                    request.on_stop_unconfirmed is not None
+                    and not new_message
+                    and (not run_attempted or (behind_busy_run and not accepting_run))
+                ):
+                    await self._stop_pending_resume(request)
+                elif run_attempted:
+                    await self._stop_stream_run(request, run_id, request_id)
         yield emitter.done(processor.full_response).data

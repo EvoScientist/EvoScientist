@@ -21,6 +21,7 @@ from EvoScientist.backends import (
     QUEUED_CLOSE_NOTICE,
     REJECT_WAIT_NOTICE,
     REJECT_WAIT_NOTICE_GRACE_SECONDS,
+    STOP_UNCONFIRMED,
 )
 from EvoScientist.channels.hitl_budget import HITL_BUDGET_STOP_NOTICE
 from EvoScientist.channels.interaction import ApprovalOutcome
@@ -774,6 +775,78 @@ async def test_a_stop_while_the_channel_is_asked_closes_as_rejected(
     assert _closed(agent) == [REJECTED]
     assert agent.next == ()
     assert _close_waits(turn.gateway) == [0]
+
+
+async def test_chat_stop_reaches_a_silent_stream_and_warns_both_places(
+    monkeypatch, workspace
+):
+    scope = "tui-silent"
+    shown = []
+    publish = MagicMock()
+    monkeypatch.setattr("EvoScientist.cli.channel.publish_to_channel_origin", publish)
+
+    def prepare(app):
+        monkeypatch.setattr(
+            app, "_append_system", lambda text, **kw: shown.append(text)
+        )
+
+    async def silent(request):
+        owner = asyncio.current_task()
+        try:
+            await asyncio.to_thread(display_mod.request_stream_cancel, scope)
+            await asyncio.Event().wait()
+            yield {}
+        finally:
+            assert asyncio.current_task() is owner
+            request.on_stop_unconfirmed()
+
+    async with asyncio.timeout(5):
+        turn = await _turn(
+            monkeypatch,
+            workspace,
+            [],
+            parked_agent(),
+            stream=silent,
+            prepare=prepare,
+            thread_id_override="chat",
+            channel_hitl_fn=MagicMock(),
+            cancel_scope=scope,
+        )
+    assert "[Stopped.]" in turn.response
+    assert shown.count(STOP_UNCONFIRMED) == 1
+    publish.assert_called_once_with("chat", STOP_UNCONFIRMED)
+
+
+@pytest.mark.parametrize("stage", ["wait_until_idle", "cancel"])
+async def test_interrupting_a_stopped_close_warns_once(monkeypatch, workspace, stage):
+    no_config_rule(monkeypatch)
+    shown = []
+
+    def prepare(app):
+        gateway = app._runtime_gateways.graph_gateway
+        gateway.idle = False
+        monkeypatch.setattr(
+            gateway, stage, AsyncMock(side_effect=asyncio.CancelledError)
+        )
+        monkeypatch.setattr(
+            app, "_append_system", lambda text, **kw: shown.append(text)
+        )
+
+    def stop(*args, **kwargs):
+        display_mod.request_stream_cancel("interrupted-close")
+        return ApprovalOutcome(prompted=True, rejected=True)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _turn(
+            monkeypatch,
+            workspace,
+            [[approval_interrupt(1), DONE]],
+            parked_agent(),
+            channel_hitl_fn=stop,
+            cancel_scope="interrupted-close",
+            prepare=prepare,
+        )
+    assert shown.count(STOP_UNCONFIRMED) == 1
 
 
 @pytest.mark.parametrize("confirmed", [True, False])

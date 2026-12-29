@@ -339,11 +339,32 @@ _stream_cancel_lock = threading.RLock()
 _stream_cancel_events: dict[str, _StreamCancelEvent] = {
     _DEFAULT_STREAM_CANCEL_SCOPE: _StreamCancelEvent()
 }
-# The flag remains useful for cancellation requested before a stream starts and
-# at synchronous HITL boundaries.  Active Rich streams additionally register
-# their owned-runtime handle so a request can interrupt a blocked ``__anext__``
-# immediately instead of waiting for the model to emit another event.
-_stream_cancel_handles: dict[str, set[RuntimeHandle[Any]]] = {}
+
+
+class _StreamWait:
+    """Wake a silent TUI stream without moving its iterator to another task."""
+
+    def __init__(self) -> None:
+        self.loop = asyncio.get_running_loop()
+        self.task = asyncio.current_task()
+        self.timeout = asyncio.timeout(None)
+        self.active = True
+
+    def cancel(self) -> None:
+        self.loop.call_soon_threadsafe(self._wake)
+
+    def _wake(self) -> None:
+        # The event may have arrived meanwhile. Ctrl+C also cancels the
+        # task directly: don't cut short its in-progress stop confirmation.
+        if self.active and self.task is not None and not self.task.cancelling():
+            self.active = False
+            self.timeout.reschedule(self.loop.time())
+
+
+# The flag covers pre-start stops and synchronous prompts. Active streams
+# register a handle as well so a stop can interrupt a blocked __anext__.
+_CancelHandle: TypeAlias = RuntimeHandle[Any] | _StreamWait
+_stream_cancel_handles: dict[str, set[_CancelHandle]] = {}
 
 
 def _stream_cancel_scope_key(cancel_scope: str | None) -> str:
@@ -391,7 +412,7 @@ def request_stream_cancel(cancel_scope: str | None = None) -> bool:
 
 def _register_stream_cancel_handle(
     cancel_scope: str | None,
-    handle: RuntimeHandle[Any],
+    handle: _CancelHandle,
     *,
     ignored_request: int | None = None,
 ) -> None:
@@ -416,7 +437,7 @@ def _register_stream_cancel_handle(
 
 def _unregister_stream_cancel_handle(
     cancel_scope: str | None,
-    handle: RuntimeHandle[Any],
+    handle: _CancelHandle,
 ) -> None:
     scope_key = _stream_cancel_scope_key(cancel_scope)
     with _stream_cancel_lock:
@@ -529,16 +550,26 @@ async def iter_with_stream_cancel(
     """Iterate graph events with the matching blocking-tool cancel context."""
     iterator = aiter(events)
     try:
-        while True:
+        while not is_stream_cancel_requested(cancel_scope):
+            wait = _StreamWait()
             try:
                 # ContextVar tokens cannot safely straddle ``yield``: async
                 # generator finalization may run in a different task/context.
                 # The cancellation binding is only needed while requesting the
                 # next graph event, which includes any nested tool execution.
                 with bind_stream_cancel(cancel_scope):
-                    event = await anext(iterator)
+                    async with wait.timeout:
+                        _register_stream_cancel_handle(cancel_scope, wait)
+                        event = await anext(iterator)
+            except TimeoutError:
+                if not wait.timeout.expired():
+                    raise
+                return
             except StopAsyncIteration:
                 return
+            finally:
+                wait.active = False
+                _unregister_stream_cancel_handle(cancel_scope, wait)
             yield event
     finally:
         aclose = getattr(iterator, "aclose", None)
@@ -2284,6 +2315,7 @@ def _run_streaming(
                     gateway, target, thread_id, reason=reason
                 ):
                     stop_unconfirmed.set()
+                closed = True
                 return
             if queued and not joined:
                 await queue_pause_close(
@@ -2341,7 +2373,9 @@ def _run_streaming(
             if not is_stream_cancel_requested(cancel_scope):
                 raise
             _stopped_response()
-            if queued and not closed:
+            if stopped and not closed:
+                stop_unconfirmed.set()
+            elif queued and not closed:
                 from ..backends import stop_thread_runs
 
                 if not runtime.run_sync(

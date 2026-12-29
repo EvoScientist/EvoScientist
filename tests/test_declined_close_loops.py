@@ -476,6 +476,10 @@ class TestRichLoopClosesAtADecline:
     def test_stop_interrupts_a_stalled_checkpoint_close(
         self, monkeypatch, stop_at_prompt
     ):
+        printed = []
+        monkeypatch.setattr(
+            display_mod.console, "print", lambda text, **kw: printed.append(str(text))
+        )
         cancel_scope = "scope:stalled-close"
         close_started = threading.Event()
         close_cancelled = threading.Event()
@@ -509,6 +513,9 @@ class TestRichLoopClosesAtADecline:
             assert worker.result(timeout=2) == "partial\n[Stopped.]"
             assert close_cancelled.is_set()
         assert cancel_scope not in display_mod._stream_cancel_handles
+        assert sum("may still be running" in line for line in printed) == int(
+            stop_at_prompt
+        )
 
     @pytest.mark.parametrize(
         "outcome",

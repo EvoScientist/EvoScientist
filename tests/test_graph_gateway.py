@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -3246,9 +3247,17 @@ async def test_langgraph_server_gateway_repair_swallows_update_state_failure(
     )
 
 
-@pytest.mark.parametrize("status", ["interrupted", "running"])
+@pytest.mark.parametrize(
+    ("status", "cancel_error"),
+    [
+        ("interrupted", None),
+        ("running", None),
+        ("success", "gone"),
+        ("running", "offline"),
+    ],
+)
 async def test_langgraph_server_gateway_cancels_only_its_run_on_consumer_abort(
-    monkeypatch, status
+    monkeypatch, status, cancel_error
 ):
     monkeypatch.setattr("EvoScientist.gateway.server._CANCEL_SECONDS", 0.05)
     stream = FakeLangGraphThreadStream(
@@ -3286,6 +3295,10 @@ async def test_langgraph_server_gateway_cancels_only_its_run_on_consumer_abort(
 
         async def cancel_many(self, *, thread_id: str, run_ids):
             cancel_calls.append((thread_id, list(run_ids)))
+            if cancel_error == "gone":
+                raise _cancel_not_found()
+            if cancel_error:
+                raise ConnectionError("cancel failed")
 
         async def get(self, thread_id, run_id):
             return {"status": status if run_id == "run-1" else "running"}
@@ -3295,8 +3308,6 @@ async def test_langgraph_server_gateway_cancels_only_its_run_on_consumer_abort(
     gateway = LangGraphServerGateway(
         LangGraphServerThreadStore(client=client),
     )
-
-    import asyncio
 
     warned = asyncio.Event()
     gen = gateway.stream_events(
@@ -3451,6 +3462,68 @@ async def test_server_gateway_cancels_a_resume_without_run_id_by_its_request_id(
     await gen.aclose()
 
     assert cancel_calls == ([("abc12345", ["our-resume"])] if ours_active else [])
+
+
+async def test_interrupting_stop_confirmation_warns_and_propagates():
+    stream = FakeLangGraphThreadStream("thread", events=[_root_text_delta("partial")])
+    client = FakeLangGraphClient(FakeLangGraphThreadsClient(streams={"thread": stream}))
+    gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
+    warned = MagicMock()
+    gen = gateway.stream_events(
+        RunRequest(message="hi", thread_id="thread", on_stop_unconfirmed=warned)
+    )
+    await anext(gen)
+    client.runs.get = AsyncMock(side_effect=asyncio.CancelledError)
+    with pytest.raises(asyncio.CancelledError):
+        await gen.aclose()
+    warned.assert_called_once_with()
+
+
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_terminal_stop_before_a_resume_starts_stops_the_paused_step(
+    monkeypatch, queued, confirmed
+):
+    from langgraph.types import Command
+
+    stream = FakeLangGraphThreadStream("thread", events=[], live_limit=0)
+    stream.run.status = "pending"
+    state = paused_thread_state("interrupt-1")
+    state["values"] = {"messages": []}
+    threads = FakeLangGraphThreadsClient(
+        threads=[{"thread_id": "thread", "status": "busy"}],
+        states={"thread": state},
+        streams={"thread": stream},
+    )
+    reached = asyncio.Event()
+    if not queued:
+
+        async def reading_status(thread_id):
+            reached.set()
+            await asyncio.Event().wait()
+
+        threads.get = reading_status
+
+    gateway = LangGraphServerGateway(
+        LangGraphServerThreadStore(client=FakeLangGraphClient(threads))
+    )
+    monkeypatch.setattr(
+        LangGraphServerGateway, "cancel", AsyncMock(return_value=confirmed)
+    )
+    warned = asyncio.Event()
+    request = RunRequest(
+        message=Command(resume={"interrupt-1": {"decisions": [{"type": "approve"}]}}),
+        thread_id="thread",
+        on_stop_unconfirmed=warned.set,
+    )
+    gen = gateway.stream_events(request)
+    task = asyncio.create_task(anext(gen))
+    await asyncio.wait_for((stream.run.started if queued else reached).wait(), 3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    gateway.cancel.assert_awaited_once_with(request.target, "thread")
+    assert warned.is_set() is not confirmed
 
 
 async def test_server_gateway_cancels_the_resumed_run_by_its_id_on_consumer_abort():

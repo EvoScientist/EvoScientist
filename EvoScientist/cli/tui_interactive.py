@@ -2186,7 +2186,12 @@ def run_textual_interactive(
                     for sa_w in detached_boxes.values():
                         sa_w.finalize()
                     detached_boxes.clear()
-                    if not await stop_thread_runs(graph_gateway, _target, _tid):
+                    try:
+                        confirmed = await stop_thread_runs(graph_gateway, _target, _tid)
+                    except asyncio.CancelledError:
+                        _warn_unconfirmed()
+                        raise
+                    if not confirmed:
                         _warn_unconfirmed()
 
                 async def _show_wait_notice() -> None:
@@ -2240,12 +2245,11 @@ def run_textual_interactive(
                     # Only this turn's stop (Ctrl+C sets the scope of the turn
                     # it cancels) cancels the other tasks; on quit the pause is
                     # left for the next message.
-                    if (
-                        queued
-                        and not _closed
-                        and is_stream_cancel_requested(cancel_scope)
-                    ):
-                        await _stop_runs()
+                    if not _closed and is_stream_cancel_requested(cancel_scope):
+                        if stopped:
+                            _warn_unconfirmed()
+                        elif queued:
+                            await _stop_runs()
                     raise
                 except Exception as exc:
                     # Read at the failure, not from *stopped*: quit sets no
