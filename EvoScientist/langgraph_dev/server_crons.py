@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import AsyncIterator
 from typing import Any
+from zoneinfo import ZoneInfoNotFoundError
 
 from ..cron.schedule import SCHEDULED_RUN_KIND, belongs_to, cron_request, owned
 from ..memory.autoskills.schedule import (
@@ -153,6 +155,57 @@ async def reconcile_autoskills(config: Any, workspaces: list[Workspace]) -> list
                 )
                 failed.append(f"{workspace.root}: {exc}")
     return failed
+
+
+async def _pause(conn: Any, cron: dict[str, Any], reason: Exception) -> None:
+    """Pause *cron*, unless it got a new date or was deleted since it was read."""
+    from langgraph_runtime.ops import Crons
+
+    async for stored in await Crons.get(conn, cron["cron_id"]):
+        if stored["next_run_date"] == cron["next_run_date"]:
+            await Crons.update(conn, cron_id=cron["cron_id"], enabled=False)
+            logger.warning(
+                "Paused scheduled task %s (%r): its schedule %r (%s) has no next run: "
+                "%s. If it should go on, add it again with a new schedule.",
+                cron["cron_id"],
+                metadata_of(cron).get("name"),
+                cron["schedule"],
+                cron.get("timezone") or "UTC",
+                reason,
+            )
+
+
+def pause_crons_without_next_date() -> None:
+    """Make langgraph-api's cron scheduler pause a cron that has no next date: its
+    schedule has none left, or this install refuses its schedule or time zone.
+
+    Otherwise the scheduler starts the due run again every round and never gets to
+    the crons after it. Later versions of it disable such a schedule themselves.
+    """
+    from langgraph_api import cron_scheduler
+    from langgraph_api.utils import next_cron_date
+    from langgraph_runtime.ops import Crons
+
+    class PausingCrons(Crons):
+        @staticmethod
+        async def next(conn: Any) -> AsyncIterator[tuple[dict[str, Any], Any]]:
+            async for cron, encryption_context in Crons.next(conn):
+                yield cron, encryption_context  # The scheduler starts the due run.
+                try:
+                    next_run_date = await asyncio.to_thread(
+                        next_cron_date,
+                        cron["schedule"],
+                        cron["now"],
+                        cron.get("timezone"),
+                    )
+                except (ValueError, ZoneInfoNotFoundError) as exc:
+                    await _pause(conn, cron, exc)
+                else:
+                    await Crons.set_next_run_date(conn, cron["cron_id"], next_run_date)
+
+    cron_scheduler.Crons = PausingCrons
+    # Only the scheduler reads this; it then leaves the next date to ``Crons.next``.
+    cron_scheduler.IS_POSTGRES_OR_GRPC_BACKEND = True
 
 
 def request_payload(assistant_id: str, fields: dict[str, Any]) -> dict[str, Any]:
