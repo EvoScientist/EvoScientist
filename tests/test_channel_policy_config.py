@@ -106,7 +106,7 @@ def test_personal_wechat_keeps_its_own_dm_policy():
     assert ch.dm_policy == "open"
 
 
-@pytest.mark.parametrize("policy", ["open", "allowlist"])
+@pytest.mark.parametrize("policy", ["open", "open ", "allowlist"])
 async def test_personal_wechat_applies_its_allowed_senders(policy, caplog, monkeypatch):
     from EvoScientist.channels.wechat import personal
 

@@ -965,17 +965,16 @@ class WeixinPersonalChannel(Channel):
         else:
             if self._dm_policy == "disabled":
                 return
-            if self._dm_policy == "allowlist":
-                allowed = getattr(self.config, "allowed_senders", None)
-                if allowed and sender_id not in allowed:
-                    logger.warning(
-                        "WeChat message from %s ignored: this sender is not in "
-                        "wechat_allowed_senders. To let them in, run `EvoSci config "
-                        "set wechat_allowed_senders <id1,id2>` with this ID added, "
-                        "then restart.",
-                        sender_id,
-                    )
-                    return
+            allowed = self.config.allowed_senders
+            if allowed and sender_id not in allowed:
+                logger.warning(
+                    "WeChat message from %s ignored: this sender is not in "
+                    "wechat_allowed_senders. To let them in, run `EvoSci config "
+                    "set wechat_allowed_senders <id1,id2>` with this ID added, "
+                    "then restart.",
+                    sender_id,
+                )
+                return
 
         context_token = str(message.get("context_token") or "").strip()
         if context_token and self._token_store is not None:
