@@ -8,14 +8,14 @@ from datetime import datetime
 
 from ..base import Channel, ChannelError, RawIncoming
 from ..capabilities import DISCORD as DISCORD_CAPS
-from ..config import BaseChannelConfig
+from ..config import BaseChannelConfig, secret_field
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass
 class DiscordConfig(BaseChannelConfig):
-    bot_token: str = ""
+    bot_token: str = secret_field()
     text_chunk_limit: int = 2000
 
 
