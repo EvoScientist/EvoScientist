@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Coroutine
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
@@ -802,6 +803,8 @@ def run_textual_interactive(
             self._compacting_widget: CompactingWidget | None = None
             self._chat_following: bool = True
             self._new_content_below: bool = False
+            # The size of a pinned chat when its content came to fit.
+            self._pinned_size: Any = None
 
         # ── Background agent / MCP loading ───────────────────
 
@@ -994,6 +997,7 @@ def run_textual_interactive(
             # anchor and let Textual's compositor push ``scroll_y`` negative
             # once the new (smaller) content lays out. Always reset.
             self._release_anchor_and_pin_top(container)
+            self._pinned_size = None
             self._chat_following = True
             self._new_content_below = False
 
@@ -1141,6 +1145,9 @@ def run_textual_interactive(
             event_sink.set_fallback_display(
                 lambda text, style: self._append_system(text, style)
             )
+
+            chat = self.query_one("#chat", VerticalScroll)
+            self.watch(chat, "show_vertical_scrollbar", self._on_chat_overflow)
 
             self._render_welcome()
             self._render_status()
@@ -1510,6 +1517,7 @@ def run_textual_interactive(
                     on_request_refused=mark_refused,
                     bg_processes=bg_processes,
                     notified_async_runs=notified_async_runs,
+                    chat=_ch_mod.channel_origin_message(effective_tid),
                 )
                 # Read here, not in the done-callback: a turn started from the
                 # queue clears the stop flag before that callback runs.
@@ -1517,6 +1525,8 @@ def run_textual_interactive(
                 if refused:
                     # Retried with the requeued batch; the answer comes then.
                     return
+                if sent and stopped:
+                    response = response or "Interrupted by user"
                 if _ch_mod.publish_to_channel_origin(effective_tid, response or ""):
                     # Mirror a normal channel turn's closing "Replied to" line
                     # so the forwarded notification reads as terminated.
@@ -1591,6 +1601,16 @@ def run_textual_interactive(
                 container.anchor()
             else:
                 self._release_anchor_and_pin_top(container)
+
+        def _on_chat_overflow(self, overflows: bool) -> None:
+            """Unpin a chat while it fits, until another window size makes it overflow."""
+            chat = self.query_one("#chat", VerticalScroll)
+            size = chat.container_size
+            if not overflows:
+                self._pinned_size = size if chat.is_anchored else None
+                self._release_anchor_and_pin_top(chat)
+            elif self._pinned_size not in (None, size):
+                chat.anchor()
 
         def _release_anchor_and_pin_top(self, container: VerticalScroll) -> None:
             """Release any active anchor and force the viewport to the top.
@@ -2423,12 +2443,6 @@ def run_textual_interactive(
                                 container.anchor()
                                 self._chat_following = True
                                 self._new_content_below = False
-                        elif container.is_anchored:
-                            # Content no longer overflows (e.g. loading widget
-                            # was just removed). Release the anchor so the
-                            # compositor doesn't pin scroll_y to a negative
-                            # value on the next layout pass (issue #301).
-                            self._release_anchor_and_pin_top(container)
                         event_type = state.handle_event(event)
 
                         new_phase = state.compute_phase()
@@ -3099,6 +3113,11 @@ def run_textual_interactive(
                             approval_w = ApprovalWidget(action_reqs)
                             try:
                                 await container.mount(approval_w)
+                                # It takes the keyboard, so its options must
+                                # be on screen.
+                                self._chat_following = True
+                                self._new_content_below = False
+                                self.call_after_refresh(self._anchor_chat, container)
                                 decided_event = await self._wait_for_approval(
                                     approval_w
                                 )
@@ -3494,6 +3513,7 @@ def run_textual_interactive(
             notified_async_runs: dict[str, str] | None = None,
             on_request_sent: Callable[[], None] | None = None,
             on_request_refused: Callable[[], None] | None = None,
+            chat: ChannelMessage | None = None,
         ) -> str:
             """Handle a user turn: stream agent response with widgets.
 
@@ -3522,9 +3542,26 @@ def run_textual_interactive(
                     so a notifier can distinguish an unsent interrupted turn.
                 on_request_refused: Called when the gateway refused the turn
                     because the thread is still busy, so a notifier can retry.
+                chat: The chat that answers the turn's approvals and questions,
+                    in place of the widgets.
             """
             response = ""
             load_failed = False
+            chat_prompts: dict[str, Any] = {}
+            stoppable: AbstractContextManager[None] = nullcontext()
+            if chat is not None:
+                stoppable = _ch_mod.chat_can_stop_turn(chat)
+                ask = {"msg": chat, "stop": threading.Event()}
+                self._stop_channel_prompt = partial(
+                    _ch_mod.stop_channel_interaction, **ask
+                )
+                chat_prompts = {
+                    "channel_hitl_fn": partial(_ch_mod.channel_hitl_prompt, **ask),
+                    "channel_ask_user_fn": partial(
+                        _ch_mod.channel_ask_user_prompt, **ask
+                    ),
+                    "approve_all_at_start": _ch_mod.channel_session_granted(chat),
+                }
             try:
                 # Foreground turns share the legacy default scope. Reset it at
                 # the turn boundary; scoped channel stop requests remain armed.
@@ -3557,20 +3594,26 @@ def run_textual_interactive(
                     load_failed = True
                     return ""
 
-                response = await self._stream_with_widgets(
-                    message_to_send,
-                    display_text=user_text,
-                    file_warnings=file_warnings,
-                    skip_user_message=skip_user_message,
-                    thread_id_override=thread_id_override,
-                    rubric_mode=rubric_mode,
-                    goal_request=goal_request,
-                    bg_processes=bg_processes,
-                    notified_async_runs=notified_async_runs,
-                    on_request_sent=on_request_sent,
-                    on_request_refused=on_request_refused,
-                )
+                with stoppable:
+                    response = await self._stream_with_widgets(
+                        message_to_send,
+                        display_text=user_text,
+                        file_warnings=file_warnings,
+                        skip_user_message=skip_user_message,
+                        thread_id_override=thread_id_override,
+                        rubric_mode=rubric_mode,
+                        goal_request=goal_request,
+                        bg_processes=bg_processes,
+                        notified_async_runs=notified_async_runs,
+                        on_request_sent=on_request_sent,
+                        on_request_refused=on_request_refused,
+                        **chat_prompts,
+                    )
             except asyncio.CancelledError:
+                if self._stop_channel_prompt is not None:
+                    # As in ``_process_channel_message``: closing the app must
+                    # not wait for the chat's answer.
+                    self._stop_channel_prompt()
                 self._append_system("\nInterrupted by user", style="dim italic #ffe082")
             finally:
                 self._status_phase = ResearchPhase.IDLE
@@ -3580,6 +3623,7 @@ def run_textual_interactive(
                     # Kept until here: Ctrl+C must still find this turn, and
                     # nothing else may take the app before its queue is sent.
                     self._run_task = None
+                    self._stop_channel_prompt = None
                     self._busy = False
                     # Ctrl+C empties the queue, so after a stop this sends what
                     # was entered since; a failed load would be retried per entry.
@@ -3643,7 +3687,7 @@ def run_textual_interactive(
                             _channel_logger.debug(
                                 f"{label} send failed: {f.exception()}"
                             )
-                            if f.exception()
+                            if not f.cancelled() and f.exception()
                             else None
                         )
                     )
@@ -3845,7 +3889,9 @@ def run_textual_interactive(
             self._start_turn(text)
 
         def _start_turn(self, text: str, **kwargs: Any) -> None:
-            """Schedule a turn that owns the app from this step on."""
+            """Schedule a turn the user asked for here; it owns the app from this
+            step on."""
+            _ch_mod.ask_at_terminal(self._conversation_tid)
             self._own_app(self._run_turn(text, **kwargs))
 
         def _own_app(self, turn: Coroutine[Any, Any, Any]) -> None:
