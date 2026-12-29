@@ -263,11 +263,19 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         "app_access_token is empty",  # invalid credentials
         "10003",  # invalid app_id
         "10014",  # invalid app_secret
+        "230002",  # bot is not in the group
+        "230006",  # bot capability disabled
+        "230013",  # user outside the bot's availability
+        "230018",  # group settings forbid sending
+        "230027",  # missing permission
+        "230035",  # not allowed to send in this chat
+        "230053",  # user stopped the bot
+        "232009",  # group dissolved
         "99991401",  # permission denied
         "99991663",  # no permission
         "99991672",  # feature not enabled
     )
-    _rate_limit_patterns = ("99991400", "rate limit", "频率限制")
+    _rate_limit_patterns = ("99991400", "230020", "rate limit", "频率限制")
     _rate_limit_delay = 2.0
 
     def __init__(self, config: FeishuConfig):

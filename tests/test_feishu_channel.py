@@ -519,12 +519,22 @@ class TestFeishuSendErrorCodes:
         [
             # IP not allowed: plain text would fail too, so no fallback, no retry.
             ([99991401], None, False, []),
+            # A different message format or a new message cannot restore access.
+            ([230002], "om_1", False, []),
+            ([230006], None, False, []),
+            ([230013], None, False, []),
+            ([230018], "om_1", False, []),
+            ([230027], None, False, []),
+            ([230035], "om_1", False, []),
+            ([230053], None, False, []),
+            ([232009], "om_1", False, []),
             # Rate limited: one post per attempt, retried after the rate-limit delay.
             ([99991400, 99991400], None, False, [FeishuChannel._rate_limit_delay]),
             # A rejected rich-text body: plain text goes through.
             ([230001, 0], None, True, []),
             # A rate-limited reply is retried as a reply, not posted outside the thread.
             ([99991400, 0], "om_1", True, [FeishuChannel._rate_limit_delay]),
+            ([230020, 0], "om_1", True, [FeishuChannel._rate_limit_delay]),
         ],
     )
     async def test_error_code_decides_the_fallback_and_the_retry(
