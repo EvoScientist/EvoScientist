@@ -3696,7 +3696,7 @@ def _handled_failure_on_one_line(record: logging.LogRecord) -> logging.LogRecord
 
     reasons: dict[str, str] = {}
     try:
-        for exc in _iter_tree(record.exc_info[1]):
+        for exc in _iter_tree(record.exc_info[1], context=True):
             text = " ".join(map(str.strip, str(exc).splitlines()))
             text = _redact_api_keys(scrub_url_secrets(text))
             reason = f"{type(exc).__name__}: {text}" if text else type(exc).__name__

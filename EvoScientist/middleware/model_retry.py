@@ -80,8 +80,9 @@ _OPENROUTER_CODE = re.compile(r"\(code: (\d+)\)")
 _REASON_MAX = 200
 
 
-def _iter_tree(exc: BaseException) -> Iterator[BaseException]:
-    """Outside-in over ``__cause__`` and exception-group members, never ``__context__``."""
+def _iter_tree(exc: BaseException, *, context: bool = False) -> Iterator[BaseException]:
+    """Outside-in over ``__cause__`` and exception-group members; ``__context__``
+    only with *context*, for an error raised without ``from`` (not ``from None``)."""
     pending = [exc]
     seen: set[int] = set()
     while pending:
@@ -92,6 +93,8 @@ def _iter_tree(exc: BaseException) -> Iterator[BaseException]:
         yield current
         pending.extend(getattr(current, "exceptions", None) or ())
         cause = getattr(current, "__cause__", None)
+        if cause is None and context and not current.__suppress_context__:
+            cause = current.__context__
         if cause is not None:
             pending.append(cause)
 

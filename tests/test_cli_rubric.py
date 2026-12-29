@@ -271,7 +271,12 @@ class UnreadableError(Exception):
         raise AttributeError("status_code")
 
 
-def _fail_a_tool(*chain: Exception) -> None:
+def _while_handling(exc: Exception) -> Exception:
+    exc.__context__ = ConnectionError("refused")
+    return exc
+
+
+def _fail_a_tool(*chain: Exception | None) -> None:
     """A tool raises the first error, which was raised from the next, and so on."""
     from types import SimpleNamespace
 
@@ -319,6 +324,17 @@ def _fail_a_tool(*chain: Exception) -> None:
             ),
             "Tool 'task' raised an exception: ExceptionGroup: all (3 sub-exceptions)"
             " Caused by: KeyError: 'task' Caused by: OSError Caused by: TimeoutError",
+        ),
+        (
+            # Raised while handling another error, without ``from``.
+            lambda: _fail_a_tool(_while_handling(RuntimeError("fetch failed"))),
+            "Tool 'task' raised an exception: RuntimeError: fetch failed"
+            " Caused by: ConnectionError: refused",
+        ),
+        (
+            # Raised ``from None``, which hides the other error.
+            lambda: _fail_a_tool(_while_handling(RuntimeError("fetch failed")), None),
+            "Tool 'task' raised an exception: RuntimeError: fetch failed",
         ),
         (
             # Cut inside the password, the URL would no longer look like one.
