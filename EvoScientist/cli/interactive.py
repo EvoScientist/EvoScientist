@@ -561,12 +561,12 @@ def cmd_interactive(
         new_state = progress_tracker.record(event, server, detail)
         if new_state == "ok":
             console.print(
-                f"[green]\u2713[/green] [dim]MCP[/dim] [bold]{server}[/bold] "
-                f"[dim]({detail} tools)[/dim]"
+                f"[green]\u2713[/green] [dim]MCP[/dim] "
+                f"[bold]{escape(str(server))}[/bold] [dim]({detail} tools)[/dim]"
             )
         elif new_state == "error":
             console.print(
-                f"[red]\u2717[/red] [dim]MCP[/dim] [bold]{server}[/bold] "
+                f"[red]\u2717[/red] [dim]MCP[/dim] [bold]{escape(str(server))}[/bold] "
                 f"[red]failed:[/red] {escape(detail)}"
             )
 
@@ -595,9 +595,7 @@ def cmd_interactive(
     # reload) because the session, not the agent, holds it.
     from ..stream.sink import SessionEventSink
 
-    event_sink = SessionEventSink(
-        fallback_display=lambda text, style: console.print(text, style=style)
-    )
+    event_sink = SessionEventSink()
 
     runtime_gateways = create_runtime_gateways_for_config(
         config,
@@ -863,7 +861,7 @@ def cmd_interactive(
                 if thinking_text.strip() and show_thinking:
                     console.print(
                         Panel(
-                            thinking_text.strip(),
+                            Text(thinking_text.strip()),
                             title="[bold blue]\U0001f4ad Thinking[/bold blue]",
                             border_style="blue",
                             expand=False,
@@ -930,7 +928,7 @@ def cmd_interactive(
                 )
                 console.print(
                     f"[dim]Workspace:[/dim] [cyan]"
-                    f"{_shorten_path(str(state['dirs'].work_dir))}[/cyan]\n"
+                    f"{escape(_shorten_path(str(state['dirs'].work_dir)))}[/cyan]\n"
                 )
                 _print_pending_skill_proposals_notice()
 
@@ -981,7 +979,7 @@ def cmd_interactive(
                 )
                 console.print(
                     f"[dim]Workspace:[/dim] [cyan]"
-                    f"{_shorten_path(str(state['dirs'].work_dir))}[/cyan]"
+                    f"{escape(_shorten_path(str(state['dirs'].work_dir)))}[/cyan]"
                 )
                 console.print()
                 await _render_history(thread_id)
@@ -1202,7 +1200,7 @@ def cmd_interactive(
                         thread_id=state["thread_id"],
                         dirs=state["dirs"],
                         checkpointer=checkpointer,
-                        append_system=lambda t, s="dim": console.print(t, style=s),
+                        append_system=rich_ui.append_system,
                         start_new_session_cb=_on_start_new_session,
                         handle_session_resume_cb=_on_handle_session_resume,
                         await_agent_ready=_await_agent_ready,
@@ -1915,7 +1913,9 @@ def cmd_run(
     console.print(Text(f"> {_prompt_echo(prompt)}"))
     console.print(sep)
     console.print(f"[dim]Thread: {short_thread_id(thread_id)}[/dim]")
-    console.print(f"[dim]Workspace: {_shorten_path(str(dirs.work_dir))}[/dim]")
+    console.print(
+        f"Workspace: {_shorten_path(str(dirs.work_dir))}", style="dim", markup=False
+    )
     console.print()
 
     verdict: dict[str, str | None] = {"result": None}

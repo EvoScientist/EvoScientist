@@ -21,8 +21,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, ClassVar
 
-from rich.table import Table
-
+from ...stream.console import PlainTable
 from ..base import Argument, Command, CommandContext, SubCommand
 from ..manager import manager
 
@@ -109,7 +108,7 @@ class ExpertsCommand(Command):
             )
             return
 
-        table = Table(title=f"Expert Skills ({len(experts)})", show_header=True)
+        table = PlainTable(title=f"Expert Skills ({len(experts)})", show_header=True)
         table.add_column("Name", style="cyan")
         table.add_column("Description", style="dim")
         table.add_column("Active", style="green")

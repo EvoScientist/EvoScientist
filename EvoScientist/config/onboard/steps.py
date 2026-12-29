@@ -545,7 +545,7 @@ def _step_oauth_auth_mode(
                 return "api_key"
         else:
             console.print(
-                '  [dim]Skipped. Install manually: pip install "evoscientist[oauth]"[/dim]'
+                '  [dim]Skipped. Install manually: pip install "evoscientist\\[oauth]"[/dim]'
             )
             return "api_key"
 
@@ -1488,7 +1488,7 @@ def _step_mcp_servers() -> list[str]:
     if not selected:
         _print_step_skipped("MCP Servers", "none selected")
         console.print(
-            "  [dim]Add later with: EvoSci mcp add <name> <command> [--env-ref KEY] -- [args][/dim]"
+            "  [dim]Add later with: EvoSci mcp add <name> <command> [--env-ref KEY] -- \\[args][/dim]"
         )
         return []
 

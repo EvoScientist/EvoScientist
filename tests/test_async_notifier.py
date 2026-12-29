@@ -17,7 +17,7 @@ from EvoScientist.cli.async_notifier import (
     format_notification_lines,
 )
 from EvoScientist.gateway import GraphTarget, LocalGraphGateway
-from tests.fakes.common import FakeGraphGateway
+from tests.fakes.common import FakeGraphGateway, plain
 
 
 async def test_read_async_tasks_from_gateway_reads_state_values():
@@ -671,6 +671,26 @@ def test_a_follow_up_turn_asks_the_threads_chat(
     assert prompt.metadata["thread_ts"] == "1.1"
     assert said in prompt.content
     assert gateway.requests[1].message.resume == {"i1": answer}
+
+
+def test_serve_logs_whom_a_follow_up_turn_answered(
+    monkeypatch, workspace, slack_chat, capsys
+):
+    from EvoScientist.cli import channel as channel_mod
+    from tests.fakes.tui import scripted_stream
+
+    slack_chat.reply = ""
+    message = channel_mod.ChannelMessage("m", "hi", "u1 [/s]", "slack", chat_id="c1")
+    channel_mod.remember_channel_origin("tid", message)
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[{"type": "text", "content": "ok"}]]),
+        state_values={"bg_processes": {"p1": {"status": "running"}}},
+        generated_thread_ids=["tid"],
+    )
+
+    _follow_up_turn("serve", monkeypatch, workspace, gateway)
+
+    assert "[slack] Replied to u1 [/s]" in plain(capsys.readouterr().out)
 
 
 @pytest.mark.parametrize("surface", ["cli", "tui"])
