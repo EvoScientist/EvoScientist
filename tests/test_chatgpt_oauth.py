@@ -270,9 +270,14 @@ def reasoning_stream(encrypted: str) -> bytes:
     return _sse(events)
 
 
-async def test_encrypted_reasoning_is_sent_back_on_the_next_turn(signed_in):
+async def test_encrypted_reasoning_is_sent_back_on_the_next_turn(
+    signed_in, monkeypatch
+):
+    from EvoScientist.llm import get_chat_model
+
+    monkeypatch.setenv("EVOSCIENTIST_OPENAI_AUTH_MODE", "oauth")
     wire = Wire(reasoning_stream("ENC-1"))
-    model = build_model("gpt-6-sol", reasoning=REASONING, **wire.clients())
+    model = get_chat_model("gpt-6-sol", provider="openai", **wire.clients())
 
     first = await model.ainvoke([HumanMessage("hi")])
     await model.ainvoke([HumanMessage("hi"), first, HumanMessage("and now?")])
