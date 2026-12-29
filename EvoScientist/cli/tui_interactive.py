@@ -3883,7 +3883,9 @@ def run_textual_interactive(
             self._start_turn(text)
 
         def _start_turn(self, text: str, **kwargs: Any) -> None:
-            """Schedule a turn that owns the app from this step on."""
+            """Schedule a turn the user asked for here; it owns the app from this
+            step on."""
+            _ch_mod.ask_at_terminal(self._conversation_tid)
             self._own_app(self._run_turn(text, **kwargs))
 
         def _own_app(self, turn: Coroutine[Any, Any, Any]) -> None:

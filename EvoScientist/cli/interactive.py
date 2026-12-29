@@ -1615,6 +1615,7 @@ def cmd_interactive(
                 # that lands meanwhile must not move this turn, nor lend
                 # it the new thread's checklist operations.
                 turn_thread_id = state["thread_id"]
+                _ch_mod.ask_at_terminal(turn_thread_id)
                 turn_extra = _run_configurable_extra("thread", turn_thread_id)
                 try:
                     await _run_serialized_turn(

@@ -673,6 +673,8 @@ class _ChannelOrigin:
 
 
 _thread_channel_origins: dict[str, _ChannelOrigin] = {}
+# Threads the user typed on at the terminal since their chat's last message.
+_terminal_asks: set[str] = set()
 _thread_channel_origins_lock = threading.Lock()
 
 
@@ -693,6 +695,7 @@ def remember_channel_origin(thread_id: str | None, msg: ChannelMessage) -> None:
             sender=msg.sender,
             metadata=dict(msg.metadata) if msg.metadata else None,
         )
+        _terminal_asks.discard(thread_id)
 
 
 def restore_channel_origin(
@@ -717,6 +720,14 @@ def restore_channel_origin(
         )
 
 
+def ask_at_terminal(thread_id: str) -> None:
+    """Have the terminal ask for approvals and answers in ``thread_id``'s
+    follow-up turns, until its chat's next message. The chat still gets their
+    final text."""
+    with _thread_channel_origins_lock:
+        _terminal_asks.add(thread_id)
+
+
 def get_channel_origin(thread_id: str | None) -> _ChannelOrigin | None:
     """Return the channel origin remembered for ``thread_id``, or ``None``."""
     if not thread_id:
@@ -728,10 +739,11 @@ def get_channel_origin(thread_id: str | None) -> _ChannelOrigin | None:
 def channel_origin_message(thread_id: str | None) -> ChannelMessage | None:
     """A message standing for the chat remembered for ``thread_id``, to ask it
     for approvals and answers in a turn no chat message started. ``None``
-    without one, or once its channel stopped or failed."""
+    without one, once its channel stopped or failed, or while the terminal asks
+    (:func:`ask_at_terminal`)."""
     origin = get_channel_origin(thread_id)
     bus = getattr(_manager, "bus", None)
-    if origin is None or bus is None:
+    if origin is None or thread_id in _terminal_asks or bus is None:
         return None
     if not _channels_is_running(origin.channel_type):
         return None
@@ -780,6 +792,7 @@ def forget_channel_origin(thread_id: str | None) -> None:
         return
     with _thread_channel_origins_lock:
         _thread_channel_origins.pop(thread_id, None)
+        _terminal_asks.discard(thread_id)
 
 
 def publish_to_channel_origin(thread_id: str | None, content: str) -> bool:

@@ -673,6 +673,79 @@ def test_a_follow_up_turn_asks_the_threads_chat(
     assert gateway.requests[1].message.resume == {"i1": answer}
 
 
+@pytest.mark.parametrize("surface", ["cli", "tui"])
+@pytest.mark.parametrize("last", ["terminal", "chat"])
+def test_a_follow_up_turn_asks_where_the_user_last_wrote(
+    monkeypatch, workspace, slack_chat, surface, last
+):
+    from EvoScientist.cli import channel as channel_mod
+    from EvoScientist.stream import display
+    from tests.fakes.tui import (
+        capture_app,
+        finish_turns,
+        prepare_app,
+        scripted_stream,
+        submit,
+    )
+
+    done = {"type": "done", "content": "ok"}
+    gateway = FakeGraphGateway(
+        stream=scripted_stream(
+            [[done], [_CHAINED_AGENT], [{"type": "text", "content": "started"}, done]]
+        ),
+        state_values={"bg_processes": {"p1": {"status": "running"}}},
+        generated_thread_ids=["tid"],
+    )
+
+    def after_the_typed_turn():
+        if last == "chat":
+            message = channel_mod.ChannelMessage("m", "hi", "u1", "slack", chat_id="c1")
+            channel_mod.remember_channel_origin("tid", message)
+        _queue_exits("tid", with_agent=False)
+
+    async def cli_prompt(*args, **kwargs):
+        if not gateway.requests:
+            return "hello"
+        after_the_typed_turn()
+        for _ in range(250):
+            if any(message.content == "started" for message in slack_chat.sent):
+                break
+            await asyncio.sleep(0.02)
+        raise EOFError
+
+    async def tui():
+        app = await capture_app(monkeypatch, workspace)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            prepare_app(app, workspace, gateway)
+            app._conversation_tid = "tid"
+            await submit(app, "hello")
+            await finish_turns(app, pilot)
+            after_the_typed_turn()
+            await app._consume_notifications_tui()
+            while app._run_task is not None and app._approval_future is None:
+                await pilot.pause(0.01)
+            if app._approval_future is not None:
+                await pilot.press("y")
+            await finish_turns(app, pilot)
+
+    if surface == "tui":
+        asyncio.run(asyncio.wait_for(tui(), timeout=20))
+    else:
+        monkeypatch.setattr(
+            display, "_run_owned_questionary_prompt", lambda *a, **kw: "Approve"
+        )
+        _rich_session(monkeypatch, workspace, gateway, cli_prompt)
+
+    assert gateway.requests[2].message.resume == {
+        "i1": {"decisions": [{"type": "approve"}]}
+    }
+    sent = [message.content for message in slack_chat.sent]
+    assert any("Approval Required" in text for text in sent) is (last == "chat")
+    # The chat gets the final text either way.
+    assert sent[-1] == "started"
+
+
 @pytest.mark.parametrize("surface", ["serve", "cli", "tui"])
 def test_a_follow_up_turn_keeps_the_chats_approve_all(
     monkeypatch, workspace, slack_chat, surface
