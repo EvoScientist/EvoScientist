@@ -383,10 +383,10 @@ class TestGetChatModel:
         assert [m["role"] for m in sent[0]["messages"]] == ["user", "user"]
 
     def test_a_model_keeps_the_identity_that_traces_record(self):
-        from langchain_ollama import ChatOllama
+        from langchain_openrouter import ChatOpenRouter
 
-        model = get_chat_model("llama3.3", provider="ollama")
-        assert model.lc_id() == ChatOllama.lc_id()
+        model = get_chat_model("z-ai/glm-5.3", provider="openrouter", api_key="x")
+        assert model.lc_id() == ChatOpenRouter.lc_id()
 
 
 # =============================================================================
@@ -1647,6 +1647,13 @@ class TestFlattenMessageContent:
 # =============================================================================
 
 
+def _text_chunk(text):
+    from langchain_core.messages import AIMessageChunk
+    from langchain_core.outputs import ChatGenerationChunk
+
+    return ChatGenerationChunk(message=AIMessageChunk(text))
+
+
 class _OpenAICompatDouble:
     """A chat model double whose call paths live on the class.
 
@@ -1676,18 +1683,19 @@ class _OpenAICompatDouble:
     def _stream(self, messages, *args, **kwargs):
         self.calls.append(messages)
         if self.stream is not None:
-            yield from self.stream(messages, *args, **kwargs)
+            for text in self.stream(messages, *args, **kwargs):
+                yield _text_chunk(text)
             return
-        yield "chunk1"
+        yield _text_chunk("chunk1")
 
     async def _astream(self, messages, *args, **kwargs):
         self.calls.append(messages)
         if self.astream is not None:
-            async for chunk in self.astream(messages, *args, **kwargs):
-                yield chunk
+            async for text in self.astream(messages, *args, **kwargs):
+                yield _text_chunk(text)
             return
-        yield "c1"
-        yield "c2"
+        yield _text_chunk("c1")
+        yield _text_chunk("c2")
 
 
 class TestCopiedModelKeepsItsSettings:
@@ -1988,7 +1996,7 @@ class TestPatchOpenAICompatContent:
         async for c in model._astream([msg]):
             chunks.append(c)
 
-        assert chunks == ["c1", "c2"]
+        assert [c.text for c in chunks] == ["c1", "c2"]
         assert received_msgs[0].content == "hello"
 
     def test_generate_preserves_media(self):
@@ -2072,7 +2080,7 @@ class TestPatchOpenAICompatContent:
         async for c in model._astream([msg]):
             chunks.append(c)
 
-        assert chunks == ["c1", "c2"]
+        assert [c.text for c in chunks] == ["c1", "c2"]
         assert received_msgs[0].content == [{"type": "text", "text": "see"}, img]
 
     def test_toolmessage_image_hoisted_to_human(self):
@@ -2237,6 +2245,156 @@ class TestPatchOpenAICompatContent:
         assert "before" in called[0].content
         assert "after" in called[0].content
         assert any(b.get("type") == "image" for b in called[1].content)
+
+
+@pytest.mark.parametrize("provider", ["custom-openai", "moonshot", "openai", "nvidia"])
+@pytest.mark.parametrize(
+    ("fragments", "calls"),
+    [
+        pytest.param(
+            [(0, "c1", "ls", ""), (0, "c2", "", '{"path": '), (0, "c3", "", '"/a"}')],
+            [("c1", "ls", {"path": "/a"})],
+            id="new id in every fragment",
+        ),
+        pytest.param(
+            [
+                (0, "c1", "ls", ""),
+                (0, "c1", "ls", '{"path": '),
+                (0, None, "ls", '"/a"}'),
+                (1, None, "ls", ""),
+                (1, None, "", '{"path": '),
+                (1, None, "ls", '"/b"}'),
+            ],
+            [("c1", "ls", {"path": "/a"}), ("", "ls", {"path": "/b"})],
+            id="the name in every fragment",
+        ),
+        pytest.param(
+            [
+                (0, "c1", "ls", ""),
+                (0, None, "_", ""),
+                (0, None, "ls", '{"path": "/a"}'),
+            ],
+            [("c1", "ls_ls", {"path": "/a"})],
+            id="the name in parts",
+        ),
+        pytest.param(
+            [(0, None, "ls", ""), (0, None, None, '{"path": "/a"}')],
+            [("", "ls", {"path": "/a"})],
+            id="no id",
+        ),
+        pytest.param(
+            [
+                (None, None, "ls", '{"path": "/a"}'),
+                (None, None, "ls", '{"path": "/b"}'),
+            ],
+            [("", "ls", {"path": "/a"}), ("", "ls", {"path": "/b"})],
+            id="whole calls without index and id",
+        ),
+        pytest.param(
+            [(0, None, "ls", ""), (0, "c1", "ls", '{"path": '), (0, "", None, '"/a"}')],
+            [("c1", "ls", {"path": "/a"})],
+            id="the id after the name",
+        ),
+        pytest.param(
+            [
+                (0, "c1", None, ""),
+                (0, None, "ls", '{"path": "/a"}'),
+                (1, "c2", None, ""),
+                (1, None, "ls", '{"path": "/b"}'),
+            ],
+            [("c1", "ls", {"path": "/a"}), ("c2", "ls", {"path": "/b"})],
+            id="ids before the names",
+        ),
+        pytest.param(
+            [
+                (0, "c1", "ls", ""),
+                (0, None, None, '{"path": "/a"}'),
+                (0, "c2", "ls", ""),
+                (0, None, None, '{"path": "/b"}'),
+            ],
+            [("c1", "ls", {"path": "/a"}), ("c2", "ls", {"path": "/b"})],
+            id="two calls at one index",
+        ),
+        pytest.param(
+            [
+                (0, "c1", "ls", ""),
+                (0, "c2", "ls", ""),
+                (0, "c1", None, '{"path": '),
+                (0, None, None, '"/a"}'),
+                (0, "c2", None, '{"path": "/b"}'),
+            ],
+            [("c1", "ls", {"path": "/a"}), ("c2", "ls", {"path": "/b"})],
+            id="two calls at one index in turns",
+        ),
+        pytest.param(
+            [
+                (0, "c1", "ls", ""),
+                (0, "x1", None, '{"path": "/a"}'),
+                (0, "c2", "ls", ""),
+                (0, "x2", None, '{"path": "/b"}'),
+            ],
+            [("c1", "ls", {"path": "/a"}), ("c2", "ls", {"path": "/b"})],
+            id="two calls at one index, new id in every fragment",
+        ),
+    ],
+)
+async def test_the_fragments_of_a_streamed_call_stay_together(
+    fragments, calls, provider, monkeypatch
+):
+    """OpenAI-compatible servers differ in the ids they give a call's fragments."""
+    import json
+    from functools import reduce
+    from operator import add
+
+    import httpx
+
+    monkeypatch.setenv("EVOSCIENTIST_USE_RESPONSES_API", "false")
+    monkeypatch.setenv("CUSTOM_OPENAI_BASE_URL", "http://example.invalid/v1")
+
+    deltas = [
+        {"tool_calls": [{"index": i, "id": c, "function": {"name": n, "arguments": a}}]}
+        for i, c, n, a in fragments
+    ]
+    body = "".join(
+        f"data: {json.dumps({'choices': [{'index': 0, 'delta': delta}]})}\n\n"
+        for delta in ({"role": "assistant"}, *deltas)
+    )
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=body + "data: [DONE]\n\n",
+        )
+    )
+    clients = {
+        "http_client": httpx.Client(transport=transport),
+        "http_async_client": httpx.AsyncClient(transport=transport),
+    }
+    if provider == "nvidia":  # its own client, which does not use httpx
+
+        async def read(*_args, **_kwargs):
+            for delta in deltas:
+                yield delta
+
+        nvidia = "langchain_nvidia_ai_endpoints._common"
+        monkeypatch.setattr(
+            f"{nvidia}._NVIDIASyncClient.get_req_stream", lambda *_, **__: iter(deltas)
+        )
+        monkeypatch.setattr(f"{nvidia}._NVIDIAAsyncClient.aget_req_stream", read)
+        clients = {}
+    model = get_chat_model(
+        "nemotron-nano", provider=provider, api_key="test", **clients
+    )
+
+    for chunks in list(model.stream("hi")), [c async for c in model.astream("hi")]:
+        reply = reduce(add, chunks)
+        assert [(c["id"], c["name"], c["args"]) for c in reply.tool_calls] == calls
+        # LangGraph's v3 events, which the server gateway reads, keep the last id
+        # and name that an index gets.
+        parts = [part for chunk in chunks for part in chunk.tool_call_chunks]
+        last = {part["index"]: part["id"] for part in parts}
+        assert list(last.values()) == [call_id for call_id, *_ in calls][-len(last) :]
+        assert "" not in [part["name"] for part in parts]
 
 
 # =============================================================================
@@ -2454,7 +2612,7 @@ class TestNoVisionFallback:
         _patch_openai_compat_content(model)
 
         out = list(model._stream([self._img_tool()]))
-        assert out == ["x", "y"]
+        assert [c.text for c in out] == ["x", "y"]
         assert len(calls) == 2
 
     async def test_astream_falls_back(self):
@@ -2476,7 +2634,7 @@ class TestNoVisionFallback:
         _patch_openai_compat_content(model)
 
         out = [c async for c in model._astream([self._img_tool()])]
-        assert out == ["x", "y"]
+        assert [c.text for c in out] == ["x", "y"]
         assert len(calls) == 2
 
     def test_unrelated_400_retry_fails_not_cached(self):

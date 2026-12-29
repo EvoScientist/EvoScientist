@@ -40,12 +40,12 @@ from ..stream.events import (
     _GatewayCheckpointOps,
     _recover_interrupted_graph_state,
     _snapshot_has_pending_interrupt,
+    _StreamEventProcessor,
     _SubagentRegistry,
-    _V3EventProcessor,
     build_agent_stream_input,
 )
 from ..stream.summarization import _find_summarization_event_payload
-from ..stream.v3_payloads import _as_raw_map, _event_namespace
+from ..stream.v3_payloads import _as_raw_map, _as_stream_part, _event_namespace
 from .background_runs import _acancel_thread_runs
 from .types import (
     DEFAULT_GRAPH_ID,
@@ -1004,7 +1004,6 @@ class _ServerSubagentTracker:
         self._task_calls.clear()
         self._task_descriptions.clear()
         self._asking.clear()
-        self.registry.close()
         return events
 
     def task_call(self, path: tuple[str, ...]) -> str:
@@ -1913,7 +1912,7 @@ class LangGraphServerGateway:
     def _remember_running_at_pause(
         self,
         thread_id: str,
-        processor: _V3EventProcessor,
+        processor: _StreamEventProcessor,
         carried: set[str],
         *,
         at_pause: bool,
@@ -1931,7 +1930,7 @@ class LangGraphServerGateway:
         self,
         thread_id: str,
         run_id: str,
-        processor: _V3EventProcessor,
+        processor: _StreamEventProcessor,
         call_ids: set[str],
         *,
         subagent_path: tuple[str, ...] = (),
@@ -1968,7 +1967,7 @@ class LangGraphServerGateway:
         self,
         thread_id: str,
         run_id: str,
-        processor: _V3EventProcessor,
+        processor: _StreamEventProcessor,
         tracker: _ServerSubagentTracker,
     ) -> list[GraphEvent]:
         """Stored results of sub-agents' calls whose results did not stream,
@@ -1993,7 +1992,7 @@ class LangGraphServerGateway:
     async def _paused_interrupt_events(
         self,
         thread_id: str,
-        processor: _V3EventProcessor,
+        processor: _StreamEventProcessor,
         tracker: _ServerSubagentTracker,
         *,
         paused: bool,
@@ -2040,7 +2039,7 @@ class LangGraphServerGateway:
         for interrupt in _state_interrupts(state):
             envelope = _input_requested_event_from_interrupt(interrupt)
             events.extend(tracker.process_recovered(envelope))
-            events.extend(await processor.process(envelope))
+            events.extend(processor.process(_as_stream_part(envelope)))
         return events
 
     def _deliver_custom_middleware_events(self, raw_event: Mapping[str, Any]) -> None:
@@ -2162,7 +2161,7 @@ class LangGraphServerGateway:
             )
 
         subagents = _SubagentRegistry()
-        processor = _V3EventProcessor(
+        processor = _StreamEventProcessor(
             emitter,
             subagents,
             existing_summarization_event,
@@ -2200,7 +2199,7 @@ class LangGraphServerGateway:
             nonlocal run_attempted
             run_attempted = True
 
-        async def feed(
+        def feed(
             event: object, *, read_back: bool = False
         ) -> tuple[list[GraphEvent], dict[str, Any]] | None:
             """One envelope through the turn's processing.
@@ -2229,7 +2228,7 @@ class LangGraphServerGateway:
                 self._deliver_custom_middleware_events(raw_event)
             event_map: dict[str, Any] = dict(raw_event)
             out: list[GraphEvent] = list(tracker.process(event_map))
-            for normalized in await processor.process(event_map):
+            for normalized in processor.process(_as_stream_part(event_map)):
                 emitted_interrupt = emitted_interrupt or _is_interrupt_event(normalized)
                 out.append(normalized)
             return out, event_map
@@ -2445,7 +2444,7 @@ class LangGraphServerGateway:
                             else _QUIET_POLL_SECONDS
                         )
                         continue
-                    fed = await feed(event)
+                    fed = feed(event)
                     if fed is None:
                         # Another run's envelope does not end the quiet.
                         continue
@@ -2502,7 +2501,7 @@ class LangGraphServerGateway:
                     )
                 ) as envelopes:
                     async for event in envelopes:
-                        fed = await feed(event, read_back=True)
+                        fed = feed(event, read_back=True)
                         if fed is None:
                             continue
                         turn_events, event_map = fed
@@ -2580,7 +2579,7 @@ class LangGraphServerGateway:
                 for interrupt in _state_interrupts(state):
                     envelope = _input_requested_event_from_interrupt(interrupt)
                     state_events.extend(tracker.process_recovered(envelope))
-                    state_events.extend(await processor.process(envelope))
+                    state_events.extend(processor.process(_as_stream_part(envelope)))
                 # A prompt the read-back already holds is a result too: the
                 # state's copy of it is not emitted twice.
                 if (

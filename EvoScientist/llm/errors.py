@@ -103,6 +103,14 @@ class ProviderStreamError(Exception):
         return self.as_envelope()
 
 
+def is_error_finish(message: Any) -> bool:
+    """Whether the provider ended *message* with ``finish_reason == "error"``."""
+    metadata = getattr(message, "response_metadata", None) or {}
+    reason = str(metadata.get("finish_reason", "")).strip().lower()
+    # Merged chunks join a reason that the server sent twice.
+    return re.fullmatch("(error)+", reason) is not None
+
+
 class ModelErrorFinishError(RuntimeError):
     """The provider ended the response with ``finish_reason == "error"`` instead of raising."""
 
