@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -1032,45 +1033,75 @@ def test_hard_stop_kills_a_child_that_outlives_its_server(monkeypatch):
         proc.stdout.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="SIGTERM can be ignored on POSIX only")
-def test_hard_stop_kills_a_child_started_after_the_first_listing(monkeypatch):
-    """A server that ignores SIGTERM and starts a child meanwhile: the kill
-    lists the children again, so that child goes too."""
-    # The handler writes with os.write: a buffered stdout write can raise
-    # "reentrant call" when SIGTERM lands while ``print('ready')`` still holds
-    # the stdout buffer lock.
-    code = (
-        "import os, signal, subprocess, sys, time\n"
-        "def late(*_):\n"
-        "    c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
-        "    os.write(1, f'{c.pid}\\n'.encode())\n"
-        "signal.signal(signal.SIGTERM, late)\n"
-        "print('ready', flush=True)\n"
-        "while True:\n"
-        "    time.sleep(0.05)\n"
+_SERVER_WITH_COMMANDS = """
+import os, signal, subprocess, sys, threading, time
+
+def run_commands():
+    while True:
+        command = subprocess.Popen(
+            "sleep 2; sleep 30",
+            shell=True,
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+        )
+        os.write(1, f"{command.pid}\\n".encode())
+        command.wait()
+
+def on_sigterm(*_):
+    if sys.argv[1] == "True":
+        time.sleep(0.5)
+        os._exit(0)
+
+signal.signal(signal.SIGTERM, on_sigterm)
+for _ in range(4):
+    threading.Thread(target=run_commands, daemon=True).start()
+while True:
+    time.sleep(0.05)
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the POSIX stop")
+@pytest.mark.parametrize("exits", [True, False])
+def test_stop_ends_the_commands_that_start_meanwhile(monkeypatch, exits):
+    """A server that starts the next command when one ends, as the real one does
+    when more wait than it has threads, and exits on SIGTERM or ignores it. No
+    command is left, or goes on to its second step."""
+
+    def _slowed(send):
+        def _send(process):
+            send(process)
+            time.sleep(0.02)  # enough for what the signal sets off
+
+        return _send
+
+    for name in ("terminate", "kill"):
+        send = getattr(psutil.Process, name)
+        monkeypatch.setattr(psutil.Process, name, _slowed(send))
+    if not exits:
+        monkeypatch.setattr(manager, "_TERMINATE_TIMEOUT", 0.5)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _SERVER_WITH_COMMANDS, str(exits)],
+        stdout=subprocess.PIPE,
     )
-    monkeypatch.setattr(manager, "_TERMINATE_TIMEOUT", 1.0)
-    monkeypatch.setattr(manager, "_SURVIVOR_GRACE", 0.2)
-    proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
-    late = None
+    commands = []
     try:
-        assert proc.stdout.readline().strip() == b"ready"
+        commands += [int(proc.stdout.readline()) for _ in range(4)]
+        while len(psutil.Process(proc.pid).children(recursive=True)) < 8:
+            time.sleep(0.01)  # until each runs its first step
         manager._end_server_tree(proc.pid, proc)
-        assert proc.returncode == -9
-        late = psutil.Process(int(proc.stdout.readline()))
-        _, alive = psutil.wait_procs([late], timeout=5)
-        assert alive == []
-    except psutil.NoSuchProcess:
-        pass  # already gone, as it should be
     finally:
-        for p in (proc, late):
-            try:
-                if p is not None:
-                    p.kill()
-            except psutil.NoSuchProcess:
-                pass
+        proc.kill()
         proc.wait()
+        commands += [int(line) for line in proc.stdout]
         proc.stdout.close()
+        left = []
+        for command in commands:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(command, signal.SIGKILL)
+                left.append(command)
+    assert proc.returncode == (0 if exits else -9)
+    assert len(commands) > 4
+    assert left == []
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the POSIX stop")

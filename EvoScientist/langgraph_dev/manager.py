@@ -881,18 +881,28 @@ def _request_clean_stop(pid: int) -> bool:
 
 
 def _wait_exit(
-    process: psutil.Process, popen: subprocess.Popen | None, timeout: float
+    process: psutil.Process,
+    popen: subprocess.Popen | None,
+    timeout: float,
+    children: list[psutil.Process],
 ) -> bool:
     """Wait up to ``timeout`` for ``process`` to exit; through ``popen`` when we
-    spawned it, so the handle is reaped. True when it exited."""
-    try:
-        if popen is not None:
-            popen.wait(timeout=timeout)
-        else:
-            process.wait(timeout=timeout)
-    except (subprocess.TimeoutExpired, psutil.TimeoutExpired):
-        return False
-    return True
+    spawned it, so the handle is reaped. True when it exited. What it starts
+    meanwhile is added to ``children``, except on Windows, where its job ends
+    them with it (``join_server_job``)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            (popen or process).wait(timeout=0.02)
+            return True
+        except (subprocess.TimeoutExpired, psutil.TimeoutExpired):
+            pass
+        if os.name != "nt":
+            with contextlib.suppress(psutil.Error, OSError):
+                found = process.children(recursive=True)
+                children += [child for child in found if child not in children]
+        if time.monotonic() >= deadline:
+            return False
 
 
 def _end_server_tree(
@@ -911,8 +921,9 @@ def _end_server_tree(
     then SIGKILL on POSIX,
     where SIGTERM already shuts the server down cleanly.
 
-    The children are listed first: once the server has exited they can no
-    longer be found from it. Lets ``psutil.AccessDenied`` on ``pid`` through.
+    The children are listed first, and again until the server has exited: after
+    that they can no longer be found from it. Lets ``psutil.AccessDenied`` on
+    ``pid`` through.
     """
     try:
         server = psutil.Process(pid)
@@ -920,7 +931,7 @@ def _end_server_tree(
     except psutil.NoSuchProcess:
         return
     if break_group and _request_clean_stop(pid):
-        if _wait_exit(server, popen, CLEAN_STOP_TIMEOUT):
+        if _wait_exit(server, popen, CLEAN_STOP_TIMEOUT, children):
             _kill_survivors(children)
             return
         logger.warning(
@@ -929,24 +940,37 @@ def _end_server_tree(
             "it was running stays unfinished."
         )
     try:
-        for child in children:
-            try:
-                child.terminate()
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
+        # Before the server: its run can then record that the command was ended,
+        # and the next server does not start it again.
+        _terminate(children)
+        told = len(children)
         server.terminate()
-        if not _wait_exit(server, popen, _TERMINATE_TIMEOUT):
-            for child in {*children, *server.children(recursive=True)}:
+        if _wait_exit(server, popen, _TERMINATE_TIMEOUT, children):
+            # What started since would go on, and start more, in the grace.
+            _terminate(children[told:])
+        else:
+            # Before the children: it starts the next command when one ends.
+            server.kill()
+            for child in children:
                 try:
                     child.kill()
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     pass
-            server.kill()
             # Reap our handle; the kill above was SIGKILL / TerminateProcess.
-            _wait_exit(server, popen, 2)
+            _wait_exit(server, popen, 2, children)
     except psutil.NoSuchProcess:
         pass
     _kill_survivors(children)
+
+
+def _terminate(children: list[psutil.Process]) -> None:
+    """Terminate ``children``, parents first as psutil lists them: a shell goes
+    on to its next command when only the running one is ended."""
+    for child in children:
+        try:
+            child.terminate()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
 
 
 def _kill_survivors(children: list[psutil.Process]) -> None:
