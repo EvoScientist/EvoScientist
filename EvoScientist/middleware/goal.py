@@ -267,9 +267,11 @@ def drafter_context(messages: list) -> str:
         kind = getattr(message, "type", None)
         if kind not in ("human", "ai") or message_source(message) is not None:
             continue
-        text = message_text(getattr(message, "content", "")).strip()
+        if kind == "human":
+            who, text = "user", message_text(message.content).strip()
+        else:
+            who, text = "assistant", message.text.strip()
         if text:
-            who = "user" if kind == "human" else "assistant"
             kept.append(f"[{who}] {text[:_CONTEXT_MESSAGE_CHARS]}")
     kept = kept[-_CONTEXT_MESSAGES:]
     while kept and len("\n".join(kept)) > _CONTEXT_TOTAL_CHARS:
@@ -456,7 +458,7 @@ def _last_reply(result: Any) -> str:
     messages = result.get("messages") if isinstance(result, Mapping) else None
     for message in reversed(messages or []):
         if isinstance(message, AIMessage):
-            return message_text(message.content)
+            return message.text
     return ""
 
 
