@@ -520,31 +520,23 @@ class InboundConsumer:
         held = self._held.get(session_key)
         if held is not None:
             if limit > 0 and len(held) >= limit:
-                await self._send_notice(msg, BUSY_THREAD_GAVE_UP_NOTICE)
+                self._send_notice(msg, BUSY_THREAD_GAVE_UP_NOTICE)
                 return
             held.append(msg)
             if session_key in self._resume_stops:
-                await self._send_notice(msg, BUSY_THREAD_WAIT_NOTICE)
+                self._send_notice(msg, BUSY_THREAD_WAIT_NOTICE)
             return
 
         if self._chat_limit and len(self._held) >= self._chat_limit:
-            await self._send_notice(msg, READY_QUEUE_FULL_NOTICE)
+            self._send_notice(msg, READY_QUEUE_FULL_NOTICE)
             return
         self._held[session_key] = deque()
         task = asyncio.create_task(self._worker(msg))
         self._workers.add(task)
         task.add_done_callback(self._workers.discard)
 
-    async def _send_notice(self, msg: InboundMessage, text: str) -> None:
-        limit = self._chat_limit or self.bus.outbound.maxsize
-        if limit and len(self._notice_tasks) >= limit:
-            # Leave ordinary messages on the bounded bus until a send finishes.
-            with self.bus.intercept_inbound(self._try_control):
-                await asyncio.wait(
-                    self._notice_tasks, return_when=asyncio.FIRST_COMPLETED
-                )
-            if self._stopping:
-                return
+    def _send_notice(self, msg: InboundMessage, text: str) -> None:
+        """Keep dispatching replies and stops even when outbound is full."""
 
         async def send() -> None:
             try:
@@ -584,25 +576,25 @@ class InboundConsumer:
                 timer.reschedule(loop.time())
 
         async def check_idle(thread_id: str) -> None:
+            idle = False
             while True:
                 await asyncio.sleep(self._inference_timeout)
                 try:
                     async with asyncio.timeout(self._inference_timeout):
-                        if not await self.graph_gateway.wait_until_idle(
+                        now_idle = await self.graph_gateway.wait_until_idle(
                             self._target, thread_id, timeout=0
-                        ):
-                            continue
+                        )
                 except Exception:
                     logger.warning(
                         "Cannot confirm thread %s is busy", thread_id, exc_info=True
                     )
+                    now_idle = True
+                # One missed status read can look idle. Check again after
+                # a full interval, also giving a finished run time to replay.
+                if idle and now_idle:
                     timer.reschedule(loop.time())
-                else:
-                    # The gateway may still be reading a finished run back.
-                    # Allow one normal idle interval without overriding /stop.
-                    if not stopped:
-                        timer.reschedule(loop.time() + self._inference_timeout)
-                return
+                    return
+                idle = now_idle
 
         # Keep the stream in the worker's task and context, including aclose.
         try:
@@ -622,7 +614,6 @@ class InboundConsumer:
                 if busy_thread is not None and not stopped:
                     # The first event arrived. Waiting for a local slot is
                     # still interruptible but no longer a server idle timeout.
-                    timer.reschedule(None)
                     await self._acquire_slot(session_key)
         except (TimeoutError, StopAsyncIteration):
             if not stopped:
@@ -1122,6 +1113,8 @@ class InboundConsumer:
 
             await stop_thread_runs(self.graph_gateway, self._target, thread_id)
             await self._reply(msg, "Stop requested.")
+            if refeed_msg is not None:
+                await self._reply(msg, REFEED_NOT_SENT_NOTICE)
 
         except TimeoutError:
             self._metrics.total_timeouts += 1
@@ -1144,6 +1137,7 @@ class InboundConsumer:
             # The thread is still busy with an earlier run; the message is
             # sent again once it is idle, ahead of this chat's later messages.
             if retry_if_busy:
+                self._release_slot(session_key)
                 await self._reply(msg, BUSY_THREAD_WAIT_NOTICE)
                 if channel:
                     await channel.stop_typing(msg.chat_id)

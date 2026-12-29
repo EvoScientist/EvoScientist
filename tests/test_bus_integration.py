@@ -6,7 +6,7 @@ thread to set a response via ``_set_channel_response()``.
 """
 
 import asyncio
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 
 import pytest
 
@@ -15,6 +15,13 @@ from EvoScientist.channels.bus.events import InboundMessage
 from EvoScientist.channels.bus.message_bus import MessageBus
 from EvoScientist.channels.capabilities import ChannelCapabilities
 from EvoScientist.channels.channel_manager import ChannelManager
+from EvoScientist.channels.consumer import (
+    BUSY_THREAD_GAVE_UP_NOTICE,
+    BUSY_THREAD_WAIT_NOTICE,
+    READY_QUEUE_FULL_NOTICE,
+    RESUME_WAIT_NOTICE,
+)
+from EvoScientist.channels.interaction import APPROVED_FEEDBACK
 from tests.fakes.common import (
     FakeGraphGateway,
     StubChannel,
@@ -75,8 +82,6 @@ class GroupChannel(StubChannel):
 
 @pytest.mark.parametrize("reply", ["1", "/stop"])
 async def test_group_history_survives_prompt_reply(workspace, monkeypatch, reply):
-    from EvoScientist.channels.interaction import APPROVED_FEEDBACK
-
     no_config_rule(monkeypatch)
 
     async def stream(request):
@@ -175,177 +180,204 @@ async def test_full_ready_queue_gives_other_chat_a_turn(workspace):
         await task
 
 
-@pytest.mark.parametrize(
-    "phase",
-    [
-        "early",
-        "feedback",
-        "status",
-        "notice",
-        "full",
-        "held",
-        "backlog",
-        "stream",
-        "slot",
-    ],
-)
-async def test_queued_answer_can_be_stopped_without_blocking_other_chats(
-    workspace, monkeypatch, phase
-):
-    from EvoScientist.channels.consumer import (
-        BUSY_THREAD_GAVE_UP_NOTICE,
-        BUSY_THREAD_WAIT_NOTICE,
-        READY_QUEUE_FULL_NOTICE,
-        RESUME_WAIT_NOTICE,
-    )
-    from EvoScientist.channels.interaction import APPROVED_FEEDBACK
-
-    no_config_rule(monkeypatch)
-    waiting = asyncio.Event()
-    closed = asyncio.Event()
-    other_running = asyncio.Event()
-    first_event = asyncio.Event()
-
-    async def stream(request):
-        if request.message == "start":
-            if phase == "early":
-                await received.wait()
-            yield interrupt_event(1)
-        elif not isinstance(request.message, str):
-            try:
-                waiting.set()
-                await other_running.wait()
-                first_event.set()
-                yield {"type": "done", "content": "resumed"}
-            finally:
-                closed.set()
-        else:
-            if phase == "slot":
-                other_running.set()
-                await closed.wait()
-            yield {"type": "done", "content": request.message}
-
-    gateway = FakeGraphGateway(stream=stream)
-    gateway.idle = False
-    received = asyncio.Event()
-
-    def observe(msg):
-        if msg.content in ("overflow again", "/stop"):
-            received.set()
-
-    congested = phase in ("full", "held", "backlog")
-    consumer = stub_consumer(
-        workspace,
-        gateway,
-        max_concurrent=1,
-        max_pending=1 if congested else 2,
-        on_message_received=observe,
-    )
-    if congested:
-        consumer.bus.outbound = asyncio.Queue(maxsize=1)
-    elif phase == "status":
-
-        async def read_status(target, thread_id, *, timeout):
-            waiting.set()
-            await asyncio.Event().wait()
-
-        monkeypatch.setattr(gateway, "wait_until_idle", read_status)
-    elif phase in ("feedback", "notice"):
-        publish = consumer.bus.publish_outbound
-
-        async def send_notice(msg):
-            if phase == "feedback" and msg.content == APPROVED_FEEDBACK:
-                waiting.set()
-                await received.wait()
-            if phase == "notice" and msg.content == RESUME_WAIT_NOTICE:
-                waiting.set()
-                await asyncio.Event().wait()
-            await publish(msg)
-
-        monkeypatch.setattr(consumer.bus, "publish_outbound", send_notice)
-
+@asynccontextmanager
+async def _chats(consumer):
     async def send(text, chat="first"):
         await consumer.bus.publish_inbound(
             InboundMessage(channel="stub", sender_id="u", chat_id=chat, content=text)
         )
 
     async def receive():
-        return (await asyncio.wait_for(consumer.bus.consume_outbound(), 3)).content
+        return (await consumer.bus.consume_outbound()).content
 
     task = asyncio.create_task(consumer.run())
     try:
+        async with asyncio.timeout(5):
+            yield send, receive
+    finally:
+        await consumer.stop()
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.parametrize("phase", ["feedback", "status", "notice"])
+async def test_stop_before_sending_the_resume(workspace, monkeypatch, phase):
+    no_config_rule(monkeypatch)
+    waiting = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def stream(request):
+        yield interrupt_event(1)
+
+    async def read_status(target, thread_id, *, timeout):
+        waiting.set()
+        await asyncio.Event().wait()
+
+    gateway = FakeGraphGateway(stream=stream)
+    gateway.idle = False
+    consumer = stub_consumer(
+        workspace,
+        gateway,
+        on_message_received=lambda msg: (
+            stopped.set() if msg.content == "/stop" else None
+        ),
+    )
+    if phase == "status":
+        monkeypatch.setattr(gateway, "wait_until_idle", read_status)
+    else:
+        publish = consumer.bus.publish_outbound
+        blocked = APPROVED_FEEDBACK if phase == "feedback" else RESUME_WAIT_NOTICE
+
+        async def send_notice(msg):
+            if msg.content == blocked:
+                waiting.set()
+                if phase == "feedback":
+                    await stopped.wait()
+                else:
+                    await asyncio.Event().wait()
+            await publish(msg)
+
+        monkeypatch.setattr(consumer.bus, "publish_outbound", send_notice)
+
+    async with _chats(consumer) as (send, receive):
         await send("start")
-        if phase == "early":
-            # A stop during the ordinary stream stays a normal follow-up.
-            await send("/stop")
         assert "Approval Required" in await receive()
         await send("1")
-        if phase == "feedback":
-            # Deliver the stop while the approval confirmation is still blocked.
-            await asyncio.wait_for(waiting.wait(), 3)
-            await send("/stop")
+        await waiting.wait()
+        await send("/stop")
         assert await receive() == APPROVED_FEEDBACK
-        await asyncio.wait_for(waiting.wait(), 3)
-        if phase in ("feedback", "status", "notice"):
-            if phase != "feedback":
-                await send("/stop")
-            assert await receive() == "Stop requested."
-            assert gateway.cancelled == [gateway.requests[0].thread_id]
-            assert len(gateway.requests) == 1
-            return
+        assert await receive() == "Stop requested."
+        assert gateway.cancelled == [gateway.requests[0].thread_id]
+        assert len(gateway.requests) == 1
 
-        if congested:
-            # Leave the wait notice in the only outbound slot until /stop
-            # closes the stream, even if another notice is waiting to send.
-            if phase == "full":
-                await send("other", "second")
-                for chat in ("third", "fourth", "fifth"):
-                    await send("overflow", chat)
-                notices = [READY_QUEUE_FULL_NOTICE] * 3
-            else:
-                await send("one")
-                notices = [BUSY_THREAD_WAIT_NOTICE]
-                if phase == "backlog":
-                    await send("overflow")
-                    await send("overflow again")
-                    notices.extend([BUSY_THREAD_GAVE_UP_NOTICE] * 2)
-                    # This stop arrives after dispatch has already paused.
-                    await asyncio.wait_for(received.wait(), 3)
-            await send("/stop")
-            await asyncio.wait_for(closed.wait(), 3)
-            assert await receive() == RESUME_WAIT_NOTICE
 
-            # Notices can arrive on either side of the stop acknowledgement.
-            replies = [await receive() for _ in range(len(notices) + 2)]
-            for notice in notices:
-                replies.remove(notice)
-            if phase == "full":
-                # An independent chat can finish even before the stop.
-                assert sorted(replies) == ["Stop requested.", "other"]
-                await send("retry", "third")
-                assert await receive() == "retry"
-            else:
-                assert replies == ["Stop requested.", "one"]
-            return
+async def test_early_stop_stays_an_ordinary_follow_up(workspace, monkeypatch):
+    no_config_rule(monkeypatch)
+    received = asyncio.Event()
 
+    async def stream(request):
+        if request.message == "start":
+            await received.wait()
+            yield interrupt_event(1)
+        else:
+            yield {
+                "type": "done",
+                "content": "/stop" if request.message == "/stop" else "resumed",
+            }
+
+    gateway = FakeGraphGateway(stream=stream)
+    gateway.idle = False
+    consumer = stub_consumer(
+        workspace,
+        gateway,
+        on_message_received=lambda msg: (
+            received.set() if msg.content == "/stop" else None
+        ),
+    )
+    async with _chats(consumer) as (send, receive):
+        await send("start")
+        await send("/stop")
+        assert "Approval Required" in await receive()
+        await send("1")
+        assert await receive() == APPROVED_FEEDBACK
         assert await receive() == RESUME_WAIT_NOTICE
-        if phase == "early":
-            other_running.set()
-            assert await receive() == "resumed"
-            assert await receive() == "/stop"
-            assert not gateway.cancelled
-            return
-        if phase == "slot":
-            # An event arrived, but the other chat is using the only slot.
-            await send("other", "second")
-            await asyncio.wait_for(first_event.wait(), 3)
-            await send("/stop")
-            assert sorted([await receive(), await receive()]) == [
-                "Stop requested.",
-                "other",
-            ]
-            return
+        assert await receive() == "resumed"
+        assert await receive() == "/stop"
+        assert not gateway.cancelled
 
+
+@pytest.mark.parametrize("busy_retry", [False, True], ids=["resume", "busy-retry"])
+async def test_wait_shares_the_only_slot_and_reacquires_it(
+    workspace, monkeypatch, busy_retry
+):
+    from EvoScientist.gateway import ThreadBusyError
+
+    no_config_rule(monkeypatch)
+    other_running = asyncio.Event()
+    ready = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stream(request):
+        if request.message == "other":
+            other_running.set()
+            await release.wait()
+            yield {"type": "done", "content": "other"}
+        elif len(gateway.requests) == 1:
+            if busy_retry:
+                raise ThreadBusyError("busy")
+            yield interrupt_event(1)
+        else:
+            await other_running.wait()
+            ready.set()
+            yield {"type": "done", "content": "resumed"}
+
+    async def status(target, thread_id, *, timeout):
+        if not busy_retry:
+            return False
+        await other_running.wait()
+        ready.set()
+        return True
+
+    gateway = FakeGraphGateway(stream=stream)
+    monkeypatch.setattr(gateway, "wait_until_idle", status)
+    consumer = stub_consumer(workspace, gateway, max_concurrent=1)
+    async with _chats(consumer) as (send, receive):
+        await send("start")
+        if busy_retry:
+            assert await receive() == BUSY_THREAD_WAIT_NOTICE
+        else:
+            assert "Approval Required" in await receive()
+            await send("1")
+            assert await receive() == APPROVED_FEEDBACK
+            assert await receive() == RESUME_WAIT_NOTICE
+        await send("other", "second")
+        await ready.wait()
+        # The answer is ready but the second chat still owns the only slot.
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(receive(), 0.1)
+        release.set()
+        assert await receive() == "other"
+        assert await receive() == "resumed"
+
+
+@pytest.fixture
+def queued_answer(monkeypatch):
+    no_config_rule(monkeypatch)
+    started = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def stream(request):
+        if request.message == "start":
+            yield interrupt_event(1)
+        elif not isinstance(request.message, str):
+            try:
+                started.set()
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+        else:
+            yield {"type": "done", "content": request.message}
+
+    gateway = FakeGraphGateway(stream=stream)
+    gateway.idle = False
+    return gateway, started, closed
+
+
+async def _approve(send, receive, started):
+    await send("start")
+    assert "Approval Required" in await receive()
+    await send("1")
+    assert await receive() == APPROVED_FEEDBACK
+    await started.wait()
+
+
+async def test_stop_while_queued_preserves_follow_ups(workspace, queued_answer):
+    gateway, started, closed = queued_answer
+    consumer = stub_consumer(workspace, gateway, max_concurrent=1, max_pending=2)
+    async with _chats(consumer) as (send, receive):
+        await _approve(send, receive, started)
+        assert await receive() == RESUME_WAIT_NOTICE
         await send("one")
         assert await receive() == BUSY_THREAD_WAIT_NOTICE
         await send("two")
@@ -360,11 +392,42 @@ async def test_queued_answer_can_be_stopped_without_blocking_other_chats(
         assert gateway.cancelled == [gateway.requests[0].thread_id]
         assert [await receive(), await receive()] == ["one", "two"]
         assert [r.message for r in gateway.requests[2:]] == ["other", "one", "two"]
-    finally:
-        await consumer.stop()
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
+
+
+@pytest.mark.parametrize("limit", ["full", "held", "backlog"])
+async def test_stop_reaches_queued_answer_while_notices_are_blocked(
+    workspace, queued_answer, limit
+):
+    gateway, started, closed = queued_answer
+    consumer = stub_consumer(workspace, gateway, max_concurrent=1, max_pending=1)
+    consumer.bus.outbound = asyncio.Queue(maxsize=1)
+    async with _chats(consumer) as (send, receive):
+        await _approve(send, receive, started)
+        # Leave the wait notice in the only outbound slot until /stop closes the stream.
+        if limit == "full":
+            await send("other", "second")
+            for chat in ("third", "fourth", "fifth"):
+                await send("overflow", chat)
+            notices = [READY_QUEUE_FULL_NOTICE] * 3
+        else:
+            await send("one")
+            notices = [BUSY_THREAD_WAIT_NOTICE]
+            if limit == "backlog":
+                await send("overflow")
+                await send("overflow again")
+                notices.extend([BUSY_THREAD_GAVE_UP_NOTICE] * 2)
+        await send("/stop")
+        await closed.wait()
+        assert await receive() == RESUME_WAIT_NOTICE
+        replies = [await receive() for _ in range(len(notices) + 2)]
+        for notice in notices:
+            replies.remove(notice)
+        if limit == "full":
+            assert sorted(replies) == ["Stop requested.", "other"]
+            await send("retry", "third")
+            assert await receive() == "retry"
+        else:
+            assert replies == ["Stop requested.", "one"]
 
 
 async def test_group_history_debounce_includes_chatter_between_mentions():

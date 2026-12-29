@@ -991,6 +991,49 @@ class TestConsumerClosesAtADecline:
         reached_next = busy and then != "idle before first event"
         assert len(gateway.requests) == (last_call if reached_next else 2)
 
+    async def test_one_failed_status_read_does_not_end_a_queued_answer(self, tmp_path):
+        from EvoScientist.gateway import (
+            LangGraphServerGateway,
+            LangGraphServerThreadStore,
+        )
+
+        rechecked = asyncio.Event()
+        statuses = ["busy", None, "busy", "idle", "busy"]
+
+        async def get(thread_id):
+            status = statuses.pop(0)
+            if status is None:
+                raise ConnectionError("one missed read")
+            if not statuses:
+                rechecked.set()
+            return {"status": status}
+
+        async def stream(request):
+            if isinstance(request.message, str):
+                yield interrupt_event(1)
+            else:
+                await rechecked.wait()
+                yield {"type": "done", "content": "resumed"}
+
+        consumer, bus, gateway = self._consumer(
+            stream, tmp_path, _parked_agent(), inference_timeout=0.05
+        )
+        client = SimpleNamespace(threads=SimpleNamespace(get=get))
+        gateway.wait_until_idle = LangGraphServerGateway(
+            LangGraphServerThreadStore(client=client)
+        ).wait_until_idle
+        task = asyncio.create_task(consumer.run())
+        try:
+            async with asyncio.timeout(5):
+                await self._send(bus)
+                assert "Approval Required" in (await bus.consume_outbound()).content
+                await self._send(bus, content="1")
+                await bus.consume_outbound()
+                assert (await bus.consume_outbound()).content == RESUME_WAIT_NOTICE
+                assert (await bus.consume_outbound()).content == "resumed"
+        finally:
+            await self._stop(consumer, task)
+
     async def test_an_unrecognized_reply_resumes_the_approved_sibling_first(
         self, tmp_path
     ):
@@ -1090,8 +1133,9 @@ class TestConsumerClosesAtADecline:
         [
             ("error", "Sorry, something went wrong"),
             ("timeout", "Sorry, the response timed out"),
+            ("stop", "Stop requested."),
         ],
-        ids=["error", "timeout"],
+        ids=["error", "timeout", "stop"],
     )
     async def test_a_reply_kept_for_a_new_turn_is_reported_when_the_resume_fails(
         self, tmp_path, failure, notice
@@ -1120,6 +1164,8 @@ class TestConsumerClosesAtADecline:
         consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
         if failure == "timeout":
             consumer._inference_timeout = 0.2
+        if failure == "stop":
+            gateway.idle = False
         await self._send(bus)
         task = asyncio.create_task(consumer.run())
         replies = iter(["1", "do something else instead"])
@@ -1129,6 +1175,8 @@ class TestConsumerClosesAtADecline:
             sent.append(out.content)
             if "Approval Required" in out.content:
                 await self._send(bus, content=next(replies))
+            elif out.content == RESUME_WAIT_NOTICE:
+                await self._send(bus, content="/stop")
         await self._stop(consumer, task)
 
         assert notice in sent[-2]
