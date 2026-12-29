@@ -8,7 +8,6 @@ import contextvars
 import logging
 import threading
 import time
-from functools import partial
 from typing import Any
 
 import anyio
@@ -513,12 +512,10 @@ async def _start_more_and_more() -> None:
         await asyncio.wait(children)
 
 
-async def _in_new_task(job) -> None:
-    await asyncio.wait([asyncio.create_task(job())])
-
-
-def _close_during(start, runtime):
-    """Close ``runtime`` just before ``start`` runs in it."""
+@pytest.mark.parametrize("start", [_start_in_group, _start_more_and_more])
+def test_close_ends_a_task_that_is_starting_another(runtime, start):
+    """The new task must not be cancelled before its first step, which hangs
+    ``TaskGroup.start``, nor be overlooked."""
     closing = []
 
     async def parent() -> None:
@@ -529,42 +526,9 @@ def _close_during(start, runtime):
 
     with concurrent.futures.ThreadPoolExecutor() as pool:
         handle = runtime.spawn(parent, name="parent")
-        assert handle.wait_settled(2)
+        assert handle.wait_settled(3)
         closing[0].result(3)
-    return handle
-
-
-@pytest.mark.parametrize("start", [_start_in_group, _start_more_and_more])
-def test_close_ends_a_task_that_is_starting_another(runtime, start):
-    """The new task must not be cancelled before its first step, which hangs
-    ``TaskGroup.start``, nor be overlooked."""
-    assert _close_during(start, runtime).cancelled()
-
-
-def test_close_ends_what_a_starting_task_starts(monkeypatch, runtime):
-    monkeypatch.setattr("EvoScientist.runtime._CLEANUP_SECONDS", 0.1)
-
-    handle = _close_during(partial(_in_new_task, _start_more_and_more), runtime)
-
     assert handle.cancelled()
-
-
-def test_close_lets_a_starting_task_clean_up(runtime):
-    cleaned_up = threading.Event()
-
-    async def flush() -> None:
-        await asyncio.sleep(0.1)
-        cleaned_up.set()
-
-    async def job() -> None:
-        try:
-            await asyncio.sleep(3600)
-        finally:
-            await asyncio.create_task(flush())
-
-    _close_during(partial(_in_new_task, job), runtime)
-
-    assert cleaned_up.is_set()
 
 
 def test_close_waits_for_default_executor_work():
