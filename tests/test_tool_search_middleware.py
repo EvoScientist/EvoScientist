@@ -249,6 +249,17 @@ async def test_a_call_with_a_slip_runs(main_agent, slip):
     assert _calls(model.given[1]) == [("call_tool", dispatch)]
 
 
+async def test_a_search_without_an_id_does_not_end_the_turn(main_agent):
+    search = _call("tool_search", query="github")
+    search.tool_calls[0]["id"] = None
+    run, _ = main_agent(search, AIMessage("done"), mcp=_tools(13))
+
+    ((name, text),) = _results(await run())
+
+    assert name == "tool_search"
+    assert "github_tool_1" in text
+
+
 async def test_call_tool_does_not_reach_a_tool_that_needs_approval(
     main_agent, tmp_path
 ):

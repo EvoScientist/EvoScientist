@@ -31,6 +31,7 @@ from .utils import _tool_name
 # Up to this many MCP tools are listed like the built-in ones.
 MCP_TOOL_THRESHOLD = 12
 _FOUND_PER_SEARCH = 10
+_SEARCH_TOOLS = {"tool_search", "call_tool"}
 
 # Every built-in tool. The prompt and the skills tell the model to use them, so an
 # MCP tool that takes one of these names stays listed.
@@ -94,7 +95,7 @@ def _searched(mcp_tools: Iterable[BaseTool]) -> dict[str, BaseTool]:
         if tool.name not in BUILT_IN_TOOLS
     }
     # The search cannot share the names of its two tools with an MCP tool.
-    if len(tools) <= MCP_TOOL_THRESHOLD or {"tool_search", "call_tool"} & tools.keys():
+    if len(tools) <= MCP_TOOL_THRESHOLD or _SEARCH_TOOLS & tools.keys():
         return {}
     return tools
 
@@ -156,16 +157,14 @@ class McpToolSearchMiddleware(ToolSearchMiddleware):
             searching = any(tool is self.tools[1] for tool in request.tools)
             for message in response.result:
                 for call in getattr(message, "tool_calls", ()):
-                    if call["name"] != "call_tool":
-                        continue
-                    # Some models leave the id blank, and LangChain then refuses
-                    # the call instead of running the tool.
-                    if _is_blank_tool_call_id(call["id"]):
+                    name, args = call["name"], call["args"]
+                    # Some models leave the id blank. LangChain then refuses a
+                    # ``call_tool``, and a search can end the turn.
+                    if name in _SEARCH_TOOLS and _is_blank_tool_call_id(call["id"]):
                         call["id"] = f"call_{uuid4().hex}"
                     # Others put the tool's arguments beside its name, where
                     # LangChain does not read them.
-                    args = call["args"]
-                    if searching and not args.get("arguments"):
+                    if searching and name == "call_tool" and not args.get("arguments"):
                         args["arguments"] = {
                             key: args.pop(key)
                             for key in [*args]
