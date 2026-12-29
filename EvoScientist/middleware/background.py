@@ -128,7 +128,6 @@ def _make_run_in_background(
     work_dir: str | Path,
     skills_dir: str | Path | None,
     dangerous: bool,
-    guard_dangerous: bool = False,
     media_dir: str | Path | None = None,
 ):
     """Build the ``run_in_background`` tool bound to a work directory and sandbox policy.
@@ -139,11 +138,8 @@ def _make_run_in_background(
 
     ``dangerous`` is captured from ``cfg.dangerous_mode`` at assembly (the agent is
     rebuilt when config changes, so the captured value never goes stale).
-    ``guard_dangerous`` mirrors ``execute``'s backstop and is a construction-time
-    floor; on top of it, a run with HITL suppressed (``auto_mode`` or attended
-    ``auto_approve``) is guarded per call, since the spawn interrupt is disarmed
-    there and the backend is the only gate. A plain attended run relies on the
-    interrupt + client policy instead.
+    The dangerous-command check applies per call on a run with HITL suppressed; a
+    plain attended run relies on the interrupt + client policy instead.
     """
     # The same object the session's execute backend uses.
     session_sandbox = sandbox.for_session(
@@ -174,7 +170,7 @@ def _make_run_in_background(
             cwd,
             virtual_mode=not dangerous,
             dangerous=dangerous,
-            guard_dangerous=guard_dangerous or is_hitl_suppressed(),
+            guard_dangerous=is_hitl_suppressed(),
             skills_dir=skills_dir,
             media_dir=media_dir,
         )
@@ -323,7 +319,6 @@ class BackgroundExecutionMiddleware(AgentMiddleware):
         work_dir: str | Path,
         skills_dir: str | Path | None,
         dangerous: bool = False,
-        guard_dangerous: bool = False,
         media_dir: str | Path | None = None,
     ) -> None:
         super().__init__()
@@ -332,7 +327,6 @@ class BackgroundExecutionMiddleware(AgentMiddleware):
                 work_dir=work_dir,
                 skills_dir=skills_dir,
                 dangerous=dangerous,
-                guard_dangerous=guard_dangerous,
                 media_dir=media_dir,
             ),
             check_process,

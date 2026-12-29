@@ -400,10 +400,18 @@ def test_extra_write_paths_landlock_cannot_grant_are_refused(
         path.mkdir(parents=True, exist_ok=True)
     scope = scope_of(evo, SessionFolders(ws, None, None), extra=[str(path)])
 
+    # Asked before a person approves the paths, then again at the launch.
+    refusal = _launcher().refusal(scope)
     if refused:
+        assert refused in refusal
+        if "overlaps" in refused:
+            assert (
+                "bubblewrap, where it can run, keeps that folder read-only" in refusal
+            )
         with pytest.raises(sandbox.SandboxRefused, match=refused):
             _launcher().wrap(["true"], scope, ws)
     else:
+        assert refusal is None
         assert str(resolved(path)) in _granted(_launcher(), scope, ws)
 
 

@@ -345,6 +345,7 @@ def _inject_subagent_middleware(
         ConfigurableModelMiddleware,
         ContextOverflowMapperMiddleware,
         ErrorNormalizationMiddleware,
+        ExtraWritePathsMiddleware,
         FileDiffMiddleware,
         ModelRefusalDetectionMiddleware,
         SessionMCPMiddleware,
@@ -414,7 +415,11 @@ def _inject_subagent_middleware(
             ToolErrorHandlerMiddleware(),
             TodoListMiddleware(),
             WindowsFilePathMiddleware(),
-            *([FileDiffMiddleware(backend)] if backend is not None else []),
+            *(
+                [FileDiffMiddleware(backend), ExtraWritePathsMiddleware(backend)]
+                if backend is not None
+                else []
+            ),
             SessionMCPMiddleware(),
             ContextOverflowMapperMiddleware(),
             # Inside the retry layer: marks each provider call for the
@@ -863,7 +868,7 @@ def _get_default_backend(
     workspace: Workspace,
     *,
     work_dir: str | Path | None = None,
-    guard_dangerous: bool | None = None,
+    never_pauses: bool = False,
     refuse_delete: bool = False,
 ):
     """Build the default composite backend for ``workspace``.
@@ -874,16 +879,14 @@ def _get_default_backend(
     ``--mode=run`` folder, channel attachments in the workspace's ``media/``
     stay readable by their real path.
 
-    ``guard_dangerous`` — when ``None`` (default) the backend derives the guard
-    per call from the run's HITL-suppression state (``is_hitl_suppressed``): an
-    unattended run is guarded, an armed run relies on the interrupt + client
-    policy. The two research async sub-agent graphs (``writing-agent`` /
-    ``data-analysis-agent``) pass ``True`` because their remote thread has no
-    approval path at all (see ``subagents/_factory._GUARDED_ASYNC_SUBAGENTS``);
-    that becomes an always-on floor.
-    ``refuse_delete`` — the same two async graphs pass ``True`` so the recursive
-    ``delete`` FS tool is refused and relayed to the orchestrator for approval,
-    rather than deleting unattended.
+    ``never_pauses`` — the graphs that never pause for a person (the async
+    sub-agents, the scheduler and the async expert container) pass ``True``;
+    other graphs get the same per call from the run's HITL-suppression state
+    (see ``CustomSandboxBackend.run_never_pauses``).
+    ``refuse_delete`` — the two research async graphs (``writing-agent`` /
+    ``data-analysis-agent``) pass ``True`` so the recursive ``delete`` FS tool
+    is refused and relayed to the orchestrator for approval, rather than
+    deleting unattended.
     """
     from deepagents.backends import CompositeBackend
 
@@ -891,10 +894,6 @@ def _get_default_backend(
     from .setup.agent_env import agent_shell_overrides
 
     cfg = _ensure_config()
-    if guard_dangerous is None:
-        # Not baked from cfg.auto_approve: the backend derives it per call from
-        # the run's HITL-suppression state so a mid-session flip can't go stale.
-        guard_dangerous = False
     root_dir = str(work_dir if work_dir is not None else workspace.root)
 
     # Dangerous mode opens the workspace (`/`) route to the real filesystem;
@@ -905,7 +904,7 @@ def _get_default_backend(
         virtual_mode=True,
         timeout=cfg.sandbox_execute_timeout,
         dangerous=cfg.dangerous_mode,
-        guard_dangerous=guard_dangerous,
+        never_pauses=never_pauses,
         refuse_delete=refuse_delete,
         env=agent_shell_overrides(),
         skills_dir=workspace.skills_dir,
@@ -1002,6 +1001,7 @@ def _get_default_middleware(
         ConfigurableModelMiddleware,
         ContextOverflowMapperMiddleware,
         ErrorNormalizationMiddleware,
+        ExtraWritePathsMiddleware,
         FileDiffMiddleware,
         MessageTimestampMiddleware,
         ModelFallbackMiddleware,
@@ -1122,6 +1122,8 @@ def _get_default_middleware(
         WindowsFilePathMiddleware(),
         # Inside the path rewrite, so it reads the path the tool uses.
         *([FileDiffMiddleware(backend)] if backend is not None else []),
+        # Inside the approval middleware, so it checks a reviewer's edit.
+        *([ExtraWritePathsMiddleware(backend)] if backend is not None else []),
         # Before the tool selector, so an editor's tools count toward its
         # threshold.
         SessionMCPMiddleware(),
@@ -1199,7 +1201,6 @@ def _get_default_middleware(
                 work_dir=work_dir,
                 skills_dir=workspace.skills_dir,
                 dangerous=cfg.dangerous_mode,
-                guard_dangerous=False,
                 media_dir=_run_media_dir(workspace, work_dir),
             )
         )
@@ -1302,21 +1303,34 @@ def _hitl_when(request) -> bool:
     the grant with an approval answer only when the grant itself produced it
     (all approve; never the reply that grants), and otherwise with a
     question's answer or a turn's first call while a grant is in force.
+
+    The grant does not cover a call with ``extra_write_paths``: a message
+    holding one is asked about whole, so the resume answers every call.
     """
     from .backends import is_hitl_approve_all
+    from .middleware.extra_write_paths import approval_override
 
+    if not _hitl_when_served(request):
+        return False
     config = getattr(getattr(request, "runtime", None), "config", None)
-    return _hitl_when_served(request) and not is_hitl_approve_all(config)
+    return not is_hitl_approve_all(config) or approval_override(request) is True
 
 
 def _hitl_when_served(request) -> bool:
-    """``_hitl_when`` for the graph a server serves: only ``hitl_suppressed`` skips.
+    """``_hitl_when`` for the graph a server serves: no session grant.
 
     No server run has a use for the session grant (the server gateway drops
-    it), so a client that sends the key anyway is still asked.
+    it), so a client that sends the key anyway is still asked. A call with
+    ``extra_write_paths`` is always asked about, unless they were refused
+    (then the tool returns the refusal without a card), and so is every other
+    gated call of its reply.
     """
     from .backends import is_hitl_suppressed
+    from .middleware.extra_write_paths import approval_override
 
+    override = approval_override(request)
+    if override is not None:
+        return override
     config = getattr(getattr(request, "runtime", None), "config", None)
     return not is_hitl_suppressed(config)
 
@@ -1512,9 +1526,6 @@ def create_cli_agent(
         virtual_mode=True,
         timeout=cfg.sandbox_execute_timeout,
         dangerous=cfg.dangerous_mode,
-        # Guard derived per call from the run's HITL-suppression state (see
-        # CustomSandboxBackend._effective_guard_dangerous), not baked here.
-        guard_dangerous=False,
         env=agent_shell_overrides(),
         skills_dir=workspace.skills_dir,
         media_dir=media_dir,

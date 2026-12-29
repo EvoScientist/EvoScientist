@@ -23,6 +23,7 @@ from .error_normalization import (
     ErrorNormalizationMiddleware,
     ModelRefusalDetectionMiddleware,
 )
+from .extra_write_paths import ExtraWritePathsMiddleware
 from .file_diffs import FileDiffMiddleware
 from .memory import (
     EvoMemoryMiddleware,
@@ -66,6 +67,7 @@ __all__ = [
     "ErrorNormalizationMiddleware",
     "EvoMemoryLifecycleMiddleware",
     "EvoMemoryMiddleware",
+    "ExtraWritePathsMiddleware",
     "FileDiffMiddleware",
     "MessageTimestampMiddleware",
     "ModelFallbackMiddleware",
