@@ -55,7 +55,7 @@ class ImsgRpcClient:
 
         self._process: asyncio.subprocess.Process | None = None
         self._next_id = 1
-        self._pending: dict[int, asyncio.Future] = {}
+        self._pending: dict[int, tuple[asyncio.Future, str | None]] = {}
         self._reader_task: asyncio.Task | None = None
         self._stderr_task: asyncio.Task | None = None
         self._closed = asyncio.Event()
@@ -150,18 +150,23 @@ class ImsgRpcClient:
             "params": params or {},
         }
 
-        future: asyncio.Future = asyncio.get_running_loop().create_future()
-        self._pending[request_id] = future
-
         line = json.dumps(payload) + "\n"
         self._process.stdin.write(line.encode())
-        await self._process.stdin.drain()
 
+        # imsg opens files in queue order, possibly after our caller times out.
+        # Hold only the file path until the reply arrives or the connection closes.
+        file_path = params.get("file") if params else None
+        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._pending[request_id] = (future, file_path)
         try:
+            await self._process.stdin.drain()
             return await asyncio.wait_for(future, timeout=timeout)
         except TimeoutError:
-            self._pending.pop(request_id, None)
             raise Exception(f"RPC request timeout: {method}") from None
+        finally:
+            future.cancel()
+            if file_path is None:
+                self._pending.pop(request_id, None)
 
     async def _read_loop(self) -> None:
         """Read and process responses from stdout."""
@@ -214,8 +219,8 @@ class ImsgRpcClient:
         # Check if it's a response (has id)
         if "id" in data and data["id"] is not None:
             request_id = data["id"]
-            future = self._pending.pop(request_id, None)
-            if future is None:
+            future, _ = self._pending.pop(request_id, (None, None))
+            if future is None or future.done():
                 return
 
             if data.get("error"):
@@ -240,7 +245,7 @@ class ImsgRpcClient:
 
     def _fail_all_pending(self, error: Exception) -> None:
         """Fail all pending requests with an error."""
-        for future in self._pending.values():
+        for future, _ in self._pending.values():
             if not future.done():
                 future.set_exception(error)
         self._pending.clear()

@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import click
+import typer
 
 from . import uv_tool
 from .setup.download import _NETWORK_ERRORS
@@ -673,7 +673,7 @@ def run_update(
             )
         )
         return 130
-    except click.exceptions.Abort:  # Ctrl+C at the terminal question
+    except typer.Abort:  # Ctrl+C at the terminal question
         emit(
             make_event(
                 STAGE, "error", message="Update cancelled.", code="server_running"

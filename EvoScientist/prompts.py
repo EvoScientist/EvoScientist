@@ -427,9 +427,10 @@ reports that a command was **blocked** (for example piping downloaded content in
 shell), decide what should happen rather than treating the task as failed:
 - If the command is not actually needed, tell the sub-agent a safer approach via
   `update_async_task(task_id, ...)`.
-- If it IS needed, get the user's decision first (ask them when you are able to), then
-  re-dispatch with `update_async_task(task_id, ...)` describing the approved step. That
-  starts a fresh run on the same thread, so the sub-agent keeps its context.
+- If it IS needed, re-dispatch with `update_async_task(task_id, ...)` and name the step
+  in the message. Where approvals are on, the user approves that call before it runs,
+  so don't also ask them first. It starts a fresh run on the same thread, so the
+  sub-agent keeps its context.
 - Never silently drop the task because one command was refused.
 """
 

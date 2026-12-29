@@ -2,8 +2,7 @@ from __future__ import annotations
 
 from typing import ClassVar
 
-from rich.table import Table
-
+from ...stream.console import PlainTable
 from ..base import Argument, Command, CommandContext
 from ..manager import manager
 
@@ -57,7 +56,7 @@ class SkillsCommand(Command):
         for title, group, color in sections:
             if not group:
                 continue
-            table = Table(title=f"{title} ({len(group)})", show_header=True)
+            table = PlainTable(title=f"{title} ({len(group)})", show_header=True)
             table.add_column("Name", style=color)
             table.add_column("Description", style="dim")
             table.add_column("Tags", style="dim")

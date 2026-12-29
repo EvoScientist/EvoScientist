@@ -1,10 +1,21 @@
 """Tests for the Rich CLI CommandUI adapter."""
 
-from unittest.mock import MagicMock
+import asyncio
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from langchain_core.messages import AIMessage
 from rich.console import Console
 from rich.table import Table
+
+from tests.fakes.common import (
+    FakeGraphGateway,
+    FakeThreadStore,
+    plain,
+    status_snapshot,
+)
 
 
 def _make_ui(**kwargs):
@@ -31,10 +42,21 @@ class TestBasicIO:
     def test_append_system_forwards_style(self):
         ui, console = _make_ui()
         ui.append_system("hello", style="green")
-        console.print.assert_called_once_with("hello", style="green")
-        console.print.reset_mock()
+        assert console.print.call_args.kwargs["style"] == "green"
         ui.append_system("info")
-        console.print.assert_called_once_with("info", style="dim")
+        assert console.print.call_args.kwargs["style"] == "dim"
+
+    async def test_text_is_shown_as_it_is(self, capsys):
+        from EvoScientist.cli.rich_command_ui import RichCLICommandUI
+        from EvoScientist.stream.console import console
+
+        ui = RichCLICommandUI(console)
+        ui.append_system("filter a:x:b :key: [a-z]")
+        await ui.wait_for_model_pick([("qwen[fast]", "qwen", "custom")], None, None)
+        shown = plain(capsys.readouterr().out)
+        assert "filter a:x:b :key: [a-z]" in shown
+        assert "qwen[fast]" in shown
+        assert "/model <name> [provider] [--save]" in shown
 
     def test_mount_renderable_preserves_type(self):
         ui, console = _make_ui()
@@ -304,3 +326,61 @@ class TestPhaseCMigrated:
         result = await ui.wait_for_mcp_browse([MagicMock()], {"configured"}, "")
         assert result is sentinel_entries
         picker.assert_called_once()
+
+
+def test_a_session_shows_square_brackets(monkeypatch, tmp_path, capsys):
+    from EvoScientist.cli import channel, interactive
+    from EvoScientist.config import EvoScientistConfig
+    from EvoScientist.gateway import RuntimeGateways
+    from EvoScientist.paths import SessionDirs, Workspace
+
+    root = tmp_path / "proj [old]"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    thinking = {"type": "thinking", "thinking": "dir [/s] in [a-z]*"}
+    store = FakeThreadStore(
+        resolved_thread_id="tid", messages=[AIMessage(content=[thinking])]
+    )
+    lines = ["/new", "/resume tid"]
+
+    async def typed(*_a, **_kw):
+        if lines:
+            return lines.pop(0)
+        chat = channel.ChannelMessage("m", "/mcp add", "u1", "telegram", chat_id="c1")
+        await asyncio.wait([channel._enqueue_channel_message(chat)], timeout=10)
+        channel._pop_channel_response("m")
+        channel.forget_channel_origin("tid")
+        raise EOFError
+
+    def load_agent(*, on_mcp_progress, **_kw):
+        # YAML reads an unquoted 12306 as a number.
+        for name in ("srv[a]", 12306):
+            on_mcp_progress("success", name, "2")
+            on_mcp_progress("error", name, "no answer")
+        return object()
+
+    def gateways(*_a, events, **_kw):
+        events.emit_fallback_notice("Primary model failed: [type=missing]")
+        gateway = FakeGraphGateway(thread_store=store)
+        return RuntimeGateways(graph_gateway=gateway, thread_store=store)
+
+    for name, fake in {
+        "PromptSession": lambda **_kw: SimpleNamespace(prompt_async=typed),
+        "patch_stdout": lambda **_kw: nullcontext(),
+        "get_checkpointer": nullcontext,
+        "_load_agent": load_agent,
+        "create_runtime_gateways_for_config": gateways,
+        "build_session_status_snapshot": AsyncMock(return_value=status_snapshot()),
+    }.items():
+        monkeypatch.setattr(interactive, name, fake)
+    interactive.cmd_interactive(
+        dirs=SessionDirs(Workspace(root)), config=EvoScientistConfig()
+    )
+    shown = plain(capsys.readouterr().out)
+    assert shown.count("Workspace: proj [old]") == 2
+    assert "dir [/s] in [a-z]*" in shown
+    for name in ("srv[a]", "12306"):
+        assert f"MCP {name} (2 tools)" in shown
+        assert f"MCP {name} failed: no answer" in shown
+    assert "Primary model failed: [type=missing]" in shown
+    assert "Usage: /mcp add <name> <command-or-url> [args...]" in shown

@@ -208,16 +208,18 @@ class TestResolveConfigDecisions:
         # HumanInTheLoopMiddleware (it requires the counts to match).
         assert interaction.resolve_config_decisions([]) == []
 
-    def test_always_prompt_tool_needs_prompt(self, monkeypatch):
-        from EvoScientist.config.settings import HITL_ALWAYS_PROMPT_TOOLS
+    def test_every_armed_tool_needs_prompt(self, monkeypatch):
+        # A tool armed on the graph but unknown here would be approved unseen.
+        from EvoScientist.EvoScientist import HITL_INTERRUPT_ON
 
         monkeypatch.setattr(
             "EvoScientist.EvoScientist._ensure_config", lambda: self._cfg()
         )
-        name = next(iter(HITL_ALWAYS_PROMPT_TOOLS))
-        assert (
-            interaction.resolve_config_decisions([{"name": name, "args": {}}]) is None
-        )
+        for name in HITL_INTERRUPT_ON:
+            assert (
+                interaction.resolve_config_decisions([{"name": name, "args": {}}])
+                is None
+            ), name
 
     def test_malformed_shell_request_needs_prompt_under_auto_approve(self, monkeypatch):
         # A shell request whose args lack a usable command (non-dict args,
