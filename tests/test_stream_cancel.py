@@ -201,8 +201,12 @@ def test_cancel_terminates_active_shell_process_tree(tmp_path):
     else:
         command = "printf started > started.txt; sleep 10; printf late > forbidden.txt"
 
+    def _execute() -> None:
+        # The stop also ends the wait for this thread.
+        result["response"] = backend.execute(command)
+
     async def _events():
-        result["response"] = await asyncio.to_thread(backend.execute, command)
+        await asyncio.to_thread(_execute)
         if False:
             yield {}
 
@@ -255,6 +259,75 @@ async def test_stream_cancel_binding_can_close_in_different_task_context():
 
     assert closed is True
     assert current_cancel_event() is None
+
+
+async def test_a_stop_from_another_thread_ends_the_wait_for_the_next_event():
+    """The wait ends in the turn's own task, which itself is not cancelled."""
+    scope = "scope:waiting"
+    closed_in: list[asyncio.Task | None] = []
+    seen: list[int] = []
+
+    async def _events():
+        try:
+            yield 1
+            threading.Timer(0.05, display_mod.request_stream_cancel, [scope]).start()
+            await asyncio.Event().wait()
+        finally:
+            closed_in.append(asyncio.current_task())
+
+    task = asyncio.current_task()
+    assert task is not None
+    try:
+        async with asyncio.timeout(5):
+            async for event in display_mod.iter_with_stream_cancel(_events(), scope):
+                seen.append(event)
+        assert seen == [1]
+        assert closed_in == [task]
+        assert task.cancelling() == 0
+        assert scope not in display_mod._stream_cancel_handles
+    finally:
+        display_mod.discard_stream_cancel(scope)
+
+
+@pytest.mark.parametrize("order", ["together", "ctrl_c_first", "stop_first"])
+async def test_ctrl_c_with_a_stop_still_cancels_the_turn(order):
+    """Ctrl+C requests a stop and cancels the task: the cancel is not swallowed."""
+    scope = "scope:ctrl-c"
+    waiting = asyncio.Event()
+    cleaned_up = False
+
+    async def _events():
+        nonlocal cleaned_up
+        try:
+            waiting.set()
+            await asyncio.Event().wait()
+            yield 1
+        finally:
+            await asyncio.sleep(0.05)
+            cleaned_up = True
+
+    async def _turn() -> None:
+        async for _ in display_mod.iter_with_stream_cancel(_events(), scope):
+            pass
+
+    turn = asyncio.create_task(_turn())
+    try:
+        await waiting.wait()
+        if order == "ctrl_c_first":
+            turn.cancel()
+            await asyncio.sleep(0.01)  # The cleanup is already running.
+            display_mod.request_stream_cancel(scope)
+        else:
+            display_mod.request_stream_cancel(scope)
+            if order == "stop_first":
+                await asyncio.sleep(0.01)
+            turn.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await turn
+        # Only a Ctrl+C can cut the cleanup, never the stop.
+        assert cleaned_up is (order != "stop_first")
+    finally:
+        display_mod.discard_stream_cancel(scope)
 
 
 # ---------------------------------------------------------------------------

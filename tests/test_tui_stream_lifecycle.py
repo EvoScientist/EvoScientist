@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -178,6 +179,42 @@ async def test_a_stop_at_a_pause_closes_the_open_stream_in_tui_turn_context(
     assert len(started_in) == 1
     assert closed_in == started_in
     assert loop_errors == []
+
+
+async def test_a_stop_ends_a_turn_that_waits_for_its_next_event(monkeypatch, workspace):
+    """A channel /stop during a silent tool call closes the turn as a stop."""
+    app = await capture_app(monkeypatch, workspace)
+    scope = "test-channel:chat-1"
+    closed_in: list[asyncio.Task | None] = []
+
+    async def _fake_stream(_request):
+        try:
+            yield {"type": "text", "content": "Looking it up"}
+            threading.Timer(0.1, display_mod.request_stream_cancel, [scope]).start()
+            await asyncio.Event().wait()
+        finally:
+            closed_in.append(asyncio.current_task())
+
+    gateway = FakeGraphGateway(stream=_fake_stream)
+    try:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            app._runtime_gateways = RuntimeGateways(
+                thread_store=gateway.thread_store, graph_gateway=gateway
+            )
+            monkeypatch.setattr(
+                app, "_await_agent_ready", AsyncMock(return_value=MagicMock())
+            )
+            turn = asyncio.create_task(
+                app._stream_with_widgets("hello", cancel_scope=scope)
+            )
+            response = await asyncio.wait_for(turn, timeout=10)
+    finally:
+        display_mod.discard_stream_cancel(scope)
+
+    assert "Looking it up" in response
+    assert "[Stopped.]" in response
+    assert closed_in == [turn]
 
 
 async def test_a_stop_before_the_run_removes_the_spinner(monkeypatch, workspace):

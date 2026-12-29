@@ -385,8 +385,9 @@ _stream_cancel_events: dict[str, _StreamCancelEvent] = {
 }
 # The flag remains useful for cancellation requested before a stream starts and
 # at synchronous HITL boundaries.  Active Rich streams additionally register
-# their owned-runtime handle so a request can interrupt a blocked ``__anext__``
-# immediately instead of waiting for the model to emit another event.
+# their owned-runtime handle, and the TUI's a handle that wakes its turn, so a
+# request can interrupt a blocked ``__anext__`` immediately instead of waiting
+# for the model to emit another event.
 _stream_cancel_handles: dict[str, set[RuntimeHandle[Any]]] = {}
 
 
@@ -757,10 +758,32 @@ async def iter_with_stream_cancel(
     events: AsyncIterator[_T],
     cancel_scope: str | None = None,
 ) -> AsyncIterator[_T]:
-    """Iterate graph events with the matching blocking-tool cancel context."""
+    """Iterate graph events with the matching blocking-tool cancel context.
+
+    A stop also ends a wait for the next event, without cancelling the caller.
+    """
     iterator = aiter(events)
+    loop = asyncio.get_running_loop()
+    waiting: asyncio.Task[Any] | None = None
+    already_cancelling = 0
+    woken = False
+
+    def _wake() -> None:
+        # Ctrl+C cancels the task itself: leave that cancel and its cleanup alone.
+        nonlocal woken
+        if waiting is not None and waiting.cancelling() == already_cancelling:
+            woken = True
+            waiting.cancel()
+
+    stop: RuntimeHandle[None] = RuntimeHandle(name="stream-stop")
+    stop.add_done_callback(lambda _: loop.call_soon_threadsafe(_wake))
+    _register_stream_cancel_handle(cancel_scope, stop)
     try:
-        while True:
+        while not stop.cancelled():
+            task = asyncio.current_task()
+            assert task is not None
+            already_cancelling = task.cancelling()
+            waiting = task
             try:
                 # ContextVar tokens cannot safely straddle ``yield``: async
                 # generator finalization may run in a different task/context.
@@ -770,8 +793,17 @@ async def iter_with_stream_cancel(
                     event = await anext(iterator)
             except StopAsyncIteration:
                 return
+            except asyncio.CancelledError:
+                if not woken or task.cancelling() > already_cancelling + 1:
+                    raise
+                return
+            finally:
+                waiting = None
+                if woken:
+                    task.uncancel()
             yield event
     finally:
+        _unregister_stream_cancel_handle(cancel_scope, stop)
         aclose = getattr(iterator, "aclose", None)
         if aclose is not None:
             with bind_stream_cancel(cancel_scope):
