@@ -72,10 +72,16 @@ def _covers(verified: str, domain: str) -> bool:
     return "." in verified and f".{domain}".endswith(f".{verified}")
 
 
+def _one_line(header) -> str:
+    """*header* without its line breaks: Python takes one in a quoted name for the
+    closing quote, and can then read an address in that name as the sender's."""
+    return re.sub(r"[\r\n]", "", str(header))
+
+
 def _sender_verified(msg, auth_server: str) -> bool:
     """Whether the receiving mail server *auth_server* vouches that *msg* comes
     from the domain in its ``From`` header, which anyone can write."""
-    senders = getaddresses([str(v) for v in msg.get_all("From", [])])
+    senders = getaddresses([_one_line(v) for v in msg.get_all("From", [])])
     results = msg.get_all("Authentication-Results", [])
     if len(senders) != 1 or len(msg.get_all("Subject", [])) > 1 or not results:
         return False
@@ -243,13 +249,20 @@ class EmailChannel(Channel, PollingMixin):
                 st, msg_data = self._imap.fetch(mid, "(RFC822)")
                 if st != "OK":
                     continue
-                msg = email_lib.message_from_bytes(msg_data[0][1])
-                from_name, from_addr = parseaddr(str(msg.get("From", "")))
+                raw = msg_data[0][1]
+                msg = email_lib.message_from_bytes(raw)
+                from_name, from_addr = parseaddr(_one_line(msg.get("From", "")))
                 if self._restricts_senders():
                     auth_server = self._auth_server()
                     listed = from_addr in self.config.allowed_senders
+                    # A server can read ``X-Note : hi``, or a stray CR or LF, as part
+                    # of a header that nobody signed. For Python, the text starts there.
+                    plain = re.match(
+                        rb"(([!-9;-~]+:|[ \t])[^\r\n]*\r\n)++(\r\n|\Z)", raw
+                    )
                     accepted = listed and (
-                        not auth_server or _sender_verified(msg, auth_server)
+                        not auth_server
+                        or (plain and _sender_verified(msg, auth_server))
                     )
                     # Refused mail that stays unread comes back at every poll.
                     key = str(msg.get("Message-ID") or mid)

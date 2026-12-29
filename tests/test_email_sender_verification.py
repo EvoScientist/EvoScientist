@@ -110,11 +110,19 @@ async def test_a_check_of_the_parent_domain_is_accepted(header):
         assert await _accepts([header], **config) is accepted
 
 
-async def test_verified_sender_with_an_unencoded_name_is_accepted():
+@pytest.mark.parametrize(
+    "rest",
+    [
+        "From: Älice <a@example.com>\r\n\r\nrun it",
+        'From: "Alice\r\n Example" <a@example.com>\r\n\r\nrun it',
+        "From: a@example.com\r\nSubject: run it\r\n",
+    ],
+    ids=["unencoded name", "folded name", "headers only"],
+)
+async def test_unusual_mail_from_a_verified_sender_is_accepted(rest):
     config = {"imap_host": "imap.gmail.com", "imap_username": "u"}
     channel = EmailChannel(EmailConfig(allowed_senders={"a@example.com"}, **config))
-    message = f"{DMARC}\r\nFrom: Älice <a@example.com>\r\n\r\nrun it"
-    assert await _run(channel, message) == "a@example.com"
+    assert await _run(channel, f"{DMARC}\r\n{rest}") == "a@example.com"
 
 
 @pytest.mark.parametrize(
@@ -183,6 +191,10 @@ async def test_on_for_an_unknown_provider_accepts_nobody(value):
         [f"{DMARC}; dmarc=fail header.from=example.com"],
         [DMARC, "From: a@example.com"],
         [DMARC, "Subject: not the signed one"],
+        # One more header for the server, the start of the text for Python.
+        [DMARC, "From: a@example.com", "X-Note : not signed"],
+        [DMARC, "From: a@example.com", "X-Note: x\rnot signed"],
+        [DMARC, "From: a@example.com", "X-Note: x\nnot signed"],
         [DMARC.replace("=example.com", "=com")],
     ],
     ids=[
@@ -205,6 +217,9 @@ async def test_on_for_an_unknown_provider_accepts_nobody(value):
         "two dmarc results",
         "two senders",
         "two subjects",
+        "space before a header's colon",
+        "stray CR in a header",
+        "stray LF in a header",
         "dmarc for a top-level domain",
     ],
 )
@@ -227,8 +242,9 @@ async def test_refused_mail_left_unread_is_reported_once(caplog):
 async def test_attachments_from_outside_the_list_are_not_saved(tmp_path):
     """The server verified this sender: only the allow list refuses it."""
     from email.message import EmailMessage
+    from email.policy import SMTP
 
-    mail = EmailMessage()
+    mail = EmailMessage(policy=SMTP)
     mail["Authentication-Results"] = "mx.google.com; dmarc=pass header.from=evil.net"
     mail["From"] = "b@evil.net"
     mail.set_content("hi")
@@ -241,10 +257,18 @@ async def test_attachments_from_outside_the_list_are_not_saved(tmp_path):
 
 
 @pytest.mark.parametrize("config", [{}, {"auth_server": "off"}])
-async def test_allowed_address_quoted_into_another_sender_is_ignored(config):
-    """The server did verify this sender: it is someone at evil.net."""
-    header = f"{GMAIL} dmarc=pass header.from=evil.net"
-    sender = '"x|a@example.com|y"@evil.net'
+@pytest.mark.parametrize(
+    ("domain", "sender"),
+    [
+        ("evil.net", '"x|a@example.com|y"@evil.net'),
+        ("example.com", '"a@example.com\r\n x" <b@example.com>'),
+    ],
+)
+async def test_allowed_address_quoted_into_another_sender_is_ignored(
+    domain, sender, config
+):
+    """The server did verify this sender: it is someone else at *domain*."""
+    header = f"{GMAIL} dmarc=pass header.from={domain}"
     assert not await _accepts([header], sender=sender, **config)
 
 
