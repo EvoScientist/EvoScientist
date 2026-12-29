@@ -231,12 +231,17 @@ def approval_target(name: str, args: dict | None) -> str:
     # By tool name: an extra argument must not hide what the call does.
     if name == "start_async_task":
         agent = _text_arg(args, "subagent_type")
-        return f"{agent}: {_text_arg(args, 'description')}"
+        brief = _text_arg(args, "description")
+        return f"{agent}: {brief}" if agent and brief else agent or brief
     if name == "update_async_task":
-        return f"{_text_arg(args, 'message')} (task {_text_arg(args, 'task_id')})"
+        message, task = _text_arg(args, "message"), _text_arg(args, "task_id")
+        return f"{message} (task {task})" if task else message
     if name == "schedule_task":
+        title, prompt = _text_arg(args, "name"), _text_arg(args, "prompt")
+        if not (title or prompt):
+            return ""
         when = f"{_text_arg(args, 'cron')} {_text_arg(args, 'timezone')}".strip()
-        target = f"{_text_arg(args, 'name')} [{when}]: {_text_arg(args, 'prompt')}"
+        target = f"{title} [{when}]: {prompt}"
         rubric = _text_arg(args, "rubric").strip()
         return f"{target}\nChecked against:\n{rubric}" if rubric else target
     return _text_arg(args, "file_path" if name == "delete" else "command")

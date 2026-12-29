@@ -237,10 +237,19 @@ class TestApprovalPromptFormat:
         for option in ("1=Approve", "2=Reject", "3=Approve all"):
             assert option in got
 
-    @pytest.mark.parametrize("args", [{}, None])
-    def test_no_command_falls_back_to_name(self, args):
-        got = I.format_approval_prompt([{"name": "ask_user", "args": args}])
-        assert "ask_user" in got
+    @pytest.mark.parametrize(
+        ("name", "args"),
+        [
+            ("ask_user", {}),
+            ("ask_user", None),
+            ("start_async_task", {}),
+            ("update_async_task", {}),
+            ("schedule_task", {}),
+        ],
+    )
+    def test_no_command_falls_back_to_name(self, name, args):
+        got = I.format_approval_prompt([{"name": name, "args": args}])
+        assert f"1. {name}\n" in got
 
     @pytest.mark.parametrize(
         ("name", "args", "shown"),
