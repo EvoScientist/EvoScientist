@@ -21,6 +21,7 @@ from tests.fakes.common import FakeGraphGateway, interrupt_event, no_config_rule
 
 ENTER = "\r"
 ESCAPE = "\x1b"
+CTRL_B = "\x02"  # Left, in a line.
 CTRL_C = "\x03"
 CTRL_D = "\x04"
 CTRL_P = "\x10"  # Up, for a list.
@@ -179,6 +180,7 @@ def test_typed_text_answers_nothing_and_goes_to_the_next_prompt(
         ("plot it", ENTER, [3, 7], ["plot it"]),
         (PASTE_START + "plot\nit" + PASTE_END, ENTER, [3, 7], ["plot\nit"]),
         ("plot itt", UP + BACKSPACE + ENTER, [3, 7], ["plot it"]),
+        ("plot t", CTRL_B + "i" + ENTER, [3, 7], ["plot it"]),
         ("plot that", ESCAPE + BACKSPACE + "it" + ENTER, [3, 7], ["plot it"]),
         ("plot now", ESCAPE + "b" + "it " + ENTER, [3, 7], ["plot it now"]),
         ("plot it" + NEW_LINE, ENTER, [3, 7], ["plot it\n"]),
@@ -196,6 +198,7 @@ def test_typed_text_answers_nothing_and_goes_to_the_next_prompt(
         "a finished draft",
         "a pasted draft",
         "an edit of a draft after an arrow key",
+        "a letter put into a draft",
         "a word taken from a draft",
         "a word put into a draft",
         "a draft that ends in a new line",

@@ -9,12 +9,14 @@ import questionary
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application.current import get_app_session
 from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.input.typeahead import get_typeahead
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.patch_stdout import patch_stdout
 
 from EvoScientist.runtime import AsyncRuntime
 from EvoScientist.stream import display as display_mod
 
+BACKSPACE = "\x7f"
 CTRL_C = "\x03"
 DOWN = "\x1b[B"
 ENTER = "\r"
@@ -216,14 +218,12 @@ async def test_text_typed_right_after_the_answer_goes_on_with_the_line(
     terminal.send_text("dra")
     await _until(lambda: session.default_buffer.text == "dra")
 
-    typed = []
-    question, answer = _ask(runtime, typed)
+    question, answer = _ask(runtime)
     await _until(lambda: question.is_running)
-    # In one read. The second Enter is not kept: the next picker would take it.
-    terminal.send_text(DOWN + ENTER * 2 + "ft")
+    # In one read. The second Enter is not kept: it would send the line.
+    terminal.send_text(DOWN + ENTER * 2 + "fx" + BACKSPACE + "t")
     async with asyncio.timeout(10):
         assert await answer == "Reject"
-        assert not typed
         terminal.send_text(ENTER)
         assert await line == "draft"
 
@@ -248,8 +248,18 @@ async def test_ctrl_c_at_a_question_that_came_back_sends_nothing(runtime, termin
         assert await line == "plot now"
 
 
-async def test_a_picker_does_not_take_what_is_typed_at_the_question(runtime, terminal):
-    picker = questionary.select("Delete which?", choices=["one", "two"])
+@pytest.mark.parametrize(
+    ("prompt", "default"),
+    [
+        (lambda: questionary.select("Delete which?", choices=["one", "two"]), "one"),
+        (lambda: questionary.confirm("Delete it?"), True),
+    ],
+    ids=["a list", "a yes/no question"],
+)
+async def test_a_picker_does_not_take_what_is_typed_at_the_question(
+    runtime, terminal, prompt, default
+):
+    picker = prompt()
     picker.application.ttimeoutlen = 0  # As for the input prompt.
     picked = asyncio.create_task(picker.ask_async())
     await _until(lambda: picker.application.is_running)
@@ -257,14 +267,14 @@ async def test_a_picker_does_not_take_what_is_typed_at_the_question(runtime, ter
     typed = []
     question, answer = _ask(runtime, typed)
     await _until(lambda: question.is_running)
-    terminal.send_text("j" + ENTER)
+    # "j" would move in the list, and "n" answer the yes/no question.
+    terminal.send_text("just now" + ENTER)
     await _until(lambda: not question.is_running)
     await _until(lambda: question.is_running)
-    terminal.send_text(DOWN + ENTER + "k")  # The last one is typed too early.
+    terminal.send_text(DOWN + ENTER * 2 + "just now")  # The end is typed too early.
     async with asyncio.timeout(10):
         assert await answer == "Reject"
-        assert [press.data for press in typed] == ["j", ENTER, "k"]
-        await asyncio.sleep(0.2)
-        assert not picked.done()
+        # Nor does the next prompt, which can be a picker too.
+        assert not typed + get_typeahead(terminal)
         terminal.send_text(ENTER)
-        assert await picked == "one"
+        assert await picked == default

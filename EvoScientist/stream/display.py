@@ -431,7 +431,7 @@ def _unregister_stream_cancel_handle(
 _TYPING = object()  # Ends a question without an answer.
 
 _EDITING_KEYS = (  # c-h is Backspace.
-    "c-h delete left right home end c-left c-right c-a c-e c-k c-u c-w".split()
+    "c-h delete left right home end c-left c-right c-a c-b c-e c-f c-k c-u c-w".split()
 )
 
 
@@ -441,12 +441,9 @@ def _is_text(press: Any) -> bool:
     return press.key == Keys.BracketedPaste or not isinstance(press.key, Keys)
 
 
-def _choices_in(app: Any) -> Any:
-    """The list of choices that *app* shows, or None if it takes text."""
-    from questionary.prompts.common import InquirerControl
-
-    controls = app.layout.find_all_controls()
-    return next((c for c in controls if isinstance(c, InquirerControl)), None)
+def _edits(press: Any) -> bool:
+    """Whether *press* goes on with a line of text, and does not send it."""
+    return _is_text(press) or press.key in _EDITING_KEYS
 
 
 def _give_way_to_typing(question: Any, typed: list[Any]) -> Any:
@@ -458,9 +455,11 @@ def _give_way_to_typing(question: Any, typed: list[Any]) -> Any:
     from prompt_toolkit.filters import Condition
     from prompt_toolkit.key_binding import KeyBindings, merge_key_bindings
     from prompt_toolkit.keys import Keys
+    from questionary.prompts.common import InquirerControl
 
     app = question.application
-    choices = _choices_in(app)
+    controls = app.layout.find_all_controls()
+    choices = next((c for c in controls if isinstance(c, InquirerControl)), None)
     if choices is None:
         return None
     bindings = KeyBindings()
@@ -496,10 +495,9 @@ def _give_way_to_typing(question: Any, typed: list[Any]) -> Any:
     @bindings.add("escape", Keys.Any, eager=True)
     def _after_escape(event: Any) -> None:
         press = event.key_sequence[1]
-        edits = _is_text(press) or press.key in _EDITING_KEYS
         # Alt+Enter is a new line, and Alt with one of these can edit a draft. But
         # a lone Escape must not take the next key with it.
-        if press.key == Keys.ControlM or (draft() and edits):
+        if press.key == Keys.ControlM or (draft() and _edits(press)):
             _typed(event)
         else:
             event.key_processor.feed(press, first=True)
@@ -613,6 +611,7 @@ def _run_owned_questionary_prompt(
     )
     from prompt_toolkit.input.typeahead import get_typeahead
     from prompt_toolkit.key_binding.key_processor import KeyPress
+    from prompt_toolkit.keys import Keys
 
     prompt_handle: RuntimeHandle[Any] | None = None
 
@@ -637,17 +636,17 @@ def _run_owned_questionary_prompt(
             input_prompt.key_processor.before_key_press -= _saw_key
 
     async def _ask_over_input_prompt(input_prompt: Any) -> Any:
-        # What is typed goes on with the line in the input prompt. A picker would
-        # take it for an answer.
-        takes_text = _choices_in(input_prompt) is None
+        # What is typed goes on with the line in the input prompt.
         line = input_prompt.current_buffer.text
-        ahead = [KeyPress(char) for char in line[-1:]] if takes_text else typed
+        ahead = [KeyPress(char) for char in line[-1:]]
         start = len(ahead)
         async with in_terminal():
             answer = await _ask_when_typing_stops(question, ahead)
-        # Of what was read together with the answer, only the text: a second Enter
-        # would send the line or answer the next picker.
-        ahead.extend(filter(_is_text, get_typeahead(input_prompt.input)))
+        # Read together with the answer. A second Enter would send the line.
+        ahead.extend(filter(_edits, get_typeahead(input_prompt.input)))
+        # A picker and a yes/no question bind every key. They would take what was
+        # typed for an answer, so it is dropped.
+        takes_text = not input_prompt.key_bindings.get_bindings_for_keys((Keys.Any,))
         if takes_text and answer is not None:
             # The input prompt runs already, so it does not look at the typeahead.
             input_prompt.key_processor.feed_multiple(ahead[start:])
