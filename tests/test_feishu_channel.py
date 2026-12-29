@@ -747,6 +747,7 @@ class TestFeishuWebSocketMode:
                 feishu_domain="https://open.larksuite.com",
             )
         )
+        channel._bot_open_id = "ou_bot"
         asked: list[str] = []
 
         def refuse(url, **_kwargs):
