@@ -1643,9 +1643,9 @@ async def restore_workspace_threads(workspace_key: str) -> bool:
 async def _with_run_fields(conn: aiosqlite.Connection, row: Any) -> Any:
     """*row* of the restore query with the assistant and model of the thread's
     last run, when a state update (``graph_id`` but no ``assistant_id``) is
-    newer. A CLI row is returned as it is, with no assistant even if the server
-    ran the thread before: looking back would read every checkpoint of a thread
-    only the CLI wrote."""
+    newer. A run in the CLI names no assistant, and the thread is restored
+    without one even if the server ran it before: looking further back would
+    read every checkpoint of a thread only the CLI ran."""
     thread_id, updated_at, assistant_id, graph_id, model, agent_name = row
     if graph_id is None or assistant_id is not None:
         return row
@@ -1655,7 +1655,11 @@ async def _with_run_fields(conn: aiosqlite.Connection, row: Any) -> Any:
                json_extract(metadata, '$.model')
         FROM checkpoints
         WHERE thread_id = ? AND checkpoint_ns = ''
-          AND json_extract(metadata, '$.assistant_id') IS NOT NULL
+          AND (
+              json_extract(metadata, '$.assistant_id') IS NOT NULL
+              OR (json_extract(metadata, '$.graph_id') IS NULL
+                  AND json_extract(metadata, '$.agent_name') IS NOT NULL)
+          )
         ORDER BY checkpoint_id DESC
         LIMIT 1
         """,

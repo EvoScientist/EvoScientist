@@ -2560,6 +2560,41 @@ class TestRestoreWebuiThreadsToGlobalStore(unittest.IsolatedAsyncioTestCase):
         assert added[0]["metadata"].get("workspace_dir") == Workspace(self._WS).key
         assert added[0]["metadata"].get("model") == "test-model"
 
+    async def test_server_update_after_cli_run_restores_the_cli_runs_model(self):
+        """The look-back stops at the CLI run, which names no assistant."""
+        import sys
+        from unittest.mock import MagicMock, patch
+
+        from EvoScientist.sessions import _restore_webui_threads_to_global_store
+
+        tid = "11111111-1111-1111-1111-111111111111"
+        store: dict = {"threads": []}
+        fake = MagicMock()
+        fake.GLOBAL_STORE = store
+        with tempfile.TemporaryDirectory() as td:
+            db = os.path.join(td, "sessions.db")
+            self._make_db_with_threads(
+                db, [tid], assistant_id=None, graph_id=None, ckpt_prefix="a"
+            )
+            self._add_unreadable_oldest_row(db, tid)
+            self._make_db_with_threads(
+                db, [tid], assistant_id=None, model=None, ckpt_prefix="b"
+            )
+            with (
+                patch("EvoScientist.sessions.get_db_path", return_value=_mock_path(db)),
+                patch.dict(sys.modules, {"langgraph_runtime_inmem.database": fake}),
+                self._patch_workspace(),
+            ):
+                await _restore_webui_threads_to_global_store()
+
+        assert [t["metadata"] for t in store["threads"]] == [
+            {
+                "graph_id": "EvoScientist",
+                "workspace_dir": Workspace(self._WS).key,
+                "model": "test-model",
+            }
+        ]
+
     async def test_removes_preloaded_uuid_entries_without_checkpoints(self):
         """Only .pckl UUID entries with no checkpoints are dropped.
 
