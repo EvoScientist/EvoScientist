@@ -7,7 +7,7 @@ from pathlib import Path
 from langchain_core.tools import BaseTool
 from langgraph.graph.state import CompiledStateGraph
 
-from ...backends import build_autoskill_agent_backend
+from ...backends import build_autoskill_agent_backend, sandboxed_work_dir
 from ...config import get_effective_config
 from ...middleware.extra_write_paths import ExtraWritePathsMiddleware
 from ...paths import Workspace
@@ -26,7 +26,27 @@ from ._factory import (
 _AUTOSKILLS_EXCLUDED_TOOLS = frozenset({"delete", "task", "write_todos"})
 
 
-def _autoskills_system_prompt() -> str:
+def _autoskills_commands_note(proposals_dir: str | None) -> str:
+    """Where AutoSkills' commands run. *proposals_dir* is the proposal
+    folder's real path on a sandboxed run, whose commands use real paths."""
+    if proposals_dir is None:
+        return (
+            "Use `execute` for lightweight validation when useful. Shell commands "
+            "run from the autoskill proposal root; keep generated files and logs "
+            "under `/autoskill-proposals/`. Do not shell into `/skills` or "
+            "`/memories`; read those through file tools instead.\n\n"
+        )
+    return (
+        "Use `execute` for lightweight validation when useful. Shell commands "
+        f"run in the proposal folder `{proposals_dir}`, which the file tools "
+        "reach as `/autoskill-proposals/`; in commands, name its files by "
+        "that real path or relative to it, and keep generated files and logs "
+        "there. Read `/skills` and `/memories` through file tools; the "
+        "memories folder is read-only.\n\n"
+    )
+
+
+def _autoskills_system_prompt(proposals_dir: str | None = None) -> str:
     return (
         "You synthesize reusable skills from EvoMemory observation clusters.\n\n"
         "This is slow, conservative background maintenance. Always call "
@@ -60,11 +80,8 @@ def _autoskills_system_prompt() -> str:
         "skill concise and operational. Update proposals overlay the existing "
         "workspace/global skill: proposal files replace files with the same "
         "relative path, and omitted installed files are preserved.\n\n"
-        "Use `execute` for lightweight validation when useful. Shell commands "
-        "run from the autoskill proposal root; keep generated files and logs "
-        "under `/autoskill-proposals/`. Do not shell into `/skills` or "
-        "`/memories`; read those through file tools instead.\n\n"
-        "Do not create a skill for one-off project facts, ordinary summaries, "
+        + _autoskills_commands_note(proposals_dir)
+        + "Do not create a skill for one-off project facts, ordinary summaries, "
         "raw logs, weakly related observations, or clusters dominated by "
         "semantic facts without a reusable procedure. Do not manually edit "
         "`/skills` or `/memories`.\n\n"
@@ -117,7 +134,7 @@ def build_autoskills_graph(
     )
     return build_memory_agent_graph(
         name="evomemory-autoskills",
-        system_prompt=_autoskills_system_prompt(),
+        system_prompt=_autoskills_system_prompt(sandboxed_work_dir(backend)),
         tools=_autoskills_tools(
             memory_dir=agent_paths.memory_dir,
             workspace=workspace,

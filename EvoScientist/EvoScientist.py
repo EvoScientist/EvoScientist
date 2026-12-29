@@ -298,14 +298,27 @@ def close_mcp_tools() -> None:
 # =============================================================================
 
 
-def _configured_system_prompt(cfg, work_dir: str | Path) -> str:
+def _configured_system_prompt(cfg, work_dir: str | Path, backend=None) -> str:
+    from .backends import sandboxed_shell
+    from .prompts import SandboxedRun
+
     # In dangerous mode the agent works on the real filesystem; give it the real
     # cwd so it can use absolute paths instead of the virtual `/` workspace root.
     real_cwd = str(resolve_virtual_path(work_dir, "/")) if cfg.dangerous_mode else None
+    shell = sandboxed_shell(backend)
+    sandboxed = None
+    if shell is not None:
+        sandboxed = SandboxedRun(
+            work_dir=shell.cwd.as_posix(),
+            skills_dirs=shell.skills_dirs,
+            memories_dir=Path(_paths_mod.MEMORIES_DIR).as_posix(),
+            launcher=str(shell.command_sandbox.state.launcher),
+        )
     return get_system_prompt(
         dangerous=cfg.dangerous_mode,
         cwd=real_cwd,
         bash_on_windows=uses_bash(),
+        sandboxed=sandboxed,
     )
 
 
@@ -341,6 +354,7 @@ def _inject_subagent_middleware(
     then replaces the stock frozen-window instance in that subagent's
     core slot (#466).
     """
+    from .backends import sandboxed_work_dir
     from .middleware import (
         ConfigurableModelMiddleware,
         ContextOverflowMapperMiddleware,
@@ -348,6 +362,7 @@ def _inject_subagent_middleware(
         ExtraWritePathsMiddleware,
         FileDiffMiddleware,
         ModelRefusalDetectionMiddleware,
+        SandboxedFilePathMiddleware,
         SessionMCPMiddleware,
         SkillsListingMiddleware,
         SubagentMessageTimestampMiddleware,
@@ -367,6 +382,7 @@ def _inject_subagent_middleware(
     memory_controls = MemoryControls.from_config(cfg)
     memory_dir = str(_paths_mod.MEMORIES_DIR)
     memory_scheduler = default_memory_scheduler()
+    sandboxed_dir = sandboxed_work_dir(backend)
     for sa in subs:
         name = str(sa.get("name") or "sub-agent")
         source_type = MemorySourceType.SUBAGENT
@@ -411,12 +427,16 @@ def _inject_subagent_middleware(
             # ``chat_model`` on the pure path, else defer to the factory's
             # ``_ensure_chat_model()`` fallback (when ``chat_model=None``).
             create_context_editing_middleware(chat_model),
-            create_runtime_context_middleware(),
+            create_runtime_context_middleware(work_dir=sandboxed_dir),
             ToolErrorHandlerMiddleware(),
             TodoListMiddleware(),
             WindowsFilePathMiddleware(),
             *(
-                [FileDiffMiddleware(backend), ExtraWritePathsMiddleware(backend)]
+                [
+                    SandboxedFilePathMiddleware(backend),
+                    FileDiffMiddleware(backend),
+                    ExtraWritePathsMiddleware(backend),
+                ]
                 if backend is not None
                 else []
             ),
@@ -691,7 +711,10 @@ def _build_base_kwargs(
     tool_registry = {"think_tool": think_tool}
     if os.environ.get("TAVILY_API_KEY"):
         tool_registry["tavily_search"] = tavily_search
-    base_tools = [think_tool, make_skill_manager_tool(workspace, work_dir=work_dir)]
+    base_tools = [
+        think_tool,
+        make_skill_manager_tool(workspace, work_dir=work_dir, backend=base_backend),
+    ]
 
     subs = load_subagents(
         SUBAGENTS_CONFIG,
@@ -723,7 +746,7 @@ def _build_base_kwargs(
         "backend": base_backend,
         "subagents": subs,
         "middleware": base_middleware,
-        "system_prompt": _configured_system_prompt(cfg, work_dir),
+        "system_prompt": _configured_system_prompt(cfg, work_dir, base_backend),
         "skills": list(DEFAULT_SKILL_SOURCES),
     }
 
@@ -774,7 +797,10 @@ def load_mcp_and_build_kwargs(
     tool_registry = {"think_tool": think_tool}
     if os.environ.get("TAVILY_API_KEY"):
         tool_registry["tavily_search"] = tavily_search
-    base_tools = [think_tool, make_skill_manager_tool(workspace, work_dir=work_dir)]
+    base_tools = [
+        think_tool,
+        make_skill_manager_tool(workspace, work_dir=work_dir, backend=base_backend),
+    ]
 
     # Fresh tool registry — start from base tools + MCP tools
     registry = dict(tool_registry)
@@ -824,7 +850,7 @@ def load_mcp_and_build_kwargs(
         "backend": base_backend,
         "subagents": subs,
         "middleware": base_middleware,
-        "system_prompt": _configured_system_prompt(cfg, work_dir),
+        "system_prompt": _configured_system_prompt(cfg, work_dir, base_backend),
         "skills": list(DEFAULT_SKILL_SOURCES),
     }
 
@@ -997,6 +1023,7 @@ def _get_default_middleware(
             ``create_deep_agent``; with a backend, the skills listing lists
             them (none: no listing).
     """
+    from .backends import sandboxed_work_dir
     from .middleware import (
         ConfigurableModelMiddleware,
         ContextOverflowMapperMiddleware,
@@ -1006,6 +1033,7 @@ def _get_default_middleware(
         MessageTimestampMiddleware,
         ModelFallbackMiddleware,
         ModelRefusalDetectionMiddleware,
+        SandboxedFilePathMiddleware,
         SessionMCPMiddleware,
         SkillPinMiddleware,
         SkillsListingMiddleware,
@@ -1120,6 +1148,9 @@ def _get_default_middleware(
         # EXPERIMENT_WORKFLOW planning and the todo UI pipeline require it.
         TodoListMiddleware(),
         WindowsFilePathMiddleware(),
+        # On a sandboxed run: refuses paths outside the work folder, before
+        # the file diff reads the file.
+        *([SandboxedFilePathMiddleware(backend)] if backend is not None else []),
         # Inside the path rewrite, so it reads the path the tool uses.
         *([FileDiffMiddleware(backend)] if backend is not None else []),
         # Inside the approval middleware, so it checks a reviewer's edit.
@@ -1144,7 +1175,7 @@ def _get_default_middleware(
     ]
     if cfg.enable_scheduler and not for_async_subagent:
         mw.append(create_scheduler_middleware(workspace))
-    mw.append(create_runtime_context_middleware())
+    mw.append(create_runtime_context_middleware(work_dir=sandboxed_work_dir(backend)))
     if memory_controls.memory_enabled:
         mw.append(memory_middleware)
     if memory_controls.worker_needed(worker_target):

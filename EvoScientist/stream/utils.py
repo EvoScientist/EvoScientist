@@ -406,7 +406,7 @@ def format_tool_compact_with_result(
     result_content = result_content or ""
 
     if name_lower in ("write_file", "edit_file"):
-        if "/memories/" in result_content:
+        if "/memories/" in result_content and is_success(result_content):
             return "Updating memory"
     elif name_lower == "read_file":
         path = _tool_path_arg(args)
