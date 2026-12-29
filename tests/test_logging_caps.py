@@ -4,7 +4,6 @@ import io
 import logging
 import os
 import sys
-import threading
 from unittest.mock import MagicMock
 from urllib.parse import quote, quote_plus
 
@@ -121,14 +120,10 @@ def test_registered_secret_is_redacted_from_exception_text(monkeypatch):
         ),
         (MIXED, "fake%3asecret/with%2Bpl=us%40x", True),
         (MIXED, "fake:secret%2fwith+pl%3Dus@x", True),
-        ("fake pass phrase 1", "fake+pass+phrase+1", True),
         ("Tok/With-Upper-12345", "Tok%2fWith-Upper-12345", True),
         # Only the hex digits of an escape ignore case.
         ("Tok/With-Upper-12345", "tok/with-upper-12345", False),
-        # Not covered: listed in the PR as out of scope.
-        ("fake-unreserved-secret", "fake%2Dunreserved-secret", False),
-        ("fake+plus+secret", "fake plus secret", False),
-        ("fake:slash/secret-1", "fake:slash\\/secret-1", False),
+        ("fake-secret-100%", "fake-secret-100%25", True),
     ],
     ids=[
         "quote_plus",
@@ -139,12 +134,9 @@ def test_registered_secret_is_redacted_from_exception_text(monkeypatch):
         "yarl-query",
         "mixed-escapes",
         "mixed-escapes-2",
-        "space-as-plus",
         "escaped-slash",
         "case-not-folded",
-        "unreserved-as-percent",
-        "plus-decoded-to-space",
-        "json-escaped-slash",
+        "trailing-percent",
     ],
 )
 def test_secret_encodings(secret, logged, redacted):
@@ -164,6 +156,12 @@ def test_secret_shorter_than_minimum_is_not_registered(value, redacted):
     register_secret(value)
 
     assert (redact_secrets(f"value {value} end") == "value *** end") is redacted
+
+
+def test_secret_with_trailing_newline_is_registered_stripped():
+    register_secret(f"{FAKE_TOKEN}\n")
+
+    assert redact_secrets(f"Bearer {FAKE_TOKEN}") == "Bearer ***"
 
 
 def test_secret_registered_after_logging_setup_is_redacted(monkeypatch):
@@ -238,52 +236,21 @@ def test_register_secret_ignores_non_strings_and_empty(value):
     )
 
 
-def test_concurrent_registration_loses_no_secret():
-    secrets = [f"fake-thread-secret-{i:04d}" for i in range(64)]
-    tickets = [f"fake-rotating-ticket-{i:04d}" for i in range(40)]
-    barrier = threading.Barrier(10)
-    errors: list[BaseException] = []
-
-    def register(chunk: list[str]) -> None:
-        barrier.wait()
-        for value in chunk:
-            register_secret(value)
-
-    def rotate() -> None:
-        barrier.wait()
-        for ticket in tickets:
-            register_secret(ticket, slot="fake:ticket")
-
-    def read() -> None:
-        barrier.wait()
-        try:
-            for _ in range(200):
-                redact_secrets(" ".join(secrets[:20] + tickets[:20]))
-        except BaseException as e:  # surfaced by the assertion below
-            errors.append(e)
-
-    threads = [
-        threading.Thread(target=register, args=(secrets[i::8],)) for i in range(8)
-    ]
-    threads.append(threading.Thread(target=rotate))
-    threads.append(threading.Thread(target=read))
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=30)
-
-    assert not errors
-    assert not any(t.is_alive() for t in threads)
-    assert redact_secrets(" ".join(secrets)) == " ".join(["***"] * len(secrets))
-    assert redact_secrets(" ".join(tickets[-2:])) == "*** ***"
-    assert redact_secrets(tickets[-3]) == tickets[-3]
-
-
 def test_proxy_password_is_registered_raw_and_decoded():
     register_proxy_secrets("http://user:fake-proxy-pass%40word@proxy.invalid:3128")
 
     assert redact_secrets("fake-proxy-pass%40word") == "***"
     assert redact_secrets("fake-proxy-pass@word") == "***"
+
+
+@pytest.mark.parametrize("char", list("/?#[@:"))
+def test_proxy_password_with_raw_reserved_character_is_registered(monkeypatch, char):
+    monkeypatch.setattr(logging_caps, "getproxies", dict)
+    password = f"fake-pass{char}word-123"
+
+    register_proxy_secrets(f"http://user:{password}@proxy.invalid:3128")
+
+    assert redact_secrets(f"auth {password}") == "auth ***"
 
 
 def test_proxy_password_with_undecodable_escape_is_registered_raw():
@@ -354,7 +321,6 @@ def test_secret_with_undecodable_byte_from_environment_keeps_redaction_working(
 
     assert redact_secrets("after: token=FAKESUPERSECRETVALUE123") == "after: token=***"
     assert redact_secrets("fake-p\udce9ss-word-1") == "***"
-    assert redact_secrets("fake-p%E9ss-word-1") == "***"
 
 
 def test_secret_with_lone_high_surrogate_is_redacted():

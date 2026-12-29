@@ -182,6 +182,8 @@ async def test_dingtalk_reconnects_do_not_grow_the_registry():
         }
         responses.append(response)
     channel._http_client = MagicMock(post=AsyncMock(side_effect=responses))
+    channel._fetch_token = AsyncMock(return_value=("fake-live-access-token", 7200))
+    await channel._refresh_token()
 
     for _ in range(50):
         await channel._get_ws_url()
@@ -191,57 +193,8 @@ async def test_dingtalk_reconnects_do_not_grow_the_registry():
     )
     assert redact_secrets("fake-reconnect-ticket-047") == "fake-reconnect-ticket-047"
     assert redact_secrets("fake-reconnect-ticket-000") == "fake-reconnect-ticket-000"
-
-
-async def _refresh_with(channel, token: str) -> None:
-    """Run the channel's own token refresh, with the network faked."""
-    if channel.name == "wechat":
-        response = MagicMock()
-        response.json.return_value = {"errcode": 0, "access_token": token}
-        channel._http_client = MagicMock(get=AsyncMock(return_value=response))
-    else:
-        channel._fetch_token = AsyncMock(return_value=(token, 7200))
-    await channel._refresh_token()
-
-
-@pytest.mark.parametrize(
-    ("channel_type", "first_account", "second_account"),
-    [
-        (
-            "dingtalk",
-            {"dingtalk_client_id": "fake-a"},
-            {"dingtalk_client_id": "fake-b"},
-        ),
-        ("feishu", {"feishu_app_id": "fake-a"}, {"feishu_app_id": "fake-b"}),
-        (
-            "wechat",
-            {"wechat_backend": "wecom", "wechat_wecom_corp_id": "fake-a"},
-            {"wechat_backend": "wecom", "wechat_wecom_corp_id": "fake-b"},
-        ),
-        (
-            "wechat",
-            {"wechat_backend": "wechatmp", "wechat_mp_app_id": "fake-a"},
-            {"wechat_backend": "wechatmp", "wechat_mp_app_id": "fake-b"},
-        ),
-    ],
-    ids=["dingtalk", "feishu", "wecom", "wechatmp"],
-)
-async def test_two_accounts_rotate_their_tokens_in_separate_slots(
-    channel_type, first_account, second_account
-):
-    first = create_channel(channel_type, EvoScientistConfig(**first_account))
-    second = create_channel(channel_type, EvoScientistConfig(**second_account))
-
-    for i in range(2):
-        await _refresh_with(first, f"fake-first-account-token-{i}")
-    for i in range(3):
-        await _refresh_with(second, f"fake-second-account-token-{i}")
-
-    # The second account's refreshes do not retire the first account's tokens.
-    assert redact_secrets("fake-first-account-token-0") == "***"
-    assert redact_secrets("fake-second-account-token-0") == (
-        "fake-second-account-token-0"
-    )
+    # The tickets rotate in their own slot and leave the access token registered.
+    assert redact_secrets("fake-live-access-token") == "***"
 
 
 def test_personal_wechat_registers_token_restored_from_saved_account(

@@ -22,9 +22,8 @@ root handlers replace every registered value they write.
 
 import logging
 import re
-import string
 import threading
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote
 from urllib.request import getproxies
 
 # Logger name -> cap level. The cap sits above the level at which the logger
@@ -77,32 +76,22 @@ SECRET_MIN_LEN = 12
 # just replaced can still be valid and in flight.
 _SLOT_DEPTH = 2
 
-# RFC 3986 unreserved characters: no URL encoder escapes them.
-_UNRESERVED = frozenset(string.ascii_letters + string.digits + "-._~")
-
 
 def _encoded_char(char: str) -> str:
-    """Match *char* raw or percent-encoded, in either hex case."""
-    if char in _UNRESERVED:
+    """Match *char* raw or percent-encoded, in either hex case.
+
+    ``surrogatepass`` accepts an undecodable byte of an environment variable.
+    """
+    encoded = quote(char, safe="", errors="surrogatepass")
+    if encoded == char:
         return re.escape(char)
-    try:
-        # A non-UTF-8 byte read from the environment arrives as a surrogate.
-        data = char.encode("utf-8", "surrogateescape")
-    except UnicodeEncodeError:
-        data = char.encode("utf-8", "surrogatepass")
-    encoded = "".join(f"%(?i:{byte:02X})" for byte in data)
-    plus = r"|\+" if char == " " else ""
-    return f"(?:{re.escape(char)}|{encoded}{plus})"
+    return f"(?:(?i:{encoded})|{re.escape(char)})"
 
 
-def _secret_pattern(value: str) -> str:
-    return "".join(map(_encoded_char, value))
-
-
-def _compile(values: frozenset[str]) -> re.Pattern[str]:
+def _compile(values: set[str]) -> re.Pattern[str]:
     # Longest first, so a secret that contains another is replaced whole.
     ordered = sorted(values, key=len, reverse=True)
-    return re.compile("|".join(map(_secret_pattern, ordered)))
+    return re.compile("|".join("".join(map(_encoded_char, v)) for v in ordered))
 
 
 class _SecretRegistry:
@@ -115,7 +104,7 @@ class _SecretRegistry:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._permanent: frozenset[str] = frozenset()
+        self._permanent: set[str] = set()
         self._slots: dict[str, tuple[str, ...]] = {}
         self.pattern: re.Pattern[str] | None = None
 
@@ -124,13 +113,12 @@ class _SecretRegistry:
             if slot is None:
                 if value in self._permanent:
                     return
-                self._permanent = self._permanent | {value}
+                self._permanent.add(value)
             else:
                 history = self._slots.get(slot, ())
                 if history and history[-1] == value:
                     return
-                kept = tuple(v for v in history if v != value)
-                self._slots[slot] = (*kept, value)[-_SLOT_DEPTH:]
+                self._slots[slot] = (*history, value)[-_SLOT_DEPTH:]
             self.pattern = _compile(self._permanent.union(*self._slots.values()))
 
     def redact(self, text: str) -> str:
@@ -148,7 +136,7 @@ def register_secret(value: object, *, slot: str | None = None) -> None:
     ignored. Pass *slot* for a secret that rotates, such as an access token:
     a new value in a slot retires all but the previous one.
     """
-    if isinstance(value, str) and len(value) >= SECRET_MIN_LEN:
+    if isinstance(value, str) and len(value := value.strip()) >= SECRET_MIN_LEN:
         _registry.add(value, slot)
 
 
@@ -156,20 +144,14 @@ def register_proxy_secrets(proxy: str | None = None) -> None:
     """Register the password of *proxy* and of the proxies in the environment.
 
     ``getproxies()`` is what httpx and websockets read: every ``<scheme>_proxy``
-    variable in any case, and the system settings on macOS and Windows.
+    variable in any case, and the system settings on macOS and Windows. Not
+    parsed with ``urlsplit()``: it finds no password in a URL without a scheme
+    or in one whose password holds a raw ``/``, ``?`` or ``#``.
     """
     for url in (proxy, *getproxies().values()):
-        if not url or not isinstance(url, str):
-            continue
-        # httpx reads "user:pass@host:port" as an http:// proxy; urlsplit
-        # would take "user" for the scheme and find no password.
-        if "://" not in url:
-            url = f"http://{url}"
-        try:
-            password = urlsplit(url).password
-        except ValueError:  # a malformed proxy URL must not stop the channel
-            continue
-        if password:
+        if isinstance(url, str):
+            userinfo = url.split("://", 1)[-1].rpartition("@")[0]
+            password = userinfo.partition(":")[2]
             register_secret(password)
             register_secret(unquote(password))
 
