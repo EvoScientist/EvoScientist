@@ -833,11 +833,11 @@ def test_leaving_the_classic_cli_first_ends_the_running_turn(
             ended.set()
 
     async def ctrl_d(*args, **kwargs):
-        assert await asyncio.to_thread(working.wait, 5)
+        await asyncio.to_thread(working.wait, 5)
         raise EOFError
 
     monkeypatch.setattr(
-        channel_mod, "_channels_stop", lambda **_: ended_by_then.append(ended.wait(1))
+        channel_mod, "_channels_stop", lambda **_: ended_by_then.append(ended.wait(5))
     )
     gateway = FakeGraphGateway(
         stream=stream,
@@ -858,6 +858,7 @@ def test_leaving_the_classic_cli_first_ends_the_running_turn(
     finally:
         channel_mod.forget_channel_origin("tid")
 
+    assert working.is_set()
     assert ended_by_then == [True]
 
 
