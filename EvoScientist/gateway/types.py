@@ -127,6 +127,8 @@ class RunRequest:
     """Terminal process records to checkpoint with a notification message."""
     notified_async_runs: dict[str, str] | None = None
     """Map of async run IDs to task IDs announced in this notification message."""
+    async_media_runs: dict[str, str] | None = None
+    """Channel turn output: task IDs to successful runs, seeded by notifications."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -367,6 +369,9 @@ class GraphGateway(Protocol):
         not found) like the other state reads; the reader treats a failed read
         as "not yet terminal".
         """
+
+    async def get_run_events(self, thread_id: str, run_id: str) -> list[GraphEvent]:
+        """Replay just the messages produced by this async sub-agent run."""
 
     async def get_process_status(
         self,

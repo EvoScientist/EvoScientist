@@ -254,7 +254,7 @@ def forward_media_result(
     ):
         return
     path = tool_result_file_path(state, event)
-    if not path or path in media_sent:
+    if not path:
         return
     if os.path.splitext(path)[1].lower() not in _MEDIA_EXTENSIONS:
         return
@@ -266,7 +266,7 @@ def forward_media_result(
         routes=routes,
         tool_name=event.get("name"),
     )
-    if not real_path:
+    if not real_path or real_path in media_sent:
         return
     if event.get("name") == "read_file" and received_files:
         state_now = _file_state(real_path)
@@ -277,8 +277,48 @@ def forward_media_result(
         state.failed_media_copies.add(real_path)
         return
     state.failed_media_copies.discard(real_path)
-    media_sent.add(path)
+    media_sent.add(real_path)
     send_fn(snapshot)
+
+
+async def forward_async_writes(
+    gateway: GraphGateway,
+    runs: dict[str, str],
+    media_sent: set[str],
+    send_fn: Callable[[str], Any],
+    work_dir: str | Path | None,
+    *,
+    media_dir: str | Path | None,
+    routes: dict[str, Any] | None,
+    received_files: ReceivedFiles | None = None,
+    failed_media_copies: set[str] | None = None,
+) -> None:
+    """Forward media opened or written by completed children in the server sandbox."""
+    for task_id, run_id in runs.items():
+        try:
+            events = await gateway.get_run_events(task_id, run_id)
+        except Exception:
+            _logger.warning(
+                "Could not read async run %s for media", run_id, exc_info=True
+            )
+            continue
+        child = StreamState()
+        if failed_media_copies is not None:
+            child.failed_media_copies = failed_media_copies
+        for event in events:
+            if event.get("name") not in _MEDIA_TOOLS:
+                continue
+            child.handle_event(event)
+            forward_media_result(
+                child,
+                event,
+                media_sent,
+                send_fn,
+                work_dir,
+                media_dir=media_dir,
+                routes=routes,
+                received_files=received_files,
+            )
 
 
 class _ApprovalUnanswered(Exception):
@@ -2206,6 +2246,7 @@ def _run_streaming(
     approve_all_at_start: bool = False,
     bg_processes: dict[str, dict] | None = None,
     notified_async_runs: dict[str, str] | None = None,
+    async_media_runs: dict[str, str] | None = None,
     goal_request: dict[str, Any] | None = None,
     _state: StreamState | None = None,
     _media_sent: set[str] | None = None,
@@ -2285,6 +2326,7 @@ def _run_streaming(
                 goal_request=goal_request,
                 bg_processes=bg_processes,
                 notified_async_runs=notified_async_runs,
+                async_media_runs=async_media_runs,
                 _state=_state,
                 _media_sent=_media_sent,
                 _sent_thinking_text=_sent_thinking_text,
@@ -2299,6 +2341,8 @@ def _run_streaming(
     state = _state if _state is not None else StreamState()
     if _media_sent is None:
         _media_sent = set()
+    if on_file_write and async_media_runs is None:
+        async_media_runs = {}
     _MIN_THINKING_LEN = 200
     typed: list[Any] = []  # Keys for the next input prompt, unless the turn is stopped.
 
@@ -2315,8 +2359,25 @@ def _run_streaming(
     turn_granted = approve_all_at_start
     approve_all_carry = turn_granted or _session_auto_approve
 
+    media_deferred = False
+
+    async def _send_child_media() -> None:
+        if on_file_write and async_media_runs:
+            await forward_async_writes(
+                gateway,
+                async_media_runs,
+                _media_sent,
+                on_file_write,
+                work_dir,
+                media_dir=media_dir,
+                routes=routes,
+                received_files=received_files,
+                failed_media_copies=state.failed_media_copies,
+            )
+
     async def _consume() -> None:
-        nonlocal _sent_thinking_text, _todo_sent
+        nonlocal _sent_thinking_text, _todo_sent, media_deferred
+        media_deferred = False
         event_stream = gateway.stream_events(
             RunRequest(
                 message=message,
@@ -2332,6 +2393,7 @@ def _run_streaming(
                 goal_request=goal_request,
                 bg_processes=bg_processes,
                 notified_async_runs=notified_async_runs,
+                async_media_runs=async_media_runs,
             )
         )
         try:
@@ -2387,6 +2449,15 @@ def _run_streaming(
                         dangerous=dangerous,
                         received_files=received_files,
                     )
+
+                    if event_type == "done" and async_media_runs:
+                        # A resume may replace a child's file at the same path.
+                        media_deferred = (
+                            state.pending_ask_user is not None
+                            or state.pending_interrupt is not None
+                        )
+                        if not media_deferred:
+                            await _send_child_media()
 
                 if on_stream_event is not None:
                     callback_result = on_stream_event(event_type, state)
@@ -2560,6 +2631,12 @@ def _run_streaming(
 
         try:
             runtime.run_sync(_run_close, on_submitted=_register_close)
+            if (
+                media_deferred
+                and not stopped
+                and not is_stream_cancel_requested(cancel_scope)
+            ):
+                runtime.run_sync(_send_child_media)
             if joined:
                 _show_detached_ends(cut=False)
         except concurrent.futures.CancelledError:

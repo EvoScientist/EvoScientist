@@ -2562,6 +2562,111 @@ def _two_runs_state(later: bool) -> dict[str, Any]:
     return {"values": {"messages": messages}}
 
 
+@pytest.mark.parametrize(
+    ("live_limit", "read_back_limit", "reliable"),
+    [
+        pytest.param(0, None, True, id="replay"),
+        pytest.param(0, 0, True, id="checkpoint"),
+        pytest.param(2, None, True, id="live-success"),
+        pytest.param(2, 0, True, id="live-revision"),
+        pytest.param(0, None, False, id="no-baseline"),
+    ],
+)
+async def test_recovery_picks_up_a_child_missing_from_the_live_stream(
+    quiet_poll, live_limit, read_back_limit, reliable
+):
+    running = _values([], "0-1")
+    running["params"]["data"]["async_tasks"] = {
+        "plot": {"run_id": "b", "status": "running"}
+    }
+    done = _values([], "0-2")
+    tasks = {
+        "plot": {"run_id": "b", "status": "success"},
+        "new": {"run_id": "c", "status": "success"},
+        "old": {"run_id": "d", "status": "success"},
+    }
+    done["params"]["data"]["async_tasks"] = tasks
+    # The replay may have just the last values, with no running snapshot.
+    observed = [running] if live_limit and read_back_limit == 0 else []
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID,
+        events=[_TEXT_RUN[0], *observed, done, *_TEXT_RUN[1:]],
+        live_limit=live_limit,
+        read_back_limit=read_back_limit,
+    )
+    before = {"plot": {"run_id": "a", "status": "running"}, "old": tasks["old"]}
+    gateway, threads = _gateway(
+        stream, values={**_EARLIER_STATE, "async_tasks": before}
+    )
+    if reliable:
+        _state_after_start(
+            stream, threads, {"values": {**_NEW_STATE, "async_tasks": tasks}}
+        )
+    else:
+        _start_after_another_run(stream, threads, input_checkpoint=None)
+    runs = {}
+    request = RunRequest(message="hi", thread_id=THREAD_ID, async_media_runs=runs)
+
+    events = [event async for event in gateway.stream_events(request)]
+
+    assert events[-1]["response"] == "Hello world"
+    assert runs == ({"plot": "b", "new": "c"} if reliable else {})
+
+
+@pytest.mark.parametrize("current_notice", [False, True])
+async def test_only_the_turn_announcing_a_run_keeps_its_media(current_notice):
+    snapshots = []
+    for i, status in enumerate(("running", "success", "success")):
+        event = _values([], f"0-{i + 1}")
+        event["params"]["data"]["async_tasks"] = {
+            "plot": {"run_id": "b", "status": status}
+        }
+        snapshots.append(event)
+    # The notification marks the run as announced in its own input. A later
+    # turn must not send it again, but this turn still owes the chat the plot.
+    notice = {"b": "plot"}
+    snapshots[-1]["params"]["data"]["notified_async_runs"] = notice
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID, events=[_TEXT_RUN[0], *snapshots, *_TEXT_RUN[1:]]
+    )
+    gateway, _ = _gateway(stream)
+    runs = {"plot": "b"} if current_notice else {}
+    request = RunRequest(
+        message="hi",
+        thread_id=THREAD_ID,
+        async_media_runs=runs,
+        notified_async_runs=notice if current_notice else None,
+    )
+    events = [event async for event in gateway.stream_events(request)]
+    assert events[-1]["response"] == "Hello world"
+    assert runs == ({"plot": "b"} if current_notice else {})
+
+
+async def test_recovered_reply_keeps_only_newly_completed_async_media(quiet_poll):
+    stream = FakeLangGraphThreadStream(
+        THREAD_ID, events=_TEXT_RUN, live_limit=0, read_back_limit=0
+    )
+    tasks = {
+        "plot": {"run_id": "a", "status": "running"},
+        "report": {"run_id": "b", "status": "running"},
+        "old": {"run_id": "c", "status": "success"},
+        "seen": {"run_id": "d", "status": "running"},
+    }
+    before = {**_EARLIER_STATE, "async_tasks": tasks}
+    gateway, threads = _gateway(stream, values=before)
+    after = {key: {**task, "status": "success"} for key, task in tasks.items()}
+    after["plot"] = {"run_id": "revision", "status": "running"}
+    values = {**_NEW_STATE, "async_tasks": after, "notified_async_runs": {"d": "seen"}}
+    _state_after_start(stream, threads, {"values": values})
+    runs = {"plot": "a"}
+    request = RunRequest(message="hi", thread_id=THREAD_ID, async_media_runs=runs)
+
+    events = [event async for event in gateway.stream_events(request)]
+
+    assert events[-1]["response"] == "Hello world"
+    assert runs == {"report": "b"}
+
+
 async def test_state_completion_uses_the_runs_own_checkpoint(quiet_poll):
     """Another run may already have answered on the thread: the turn shows
     only what this run wrote."""

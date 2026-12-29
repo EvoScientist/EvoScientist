@@ -60,6 +60,7 @@ from .agent import (
 )
 from .channel import (
     ChannelMessage,
+    NotificationReply,
     _channel_message_cancel_scope,
     _channels_stop,
     _claim_or_complete_channel_request,
@@ -1934,7 +1935,7 @@ def _serve_process_message(
     if not _claim_or_complete_channel_request(msg):
         return
 
-    remember_channel_origin(runtime_state.thread_id, msg)
+    received_files = remember_channel_origin(runtime_state.thread_id, msg)
 
     dirs = runtime_state.dirs
 
@@ -1988,10 +1989,6 @@ def _serve_process_message(
         return channel_hitl_prompt(
             action_requests, msg, human_budget_exhausted=human_budget_exhausted
         )
-
-    from ..stream.display import received_media_state
-
-    received_files = received_media_state(msg.media)
 
     def _ask_user_prompt(ask_user_data: dict) -> dict:
         return channel_ask_user_prompt(
@@ -2170,15 +2167,19 @@ def _serve_drain_notifications(
         for line_text, line_style in format_notification_lines(notifs):
             console.print(line_text, style=line_style, markup=False)
         meta = _serve_turn_metadata(runtime_state.dirs, model, tid, channel_runtime)
+        reply = NotificationReply(tid, notifs)
         try:
             # Nobody may be at serve's terminal to answer.
-            with origin_prompt_options(tid) as chat_options:
+            with origin_prompt_options(
+                tid, received_files=reply.received_files
+            ) as chat_options:
                 response = run_streaming(
                     ui_backend="cli",
                     agent=runtime_state.agent,
                     message=text,
                     bg_processes=bg_processes,
                     notified_async_runs=notified_async_runs,
+                    async_media_runs=reply.runs,
                     thread_id=tid,
                     show_thinking=show_thinking,
                     interactive=True,
@@ -2187,17 +2188,23 @@ def _serve_drain_notifications(
                     gateway=gateway,
                     runtime=runtime_state.async_runtime,
                     **chat_options,
+                    **reply.rich_media_options(
+                        runtime_state.dirs, gateway, runtime_state.config
+                    ),
                     # No chat is served meanwhile.
                     queue_close_only=True,
                 )
+            published = reply.publish(response or "")
         except ThreadBusyError:
             # The thread turned busy after the check.
             requeue()
             return
-        if publish_to_channel_origin(tid, response or ""):
+        finally:
+            reply.close()
+        if published:
             # Mirror a normal channel turn's closing "Replied to" line so the
             # forwarded notification reads as terminated in the serve log.
-            origin = get_channel_origin(tid)
+            origin = reply.origin
             if origin is not None:
                 _serve_print(
                     origin.channel_type,

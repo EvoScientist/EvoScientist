@@ -1337,3 +1337,97 @@ async def test_a_failed_turn_shows_its_message_once_and_for_a_key_the_hint(
 
         lines = system_lines(app)
         assert lines[lines.index(f"Error: {message}") + 1 :] == hint
+
+
+async def test_queued_channel_during_notification_keeps_original_recipient(
+    monkeypatch, workspace
+):
+    from pathlib import Path
+
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    runs = _Runs()
+    app = await _app(monkeypatch, workspace)
+    entered, release = asyncio.Event(), asyncio.Event()
+    delivered = []
+
+    def publish(tid, content, *, media=None, origin=None):
+        delivered.append((origin, content, [Path(p).read_bytes() for p in media or []]))
+        for p in media or []:
+            p.delete()
+        return True
+
+    async def read_child(*args):
+        entered.set()
+        await release.wait()
+        return [
+            {
+                "type": "tool_call",
+                "name": "read_file",
+                "args": {"file_path": "/chart.png"},
+                "id": "p",
+            },
+            {"type": "tool_result", "name": "read_file", "success": True, "id": "p"},
+        ]
+
+    stream = runs.gateway.stream_events
+
+    async def parent(request):
+        async for event in stream(request):
+            if event["type"] == "done" and _label(request.message) == NOTICE:
+                yield {
+                    "type": "tool_call",
+                    "name": "read_file",
+                    "args": {"file_path": "/retained.svg"},
+                    "id": "r",
+                }
+                yield {
+                    "type": "tool_result",
+                    "name": "read_file",
+                    "success": True,
+                    "id": "r",
+                }
+            yield event
+
+    (workspace.root / "retained.svg").write_bytes(b"retained")
+    (workspace.root / "chart.png").write_bytes(b"chart")
+    monkeypatch.setattr(runs.gateway, "stream_events", parent)
+    monkeypatch.setattr(runs.gateway, "get_run_events", read_child, raising=False)
+    monkeypatch.setattr(channel_mod, "publish_to_channel_origin", publish)
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        _wire(app, workspace, runs)
+        tid = app._conversation_tid
+        channel_mod.restore_channel_origin(
+            tid,
+            channel_type="imessage",
+            chat_id="original",
+            sender="alice",
+            metadata={"id": "1"},
+        )
+        expected = channel_mod.get_channel_origin(tid)
+        try:
+            await _discover_completed_run(app, runs.gateway)
+            app._poll_channel_queue()
+            await _until(lambda: runs.started == [NOTICE])
+            _channel_message("next")
+            runs.finish(NOTICE)
+            await _until(lambda: entered.is_set() or delivered)
+            # A second sender can rebind the same thread during history replay.
+            channel_mod.restore_channel_origin(
+                tid,
+                channel_type="imessage",
+                chat_id="other",
+                sender="bob",
+                metadata=None,
+            )
+            app._poll_channel_queue()
+            release.set()
+            runs.finish_all()
+            await _until(lambda: bool(delivered))
+            assert delivered == [(expected, "ok", [b"retained", b"chart"])]
+            await _poll_until(app, lambda: _idle(app, runs))
+            assert channel_mod.get_channel_origin(tid).chat_id == "chat-a"
+        finally:
+            release.set()
+            runs.finish_all()
+            channel_mod.forget_channel_origin(tid)
