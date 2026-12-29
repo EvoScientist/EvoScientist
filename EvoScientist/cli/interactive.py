@@ -59,6 +59,7 @@ from ._constants import (
     LOGO_LINES,
     WELCOME_SLOGANS,
     build_metadata,
+    is_key_error,
 )
 from .agent import (
     _create_run_dir,
@@ -388,20 +389,17 @@ def _new_session_dirs(
 
 
 def _print_turn_error(exc: Exception) -> None:
-    """Report a failed turn; the session stays open for the next prompt.
+    """Report a failed turn, with the onboarding hint when it is about a key.
 
-    An authentication or missing-key error gets the onboarding hint. The turn
-    fails, as in the TUI, so ``/model`` can still switch to a model that has
-    a key (#782).
+    It returns, so an interactive session stays open and ``/model`` can still
+    switch to a model that has a key (#782).
     """
-    error_msg = str(exc).lower()
-    if "authentication" in error_msg or "api_key" in error_msg:
-        console.print("[red]Error: API key not configured.[/red]")
+    if not getattr(exc, "already_shown", False):
+        console.print(f"[red]Error: {escape(str(exc))}[/red]")
+    if is_key_error(exc):
         console.print(
             "[dim]Run [bold]EvoSci onboard[/bold] to set up your API key.[/dim]"
         )
-    else:
-        console.print(f"[red]Error: {escape(str(exc))}[/red]")
 
 
 async def _run_rich_cli_streaming_turn(**kwargs: Any) -> str:
@@ -1279,12 +1277,11 @@ def cmd_interactive(
                         )
                         await _acknowledge_rubric(ready_agent, state["thread_id"])
                     except (ThreadBusyError, PauseNotClosedError) as e:
-                        # An expected refusal: the chat gets its wording
-                        # (the live view already shows the error event).
+                        # An expected refusal: the chat gets its wording.
                         response = str(e)
                     except Exception as e:
                         response = f"Error: {e}"
-                        console.print(f"[red]Channel error: {e}[/red]")
+                        _print_turn_error(e)
 
                     await pending_channel_sends.settle_async()
                     _set_channel_response(msg.msg_id, response)
@@ -1943,19 +1940,11 @@ def cmd_run(
         _wait_for_memory_workers()
         return verdict["result"]
     except Exception as e:
-        error_msg = str(e)
-        if "authentication" in error_msg.lower() or "api_key" in error_msg.lower():
-            console.print("[red]Error: API key not configured.[/red]")
-            console.print(
-                "[dim]Run [bold]EvoSci onboard[/bold] to set up your API key.[/dim]"
-            )
-            raise typer.Exit(1) from e
-        else:
-            console.print(f"[red]Error: {e}[/red]")
-            # This is the process boundary for single-shot text mode.  Letting
-            # provider exceptions escape makes Typer/Rich render the complete
-            # async exception chain after we already printed a concise error;
-            # large OpenAI/httpx chains can keep the CLI busy well after the
-            # resume hint is shown.  Convert the failure to Click's controlled
-            # exit signal while preserving the cause for programmatic callers.
-            raise typer.Exit(1) from e
+        _print_turn_error(e)
+        # This is the process boundary for single-shot text mode.  Letting
+        # provider exceptions escape makes Typer/Rich render the complete
+        # async exception chain after we already printed a concise error;
+        # large OpenAI/httpx chains can keep the CLI busy well after the
+        # resume hint is shown.  Convert the failure to Click's controlled
+        # exit signal while preserving the cause for programmatic callers.
+        raise typer.Exit(1) from e

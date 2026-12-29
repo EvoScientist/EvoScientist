@@ -63,6 +63,7 @@ from ._constants import (
     LOGO_LINES,
     WELCOME_SLOGANS,
     build_metadata,
+    is_key_error,
 )
 from .async_notifier import (
     AsyncTasksState,
@@ -3149,10 +3150,6 @@ def run_textual_interactive(
                                     )
                                 )
 
-                        elif event_type == "error":
-                            error_msg = event.get("message", "Unknown error")
-                            self._append_system(f"Error: {error_msg}", style="red")
-
                     response = (state.response_text or "").strip()
 
                 except asyncio.CancelledError:
@@ -3167,27 +3164,17 @@ def run_textual_interactive(
                         and on_request_refused is not None
                     ):
                         on_request_refused()
-                    error_msg = str(exc)
                     response = f"Error: {exc}"
+                    self._append_system(response, style="red")
                     if isinstance(exc, (ThreadBusyError, PauseNotClosedError)):
                         # An expected refusal, not a failure: returned (to a
-                        # channel too) in its own wording; the server's error
-                        # event already showed it.
-                        response = error_msg
-                    elif (
-                        "authentication" in error_msg.lower()
-                        or "api_key" in error_msg.lower()
-                    ):
-                        self._append_system(
-                            "Error: API key not configured.",
-                            style="red",
-                        )
+                        # channel too) in its own wording.
+                        response = str(exc)
+                    elif is_key_error(exc):
                         self._append_system(
                             "Run EvoSci onboard to set up your API key.",
                             style="dim",
                         )
-                    else:
-                        self._append_system(f"Error: {exc}", style="red")
                     # A failed stream resumes nothing: its pause is closed.
                     _answers.clear()
                     _hitl_resuming = False

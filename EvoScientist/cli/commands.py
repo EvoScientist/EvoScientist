@@ -2098,12 +2098,13 @@ def _serve_process_message(
                 runtime=runtime_state.async_runtime,
             )
         except (ThreadBusyError, PauseNotClosedError) as e:
-            # An expected refusal, not a failure: the chat gets its wording
-            # (the console already shows the server's error event).
+            # An expected refusal, not a failure: the chat gets its wording.
             response = str(e)
         except Exception as e:
+            from .interactive import _print_turn_error
+
             response = f"Error: {e}"
-            console.print(f"[red]Serve error: {e}[/red]")
+            _print_turn_error(e)
 
         pending_channel_sends.settle()
         _set_channel_response(msg.msg_id, response)
