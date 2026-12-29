@@ -1,15 +1,17 @@
 """Unit tests for EvoScientist.middleware.utils helpers.
 
 Focuses on the ``system_message`` composition primitives shared across
-middleware modules. Model-side helpers (``disable_thinking``,
-``disable_streaming``) are covered by the middleware suites that use them.
+middleware modules, and on the DeepSeek copies of ``disable_thinking``.
 """
 
 from __future__ import annotations
 
+from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import SystemMessage
+from langchain_openai import ChatOpenAI
 
 from EvoScientist.middleware.utils import (
+    disable_thinking,
     replace_block_by_sentinel,
 )
 
@@ -52,3 +54,50 @@ class TestReplaceBlockBySentinel:
 
     def test_returns_none_when_message_is_none(self):
         assert replace_block_by_sentinel(None, self._SENTINEL, "persona") is None
+
+
+def _deepseek_model(monkeypatch, **kwargs):
+    from EvoScientist.llm.deepseek import EvoChatDeepSeek
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    return EvoChatDeepSeek(model="deepseek-v4-pro", **kwargs)
+
+
+def test_disable_thinking_deepseek_sets_request_field(monkeypatch):
+    """DeepSeek thinking is a server-side default; the helper copy must
+    disable it in the request body, or a forced tool_choice is rejected
+    ("Thinking mode does not support this tool_choice")."""
+    model = _deepseek_model(monkeypatch)
+    safe = disable_thinking(model)
+
+    assert safe is not model
+    assert safe.extra_body == {"thinking": {"type": "disabled"}}
+    assert model.extra_body is None  # original untouched
+    assert type(safe) is type(model)
+
+
+def test_disable_thinking_deepseek_preserves_extra_body(monkeypatch):
+    model = _deepseek_model(monkeypatch, extra_body={"custom": 1})
+    safe = disable_thinking(model)
+
+    assert safe.extra_body == {"custom": 1, "thinking": {"type": "disabled"}}
+    assert model.extra_body == {"custom": 1}
+
+
+def test_disable_thinking_of_other_clients_at_deepseek():
+    """A Claude or OpenAI client can point there, each with its own field."""
+    claude = ChatAnthropic(
+        model="deepseek-v4-pro",
+        api_key="sk-test",
+        base_url="https://api.deepseek.com/anthropic",
+        thinking={"type": "enabled", "budget_tokens": 2048},
+    )
+    gpt = ChatOpenAI(
+        model="deepseek-v4-pro",
+        api_key="sk-test",
+        base_url="https://api.deepseek.com/v1",
+        reasoning={"effort": "high"},
+    )
+
+    assert disable_thinking(claude).thinking is None
+    assert disable_thinking(gpt).reasoning is None

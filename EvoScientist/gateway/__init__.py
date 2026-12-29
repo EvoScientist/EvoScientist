@@ -26,6 +26,7 @@ from .types import (
     ThreadBusyError,
     ThreadResolution,
     ThreadStore,
+    TurnPause,
 )
 
 if TYPE_CHECKING:
@@ -86,6 +87,7 @@ __all__ = [
     "ThreadBusyError",
     "ThreadResolution",
     "ThreadStore",
+    "TurnPause",
     "background_runs",
     "create_runtime_gateways",
     "create_runtime_gateways_for_config",

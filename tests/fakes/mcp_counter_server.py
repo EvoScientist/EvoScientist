@@ -1,5 +1,5 @@
 """A stdio MCP server for tests: counts its calls, reports its folder, and has
-a call that hangs and one that kills it.
+a call that hangs, one that kills it and a tool that no model could be sent.
 
 Run as a script: ``python tests/fakes/mcp_counter_server.py``, or with
 ``--http PORT`` to serve streamable HTTP, answered with plain JSON, on that
@@ -10,8 +10,10 @@ import os
 import sys
 import time
 from pathlib import Path
+from typing import Annotated
 
 from mcp.server import MCPServer
+from pydantic import Field
 
 server = MCPServer("counter")
 _calls = 0
@@ -44,6 +46,14 @@ def stall() -> str:
 def crash() -> str:
     """The process dies during the call."""
     os._exit(1)
+
+
+@server.tool()
+def unreadable(
+    repo: Annotated[str, Field(json_schema_extra={"$ref": "https://x/repo.json"})],
+) -> str:
+    """LangChain cannot follow the reference."""
+    return repo
 
 
 if __name__ == "__main__":

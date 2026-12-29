@@ -3,6 +3,7 @@
 from .approval_widget import ApprovalWidget
 from .ask_user_widget import AskUserWidget
 from .assistant_message import AssistantMessage
+from .chat_screen import ChatScreen
 from .compact_summary_widget import CompactSummaryWidget
 from .compacting_widget import CompactingWidget
 from .loading_widget import LoadingWidget
@@ -22,6 +23,7 @@ __all__ = [
     "ApprovalWidget",
     "AskUserWidget",
     "AssistantMessage",
+    "ChatScreen",
     "CompactSummaryWidget",
     "CompactingWidget",
     "LoadingWidget",

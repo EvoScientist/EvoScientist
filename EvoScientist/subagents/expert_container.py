@@ -2,7 +2,7 @@
 
 Turns an installed **expert skill** (a `SkillInfo` with `type == "expert"`) into
 a deepagents subagent spec dict compatible with `subagents=[...]` on
-`create_deep_agent`. The main agent's `_build_base_kwargs` folds these specs
+`create_deep_agent`. The main agent's `_build_agent_kwargs` folds these specs
 into its subagent list at construction time so the `task` tool can dispatch to
 each installed expert in-turn; the same registry is reused by the QuickJS
 `task()` global for in-eval fan-out.
@@ -201,7 +201,7 @@ def build_expert_subagent_specs(
     """Build the in-turn (``task``) spec for every installed expert skill.
 
     Thin wrapper over ``list_expert_skills()`` + ``build_expert_subagent_spec``.
-    Called by the main-agent construction path (``_build_base_kwargs``) to
+    Called by the main-agent construction path (``_build_agent_kwargs``) to
     fold experts into the ``subagents=[...]`` list.
 
     Every expert gets a spec here, and ``build_expert_async_subagent_specs``

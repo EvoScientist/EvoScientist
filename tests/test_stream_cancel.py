@@ -154,6 +154,33 @@ def test_cancelled_stream_does_not_repaint_final_live_frame():
     live.refresh.assert_not_called()
 
 
+def test_closed_wait_does_not_block_other_stop_targets(monkeypatch):
+    async def make_wait():
+        return display_mod._StreamWait()
+
+    wait = asyncio.run(make_wait())
+    assert wait.loop.is_closed()
+    scope = "scope:closed-loop"
+    handle = display_mod.RuntimeHandle()
+    stop_shells = MagicMock()
+    monkeypatch.setattr(
+        "EvoScientist.backends.cancel_active_shell_processes", stop_shells
+    )
+    display_mod._register_stream_cancel_handle(scope, wait)
+    display_mod._register_stream_cancel_handle(scope, handle)
+
+    try:
+        display_mod.request_stream_cancel(scope)
+    finally:
+        display_mod._unregister_stream_cancel_handle(scope, wait)
+        display_mod._unregister_stream_cancel_handle(scope, handle)
+        display_mod.discard_stream_cancel(scope)
+
+    assert not wait.active
+    assert handle.cancelled()
+    stop_shells.assert_called_once()
+
+
 def test_a_stop_after_the_ignored_count_cancels_at_registration():
     scope = "scope:close"
     display_mod.request_stream_cancel(scope)

@@ -13,7 +13,7 @@ import time
 from collections.abc import Iterable
 
 from .launcher import SandboxRefused
-from .scope import Entry, Kind, Role
+from .scope import Entry, Kind, Role, WriteScope
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +31,19 @@ def gpu_nodes() -> list[str]:
     for pattern in GPU_NODES:
         found.update(glob.glob(pattern))
     return sorted(found)
+
+
+def missing_extra(scope: WriteScope) -> str | None:
+    """The refusal for an extra path that does not exist: neither launcher
+    can add one."""
+    for entry in scope.extra:
+        if not os.path.exists(entry.path):
+            return (
+                f"{entry.path} in extra_write_paths does not exist, and a path is "
+                "never widened to its parent. For a program that creates or "
+                "replaces a file there, name its folder."
+            )
+    return None
 
 
 def make_missing_folders(entries: Iterable[Entry]) -> None:

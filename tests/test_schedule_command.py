@@ -3,7 +3,7 @@
 from unittest.mock import MagicMock, patch
 
 from EvoScientist.paths import SessionDirs
-from tests.fakes.common import TEST_WORKSPACE
+from tests.fakes.common import TEST_WORKSPACE, printed
 
 
 def _ctx():
@@ -263,7 +263,7 @@ async def test_list_table_marks_graded_rows():
             "schedule": "0 9 * * *",
             "enabled": True,
             "next_run_date": "2026-06-25T09:00:00+00:00",
-            "metadata": {"name": "plain"},
+            "metadata": {"name": "sort [a-z]"},
         },
     ]
     with (
@@ -273,7 +273,8 @@ async def test_list_table_marks_graded_rows():
         await ScheduleCommand().execute(ctx, ["list"])
     table = ui.mount_renderable.call_args.args[0]
     rubric_col = next(c for c in table.columns if c.header == "Rubric")
-    assert list(rubric_col._cells) == ["yes", ""]
+    assert [str(cell) for cell in rubric_col.cells] == ["yes", ""]
+    assert "sort [a-z]" in printed(table)
 
 
 async def test_add_treats_last_rubric_flag_as_the_separator():
