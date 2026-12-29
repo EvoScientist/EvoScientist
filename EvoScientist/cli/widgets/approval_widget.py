@@ -125,9 +125,7 @@ class ApprovalWidget(AnswerList):
         and so does Enter until an arrow key has picked an answer."""
         self._pick(-1 if draft else 0, draft=draft)
         self.disabled = False
-        # Not focus(), which waits: a key would find neither this nor the input.
-        # Not scrolled, as in on_blur().
-        self.screen.set_focus(self, scroll_visible=False)
+        self._take_keyboard()
 
     def _pick(self, option: int, *, draft: bool) -> None:
         self._selected = option

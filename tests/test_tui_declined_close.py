@@ -1874,10 +1874,11 @@ async def test_after_a_spent_budget_a_config_rule_approval_is_not_held(
 
 
 @pytest.mark.parametrize("before", ["", "A line.\n\n" * 40], ids=["short", "full"])
-async def test_a_long_approval_keeps_its_options_on_screen(
-    monkeypatch, tmp_path, before
+@pytest.mark.parametrize("question", [False, True], ids=["approval", "question"])
+async def test_a_long_dialog_keeps_its_options_on_screen(
+    monkeypatch, tmp_path, question, before
 ):
-    """The approval, or text of the same turn, is what makes the chat scroll.
+    """The dialog, or text of the same turn, is what makes the chat scroll.
     A smaller terminal must not hide the options either."""
     from textual.events import Resize
     from textual.geometry import Size
@@ -1891,6 +1892,9 @@ async def test_a_long_approval_keeps_its_options_on_screen(
         "interrupt_id": "approval-1",
         "action_requests": [{"name": call["name"], "args": args}],
     }
+    if question:
+        pause = choices_interrupt(["PDF"])
+        pause["questions"][0]["question"] = brief
 
     chats = []
 
@@ -1904,7 +1908,7 @@ async def test_a_long_approval_keeps_its_options_on_screen(
 
     def options_shown(app):
         chat = app.query_one("#chat").region
-        options = list(app.query(".approval-option"))
+        options = [o for o in app.query(".approval-option, .ask-choice") if o.display]
         return bool(options) and all(
             option.region.height and chat.contains_region(option.region)
             for option in options

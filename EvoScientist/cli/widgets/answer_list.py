@@ -64,6 +64,15 @@ class AnswerList(Widget):
         be meant for the draft, and an approval's last answer is for the session."""
         self._selected = 1 if self._selected < 0 else (self._selected + step) % count
 
+    def _take_keyboard(self, field: Widget | None = None) -> None:
+        """Get the focus, or give it to a text *field*, with the answers on screen."""
+        if self.disabled:  # shown, but not open yet
+            return
+        self.parent.anchor()
+        # Not focus(), which waits: the next key would be lost, or go to the last
+        # question. Not scrolled to, which shows the start of a long dialog.
+        self.screen.set_focus(field or self, scroll_visible=False)
+
     def wait(self) -> None:
         """Leave the keyboard to the input until ``open()``."""
         self.disabled = True

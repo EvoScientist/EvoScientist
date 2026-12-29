@@ -230,14 +230,13 @@ class AskUserWidget(AnswerList):
                 if self._draft
                 else "↑/↓ select · Enter confirm · Esc cancel"
             )
-            # Not focus(), which waits: the next key would go to the last question.
-            self.screen.set_focus(self)
+            self._take_keyboard()
         elif self._text_input:
             self._open_field(self._text_input)
 
     def _open_field(self, field: Input) -> None:
         field.display = True
-        self.screen.set_focus(field)
+        self._take_keyboard(field)
         self._help.update("Enter confirm · Esc cancel")
 
     # ------------------------------------------------------------------

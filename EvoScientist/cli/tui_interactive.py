@@ -1644,9 +1644,6 @@ def run_textual_interactive(
             prompt = self.query_one("#prompt", ChatTextArea)
             prompt.disabled = True  # so it can't steal the focus
             dialog.open(draft=bool(prompt.text.strip()))
-            # The dialog has the keyboard, so it must be on screen.
-            chat = self.query_one("#chat", VerticalScroll)
-            self.call_after_refresh(chat.scroll_end, animate=False)
             return asyncio.get_running_loop().create_future()
 
         async def _wait_for_approval(self, approval_widget) -> Any:
@@ -3045,9 +3042,6 @@ def run_textual_interactive(
                             approval_w = ApprovalWidget(action_reqs)
                             try:
                                 await container.mount(approval_w)
-                                # It takes the keyboard, so its options must
-                                # be on screen.
-                                container.anchor()
                                 decided_event = await self._wait_for_approval(
                                     approval_w
                                 )

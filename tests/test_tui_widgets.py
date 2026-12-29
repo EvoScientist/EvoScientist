@@ -350,8 +350,6 @@ async def test_approval_keeps_its_options_on_screen_when_the_terminal_loses_focu
     app = Host()
     async with app.run_test() as pilot:
         chat = app.query_one(VerticalScroll)
-        chat.scroll_end(animate=False)
-        await pilot.pause()
         app.query_one(ApprovalWidget).open(draft=False)
         await pilot.pause()
         app.post_message(events.AppBlur())

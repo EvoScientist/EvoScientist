@@ -76,7 +76,8 @@ def _typing_at(app, pilot, clock, dialog):
             {"decisions": APPROVE},
         ),
         (
-            choices_interrupt(["PDF", "LaTeX"]),
+            # Longer than the screen.
+            choices_interrupt(["PDF\n" * 30, "LaTeX"]),
             "AskUserWidget",
             ["down", "enter"],
             {"answers": ["LaTeX"], "status": "answered"},
@@ -131,18 +132,23 @@ async def test_a_dialog_opens_two_seconds_after_the_last_key(
             await _until(lambda: app.query(f"{dialog}:focus-within"))
             # Only the dialog makes the chat longer than the screen.
             await _until(lambda: chat.max_scroll_y)
-            await _until(lambda: chat.can_view_entire(app.query_one(dialog)))
+            await _until(lambda: chat.scroll_y == chat.max_scroll_y)
             assert not row.border_title
             # Not even Tab brings the list back: it would take the arrow keys.
             await pilot.press("tab")
             assert not completions.display
             # It gives way to typing, and every key counts again.
-            await pilot.press("x")
+            await pilot.press("pageup", "x")
             await _type("backspace")
             await _type()
             assert not app.query(f"{dialog}:focus-within")
+            assert chat.scroll_y < chat.max_scroll_y
             clock.now += 0.5
             await _until(lambda: app.query(f"{dialog}:focus-within"))
+            # The chat goes to its answers at once, and stays there.
+            assert chat.scroll_y == chat.max_scroll_y
+            await pilot.pause()
+            assert chat.scroll_y == chat.max_scroll_y
             await pilot.press(*keys)
             await _until(lambda runs=runs: len(gateway.requests) == runs)
 
@@ -239,14 +245,17 @@ async def test_an_open_question_gives_way_to_typing(monkeypatch, workspace):
         return compose(self)
 
     monkeypatch.setattr(AskUserWidget, "compose", _type_while_it_mounts)
-    async with app.run_test(size=(80, 32)) as pilot:
+    async with app.run_test(size=(80, 20)) as pilot:
         prepare_app(app, workspace, gateway)
         _type = _typing_at(app, pilot, clock, "AskUserWidget")
+        chat = app.query_one("#chat")
         await pilot.press("g", "o", "enter", *"plo")
         await _until(lambda: app.query_one("#input-row").border_title)
+        chat.scroll_home(animate=False)
         clock.now += 2
         await _until(lambda: "Waits until you stop typing" in _shown(app))
         assert "delete all" in _shown(app)
+        assert chat.scroll_y == 0  # It waits, so the view stays.
         await _type()
         # It opened over a draft. Not every terminal tells when it has the focus again.
         await _type(AppBlur(), "enter")
@@ -257,15 +266,21 @@ async def test_an_open_question_gives_way_to_typing(monkeypatch, workspace):
         assert "loss?" in _shown(app)
         await _type("k")
         assert "your message" in _shown(app)
-        await pilot.press("up", "enter")
+        # A text field and the next question come on screen after scrolling up.
+        await pilot.press("pageup", "up", "enter")
         assert "your message" not in _shown(app)
+        assert chat.scroll_y == chat.max_scroll_y
         # A click or Shift+Tab doesn't leave a text field, which has its own Ctrl+V.
         app.copy_to_clipboard("1")
         await pilot.press("f")
         await pilot.click(".ask-question-text")
+        await pilot.press("pageup")
+        assert chat.scroll_y < chat.max_scroll_y
         for key in ("shift+tab", "ctrl+v", "enter"):
             app.post_message(Key(key, None))
         await _until(lambda: "PDF?" in _shown(app))
+        await pilot.pause()
+        assert chat.scroll_y == chat.max_scroll_y
         for key in ("up", "enter", *"speed", "enter"):
             app.post_message(Key(key, key if len(key) == 1 else None))
         await finish_turns(app, pilot)
