@@ -45,6 +45,7 @@ from .utils import (
     DisplayLimits,
     ToolStatus,
     _tool_path_arg,
+    approval_target,
     failure_summary,
     format_tool_compact,
     format_tool_compact_with_result,
@@ -1810,8 +1811,8 @@ def _prompt_hitl_approval(
     panel_text = Text()
     for i, req in enumerate(action_requests):
         name = req.get("name", "")
-        args = req.get("args", {})
-        desc = format_tool_compact(name, args if isinstance(args, dict) else {})
+        target = approval_target(name, req.get("args"))
+        desc = f"{name}: {target}" if target else name
         if panel_text.plain:
             panel_text.append("\n")
         panel_text.append(f"  {i + 1}. {desc}", style="yellow")
