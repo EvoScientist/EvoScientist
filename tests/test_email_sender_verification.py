@@ -12,12 +12,12 @@ DMARC = f"{GMAIL} dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=example.c
 
 
 class FakeImap:
-    """A mailbox with one unread message. ``polled`` is called once the poll
-    that found it is over."""
+    """A mailbox whose message is unread for *polls* polls. ``polled`` is called
+    once the last of them is over."""
 
-    def __init__(self, message: str, polled):
+    def __init__(self, message: str, polled, polls: int):
         self.message = message.encode()
-        self.unread = [b"1"]
+        self.unread = [b"1"] * polls
         self.polled = polled
 
     def login(self, *_args):
@@ -47,12 +47,12 @@ class FakeImap:
         return "OK", []
 
 
-async def _run(channel: EmailChannel, message: str) -> str | None:
+async def _run(channel: EmailChannel, message: str, *, polls: int = 1) -> str | None:
     """Start *channel* on a mailbox holding *message*: the sender it delivers
     the message from, or None when it ignores the message."""
     loop = asyncio.get_running_loop()
     polled = asyncio.Event()
-    imap = FakeImap(message, lambda: loop.call_soon_threadsafe(polled.set))
+    imap = FakeImap(message, lambda: loop.call_soon_threadsafe(polled.set), polls)
     channel.config.poll_interval = 0.01
     with patch("imaplib.IMAP4_SSL", return_value=imap):
         await channel.start()
@@ -182,6 +182,7 @@ async def test_on_for_an_unknown_provider_accepts_nobody(value):
         [f"{GMAIL}\r\n       spf=pass\r\n X-A:; dmarc=pass header.from=example.com"],
         [f"{DMARC}; dmarc=fail header.from=example.com"],
         [DMARC, "From: a@example.com"],
+        [DMARC, "Subject: not the signed one"],
         [DMARC.replace("=example.com", "=com")],
     ],
     ids=[
@@ -203,12 +204,24 @@ async def test_on_for_an_unknown_provider_accepts_nobody(value):
         "sender's line folded into the header",
         "two dmarc results",
         "two senders",
+        "two subjects",
         "dmarc for a top-level domain",
     ],
 )
-async def test_unverified_sender_is_ignored(headers, caplog):
+async def test_unverified_sender_is_ignored(headers, caplog, monkeypatch):
+    stored = []
+    monkeypatch.setattr(FakeImap, "store", lambda _s, *a: stored.append(a[1:]))
     assert not await _accepts(headers)
     assert "a@example.com" in caplog.text
+    assert stored == [("+FLAGS", "\\Seen")]
+
+
+async def test_refused_mail_left_unread_is_reported_once(caplog):
+    config = {"imap_host": "imap.gmail.com", "imap_username": "u", "mark_seen": False}
+    channel = EmailChannel(EmailConfig(allowed_senders={"a@example.com"}, **config))
+    message = "Message-ID: <1@x>\r\nFrom: a@example.com\r\n\r\nrun it"
+    assert await _run(channel, message, polls=2) is None
+    assert caplog.text.count("Email from a@example.com ignored") == 1
 
 
 async def test_attachments_from_outside_the_list_are_not_saved(tmp_path):

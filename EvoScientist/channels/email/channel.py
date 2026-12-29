@@ -77,7 +77,7 @@ def _sender_verified(msg, auth_server: str) -> bool:
     from the domain in its ``From`` header, which anyone can write."""
     senders = getaddresses([str(v) for v in msg.get_all("From", [])])
     results = msg.get_all("Authentication-Results", [])
-    if len(senders) != 1 or not results:
+    if len(senders) != 1 or len(msg.get_all("Subject", [])) > 1 or not results:
         return False
     # Servers add their header on top; the sender can have written lower ones.
     header = str(results[0])
@@ -96,6 +96,7 @@ def _sender_verified(msg, auth_server: str) -> bool:
     dmarc = [c for c in checks if c[0] == "dmarc" and c[1] in ("pass", "fail")]
     if dmarc:
         _, result, props = dmarc[0]
+        # rspamd names the domain that has the DMARC record, often a parent.
         return (
             len(dmarc) == 1
             and result == "pass"
@@ -153,6 +154,7 @@ class EmailChannel(Channel, PollingMixin):
     def __init__(self, config: EmailConfig):
         super().__init__(config)
         self._imap: imaplib.IMAP4_SSL | imaplib.IMAP4 | None = None
+        self._refused: set[str] = set()
 
     async def start(self) -> None:
         cfg = self.config
@@ -249,7 +251,10 @@ class EmailChannel(Channel, PollingMixin):
                     accepted = listed and (
                         not auth_server or _sender_verified(msg, auth_server)
                     )
-                    if listed and not accepted:
+                    # Refused mail that stays unread comes back at every poll.
+                    key = str(msg.get("Message-ID") or mid)
+                    if listed and not accepted and key not in self._refused:
+                        self._refused.add(key)
                         logger.warning(
                             f"Email from {from_addr} ignored: no result from "
                             f"{auth_server} verifies its sender. If that address "
