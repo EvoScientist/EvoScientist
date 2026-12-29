@@ -3383,7 +3383,7 @@ def run_textual_interactive(
                 graph_gateway, _close_target, _close_tid
             )
             await self._acknowledge_rubric(_close_tid)
-            return response
+            return state.with_media_notice(response)
 
         async def _run_turn(
             self,
@@ -3566,9 +3566,14 @@ def run_textual_interactive(
                 # Build channel callbacks (fire-and-forget to avoid blocking UI)
                 def _send_to_channel(coro, label: str) -> None:
                     loop = _ch_mod._bus_loop
-                    if not loop:
+                    try:
+                        if loop is None:
+                            raise RuntimeError("Channel loop is unavailable")
+                        future = asyncio.run_coroutine_threadsafe(coro, loop)
+                    except RuntimeError as exc:
+                        coro.close()
+                        _channel_logger.debug("%s send failed: %s", label, exc)
                         return
-                    future = asyncio.run_coroutine_threadsafe(coro, loop)
                     future.add_done_callback(
                         lambda f: (
                             _channel_logger.debug(

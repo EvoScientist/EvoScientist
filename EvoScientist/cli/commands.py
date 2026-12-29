@@ -18,7 +18,7 @@ import typer
 from rich.markup import escape
 from rich.table import Table
 
-from ..channels.logging_caps import scrub_url_secrets
+from ..channels.logging_caps import redact_secrets
 from ..commands.base import (
     ChannelRuntime,
     Command,
@@ -3702,7 +3702,7 @@ def _handled_failure_on_one_line(record: logging.LogRecord) -> logging.LogRecord
     try:
         for exc in _iter_tree(record.exc_info[1], context=True):
             text = " ".join(map(str.strip, str(exc).splitlines()))
-            text = _redact_api_keys(scrub_url_secrets(text))
+            text = _redact_api_keys(redact_secrets(text))
             reason = f"{type(exc).__name__}: {text}" if text else type(exc).__name__
             # Once per text: a wrapper often repeats that of the error it wraps.
             reasons.setdefault(text or reason, reason)
@@ -3749,7 +3749,7 @@ def _configure_logging():
             if record.levelno == logging.WARNING:
                 # Use Rich console to print dim warning
                 # Printed directly, so the formatter's scrub never sees it.
-                msg = scrub_url_secrets(record.getMessage())
+                msg = redact_secrets(record.getMessage())
                 console.print(
                     f"[dim yellow]\u26a0\ufe0f  Warning:[/dim yellow] [dim]{escape(msg)}[/dim]"
                 )
