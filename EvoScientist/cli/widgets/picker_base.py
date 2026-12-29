@@ -27,6 +27,8 @@ from textual.containers import Container
 from textual.widget import Widget
 from textual.widgets import Static
 
+from .chat_scroll import keep_start_in_view
+
 if TYPE_CHECKING:
     from textual import events
     from textual.app import ComposeResult
@@ -289,6 +291,14 @@ class TagCheckboxBrowserBase(PickerWidgetBase):
         else:
             self._render_checkbox_list()
 
+    def _show_other_list(self) -> None:
+        """Render the rows of the phase just entered, and show them from the first."""
+        # Textual looks for a row in the wrong place while its list is scrolled.
+        for rows in self.query(".browser-rows"):
+            rows.scroll_home(animate=False, immediate=True)
+        self._refresh_view()
+        keep_start_in_view(self)
+
     def _render_tag_picker(self) -> None:
         if self._title_widget:
             self._title_widget.update("Filter by tag:")
@@ -407,7 +417,7 @@ class TagCheckboxBrowserBase(PickerWidgetBase):
             self._phase = 2
             self._selected = 0
             self._checked = set()
-            self._refresh_view()
+            self._show_other_list()
         else:
             items = [
                 self._filtered_items[i]
@@ -422,6 +432,6 @@ class TagCheckboxBrowserBase(PickerWidgetBase):
             self._phase = 1
             self._selected = 0
             self._checked = set()
-            self._refresh_view()
+            self._show_other_list()
         else:
             self._post_cancelled()

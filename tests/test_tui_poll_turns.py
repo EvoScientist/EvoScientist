@@ -751,7 +751,14 @@ async def test_a_channel_turn_waits_for_a_notifier_turn_that_took_the_app_first(
 async def test_ctrl_c_before_notifier_request_requeues_the_batch(
     monkeypatch, workspace
 ):
-    """Post Ctrl+C through the pump during batching, before the notifier sends."""
+    """Post Ctrl+C through the pump during batching, before the notifier sends.
+    The turn runs again later, so its chat is not told that it ended."""
+    from EvoScientist.cli import channel as channel_mod
+
+    told = []
+    monkeypatch.setattr(
+        channel_mod, "publish_to_channel_origin", lambda _tid, text: told.append(text)
+    )
     monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0.3)
     ready = asyncio.Event()
     entered = asyncio.Event()
@@ -777,6 +784,7 @@ async def test_ctrl_c_before_notifier_request_requeues_the_batch(
             await _until(lambda: not app._busy and app._run_task is None)
             assert runs.started == []
             await _until(lambda: has_pending_notifications(tid))
+            assert not any(told)
 
             # A reader racing the requeued batch must not add the same run twice.
             await async_notifier.enqueue_completions_from_state(

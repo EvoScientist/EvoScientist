@@ -285,28 +285,78 @@ class TestToolCallWidget(unittest.TestCase):
         assert w._result_summary() == "done"
 
 
-@unittest.skipUnless(_has_textual, "textual not installed")
-class TestApprovalWidgetCommandExtraction(unittest.TestCase):
-    """ApprovalWidget's compact-line command extraction.
+@pytest.mark.skipif(not _has_textual, reason="textual not installed")
+@pytest.mark.parametrize(
+    ("requests", "shown"),
+    [
+        ([("execute", {"command": "ls [a-z]*"})], ["ls [a-z]*"]),
+        ([("execute", {"command": "make x " * 40})], ["make x " * 40]),
+        (
+            [
+                (
+                    "start_async_task",
+                    {
+                        "subagent_type": "a",
+                        "description": "# Task\nCite [/p]\n" + "x " * 99,
+                    },
+                )
+            ],
+            ["a: # Task Cite [/p] " + "x " * 99],
+        ),
+        (
+            [
+                ("execute", {"command": "ls"}),
+                ("delete", {"file_path": "/results/run-3"}),
+            ],
+            ["1. execute: ls", "2. delete: /results/run-3"],
+        ),
+    ],
+)
+async def test_approval_widget_shows_what_is_approved(requests, shown):
+    from textual.app import App
+    from textual.widgets import Static
 
-    ``compose()`` itself needs a mounted App (it opens a Container context
-    manager), so — per the widget's existing style of unit-testing its
-    private helpers directly (see TestToolCallWidget) — these exercise the
-    extraction helper `compose()` calls rather than the full render.
-    """
+    from EvoScientist.cli.widgets.approval_widget import ApprovalWidget
 
-    def test_extract_command_falls_back_to_file_path(self):
-        # deepagents 0.7.0's `delete` tool uses `file_path`, not `command`/
-        # `path` — without this fallback the approval prompt shows only the
-        # tool name and hides the deletion target.
-        from EvoScientist.cli.widgets.approval_widget import ApprovalWidget
+    class Host(App):
+        def compose(self):
+            yield ApprovalWidget([{"name": n, "args": a} for n, a in requests])
 
-        assert (
-            ApprovalWidget._extract_command({"file_path": "/results/run-3"})
-            == "/results/run-3"
-        )
-        assert ApprovalWidget._extract_command({"path": "/out.txt"}) == "/out.txt"
-        assert ApprovalWidget._extract_command({"command": "ls", "path": "/x"}) == "ls"
+    app = Host()
+    async with app.run_test():
+        for line, text in zip(
+            app.query(".approval-command").results(Static), shown, strict=True
+        ):
+            # What is on screen: a clipped or cut-off line would miss some of it.
+            rows = [line.render_line(y).text for y in range(line.region.height)]
+            assert " ".join(rows).split() == text.split()
+
+
+@pytest.mark.skipif(not _has_textual, reason="textual not installed")
+async def test_approval_keeps_its_options_on_screen_when_the_terminal_loses_focus():
+    from textual import events
+    from textual.app import App
+    from textual.containers import VerticalScroll
+
+    from EvoScientist.cli.widgets.approval_widget import ApprovalWidget
+
+    class Host(App):
+        def compose(self):
+            with VerticalScroll():
+                yield ApprovalWidget(
+                    [{"name": "execute", "args": {"command": "make\n" * 60}}]
+                )
+
+    app = Host()
+    async with app.run_test() as pilot:
+        chat = app.query_one(VerticalScroll)
+        chat.scroll_end(animate=False)
+        await pilot.pause()
+        app.post_message(events.AppBlur())
+        await pilot.pause()
+        await pilot.wait_for_scheduled_animations()
+        assert app.query_one(ApprovalWidget).has_focus
+        assert chat.is_vertical_scroll_end
 
 
 @pytest.mark.skipif(not _has_textual, reason="textual not installed")
