@@ -114,9 +114,9 @@ def _moved_pairs(
 
 async def move_checkpoints(move: Move) -> int:
     """Re-point every checkpoint row of the old folder's threads in
-    ``sessions.db``, every row of a thread and not only its newest (readers
-    take the newest stamped row, or the highest ``assistant_id`` over all of
-    them): their folders, and the workspace assistant they name. The
+    ``sessions.db``, every row of a thread and not only its newest (its folders
+    and its assistant can each be read from an older row, behind state updates
+    that do not name it): their folders, and the workspace assistant they name. The
     threads are found before any lock is taken, then rewritten one
     transaction each: the write lock holds back every other project's
     checkpoints. Returns the number of threads changed."""

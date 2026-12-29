@@ -14,11 +14,11 @@ from importlib.metadata import version as _pkg_version
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
-import click
 import typer
 from rich.markup import escape
 from rich.table import Table
 
+from ..channels.logging_caps import redact_secrets
 from ..commands.base import (
     ChannelRuntime,
     Command,
@@ -33,6 +33,7 @@ from ..gateway import (
     ThreadBusyError,
 )
 from ..llm.context_window import DEFAULT_CONTEXT_WINDOW_FALLBACK, resolve_context_window
+from ..llm.errors import _redact_api_keys
 from ..paths import (
     SessionDirs,
     Workspace,
@@ -41,6 +42,7 @@ from ..paths import (
 )
 from ..runtime import AsyncRuntime
 from ..stream.console import console
+from ..stream.utils import truncate
 from . import (
     acp_cmd,  # noqa: F401 — registers `EvoSci acp`
     async_notifier,
@@ -100,11 +102,11 @@ def _close_cli_async_runtime(runtime: AsyncRuntime) -> None:
     try:
         runtime.close()
     except TimeoutError as exc:
-        click.echo(
+        typer.echo(
             f"Error: Async runtime shutdown did not complete: {exc}",
             err=True,
         )
-        raise click.exceptions.Exit(1) from None
+        raise typer.Exit(1) from None
 
 
 def _get_cli_async_runtime(ctx: typer.Context) -> AsyncRuntime:
@@ -3672,24 +3674,39 @@ def _main_callback(
         )
 
 
-# Upstream's logger and its two records for a grader attempt that raised.
-_GRADER_LOGGER = "deepagents.middleware.rubric"
-_GRADER_FAILURE_RECORDS = ("grader failed", "coverage retry raised")
+# Failures a run carries on after, by logger: a grader attempt or a tool that raised.
+_HANDLED_FAILURES = {
+    "deepagents.middleware.rubric": ("grader failed", "coverage retry raised"),
+    "EvoScientist.middleware.tool_error_handler": ("raised an exception",),
+}
 
 
-def _grader_failure_on_one_line(record: logging.LogRecord) -> logging.LogRecord:
-    """A copy of upstream's grader-failure record with the reason instead of the traceback.
+def _handled_failure_on_one_line(record: logging.LogRecord) -> logging.LogRecord:
+    """A copy of a handled failure's record with the reason instead of the traceback.
 
-    The verdict already says why; the record itself keeps its traceback for other handlers.
+    The record itself keeps its traceback for other handlers.
     """
-    if record.name != _GRADER_LOGGER or not record.exc_info:
+    markers = _HANDLED_FAILURES.get(record.name, ())
+    if not record.exc_info or not any(
+        marker in record.getMessage() for marker in markers
+    ):
         return record
-    message = record.getMessage()
-    if not any(marker in message for marker in _GRADER_FAILURE_RECORDS):
+
+    from ..middleware.model_retry import _iter_tree
+
+    reasons: dict[str, str] = {}
+    try:
+        for exc in _iter_tree(record.exc_info[1], context=True):
+            text = " ".join(map(str.strip, str(exc).splitlines()))
+            text = _redact_api_keys(redact_secrets(text))
+            reason = f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+            # Once per text: a wrapper often repeats that of the error it wraps.
+            reasons.setdefault(text or reason, reason)
+    except Exception:  # an error that cannot be read is printed in full
         return record
-    exc = record.exc_info[1]
+    line = f"{record.getMessage()}: {' Caused by: '.join(reasons.values())}"
     short = copy.copy(record)
-    short.msg = f"{message}: {type(exc).__name__}: {exc}"
+    short.msg = truncate(line, 1000, "... (truncated)")
     short.args = None
     short.exc_info = None
     short.exc_text = None
@@ -3703,7 +3720,6 @@ def _configure_logging():
     from ..channels.logging_caps import (
         quiet_credential_url_loggers,
         redact_root_handlers,
-        redact_secrets,
     )
     from ..config import get_effective_config
 
@@ -3725,7 +3741,7 @@ def _configure_logging():
 
         def emit(self, record: logging.LogRecord) -> None:
             if not verbose_logging:
-                record = _grader_failure_on_one_line(record)
+                record = _handled_failure_on_one_line(record)
             if record.levelno == logging.WARNING:
                 # Use Rich console to print dim warning
                 # Printed directly, so the formatter's scrub never sees it.

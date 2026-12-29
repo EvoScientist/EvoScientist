@@ -1,8 +1,4 @@
-"""Unit tests for TUI widgets.
-
-Tests widget construction, state transitions, and public APIs
-without requiring a running Textual app (no Textual pilot needed).
-"""
+"""Unit tests for TUI widgets: construction, state transitions, and public APIs."""
 
 from __future__ import annotations
 
@@ -311,6 +307,35 @@ class TestApprovalWidgetCommandExtraction(unittest.TestCase):
         )
         assert ApprovalWidget._extract_command({"path": "/out.txt"}) == "/out.txt"
         assert ApprovalWidget._extract_command({"command": "ls", "path": "/x"}) == "ls"
+
+
+@pytest.mark.skipif(not _has_textual, reason="textual not installed")
+@pytest.mark.parametrize("text", ["ls [a-z][A-Z]*", "dir [/s]"])
+async def test_a_dialog_shows_the_text_as_it_is(text):
+    """An approval's command, a question and its choices."""
+    from textual.app import App
+
+    from EvoScientist.cli.widgets.approval_widget import ApprovalWidget
+    from EvoScientist.cli.widgets.ask_user_widget import AskUserWidget
+
+    question = {
+        "type": "multiple_choice",
+        "question": text,
+        "choices": [{"value": text}],
+    }
+
+    class Host(App):
+        def compose(self):
+            yield ApprovalWidget([{"name": "execute", "args": {"command": text}}])
+            yield AskUserWidget([question])
+
+    app = Host()
+    async with app.run_test() as pilot:
+        for _ in range(2):
+            for part in (".approval-command", ".ask-question-text", ".ask-choice"):
+                assert text in app.query(part).first().render_line(0).text
+            app.query_one(AskUserWidget).action_move_down()  # writes them again
+            await pilot.pause()
 
 
 @unittest.skipUnless(_has_textual, "textual not installed")
