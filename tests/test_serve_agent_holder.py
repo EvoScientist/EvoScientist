@@ -602,7 +602,7 @@ def test_serve_channel_new_and_resume_switch_threads(capsys):
         msg = ChannelMessage(
             msg_id=f"msg-{content}",
             content=content,
-            sender="channel-user",
+            sender="user [/s]",
             channel_type="telegram",
             metadata={},
             channel_ref=None,
@@ -631,11 +631,16 @@ def test_serve_channel_new_and_resume_switch_threads(capsys):
         assert state.thread_id == runtime.thread_id == "old-tid"
 
         _send("/mcp add")
+        run_streaming.assert_not_called()
 
-    run_streaming.assert_not_called()
+        run_streaming.return_value = "ok"
+        _send("hello")
+
     shown = plain(capsys.readouterr().out)
     assert "[serve] New thread: new-tid" in shown
     assert "Usage: /mcp add <name> <command-or-url> [args...]" in shown
+    assert "[telegram] user [/s]: hello" in shown
+    assert shown.count("[telegram] Replied to user [/s]") == 4
 
 
 def test_serve_process_message_reports_slash_dispatch_error_without_fallback():

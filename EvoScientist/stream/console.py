@@ -18,6 +18,7 @@ from rich.text import Text  # type: ignore[import-untyped]
 console = Console(
     legacy_windows=(sys.platform == "win32"),
     no_color=os.getenv("NO_COLOR") is not None,
+    emoji=False,  # Rich would turn a ":key:" in a message into an emoji.
 )
 
 

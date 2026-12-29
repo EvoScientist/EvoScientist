@@ -29,9 +29,8 @@ class SessionEventSink:
 
     Args:
         fallback_display: Optional ``(text, style)`` callback the frontend
-            supplies to render a model-fallback notice (Rich: ``console.print``;
-            TUI: append a system message). ``None`` renders to the shared
-            Rich console.
+            supplies to render a model-fallback notice (TUI: append a system
+            message). ``None`` renders to the shared Rich console.
     """
 
     def __init__(
@@ -60,13 +59,13 @@ class SessionEventSink:
         with self._lock:
             fallback_display = self._fallback_display
         if fallback_display is None:
-            console.print(text, style=style)
+            console.print(text, style=style, markup=False)
             return
         try:
             fallback_display(text, style)
         except Exception:
             logger.warning("Fallback display callback failed", exc_info=True)
-            console.print(text, style=style)
+            console.print(text, style=style, markup=False)
 
     # --- MiddlewareEventSink write side (any thread) ---------------------
     def on_tool_selection_started(self, total_tools: int) -> None:

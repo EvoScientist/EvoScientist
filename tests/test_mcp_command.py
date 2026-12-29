@@ -2,6 +2,7 @@
 
 import io
 import threading
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -44,9 +45,14 @@ class TestMCPCommandDispatch:
             "srv[a]": {"transport": "stdio", "tools": ["read_[a-z]*"]},
             "srv2": {"transport": "stdio"},
         }
-        with patch("EvoScientist.mcp.load_mcp_config", return_value=cfg):
+        path = Path("cfg [a]/mcp.yaml")
+        with (
+            patch("EvoScientist.mcp.load_mcp_config", return_value=cfg),
+            patch("EvoScientist.mcp.client.USER_MCP_CONFIG", path),
+        ):
             await MCPCommand().execute(ctx, [view])
             output = CliRunner().invoke(app, ["mcp", view]).output
+        assert f"Config file: {path}" in plain(output)
         tables = [printed(c.args[0]) for c in ui.mount_renderable.call_args_list]
         for shown in ("".join(tables), plain(output)):
             assert shown.count("srv[a]") == 1
@@ -63,15 +69,37 @@ class TestMCPCommandDispatch:
         output = CliRunner().invoke(app, ["mcp", view]).output
         assert "mcp add <name> <command-or-url> [args...]" in plain(output)
 
-    def test_an_edit_is_shown_as_typed(self):
+    @pytest.mark.parametrize(
+        ("command", "shown"),
+        [
+            ("add new[/s] echo", "Added MCP server: new[/s] (stdio)"),
+            ("add new[/s] echo -T [/x]", "Unknown transport '[/x]'"),
+            (
+                "edit srv[/s] --tools read_[a-z]*",
+                "Updated MCP server: srv[/s] tools: ['read_[a-z]*']",
+            ),
+            ("edit srv[/s] --transport [/x]", "Unknown transport '[/x]'"),
+            ("edit gone[/s] -t none", "MCP server 'gone[/s]' not found"),
+            ("remove srv[/s]", "Removed MCP server: srv[/s]"),
+            ("remove gone[/s]", "Server not found: gone[/s]"),
+            ("config gone[/s]", "Server not found: gone[/s]"),
+            ("config", "Skipped bad[/s]: it has no settings Skipped 12306:"),
+            ("list", "Skipped bad[/s]: it has no settings Skipped 12306:"),
+        ],
+    )
+    def test_cli_messages_show_square_brackets(
+        self, monkeypatch, tmp_path, command, shown
+    ):
         from typer.testing import CliRunner
 
         from EvoScientist.cli import app
 
-        edit = ["mcp", "edit", "srv", "--tools", "read_[a-z]*"]
-        with patch("EvoScientist.mcp.edit_mcp_server"):
-            output = CliRunner().invoke(app, edit).output
-        assert "read_[a-z]*" in plain(output)
+        cfg = tmp_path / "mcp.yaml"
+        # YAML reads an unquoted 12306 as a number.
+        cfg.write_text("srv[/s]: {transport: stdio, command: echo}\nbad[/s]:\n12306:\n")
+        monkeypatch.setattr("EvoScientist.mcp.client.USER_MCP_CONFIG", cfg)
+        output = CliRunner().invoke(app, ["mcp", *command.split()]).output
+        assert shown in plain(output)
 
     async def test_add_subcommand_dispatches(self):
         from EvoScientist.commands.implementation.mcp import MCPCommand

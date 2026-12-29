@@ -43,8 +43,8 @@ def _mcp_list_servers() -> None:
     if config:
         console.print(table)
     for name, reason in skipped.items():
-        console.print(f"[yellow]Skipped {name}:[/yellow] {reason}")
-    console.print(f"\n[dim]Config file: {USER_MCP_CONFIG}[/dim]")
+        console.print(f"[yellow]Skipped {escape(str(name))}:[/yellow] {reason}")
+    console.print(f"\nConfig file: {USER_MCP_CONFIG}", style="dim", markup=False)
     console.print()
 
 
@@ -59,13 +59,13 @@ def _mcp_add_server_from_kwargs(
     try:
         entry = add_mcp_server(**kwargs)
         console.print(
-            f"[green]Added MCP server:[/green] [cyan]{kwargs['name']}[/cyan] ({entry['transport']})"
+            f"[green]Added MCP server:[/green] [cyan]{escape(kwargs['name'])}[/cyan] ({entry['transport']})"
         )
         if show_reload_hint:
             console.print("[dim]Reload with /new to apply.[/dim]")
         return True
     except ValueError as exc:
-        console.print(f"[red]{exc}[/red]")
+        console.print(f"[red]{escape(str(exc))}[/red]")
         return False
 
 
@@ -86,17 +86,14 @@ def _mcp_edit_server_fields(
 
     try:
         edit_mcp_server(name, **fields)
-        console.print(f"[green]Updated MCP server:[/green] [cyan]{name}[/cyan]")
+        console.print(f"[green]Updated MCP server:[/green] [cyan]{escape(name)}[/cyan]")
         for k, v in fields.items():
             console.print(f"  [dim]{k}:[/dim] {escape(str(v))}")
         if show_reload_hint:
             console.print("[dim]Reload with /new to apply.[/dim]")
         return True
-    except KeyError as exc:
-        console.print(f"[red]{exc}[/red]")
-        return False
-    except ValueError as exc:
-        console.print(f"[red]{exc}[/red]")
+    except (KeyError, ValueError) as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
         return False
 
 
@@ -110,12 +107,14 @@ def _mcp_remove_server(name: str, *, show_reload_hint: bool = False) -> bool:
         return False
 
     if remove_mcp_server(clean_name):
-        console.print(f"[green]Removed MCP server:[/green] [cyan]{clean_name}[/cyan]")
+        console.print(
+            f"[green]Removed MCP server:[/green] [cyan]{escape(clean_name)}[/cyan]"
+        )
         if show_reload_hint:
             console.print("[dim]Reload with /new to apply.[/dim]")
         return True
 
-    console.print(f"[red]Server not found:[/red] {clean_name}")
+    console.print(f"[red]Server not found:[/red] {escape(clean_name)}")
     return False
 
 
@@ -173,7 +172,7 @@ def _show_mcp_config(name: str = "", *, show_blank_line: bool = True) -> str:
 
     name = name.strip()
     if name and name not in config and name not in skipped:
-        console.print(f"[red]Server not found:[/red] {name}")
+        console.print(f"[red]Server not found:[/red] {escape(name)}")
         if show_blank_line:
             console.print()
         return "missing"
@@ -183,9 +182,9 @@ def _show_mcp_config(name: str = "", *, show_blank_line: bool = True) -> str:
     for srv_name, srv in servers.items():
         _render_mcp_server_config_table(srv_name, srv)
     for srv_name, reason in skipped.items():
-        console.print(f"[yellow]Skipped {srv_name}:[/yellow] {reason}")
+        console.print(f"[yellow]Skipped {escape(str(srv_name))}:[/yellow] {reason}")
 
-    console.print(f"[dim]Config file: {USER_MCP_CONFIG}[/dim]")
+    console.print(f"Config file: {USER_MCP_CONFIG}", style="dim", markup=False)
     if show_blank_line:
         console.print()
     return "ok"

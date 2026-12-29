@@ -1,6 +1,6 @@
 """Tests for the Rich CLI CommandUI adapter."""
 
-import io
+import asyncio
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -46,15 +46,15 @@ class TestBasicIO:
         ui.append_system("info")
         assert console.print.call_args.kwargs["style"] == "dim"
 
-    async def test_square_brackets_are_shown(self):
+    async def test_text_is_shown_as_it_is(self, capsys):
         from EvoScientist.cli.rich_command_ui import RichCLICommandUI
+        from EvoScientist.stream.console import console
 
-        out = io.StringIO()
-        ui = RichCLICommandUI(Console(file=out, width=200))
-        ui.append_system("Usage: /mcp add <name> <command-or-url> [args...]")
+        ui = RichCLICommandUI(console)
+        ui.append_system("filter a:x:b :key: [a-z]")
         await ui.wait_for_model_pick([("qwen[fast]", "qwen", "custom")], None, None)
-        shown = plain(out.getvalue())
-        assert "<command-or-url> [args...]" in shown
+        shown = plain(capsys.readouterr().out)
+        assert "filter a:x:b :key: [a-z]" in shown
         assert "qwen[fast]" in shown
         assert "/model <name> [provider] [--save]" in shown
 
@@ -328,8 +328,8 @@ class TestPhaseCMigrated:
         picker.assert_called_once()
 
 
-def test_new_and_resume_show_square_brackets(monkeypatch, tmp_path, capsys):
-    from EvoScientist.cli import interactive
+def test_a_session_shows_square_brackets(monkeypatch, tmp_path, capsys):
+    from EvoScientist.cli import channel, interactive
     from EvoScientist.config import EvoScientistConfig
     from EvoScientist.gateway import RuntimeGateways
     from EvoScientist.paths import SessionDirs, Workspace
@@ -341,15 +341,35 @@ def test_new_and_resume_show_square_brackets(monkeypatch, tmp_path, capsys):
     store = FakeThreadStore(
         resolved_thread_id="tid", messages=[AIMessage(content=[thinking])]
     )
-    typed = AsyncMock(side_effect=["/new", "/resume tid", EOFError])
+    lines = ["/new", "/resume tid"]
+
+    async def typed(*_a, **_kw):
+        if lines:
+            return lines.pop(0)
+        chat = channel.ChannelMessage("m", "/mcp add", "u1", "telegram", chat_id="c1")
+        await asyncio.wait([channel._enqueue_channel_message(chat)], timeout=10)
+        channel._pop_channel_response("m")
+        channel.forget_channel_origin("tid")
+        raise EOFError
+
+    def load_agent(*, on_mcp_progress, **_kw):
+        # YAML reads an unquoted 12306 as a number.
+        for name in ("srv[a]", 12306):
+            on_mcp_progress("success", name, "2")
+            on_mcp_progress("error", name, "no answer")
+        return object()
+
+    def gateways(*_a, events, **_kw):
+        events.emit_fallback_notice("Primary model failed: [type=missing]")
+        gateway = FakeGraphGateway(thread_store=store)
+        return RuntimeGateways(graph_gateway=gateway, thread_store=store)
+
     for name, fake in {
         "PromptSession": lambda **_kw: SimpleNamespace(prompt_async=typed),
         "patch_stdout": lambda **_kw: nullcontext(),
         "get_checkpointer": nullcontext,
-        "_load_agent": lambda **_kw: object(),
-        "create_runtime_gateways_for_config": lambda *_a, **_kw: RuntimeGateways(
-            graph_gateway=FakeGraphGateway(thread_store=store), thread_store=store
-        ),
+        "_load_agent": load_agent,
+        "create_runtime_gateways_for_config": gateways,
         "build_session_status_snapshot": AsyncMock(return_value=status_snapshot()),
     }.items():
         monkeypatch.setattr(interactive, name, fake)
@@ -359,3 +379,8 @@ def test_new_and_resume_show_square_brackets(monkeypatch, tmp_path, capsys):
     shown = plain(capsys.readouterr().out)
     assert shown.count("Workspace: proj [old]") == 2
     assert "dir [/s] in [a-z]*" in shown
+    for name in ("srv[a]", "12306"):
+        assert f"MCP {name} (2 tools)" in shown
+        assert f"MCP {name} failed: no answer" in shown
+    assert "Primary model failed: [type=missing]" in shown
+    assert "Usage: /mcp add <name> <command-or-url> [args...]" in shown

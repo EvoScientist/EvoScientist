@@ -102,11 +102,12 @@ def test_single_shot_echo_cuts_a_long_prompt(monkeypatch, tmp_path):
         object(),
         prompt,
         "thread-1",
-        dirs=SessionDirs(Workspace(tmp_path)),
+        dirs=SessionDirs(Workspace(tmp_path / "proj [old]")),
         runtime_gateways=SimpleNamespace(graph_gateway=None),
     )
 
-    shown = out.getvalue().replace("\n", "")
+    shown = _ANSI_RE.sub("", out.getvalue()).replace("\n", "")
     assert "x" * 500 + "\u2026 (1500 chars total)" in shown
     assert "TAIL" not in shown
+    assert "proj [old]" in shown
     assert sent["message"] == prompt
