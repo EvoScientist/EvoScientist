@@ -29,7 +29,7 @@ Connect EvoScientist to messaging platforms so they share the same agent core, m
 - **Deduplication & debounce:** Duplicate platform message IDs are ignored, and rapid consecutive messages from the same sender in the same chat are merged before reaching the agent.
 - **Access control (`*_allowed_senders`, `*_allowed_channels`):** Empty allows everyone, so **always set an allowlist on any persistent deployment.** Tokens are never logged at `INFO` level, and channels with a public webhook (WeCom, Official Account, Feishu webhook mode) refuse to start without the keys that prove a message comes from the platform.
 - **Secrets in logs:** Channel secrets from the config, proxy passwords, and the access tokens and connection tickets EvoScientist fetches itself are written as `***` in log output, and so are the login and query of URLs. Outside a URL, values shorter than 12 characters are left as is, and so are tokens that a platform's SDK fetches for itself.
-- **Direct messages (`dm_policy`):** `allowlist` (default) applies `*_allowed_senders` to DMs too. `open` lets anyone DM the bot even when an allowlist is set; group messages are still checked.
+- **Direct messages (`dm_policy`):** `allowlist` (default) applies `*_allowed_senders` to DMs too. `open` lets anyone DM the bot even when an allowlist is set; group messages are still checked. Personal WeChat has its own setting, `wechat_personal_dm_policy`, and always applies a non-empty `wechat_allowed_senders`.
 - **Group mention gating (`require_mention`):** With `group` (default), the bot replies in group chats only when `@mentioned`; DMs need no mention. `always` requires a mention in DMs too; `off` replies to every message. With `group` or `always`, recent group messages are buffered so the agent has context when mentioned. In groups the agent also sees the sender's ID (`[from: <id>] …`), except on a message that starts with `/skill-name`.
 - **Formatting & chunking:** Outbound Markdown is converted to each platform's native format, split cleanly without breaking code blocks when possible, and retried on transient network errors.
 - **Voice messages:** Platforms marked *Voice R* below are transcribed to text when the `stt` extra is installed and `stt_enabled` is `true`.
@@ -120,10 +120,10 @@ Each block below shows the `config.yaml` keys. `EvoSci channel setup` asks for e
   channel_enabled: "wechat"
   wechat_backend: "personal"
   wechat_personal_account_id: "..."          # printed by --qr-login
-  wechat_personal_dm_policy: "open"          # open | allowlist
+  wechat_personal_dm_policy: "open"          # open | allowlist; both apply wechat_allowed_senders
   wechat_personal_group_policy: "disabled"   # disabled | allowlist | open
   wechat_personal_group_allowed: ""
-  wechat_allowed_senders: ""
+  wechat_allowed_senders: ""                 # setup shows your own ID after the scan; the log names refused senders
   ```
 - **WeCom (`wechat_backend: "wecom"`):** In the [WeCom Admin Console](https://work.weixin.qq.com) → **App Management**, create a custom app and copy the **Corp ID**, **AgentId**, and **Secret**. In the app's **Receive Messages → Set API Receive**, set the URL to `http://<host>:9000/wechat/callback` and copy the **Token** and **EncodingAESKey**; the bot refuses to start without them, and has to be running when you save the page. **Add your server's public IP to Trusted IP** (otherwise calls fail with error `60020`).
   ```yaml
