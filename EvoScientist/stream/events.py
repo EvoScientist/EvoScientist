@@ -783,6 +783,13 @@ class _V3EventProcessor:
                     # Streamed messages are already delivered: remember them
                     # so a later resume does not deliver them again.
                     self._mark_value_messages_seen(_event_data(event))
+                # Results that came without a tool run, as for a call cut off.
+                state = _as_raw_map(_event_data(event)) or {}
+                events.extend(
+                    self.late_tool_results(
+                        state.get("messages"), self.open_tool_calls()
+                    )
+                )
             return events
         if method == "input.requested":
             return self._process_input_requested(event.get("params"), namespace)
@@ -1076,7 +1083,7 @@ class _V3EventProcessor:
         every turn, and a run can fail before its own call is stored. Messages
         the harness adds mid-run (a rubric revision) do not start a turn.
         """
-        if not isinstance(messages, list):
+        if not call_ids or not isinstance(messages, list):
             return []
         subagent = self.subagents.resolve(subagent_path) if subagent_path else None
         if subagent_path and subagent is None:
