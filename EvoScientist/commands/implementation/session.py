@@ -5,10 +5,9 @@ import inspect
 from pathlib import PurePath
 from typing import ClassVar
 
-from rich.table import Table
-
 from ...gateway import GraphGateway, GraphTarget
 from ...paths import SessionDirs
+from ...stream.console import PlainTable
 from ..base import Argument, Command, CommandContext
 from ..manager import manager
 
@@ -121,7 +120,7 @@ class ThreadsCommand(Command):
         # Use protocol property to adapt output for non-interactive UIs (channels)
         is_channel = not ctx.ui.supports_interactive
 
-        table = Table(title="Sessions", show_header=True, header_style="bold cyan")
+        table = PlainTable(title="Sessions", show_header=True, header_style="bold cyan")
         table.add_column("ID", style="bold", no_wrap=True)
         table.add_column(
             "Preview", style="dim", max_width=40 if is_channel else 50, no_wrap=True

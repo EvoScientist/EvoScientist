@@ -11,12 +11,13 @@ import pytest
 import EvoScientist.ccproxy_manager as ccproxy_mod
 from EvoScientist.cli import commands
 from EvoScientist.paths import SessionDirs, Workspace
+from tests.fakes.common import plain
 from tests.fakes.serve import run_serve_once, serve_config
 
 
-def test_serve_workdir_has_highest_priority(monkeypatch, tmp_path):
+def test_serve_workdir_has_highest_priority(monkeypatch, tmp_path, capsys):
     cfg_ws = tmp_path / "cfg_ws"
-    cli_ws = tmp_path / "cli_ws"
+    cli_ws = tmp_path / "cli [ws]"
     config = serve_config(default_workdir=str(cfg_ws), channel_send_thinking=True)
 
     order, captured = run_serve_once(
@@ -30,6 +31,7 @@ def test_serve_workdir_has_highest_priority(monkeypatch, tmp_path):
     assert captured["workspace"] == Workspace(expected)
     assert captured["dirs"] == SessionDirs(Workspace(expected))
     assert captured["media_dir"] == Workspace(expected).media_dir
+    assert "cli [ws]" in plain(capsys.readouterr().out)
     assert cli_ws.is_dir()
     assert ("ensure_dirs", None) in order
 
