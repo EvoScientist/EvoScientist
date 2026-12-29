@@ -133,7 +133,12 @@ def _file_events(tool, path):
     ]
 
 
-def test_serve_attaches_async_plot_to_the_parent_reply(monkeypatch, workspace):
+@pytest.mark.parametrize(
+    "response", ["Plot ready", ""], ids=["with-text", "media-only"]
+)
+def test_serve_attaches_async_plot_to_the_parent_reply(
+    monkeypatch, workspace, response
+):
     from EvoScientist.cli import async_notifier
     from EvoScientist.cli.commands import _serve_drain_notifications
     from EvoScientist.paths import SessionDirs
@@ -164,7 +169,7 @@ def test_serve_attaches_async_plot_to_the_parent_reply(monkeypatch, workspace):
         # A later child read must not replace either pending snapshot.
         chart.write_bytes(b"changed")
         note.write_bytes(b"changed")
-        yield {"type": "done", "response": "Plot ready"}
+        yield {"type": "done", "response": response}
 
     async def writes(task_id, run_id):
         path = {("child", "run"): "/plot.png", ("writer", "second"): "/report.pdf"}
@@ -204,7 +209,7 @@ def test_serve_attaches_async_plot_to_the_parent_reply(monkeypatch, workspace):
         sent = publish.call_args.args[0]
         assert (sent.channel, sent.chat_id) == (msg.channel_type, msg.chat_id)
         assert sent.metadata == msg.metadata
-        assert sent.content == "Plot ready"
+        assert sent.content == response
 
         try:
             assert [p.source for p in sent.media] == [
@@ -278,13 +283,29 @@ def test_publish_returns_false_when_bus_down(monkeypatch):
     assert channel_cli.publish_to_channel_origin("tid-2", "hi") is False
 
 
-def test_publish_returns_false_for_empty_content(monkeypatch):
+def test_publish_returns_false_for_empty_content_without_media(monkeypatch):
     loop, publish_outbound, thread = _install_fake_bus(monkeypatch)
     try:
         channel_cli.remember_channel_origin("tid-3", _make_msg())
         assert channel_cli.publish_to_channel_origin("tid-3", "") is False
         assert channel_cli.publish_to_channel_origin("tid-3", "   \n  ") is False
         publish_outbound.assert_not_called()
+    finally:
+        _stop_loop(loop, thread)
+
+
+def test_whitespace_with_media_sends_no_text(monkeypatch):
+    loop, publish, thread = _install_fake_bus(monkeypatch)
+    try:
+        channel_cli.remember_channel_origin("tid-3", _make_msg())
+        assert channel_cli.publish_to_channel_origin(
+            "tid-3", " \n ", media=["plot.png"]
+        )
+        _wait_for_publish(publish)
+        publish.assert_called_once()
+        sent = publish.call_args.args[0]
+        assert sent.content == ""
+        assert sent.media == ["plot.png"]
     finally:
         _stop_loop(loop, thread)
 
@@ -372,7 +393,7 @@ def test_remember_with_falsy_thread_id_noop(monkeypatch):
         assert channel_cli._thread_channel_origins == {}
 
 
-@pytest.mark.parametrize("fail", ["no_bus", "scheduling", "empty", "cancelled"])
+@pytest.mark.parametrize("fail", ["no_bus", "scheduling", "cancelled"])
 def test_unscheduled_reply_releases_its_copy(monkeypatch, workspace, fail):
     from pathlib import Path
 
@@ -397,7 +418,7 @@ def test_unscheduled_reply_releases_its_copy(monkeypatch, workspace, fail):
     try:
         reply.on_media(copy)
         if fail != "cancelled":
-            assert not reply.publish("" if fail == "empty" else "report")
+            assert not reply.publish("" if fail == "no_bus" else "report")
     finally:
         reply.close()
     assert not Path(copy).exists()

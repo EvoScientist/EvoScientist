@@ -867,7 +867,7 @@ class NotificationReply:
             _release_unsent_media(media)
 
     def publish(self, content: str) -> bool:
-        if self.origin is None or not content or not content.strip():
+        if self.origin is None:
             return False
         with self._lock:
             if self._media is None or not publish_to_channel_origin(
@@ -898,7 +898,7 @@ def publish_to_channel_origin(
 
     Fire-and-forget: returns ``True`` iff a publish coroutine was scheduled
     on the bus loop; returns ``False`` if no origin is registered, the bus
-    isn't running, ``content`` is empty/whitespace, or scheduling itself
+    isn't running, the reply has neither text nor media, or scheduling itself
     fails. The publish runs asynchronously — failures inside the coroutine
     are logged via a done-callback so callers (which are often on event
     loops that must not block) don't pay any latency.
@@ -906,7 +906,10 @@ def publish_to_channel_origin(
     from ..channels.bus.events import OutboundMessage
 
     if not content or not content.strip():
-        return False
+        if not media:
+            return False
+        # The dispatcher skips the text send for an empty string.
+        content = ""
     if origin is None:
         origin = get_channel_origin(thread_id)
     if origin is None:
