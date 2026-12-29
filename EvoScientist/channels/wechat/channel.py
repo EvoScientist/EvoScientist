@@ -171,20 +171,26 @@ class WeChatChannel(Channel, WebhookMixin, TokenMixin):
         from .crypto import WeChatCrypto
 
         try:
-            self._crypto = WeChatCrypto(
+            crypto = WeChatCrypto(
                 token=self.config.token,
                 encoding_aes_key=self.config.encoding_aes_key,
                 app_id=self._get_app_id(),
             )
-            self._crypto.encrypt("")  # every message needs the AES package
+            crypto.encrypt("")  # every message needs the AES package
         except ValueError as e:
             prefix = "wechat_wecom" if self._backend == "wecom" else "wechat_mp"
             raise ChannelError(
                 f"The WeChat EncodingAESKey is not valid: {e}. Copy it again and run "
                 f"`EvoSci config set {prefix}_encoding_aes_key <key>`."
             ) from None
-        except ImportError as e:
-            raise ChannelError(str(e)) from None
+        except ImportError:
+            from ...mcp.registry import pip_install_hint
+
+            raise ChannelError(
+                "WeChat needs an AES package to read its messages. Install it "
+                f"with `{pip_install_hint()} pycryptodome`."
+            ) from None
+        self._crypto = crypto
 
         import httpx
 

@@ -561,6 +561,16 @@ def _step_channels(
                         if value is None:
                             raise KeyboardInterrupt()
                         value = value.strip()
+                        if (
+                            value
+                            and field_name.endswith("_encoding_aes_key")
+                            and len(value) != 43
+                        ):
+                            console.print(
+                                f"  [yellow]{prompt_label} must be 43 characters"
+                                f" long, not {len(value)}.[/yellow]"
+                            )
+                            continue
                         if not value and current:
                             break  # keep existing
                         if not value and "wechat" not in _currently_enabled:

@@ -50,6 +50,11 @@ class TestWeChatChannelInit:
             pytest.raises(ChannelError, match="pip install pycryptodome"),
         ):
             await channel.start()
+        # The refused channel must not confirm its callback URL either.
+        plain = hashlib.sha1("".join(sorted(["t", "1", "n"])).encode()).hexdigest()
+        query = {"signature": plain, "timestamp": "1", "nonce": "n", "echostr": "e"}
+        resp = await channel._handle_verify(_FakeWeChatRequest("", query=query))
+        assert resp.status == 403
 
     async def test_start_raises_without_corp_id(self):
         config = WeComConfig(corp_id="", agent_id="1", secret="s")

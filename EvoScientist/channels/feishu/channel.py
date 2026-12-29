@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import logging
 import queue
@@ -919,7 +920,11 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
         # A v2 event has the token in its header, a URL check or v1 event in the body.
         expected = self.config.verification_token
-        if expected and (body.get("header") or body).get("token") != expected:
+        token = (body.get("header") or body).get("token")
+        if expected and not (
+            isinstance(token, str)
+            and hmac.compare_digest(token.encode(), expected.encode())
+        ):
             logger.warning(
                 "Feishu event rejected: its token does not match, or it is encrypted "
                 "and feishu_encrypt_key is not set"
@@ -940,7 +945,8 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
                 + self.config.encrypt_key
             )
             digest = hashlib.sha256(signed.encode() + await request.read()).hexdigest()
-            if digest != headers.get("X-Lark-Signature"):
+            sent = headers.get("X-Lark-Signature", "")
+            if not hmac.compare_digest(digest.encode(), sent.encode()):
                 logger.warning("Feishu event signature mismatch")
                 return web.Response(status=403)
 

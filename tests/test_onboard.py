@@ -1705,15 +1705,18 @@ class TestStepChannels:
                 "wechat",
                 "wecom",
                 {},
-                ["secret", "", "tok", "", "key"],
-                {"wechat_wecom_token": "tok", "wechat_wecom_encoding_aes_key": "key"},
+                ["secret", "", "tok", "", "short", "k" * 43],
+                {
+                    "wechat_wecom_token": "tok",
+                    "wechat_wecom_encoding_aes_key": "k" * 43,
+                },
             ),
             (
                 "wechat",
                 "wechatmp",
                 {},
-                ["secret", "", "tok", "", "key"],
-                {"wechat_mp_token": "tok", "wechat_mp_encoding_aes_key": "key"},
+                ["secret", "", "tok", "", "k" * 43],
+                {"wechat_mp_token": "tok", "wechat_mp_encoding_aes_key": "k" * 43},
             ),
             (
                 "wechat",
@@ -1766,8 +1769,8 @@ class TestStepChannels:
     )
     def test_webhook_channel_keys(self, channel, choice, config, passwords, saved):
         """These channels refuse to start without the keys. WeChat asks again
-        for a blank one when it is being turned on; Feishu falls back to
-        WebSocket mode."""
+        for a blank one when it is being turned on, and for an EncodingAESKey
+        of the wrong length; Feishu falls back to WebSocket mode."""
         from EvoScientist.config.onboard.channels import _step_channels
 
         with (
