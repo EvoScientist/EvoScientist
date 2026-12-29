@@ -1,4 +1,4 @@
-"""Re-read the skills library at the start of every main-agent turn."""
+"""Re-read the skills library at the start of every run."""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ from langchain.agents.middleware.types import AgentMiddleware
 
 
 class SkillsReloadMiddleware(AgentMiddleware):
-    """Make deepagents rescan the skills library at the start of every main-agent turn.
+    """Make deepagents rescan the skills library at the start of every run (each
+    main-agent turn, each run of an async sub-agent thread).
 
     Runs before SkillsMiddleware.before_agent, so any turn sees skills changed since the
     last one, however that turn ended; an unchanged library renders the same prompt.

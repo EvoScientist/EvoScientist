@@ -16,9 +16,9 @@ Usage:
         ...
 """
 
-import json
 import logging
 import os
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -35,6 +35,7 @@ from .config import (
     apply_config_to_env,
     get_effective_config,
 )
+from .config.settings import HITL_ALWAYS_PROMPT_TOOLS, HITL_SHELL_TOOLS
 from .memory import MemorySourceType
 from .paths import (
     SessionDirs,
@@ -48,13 +49,12 @@ from .prompts import get_system_prompt
 logging.getLogger("deepagents.middleware.skills").setLevel(logging.ERROR)
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from deepagents.backends.protocol import BackendProtocol
     from langchain.agents.middleware import InterruptOnConfig
     from langchain_core.tools import BaseTool
     from langgraph.graph.state import CompiledStateGraph
 
+    from .mcp.tool_cache import ToolCache
     from .middleware.events import MiddlewareEventSink
     from .runtime import AsyncRuntime
 
@@ -68,12 +68,9 @@ DEFAULT_SKILL_SOURCES = ("/skills/",)
 
 # Tools requiring human approval on attended agents (deepagents 0.7.0 ships a
 # recursive `delete` FS tool that would otherwise bypass the execute blocklist).
-HITL_INTERRUPT_ON: dict[str, bool] = {
-    "execute": True,
-    "run_in_background": True,
-    "schedule_task": True,
-    "delete": True,
-}
+HITL_INTERRUPT_ON: dict[str, bool] = dict.fromkeys(
+    (*HITL_SHELL_TOOLS, *HITL_ALWAYS_PROMPT_TOOLS), True
+)
 
 # =============================================================================
 # Lazy state — initialized on first use, not at import time
@@ -95,10 +92,9 @@ _chat_model_key: tuple[str | None, str | None] | None = None
 _auxiliary_chat_model = None
 _auxiliary_chat_model_key: tuple[str | None, str | None] | None = None
 
-# Cache MCP tools by the effective config signature to avoid reconnecting
-# to MCP servers on every `/new` when config is unchanged.
-_MCP_TOOLS_CACHE_KEY: str | None = None
-_MCP_TOOLS_CACHE_VALUE: dict[str, list] | None = None
+# The MCP tools of the last loaded config, to avoid reconnecting to MCP servers
+# on every `/new` when config is unchanged.
+_mcp_tools: "ToolCache | None" = None
 
 # Default agent (no checkpointer) — used by LangSmith / notebooks; the server
 # builds its graphs per project (``build_main_graph``).
@@ -257,20 +253,6 @@ def set_chat_model_instance(instance, key: tuple[str | None, str | None]) -> Non
 # =============================================================================
 
 
-def _load_mcp_config_once() -> tuple[str, dict]:
-    """Load MCP config and return ``(signature, config)``."""
-    from .mcp.client import load_mcp_config
-
-    cfg = load_mcp_config()
-    if not cfg:
-        return "", {}
-    try:
-        sig = json.dumps(cfg, sort_keys=True, ensure_ascii=True)
-    except TypeError:
-        sig = repr(cfg)
-    return sig, cfg
-
-
 def _load_mcp_tools_cached(
     on_progress=None,
     *,
@@ -280,30 +262,36 @@ def _load_mcp_tools_cached(
 
     Args:
         on_progress: Optional per-server progress callback forwarded to
-            :func:`EvoScientist.mcp.load_mcp_tools`.  Only invoked on a
-            cache miss — cached replays don't re-emit progress events.
+            the MCP loader.  Only invoked on a cache miss — cached replays
+            don't re-emit progress events.
     """
-    global _MCP_TOOLS_CACHE_KEY, _MCP_TOOLS_CACHE_VALUE
+    global _mcp_tools
 
-    from .mcp import load_mcp_tools
+    from .mcp.client import load_mcp_config, load_server_tools
+    from .mcp.tool_cache import ToolCache
 
-    cfg_key, cfg = _load_mcp_config_once()
-    if not cfg_key:
-        _MCP_TOOLS_CACHE_KEY = ""
-        _MCP_TOOLS_CACHE_VALUE = {}
-        return {}
+    config = load_mcp_config()
+    tools = _mcp_tools
+    if tools is None or tools.config != config:
+        if tools is not None:
+            tools.retire()
+            # Before the load: some servers can run only once at a time.
+            tools.close()
+        loaded = load_server_tools(config, on_progress=on_progress, runtime=runtime)
+        _mcp_tools = tools = ToolCache(config, loaded)
+    return tools.by_agent(config)
 
-    if _MCP_TOOLS_CACHE_KEY == cfg_key and _MCP_TOOLS_CACHE_VALUE is not None:
-        return {k: list(v) for k, v in _MCP_TOOLS_CACHE_VALUE.items()}
 
-    loaded = load_mcp_tools(
-        config=cfg,
-        on_progress=on_progress,
-        runtime=runtime,
-    )
-    _MCP_TOOLS_CACHE_KEY = cfg_key
-    _MCP_TOOLS_CACHE_VALUE = {k: list(v) for k, v in loaded.items()}
-    return {k: list(v) for k, v in loaded.items()}
+def retry_failed_mcp_servers() -> None:
+    """Retry, in the background, the MCP servers that failed to load and are due."""
+    if _mcp_tools is not None:
+        _mcp_tools.retry_due()
+
+
+def close_mcp_tools() -> None:
+    """Server shutdown: end the running retries of MCP servers, without waiting."""
+    if _mcp_tools is not None:
+        _mcp_tools.close(timeout=0)
 
 
 # =============================================================================
@@ -311,14 +299,27 @@ def _load_mcp_tools_cached(
 # =============================================================================
 
 
-def _configured_system_prompt(cfg, work_dir: str | Path) -> str:
+def _configured_system_prompt(cfg, work_dir: str | Path, backend=None) -> str:
+    from .backends import sandboxed_shell
+    from .prompts import SandboxedRun
+
     # In dangerous mode the agent works on the real filesystem; give it the real
     # cwd so it can use absolute paths instead of the virtual `/` workspace root.
     real_cwd = str(resolve_virtual_path(work_dir, "/")) if cfg.dangerous_mode else None
+    shell = sandboxed_shell(backend)
+    sandboxed = None
+    if shell is not None:
+        sandboxed = SandboxedRun(
+            work_dir=shell.cwd.as_posix(),
+            skills_dirs=shell.skills_dirs,
+            memories_dir=Path(_paths_mod.MEMORIES_DIR).as_posix(),
+            launcher=str(shell.command_sandbox.state.launcher),
+        )
     return get_system_prompt(
         dangerous=cfg.dangerous_mode,
         cwd=real_cwd,
         bash_on_windows=uses_bash(),
+        sandboxed=sandboxed,
     )
 
 
@@ -346,20 +347,25 @@ def _inject_subagent_middleware(
     path doesn't fall back to the global-writing ``_ensure_chat_model()``.
 
     *backend*, when provided, also installs the per-run summarization
-    subclass. ``_ensure_general_purpose_subagent`` materializes
+    subclass, and the skills listing for a spec with ``skills``.
+    ``_ensure_general_purpose_subagent`` materializes
     ``general-purpose`` as an explicit spec, so deepagents does not build
     the auto-GP and the parent's middleware is not inherited by name.
     The spec's own list has to carry the subclass; deepagents' name merge
     then replaces the stock frozen-window instance in that subagent's
     core slot (#466).
     """
+    from .backends import sandboxed_work_dir
     from .middleware import (
         ConfigurableModelMiddleware,
         ContextOverflowMapperMiddleware,
         ErrorNormalizationMiddleware,
+        ExtraWritePathsMiddleware,
         FileDiffMiddleware,
         ModelRefusalDetectionMiddleware,
+        SandboxedFilePathMiddleware,
         SessionMCPMiddleware,
+        SkillsListingMiddleware,
         SubagentMessageTimestampMiddleware,
         ToolErrorHandlerMiddleware,
         ToolHistoryRepairMiddleware,
@@ -377,6 +383,7 @@ def _inject_subagent_middleware(
     memory_controls = MemoryControls.from_config(cfg)
     memory_dir = str(_paths_mod.MEMORIES_DIR)
     memory_scheduler = default_memory_scheduler()
+    sandboxed_dir = sandboxed_work_dir(backend)
     for sa in subs:
         name = str(sa.get("name") or "sub-agent")
         source_type = MemorySourceType.SUBAGENT
@@ -421,11 +428,19 @@ def _inject_subagent_middleware(
             # ``chat_model`` on the pure path, else defer to the factory's
             # ``_ensure_chat_model()`` fallback (when ``chat_model=None``).
             create_context_editing_middleware(chat_model),
-            create_runtime_context_middleware(),
+            create_runtime_context_middleware(work_dir=sandboxed_dir),
             ToolErrorHandlerMiddleware(),
             TodoListMiddleware(),
             WindowsFilePathMiddleware(),
-            *([FileDiffMiddleware(backend)] if backend is not None else []),
+            *(
+                [
+                    SandboxedFilePathMiddleware(backend),
+                    FileDiffMiddleware(backend),
+                    ExtraWritePathsMiddleware(backend),
+                ]
+                if backend is not None
+                else []
+            ),
             SessionMCPMiddleware(),
             ContextOverflowMapperMiddleware(),
             # Inside the retry layer: marks each provider call for the
@@ -447,6 +462,10 @@ def _inject_subagent_middleware(
                 )
             )
         if backend is not None:
+            if sa.get("skills"):
+                middleware.append(
+                    SkillsListingMiddleware(backend=backend, sources=sa["skills"])
+                )
             summarization_model = (
                 chat_model if chat_model is not None else _ensure_chat_model()
             )
@@ -749,13 +768,13 @@ def _build_agent_kwargs(
         "model": chat_model if chat_model is not None else _ensure_chat_model(),
         "tools": [
             think_tool,
-            make_skill_manager_tool(workspace, work_dir=work_dir),
+            make_skill_manager_tool(workspace, work_dir=work_dir, backend=base_backend),
             *mcp_main,
         ],
         "backend": base_backend,
         "subagents": subs,
         "middleware": base_middleware,
-        "system_prompt": _configured_system_prompt(cfg, work_dir),
+        "system_prompt": _configured_system_prompt(cfg, work_dir, base_backend),
         "skills": list(DEFAULT_SKILL_SOURCES),
     }
 
@@ -799,7 +818,7 @@ def _get_default_backend(
     workspace: Workspace,
     *,
     work_dir: str | Path | None = None,
-    guard_dangerous: bool | None = None,
+    never_pauses: bool = False,
     refuse_delete: bool = False,
 ):
     """Build the default composite backend for ``workspace``.
@@ -810,16 +829,14 @@ def _get_default_backend(
     ``--mode=run`` folder, channel attachments in the workspace's ``media/``
     stay readable by their real path.
 
-    ``guard_dangerous`` — when ``None`` (default) the backend derives the guard
-    per call from the run's HITL-suppression state (``is_hitl_suppressed``): an
-    unattended run is guarded, an armed run relies on the interrupt + client
-    policy. The two research async sub-agent graphs (``writing-agent`` /
-    ``data-analysis-agent``) pass ``True`` because their remote thread has no
-    approval path at all (see ``subagents/_factory._GUARDED_ASYNC_SUBAGENTS``);
-    that becomes an always-on floor.
-    ``refuse_delete`` — the same two async graphs pass ``True`` so the recursive
-    ``delete`` FS tool is refused and relayed to the orchestrator for approval,
-    rather than deleting unattended.
+    ``never_pauses`` — the graphs that never pause for a person (the async
+    sub-agents, the scheduler and the async expert container) pass ``True``;
+    other graphs get the same per call from the run's HITL-suppression state
+    (see ``CustomSandboxBackend.run_never_pauses``).
+    ``refuse_delete`` — the two research async graphs (``writing-agent`` /
+    ``data-analysis-agent``) pass ``True`` so the recursive ``delete`` FS tool
+    is refused and relayed to the orchestrator for approval, rather than
+    deleting unattended.
     """
     from deepagents.backends import CompositeBackend
 
@@ -827,10 +844,6 @@ def _get_default_backend(
     from .setup.agent_env import agent_shell_overrides
 
     cfg = _ensure_config()
-    if guard_dangerous is None:
-        # Not baked from cfg.auto_approve: the backend derives it per call from
-        # the run's HITL-suppression state so a mid-session flip can't go stale.
-        guard_dangerous = False
     root_dir = str(work_dir if work_dir is not None else workspace.root)
 
     # Dangerous mode opens the workspace (`/`) route to the real filesystem;
@@ -841,7 +854,7 @@ def _get_default_backend(
         virtual_mode=True,
         timeout=cfg.sandbox_execute_timeout,
         dangerous=cfg.dangerous_mode,
-        guard_dangerous=guard_dangerous,
+        never_pauses=never_pauses,
         refuse_delete=refuse_delete,
         env=agent_shell_overrides(),
         skills_dir=workspace.skills_dir,
@@ -895,6 +908,7 @@ def _get_default_middleware(
     events: "MiddlewareEventSink | None" = None,
     unattended: bool = False,
     model_retry_honors_run_key: bool = True,
+    skills: Sequence[str] | None = DEFAULT_SKILL_SOURCES,
 ):
     """Build the default middleware list.
 
@@ -932,18 +946,25 @@ def _get_default_middleware(
             Defaults to the current stream run's sink for main agents; async
             sub-agent stacks are always forced to ``NoOpSink`` (they must not
             drive the main-agent widgets).
+        skills: The ``skills=`` sources the graph passes to
+            ``create_deep_agent``; with a backend, the skills listing lists
+            them (none: no listing).
     """
+    from .backends import sandboxed_work_dir
     from .middleware import (
         ConfigurableModelMiddleware,
         ContextOverflowMapperMiddleware,
         ErrorNormalizationMiddleware,
+        ExtraWritePathsMiddleware,
         FileDiffMiddleware,
         McpToolSearchMiddleware,
         MessageTimestampMiddleware,
         ModelFallbackMiddleware,
         ModelRefusalDetectionMiddleware,
+        SandboxedFilePathMiddleware,
         SessionMCPMiddleware,
         SkillPinMiddleware,
+        SkillsListingMiddleware,
         SkillsReloadMiddleware,
         ToolErrorHandlerMiddleware,
         ToolHistoryRepairMiddleware,
@@ -1037,8 +1058,13 @@ def _get_default_middleware(
         # EXPERIMENT_WORKFLOW planning and the todo UI pipeline require it.
         TodoListMiddleware(),
         WindowsFilePathMiddleware(),
+        # On a sandboxed run: refuses paths outside the work folder, before
+        # the file diff reads the file.
+        *([SandboxedFilePathMiddleware(backend)] if backend is not None else []),
         # Inside the path rewrite, so it reads the path the tool uses.
         *([FileDiffMiddleware(backend)] if backend is not None else []),
+        # Inside the approval middleware, so it checks a reviewer's edit.
+        *([ExtraWritePathsMiddleware(backend)] if backend is not None else []),
         SessionMCPMiddleware(),
         McpToolSearchMiddleware(mcp_tools),
         # Interpreter prompt must land before runtime/memory context, so this
@@ -1054,7 +1080,7 @@ def _get_default_middleware(
     ]
     if cfg.enable_scheduler and not for_async_subagent:
         mw.append(create_scheduler_middleware(workspace))
-    mw.append(create_runtime_context_middleware())
+    mw.append(create_runtime_context_middleware(work_dir=sandboxed_work_dir(backend)))
     if memory_controls.memory_enabled:
         mw.append(memory_middleware)
     if memory_controls.worker_needed(worker_target):
@@ -1111,16 +1137,16 @@ def _get_default_middleware(
                 work_dir=work_dir,
                 skills_dir=workspace.skills_dir,
                 dangerous=cfg.dangerous_mode,
-                guard_dangerous=False,
                 media_dir=_run_media_dir(workspace, work_dir),
             )
         )
 
-    # Main agent only: sync sub-agents never inherit skills_metadata, so each
-    # task call rescans anyway; /skill-name input only comes from the user.
+    # Main agent only: /skill-name input only comes from the user.
     if not for_async_subagent:
         mw.append(SkillPinMiddleware())
-        mw.append(SkillsReloadMiddleware())
+    # Async sub-agent threads are continued too (update_async_task); a sync
+    # sub-agent never inherits skills_metadata, so it rescans anyway.
+    mw.append(SkillsReloadMiddleware())
 
     # SummarizationMiddleware with per-run context limits (#466): deepagents
     # installs its own (frozen on the construction model's window) inside the
@@ -1133,6 +1159,9 @@ def _get_default_middleware(
     # leave the stock built-in (tests that build the middleware list with
     # no agent backend).
     if backend is not None:
+        if skills:
+            # Same name merge: replaces deepagents' skills listing in place.
+            mw.append(SkillsListingMiddleware(backend=backend, sources=list(skills)))
         mw.append(
             create_per_run_summarization_middleware(
                 model, backend, model_retry=model_retry
@@ -1221,21 +1250,34 @@ def _hitl_when(request) -> bool:
     the grant with an approval answer only when the grant itself produced it
     (all approve; never the reply that grants), and otherwise with a
     question's answer or a turn's first call while a grant is in force.
+
+    The grant does not cover a call with ``extra_write_paths``: a message
+    holding one is asked about whole, so the resume answers every call.
     """
     from .backends import is_hitl_approve_all
+    from .middleware.extra_write_paths import approval_override
 
+    if not _hitl_when_served(request):
+        return False
     config = getattr(getattr(request, "runtime", None), "config", None)
-    return _hitl_when_served(request) and not is_hitl_approve_all(config)
+    return not is_hitl_approve_all(config) or approval_override(request) is True
 
 
 def _hitl_when_served(request) -> bool:
-    """``_hitl_when`` for the graph a server serves: only ``hitl_suppressed`` skips.
+    """``_hitl_when`` for the graph a server serves: no session grant.
 
     No server run has a use for the session grant (the server gateway drops
-    it), so a client that sends the key anyway is still asked.
+    it), so a client that sends the key anyway is still asked. A call with
+    ``extra_write_paths`` is always asked about, unless they were refused
+    (then the tool returns the refusal without a card), and so is every other
+    gated call of its reply.
     """
     from .backends import is_hitl_suppressed
+    from .middleware.extra_write_paths import approval_override
 
+    override = approval_override(request)
+    if override is not None:
+        return override
     config = getattr(getattr(request, "runtime", None), "config", None)
     return not is_hitl_suppressed(config)
 
@@ -1367,6 +1409,7 @@ def create_cli_agent(
     chat_model=None,
     *,
     workspace: Workspace,
+    load_mcp: bool = True,
     on_mcp_progress=None,
     events: "MiddlewareEventSink | None" = None,
     runtime: "AsyncRuntime | None" = None,
@@ -1398,6 +1441,7 @@ def create_cli_agent(
         chat_model: Optional pre-built chat model.  Only triggers the pure
             path when ``config`` is also explicit; otherwise it is ignored in
             favor of the ``_ensure_chat_model()`` fallback.
+        load_mcp: Whether the agent gets the MCP tools.
         runtime: Optional application-scoped runtime for synchronous MCP tool
             discovery. Direct callers get a scoped runtime when omitted.
     """
@@ -1437,9 +1481,6 @@ def create_cli_agent(
         virtual_mode=True,
         timeout=cfg.sandbox_execute_timeout,
         dangerous=cfg.dangerous_mode,
-        # Guard derived per call from the run's HITL-suppression state (see
-        # CustomSandboxBackend._effective_guard_dangerous), not baked here.
-        guard_dangerous=False,
         env=agent_shell_overrides(),
         skills_dir=workspace.skills_dir,
         media_dir=media_dir,
@@ -1447,7 +1488,11 @@ def create_cli_agent(
     be = CompositeBackend(default=ws_backend, routes=file_tool_routes(workspace))
 
     # Re-load MCP tools from current config (picks up /mcp add changes)
-    mcp_by_agent = _load_mcp_tools_cached(on_progress=on_mcp_progress, runtime=runtime)
+    mcp_by_agent = (
+        _load_mcp_tools_cached(on_progress=on_mcp_progress, runtime=runtime)
+        if load_mcp
+        else {}
+    )
 
     # Delegate middleware construction to the single source of truth so the
     # CLI agent never drifts from the default chain.

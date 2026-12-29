@@ -24,7 +24,6 @@ from langchain.agents.middleware import (
 from langchain_core._api import suppress_langchain_beta_warning
 from langchain_core.tools import BaseTool
 
-from .proactive_mode import _read_proactive_mode
 from .session_mcp import session_tools
 from .tool_history_repair import _is_blank_tool_call_id
 from .utils import _tool_name
@@ -88,9 +87,6 @@ _SEARCH_DESCRIPTION = (
 
 def _searched(mcp_tools: Iterable[BaseTool]) -> dict[str, BaseTool]:
     """*mcp_tools* and the editor's by name, or nothing if they are few enough to list."""
-    if _read_proactive_mode():
-        # The turn is given no tools, but its reply could still call one.
-        return {}
     # Of two tools with one name, the agent runs its own, not the editor's.
     tools = {
         tool.name: tool

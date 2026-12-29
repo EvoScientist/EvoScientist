@@ -21,9 +21,8 @@ from typing import Any
 
 from ..paths import Workspace
 
-# Async research agents (no approval path) keep the backend guard forced on;
-# internal graphs (scheduler, evomemory, autoskills) run unguarded.
-_GUARDED_ASYNC_SUBAGENTS = frozenset({"writing-agent", "data-analysis-agent"})
+# Async research agents relay a recursive delete to the orchestrator.
+_RELAYS_DELETE = frozenset({"writing-agent", "data-analysis-agent"})
 
 
 def build_async_subagent_graph(
@@ -68,10 +67,19 @@ def build_async_subagent_graph(
     cfg = get_effective_config()
     apply_config_to_env(cfg)
 
+    backend = _get_default_backend(
+        workspace,
+        work_dir=work_dir,
+        never_pauses=True,
+        refuse_delete=name in _RELAYS_DELETE,
+    )
+
     # Mirror the tool registry constructed in EvoScientist._build_agent_kwargs.
     tool_registry = {
         "think_tool": think_tool,
-        "skill_manager": make_skill_manager_tool(workspace, work_dir=work_dir),
+        "skill_manager": make_skill_manager_tool(
+            workspace, work_dir=work_dir, backend=backend
+        ),
     }
     if os.environ.get("TAVILY_API_KEY"):
         tool_registry["tavily_search"] = tavily_search
@@ -124,11 +132,6 @@ def build_async_subagent_graph(
         _ensure_auxiliary_chat_model() if name == "scheduler" else _ensure_chat_model()
     )
 
-    guarded = name in _GUARDED_ASYNC_SUBAGENTS
-    backend = _get_default_backend(
-        workspace, work_dir=work_dir, guard_dangerous=guarded, refuse_delete=guarded
-    )
-
     subagents = []
     _ensure_general_purpose_subagent(subagents)
     _inject_subagent_middleware(
@@ -154,6 +157,7 @@ def build_async_subagent_graph(
         mcp_tools=agent_mcp_tools,
         unattended=name == "scheduler",
         model_retry_honors_run_key=name != "scheduler",
+        skills=spec.get("skills"),
     )
 
     if name == "scheduler":

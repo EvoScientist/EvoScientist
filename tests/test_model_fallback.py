@@ -7,6 +7,7 @@ fallback chain behaviour via _try_fallbacks / _guard_and_fallback.
 from __future__ import annotations
 
 import asyncio
+import io
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -15,6 +16,7 @@ from langchain.agents.middleware.types import ModelResponse
 from langchain_anthropic import ChatAnthropic
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage, HumanMessage
+from rich.console import Console
 
 from EvoScientist.middleware.events import NoOpSink
 from EvoScientist.middleware.model_fallback import (
@@ -28,6 +30,7 @@ from EvoScientist.middleware.model_fallback import (
     clear_fallbacks,
 )
 from EvoScientist.stream.sink import SessionEventSink
+from tests.fakes.common import plain
 
 # ── Helpers ──────────────────────────────────────────────────────
 
@@ -784,23 +787,24 @@ class TestUiEmit:
         req = _fake_request()
         invoke = AsyncMock(return_value=AI_RESPONSE)
         sink = SessionEventSink()
+        console = Console(file=io.StringIO(), width=200, record=True)
 
         with (
             patch("EvoScientist.llm.models.get_chat_model") as mock_gcm,
-            patch("EvoScientist.stream.sink.console.print") as mock_print,
+            patch("EvoScientist.stream.sink.console", console),
         ):
             mock_gcm.return_value = MagicMock()
-            await _try_fallbacks(req, invoke, Exception("503 down"), sink)
+            error = Exception("unexpected token [/INST]")
+            assert await _try_fallbacks(req, invoke, error, sink) is AI_RESPONSE
 
-        texts = [call.args[0] for call in mock_print.call_args_list]
-        assert any("Primary model failed" in t for t in texts)
-        assert any("Falling back to fb (prov)" in t for t in texts)
-        assert any("succeeded" in t for t in texts)
-        assert all(
-            call.kwargs == {"style": "yellow"} for call in mock_print.call_args_list[:2]
-        )
+        output = console.export_text(styles=True)
+        assert all(line.startswith("\x1b[33m") for line in output.splitlines()[:2])
+        shown = plain(output)
+        assert "Primary model failed: Exception: unexpected token [/INST]" in shown
+        assert "Falling back to fb (prov)" in shown
+        assert "succeeded" in shown
 
-    async def test_display_failure_does_not_abort_fallback(self, caplog):
+    async def test_display_failure_does_not_abort_fallback(self, caplog, capsys):
         add_fallback("fb", "prov")
         req = _fake_request()
         invoke = AsyncMock(return_value=AI_RESPONSE)
@@ -808,20 +812,18 @@ class TestUiEmit:
             fallback_display=MagicMock(side_effect=RuntimeError("ui unavailable"))
         )
 
-        with (
-            patch("EvoScientist.llm.models.get_chat_model") as mock_gcm,
-            patch("EvoScientist.stream.sink.console.print") as mock_print,
-        ):
+        with patch("EvoScientist.llm.models.get_chat_model") as mock_gcm:
             mock_gcm.return_value = MagicMock()
-            result = await _try_fallbacks(req, invoke, Exception("503 down"), sink)
+            error = Exception("unexpected token [/INST]")
+            result = await _try_fallbacks(req, invoke, error, sink)
 
         assert result is AI_RESPONSE
         invoke.assert_awaited_once()
         assert "Fallback display callback failed" in caplog.text
-        texts = [call.args[0] for call in mock_print.call_args_list]
-        assert any("Primary model failed" in t for t in texts)
-        assert any("Falling back to fb (prov)" in t for t in texts)
-        assert any("succeeded" in t for t in texts)
+        shown = plain(capsys.readouterr().out)
+        assert "Primary model failed: Exception: unexpected token [/INST]" in shown
+        assert "Falling back to fb (prov)" in shown
+        assert "succeeded" in shown
 
     def test_noopsink_keeps_fallback_notices_silent(self):
         sink = NoOpSink()

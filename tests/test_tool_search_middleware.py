@@ -249,20 +249,6 @@ async def test_a_call_with_a_slip_runs(main_agent, slip):
     assert _calls(model.given[1]) == [("call_tool", dispatch)]
 
 
-async def test_a_proactive_turn_runs_no_mcp_tool(main_agent):
-    """It is given no tools, but a search in its history says how to call them."""
-    run, _ = main_agent(
-        _call("call_tool", name="github_tool_3", arguments={"text": "hi"}),
-        AIMessage("done"),
-        mcp=_tools(13),
-    )
-
-    ((name, text),) = _results(await run(proactive_mode=True))
-
-    assert name == "call_tool"
-    assert "No tool named 'github_tool_3'" in text
-
-
 async def test_call_tool_does_not_reach_a_tool_that_needs_approval(
     main_agent, tmp_path
 ):

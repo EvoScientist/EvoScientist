@@ -23,6 +23,7 @@ from .error_normalization import (
     ErrorNormalizationMiddleware,
     ModelRefusalDetectionMiddleware,
 )
+from .extra_write_paths import ExtraWritePathsMiddleware
 from .file_diffs import FileDiffMiddleware
 from .memory import (
     EvoMemoryMiddleware,
@@ -40,12 +41,14 @@ from .message_timestamp import (
 from .model_fallback import ModelFallbackMiddleware
 from .proactive_mode import ProactiveModeMiddleware, create_proactive_mode_middleware
 from .runtime_context import RuntimeContextMiddleware, create_runtime_context_middleware
+from .sandboxed_paths import SandboxedFilePathMiddleware
 from .scheduler import (
     SchedulerMiddleware,
     create_scheduler_middleware,
 )
 from .session_mcp import SessionMCPMiddleware
 from .skill_pin import SkillPinMiddleware
+from .skills_listing import SkillsListingMiddleware
 from .skills_reload import SkillsReloadMiddleware
 from .summarization import create_per_run_summarization_middleware
 from .tool_error_handler import ToolErrorHandlerMiddleware
@@ -65,6 +68,7 @@ __all__ = [
     "ErrorNormalizationMiddleware",
     "EvoMemoryLifecycleMiddleware",
     "EvoMemoryMiddleware",
+    "ExtraWritePathsMiddleware",
     "FileDiffMiddleware",
     "McpToolSearchMiddleware",
     "MessageTimestampMiddleware",
@@ -73,9 +77,11 @@ __all__ = [
     "ProactiveModeMiddleware",
     "Question",
     "RuntimeContextMiddleware",
+    "SandboxedFilePathMiddleware",
     "SchedulerMiddleware",
     "SessionMCPMiddleware",
     "SkillPinMiddleware",
+    "SkillsListingMiddleware",
     "SkillsReloadMiddleware",
     "SubagentMessageTimestampMiddleware",
     "ToolErrorHandlerMiddleware",

@@ -13,6 +13,7 @@ import pytest
 import typer
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph_sdk.errors import NotFoundError
+from rich.console import Console
 
 from EvoScientist.gateway import (
     GraphTarget,
@@ -27,7 +28,6 @@ from EvoScientist.gateway.server import _THREAD_SEARCH_LIMIT
 from EvoScientist.gateway.types import DEFAULT_GRAPH_ID
 from EvoScientist.paths import SessionDirs, Workspace
 from EvoScientist.stream import display as display_mod
-from EvoScientist.stream.sink import SessionEventSink
 from tests.fakes.common import (
     TEST_WORKSPACE,
     FakeGraphGateway,
@@ -493,19 +493,34 @@ def test_cmd_run_passes_local_graph_gateway(monkeypatch):
     assert seen["gateway"].thread_store is thread_store
 
 
-def test_cmd_run_converts_stream_failure_to_controlled_exit(monkeypatch):
+@pytest.mark.parametrize(
+    ("message", "event_first", "about_the_key"),
+    [
+        ("provider unavailable [x]", False, False),
+        ("400 - reason: API_KEY_INVALID", True, True),
+    ],
+)
+def test_cmd_run_converts_stream_failure_to_controlled_exit(
+    monkeypatch, message, event_first, about_the_key
+):
     from EvoScientist.cli import interactive
+    from EvoScientist.stream import display
+
+    provider_error = RuntimeError(message)
+
+    async def fail(_request):
+        yield {"type": "text", "content": "Half an answer"}
+        if event_first:  # as the gateways do
+            yield {"type": "error", "message": message}
+        raise provider_error
 
     runtime_gateways = RuntimeGateways(
         thread_store=FakeThreadStore(),
-        graph_gateway=FakeGraphGateway(),
+        graph_gateway=FakeGraphGateway(stream=fail),
     )
-    provider_error = RuntimeError("provider unavailable")
-    monkeypatch.setattr(
-        interactive,
-        "run_streaming",
-        MagicMock(side_effect=provider_error),
-    )
+    console = Console(record=True, width=200)
+    monkeypatch.setattr(interactive, "console", console)
+    monkeypatch.setattr(display, "console", console)
 
     with pytest.raises(typer.Exit) as exc_info:
         interactive.cmd_run(
@@ -519,6 +534,10 @@ def test_cmd_run_converts_stream_failure_to_controlled_exit(monkeypatch):
 
     assert exc_info.value.exit_code == 1
     assert exc_info.value.__cause__ is provider_error
+    out = console.export_text()
+    assert f"Error: {message}" in out.splitlines()
+    assert out.count(message) == 1
+    assert ("EvoSci onboard" in out) is about_the_key
 
 
 async def test_langgraph_server_thread_store_delegates_to_sdk_threads():
@@ -1235,6 +1254,8 @@ async def test_langgraph_server_gateway_delivers_custom_middleware_events():
     )
     # Real session sink: fallback renders via the callback.
     fallback_lines: list[tuple[str, str]] = []
+    from EvoScientist.stream.sink import SessionEventSink
+
     sink = SessionEventSink(
         fallback_display=lambda text, style: fallback_lines.append((text, style))
     )
@@ -1298,15 +1319,16 @@ async def test_langgraph_server_gateway_ignores_untagged_custom_events():
     assert events[-1]["type"] == "done"
 
 
-@pytest.mark.parametrize("sink", [None, SessionEventSink()])
+@pytest.mark.parametrize(
+    "sink", [None, MagicMock(**{"emit_fallback_notice.side_effect": OSError})]
+)
 async def test_a_notice_that_cannot_be_shown_does_not_end_the_run(sink):
-    """A headless run has no sink, and Rich refuses the stray closing tag that a
-    provider's error may quote."""
+    """A headless run has no sink, and a closed terminal refuses the text."""
     stream = FakeLangGraphThreadStream(
         "abc12345",
         events=[
             _custom_stream_event(
-                {"evoscientist": {"kind": "fallback_notice", "text": "[/INST]"}}
+                {"evoscientist": {"kind": "fallback_notice", "text": "fb"}}
             ),
             {
                 "method": "messages",

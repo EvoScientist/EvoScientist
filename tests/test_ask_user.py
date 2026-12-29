@@ -512,7 +512,7 @@ async def test_ask_user_widget_answered_message_carries_the_answers():
 
     app = Host()
     async with app.run_test() as pilot:
-        await pilot.pause()
+        app.query_one(AskUserWidget).open(draft=False)
         await pilot.press(*"mnist", "enter")
         await pilot.pause()
 

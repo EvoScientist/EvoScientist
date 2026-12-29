@@ -17,7 +17,7 @@ path, which then calls :meth:`ProviderStreamError.model_dump`
 Also lives here: the pure-function helpers the middleware uses to
 build the envelope (provider tag from ``ModelRequest.model``, SDK
 field extractors, env-driven API-key redaction). They stay next to
-:class:`ProviderStreamError` because the middleware is their only
+:class:`ProviderStreamError` because the middleware is their main
 consumer.
 """
 
