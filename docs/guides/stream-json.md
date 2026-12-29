@@ -30,7 +30,6 @@ EvoSci -p "Summarize the attention mechanism into notes.md" \
 | `subagent_tool_result` | `subagent`, `name`, `content`, `success`, `id`, `instance_id` | Tool result inside a sub-agent (whole, as `tool_result`) |
 | `subagent_text` | `subagent`, `content`, `instance_id` | Text emitted by a sub-agent |
 | `subagent_end` | `name`, `instance_id`, `tool_call_id`, `paused` or `detached` *(when true)* | Sub-agent's events stopped: it finished, paused for approval/question, or goes on unseen (see below) |
-| `tool_selection` | `tools` | Adaptive tool selector chose visible tools |
 | `summarization_start` | — | Context compaction started |
 | `summarization` | `content` | Context compaction summary |
 | `usage_stats` | `input_tokens`, `output_tokens` | Token counts (may appear multiple times; sum them) |

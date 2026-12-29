@@ -300,22 +300,10 @@ def _main_and_subagent_prompts(work: Path) -> tuple[str, str]:
 
 
 @pytest.mark.usefixtures("no_mcp")
-@pytest.mark.parametrize(
-    ("launcher", "mcp"),
-    [("bubblewrap", False), ("landlock", False), (None, False), ("bubblewrap", True)],
-    ids=["bubblewrap", "landlock", "no sandbox", "with MCP tools"],
-)
-def test_every_agent_is_told_the_work_folders_real_path(
-    request, monkeypatch, work, launcher, mcp
-):
+@pytest.mark.parametrize("launcher", ["bubblewrap", "landlock", None])
+def test_every_agent_is_told_the_work_folders_real_path(request, work, launcher):
     if launcher is not None:
         request.getfixturevalue("sandboxed").name = launcher
-    if mcp:
-        # Agents built with MCP tools take their own path to the prompt.
-        monkeypatch.setattr(
-            "EvoScientist.EvoScientist._load_mcp_tools_cached",
-            lambda **kwargs: {"code-agent": []},
-        )
     real = work.resolve().as_posix()
 
     main, sub = _main_and_subagent_prompts(work)
@@ -871,17 +859,13 @@ def two_skills(monkeypatch, tmp_path, work) -> Path:
     return Path(paths.GLOBAL_SKILLS_DIR, "my-skill")
 
 
+@pytest.mark.usefixtures("no_mcp")
 @pytest.mark.parametrize("on", [True, False], ids=["sandboxed", "no sandbox"])
-@pytest.mark.parametrize("mcp", [{}, {"code-agent": []}], ids=["no MCP", "with MCP"])
 def test_the_agent_installs_a_skill_by_real_paths_on_a_sandboxed_run(
-    request, monkeypatch, work, two_skills, on, mcp
+    request, work, two_skills, on
 ):
     if on:
         request.getfixturevalue("sandboxed")
-    # An agent with MCP tools is built on its own path.
-    monkeypatch.setattr(
-        "EvoScientist.EvoScientist._load_mcp_tools_cached", lambda **kwargs: mcp
-    )
     sources = {"c1": "/my-skill", "c3": (work / "my-skill").as_posix()}
     # One install a reply: two installs of one skill at once collide.
     replies = [

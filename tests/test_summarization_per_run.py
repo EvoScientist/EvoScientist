@@ -613,14 +613,10 @@ def test_racing_shim_install_keeps_upstream_retry_policy():
 # ---------------------------------------------------------------------------
 
 
-@patch(
-    "EvoScientist.middleware.create_tool_selector_middleware",
-    return_value=[MagicMock(), MagicMock()],
-)
 @patch("EvoScientist.EvoScientist._ensure_chat_model")
 @patch("EvoScientist.EvoScientist._ensure_config")
 def test_default_middleware_registers_subclass_exactly_once(
-    mock_config, mock_model, mock_ts, workspace
+    mock_config, mock_model, workspace
 ):
     mock_model.return_value = MagicMock(
         profile={"max_input_tokens": CONSTRUCTION_WINDOW}
@@ -648,14 +644,10 @@ def test_default_middleware_registers_subclass_exactly_once(
     assert not [m for m in mw_plain if m.name == "SummarizationMiddleware"]
 
 
-@patch(
-    "EvoScientist.middleware.create_tool_selector_middleware",
-    return_value=[MagicMock(), MagicMock()],
-)
 @patch("EvoScientist.EvoScientist._ensure_chat_model")
 @patch("EvoScientist.EvoScientist._ensure_config")
 def test_deepagents_name_merge_replaces_stock_instance(
-    mock_config, mock_model, mock_ts, workspace
+    mock_config, mock_model, workspace
 ):
     """deepagents' name-based merge swaps the frozen built-in for our
     subclass in the identical core-stack slot (the fix mechanism for #466).
@@ -761,12 +753,7 @@ def _assert_per_run_summarization(middleware: list, backend: Any) -> None:
 @patch("EvoScientist.utils.load_subagents")
 @patch("EvoScientist.config.apply_config_to_env")
 @patch("EvoScientist.config.get_effective_config")
-@patch(
-    "EvoScientist.middleware.create_tool_selector_middleware",
-    return_value=[MagicMock()],
-)
 def test_async_subagent_factory_installs_per_run_summarization(
-    mock_ts,
     mock_get_cfg,
     mock_apply_env,
     mock_load_subs,
@@ -809,12 +796,7 @@ def test_async_subagent_factory_installs_per_run_summarization(
 @patch("EvoScientist.utils.load_subagents")
 @patch("EvoScientist.config.apply_config_to_env")
 @patch("EvoScientist.config.get_effective_config")
-@patch(
-    "EvoScientist.middleware.create_tool_selector_middleware",
-    return_value=[MagicMock()],
-)
 def test_scheduler_summarization_uses_auxiliary_model(
-    mock_ts,
     mock_get_cfg,
     mock_apply_env,
     mock_load_subs,
@@ -873,12 +855,7 @@ def test_scheduler_summarization_uses_auxiliary_model(
 @patch("EvoScientist.EvoScientist._ensure_chat_model")
 @patch("EvoScientist.config.apply_config_to_env")
 @patch("EvoScientist.config.get_effective_config")
-@patch(
-    "EvoScientist.middleware.create_tool_selector_middleware",
-    return_value=[MagicMock()],
-)
 def test_expert_container_factory_installs_per_run_summarization(
-    mock_ts,
     mock_get_cfg,
     mock_apply_env,
     mock_chat,

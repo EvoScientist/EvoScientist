@@ -113,9 +113,13 @@ brave-search:
 
 Supported YAML fields: `transport` *(required)*, `command`/`args`/`env` (`stdio`), `url` and `headers` (`http`, `streamable_http`, `sse`), `tools`, and `expose_to`. An entry with `transport: websocket` is skipped with a message: use the server's HTTP endpoint. Prefer `http` over `sse`, which cannot carry a tool result over 1 MiB.
 
+## Many Tools
+
+Once an agent has more than a dozen MCP tools, it no longer gets them all in every request. It gets `tool_search` and `call_tool` instead and looks up a tool when it needs one; the built-in tools stay listed. The search tells the model which servers there are by their names in `mcp.yaml`, so give a server a name that says what it offers. Descriptions in Chinese or another non-Latin script are not searched: such tools are found by their names.
+
 ## How It Loads
 
-On session startup (or `/new`), EvoScientist reads `mcp.yaml`, connects to each server, filters tools by `tools`, routes them by `expose_to`, and caches loaded tools by config signature. Servers that fail to connect are reported and skipped without blocking startup. The background server (WebUI runs, the async `data-analysis-agent` and `writing-agent`, scheduled tasks, and sessions whose gateway backend is `langgraph_server`) picks up a saved `mcp.yaml` at its next run, without a restart; a run already in progress keeps the tools it started with.
+On session startup (or `/new`), EvoScientist reads `mcp.yaml`, connects to each server, filters tools by `tools`, routes them by `expose_to`, and caches loaded tools by config signature. Servers that fail to connect are reported and skipped without blocking startup. So is a single tool whose parameters can't be read, such as one with a `$ref` that leads nowhere; a warning names it. The background server (WebUI runs, the async `data-analysis-agent` and `writing-agent`, scheduled tasks, and sessions whose gateway backend is `langgraph_server`) picks up a saved `mcp.yaml` at its next run, without a restart; a run already in progress keeps the tools it started with.
 
 The background server also retries a server that failed to load, when one of its projects is next used after a wait: 30 seconds at first, then longer each time, up to 5 minutes. No run waits for a retry, and once the server answers, the next run has its tools. In a retry a `stdio` server gets 5 minutes to answer, which covers a slow first package download or a sign-in in the browser; if it uses them up, the next wait is an hour.
 
