@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 import questionary
@@ -162,7 +163,9 @@ async def test_what_was_printed_before_the_question_shows_before_it(runtime, ter
 async def test_typing_into_the_input_prompt_holds_the_question_back(
     runtime, terminal, monkeypatch
 ):
-    monkeypatch.setattr(display_mod, "TYPING_PAUSE", 0.5)
+    clock = SimpleNamespace(now=0, monotonic=lambda: clock.now)
+    monkeypatch.setattr(display_mod, "time", clock)
+    monkeypatch.setattr(display_mod, "TYPING_PAUSE", 2)
     with patch_stdout():
         session = _input_prompt()
         line = asyncio.create_task(session.prompt_async("> "))
@@ -171,14 +174,18 @@ async def test_typing_into_the_input_prompt_holds_the_question_back(
         await _until(lambda: session.default_buffer.text == "pl")
 
         question, answer = _ask(runtime)
-        for key in "ot the loss" + ENTER:
-            await asyncio.sleep(0.1)
+        for length, key in enumerate("ot the loss", 3):
             terminal.send_text(key)
+            await _until(lambda n=length: len(session.default_buffer.text) == n)
+            clock.now += 1
+            await asyncio.sleep(0.1)
             assert not question.is_running
+        terminal.send_text(ENTER)
         async with asyncio.timeout(10):
             assert await line == "plot the loss"
         assert not answer.done()
 
+        clock.now += 2
         await _until(lambda: question.is_running)
         terminal.send_text(DOWN + ENTER)
         async with asyncio.timeout(10):
