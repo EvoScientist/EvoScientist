@@ -118,6 +118,7 @@ _channel_logger = logging.getLogger(__name__)
 # How long an approval widget waits for the user before the approval counts
 # as unanswered.
 _APPROVAL_WIDGET_TIMEOUT = 300.0
+_TYPING = object()  # Ends a wait for a dialog without an answer.
 
 
 def _shorten_path(path: str) -> str:
@@ -748,6 +749,7 @@ def run_textual_interactive(
             self._approval_timed_out = False
             self._ask_user_future: asyncio.Future | None = None
             self._last_typed = float("-inf")
+            self._quick_key = ""
             self._picker_future: asyncio.Future | None = None
             self._browser_future: asyncio.Future | None = None
             self._mcp_browser_future: asyncio.Future | None = None
@@ -1584,15 +1586,40 @@ def run_textual_interactive(
                         pass
 
         async def on_event(self, event: Event) -> None:
-            # Every key counts, also one that only moves through the completions,
-            # but not one that answers a dialog.
-            if (
-                isinstance(event, (Key, Paste))
-                and self._approval_future is None
-                and self._ask_user_future is None
-            ):
-                self._last_typed = time.monotonic()
+            # Once each: a key that the focused widget did not use comes back.
+            if isinstance(event, (Key, Paste)) and not event.is_forwarded:
+                if self._approval_future or self._ask_user_future:
+                    self._give_way_to_typing(event)
+                # Every key counts, also one that only moves through the
+                # completions, but not one that answers a dialog.
+                else:
+                    self._last_typed = time.monotonic()
             await super().on_event(event)
+
+        def _give_way_to_typing(self, event: Key | Paste) -> None:
+            """Give the keyboard back to the input, in time for *event*, when that
+            is no answer to the open dialog."""
+            from .widgets.answer_list import AnswerList
+
+            self.app_focus = True  # A key shows it. The dialog gets the focus back.
+            dialog = self.focused  # Or a question's text field, which takes it all.
+            answer = self._approval_future or self._ask_user_future
+            if not isinstance(dialog, AnswerList) or answer is None or answer.done():
+                return
+            # A second letter before the first could answer: they are a word.
+            if dialog.takes(event) and not (event.is_printable and self._quick_key):
+                if event.is_printable:
+                    self._quick_key = event.character
+                return
+            answer.set_result(_TYPING)
+            self._approval_future = self._ask_user_future = None
+            self._last_typed = time.monotonic()
+            prompt = self.query_one("#prompt", ChatTextArea)
+            prompt.disabled = False
+            if self._quick_key:
+                prompt.insert(self._quick_key)
+            self.screen.set_focus(prompt)
+            dialog.wait()
 
         async def _wait_for_typing_pause(self, dialog: str) -> None:
             """Hold *dialog* back while the user types: a key meant for the
@@ -1607,6 +1634,19 @@ def run_textual_interactive(
             # The list would take the arrow keys, Tab and Escape from the dialog.
             self._hide_completions()
 
+        async def _open_dialog(self, dialog, name: str) -> asyncio.Future:
+            """Give *dialog* the keyboard once the user stops typing.
+
+            The future is for its answer, or ``_TYPING`` when the user types again:
+            then the input has the keyboard, and the dialog has to be opened again.
+            """
+            await self._wait_for_typing_pause(name)
+            self._quick_key = ""
+            prompt = self.query_one("#prompt", ChatTextArea)
+            prompt.disabled = True  # so it can't steal the focus
+            dialog.open(draft=bool(prompt.text.strip()))
+            return asyncio.get_running_loop().create_future()
+
         async def _wait_for_approval(self, approval_widget) -> Any:
             """Wait for user to interact with an ApprovalWidget.
 
@@ -1615,20 +1655,22 @@ def run_textual_interactive(
             ``_approval_timed_out`` tells the two apart: Ctrl+C on the widget
             is a refusal, a timeout is not.
             """
-            self._approval_future = asyncio.get_running_loop().create_future()
             self._approval_timed_out = False
-            # The widget has the keyboard, so it must be on screen.
-            chat = self.query_one("#chat", VerticalScroll)
-            self.call_after_refresh(chat.scroll_end, animate=False)
-            try:
-                return await asyncio.wait_for(
-                    self._approval_future, timeout=_APPROVAL_WIDGET_TIMEOUT
+            while True:
+                self._approval_future = await self._open_dialog(
+                    approval_widget, "An approval"
                 )
-            except TimeoutError:
-                self._approval_timed_out = True
-                return None
-            finally:
-                self._approval_future = None
+                try:
+                    # wait_for() would lose a Ctrl+C right after a typed key on 3.11.
+                    async with asyncio.timeout(_APPROVAL_WIDGET_TIMEOUT):
+                        answer = await self._approval_future
+                except TimeoutError:
+                    self._approval_timed_out = True
+                    return None
+                finally:
+                    self._approval_future = None
+                if answer is not _TYPING:
+                    return answer
 
         def on_approval_widget_decided(self, event) -> None:  # type: ignore[override]
             """Handle ApprovalWidget.Decided message."""
@@ -1641,12 +1683,13 @@ def run_textual_interactive(
             Returns ``{"answers": [...], "status": "answered"}``
             or ``{"status": "cancelled"}``.
             """
-            loop = asyncio.get_running_loop()
-            self._ask_user_future = loop.create_future()
-            ask_w.set_future(self._ask_user_future)
-
+            result: Any = _TYPING
             try:
-                result = await asyncio.wait_for(self._ask_user_future, timeout=300)
+                while result is _TYPING:
+                    self._ask_user_future = await self._open_dialog(ask_w, "A question")
+                    ask_w.set_future(self._ask_user_future)
+                    async with asyncio.timeout(300):
+                        result = await self._ask_user_future
             except (TimeoutError, asyncio.CancelledError):
                 ask_w.action_cancel()
                 return {"status": "cancelled"}
@@ -2815,7 +2858,6 @@ def run_textual_interactive(
 
                                     await self._wait_for_typing_pause("A question")
                                     _prompt = self.query_one("#prompt", ChatTextArea)
-                                    _prompt.disabled = True
                                     ask_w = AskUserWidget(questions)
                                     try:
                                         await _remove_w(drafting_w)
@@ -2824,11 +2866,6 @@ def run_textual_interactive(
                                             await loading.cleanup()
                                             loading_removed = True
                                         await container.mount(ask_w)
-                                        self.call_after_refresh(ask_w.focus_active)
-                                        # It has the keyboard, so it must be on screen.
-                                        self.call_after_refresh(
-                                            container.scroll_end, animate=False
-                                        )
                                         result = await self._wait_for_ask_user(ask_w)
                                         await ask_w.remove()
                                     finally:
@@ -2998,19 +3035,14 @@ def run_textual_interactive(
                                 _hitl_budget_exhausted = True
                                 continue
                             # Interactive TUI: mount approval widget
-                            # Disable main prompt so it can't steal focus
                             _human_rounds += 1  # a human answers the widget
                             await self._wait_for_typing_pause("An approval")
                             _prompt = self.query_one("#prompt", ChatTextArea)
-                            _prompt.disabled = True
                             from .widgets.approval_widget import ApprovalWidget
 
                             approval_w = ApprovalWidget(action_reqs)
                             try:
                                 await container.mount(approval_w)
-                                # It takes the keyboard, so its options must
-                                # be on screen.
-                                container.anchor()
                                 decided_event = await self._wait_for_approval(
                                     approval_w
                                 )
@@ -4083,6 +4115,7 @@ def run_textual_interactive(
                 )
                 return
 
+            self._give_way_to_typing(Paste(text))
             prompt = self.query_one("#prompt", ChatTextArea)
             prompt.insert(text)
             prompt.focus()

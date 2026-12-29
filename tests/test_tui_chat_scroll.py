@@ -339,6 +339,8 @@ async def test_a_box_opens_in_place_when_the_user_scrolled_up(
         chat.anchor()
         await chat.mount(box, Static(LINES), *[dialog][:asked])
         await _until(pilot, lambda: chat.scroll_y)
+        if asked:
+            dialog.open(draft=False)
         place = box.virtual_region.y + cut
         chat.scroll_to(y=place, animate=False, immediate=True)
         await _until(pilot, lambda: chat.scroll_y == place)
@@ -382,11 +384,14 @@ async def test_a_dialog_stays_in_view_when_a_box_opens(monkeypatch, workspace, b
         dialog = AskUserWidget([{"question": "Continue?"}])
         chat.anchor()
         await chat.mount(box, *[dialog][:before])
+        if before:
+            dialog.open(draft=False)
         await pilot.pause()
         in_view = _each_layout(app, lambda: chat.can_view_entire(dialog))
         await _toggle(pilot, box)
         if not before:
             await chat.mount(dialog)
+            dialog.open(draft=False)
         await _until(pilot, lambda: box.size.height > 40)
         await pilot.pause()
         assert all(in_view if before else in_view[-1:])

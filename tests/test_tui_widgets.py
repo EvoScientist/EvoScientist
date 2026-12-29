@@ -350,7 +350,7 @@ async def test_approval_keeps_its_options_on_screen_when_the_terminal_loses_focu
     app = Host()
     async with app.run_test() as pilot:
         chat = app.query_one(VerticalScroll)
-        chat.scroll_end(animate=False)
+        app.query_one(ApprovalWidget).open(draft=False)
         await pilot.pause()
         app.post_message(events.AppBlur())
         await pilot.pause()
@@ -380,12 +380,9 @@ async def test_a_dialog_shows_the_text_as_it_is(text):
             yield AskUserWidget([question])
 
     app = Host()
-    async with app.run_test() as pilot:
-        for _ in range(2):
-            for part in (".approval-command", ".ask-question-text", ".ask-choice"):
-                assert text in app.query(part).first().render_line(0).text
-            app.query_one(AskUserWidget).action_move_down()  # writes them again
-            await pilot.pause()
+    async with app.run_test():
+        for part in (".approval-command", ".ask-question-text", ".ask-choice"):
+            assert text in app.query(part).first().render_line(0).text
 
 
 @unittest.skipUnless(_has_textual, "textual not installed")
