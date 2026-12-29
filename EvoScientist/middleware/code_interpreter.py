@@ -11,9 +11,9 @@ Excluded from PTC by design:
     - ``task`` (sub-agent dispatch) — reserved by langchain-quickjs >=0.3; it
       is always the top-level ``task()`` REPL global (with ``responseSchema``),
       so a ``tools.task`` variant would be a conflicting, degraded duplicate
-    - ``start_async_task`` / ``update_async_task`` / ``cancel_async_task`` —
-      they record the task in state through a ``Command``; tracking a task
-      started from code is untested, so they stay out;
+    - ``start_async_task`` / ``update_async_task`` / ``cancel_async_task``:
+      starting and updating need approval, which a call from code would
+      bypass, and all three record the task in state through a ``Command``;
       ``check_async_task`` / ``list_async_tasks`` read tracked tasks and stay
     - ``execute`` (shell) — would bypass ``HumanInTheLoopMiddleware`` approval
     - ``write_file`` / ``edit_file`` — side-effectful, no batch benefit

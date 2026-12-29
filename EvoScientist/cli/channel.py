@@ -18,7 +18,8 @@ import queue
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -97,7 +98,7 @@ _RESPONSE_TIMEOUT = 600.0
 _LATE_RESPONSE_TIMEOUT = 86400.0
 _LATE_RESPONSE_NOTICE = "Still working on it. I'll send the result when it's ready."
 _channel_request_lock = threading.Lock()
-_channel_requests: dict[str, dict[str, str]] = {}
+_channel_requests: dict[str, dict[str, Any]] = {}
 _session_requests: dict[str, list[str]] = {}
 _cancelled_channel_messages: set[str] = set()
 
@@ -172,6 +173,33 @@ def _register_channel_request(msg: ChannelMessage) -> None:
         _session_requests.setdefault(session_key, []).append(msg.msg_id)
 
 
+@contextmanager
+def chat_can_stop_turn(chat: ChannelMessage) -> Iterator[None]:
+    """Let *chat*'s ``/stop`` end a turn that no chat message started. Such a
+    turn runs in the default stream scope, so the terminal can stop it too."""
+    _register_channel_request(chat)
+    with _channel_request_lock:
+        _channel_requests[chat.msg_id].update(cancel_scope=None, state="active")
+    try:
+        yield
+    finally:
+        _complete_channel_request(chat.msg_id, discard_cancel_scope=False)
+
+
+def stop_channel_turns() -> None:
+    """Stop every running turn that a chat or a finished task started."""
+    from ..stream.display import request_stream_cancel
+
+    with _channel_request_lock:
+        scopes = [
+            slot["cancel_scope"]
+            for slot in _channel_requests.values()
+            if slot["state"] == "active"
+        ]
+    for scope in {None, *scopes}:
+        request_stream_cancel(scope)
+
+
 def _claim_channel_request(msg: ChannelMessage) -> bool:
     """Mark a queued request active. Returns False if it was cancelled first."""
     with _channel_request_lock:
@@ -227,7 +255,7 @@ def _cancel_channel_session(channel_type: str, chat_id: str) -> tuple[int, int]:
     with _channel_request_lock:
         request_ids: list[str] = []
         cancelled_ids: list[str] = []
-        active_scopes: list[str] = []
+        active_scopes: list[str | None] = []
         with _response_lock:
             for msg_id in tuple(_session_requests.get(session_key, ())):
                 request_slot = _channel_requests.get(msg_id)
@@ -645,6 +673,8 @@ class _ChannelOrigin:
 
 
 _thread_channel_origins: dict[str, _ChannelOrigin] = {}
+# Threads the user typed on at the terminal since their chat's last message.
+_terminal_asks: set[str] = set()
 _thread_channel_origins_lock = threading.Lock()
 
 
@@ -665,6 +695,7 @@ def remember_channel_origin(thread_id: str | None, msg: ChannelMessage) -> None:
             sender=msg.sender,
             metadata=dict(msg.metadata) if msg.metadata else None,
         )
+        _terminal_asks.discard(thread_id)
 
 
 def restore_channel_origin(
@@ -689,6 +720,14 @@ def restore_channel_origin(
         )
 
 
+def ask_at_terminal(thread_id: str) -> None:
+    """Have the terminal ask for approvals and answers in ``thread_id``'s
+    follow-up turns, until its chat's next message. The chat still gets their
+    final text."""
+    with _thread_channel_origins_lock:
+        _terminal_asks.add(thread_id)
+
+
 def get_channel_origin(thread_id: str | None) -> _ChannelOrigin | None:
     """Return the channel origin remembered for ``thread_id``, or ``None``."""
     if not thread_id:
@@ -697,12 +736,63 @@ def get_channel_origin(thread_id: str | None) -> _ChannelOrigin | None:
         return _thread_channel_origins.get(thread_id)
 
 
+def channel_origin_message(thread_id: str | None) -> ChannelMessage | None:
+    """A message standing for the chat remembered for ``thread_id``, to ask it
+    for approvals and answers in a turn no chat message started. ``None``
+    without one, once its channel stopped or failed, or while the terminal asks
+    (:func:`ask_at_terminal`)."""
+    origin = get_channel_origin(thread_id)
+    bus = getattr(_manager, "bus", None)
+    if origin is None or thread_id in _terminal_asks or bus is None:
+        return None
+    if not _channels_is_running(origin.channel_type):
+        return None
+    return ChannelMessage(
+        msg_id=str(uuid.uuid4()),
+        content="",
+        sender=origin.sender,
+        channel_type=origin.channel_type,
+        metadata=origin.metadata,
+        bus_ref=bus,
+        chat_id=origin.chat_id,
+    )
+
+
+@contextmanager
+def origin_prompt_options(thread_id: str | None) -> Iterator[dict[str, Any]]:
+    """``run_streaming`` options that send a turn's approvals and questions to
+    the chat remembered for ``thread_id``, which can also stop the turn.
+    Empty without one: the terminal asks."""
+    chat = channel_origin_message(thread_id)
+    if chat is None:
+        yield {}
+        return
+
+    def hitl_outcome(action_requests: list, human_budget_exhausted: bool):
+        console.print("[dim italic]Waiting for channel user approval...[/]")
+        return channel_hitl_prompt(
+            action_requests, chat, human_budget_exhausted=human_budget_exhausted
+        )
+
+    def ask_user(ask_user_data: dict) -> dict:
+        console.print("[dim italic]Waiting for channel user input...[/]")
+        return channel_ask_user_prompt(ask_user_data, chat)
+
+    with chat_can_stop_turn(chat):
+        yield {
+            "approve_all_at_start": channel_session_granted(chat),
+            "hitl_outcome_fn": hitl_outcome,
+            "ask_user_prompt_fn": ask_user,
+        }
+
+
 def forget_channel_origin(thread_id: str | None) -> None:
     """Drop the registry entry for ``thread_id`` (e.g. on ``/new`` rotation)."""
     if not thread_id:
         return
     with _thread_channel_origins_lock:
         _thread_channel_origins.pop(thread_id, None)
+        _terminal_asks.discard(thread_id)
 
 
 def publish_to_channel_origin(thread_id: str | None, content: str) -> bool:
@@ -1075,6 +1165,11 @@ def _start_channels_bus_mode(
                     await consumer
                 except asyncio.CancelledError:
                     pass
+                # A turn's thread may still wait for a chat's answer here.
+                while waiting := asyncio.all_tasks() - {asyncio.current_task()}:
+                    for task in waiting:
+                        task.cancel()
+                    await asyncio.wait(waiting, timeout=1)
 
         try:
             loop.run_until_complete(_run())
@@ -1083,11 +1178,6 @@ def _start_channels_bus_mode(
                 "Bus thread terminated with error: %s", e, exc_info=True
             )
         finally:
-            # As asyncio.run does: end what the channels left running.
-            leftover = asyncio.all_tasks(loop)
-            for task in leftover:
-                task.cancel()
-            loop.run_until_complete(asyncio.gather(*leftover, return_exceptions=True))
             _channel_logger.debug("Bus thread event loop closed")
             loop.close()
 

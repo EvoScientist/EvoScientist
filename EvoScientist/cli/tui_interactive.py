@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Coroutine
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
@@ -520,33 +521,6 @@ _COMPLETIONS_CSS = """
 """
 
 
-def _normalize_chat_scroll(container: Any) -> None:
-    """Repair the chat scroll state after the popup resized the viewport.
-
-    Textual's compositor recomputes ``scroll_y`` for anchored containers
-    bypassing the validator, so when the popup hides and the content fits
-    again, ``scroll_y`` can go negative — the scrollbar then renders as if
-    scrolled to the bottom while the content sits at the top (issue #301
-    family). Runs after refresh so sizes are current.
-    """
-    # force=True: with the content fitting, the scrollbar is hidden and
-    # allow_vertical_scroll is False — an unforced scroll_home would
-    # silently no-op and leave the negative scroll_y in place.
-    if container.is_anchored:
-        if container.max_scroll_y <= 0:
-            container.anchor(False)
-            container.scroll_home(animate=False, immediate=True, force=True)
-    elif container.scroll_y < 0:
-        container.scroll_home(animate=False, immediate=True, force=True)
-    # Resync the scrollbar thumb: watch_scroll_y skips the update while
-    # the scrollbar is hidden (or when the compositor wrote scroll_y via
-    # set_reactive), so a stale position survives until the scrollbar
-    # reappears — rendering as "scrolled to bottom" at the top.
-    scrollbar = getattr(container, "vertical_scrollbar", None)
-    if scrollbar is not None and scrollbar.position != container.scroll_y:
-        scrollbar.position = container.scroll_y
-
-
 def _session_auto_approve_decisions(action_requests: list) -> list[dict]:
     """TUI session "approve all": an explicit human opt-in, so blanket-approve
     everything (dangerous set included), matching the Rich CLI and channel."""
@@ -607,6 +581,7 @@ def run_textual_interactive(
         from .clipboard import copy_selection_to_clipboard, get_clipboard_text
         from .widgets import (
             AssistantMessage,
+            ChatScreen,
             CompactingWidget,
             LoadingWidget,
             MCPLoaderWidget,
@@ -621,6 +596,7 @@ def run_textual_interactive(
             UserMessage,
         )
         from .widgets.chat_input import ChatTextArea
+        from .widgets.chat_scroll import ChatScroll
     except Exception as e:  # pragma: no cover - runtime fallback path
         raise RuntimeError(
             "Textual TUI backend requires 'textual'. Run: pip install textual"
@@ -644,6 +620,7 @@ def run_textual_interactive(
             height: 1fr;
             padding: 1 2;
             background: #16161a;
+            scrollbar-gutter: stable;
         }
         #welcome {
             height: auto;
@@ -686,6 +663,8 @@ def run_textual_interactive(
             background: #1e1f26;
             padding: 0 2;
             color: #9ca3af;
+            text-wrap: nowrap;
+            text-overflow: ellipsis;
         }
         """
             + _COMPLETIONS_CSS
@@ -762,7 +741,6 @@ def run_textual_interactive(
             self._rubric_badges: dict[str, str | None] = {}
             self._comp_items: list = []
             self._comp_index: int = -1
-            self._comp_last_height: int = 0
             self._comp_base: str = ""
             self._hitl_auto_approve: bool = False
             self._approval_future: asyncio.Future | None = None
@@ -797,8 +775,6 @@ def run_textual_interactive(
             self._status_phase: ResearchPhase = ResearchPhase.IDLE
             self._turn_started_at: datetime | None = None
             self._compacting_widget: CompactingWidget | None = None
-            self._chat_following: bool = True
-            self._new_content_below: bool = False
 
         # ── Background agent / MCP loading ───────────────────
 
@@ -919,7 +895,7 @@ def run_textual_interactive(
                 title=title,
             )
             await container.mount(picker)
-            self._anchor_chat(container)
+            container.anchor()
             picker.focus()
 
             return await self._wait_for_thread_pick(picker)
@@ -936,7 +912,7 @@ def run_textual_interactive(
                 pre_filter_tag=pre_filter_tag,
             )
             await container.mount(browser)
-            self._anchor_chat(container)
+            container.anchor()
             browser.focus()
 
             return await self._wait_for_skill_browse(browser)
@@ -953,7 +929,7 @@ def run_textual_interactive(
                 pre_filter_tag=pre_filter_tag,
             )
             await container.mount(browser)
-            self._anchor_chat(container)
+            container.anchor()
             browser.focus()
 
             return await self._wait_for_mcp_browse(browser)
@@ -973,7 +949,7 @@ def run_textual_interactive(
                 current_provider=current_provider,
             )
             await container.mount(picker)
-            self._anchor_chat(container)
+            container.anchor()
             picker.focus()
 
             return await self._wait_for_model_pick(picker)
@@ -984,15 +960,9 @@ def run_textual_interactive(
             for child in list(container.children):
                 if child is not welcome:
                     child.remove()
-            # Issue #301: unconditionally release the anchor and pin to the
-            # top after wiping. The children removed above are laid out
-            # asynchronously, so a ``max_scroll_y`` check at this moment is
-            # stale — relying on it (via ``_anchor_chat``) can re-engage the
-            # anchor and let Textual's compositor push ``scroll_y`` negative
-            # once the new (smaller) content lays out. Always reset.
-            self._release_anchor_and_pin_top(container)
-            self._chat_following = True
-            self._new_content_below = False
+            # Until the user enters something, a tall banner shows its top.
+            container.anchor(False)
+            container.scroll_home(animate=False, immediate=True)
 
         def request_quit(self) -> None:
             self.action_request_quit()
@@ -1109,8 +1079,11 @@ def run_textual_interactive(
 
         # ── Layout ─────────────────────────────────────────────
 
+        def get_default_screen(self) -> ChatScreen:
+            return ChatScreen()
+
         def compose(self) -> ComposeResult:
-            with VerticalScroll(id="chat"):
+            with ChatScroll(id="chat"):
                 yield Static("", id="welcome")
                 # Widgets are mounted directly here by _stream_with_widgets,
                 # _append_system, _mount_renderable, etc.
@@ -1472,10 +1445,7 @@ def run_textual_interactive(
 
             for line_text, line_style in format_notification_lines(notifs):
                 self._append_system(line_text, style=line_style)
-            # Fire-and-forget the turn as an INDEPENDENT task — matches the
-            # keyboard input path (line ~2113). Queue-triggered turns that
-            # `await _run_turn` from inside a nested call_later chain don't
-            # get viewport-follow during streaming (only after completion).
+            # Like the keyboard input path, the turn runs as an independent task.
             effective_tid = target_thread_id or self._conversation_tid
             from ..stream.display import is_stream_cancel_requested
 
@@ -1504,6 +1474,7 @@ def run_textual_interactive(
                     on_request_refused=mark_refused,
                     bg_processes=bg_processes,
                     notified_async_runs=notified_async_runs,
+                    chat=_ch_mod.channel_origin_message(effective_tid),
                 )
                 # Read here, not in the done-callback: a turn started from the
                 # queue clears the stop flag before that callback runs.
@@ -1511,6 +1482,8 @@ def run_textual_interactive(
                 if refused:
                     # Retried with the requeued batch; the answer comes then.
                     return
+                if sent and stopped:
+                    response = response or "Interrupted by user"
                 if _ch_mod.publish_to_channel_origin(effective_tid, response or ""):
                     # Mirror a normal channel turn's closing "Replied to" line
                     # so the forwarded notification reads as terminated.
@@ -1566,38 +1539,6 @@ def run_textual_interactive(
             await _sync_tui_command_completion(self, ctx, original_agent, cmd)
 
         # ── Widget helpers ─────────────────────────────────────
-
-        def _anchor_chat(self, container: VerticalScroll | None = None) -> None:
-            """Re-engage the scroll anchor so the viewport pins to the bottom.
-
-            Only engages the anchor when the chat content actually overflows
-            the viewport. Textual's compositor (see ``textual._compositor``)
-            recomputes ``scroll_y`` for anchored widgets via ``set_reactive``
-            — which bypasses the validator — so when anchored content is
-            shorter than the viewport, ``scroll_y`` goes negative and the
-            welcome banner drops below the visible region (issue #301).
-            When content fits, we instead release any prior anchor and pin
-            the viewport to the top.
-            """
-            if container is None:
-                container = self.query_one("#chat", VerticalScroll)
-            if container.max_scroll_y > 0:
-                container.anchor()
-            else:
-                self._release_anchor_and_pin_top(container)
-
-        def _release_anchor_and_pin_top(self, container: VerticalScroll) -> None:
-            """Release any active anchor and force the viewport to the top.
-
-            See ``_anchor_chat`` for why this is needed: Textual's compositor
-            bypasses ``validate_scroll_y`` for anchored widgets, so a leftover
-            anchor with content shorter than the viewport lets ``scroll_y``
-            go negative and pushes the welcome banner out of view (issue #301).
-            """
-            container.anchor(False)
-            # force=True: with content fitting, the scrollbar is hidden and
-            # allow_vertical_scroll is False — unforced scroll_home no-ops.
-            container.scroll_home(animate=False, immediate=True, force=True)
 
         def _append_system(self, text: str, style: str = "dim") -> None:
             """Mount a SystemMessage widget into #chat."""
@@ -1890,8 +1831,6 @@ def run_textual_interactive(
             )
 
             container = self.query_one("#chat", VerticalScroll)
-            self._chat_following = True
-            self._new_content_below = False
 
             # 1. Mount user message + loading spinner
             if not skip_user_message:
@@ -1914,7 +1853,6 @@ def run_textual_interactive(
             agent = await self._await_agent_ready()
             loading = LoadingWidget()
             await container.mount(loading)
-            container.scroll_end(animate=False)
 
             # 2. Event-driven widget rendering
             state = StreamState()
@@ -2364,7 +2302,6 @@ def run_textual_interactive(
                 _hitl_round += 1
                 events = None
                 try:
-                    _anchor_engaged = False
                     _active_teams = list(self._channel_runtime.active_teams)
                     _configurable_extra = merge_configurable_extra(
                         {"active_teams": _active_teams} if _active_teams else None,
@@ -2401,28 +2338,6 @@ def run_textual_interactive(
                         if is_stream_cancel_requested(cancel_scope):
                             response = await _mark_cancelled_response()
                             break
-                        if container.max_scroll_y > 0:
-                            at_end = container.is_vertical_scroll_end
-                            if not _anchor_engaged:
-                                _anchor_engaged = True
-                                if at_end:
-                                    container.anchor()
-                                else:
-                                    self._chat_following = False
-                                    self._new_content_below = True
-                            elif self._chat_following and not at_end:
-                                self._chat_following = False
-                                self._new_content_below = True
-                            elif not self._chat_following and at_end:
-                                container.anchor()
-                                self._chat_following = True
-                                self._new_content_below = False
-                        elif container.is_anchored:
-                            # Content no longer overflows (e.g. loading widget
-                            # was just removed). Release the anchor so the
-                            # compositor doesn't pin scroll_y to a negative
-                            # value on the next layout pass (issue #301).
-                            self._release_anchor_and_pin_top(container)
                         event_type = state.handle_event(event)
 
                         new_phase = state.compute_phase()
@@ -2909,8 +2824,7 @@ def run_textual_interactive(
                                             loading_removed = True
                                         await container.mount(ask_w)
                                         self.call_after_refresh(ask_w.focus_active)
-                                        # The question can be a turn's first
-                                        # content, when nothing follows the chat yet.
+                                        # It has the keyboard, so it must be on screen.
                                         self.call_after_refresh(
                                             container.scroll_end, animate=False
                                         )
@@ -3093,6 +3007,9 @@ def run_textual_interactive(
                             approval_w = ApprovalWidget(action_reqs)
                             try:
                                 await container.mount(approval_w)
+                                # It takes the keyboard, so its options must
+                                # be on screen.
+                                container.anchor()
                                 decided_event = await self._wait_for_approval(
                                     approval_w
                                 )
@@ -3369,13 +3286,6 @@ def run_textual_interactive(
                             and len(state.thinking_text) >= _MIN_THINKING_LEN
                         ):
                             on_thinking_cb(state.thinking_text.rstrip())
-                        # Re-anchor so final content is visible, but only
-                        # if the user hasn't scrolled away.
-                        if self._chat_following:
-                            self._anchor_chat(container)
-                            # A dialog that just closed still counted as content.
-                            self.call_after_refresh(_normalize_chat_scroll, container)
-                        self._new_content_below = False
                         _cleaned_up = True
                     finally:
                         # A cancelled turn, or one whose cleanup failed, closes its
@@ -3488,6 +3398,7 @@ def run_textual_interactive(
             notified_async_runs: dict[str, str] | None = None,
             on_request_sent: Callable[[], None] | None = None,
             on_request_refused: Callable[[], None] | None = None,
+            chat: ChannelMessage | None = None,
         ) -> str:
             """Handle a user turn: stream agent response with widgets.
 
@@ -3516,9 +3427,26 @@ def run_textual_interactive(
                     so a notifier can distinguish an unsent interrupted turn.
                 on_request_refused: Called when the gateway refused the turn
                     because the thread is still busy, so a notifier can retry.
+                chat: The chat that answers the turn's approvals and questions,
+                    in place of the widgets.
             """
             response = ""
             load_failed = False
+            chat_prompts: dict[str, Any] = {}
+            stoppable: AbstractContextManager[None] = nullcontext()
+            if chat is not None:
+                stoppable = _ch_mod.chat_can_stop_turn(chat)
+                ask = {"msg": chat, "stop": threading.Event()}
+                self._stop_channel_prompt = partial(
+                    _ch_mod.stop_channel_interaction, **ask
+                )
+                chat_prompts = {
+                    "channel_hitl_fn": partial(_ch_mod.channel_hitl_prompt, **ask),
+                    "channel_ask_user_fn": partial(
+                        _ch_mod.channel_ask_user_prompt, **ask
+                    ),
+                    "approve_all_at_start": _ch_mod.channel_session_granted(chat),
+                }
             try:
                 # Foreground turns share the legacy default scope. Reset it at
                 # the turn boundary; scoped channel stop requests remain armed.
@@ -3529,6 +3457,7 @@ def run_textual_interactive(
                 self._turn_started_at = datetime.now()
                 self._status_phase = ResearchPhase.THINKING
                 self._render_status()
+                self.query_one("#chat", VerticalScroll).anchor()
 
                 # Resolve @file mentions — inject file contents before sending to agent.
                 # Use self._dirs (current session) not a startup-captured
@@ -3551,20 +3480,26 @@ def run_textual_interactive(
                     load_failed = True
                     return ""
 
-                response = await self._stream_with_widgets(
-                    message_to_send,
-                    display_text=user_text,
-                    file_warnings=file_warnings,
-                    skip_user_message=skip_user_message,
-                    thread_id_override=thread_id_override,
-                    rubric_mode=rubric_mode,
-                    goal_request=goal_request,
-                    bg_processes=bg_processes,
-                    notified_async_runs=notified_async_runs,
-                    on_request_sent=on_request_sent,
-                    on_request_refused=on_request_refused,
-                )
+                with stoppable:
+                    response = await self._stream_with_widgets(
+                        message_to_send,
+                        display_text=user_text,
+                        file_warnings=file_warnings,
+                        skip_user_message=skip_user_message,
+                        thread_id_override=thread_id_override,
+                        rubric_mode=rubric_mode,
+                        goal_request=goal_request,
+                        bg_processes=bg_processes,
+                        notified_async_runs=notified_async_runs,
+                        on_request_sent=on_request_sent,
+                        on_request_refused=on_request_refused,
+                        **chat_prompts,
+                    )
             except asyncio.CancelledError:
+                if self._stop_channel_prompt is not None:
+                    # As in ``_process_channel_message``: closing the app must
+                    # not wait for the chat's answer.
+                    self._stop_channel_prompt()
                 self._append_system("\nInterrupted by user", style="dim italic #ffe082")
             finally:
                 self._status_phase = ResearchPhase.IDLE
@@ -3574,6 +3509,7 @@ def run_textual_interactive(
                     # Kept until here: Ctrl+C must still find this turn, and
                     # nothing else may take the app before its queue is sent.
                     self._run_task = None
+                    self._stop_channel_prompt = None
                     self._busy = False
                     # Ctrl+C empties the queue, so after a stop this sends what
                     # was entered since; a failed load would be retried per entry.
@@ -3615,11 +3551,12 @@ def run_textual_interactive(
                 )
                 self._turn_started_at = datetime.now()
                 self._status_phase = ResearchPhase.THINKING
+                container = self.query_one("#chat", VerticalScroll)
+                container.anchor()
                 await self._refresh_status_snapshot(msg.content)
                 self._render_status()
 
                 # Mount user message first, then "Received" label
-                container = self.query_one("#chat", VerticalScroll)
                 await container.mount(UserMessage(msg.content))
                 self._append_system(
                     f"[{msg.channel_type}: Received from {msg.sender}]",
@@ -3637,7 +3574,7 @@ def run_textual_interactive(
                             _channel_logger.debug(
                                 f"{label} send failed: {f.exception()}"
                             )
-                            if f.exception()
+                            if not f.cancelled() and f.exception()
                             else None
                         )
                     )
@@ -3839,7 +3776,9 @@ def run_textual_interactive(
             self._start_turn(text)
 
         def _start_turn(self, text: str, **kwargs: Any) -> None:
-            """Schedule a turn that owns the app from this step on."""
+            """Schedule a turn the user asked for here; it owns the app from this
+            step on."""
+            _ch_mod.ask_at_terminal(self._conversation_tid)
             self._own_app(self._run_turn(text, **kwargs))
 
         def _own_app(self, turn: Coroutine[Any, Any, Any]) -> None:
@@ -3930,6 +3869,7 @@ def run_textual_interactive(
                 return
             parts: list[tuple[str, str]] = []
             for msg in self._queued_messages:
+                msg = " ".join(msg.split())
                 preview = msg if len(msg) <= 60 else msg[:57] + "\u2026"
                 parts.append(("\u276f ", "bold"))
                 parts.append((preview, ""))
@@ -4256,14 +4196,7 @@ def run_textual_interactive(
         def _hide_completions(self) -> None:
             self._comp_items = []
             self._comp_index = -1
-            self._comp_last_height = 0
-            comp_widget = self.query_one("#completions", Static)
-            was_visible = comp_widget.display
-            comp_widget.display = False
-            # Called on every ordinary input change — only a popup that was
-            # actually visible changed the chat viewport.
-            if was_visible:
-                self.call_after_refresh(self._normalize_chat_after_popup)
+            self.query_one("#completions", Static).display = False
 
         def _completion_max_rows(self) -> int:
             return _completion_row_budget(int(getattr(self.size, "height", 0) or 0))
@@ -4273,19 +4206,6 @@ def run_textual_interactive(
                 self._comp_items, self._comp_index, self._completion_max_rows()
             )
             self.query_one("#completions", Static).update(comp_text)
-            # Selection-only navigation keeps the height — skip the (cheap
-            # but per-keystroke) normalize unless the viewport can change.
-            n_lines = len(comp_text.plain.splitlines()) if comp_text.plain else 0
-            if n_lines != self._comp_last_height:
-                self._comp_last_height = n_lines
-                self.call_after_refresh(self._normalize_chat_after_popup)
-
-        def _normalize_chat_after_popup(self) -> None:
-            try:
-                container = self.query_one("#chat", VerticalScroll)
-            except Exception:
-                return
-            _normalize_chat_scroll(container)
 
         # ── Slash commands ─────────────────────────────────────
 
@@ -4302,6 +4222,7 @@ def run_textual_interactive(
                 return
             # Echo the command so the user sees what they ran
             self._append_system(command.strip(), style="cyan")
+            self.query_one("#chat", VerticalScroll).anchor()
 
             # Block new user input while the command runs (important for slow
             # commands like /compact that call an LLM internally).
@@ -4521,9 +4442,8 @@ def run_textual_interactive(
             await container.mount(
                 SystemMessage("── End of history ──", msg_style="dim")
             )
-            # Anchor so the viewport pins to the bottom as Markdown-heavy
-            # AssistantMessages finish their async layout reflows.
-            self._anchor_chat(container)
+            # Markdown finishes its layout later: the end stays in view.
+            container.anchor()
 
         # ── Quit handling ──────────────────────────────────────
 
@@ -4777,6 +4697,7 @@ def run_textual_interactive(
         def _render_status(self) -> None:
             try:
                 status = self.query_one("#status", Static)
+                chat = self.query_one("#chat", VerticalScroll)
             except NoMatches:
                 # The 1 s refresh can fire while the app is being torn down.
                 return
@@ -4798,9 +4719,9 @@ def run_textual_interactive(
                 (hint_label, hint_style),
             )
             if (
-                self._busy
+                self._run_task is not None
                 and self._status_phase != ResearchPhase.THINKING
-                and self._new_content_below
+                and not chat.is_vertical_scroll_end
             ):
                 hint.append(" │ ", style=f"on {STATUS_BAR_BG} {STATUS_DIM}")
                 hint.append(
