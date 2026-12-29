@@ -1447,6 +1447,11 @@ async def compact_conversation(
 _serve_logger = logging.getLogger(__name__)
 
 
+def _serve_print(source: str, text: str) -> None:
+    """Print a line of serve's log. Names and messages may hold square brackets."""
+    console.print(f"[{source}] {text}", style="dim", markup=False)
+
+
 @dataclass(slots=True)
 class ServeRuntimeState:
     """Mutable serve-mode runtime shared by the poll loop and slash callbacks."""
@@ -1514,7 +1519,7 @@ def _make_serve_start_new_session_cb(
         await _apply_serve_resume_state(
             runtime_state, channel_runtime, thread_id=new_tid, dirs=root
         )
-        console.print(f"[dim][serve] New thread: {new_tid}[/dim]")
+        _serve_print("serve", f"New thread: {new_tid}")
 
     return _cb
 
@@ -1793,9 +1798,7 @@ def _make_serve_proactive_switch(
             )
 
         runtime_state.async_runtime.run_sync(_go)
-        console.print(
-            f"[dim][serve] Continuing thread {thread_id} (proactive push)[/dim]"
-        )
+        _serve_print("serve", f"Continuing thread {thread_id} (proactive push)")
 
     return _switch
 
@@ -1935,9 +1938,7 @@ def _serve_process_message(
 
     dirs = runtime_state.dirs
 
-    console.print(
-        f"[dim][{msg.channel_type}] {msg.sender}: {escape(msg.content[:80])}[/dim]"
-    )
+    _serve_print(msg.channel_type, f"{msg.sender}: {msg.content[:80]}")
 
     # -- channel callback helpers (same pattern as interactive.py) --
 
@@ -2016,7 +2017,9 @@ def _serve_process_message(
                     thread_id=runtime_state.thread_id,
                     dirs=dirs,
                     checkpointer=None,
-                    append_system=lambda t, s="dim": console.print(t, style=s),
+                    append_system=lambda t, s="dim": console.print(
+                        t, style=s, markup=False
+                    ),
                     start_new_session_cb=start_new_session_cb
                     or _make_serve_start_new_session_cb(
                         runtime_state,
@@ -2054,7 +2057,7 @@ def _serve_process_message(
             # dispatch above; re-bind the now-current thread to this channel
             # so async-notifier turns on it still forward back here.
             remember_channel_origin(runtime_state.thread_id, msg)
-            console.print(f"[dim][{msg.channel_type}] Replied to {msg.sender}[/dim]")
+            _serve_print(msg.channel_type, f"Replied to {msg.sender}")
             return
 
         from ..EvoScientist import file_tool_routes
@@ -2095,16 +2098,17 @@ def _serve_process_message(
                 runtime=runtime_state.async_runtime,
             )
         except (ThreadBusyError, PauseNotClosedError) as e:
-            # An expected refusal, not a failure: the chat gets its wording
-            # (the console already shows the server's error event).
+            # An expected refusal, not a failure: the chat gets its wording.
             response = str(e)
         except Exception as e:
+            from .interactive import _print_turn_error
+
             response = f"Error: {e}"
-            console.print(f"[red]Serve error: {e}[/red]")
+            _print_turn_error(e)
 
         pending_channel_sends.settle()
         _set_channel_response(msg.msg_id, response)
-        console.print(f"[dim][{msg.channel_type}] Replied to {msg.sender}[/dim]")
+        _serve_print(msg.channel_type, f"Replied to {msg.sender}")
     finally:
         _complete_channel_request(msg.msg_id)
 
@@ -2195,9 +2199,9 @@ def _serve_drain_notifications(
             # forwarded notification reads as terminated in the serve log.
             origin = get_channel_origin(tid)
             if origin is not None:
-                console.print(
-                    f"[dim][{origin.channel_type}] Replied to "
-                    f"{origin.sender or origin.chat_id}[/dim]"
+                _serve_print(
+                    origin.channel_type,
+                    f"Replied to {origin.sender or origin.chat_id}",
                 )
 
     async def _run_notification_message_async(
@@ -2441,7 +2445,11 @@ def serve(
     console.print("[green]Serve mode started (bus mode).[/green]")
 
     console.print(f"[dim]Thread: {tid}[/dim]")
-    console.print(f"[dim]Workspace: {_shorten_path(str(dirs.workspace.root))}[/dim]")
+    console.print(
+        f"Workspace: {_shorten_path(str(dirs.workspace.root))}",
+        style="dim",
+        markup=False,
+    )
     console.print("[dim]Press Ctrl+C to stop.[/dim]\n")
 
     # Explicit SIGINT/SIGTERM handlers.  Python's default SIGINT raises
@@ -2793,7 +2801,7 @@ def mcp_config(
     status = _show_mcp_config(name or "", show_blank_line=False)
     if status == "empty":
         console.print(
-            "[dim]Add one with:[/dim] EvoSci mcp add <name> <transport> <command-or-url> [args...]"
+            "[dim]Add one with:[/dim] EvoSci mcp add <name> <command-or-url> \\[args...]"
         )
         return
     if status == "missing":

@@ -524,7 +524,7 @@ def install_mcp_server(
         def print_fn(text: str, style: str = "") -> None:
             from ..stream.console import console
 
-            console.print(f"[{style}]{text}[/{style}]" if style else text)
+            console.print(text, style=style, markup=False)
 
     # Env key hints
     if entry.env_key:

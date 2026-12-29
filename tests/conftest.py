@@ -35,6 +35,9 @@ def pytest_configure(config):
     os.environ["USERPROFILE"] = str(_test_home)
     for name in ("XDG_CONFIG_HOME", "EVOSCIENTIST_DATA_DIR"):
         os.environ.pop(name, None)
+    # The shared Rich console takes its width from COLUMNS when it is created;
+    # pin it so printed output wraps the same everywhere.
+    os.environ["COLUMNS"] = "200"
 
 
 def pytest_unconfigure(config):

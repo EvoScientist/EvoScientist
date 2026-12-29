@@ -376,8 +376,7 @@ class StreamState:
             self.is_processing = False
             self.is_thinking = False
             self.is_responding = False
-            error_msg = event.get("message", "Unknown error")
-            self.response_text += f"\n\n[Error] {error_msg}"
+            # Its text comes with the exception that follows.
 
         elif event_type == "model_retry":
             self.apply_discard(event)

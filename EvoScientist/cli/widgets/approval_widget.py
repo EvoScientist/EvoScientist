@@ -12,24 +12,23 @@ from rich.text import Text
 from textual.binding import Binding, BindingType
 from textual.containers import Container  # type: ignore[import-untyped]
 from textual.message import Message  # type: ignore[import-untyped]
-from textual.widget import Widget  # type: ignore[import-untyped]
 from textual.widgets import Static  # type: ignore[import-untyped]
 
 from ...stream.utils import approval_target
+from .answer_list import AnswerList
 
 if TYPE_CHECKING:
     from textual import events
     from textual.app import ComposeResult
 
 
-class ApprovalWidget(Widget):
+class ApprovalWidget(AnswerList):
     """Widget that displays pending tool approvals and collects user decisions.
 
-    Keyboard-driven: y/n/a or 1/2/3 quick keys, arrow keys to navigate,
+    Keyboard-driven: y/n or 1/2 quick keys, a/3 or arrow keys to navigate,
     Enter to confirm. Posts ``ApprovalWidget.Decided`` when user chooses.
     """
 
-    can_focus = True
     can_focus_children = False
 
     DEFAULT_CSS = """
@@ -60,25 +59,19 @@ class ApprovalWidget(Widget):
         background: $primary;
         text-style: bold;
     }
-    ApprovalWidget .approval-help {
-        height: 1;
-        color: $text-muted;
-        text-style: italic;
-    }
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("up", "move_up", "Up", show=False),
-        Binding("k", "move_up", "Up", show=False),
         Binding("down", "move_down", "Down", show=False),
-        Binding("j", "move_down", "Down", show=False),
-        Binding("enter", "select", "Select", show=False),
-        Binding("1", "select_approve", "Approve", show=False),
-        Binding("y", "select_approve", "Approve", show=False),
-        Binding("2", "select_reject", "Reject", show=False),
-        Binding("n", "select_reject", "Reject", show=False),
-        Binding("3", "select_auto", "Auto-approve", show=False),
-        Binding("a", "select_auto", "Auto-approve", show=False),
+        # The app's arrow keys have priority, and would overtake these without it.
+        Binding("enter", "select", "Select", show=False, priority=True),
+        Binding("1", "select_approve", "Approve", show=False, priority=True),
+        Binding("y", "select_approve", "Approve", show=False, priority=True),
+        Binding("2", "select_reject", "Reject", show=False, priority=True),
+        Binding("n", "select_reject", "Reject", show=False, priority=True),
+        Binding("3", "pick_auto", "Auto-approve", show=False, priority=True),
+        Binding("a", "pick_auto", "Auto-approve", show=False, priority=True),
         Binding("escape", "select_reject", "Reject", show=False),
     ]
 
@@ -97,7 +90,6 @@ class ApprovalWidget(Widget):
     def __init__(self, action_requests: list, **kwargs) -> None:
         super().__init__(**kwargs)
         self._action_requests = action_requests
-        self._selected = 0
         self._option_widgets: list[Static] = []
 
     def compose(self) -> ComposeResult:
@@ -126,45 +118,49 @@ class ApprovalWidget(Widget):
                 self._option_widgets.append(widget)
                 yield widget
 
-        yield Static(
-            "↑/↓ navigate · Enter select · y/n/a · Esc reject · PgUp/PgDn scroll",
-            classes="approval-help",
-        )
+        yield self._help
 
-    def on_mount(self) -> None:
+    def open(self, *, draft: bool) -> None:
+        """Take the keyboard. With a *draft* in the input, letters still go there,
+        and so does Enter until an arrow key has picked an answer."""
+        self._pick(-1 if draft else 0, draft=draft)
+        self.disabled = False
+        self._take_keyboard()
+
+    def _pick(self, option: int, *, draft: bool) -> None:
+        self._selected = option
+        self._draft = draft
         self._update_options()
-        self.focus()
+        self._help.update(
+            "↑/↓ then Enter to answer · Esc reject · other keys go to your message"
+            if draft
+            else "↑/↓/a navigate · Enter select · y/n · Esc reject · PgUp/PgDn scroll"
+        )
 
     def _update_options(self) -> None:
         n = len(self._action_requests)
-        if n == 1:
-            options = [
-                "1. Approve (y)",
-                "2. Reject (n)",
-                "3. Auto-approve for this session (a)",
-            ]
-        else:
-            options = [
-                f"1. Approve all {n} (y)",
-                f"2. Reject all {n} (n)",
-                "3. Auto-approve for this session (a)",
-            ]
+        all_n = f" all {n}" if n != 1 else ""
+        options = [
+            (f"1. Approve{all_n}", "y"),
+            (f"2. Reject{all_n}", "n"),
+            ("3. Auto-approve for this session", "a"),
+        ]
 
-        for i, (text, widget) in enumerate(
+        for i, ((text, key), widget) in enumerate(
             zip(options, self._option_widgets, strict=True)
         ):
             cursor = "▸ " if i == self._selected else "  "
-            widget.update(f"{cursor}{text}")
+            widget.update(f"{cursor}{text}" + ("" if self._draft else f" ({key})"))
             widget.remove_class("approval-option-selected")
             if i == self._selected:
                 widget.add_class("approval-option-selected")
 
     def action_move_up(self) -> None:
-        self._selected = (self._selected - 1) % 3
+        self._move(-1, 3)
         self._update_options()
 
     def action_move_down(self) -> None:
-        self._selected = (self._selected + 1) % 3
+        self._move(1, 3)
         self._update_options()
 
     def action_select(self) -> None:
@@ -180,10 +176,10 @@ class ApprovalWidget(Widget):
         self._update_options()
         self._handle_selection(1)
 
-    def action_select_auto(self) -> None:
-        self._selected = 2
-        self._update_options()
-        self._handle_selection(2)
+    def action_pick_auto(self) -> None:
+        """Leave it to Enter: it lasts for the session, and the key can be the start
+        of a message."""
+        self._pick(2, draft=True)
 
     def _handle_selection(self, option: int) -> None:
         n = len(self._action_requests) or 1
