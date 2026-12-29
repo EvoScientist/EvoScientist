@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -84,75 +85,22 @@ _MEDIA_RESULT_EVENTS = ("tool_result", "subagent_tool_result")
 
 
 class MediaSnapshot(str):
-    """A media path that points at a turn-owned copy of the file.
+    """An attachment copy kept alive by the senders that still need its path.
 
-    It is a plain ``str`` for every channel that takes a path, and carries
-    ``cleanup()`` for whoever finishes (or fails) the delivery. The copy is
-    made when the tool result arrives, so a later write or delete in the same
-    turn (or by another chat's worker) cannot change what this chat receives.
+    A completed send deletes it immediately. If a send never starts or stops
+    waiting, the last reference (or process exit) releases the copy instead.
     """
 
     source: str
-    _cleanup: Callable[[], None] | None
-
-    def __new__(
-        cls, path: str, source: str, cleanup: Callable[[], None]
-    ) -> "MediaSnapshot":
-        instance = super().__new__(cls, path)
-        instance.source = source
-        instance._cleanup = cleanup
-        return instance
-
-    def take_cleanup(self) -> Callable[[], None] | None:
-        """Let a worker or its cancelling caller claim the copy exactly once."""
-        with _snapshot_lock:
-            cleanup, self._cleanup = self._cleanup, None
-        return cleanup
-
-    def cleanup(self) -> None:
-        cleanup = self.take_cleanup()
-        if cleanup is not None:
-            cleanup()
-
-
-def release_media_snapshot(path: str) -> None:
-    """Delete a turn-owned media copy once delivery finishes or fails."""
-    cleanup = getattr(path, "cleanup", None)
-    if cleanup is not None:
-        cleanup()
-
-
-_snapshot_root: tuple[int, Path] | None = None
-_snapshot_lock = threading.Lock()
-
-
-def _snapshot_parent() -> Path:
-    """Collect orphaned copies at normal process exit, even if a send never starts."""
-    import atexit
-
-    global _snapshot_root
-    pid = os.getpid()
-    with _snapshot_lock:
-        if _snapshot_root and _snapshot_root[0] == pid and _snapshot_root[1].is_dir():
-            return _snapshot_root[1]
-        root = Path(tempfile.mkdtemp(prefix="evosci-media-"))
-
-        def cleanup() -> None:
-            if os.getpid() == pid:
-                shutil.rmtree(root, ignore_errors=True)
-
-        atexit.register(cleanup)
-        _snapshot_root = (pid, root)
-        return root
+    delete: weakref.finalize
 
 
 def _snapshot_media_file(path: str) -> MediaSnapshot | None:
-    """Preserve the original filename in a separate directory per delivery."""
+    """Keep the original filename in a separate directory per delivery."""
     folder = None
     try:
-        folder = Path(tempfile.mkdtemp(dir=_snapshot_parent()))
-        copy = folder / Path(path).name
-        shutil.copyfile(path, copy)
+        folder = tempfile.mkdtemp(prefix="evosci-media-")
+        copy = shutil.copyfile(path, Path(folder, Path(path).name))
     except OSError:
         _logger.warning(
             "Could not copy media file %s for delivery", path, exc_info=True
@@ -161,10 +109,12 @@ def _snapshot_media_file(path: str) -> MediaSnapshot | None:
             shutil.rmtree(folder, ignore_errors=True)
         return None
 
-    def cleanup() -> None:
-        shutil.rmtree(folder, ignore_errors=True)
-
-    return MediaSnapshot(str(copy), path, cleanup)
+    snapshot = MediaSnapshot(str(copy))
+    snapshot.source = path
+    snapshot.delete = weakref.finalize(
+        snapshot, shutil.rmtree, folder, ignore_errors=True
+    )
+    return snapshot
 
 
 _T = TypeVar("_T")

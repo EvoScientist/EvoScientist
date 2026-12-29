@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from EvoScientist.channels.bus.events import InboundMessage
-from EvoScientist.stream.display import release_media_snapshot
 from tests.fakes.common import FakeGraphGateway, stub_consumer
 
 
@@ -164,12 +163,8 @@ async def test_standalone_question_answer_attachments(workspace, case, expected_
             queued.append(consumer.bus.outbound.get_nowait())
         assert [out.content for out in queued if out.content] == [expected_reply]
         media = [path for out in queued for path in out.media]
-        try:
-            assert [path.source for path in media] == _expected(workspace.root, case)
-            assert all(Path(path).is_file() for path in media)
-        finally:
-            for path in media:
-                release_media_snapshot(path)
+        assert [path.source for path in media] == _expected(workspace.root, case)
+        assert all(Path(path).is_file() for path in media)
         assert consumer._reply_registry._pending == {}
     finally:
         task.cancel()
@@ -365,7 +360,7 @@ async def test_channel_question_answer_attachments(
     copies = []
 
     async def receive(recipient, file_path, caption="", metadata=None):
-        copy = Path(file_path)
+        copy = Path(str(file_path))
         sent.append((file_path.source, copy.is_file()))
         copies.append(copy)
         return True

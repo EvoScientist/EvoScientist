@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 from pathlib import Path
 
 import pytest
@@ -30,47 +31,33 @@ def _result_event(state: display.StreamState, path: str) -> dict:
     return result
 
 
-def test_snapshot_is_sent_and_cleanup_removes_it(tmp_path):
-    original = tmp_path / "fig.png"
-    original.write_bytes(b"original")
+def _forward(source: Path, send) -> None:
     state = display.StreamState()
-    result = _result_event(state, str(original))
-    sent: list[str] = []
-
-    display.forward_media_result(state, result, set(), sent.append, tmp_path)
-    assert len(sent) == 1
-    snapshot = Path(sent[0])
-    assert snapshot != original
-    assert snapshot.name == "fig.png"
-    assert snapshot.read_bytes() == b"original"
-
-    # A later write or delete in the same turn cannot change what is delivered.
-    original.write_bytes(b"changed")
-    assert snapshot.read_bytes() == b"original"
-    original.unlink()
-    assert snapshot.read_bytes() == b"original"
-
-    display.release_media_snapshot(sent[0])
-    assert not snapshot.exists()
+    result = _result_event(state, str(source))
+    display.forward_media_result(state, result, set(), send, source.parent)
 
 
 @pytest.mark.parametrize(
-    "outcome", ["sent", "refused", "error", "unready", "cancelled"]
+    "outcome", ["sent", "deleted", "refused", "error", "unready", "cancelled"]
 )
-async def test_standalone_releases_sent_snapshots(tmp_path, monkeypatch, outcome):
-    """The standalone runner bypasses ChannelManager when sending snapshots."""
+async def test_standalone_delivers_original_and_releases_copy(
+    tmp_path, monkeypatch, outcome
+):
     from EvoScientist.channels.bus.events import OutboundMessage
     from EvoScientist.channels.standalone import _deliver_outbound
     from tests.fakes.common import StubChannel
 
     source = tmp_path / "plot.svg"
     source.write_bytes(b"first")
-    state = display.StreamState()
-    event = _result_event(state, str(source))
     copies = []
-    display.forward_media_result(state, event, set(), copies.append, tmp_path)
-    (snapshot,) = copies
-    copy = Path(snapshot)
+    _forward(source, copies.append)
+    copy = Path(str(copies[0]))
+    assert copy != source
+    assert copy.name == source.name
+    if outcome == "deleted":
+        source.unlink()
+    else:
+        source.write_bytes(b"second")
     channel = StubChannel()
     seen = []
 
@@ -80,29 +67,27 @@ async def test_standalone_releases_sent_snapshots(tmp_path, monkeypatch, outcome
             raise OSError("delivery failed")
         if outcome == "cancelled":
             raise asyncio.CancelledError
-        return outcome == "sent"
+        return outcome in {"sent", "deleted"}
 
-    try:
-        assert copy != source
-        source.write_bytes(b"second")
-        monkeypatch.setattr(channel, "_send_media_impl", receive)
-        if outcome == "unready":
-            monkeypatch.setattr(channel, "_is_ready", lambda: False)
-        msg = OutboundMessage(channel="stub", chat_id="local", content="", media=copies)
-        if outcome == "sent":
-            await _deliver_outbound(channel, msg)
-        elif outcome == "cancelled":
-            with pytest.raises(asyncio.CancelledError):
-                await _deliver_outbound(channel, msg)
-        else:
-            with pytest.raises(RuntimeError, match="send_media"):
-                await _deliver_outbound(channel, msg)
-        assert seen == ([] if outcome == "unready" else [b"first"])
-        assert source.read_bytes() == b"second"
+    monkeypatch.setattr(channel, "_send_media_impl", receive)
+    if outcome == "unready":
+        monkeypatch.setattr(channel, "_is_ready", lambda: False)
+    msg = OutboundMessage(channel="stub", chat_id="local", content="", media=copies)
+    if outcome in {"sent", "deleted"}:
+        await _deliver_outbound(channel, msg)
         assert not copy.exists()
-        assert not copy.parent.exists()
-    finally:
-        display.release_media_snapshot(snapshot)
+    elif outcome == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            await _deliver_outbound(channel, msg)
+    else:
+        with pytest.raises(RuntimeError, match="send_media"):
+            await _deliver_outbound(channel, msg)
+    assert seen == ([] if outcome == "unready" else [b"first"])
+    if outcome != "deleted":
+        assert source.read_bytes() == b"second"
+    del msg, copies
+    gc.collect()
+    assert not copy.parent.exists()
 
 
 async def test_channel_preserves_ordinary_file(tmp_path):
@@ -122,8 +107,9 @@ def test_copy_failure_does_not_abort_or_mark_as_sent(
     src.write_bytes(b"original")
     state = display.StreamState()
     event = _result_event(state, str(src))
-    root = display._snapshot_parent()
-    before = set(root.iterdir())
+    root = tmp_path / "copies"
+    root.mkdir()
+    monkeypatch.setattr(display.tempfile, "tempdir", str(root))
 
     def fail(*args, **kwargs):
         if failure == "copy":
@@ -140,7 +126,7 @@ def test_copy_failure_does_not_abort_or_mark_as_sent(
         display.forward_media_result(state, event, seen, queued.append, tmp_path)
     assert not queued
     assert not seen
-    assert set(root.iterdir()) == before
+    assert not list(root.iterdir())
     assert "Could not copy media file" in caplog.text
     assert src.read_bytes() == b"original"
     assert state.with_media_notice("") == (
@@ -149,11 +135,8 @@ def test_copy_failure_does_not_abort_or_mark_as_sent(
 
     # A successful retry in this turn must clear the warning.
     display.forward_media_result(state, event, seen, queued.append, tmp_path)
-    (copy,) = queued
-    try:
-        assert state.with_media_notice("done") == "done"
-    finally:
-        display.release_media_snapshot(copy)
+    assert len(queued) == 1
+    assert state.with_media_notice("done") == "done"
 
 
 def test_one_notice_for_remaining_failures_after_retry(tmp_path, monkeypatch):
@@ -174,62 +157,50 @@ def test_one_notice_for_remaining_failures_after_retry(tmp_path, monkeypatch):
     # Different spellings of the same file should clear the same failure.
     retry = _result_event(state, "private.png")
     display.forward_media_result(state, retry, seen, queued.append, tmp_path)
-    (copy,) = queued
-    try:
-        assert state.with_media_notice("done") == (
-            "done\n\nAn attachment was not sent because it could not be copied."
-        )
-    finally:
-        display.release_media_snapshot(copy)
+    assert len(queued) == 1
+    assert state.with_media_notice("done") == (
+        "done\n\nAn attachment was not sent because it could not be copied."
+    )
 
 
-def test_snapshot_left_in_queue_is_deleted_on_exit(tmp_path, monkeypatch):
-    import atexit
+@pytest.mark.parametrize("queued", [True, False])
+def test_discarded_send_releases_copy(tmp_path, queued):
+    import logging
 
-    callbacks = []
-    src = tmp_path / "chart.svg"
-    src.write_text("chart")
-    with monkeypatch.context() as m:
-        m.setattr(display, "_snapshot_root", None)
-        m.setattr(atexit, "register", callbacks.append)
-        copy = display._snapshot_media_file(str(src))
-    assert copy is not None
-    assert Path(copy).exists()
-    (cleanup,) = callbacks
-    cleanup()
-    assert not Path(copy).parent.parent.exists()
-    assert src.read_text() == "chart"
-
-
-async def test_standalone_releases_unstarted_files(tmp_path, monkeypatch):
     from EvoScientist.channels.bus.events import OutboundMessage
-    from EvoScientist.channels.standalone import _deliver_outbound
+    from EvoScientist.cli.channel_sends import PendingChannelSends
     from tests.fakes.common import StubChannel
 
-    src = tmp_path / "a.svg"
-    src.write_bytes(b"original")
-    copies = [display._snapshot_media_file(str(src)) for _ in range(2)]
-    channel = StubChannel()
-    monkeypatch.setattr(channel, "_is_ready", lambda: False)
-    msg = OutboundMessage(channel="stub", chat_id="local", content="", media=copies)
-    with pytest.raises(RuntimeError, match="send_media"):
-        await _deliver_outbound(channel, msg)
-    assert all(not Path(c).exists() for c in copies)
-    assert src.read_bytes() == b"original"
+    source = tmp_path / "plot.svg"
+    source.write_bytes(b"first")
+    copies = []
+    _forward(source, copies.append)
+    copy = Path(str(copies[0]))
+    if queued:
+        msg = OutboundMessage("stub", "local", "", media=[copies.pop()])
+        assert copy.read_bytes() == b"first"
+        del msg
+    else:
+        sends = PendingChannelSends(None, logging.getLogger(__name__))
+        sends.submit(StubChannel().send_media("local", copies.pop()), "Media")
+    gc.collect()
+    assert not copy.parent.exists()
+    assert source.read_bytes() == b"first"
 
 
-@pytest.mark.parametrize("cancel", [False, True])
-async def test_email_worker_keeps_snapshot_until_done(tmp_path, monkeypatch, cancel):
+async def test_cancelled_email_keeps_copy_while_worker_reads(tmp_path, monkeypatch):
     import threading
+    from concurrent.futures import ThreadPoolExecutor
 
     from EvoScientist.channels.email.channel import EmailChannel, EmailConfig
 
     channel = EmailChannel(EmailConfig(smtp_host="offline.invalid"))
-    src = tmp_path / "plot.svg"
-    src.write_bytes(b"first")
-    copy = display._snapshot_media_file(str(src))
-    assert copy is not None
-    src.write_bytes(b"second")
+    source = tmp_path / "plot.svg"
+    source.write_bytes(b"first")
+    copies = []
+    _forward(source, copies.append)
+    copy = Path(str(copies[0]))
+    source.write_bytes(b"second")
     loop = asyncio.get_running_loop()
     started = asyncio.Event()
     resume = threading.Event()
@@ -241,52 +212,72 @@ async def test_email_worker_keeps_snapshot_until_done(tmp_path, monkeypatch, can
         seen.append(Path(path).read_bytes())
 
     monkeypatch.setattr(channel, "_smtp_send_attachment", send)
-    task = asyncio.create_task(channel.send_media("local", copy))
-    try:
-        await asyncio.wait_for(started.wait(), timeout=5)
-        if cancel:
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        run = loop.run_in_executor
+        monkeypatch.setattr(
+            loop, "run_in_executor", lambda _, fn, *a: run(worker, fn, *a)
+        )
+        task = asyncio.create_task(channel.send_media("local", copies.pop()))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            assert Path(copy).is_file()
-    finally:
-        resume.set()
-    if not cancel:
-        assert await task
-    async with asyncio.timeout(5):
-        while Path(copy).exists():
-            await asyncio.sleep(0.01)
-    assert seen == [b"first"]
-    assert src.read_bytes() == b"second"
-
-
-@pytest.mark.parametrize("shutdown", [False, True])
-async def test_unregistered_channel_releases_queued_copy(tmp_path, shutdown):
-    from EvoScientist.channels.bus.events import OutboundMessage
-    from EvoScientist.channels.bus.message_bus import MessageBus
-    from EvoScientist.channels.channel_manager import ChannelManager
-
-    bus = MessageBus()
-    manager = ChannelManager(bus, media_dir=tmp_path)
-    src = tmp_path / "plot.svg"
-    src.write_bytes(b"first")
-    copy = display._snapshot_media_file(str(src))
-    assert copy is not None
-    await bus.publish_outbound(
-        OutboundMessage(
-            channel="gone", chat_id="local", content="", media=[copy, str(src)]
-        )
-    )
-    if shutdown:
-        await manager.stop_all()
-    else:
-        task = asyncio.create_task(manager._dispatch_outbound())
-        try:
-            async with asyncio.timeout(3):
-                while Path(copy).exists():
-                    await asyncio.sleep(0.01)
+            del task
+            await asyncio.sleep(0)
+            gc.collect()
+            assert copy.is_file()
         finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-    assert not Path(copy).exists()
-    assert src.read_bytes() == b"first"
+            resume.set()
+    gc.collect()
+    assert not copy.parent.exists()
+    assert seen == [b"first"]
+    assert source.read_bytes() == b"second"
+
+
+@pytest.mark.parametrize("end", ["timeout", "cancel", "disconnect"])
+async def test_imessage_keeps_copy_until_reply_or_disconnect(tmp_path, end):
+    """A queued imsg send can open the file after the caller stops waiting."""
+    import json
+    from functools import partial
+    from unittest.mock import AsyncMock, Mock
+
+    from EvoScientist.channels.imessage.channel_rpc import IMessageChannelRpc
+    from EvoScientist.channels.imessage.rpc_client import ImsgRpcClient
+
+    client = ImsgRpcClient()
+    lines = asyncio.Queue()
+    client._process = Mock(stdin=Mock(write=lines.put_nowait, drain=AsyncMock()))
+    if end != "cancel":
+        client.request = partial(client.request, timeout=0)
+    channel = IMessageChannelRpc()
+    channel._client = client
+
+    source = tmp_path / "plot.svg"
+    source.write_bytes(b"first")
+    copies = []
+    _forward(source, copies.append)
+    send = asyncio.create_task(channel.send_media("+15555550100", copies.pop()))
+    request = json.loads(await asyncio.wait_for(lines.get(), timeout=2))
+    if end == "cancel":
+        send.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await send
+    else:
+        assert not await send
+
+    del send
+    await asyncio.sleep(0)  # Drop the cancelled task and its traceback.
+    source.write_bytes(b"second")
+    copy = Path(request["params"]["file"])
+    gc.collect()
+    assert copy.read_bytes() == b"first"
+    if end == "disconnect":
+        client._process.stdout = asyncio.StreamReader()
+        client._process.stdout.feed_eof()
+        await client._read_loop()
+    else:
+        client._handle_line(json.dumps({"id": request["id"], "result": {"ok": True}}))
+    gc.collect()
+    assert not copy.parent.exists()
+    assert source.read_bytes() == b"second"
