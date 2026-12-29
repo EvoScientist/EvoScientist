@@ -34,7 +34,8 @@ _GATE: dict[str, asyncio.Event] = {}
 
 
 class _Model(BaseChatModel):
-    """Asks for three edits on "apply", answers "ok" otherwise."""
+    """Asks for three edits on "apply", for the user's answer and an edit on
+    "ask", for a sub-agent with each of the two on "delegate"; else says "ok"."""
 
     @property
     def _llm_type(self) -> str:
@@ -46,7 +47,23 @@ class _Model(BaseChatModel):
     def _generate(self, messages, stop=None, run_manager=None, **kwargs: Any):
         _REQUESTS.append(list(messages))
         last = messages[-1]
-        if isinstance(last, HumanMessage) and "ask" in str(last.content):
+        if isinstance(last, HumanMessage) and "delegate" in str(last.content):
+            message = AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "task",
+                        "args": {
+                            "subagent_type": "general-purpose",
+                            "description": text,
+                        },
+                        "id": f"call_{text}",
+                        "type": "tool_call",
+                    }
+                    for text in ("ask", "apply")
+                ],
+            )
+        elif isinstance(last, HumanMessage) and "ask" in str(last.content):
             message = AIMessage(
                 content="",
                 tool_calls=[
@@ -430,6 +447,36 @@ async def test_config_without_a_root_thread_is_not_read(saver, thread_id, config
     await _enter(agent, _message("hello"), _run_config(thread_id, **configurable))
 
     assert reads == []
+
+
+async def test_a_finished_sub_agent_leaves_the_chat_recorded_as_waiting(saver):
+    """langgraph-api writes the thread's status, interrupts and values from what
+    its tracker keeps of a run's ``debug`` events. Here one sub-agent finishes
+    while the other waits for the user."""
+    from langgraph_api.worker_runtime import RunCheckpointTracker
+
+    _GATE["held"] = asyncio.Event()
+    tracker = RunCheckpointTracker()
+    async with asyncio.timeout(30):
+        async for namespace, _, event in _agent(saver).astream(
+            _message("delegate"),
+            _run_config("t1"),
+            stream_mode=["debug"],
+            subgraphs=True,
+        ):
+            if event["type"] == "checkpoint":
+                tracker.on_checkpoint(event["payload"])
+            elif event["type"] == "task_result":
+                tracker.on_task_result(event["payload"])
+                if namespace and event["payload"]["interrupts"]:
+                    _GATE["held"].set()
+
+    record = tracker.checkpoint
+    assert record["next"]
+    assert [i["value"] for t in record["tasks"] for i in t["interrupts"]] == [
+        {"question": "go on?"}
+    ]
+    assert record["values"]["messages"][0].content == "delegate"
 
 
 # -- a run that closes the pause (``CLOSE_PAUSE_KEY``) ---------------------------

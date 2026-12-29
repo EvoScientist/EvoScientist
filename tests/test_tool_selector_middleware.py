@@ -950,10 +950,20 @@ def _switching_middleware(primary_error, auto_selector):
     return cond, primary, auto_factory
 
 
-def test_forced_tool_choice_rejection_switches_to_auto_selector():
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        _FORCED_REJECTED,
+        _BadRequest(
+            "This model does not support forced tool use. Use automatic tool choice."
+        ),
+    ],
+    ids=["anthropic", "openrouter"],
+)
+def test_forced_tool_choice_rejection_switches_to_auto_selector(refusal):
     auto_selector = MagicMock()
     auto_selector.wrap_model_call.side_effect = lambda req, h: h(req)
-    cond, primary, auto_factory = _switching_middleware(_FORCED_REJECTED, auto_selector)
+    cond, primary, auto_factory = _switching_middleware(refusal, auto_selector)
     request = _request([_tool(f"t{i}") for i in range(10)])
     handler = MagicMock(return_value="ok")
 
