@@ -732,6 +732,8 @@ def test_a_follow_up_turn_asks_where_the_user_last_wrote(
     if surface == "tui":
         asyncio.run(asyncio.wait_for(tui(), timeout=20))
     else:
+        # Building the real prompt needs a console, which CI on Windows lacks.
+        monkeypatch.setattr("questionary.select", lambda *a, **kw: None)
         monkeypatch.setattr(
             display, "_run_owned_questionary_prompt", lambda *a, **kw: "Approve"
         )
