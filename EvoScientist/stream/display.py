@@ -11,9 +11,12 @@ import inspect
 import logging
 import os
 import re
+import shutil
 import sys
+import tempfile
 import threading
 import time
+import weakref
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -45,6 +48,7 @@ from .utils import (
     DisplayLimits,
     ToolStatus,
     _tool_path_arg,
+    approval_target,
     failure_summary,
     format_tool_compact,
     format_tool_compact_with_result,
@@ -79,6 +83,41 @@ _MEDIA_EXTENSIONS = {
 # File tool results that may name a media file to send to the channel.
 _MEDIA_TOOLS = ("write_file", "read_file")
 _MEDIA_RESULT_EVENTS = ("tool_result", "subagent_tool_result")
+
+
+class MediaSnapshot(str):
+    """An attachment copy kept alive by the senders that still need its path.
+
+    A completed send deletes it immediately. If a send never starts or stops
+    waiting, the last reference (or process exit) releases the copy instead.
+    """
+
+    source: str
+    delete: weakref.finalize
+
+
+def _snapshot_media_file(path: str) -> MediaSnapshot | None:
+    """Keep the original filename in a separate directory per delivery."""
+    folder = None
+    try:
+        folder = tempfile.mkdtemp(prefix="evosci-media-")
+        copy = shutil.copyfile(path, Path(folder, Path(path).name))
+    except OSError:
+        _logger.warning(
+            "Could not copy media file %s for delivery", path, exc_info=True
+        )
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
+        return None
+
+    snapshot = MediaSnapshot(str(copy))
+    snapshot.source = path
+    snapshot.delete = weakref.finalize(
+        snapshot, shutil.rmtree, folder, ignore_errors=True
+    )
+    return snapshot
+
+
 _T = TypeVar("_T")
 _QuestionRunner = Callable[[Any], Any]
 
@@ -233,8 +272,13 @@ def forward_media_result(
         state_now = _file_state(real_path)
         if state_now and received_files.get(state_now[0]) == state_now[1]:
             return
+    snapshot = _snapshot_media_file(real_path)
+    if snapshot is None:
+        state.failed_media_copies.add(real_path)
+        return
+    state.failed_media_copies.discard(real_path)
     media_sent.add(path)
-    send_fn(real_path)
+    send_fn(snapshot)
 
 
 class _ApprovalUnanswered(Exception):
@@ -428,25 +472,110 @@ def _unregister_stream_cancel_handle(
             _stream_cancel_handles.pop(scope_key, None)
 
 
-async def _ask_when_typing_stops(question: Any, typed: list[Any]) -> Any:
-    """Ask *question* once nobody types.
+_TYPING = object()  # Ends a question without an answer.
 
-    What was typed while the agent worked is not an answer: it moves to *typed*.
-    """
-    from prompt_toolkit.application import get_app_session
-    from prompt_toolkit.input.typeahead import get_typeahead, store_typeahead
+_EDITING_KEYS = (  # c-h is Backspace.
+    "c-h delete left right home end c-left c-right c-a c-b c-e c-f c-k c-u c-w".split()
+)
+
+
+def _is_text(press: Any) -> bool:
     from prompt_toolkit.keys import Keys
 
-    if sys.stdin is None or not sys.stdin.isatty():
-        return await question.ask_async()  # Piped input is meant for the question.
+    return press.key == Keys.BracketedPaste or not isinstance(press.key, Keys)
 
-    terminal = get_app_session().input
+
+def _edits(press: Any) -> bool:
+    """Whether *press* goes on with a line of text, and does not send it."""
+    return _is_text(press) or press.key in _EDITING_KEYS
+
+
+def _give_way_to_typing(question: Any, typed: list[Any]) -> Any:
+    """Make a list of choices end with ``_TYPING`` at a key that is text, or goes on
+    with a draft in *typed*, and leave the key unread.
+
+    Returns the list, or None if *question* asks for text.
+    """
+    from prompt_toolkit.filters import Condition
+    from prompt_toolkit.key_binding import KeyBindings, merge_key_bindings
+    from prompt_toolkit.keys import Keys
+    from questionary.prompts.common import InquirerControl
+
+    app = question.application
+    controls = app.layout.find_all_controls()
+    choices = next((c for c in controls if isinstance(c, InquirerControl)), None)
+    if choices is None:
+        return None
+    bindings = KeyBindings()
+    draft = Condition(lambda: _ends_unfinished(typed))
+    nothing_picked = Condition(lambda: choices.pointed_at < 0)
+
+    def _typed(event: Any) -> None:
+        event.key_processor.feed_multiple(event.key_sequence, first=True)
+        event.app.erase_when_done = True
+        event.app.exit(result=_TYPING)
+
+    @bindings.add(Keys.Any)
+    def _unbound(event: Any) -> None:
+        if _is_text(event.key_sequence[0]):  # Shift+PageUp, for one, is not.
+            _typed(event)
+
+    bindings.add(Keys.BracketedPaste)(_typed)
+    # Eager, because questionary's own bindings of j, k and Enter are.
+    for key in ("j", "k"):
+        bindings.add(key, eager=True)(_typed)
+    bindings.add("enter", eager=True, filter=nothing_picked)(_typed)
+
+    @bindings.add("up", eager=True, filter=nothing_picked)
+    @bindings.add("c-p", eager=True, filter=nothing_picked)
+    def _to_second(event: Any) -> None:
+        # The key can be meant for the draft, and an approval's last choice is for
+        # the whole session.
+        choices.pointed_at = 1
+
+    for key in _EDITING_KEYS:
+        bindings.add(key, eager=True, filter=draft)(_typed)
+
+    @bindings.add("escape", Keys.Any, eager=True)
+    def _after_escape(event: Any) -> None:
+        press = event.key_sequence[1]
+        # Alt+Enter is a new line, and Alt with one of these can edit a draft. But
+        # a lone Escape must not take the next key with it.
+        if press.key == Keys.ControlM or (draft() and _edits(press)):
+            _typed(event)
+        else:
+            event.key_processor.feed(press, first=True)
+
+    app.key_bindings = merge_key_bindings([app.key_bindings, bindings])
+    return choices
+
+
+@contextmanager
+def _pastes_stay_whole() -> Iterator[None]:
+    """Have the terminal mark a paste. Else each of its lines is a message."""
+    from prompt_toolkit.application import get_app_session
+
+    output = get_app_session().output
+    output.enable_bracketed_paste()
+    output.flush()
+    try:
+        yield
+    finally:
+        output.disable_bracketed_paste()
+        output.flush()
+
+
+async def _typing_stopped(terminal: Any, typed: list[Any]) -> bool:
+    """Move what is typed to *typed* until nobody types. False at Ctrl+C."""
+    from prompt_toolkit.input.typeahead import get_typeahead
+    from prompt_toolkit.keys import Keys
+
     opens_at = 0.0
-    with terminal.raw_mode():
+    with terminal.raw_mode(), _pastes_stay_whole():
         while True:
             keys = get_typeahead(terminal) + terminal.read_keys()
             if any(press.key == Keys.ControlC for press in keys):
-                return None
+                return False
             # Flushed but not kept: a lone Escape would join the next key.
             if keys or terminal.flush_keys():
                 if not opens_at:
@@ -456,10 +585,50 @@ async def _ask_when_typing_stops(question: Any, typed: list[Any]) -> Any:
                 opens_at = time.monotonic() + TYPING_PAUSE
                 typed += keys
             elif time.monotonic() >= opens_at:
-                break
+                return True
             await asyncio.sleep(0.1)
 
-    answer = await question.ask_async()
+
+def _ends_unfinished(typed: list[Any]) -> bool:
+    """Whether *typed* ends in a line that still needs its Enter."""
+    from prompt_toolkit.keys import Keys
+
+    unfinished = taken = False
+    for press in typed:
+        if press.key in (Keys.ControlM, Keys.ControlJ):
+            unfinished = taken
+        elif _is_text(press):
+            unfinished = True
+        # An Enter right after one of these does not send the line.
+        taken = press.key in (Keys.Escape, Keys.ControlQ, Keys.ControlSquareClose)
+    return unfinished
+
+
+async def _ask_when_typing_stops(question: Any, typed: list[Any]) -> Any:
+    """Ask *question* once nobody types, and again when somebody has typed on.
+
+    What was typed is not an answer: it moves to *typed*.
+    """
+    from prompt_toolkit.application import get_app_session
+    from prompt_toolkit.input.typeahead import get_typeahead, store_typeahead
+    from prompt_toolkit.keys import Keys
+
+    if sys.stdin is None or not sys.stdin.isatty():
+        return await question.ask_async()  # Piped input is meant for the question.
+
+    terminal = get_app_session().input
+    choices = _give_way_to_typing(question, typed)
+    answer = _TYPING
+    while answer is _TYPING:
+        if not await _typing_stopped(terminal, typed):
+            return None
+        if choices is not None:
+            # An unfinished line gets the next Enter, unless an arrow key picks a
+            # choice: from none, Up and Down go to the second one.
+            choices.pointed_at = -choices.choice_count if _ends_unfinished(typed) else 0
+        question.application.erase_when_done = False
+        answer = await question.ask_async()
+
     keys = get_typeahead(terminal)  # Read together with the answer.
     if any(press.key == Keys.ControlC for press in keys):
         return None
@@ -474,8 +643,72 @@ def _run_owned_questionary_prompt(
     runtime: AsyncRuntime,
     cancel_scope: str | None,
 ) -> Any:
-    """Run a terminal prompt as owned async work so stop can cancel it."""
+    """Run a terminal prompt as owned async work so stop can cancel it.
+
+    A turn that a background task starts can ask while the input prompt is
+    open. The input prompt then steps aside until the question is answered:
+    two prompts reading the terminal would each get some of the keys.
+    """
+    from prompt_toolkit.application import (  # type: ignore[import-untyped]
+        get_app_or_none,
+        in_terminal,
+    )
+    from prompt_toolkit.input.typeahead import get_typeahead
+    from prompt_toolkit.key_binding.key_processor import KeyPress
+    from prompt_toolkit.keys import Keys
+
     prompt_handle: RuntimeHandle[Any] | None = None
+
+    async def _wait_for_typing_pause(input_prompt: Any) -> None:
+        # Only the input prompt sees the keys it reads. Half-typed text counts
+        # as typing: its last key may be older than this wait.
+        last_key = time.monotonic() if input_prompt.current_buffer.text else 0.0
+
+        def _saw_key(_: Any) -> None:
+            nonlocal last_key
+            last_key = time.monotonic()
+
+        input_prompt.key_processor.before_key_press += _saw_key
+        try:
+            # patch_stdout prints late, and the command to approve has to show first.
+            await asyncio.sleep(0.4)
+            if last_key:
+                console.print("[dim]  The question opens when you stop typing.[/dim]")
+            while time.monotonic() - last_key < TYPING_PAUSE:
+                await asyncio.sleep(0.1)
+        finally:
+            input_prompt.key_processor.before_key_press -= _saw_key
+
+    async def _ask_over_input_prompt(input_prompt: Any) -> Any:
+        # What is typed goes on with the line in the input prompt.
+        line = input_prompt.current_buffer.text
+        ahead = [KeyPress(char) for char in line[-1:]]
+        start = len(ahead)
+        async with in_terminal():
+            answer = await _ask_when_typing_stops(question, ahead)
+        # Read together with the answer. A second Enter would send the line.
+        ahead.extend(filter(_edits, get_typeahead(input_prompt.input)))
+        # A picker and a yes/no question bind every key. They would take what was
+        # typed for an answer, so it is dropped.
+        takes_text = not input_prompt.key_bindings.get_bindings_for_keys((Keys.Any,))
+        if takes_text and answer is not None:
+            # The input prompt runs already, so it does not look at the typeahead.
+            input_prompt.key_processor.feed_multiple(ahead[start:])
+            input_prompt.key_processor.process_keys()
+        return answer
+
+    async def _ask() -> Any:
+        # Submitting a line or closing a picker can change which prompt is open.
+        while (input_prompt := get_app_or_none()) is not None:
+            await _wait_for_typing_pause(input_prompt)
+            if get_app_or_none() is input_prompt:
+                # The input prompt can only step aside on its own loop.
+                return await asyncio.wrap_future(
+                    asyncio.run_coroutine_threadsafe(
+                        _ask_over_input_prompt(input_prompt), input_prompt.loop
+                    )
+                )
+        return await _ask_when_typing_stops(question, typed)
 
     def _register(handle: RuntimeHandle[Any]) -> None:
         nonlocal prompt_handle
@@ -483,9 +716,7 @@ def _run_owned_questionary_prompt(
         _register_stream_cancel_handle(cancel_scope, handle)
 
     try:
-        return runtime.run_sync(
-            lambda: _ask_when_typing_stops(question, typed), on_submitted=_register
-        )
+        return runtime.run_sync(_ask, on_submitted=_register)
     except concurrent.futures.CancelledError as exc:
         if is_stream_cancel_requested(cancel_scope):
             raise _StreamPromptCancelled from exc
@@ -1765,8 +1996,8 @@ def _prompt_hitl_approval(
     panel_text = Text()
     for i, req in enumerate(action_requests):
         name = req.get("name", "")
-        args = req.get("args", {})
-        desc = format_tool_compact(name, args if isinstance(args, dict) else {})
+        target = approval_target(name, req.get("args"))
+        desc = f"{name}: {target}" if target else name
         if panel_text.plain:
             panel_text.append("\n")
         panel_text.append(f"  {i + 1}. {desc}", style="yellow")
@@ -1998,7 +2229,7 @@ def _run_streaming(
         on_todo: Optional sync callback receiving todo items list.
             Called at most once per round, at the first successful
             write_todos result that leaves a non-empty list.
-        on_file_write: Optional sync callback receiving the real filesystem path
+        on_file_write: Optional sync callback receiving the path of a temporary copy
             when the agent or a sub-agent writes or reads a media file
             (image/pdf/audio/video) via write_file or read_file.
         work_dir: The folder the agent works in; virtual paths in tool calls
@@ -2074,7 +2305,7 @@ def _run_streaming(
     def _stopped_response() -> str:
         _, final_text = build_stopped_response_text(state.response_text)
         state.response_text = final_text
-        return final_text
+        return state.with_media_notice(final_text)
 
     from ..backends import approve_all_configurable_extra
     from ..rubric_session import merge_configurable_extra
@@ -2351,7 +2582,7 @@ def _run_streaming(
         finally:
             if close_handle is not None:
                 _unregister_stream_cancel_handle(cancel_scope, close_handle)
-        text = (state.response_text or "").strip()
+        text = state.with_media_notice((state.response_text or "").strip())
         if not at_limit or hitl_outcome_fn is None:
             return text
         from ..channels.hitl_budget import channel_response_with_budget_stop
@@ -2580,7 +2811,14 @@ def _run_streaming(
             # Everything (tools, thinking, todos, response) is already on screen
             # from Live's final frame (transient=False). No need to re-print.
 
-            return (state.response_text or "").strip()
+            return state.with_media_notice((state.response_text or "").strip())
+    except Exception as exc:
+        # Shown here for every caller, so none repeats it.
+        if not console.is_terminal:
+            console.line()  # Live leaves its last line open there.
+        console.print(Text(f"Error: {exc}", style="red"))
+        exc.already_shown = True
+        raise
     finally:
         if typed and not is_stream_cancel_requested(cancel_scope):
             from prompt_toolkit.application import get_app_session

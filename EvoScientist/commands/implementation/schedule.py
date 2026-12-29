@@ -4,9 +4,8 @@ import asyncio
 import re
 from typing import ClassVar
 
-from rich.table import Table
-
 from ...paths import Workspace
+from ...stream.console import PlainTable
 from ..base import Command, CommandContext, SubCommand
 from ..manager import manager
 
@@ -138,7 +137,7 @@ class ScheduleCommand(Command):
                 "No scheduled tasks. Add one: /schedule add ...", style="dim"
             )
             return
-        table = Table(title="Scheduled Tasks", show_header=True)
+        table = PlainTable(title="Scheduled Tasks", show_header=True)
         table.add_column("ID", style="cyan")
         table.add_column("Name", style="magenta")
         table.add_column("Schedule", style="green")
