@@ -104,6 +104,25 @@ def test_personal_wechat_keeps_its_own_dm_policy():
     assert ch.dm_policy == "open"
 
 
+@pytest.mark.parametrize("policy", ["open", "allowlist"])
+async def test_personal_wechat_applies_its_allowed_senders(policy, caplog):
+    cfg = EvoScientistConfig(
+        wechat_backend="personal",
+        wechat_personal_dm_policy=policy,
+        wechat_allowed_senders="alice@im.wechat",
+    )
+    ch = create_channel("wechat", cfg)
+
+    for sender in ("mallory@im.wechat", "alice@im.wechat"):
+        text = {"type": 1, "text_item": {"text": f"from {sender}"}}
+        await ch._process_message({"from_user_id": sender, "item_list": [text]})
+
+    assert ch._queue.get_nowait().sender_id == "alice@im.wechat"
+    assert ch._queue.empty()
+    # The only place a user who listed a wrong ID can find the right one.
+    assert "mallory@im.wechat" in caplog.text
+
+
 async def test_require_mention_off_does_not_replay_group_messages():
     cfg = EvoScientistConfig(telegram_bot_token="1:a", require_mention="off")
     ch = create_channel("telegram", cfg)

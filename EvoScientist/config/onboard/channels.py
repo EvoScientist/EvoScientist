@@ -630,6 +630,11 @@ def _step_channels(
                             f"  [green]✓ Logged in (account_id: "
                             f"{creds['account_id'][:12]}…)[/green]"
                         )
+                        if creds["user_id"]:
+                            console.print(
+                                "  [dim]Your own ID, for the allowed senders:"
+                                f" {creds['user_id']}[/dim]"
+                            )
                     else:
                         console.print(
                             "  [yellow]⚠ QR login did not complete — falling"
