@@ -491,7 +491,7 @@ def test_rerun_after_a_cut_short_run_gets_all_its_passes(tmp_path):
 
 def test_grader_failure_keeps_its_traceback_in_the_log(tmp_path, caplog):
     """The server's log is the only diagnostic of a scheduled run's grader."""
-    from EvoScientist.cli.commands import _grader_failure_on_one_line
+    from EvoScientist.cli.commands import _handled_failure_on_one_line
 
     agent, _grader, _other, _rubric = _agent(tmp_path, [RuntimeError("boom")], ["a"])
     with caplog.at_level(logging.ERROR, logger="deepagents.middleware.rubric"):
@@ -501,14 +501,14 @@ def test_grader_failure_keeps_its_traceback_in_the_log(tmp_path, caplog):
     assert failures[0].exc_info is not None
     assert not logging.getLogger("deepagents.middleware.rubric").filters
     # Upstream's wording is what the console's one-line form goes by.
-    short = _grader_failure_on_one_line(failures[0])
+    short = _handled_failure_on_one_line(failures[0])
     assert short.exc_info is None
     assert short.getMessage().endswith("RuntimeError: boom")
 
 
 def test_failed_second_attempt_keeps_its_traceback_too(tmp_path, caplog):
     """An incomplete verdict is retried once; that retry failing is expected as well."""
-    from EvoScientist.cli.commands import _grader_failure_on_one_line
+    from EvoScientist.cli.commands import _handled_failure_on_one_line
 
     incomplete = {"result": "satisfied", "explanation": "x", "criteria": []}
     agent, _grader, _other, _rubric = _agent(
@@ -520,7 +520,7 @@ def test_failed_second_attempt_keeps_its_traceback_too(tmp_path, caplog):
     assert retries
     assert all(r.exc_info is not None for r in retries)
     assert (
-        _grader_failure_on_one_line(retries[0])
+        _handled_failure_on_one_line(retries[0])
         .getMessage()
         .endswith("RuntimeError: boom")
     )
