@@ -2402,6 +2402,13 @@ def _skills_tier_paths(
     return (workspace_tier, paths.GLOBAL_SKILLS_DIR, _BUILTIN_SKILLS_DIR)
 
 
+def _skills_roots(skills_dir: str | Path | None) -> tuple[str, ...]:
+    """The skill tiers as configured, which is how the skills listing names
+    each skill's real folder. Not as resolved: where a tier's link points
+    is not an allowed prefix (the workspace's ``skills/`` is the agent's)."""
+    return tuple(str(tier) for tier in _skills_tier_paths(skills_dir) if tier)
+
+
 def _is_windows() -> bool:
     return sys.platform == "win32"
 
@@ -2552,18 +2559,12 @@ def _rewrite_quoted_path(
             resolved = in_workspace("skills/" + skill if skill else "skills")
         return _guard_bare_absolute(resolved)  # already shlex.quoted
 
+    # A skill's real folder, as the skills listing gives it.
+    if _under_any(path, _skills_roots(skills_dir)):
+        return None
+
     if workspace_root and _is_under_allowed_prefix(path, (workspace_root,)):
-        protected = tuple(
-            str(folder)
-            for folder in (
-                skills_dir,
-                paths.GLOBAL_SKILLS_DIR,
-                paths.MEMORIES_DIR,
-                _BUILTIN_SKILLS_DIR,
-                *media_dirs,
-            )
-            if folder is not None
-        )
+        protected = (str(paths.MEMORIES_DIR), *(str(media) for media in media_dirs))
         if _under_any(path, protected):
             return None
         return in_workspace(path[len(workspace_root.rstrip("/")) :].lstrip("/"))
@@ -2686,6 +2687,10 @@ def _rewrite_path_word(
         if missing_skill and absolute and workspace_root:
             return in_workspace(path), False
         return resolved, False
+
+    # A skill's real folder, as the skills listing gives it.
+    if _under_any(path, _skills_roots(skills_dir)):
+        return None, False
 
     if workspace_root and _is_under_allowed_prefix(path, (workspace_root,)):
         if _under_any(path, protected):
@@ -3262,6 +3267,30 @@ class MergedSkillsBackend(BackendProtocol):
         self._secondary = ReadOnlyFilesystemBackend(
             root_dir=secondary_dir, virtual_mode=True
         )
+        # As configured: the backends keep their folders resolved.
+        self.primary_dir = Path(primary_dir).absolute()
+        self._folders = {
+            self._primary: self.primary_dir,
+            self._global: global_dir and Path(global_dir).absolute(),
+            self._secondary: Path(secondary_dir).absolute(),
+        }
+
+    @property
+    def lower_dirs(self) -> tuple[Path, ...]:
+        """The global and built-in folders, as configured, in read order."""
+        return tuple(
+            folder
+            for backend, folder in self._folders.items()
+            if backend not in (None, self._primary)
+        )
+
+    def skill_folder(self, skill_file: str) -> Path | None:
+        """The folder a skill is served from, as configured: a mapped network
+        drive resolves to a path commands cannot use."""
+        serving = self._serving(skill_file)
+        if serving is None:
+            return None
+        return self._folders[serving[0]] / posixpath.dirname(skill_file).lstrip("/")
 
     def _backends(self):
         """Yield backends in priority order: primary → global → secondary."""
@@ -3271,35 +3300,40 @@ class MergedSkillsBackend(BackendProtocol):
         yield self._secondary
 
     def file_path(self, file_path: str, *, tool_name: str | None = None) -> Path | None:
-        """The write's primary file, otherwise the tier that ``read`` serves.
-
-        Re-read only when multiple tiers hold the file to preserve fallback
-        behavior without adding a second read in the single-tier case.
-        """
+        """The write's primary file, otherwise the tier that ``read`` serves."""
         if tool_name == "write_file":
             try:
                 path = self._primary._resolve_path(file_path)
             except (ValueError, OSError):
                 return None
             return path if path.is_file() else None
+        serving = self._serving(file_path)
+        return serving[1] if serving is not None else None
+
+    def _serving(self, file_path: str) -> tuple[FilesystemBackend, Path] | None:
+        """The tier ``read`` serves *file_path* from, and the file there.
+
+        Re-read only when multiple tiers hold the file to preserve fallback
+        behavior without adding a second read in the single-tier case.
+        """
         found = []
         for backend in self._backends():
             try:
                 path = backend._resolve_path(file_path)
-            except (ValueError, OSError):
+            except (ValueError, OSError, RuntimeError):  # RuntimeError: a link loop
                 continue
             if path.is_file():
                 found.append((backend, path))
         if len(found) == 1:
-            return found[0][1]
+            return found[0]
         for backend, path in found:
             try:
                 result = backend.read(file_path)
                 if hasattr(result, "error"):
                     if result.error is None:
-                        return path
+                        return backend, path
                 elif not str(result).startswith("Error:"):
-                    return path
+                    return backend, path
             except (ValueError, OSError):
                 continue
         return None

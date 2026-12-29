@@ -18,6 +18,7 @@ Usage:
 
 import logging
 import os
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -332,7 +333,8 @@ def _inject_subagent_middleware(
     path doesn't fall back to the global-writing ``_ensure_chat_model()``.
 
     *backend*, when provided, also installs the per-run summarization
-    subclass. ``_ensure_general_purpose_subagent`` materializes
+    subclass, and the skills listing for a spec with ``skills``.
+    ``_ensure_general_purpose_subagent`` materializes
     ``general-purpose`` as an explicit spec, so deepagents does not build
     the auto-GP and the parent's middleware is not inherited by name.
     The spec's own list has to carry the subclass; deepagents' name merge
@@ -346,6 +348,7 @@ def _inject_subagent_middleware(
         FileDiffMiddleware,
         ModelRefusalDetectionMiddleware,
         SessionMCPMiddleware,
+        SkillsListingMiddleware,
         SubagentMessageTimestampMiddleware,
         ToolErrorHandlerMiddleware,
         ToolHistoryRepairMiddleware,
@@ -433,6 +436,10 @@ def _inject_subagent_middleware(
                 )
             )
         if backend is not None:
+            if sa.get("skills"):
+                middleware.append(
+                    SkillsListingMiddleware(backend=backend, sources=sa["skills"])
+                )
             summarization_model = (
                 chat_model if chat_model is not None else _ensure_chat_model()
             )
@@ -951,6 +958,7 @@ def _get_default_middleware(
     events: "MiddlewareEventSink | None" = None,
     unattended: bool = False,
     model_retry_honors_run_key: bool = True,
+    skills: Sequence[str] | None = DEFAULT_SKILL_SOURCES,
 ):
     """Build the default middleware list.
 
@@ -986,6 +994,9 @@ def _get_default_middleware(
             Defaults to the current stream run's sink for main agents; async
             sub-agent stacks are always forced to ``NoOpSink`` (they must not
             drive the main-agent widgets).
+        skills: The ``skills=`` sources the graph passes to
+            ``create_deep_agent``; with a backend, the skills listing lists
+            them (none: no listing).
     """
     from .middleware import (
         ConfigurableModelMiddleware,
@@ -997,6 +1008,7 @@ def _get_default_middleware(
         ModelRefusalDetectionMiddleware,
         SessionMCPMiddleware,
         SkillPinMiddleware,
+        SkillsListingMiddleware,
         SkillsReloadMiddleware,
         ToolErrorHandlerMiddleware,
         ToolHistoryRepairMiddleware,
@@ -1192,11 +1204,12 @@ def _get_default_middleware(
             )
         )
 
-    # Main agent only: sync sub-agents never inherit skills_metadata, so each
-    # task call rescans anyway; /skill-name input only comes from the user.
+    # Main agent only: /skill-name input only comes from the user.
     if not for_async_subagent:
         mw.append(SkillPinMiddleware())
-        mw.append(SkillsReloadMiddleware())
+    # Async sub-agent threads are continued too (update_async_task); a sync
+    # sub-agent never inherits skills_metadata, so it rescans anyway.
+    mw.append(SkillsReloadMiddleware())
 
     # SummarizationMiddleware with per-run context limits (#466): deepagents
     # installs its own (frozen on the construction model's window) inside the
@@ -1209,6 +1222,9 @@ def _get_default_middleware(
     # leave the stock built-in (tests that build the middleware list with
     # no agent backend).
     if backend is not None:
+        if skills:
+            # Same name merge: replaces deepagents' skills listing in place.
+            mw.append(SkillsListingMiddleware(backend=backend, sources=list(skills)))
         mw.append(
             create_per_run_summarization_middleware(
                 model, backend, model_retry=model_retry
