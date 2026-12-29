@@ -16,6 +16,7 @@ from rich.panel import Panel
 from rich.text import Text
 from textual.events import Click
 
+from .chat_scroll import keep_start_in_view
 from .timed_status_widget import TimedStatusWidget
 
 _MAX_COLLAPSED_CHARS = 80
@@ -129,3 +130,4 @@ class SummarizationWidget(TimedStatusWidget):
         if self._content and not self._is_active:
             self._collapsed = not self._collapsed
             self._refresh_display()
+            keep_start_in_view(self)

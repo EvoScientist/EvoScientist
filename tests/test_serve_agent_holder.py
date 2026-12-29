@@ -28,10 +28,15 @@ from EvoScientist.cli.commands import (
 )
 from EvoScientist.commands.base import ChannelRuntime
 from EvoScientist.config import EvoScientistConfig
-from EvoScientist.gateway import RuntimeGateways, ThreadStore
+from EvoScientist.gateway import (
+    PauseNotClosedError,
+    RuntimeGateways,
+    ThreadBusyError,
+    ThreadStore,
+)
 from EvoScientist.paths import SessionDirs, Workspace
 from EvoScientist.runtime import AsyncRuntime
-from tests.fakes.common import FakeGraphGateway, FakeThreadStore
+from tests.fakes.common import FakeGraphGateway, FakeThreadStore, plain
 from tests.fakes.serve import runtime_state
 
 
@@ -585,7 +590,7 @@ async def test_serve_resume_callback_load_failure_does_not_sync_or_adopt():
     assert runtime.thread_id == "old-tid"
 
 
-def test_serve_channel_new_and_resume_switch_threads():
+def test_serve_channel_new_and_resume_switch_threads(capsys):
     """A channel ``/new`` leaves serve on the new thread once the command
     hook has run; ``/resume`` still switches back."""
     thread_store = FakeThreadStore(
@@ -602,7 +607,7 @@ def test_serve_channel_new_and_resume_switch_threads():
         msg = ChannelMessage(
             msg_id=f"msg-{content}",
             content=content,
-            sender="channel-user",
+            sender="user [/s]",
             channel_type="telegram",
             metadata={},
             channel_ref=None,
@@ -630,7 +635,17 @@ def test_serve_channel_new_and_resume_switch_threads():
         _send("/resume old-tid")
         assert state.thread_id == runtime.thread_id == "old-tid"
 
-    run_streaming.assert_not_called()
+        _send("/mcp add")
+        run_streaming.assert_not_called()
+
+        run_streaming.return_value = "ok"
+        _send("hello")
+
+    shown = plain(capsys.readouterr().out)
+    assert "[serve] New thread: new-tid" in shown
+    assert "Usage: /mcp add <name> <command-or-url> [args...]" in shown
+    assert "[telegram] user [/s]: hello" in shown
+    assert shown.count("[telegram] Replied to user [/s]") == 4
 
 
 def test_serve_process_message_reports_slash_dispatch_error_without_fallback():
@@ -679,10 +694,21 @@ def test_serve_process_message_reports_slash_dispatch_error_without_fallback():
     mock_run_streaming.assert_not_called()
 
 
-@pytest.mark.parametrize("refusal_type", ["ThreadBusyError", "PauseNotClosedError"])
-def test_serve_process_message_replies_with_a_refusal_as_is(refusal_type):
-    """A refused message is an expected outcome, not an error."""
-    from EvoScientist import gateway as gateway_mod
+@pytest.mark.parametrize(
+    ("error", "reply", "hint"),
+    [
+        (ThreadBusyError("Still running."), "Still running.", False),
+        (PauseNotClosedError("Still paused."), "Still paused.", False),
+        (RuntimeError("Error code: 401 [/x]"), "Error: Error code: 401 [/x]", True),
+    ],
+)
+def test_serve_process_message_reports_a_failed_turn(error, reply, hint, capsys):
+    """The console shows the error once; the chat gets a refusal, which is an
+    expected outcome, in its own wording."""
+
+    async def fail(_request):
+        yield {"type": "error", "message": str(error)}  # as the gateways do
+        raise error
 
     msg = ChannelMessage(
         msg_id="msg-busy",
@@ -700,17 +726,15 @@ def test_serve_process_message_replies_with_a_refusal_as_is(refusal_type):
         agent=_agent(),
         thread_id="tid",
         thread_store=thread_store,
-        runtime_gateways=_runtime_gateways(thread_store),
+        runtime_gateways=RuntimeGateways(
+            thread_store=thread_store,
+            graph_gateway=FakeGraphGateway(stream=fail, thread_store=thread_store),
+        ),
     )
-    refusal = "An earlier task is still running on thread tid."
 
     with (
         AsyncRuntime(thread_name="test-serve-busy-runtime") as async_runtime,
         patch("EvoScientist.cli.commands._set_channel_response") as mock_set_resp,
-        patch(
-            "EvoScientist.cli.tui_runtime.run_streaming",
-            side_effect=getattr(gateway_mod, refusal_type)(refusal),
-        ),
     ):
         state.async_runtime = async_runtime
         _register_channel_request(msg)
@@ -721,7 +745,10 @@ def test_serve_process_message_replies_with_a_refusal_as_is(refusal_type):
             show_thinking=False,
         )
 
-    mock_set_resp.assert_called_once_with("msg-busy", refusal)
+    mock_set_resp.assert_called_once_with("msg-busy", reply)
+    out = capsys.readouterr().out
+    assert out.count(str(error)) == 1
+    assert ("EvoSci onboard" in out) is hint
 
 
 def test_serve_process_message_uses_runtime_workspace_from_state():

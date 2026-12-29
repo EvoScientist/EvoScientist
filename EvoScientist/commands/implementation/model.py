@@ -40,21 +40,21 @@ def extract_model_and_provider(
 
     Raises:
         ValueError: If the model is not in the registry. Skipped when
-            ``provider_override`` is ``"ollama"`` or ``"custom-openai"``.
-            Ollama models are locally-installed, and a custom OpenAI
-            endpoint serves ids that never appear in ``MODELS``. Neither
-            goes through ``resolve_provider``: that only honours a preferred
+            ``provider_override`` is ``"ollama"`` or a custom endpoint.
+            Ollama models are locally-installed, and a custom endpoint
+            serves ids that never appear in ``MODELS``. Neither goes
+            through ``resolve_provider``: that only honours a preferred
             provider when the name already has a registry entry for it.
     """
     from ...llm.models import MODELS
-    from ...llm.registry import resolve_provider
+    from ...llm.registry import _CUSTOM_ENDPOINT_PROVIDERS, resolve_provider
 
     model_name = args[0]
     provider_override = args[1] if len(args) > 1 else None
 
     # Not in the registry. Pass the name through verbatim; get_chat_model's
     # "Assume full model ID" fallback (models.py) accepts them.
-    if provider_override in ("ollama", "custom-openai"):
+    if provider_override in {"ollama", *_CUSTOM_ENDPOINT_PROVIDERS}:
         return model_name, provider_override
 
     if model_name not in MODELS:
