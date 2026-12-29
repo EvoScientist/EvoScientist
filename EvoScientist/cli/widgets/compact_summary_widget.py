@@ -7,6 +7,8 @@ from rich.text import Text
 from textual.events import Click
 from textual.widgets import Static
 
+from .chat_scroll import keep_start_in_view
+
 _MAX_COLLAPSED_CHARS = 80
 _MAX_EXPANDED_CHARS = 3000
 
@@ -70,3 +72,4 @@ class CompactSummaryWidget(Static):
         if self._content:
             self._collapsed = not self._collapsed
             self._refresh_display()
+            keep_start_in_view(self)
