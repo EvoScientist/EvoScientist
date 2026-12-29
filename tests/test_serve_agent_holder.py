@@ -36,7 +36,7 @@ from EvoScientist.gateway import (
 )
 from EvoScientist.paths import SessionDirs, Workspace
 from EvoScientist.runtime import AsyncRuntime
-from tests.fakes.common import FakeGraphGateway, FakeThreadStore
+from tests.fakes.common import FakeGraphGateway, FakeThreadStore, plain
 from tests.fakes.serve import runtime_state
 
 
@@ -590,7 +590,7 @@ async def test_serve_resume_callback_load_failure_does_not_sync_or_adopt():
     assert runtime.thread_id == "old-tid"
 
 
-def test_serve_channel_new_and_resume_switch_threads():
+def test_serve_channel_new_and_resume_switch_threads(capsys):
     """A channel ``/new`` leaves serve on the new thread once the command
     hook has run; ``/resume`` still switches back."""
     thread_store = FakeThreadStore(
@@ -607,7 +607,7 @@ def test_serve_channel_new_and_resume_switch_threads():
         msg = ChannelMessage(
             msg_id=f"msg-{content}",
             content=content,
-            sender="channel-user",
+            sender="user [/s]",
             channel_type="telegram",
             metadata={},
             channel_ref=None,
@@ -635,7 +635,17 @@ def test_serve_channel_new_and_resume_switch_threads():
         _send("/resume old-tid")
         assert state.thread_id == runtime.thread_id == "old-tid"
 
-    run_streaming.assert_not_called()
+        _send("/mcp add")
+        run_streaming.assert_not_called()
+
+        run_streaming.return_value = "ok"
+        _send("hello")
+
+    shown = plain(capsys.readouterr().out)
+    assert "[serve] New thread: new-tid" in shown
+    assert "Usage: /mcp add <name> <command-or-url> [args...]" in shown
+    assert "[telegram] user [/s]: hello" in shown
+    assert shown.count("[telegram] Replied to user [/s]") == 4
 
 
 def test_serve_process_message_reports_slash_dispatch_error_without_fallback():

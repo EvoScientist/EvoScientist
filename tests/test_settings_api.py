@@ -384,6 +384,7 @@ class TestPatch:
             "wechat_personal_dm_policy",
             "wechat_personal_group_policy",
             "wechat_personal_group_allowed",
+            "email_auth_server",
         }
         assert expected <= settings_api.READ_ONLY_FIELDS
         assert settings_api.READ_ONLY_FIELDS <= names

@@ -559,12 +559,12 @@ def cmd_interactive(
         new_state = progress_tracker.record(event, server, detail)
         if new_state == "ok":
             console.print(
-                f"[green]\u2713[/green] [dim]MCP[/dim] [bold]{server}[/bold] "
-                f"[dim]({detail} tools)[/dim]"
+                f"[green]\u2713[/green] [dim]MCP[/dim] "
+                f"[bold]{escape(str(server))}[/bold] [dim]({detail} tools)[/dim]"
             )
         elif new_state == "error":
             console.print(
-                f"[red]\u2717[/red] [dim]MCP[/dim] [bold]{server}[/bold] "
+                f"[red]\u2717[/red] [dim]MCP[/dim] [bold]{escape(str(server))}[/bold] "
                 f"[red]failed:[/red] {escape(detail)}"
             )
 
@@ -593,9 +593,7 @@ def cmd_interactive(
     # reload) because the session, not the agent, holds it.
     from ..stream.sink import SessionEventSink
 
-    event_sink = SessionEventSink(
-        fallback_display=lambda text, style: console.print(text, style=style)
-    )
+    event_sink = SessionEventSink()
 
     runtime_gateways = create_runtime_gateways_for_config(
         config,
@@ -861,7 +859,7 @@ def cmd_interactive(
                 if thinking_text.strip() and show_thinking:
                     console.print(
                         Panel(
-                            thinking_text.strip(),
+                            Text(thinking_text.strip()),
                             title="[bold blue]\U0001f4ad Thinking[/bold blue]",
                             border_style="blue",
                             expand=False,
@@ -928,7 +926,7 @@ def cmd_interactive(
                 )
                 console.print(
                     f"[dim]Workspace:[/dim] [cyan]"
-                    f"{_shorten_path(str(state['dirs'].work_dir))}[/cyan]\n"
+                    f"{escape(_shorten_path(str(state['dirs'].work_dir)))}[/cyan]\n"
                 )
                 _print_pending_skill_proposals_notice()
 
@@ -979,7 +977,7 @@ def cmd_interactive(
                 )
                 console.print(
                     f"[dim]Workspace:[/dim] [cyan]"
-                    f"{_shorten_path(str(state['dirs'].work_dir))}[/cyan]"
+                    f"{escape(_shorten_path(str(state['dirs'].work_dir)))}[/cyan]"
                 )
                 console.print()
                 await _render_history(thread_id)
@@ -1200,7 +1198,7 @@ def cmd_interactive(
                         thread_id=state["thread_id"],
                         dirs=state["dirs"],
                         checkpointer=checkpointer,
-                        append_system=lambda t, s="dim": console.print(t, style=s),
+                        append_system=rich_ui.append_system,
                         start_new_session_cb=_on_start_new_session,
                         handle_session_resume_cb=_on_handle_session_resume,
                         await_agent_ready=_await_agent_ready,
@@ -1338,29 +1336,31 @@ def cmd_interactive(
                 await _refresh_status_snapshot(text, reset_streaming_text=True)
                 ready_agent = await _await_agent_ready()
                 try:
-                    response = await run_streaming_async(
-                        ui_backend=state["ui_backend"],
-                        agent=ready_agent,
-                        message=text,
-                        bg_processes=bg_processes,
-                        notified_async_runs=notified_async_runs,
-                        # Falls back to live state["thread_id"] if no override is
-                        # passed (legacy / direct-call paths). Dedup reader has no
-                        # fallback and returns {} for a falsey id; the asymmetry
-                        # is intentional — we'd rather inject into the live thread
-                        # than drop the notification entirely.
-                        thread_id=target_thread_id or state["thread_id"],
-                        show_thinking=show_thinking,
-                        interactive=True,
-                        metadata=meta,
-                        configurable_extra=_run_configurable_extra(
-                            "followup", target_thread_id or state["thread_id"]
-                        ),
-                        on_stream_event=_handle_stream_status_event,
-                        status_footer_builder=_stream_status_footer,
-                        gateway=runtime_gateways.graph_gateway,
-                        runtime=async_runtime,
-                    )
+                    with _ch_mod.origin_prompt_options(_notif_tid) as chat_options:
+                        response = await run_streaming_async(
+                            ui_backend=state["ui_backend"],
+                            agent=ready_agent,
+                            message=text,
+                            bg_processes=bg_processes,
+                            notified_async_runs=notified_async_runs,
+                            # Falls back to live state["thread_id"] if no override is
+                            # passed (legacy / direct-call paths). Dedup reader has no
+                            # fallback and returns {} for a falsey id; the asymmetry
+                            # is intentional: we'd rather inject into the live thread
+                            # than drop the notification entirely.
+                            thread_id=target_thread_id or state["thread_id"],
+                            show_thinking=show_thinking,
+                            interactive=True,
+                            metadata=meta,
+                            configurable_extra=_run_configurable_extra(
+                                "followup", target_thread_id or state["thread_id"]
+                            ),
+                            **chat_options,
+                            on_stream_event=_handle_stream_status_event,
+                            status_footer_builder=_stream_status_footer,
+                            gateway=runtime_gateways.graph_gateway,
+                            runtime=async_runtime,
+                        )
                 except ThreadBusyError:
                     # The thread turned busy after the check.
                     _requeue()
@@ -1444,7 +1444,7 @@ def cmd_interactive(
 
             async def _check_channel_queue() -> None:
                 """Poll the channel + notification queues and dispatch."""
-                while True:
+                while state["running"]:
                     try:
                         msg = _message_queue.get_nowait()
                     except queue.Empty:
@@ -1610,6 +1610,7 @@ def cmd_interactive(
                 # that lands meanwhile must not move this turn, nor lend
                 # it the new thread's checklist operations.
                 turn_thread_id = state["thread_id"]
+                _ch_mod.ask_at_terminal(turn_thread_id)
                 turn_extra = _run_configurable_extra("thread", turn_thread_id)
                 try:
                     await _run_serialized_turn(
@@ -1827,6 +1828,11 @@ def cmd_interactive(
                     except Exception as e:
                         _print_turn_error(e)
             finally:
+                state["running"] = False
+                # First: a turn that waits for a chat's answer cannot be cancelled,
+                # and it would go on with the answer that the channels' end gives.
+                _ch_mod.stop_channel_turns()
+                await asyncio.to_thread(_ch_mod._channels_stop, runtime=channel_runtime)
                 queue_task.cancel()
                 try:
                     await queue_task
@@ -1904,7 +1910,9 @@ def cmd_run(
     console.print(Text(f"> {_prompt_echo(prompt)}"))
     console.print(sep)
     console.print(f"[dim]Thread: {short_thread_id(thread_id)}[/dim]")
-    console.print(f"[dim]Workspace: {_shorten_path(str(dirs.work_dir))}[/dim]")
+    console.print(
+        f"Workspace: {_shorten_path(str(dirs.work_dir))}", style="dim", markup=False
+    )
     console.print()
 
     verdict: dict[str, str | None] = {"result": None}

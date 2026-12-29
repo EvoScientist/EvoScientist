@@ -19,12 +19,14 @@ _MODES = (
     SessionMode(
         id=MODE_ASK,
         name="Ask",
-        description="Ask before running commands, deleting files or scheduling tasks.",
+        description="Ask before running commands, deleting files, or starting "
+        "background agents or scheduled tasks.",
     ),
     SessionMode(
         id=MODE_AUTO,
         name="Auto-approve",
-        description="Run commands, deletions and scheduled tasks without asking.",
+        description="Run commands, deletions, background agents and scheduled tasks "
+        "without asking.",
     ),
 )
 MODE_IDS = frozenset(mode.id for mode in _MODES)
