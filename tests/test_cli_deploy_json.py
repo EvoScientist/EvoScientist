@@ -455,6 +455,8 @@ def test_the_workspaces_sandbox_is_said_once_per_reason(h, capsys, sandbox):
     view = message.view(state)
     if sandbox == "off":
         assert ready["sandbox_notice"] == {"id": view.key, "text": view.message}
+        # The line ends in its link: the notice starts a line of its own.
+        assert ready["sandbox_notice"]["text"] == f"{view.line}\n{view.notice}"
         assert "v0.5.0" in ready["sandbox_notice"]["text"]
     else:
         assert "sandbox_notice" not in ready

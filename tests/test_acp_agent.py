@@ -2945,7 +2945,7 @@ async def test_a_session_whose_commands_run_without_a_sandbox_is_told(
     await agent.prompt(session_id=sid, prompt=_text("hi"))
 
     said = editor.messages()
-    assert ("Sandbox: the line. The notice." in said) is not on
+    assert ("Sandbox: the line.\nThe notice." in said) is not on
     assert ("Sandbox: the line." in said) is not on
 
 

@@ -667,16 +667,16 @@ def test_server_status_says_to_restart_older_releases_server(monkeypatch):
     [
         (
             {"dangerous_mode": False, "launcher": "bubblewrap", "skipped": []},
-            "sandbox: Sandbox: commands run under bubblewrap.",
+            "sandbox: commands run under bubblewrap.",
         ),
         (
             sandbox.process_facts(dangerous=True),
-            "sandbox: Sandbox: off. dangerous_mode is on",
+            "sandbox: off. dangerous_mode is on",
         ),
         # A newer server's reason: its text, with no section to link.
         (
             {"launcher": None, "code": "new", "text": "Why.", "skipped": []},
-            "sandbox: Sandbox: off. Why.",
+            "sandbox: off. Why.",
         ),
         (None, "sandbox: not reported (a server from an older release)"),
     ],
@@ -689,6 +689,7 @@ def test_server_status_shows_the_servers_sandbox(monkeypatch, facts, shown):
     output = _status_output()
 
     assert shown in output
+    assert "Sandbox:" not in output
     # Only the server's facts: a workspace's own state can still be off.
     assert ("its session says so" in output) is (shown.endswith("bubblewrap."))
     if facts is not None and facts.get("code") == "new":

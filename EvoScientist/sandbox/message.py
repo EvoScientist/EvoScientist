@@ -139,8 +139,9 @@ class View:
 
     @property
     def message(self) -> str:
-        """The line and the notice, for a surface that shows one string."""
-        return self.line if self.notice is None else f"{self.line} {self.notice}"
+        """The line and the notice, for a surface that shows one string; one
+        line each, as the line can end in a link."""
+        return self.line if self.notice is None else f"{self.line}\n{self.notice}"
 
     @property
     def key(self) -> str:

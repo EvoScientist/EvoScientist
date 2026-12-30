@@ -195,9 +195,9 @@ def _print_sandbox(record) -> None:
         )
         return
     style = "green" if state.on else "yellow"
-    console.print(
-        f"  sandbox:          [{style}]{escape(message.describe(state))}[/{style}]"
-    )
+    # The label already says it: "sandbox: off. <reason>".
+    words = message.describe(state).removeprefix("Sandbox: ")
+    console.print(f"  sandbox:          [{style}]{escape(words)}[/{style}]")
     if state.on:
         console.print(
             "                    [dim]A workspace the sandbox cannot confine still "
