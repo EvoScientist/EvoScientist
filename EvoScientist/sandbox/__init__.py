@@ -508,14 +508,26 @@ class Sandbox:
 
 def _unmoved(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:
     """``entries`` less those whose path no longer resolves to itself: a
-    launcher would follow the new link to wherever it leads."""
+    launcher would follow the new link to wherever it leads. One whose link,
+    as named, now leads elsewhere stays: only the link moved."""
     kept = []
     for entry in entries:
-        if resolved(entry.path) == entry.path:
-            kept.append(entry)
-        else:
+        if resolved(entry.path) != entry.path:
             _warn_moved(entry.path)
+            continue
+        if entry.link is not None and resolved(entry.link) != entry.path:
+            _warn_relinked(entry.link, entry.path)
+        kept.append(entry)
     return tuple(kept)
+
+
+@functools.cache
+def _warn_relinked(link: Path, path: Path) -> None:
+    logger.warning(
+        f"{link} now leads to {resolved(link)}, not to {path} as when the session "
+        f"started: commands may still write {path}, but not through the link. "
+        f"If that change is wanted, {RESTART}."
+    )
 
 
 @functools.cache

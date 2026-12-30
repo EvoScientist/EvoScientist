@@ -693,9 +693,9 @@ def test_a_writable_folder_replaced_by_a_link_does_not_move_the_scope(
     assert "RAN" in result.output, result.output
     assert result.output.count("Read-only file system") == 2, result.output
     assert list(outside.iterdir()) == []
-    # The added link itself was never an entry: the folder it led to is.
+    # Once over two commands: the moved folder, or for the added link the link.
     moved = [r for r in caplog.records if str(target) in r.getMessage()]
-    assert len(moved) == (entry != "added link")
+    assert len(moved) == 1, [r.getMessage() for r in moved]
 
 
 def test_evoscientists_python_in_a_fixed_folder_stays_read_only(
