@@ -190,7 +190,9 @@ class ListedFile:
 
 @dataclass(frozen=True)
 class _Listed:
-    env: str | None  # the folder it lies in; None: the home folder
+    # The folder it lies in: None for the home folder, a variable, or one of
+    # Windows' known folders.
+    folder: str | None
     name: str
     kind: Kind
     role: Role
@@ -199,14 +201,23 @@ class _Listed:
 
     @property
     def written(self) -> str:
-        folder = {None: "~", "XDG_CONFIG_HOME": "~/.config"}.get(
-            self.env, f"${self.env}"
-        )
-        return f"{folder}/{self.name}" + ("/" if self.kind is Kind.DIR else "")
+        if self.folder in _KNOWN_FOLDERS:
+            folder = f"<{self.folder}>"
+        else:
+            folder = {None: "~", "XDG_CONFIG_HOME": "~/.config"}.get(
+                self.folder, f"${self.folder}"
+            )
+        name = f"{folder}/{self.name}" if self.name else folder
+        return name + ("/" if self.kind is Kind.DIR else "")
 
 
 # The variable's folder when it is unset; None: the rows are left out.
 _LISTED_FOLDERS = {"XDG_CONFIG_HOME": "~/.config", "ZDOTDIR": None}
+# Windows' FOLDERID_Documents and FOLDERID_Startup.
+_KNOWN_FOLDERS = {
+    "Documents": "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}",
+    "Startup": "{B97D20BB-F46A-4C97-BA10-5E3608430854}",
+}
 _SHELLS = "Shell start-up files"
 _LOGIN = "Programs started at login"
 _GIT = "Git and credentials"
@@ -217,6 +228,11 @@ _LISTED = (
     *(_Listed(None, name, Kind.FILE, Role.STARTUP, _SHELLS) for name in _ZSH),
     *(_Listed("ZDOTDIR", name, Kind.FILE, Role.STARTUP, _SHELLS) for name in _ZSH),
     _Listed("XDG_CONFIG_HOME", "fish", Kind.DIR, Role.STARTUP, _SHELLS),
+    *(
+        _Listed("Documents", name, Kind.DIR, Role.STARTUP, _SHELLS, ("win32",))
+        for name in ("PowerShell", "WindowsPowerShell")
+    ),
+    _Listed("Startup", "", Kind.DIR, Role.STARTUP, _LOGIN, ("win32",)),
     _Listed(None, "Library/LaunchAgents", Kind.DIR, Role.STARTUP, _LOGIN, ("darwin",)),
     _Listed("XDG_CONFIG_HOME", "autostart", Kind.DIR, Role.STARTUP, _LOGIN, ("linux",)),
     _Listed(
@@ -243,15 +259,80 @@ def listed_files(platform: str | None = None) -> tuple[ListedFile, ...]:
     for row in _LISTED:
         if key not in row.platforms:
             continue
-        folder = home
-        if row.env is not None:
-            folder = os.environ.get(row.env, "").strip() or _LISTED_FOLDERS[row.env]
+        env = row.folder if row.folder in _LISTED_FOLDERS else None
+        if row.folder is None:
+            folder = home
+        elif env is None:
+            folder = _known_folder(row.folder)
+        else:
+            folder = os.environ.get(env, "").strip() or _LISTED_FOLDERS[env]
             if folder is None:
                 continue
         path = os.path.join(os.path.expanduser(folder), row.name)
         entry = _entry(path, row.kind, row.role)
-        listed.append(ListedFile(row.written, row.group, row.env, entry))
+        listed.append(ListedFile(row.written, row.group, env, entry))
     return tuple(listed)
+
+
+@functools.cache
+def _known_folder(name: str) -> str:
+    """Where Windows keeps the user's ``name`` folder, which the user can
+    move (Documents into OneDrive). Its default place, with a warning, when
+    Windows does not say."""
+    try:
+        return _shell_folder(_KNOWN_FOLDERS[name])
+    except (OSError, AttributeError) as exc:  # AttributeError: not Windows
+        if name == "Documents":
+            default = os.path.join("~", "Documents")
+        else:
+            roaming = os.environ.get("APPDATA") or os.path.join(
+                "~", "AppData", "Roaming"
+            )
+            default = os.path.join(
+                roaming, "Microsoft", "Windows", "Start Menu", "Programs", "Startup"
+            )
+        logger.warning(
+            f"Could not ask Windows where the {name} folder is ({exc}); "
+            f"protecting {default} instead."
+        )
+        return default
+
+
+def _shell_folder(guid: str) -> str:
+    """``SHGetKnownFolderPath`` for the known folder ``guid``."""
+    import ctypes
+    import uuid
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_uint8 * 8),
+        ]
+
+    shell32 = ctypes.WinDLL("shell32")
+    ole32 = ctypes.WinDLL("ole32")
+    shell32.SHGetKnownFolderPath.argtypes = [
+        ctypes.POINTER(GUID),
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    ole32.CoTaskMemFree.restype = None
+    folder_id = GUID.from_buffer_copy(uuid.UUID(guid).bytes_le)
+    out = ctypes.c_void_p()
+    result = shell32.SHGetKnownFolderPath(
+        ctypes.byref(folder_id), 0, None, ctypes.byref(out)
+    )
+    try:
+        if result != 0:
+            raise OSError(f"SHGetKnownFolderPath returned 0x{result & 0xFFFFFFFF:08X}")
+        return ctypes.wstring_at(out.value)
+    finally:
+        ole32.CoTaskMemFree(out)
 
 
 def _platform_key(platform: str) -> str | None:

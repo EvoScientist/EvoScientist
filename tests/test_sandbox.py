@@ -622,10 +622,26 @@ def test_the_whole_git_folder_is_writable(tmp_path, evo):
     assert not [e for e in scope.protected if resolved(git) in e.path.parents]
 
 
+def _windows_answers(monkeypatch, answer):
+    """Windows' known folders stood in: each under ``answer``, or the call
+    fails. Returns the calls made."""
+    calls = []
+
+    def shell_folder(guid):
+        calls.append(guid)
+        if answer is None:
+            raise OSError("stood in")
+        return str(answer / guid)
+
+    monkeypatch.setattr("EvoScientist.sandbox.scope._shell_folder", shell_folder)
+    return calls
+
+
 @pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
 @pytest.mark.parametrize("variable", ["XDG_CONFIG_HOME", "ZDOTDIR"])
 def test_listed_files_follow_their_variable(monkeypatch, tmp_path, platform, variable):
     home = resolved("~")
+    _windows_answers(monkeypatch, home)
     unset = listed_files(platform)
     monkeypatch.setenv(variable, str(tmp_path / "moved"))
 
@@ -640,6 +656,41 @@ def test_listed_files_follow_their_variable(monkeypatch, tmp_path, platform, var
     assert all(home in f.entry.path.parents for f in unset)
     if variable == "ZDOTDIR":
         assert not [f for f in unset if f.env == variable]
+
+
+@pytest.mark.parametrize("answers", [True, False])
+def test_windows_says_where_documents_and_startup_are(
+    monkeypatch, tmp_path, caplog, answers
+):
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
+    calls = _windows_answers(monkeypatch, tmp_path / "known" if answers else None)
+
+    listed = listed_files("win32")
+    listed_files("win32")
+
+    documents = [f.entry.path for f in listed if f.written.startswith("<Documents>")]
+    startup = [f.entry.path for f in listed if f.written.startswith("<Startup>")]
+    assert len(documents) == 2
+    assert len(startup) == 1
+    if answers:
+        assert {p.parent for p in documents} | set(startup) == {
+            resolved(tmp_path / "known" / guid) for guid in calls
+        }
+    else:
+        # The default places, and a warning per folder.
+        assert all(resolved("~") in p.parents for p in documents)
+        assert resolved(tmp_path / "roaming") in startup[0].parents
+        assert caplog.text.count("Could not ask Windows where the") == 2
+    # Asked once per process.
+    assert len(calls) == 2
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="asks Windows itself")
+def test_windows_answers_where_its_known_folders_are(caplog):
+    listed = listed_files()
+
+    assert [f for f in listed if f.written.startswith("<")]
+    assert "Could not ask Windows" not in caplog.text
 
 
 def test_each_platform_lists_its_own_programs_started_at_login():
