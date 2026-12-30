@@ -214,6 +214,10 @@ class TestIsGithubUrl:
         assert _is_github_url("./my-skill") is False
         assert _is_github_url("/absolute/path/skill") is False
         assert _is_github_url("../relative/path") is False
+        # Also in a folder whose name looks like a part of a GitHub source.
+        assert _is_github_url("/home/u/github.com/my-skill") is False
+        assert _is_github_url("~/github.com/my-skill") is False
+        assert _is_github_url("/home/u/proj@v2/my-skill") is False
 
     def test_other_urls(self):
         assert _is_github_url("https://gitlab.com/owner/repo") is False
@@ -555,7 +559,13 @@ class TestMissingGit:
 
     # Two-part "a/b" is GitHub shorthand by design, so it is not used here.
     @pytest.mark.parametrize(
-        "source", ["./my-skil", "~/skills/my-skil", "skills/local/my-skil"]
+        "source",
+        [
+            "./my-skil",
+            "~/skills/my-skil",
+            "skills/local/my-skil",
+            "~no-one/skills/my-skil",
+        ],
     )
     def test_mistyped_path_still_reports_missing_path(
         self, source, temp_skills_dir, skills_ws, tmp_path, monkeypatch

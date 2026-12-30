@@ -33,19 +33,19 @@ from langgraph_sdk.schema import Thread, ThreadState
 from ..langgraph_dev.assistants import launch_assistant_id
 from ..langgraph_dev.manager import RUNTIME
 from ..message_meta import is_pinned_skill, is_rubric_feedback
-from ..middleware.events import MIDDLEWARE_EVENT_TAG, MiddlewareEvent
+from ..middleware.events import MIDDLEWARE_EVENT_TAG, FallbackNotice
 from ..sessions import _apply_summarization_event
 from ..stream.emitter import StreamEventEmitter
 from ..stream.events import (
     _GatewayCheckpointOps,
     _recover_interrupted_graph_state,
     _snapshot_has_pending_interrupt,
+    _StreamEventProcessor,
     _SubagentRegistry,
-    _V3EventProcessor,
     build_agent_stream_input,
 )
 from ..stream.summarization import _find_summarization_event_payload
-from ..stream.v3_payloads import _as_raw_map, _event_namespace
+from ..stream.v3_payloads import _as_raw_map, _as_stream_part, _event_namespace
 from .background_runs import _acancel_thread_runs
 from .types import (
     DEFAULT_GRAPH_ID,
@@ -633,7 +633,7 @@ async def async_run_events(
     if not end or end[0].get("next"):
         logger.info("Async run %s on thread %s did not finish", run_id, thread_id)
         return []
-    processor = _V3EventProcessor(StreamEventEmitter(), _SubagentRegistry(), None)
+    processor = _StreamEventProcessor(StreamEventEmitter(), _SubagentRegistry(), None)
     return (
         processor.complete_turn_from_messages(
             _state_values(end[0]).get("messages"),
@@ -1032,7 +1032,6 @@ class _ServerSubagentTracker:
         self._task_calls.clear()
         self._task_descriptions.clear()
         self._asking.clear()
-        self.registry.close()
         return events
 
     def task_call(self, path: tuple[str, ...]) -> str:
@@ -1137,8 +1136,8 @@ class LangGraphServerGateway:
     Consumers read ``gateway.events`` via the ``GraphGateway`` protocol
     (``tui_interactive.py``, ``commands/implementation/model.py``). On the
     server backend this sink additionally receives middleware events
-    (tool-selection lifecycle, fallback narration) mirrored by the server
-    process onto the run's ``custom`` stream channel
+    (fallback narration) mirrored by the server process onto the run's
+    ``custom`` stream channel
     (``StreamBroadcastSink``): each tagged payload consumed from the stream
     is dispatched onto this sink during ``stream_events`` iteration.
     ``None`` (headless single-shot runs) drops those events.
@@ -1944,7 +1943,7 @@ class LangGraphServerGateway:
     def _remember_running_at_pause(
         self,
         thread_id: str,
-        processor: _V3EventProcessor,
+        processor: _StreamEventProcessor,
         carried: set[str],
         *,
         at_pause: bool,
@@ -1962,7 +1961,7 @@ class LangGraphServerGateway:
         self,
         thread_id: str,
         run_id: str,
-        processor: _V3EventProcessor,
+        processor: _StreamEventProcessor,
         call_ids: set[str],
         *,
         subagent_path: tuple[str, ...] = (),
@@ -1999,7 +1998,7 @@ class LangGraphServerGateway:
         self,
         thread_id: str,
         run_id: str,
-        processor: _V3EventProcessor,
+        processor: _StreamEventProcessor,
         tracker: _ServerSubagentTracker,
     ) -> list[GraphEvent]:
         """Stored results of sub-agents' calls whose results did not stream,
@@ -2024,7 +2023,7 @@ class LangGraphServerGateway:
     async def _paused_interrupt_events(
         self,
         thread_id: str,
-        processor: _V3EventProcessor,
+        processor: _StreamEventProcessor,
         tracker: _ServerSubagentTracker,
         *,
         paused: bool,
@@ -2071,73 +2070,32 @@ class LangGraphServerGateway:
         for interrupt in _state_interrupts(state):
             envelope = _input_requested_event_from_interrupt(interrupt)
             events.extend(tracker.process_recovered(envelope))
-            events.extend(await processor.process(envelope))
+            events.extend(processor.process(_as_stream_part(envelope)))
         return events
 
-    def _deliver_custom_middleware_events(
-        self, raw_event: Mapping[str, Any]
-    ) -> list[GraphEvent]:
-        """Dispatch tagged middleware payloads from the ``custom`` channel.
+    def _deliver_custom_middleware_events(self, raw_event: Mapping[str, Any]) -> None:
+        """Hand tagged middleware payloads from the ``custom`` channel to the sink.
 
         Wire shape (v3 protocol): ``{"method": "custom", "params": {"data":
         {MIDDLEWARE_EVENT_TAG: {"kind": ..., ...}}}}``, written server-side by
         ``StreamBroadcastSink``. Payloads without the tag — any other
-        custom-channel traffic — are ignored, as are malformed ones: this is
-        display narration, so a bad payload must degrade to silence rather
-        than fail the run. Headless runs (``events is None``) drop everything.
-
-        Fallback notices render directly through the sink's display callback,
-        but tool-selection state is only *recorded* by the sink — its read
-        side (``consume_tool_selection``, the dedup + render decision) is
-        polled by the local stream suppressor, which does not exist on this
-        path. So after dispatching writes, this method polls the read side
-        and returns ``tool_selection`` events (same shape the local path
-        yields) for the caller to emit — frontends render both identically.
-        The poll runs only on custom events: pending is set only by the
-        dispatched ``tool_selection`` write above, and consume-once in the
-        sink guarantees it is drained by the poll on this very event.
+        custom-channel traffic — are ignored: this is display narration, so a
+        payload it cannot show must degrade to silence rather than fail the
+        run. Headless runs (``events is None``) drop everything.
         """
-        if self.events is None:
-            return []
-        if raw_event.get("method") != "custom":
-            return []
+        if self.events is None or raw_event.get("method") != "custom":
+            return
         params = _as_raw_map(raw_event.get("params"))
         payload = _as_raw_map(params.get("data")) if params is not None else None
         if payload is not None:
             payload = _as_raw_map(payload.get(MIDDLEWARE_EVENT_TAG))
-        if payload is not None:
-            # Kind dispatch lives on the event dataclasses (middleware.events):
-            # unknown kinds are None (silence), malformed payloads raise and
-            # degrade to the DEBUG log below rather than fail the run.
-            try:
-                event = MiddlewareEvent.from_wire(payload)
-                if event is not None:
-                    event.dispatch(self.events)
-            except Exception:
-                logger.debug(
-                    "malformed middleware custom event %r", dict(payload), exc_info=True
-                )
-        return self._poll_tool_selection()
-
-    def _poll_tool_selection(self) -> list[GraphEvent]:
-        """Consume any pending selection and shape it as a stream event.
-
-        Consume-once/dedup semantics live in the sink; polling returns at
-        most one event per pending selection. Outside the stream loop, the
-        ``GraphGateway`` protocol's sink is a ``SessionEvents`` (write+read
-        sides); guard with getattr for sinks missing the read side.
-        """
-        consume = getattr(self.events, "consume_tool_selection", None)
-        if consume is None:
-            return []
+        notice = FallbackNotice.from_wire(payload) if payload is not None else None
+        if notice is None:
+            return
         try:
-            had_pending, render = consume()
+            self.events.emit_fallback_notice(notice.text, notice.style)
         except Exception:
-            logger.debug("tool-selection poll failed", exc_info=True)
-            return []
-        if had_pending and render is not None:
-            return [StreamEventEmitter.tool_selection(render).data]
-        return []
+            logger.debug("fallback notice not shown: %r", notice, exc_info=True)
 
     async def _stream_events(self, request: RunRequest) -> AsyncIterator[GraphEvent]:
         emitter = StreamEventEmitter()
@@ -2234,7 +2192,7 @@ class LangGraphServerGateway:
             )
 
         subagents = _SubagentRegistry()
-        processor = _V3EventProcessor(
+        processor = _StreamEventProcessor(
             emitter,
             subagents,
             existing_summarization_event,
@@ -2272,7 +2230,7 @@ class LangGraphServerGateway:
             nonlocal run_attempted
             run_attempted = True
 
-        async def feed(
+        def feed(
             event: object, *, read_back: bool = False
         ) -> tuple[list[GraphEvent], dict[str, Any]] | None:
             """One envelope through the turn's processing.
@@ -2297,12 +2255,11 @@ class LangGraphServerGateway:
                     return None
                 if not read_back:
                     live_event_ids.add(event_id)
-            out: list[GraphEvent] = (
-                [] if read_back else self._deliver_custom_middleware_events(raw_event)
-            )
+            if not read_back:
+                self._deliver_custom_middleware_events(raw_event)
             event_map: dict[str, Any] = dict(raw_event)
-            out.extend(tracker.process(event_map))
-            for normalized in await processor.process(event_map):
+            out: list[GraphEvent] = list(tracker.process(event_map))
+            for normalized in processor.process(_as_stream_part(event_map)):
                 emitted_interrupt = emitted_interrupt or _is_interrupt_event(normalized)
                 out.append(normalized)
             return out, event_map
@@ -2312,7 +2269,7 @@ class LangGraphServerGateway:
         ) -> Iterator[GraphEvent]:
             """Held read-back events, each envelope's middleware events first."""
             for event_map, turn_events in held:
-                yield from self._deliver_custom_middleware_events(event_map)
+                self._deliver_custom_middleware_events(event_map)
                 yield from turn_events
 
         try:
@@ -2518,7 +2475,7 @@ class LangGraphServerGateway:
                             else _QUIET_POLL_SECONDS
                         )
                         continue
-                    fed = await feed(event)
+                    fed = feed(event)
                     if fed is None:
                         # Another run's envelope does not end the quiet.
                         continue
@@ -2575,7 +2532,7 @@ class LangGraphServerGateway:
                     )
                 ) as envelopes:
                     async for event in envelopes:
-                        fed = await feed(event, read_back=True)
+                        fed = feed(event, read_back=True)
                         if fed is None:
                             continue
                         turn_events, event_map = fed
@@ -2653,7 +2610,7 @@ class LangGraphServerGateway:
                 for interrupt in _state_interrupts(state):
                     envelope = _input_requested_event_from_interrupt(interrupt)
                     state_events.extend(tracker.process_recovered(envelope))
-                    state_events.extend(await processor.process(envelope))
+                    state_events.extend(processor.process(_as_stream_part(envelope)))
                 # A prompt the read-back already holds is a result too: the
                 # state's copy of it is not emitted twice.
                 if (

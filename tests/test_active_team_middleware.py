@@ -227,14 +227,10 @@ def test_middleware_injects_concept_outside_runnable_context(
 # ---- composition tests: _get_default_middleware ----------------------------
 
 
-@patch(
-    "EvoScientist.middleware.create_tool_selector_middleware",
-    return_value=[MagicMock(), MagicMock()],
-)
 @patch("EvoScientist.EvoScientist._ensure_chat_model")
 @patch("EvoScientist.EvoScientist._ensure_config")
 def test_default_middleware_includes_active_team_for_main_agent(
-    mock_config, mock_model, mock_tool_selector, workspace
+    mock_config, mock_model, workspace
 ):
     mock_config.return_value = _mock_config()
     mock_model.return_value = MagicMock(profile={"max_input_tokens": 200_000})
@@ -246,14 +242,10 @@ def test_default_middleware_includes_active_team_for_main_agent(
     assert any(isinstance(m, ActiveTeamMiddleware) for m in middleware)
 
 
-@patch(
-    "EvoScientist.middleware.create_tool_selector_middleware",
-    return_value=[MagicMock(), MagicMock()],
-)
 @patch("EvoScientist.EvoScientist._ensure_chat_model")
 @patch("EvoScientist.EvoScientist._ensure_config")
 def test_default_middleware_excludes_active_team_for_async_subagent(
-    mock_config, mock_model, mock_tool_selector, workspace
+    mock_config, mock_model, workspace
 ):
     mock_config.return_value = _mock_config()
     mock_model.return_value = MagicMock(profile={"max_input_tokens": 200_000})

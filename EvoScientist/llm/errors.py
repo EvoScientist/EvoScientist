@@ -103,6 +103,14 @@ class ProviderStreamError(Exception):
         return self.as_envelope()
 
 
+def is_error_finish(message: Any) -> bool:
+    """Whether the provider ended *message* with ``finish_reason == "error"``."""
+    metadata = getattr(message, "response_metadata", None) or {}
+    reason = str(metadata.get("finish_reason", "")).strip().lower()
+    # Merged chunks join a reason that the server sent twice.
+    return re.fullmatch("(error)+", reason) is not None
+
+
 class ModelErrorFinishError(RuntimeError):
     """The provider ended the response with ``finish_reason == "error"`` instead of raising."""
 
@@ -177,12 +185,6 @@ def _redact_api_keys(message: str) -> str:
 # "openai/anthropic SDK, but not native" instead of getting a
 # misleading concrete tag. Update when a new routed provider is
 # added to ``models.py``.
-#
-# Related sibling: ``_PROVIDER_EXC_MODULE_PREFIXES`` in
-# ``middleware/error_normalization.py`` — the exception-side
-# provider allow-list. Adding a whole new provider SDK (not just a
-# new base_url routed through an existing one) means updating that
-# list too.
 
 _HOST_TO_PROVIDER: dict[str, str] = {
     "api.openai.com": "openai",

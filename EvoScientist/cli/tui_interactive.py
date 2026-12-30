@@ -556,10 +556,8 @@ def run_textual_interactive(
         config = get_effective_config()
 
     # One frontend event sink for the whole TUI session — injected into the
-    # agent's middleware (write side) and the local gateway's streaming path
-    # (read side). The fallback-notice display is bound to the App's
-    # _append_system once the App exists (on_mount); tool-selection needs no
-    # display hook (its widget is mounted from the stream event).
+    # agent's middleware and the gateway. The fallback-notice display is bound
+    # to the App's _append_system once the App exists (on_mount).
     from ..config import GatewaySurface, resolve_gateway_backend
     from ..stream.sink import SessionEventSink
 
@@ -2484,15 +2482,6 @@ def run_textual_interactive(
                             if content:
                                 summarization_w.append_text(content)
 
-                        elif event_type == "tool_selection":
-                            tools = event.get("tools", [])
-                            if tools:
-                                from .widgets.tool_selection_widget import (
-                                    ToolSelectionWidget,
-                                )
-
-                                await container.mount(ToolSelectionWidget(tools))
-
                         elif event_type == "text":
                             chunk = event.get("content", "")
                             if thinking_w is not None and thinking_w._is_active:
@@ -2914,7 +2903,12 @@ def run_textual_interactive(
                             # does, and it is checked before an answer is held
                             # so the loop cannot exit holding an unsent one.
                             # Only an answer produced by the grant carries it.
-                            if self._hitl_auto_approve:
+                            # It does not cover a card with extra_write_paths.
+                            from ..backends import asks_a_person
+
+                            if self._hitl_auto_approve and not asks_a_person(
+                                action_reqs
+                            ):
                                 if hitl_budget_stop(
                                     human_rounds=_human_rounds,
                                     total_rounds=_hitl_round,

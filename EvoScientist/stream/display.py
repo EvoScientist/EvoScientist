@@ -165,10 +165,9 @@ def resolve_media_path(
 
     The path is mapped as the sandbox maps it (see
     :func:`~EvoScientist.backends.sandbox_file_path`), so only a file inside
-    ``work_dir`` or ``media_dir`` is found, and a host-looking path names the
-    workspace file at that path as written, never the host file. In
-    dangerous mode a host path is the real file it names. A path
-    under one of the agent's *routes* names that route's tier file instead.
+    ``work_dir`` or ``media_dir`` is found. In dangerous mode a host path is
+    the real file it names. A path under one of the agent's *routes* names
+    that route's tier file instead.
     """
     if work_dir is None:
         return ""
@@ -1406,7 +1405,6 @@ def create_streaming_display(
     total_output_tokens: int = 0,
     summarization_text: str = "",
     is_summarizing: bool = False,
-    selected_tools: list | None = None,
     status_footer: Any | None = None,
     rubric_evaluations: list | None = None,
     rubric_checking: bool = False,
@@ -1459,18 +1457,6 @@ def create_streaming_display(
                 Text(display_thinking, style="dim"),
                 title=thinking_title,
                 border_style="blue",
-                padding=(0, 1),
-            )
-        )
-
-    # Selected tools panel (from LLMToolSelectorMiddleware)
-    if selected_tools:
-        tools_str = ", ".join(selected_tools)
-        elements.append(
-            Panel(
-                Text(tools_str, style="cyan"),
-                title=f"Adaptive Selected Tools ({len(selected_tools)})",
-                border_style="#2d7d46",
                 padding=(0, 1),
             )
         )
@@ -1972,7 +1958,10 @@ def _resolve_hitl_approval(
     # Session "approve all" is an explicit human opt-in → blanket-approve
     # everything (dangerous set included), unlike unattended auto_approve below.
     # Read here, before any prompt: the prompt is where the grant gets set.
-    if _session_auto_approve:
+    # The grant does not cover a card with extra_write_paths.
+    from ..backends import asks_a_person
+
+    if _session_auto_approve and not asks_a_person(action_requests):
         return _HitlResolution(
             [{"type": "approve"} for _ in action_requests],
             human_prompted=False,
@@ -2042,6 +2031,7 @@ def _prompt_hitl_approval(
 
     import questionary  # type: ignore[import-untyped]
 
+    from ..backends import asks_a_person, shown_extra_write_paths
     from ..cli.widgets.thread_selector import PICKER_STYLE as _PICKER_STYLE
 
     console.print()
@@ -2053,6 +2043,14 @@ def _prompt_hitl_approval(
         if panel_text.plain:
             panel_text.append("\n")
         panel_text.append(f"  {i + 1}. {desc}", style="yellow")
+        for path in shown_extra_write_paths(req):
+            panel_text.append(f"\n       extra write path: {path}", style="yellow")
+    if asks_a_person(action_requests):
+        panel_text.append(
+            '\n  "Approve all (session)" approves this card too; later calls with '
+            "extra write paths still ask.",
+            style="dim",
+        )
 
     console.print(
         Panel(

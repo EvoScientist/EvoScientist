@@ -205,7 +205,6 @@ async def test_prompt_streams_the_turn_as_updates(monkeypatch, tmp_path, config)
                 "id": "t1",
                 "file_change": {"path": "/a.txt", "diff": diff},
             },
-            {"type": "tool_selection", "tools": []},
             DONE,
         ]
     ]
@@ -290,19 +289,24 @@ async def test_ask_mode_follows_the_allow_list_and_no_blanket_approval(
 
 
 @pytest.mark.parametrize(
-    ("tool", "grantable"),
+    ("tool", "args", "grantable"),
     [
-        ("execute", True),
-        ("delete", False),
-        ("schedule_task", False),
-        ("start_async_task", False),
+        ("execute", {"paths": ["/x"]}, True),
+        ("delete", {"paths": ["/x"]}, False),
+        ("schedule_task", {"paths": ["/x"]}, False),
+        ("start_async_task", {"paths": ["/x"]}, False),
+        (
+            "execute",
+            {"command": "echo", "extra_write_paths": ["/x, /y", "~/y", '/q"r']},
+            False,
+        ),
     ],
 )
 async def test_permission_offers_a_session_grant_except_for_always_ask_tools(
-    monkeypatch, tmp_path, config, tool, grantable
+    monkeypatch, tmp_path, config, tool, args, grantable
 ):
     gateway = FakeGraphGateway(
-        stream=scripted_stream([[_approval(tool, {"paths": ["/x"]}), DONE], [DONE]])
+        stream=scripted_stream([[_approval(tool, args), DONE], [DONE]])
     )
     editor = FakeEditor("allow")
     agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
@@ -311,6 +315,42 @@ async def test_permission_offers_a_session_grant_except_for_always_ask_tools(
 
     kinds = {option.kind for option in editor.asked[0].options}
     assert ("allow_always" in kinds) is grantable
+    # The paths in full, also where only the title is shown (a folded call),
+    # each quoted: a path may hold ", " or a quote.
+    if "extra_write_paths" in args:
+        assert editor.asked[0].tool_call.title.endswith(
+            '(also writes "/x, /y", "~/y", "/q\\"r")'
+        )
+
+
+@pytest.mark.parametrize(
+    ("answer", "tool", "asked"),
+    [
+        ("the grant", "execute", True),
+        ("auto mode", "execute", True),
+        # The key on another tool is not the field: Auto mode answers as today.
+        ("auto mode", "delete", False),
+    ],
+)
+async def test_no_automatic_answer_approves_extra_write_paths(
+    monkeypatch, tmp_path, config, answer, tool, asked
+):
+    field = {"command": "echo 2", "extra_write_paths": ["/x"]}
+    script = [[_approval(n=1), DONE], [DONE], [_approval(tool, field, n=2), DONE]]
+    gateway = FakeGraphGateway(stream=scripted_stream([*script, [DONE]]))
+    first = "allow-session" if answer == "the grant" else "allow"
+    editor = FakeEditor(first, "allow")
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, editor)
+
+    await agent.prompt(session_id=sid, prompt=_text("first"))
+    if answer == "auto mode":
+        await agent.set_config_option(
+            config_id="mode", session_id=sid, value="auto-approve"
+        )
+    await agent.prompt(session_id=sid, prompt=_text("second"))
+
+    expected = ["call-1", "call-2"] if asked else ["call-1"]
+    assert [a.tool_call.tool_call_id for a in editor.asked] == expected
 
 
 async def test_mode_switch_clears_grants_and_auto_mode_skips_approval(
@@ -1027,7 +1067,8 @@ async def test_prompt_starts_a_server_that_stopped(monkeypatch, tmp_path, config
 async def test_prompt_content_blocks_become_the_message(
     monkeypatch, tmp_path, config, dangerous
 ):
-    """In dangerous mode the file tools take real paths, and so do the links."""
+    """A link names the real path, which the file tools take with or without
+    the sandbox."""
     config = replace(config, dangerous_mode=dangerous)
     root = Workspace(tmp_path).root
     outside = root.parent / "outside.md"
@@ -1063,7 +1104,7 @@ async def test_prompt_content_blocks_become_the_message(
             prompt=[ImageContentBlock(type="image", data="", mime_type="image/png")],
         )
 
-    folder = file_tool_path(root) if dangerous else ""
+    folder = file_tool_path(root)
     assert gateway.requests[0].message.split("\n\n") == [
         "look at",
         f"{folder}/src/a b.py",
@@ -1085,6 +1126,26 @@ async def test_link_to_another_host_stays_a_link(monkeypatch, tmp_path, config):
     await agent.prompt(session_id=sid, prompt=[link])
 
     assert gateway.requests[0].message == uri
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX top folder")
+async def test_a_link_in_a_work_folder_that_starts_like_a_route_keeps_its_name(
+    monkeypatch, tmp_path, config
+):
+    """As a work folder at /skills/project: its own top folder is made a
+    route prefix here, since no test can write there."""
+    import EvoScientist.acp.agent as acp_agent
+
+    root = Workspace(tmp_path).root
+    monkeypatch.setattr(acp_agent, "_MOUNTS", ("/" + root.parts[1] + "/",))
+    gateway = FakeGraphGateway(stream=scripted_stream([[DONE]]))
+    agent, sid = await _session(monkeypatch, tmp_path, config, gateway, FakeEditor())
+    uri = "file:///" + quote((root / "notes.md").as_posix().lstrip("/"))
+    link = ResourceContentBlock(type="resource_link", name="a", uri=uri)
+
+    await agent.prompt(session_id=sid, prompt=[link])
+
+    assert gateway.requests[0].message == "/notes.md"
 
 
 # --- reopening, listing and removing sessions -------------------------------

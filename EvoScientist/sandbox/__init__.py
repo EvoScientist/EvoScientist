@@ -354,8 +354,10 @@ class Sandbox:
 
     @functools.cached_property
     def state(self) -> SandboxState:
-        """Decided on first read: no git runs and no folder is created
-        before a command needs them."""
+        """Decided on first read, which is when an agent is built: the
+        state picks the run's mode (real paths or the rewritten ones), so
+        the git lookup, the commands' temporary folder and the launcher's
+        check run then, not at the first command."""
         if not _opted_in():
             return self._off(
                 Code.NOT_ENABLED,
@@ -430,6 +432,13 @@ class Sandbox:
             extra=extra,
         )
 
+    def refusal(self, extra_write_paths: Sequence[str]) -> str | None:
+        """Why the launcher would refuse a command given ``extra_write_paths``
+        (absolute paths), or None. Only for a sandbox that is on."""
+        session = self._session
+        assert session is not None
+        return session.launcher.refusal(self._scope(extra_write_paths))
+
     def wrap(
         self, launch: ShellLaunch, *, extra_write_paths: Sequence[str] = ()
     ) -> ShellLaunch:
@@ -461,6 +470,8 @@ class Sandbox:
             raise _launcher_failed(name, exc) from exc
         env = dict(os.environ if launch.env is None else launch.env)
         env["TMPDIR"] = str(session.tmpdir)
+        # zsh writes a here-document to $TMPPREFIX*, by default in /tmp.
+        env["TMPPREFIX"] = str(session.tmpdir / "zsh")
         return dataclasses.replace(
             launch,
             args=list(wrapped.argv),
@@ -537,5 +548,8 @@ def for_session(
         media = None
     else:
         media = resolved(media_dir) if media_dir is not None else work / "media"
-    skills = resolved(skills_dir) if skills_dir is not None else None
+    skills = None
+    if skills_dir is not None:
+        # The folder's own name is kept: when it is a link, the scope says so.
+        skills = resolved(Path(skills_dir).parent) / Path(skills_dir).name
     return _session_sandbox(work, skills, media, dangerous, autoskill)

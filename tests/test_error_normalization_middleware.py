@@ -188,52 +188,6 @@ class TestNormalize:
 
 
 # ---------------------------------------------------------------------------
-# _is_provider_error — used by tool selector to distinguish provider
-# failures (surface) from shape / config failures (degrade)
-# ---------------------------------------------------------------------------
-
-
-class TestIsProviderError:
-    def test_openai_module_is_provider_error(self):
-        from EvoScientist.middleware.error_normalization import _is_provider_error
-
-        assert _is_provider_error(_make_exc(__module__="openai"))
-
-    def test_httpx_timeout_is_provider_error(self):
-        from EvoScientist.middleware.error_normalization import _is_provider_error
-
-        assert _is_provider_error(
-            _make_exc(cls_name="TimeoutException", __module__="httpx")
-        )
-
-    def test_langchain_wrapper_module_is_provider_error(self):
-        from EvoScientist.middleware.error_normalization import _is_provider_error
-
-        assert _is_provider_error(
-            _make_exc(
-                cls_name="BadRequestError",
-                __module__="langchain_openai.chat_models",
-            )
-        )
-
-    def test_pydantic_validation_is_not_provider_error(self):
-        """Structured-output shape failures come from pydantic /
-        langchain, NOT from a provider SDK — the tool selector's
-        graceful-degrade path is right for these.
-        """
-        from EvoScientist.middleware.error_normalization import _is_provider_error
-
-        assert not _is_provider_error(
-            _make_exc(cls_name="ValidationError", __module__="pydantic")
-        )
-
-    def test_builtin_is_not_provider_error(self):
-        from EvoScientist.middleware.error_normalization import _is_provider_error
-
-        assert not _is_provider_error(RuntimeError("x"))
-
-
-# ---------------------------------------------------------------------------
 # ProviderStreamError envelope
 # ---------------------------------------------------------------------------
 

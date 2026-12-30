@@ -264,11 +264,19 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         "app_access_token is empty",  # invalid credentials
         "10003",  # invalid app_id
         "10014",  # invalid app_secret
+        "230002",  # bot is not in the group
+        "230006",  # bot capability disabled
+        "230013",  # user outside the bot's availability
+        "230018",  # group settings forbid sending
+        "230027",  # missing permission
+        "230035",  # not allowed to send in this chat
+        "230053",  # user stopped the bot
+        "232009",  # group dissolved
         "99991401",  # permission denied
-        "99991663",  # no permission
         "99991672",  # feature not enabled
     )
-    _rate_limit_patterns = ("99991400", "rate limit", "频率限制")
+    _rate_limit_patterns = ("99991400", "230020", "rate limit", "频率限制")
+    _REJECTED_TOKEN_CODE = 99991663  # access token invalid or expired
     _rate_limit_delay = 2.0
 
     def __init__(self, config: FeishuConfig):
@@ -277,6 +285,7 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         self._bot_open_id = ""  # tells the bot's mentions from other people's
         self._main_loop: asyncio.AbstractEventLoop | None = None
         self._lark_ws_thread: threading.Thread | None = None
+        self._lark_ws_stop: threading.Event | None = None
         self._ws_event_queue: queue.Queue | None = None
         self._ws_consumer_task: asyncio.Task | None = None
 
@@ -451,7 +460,10 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             self.config.app_secret,
             event_handler=handler,
             log_level=lark.LogLevel.WARNING,
+            domain=self.config.feishu_domain,
         )
+
+        stop = threading.Event()
 
         def _run_ws():
             # Root cause: lark_oapi.ws.client stores the event loop in a
@@ -472,19 +484,59 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             asyncio.set_event_loop(fresh_loop)
             _ws_mod.loop = fresh_loop
 
+            sdk_running = True
+
+            def _cancel_on_stop():
+                # The SDK has no stop call. ``start()`` runs the loop several
+                # times in a row, and a cancel between two runs is lost, so
+                # keep cancelling until ``start()`` has ended.
+                if not sdk_running:
+                    return
+                if stop.is_set():
+                    for task in asyncio.all_tasks(fresh_loop):
+                        task.cancel()
+                    fresh_loop.call_soon(_cancel_on_stop)
+                else:
+                    fresh_loop.call_later(0.1, _cancel_on_stop)
+
+            fresh_loop.call_soon(_cancel_on_stop)
+
             try:
                 ws_client.start()
+            except asyncio.CancelledError:
+                pass
             except Exception:
-                logger.exception(
-                    "Feishu WebSocket SDK thread exited unexpectedly. "
-                    "The channel will no longer receive messages. "
-                    "Check app_id/app_secret and connection limits."
-                )
+                if not stop.is_set():
+                    logger.exception(
+                        "Feishu WebSocket SDK thread exited unexpectedly. "
+                        "The channel will no longer receive messages. "
+                        "Check app_id/app_secret, "
+                        f"feishu_domain ({self.config.feishu_domain}), "
+                        "and connection limits."
+                    )
+            finally:
+                sdk_running = False
+                self._close_ws_client(ws_client, fresh_loop)
 
+        self._lark_ws_stop = stop
         self._lark_ws_thread = threading.Thread(target=_run_ws, daemon=True)
         self._lark_ws_thread.start()
 
         logger.info("Feishu channel started (WebSocket long connection mode)")
+
+    @staticmethod
+    def _close_ws_client(ws_client, loop: asyncio.AbstractEventLoop) -> None:
+        """Close the SDK client's connection and its loop, in the SDK thread."""
+        try:
+            tasks = asyncio.all_tasks(loop)
+            for task in tasks:
+                task.cancel()
+            loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
+            loop.run_until_complete(ws_client._disconnect())
+        except (Exception, asyncio.CancelledError):
+            logger.warning("Could not close the Feishu connection", exc_info=True)
+        finally:
+            loop.close()
 
     def _on_lark_sdk_message(self, data) -> None:
         """Sync callback invoked in lark-oapi SDK thread.
@@ -550,6 +602,11 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
     async def _cleanup(self) -> None:
         if self.config.subscription_mode == "websocket":
+            # Tell the SDK thread first: it confirms every message it still
+            # receives, and Feishu does not send a confirmed one again.
+            if self._lark_ws_stop:
+                self._lark_ws_stop.set()
+                self._lark_ws_stop = None
             if self._ws_consumer_task:
                 self._ws_consumer_task.cancel()
                 try:
@@ -560,8 +617,9 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             if self._http_client:
                 await self._http_client.aclose()
                 self._http_client = None
-            # Daemon thread exits with the process; no explicit stop needed
-            self._lark_ws_thread = None
+            if self._lark_ws_thread:
+                await asyncio.to_thread(self._lark_ws_thread.join, 5)
+                self._lark_ws_thread = None
             self._main_loop = None
             self._ws_event_queue = None
         else:
@@ -574,6 +632,17 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
     async def _ensure_token(self) -> str:
         """Return a valid access token, refreshing if needed."""
         return await TokenMixin._ensure_token(self)
+
+    def _expire_rejected_token(self, code: int | None, headers: dict) -> None:
+        """Make the next ``_ensure_token`` fetch a new token if Feishu rejected this one.
+
+        A late rejection of an older token leaves a renewed one alone.
+        """
+        if (
+            code == self._REJECTED_TOKEN_CODE
+            and headers["Authorization"] == f"Bearer {self._access_token}"
+        ):
+            self._token_expires = 0
 
     # ── Send (template method overrides) ──────────────────────────
 
@@ -588,10 +657,16 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         data = resp.json()
         code = data.get("code")
         if code != 0:
+            self._expire_rejected_token(code, headers)
             raise RuntimeError(f"Feishu send failed ({code}): {data.get('msg', '')}")
 
     def _fallback_may_help(self, exc: RuntimeError) -> bool:
-        """False for a non-retryable or rate-limit error; a fallback would fail too."""
+        """False for a non-retryable, rate-limit or rejected-token error.
+
+        A fallback would fail too.
+        """
+        if str(self._REJECTED_TOKEN_CODE) in str(exc):
+            return False
         return self._extract_retry_after(exc) not in (None, self._rate_limit_delay)
 
     async def _send_chunk(
@@ -741,6 +816,7 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             )
         data = resp.json()
         if data.get("code") != 0:
+            self._expire_rejected_token(data.get("code"), headers)
             logger.error(f"Feishu upload failed: {data.get('msg')}")
             return None
         return data["data"]

@@ -14,10 +14,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.checkpoint.memory import InMemorySaver
 
-from EvoScientist.middleware.rubric import (
-    GRADER_FILE_CHECK_PROMPT,
-    create_rubric_middleware,
-)
+from EvoScientist.middleware.rubric import create_rubric_middleware
 from tests.fakes.rubric import (
     FAIL,
     PASS,
@@ -73,11 +70,10 @@ def _run(agent, payload, thread_id="t", *, marked=False):
 
 def test_grader_prompt_is_upstream_plus_the_file_check(tmp_path):
     *_, rubric = _agent(tmp_path, [PASS], ["a"])
-    assert rubric._system_prompt == GRADER_SYSTEM_PROMPT + GRADER_FILE_CHECK_PROMPT
-    assert "check that file on disk" in GRADER_FILE_CHECK_PROMPT
-    assert "Open only files that a criterion or the transcript names" in (
-        GRADER_FILE_CHECK_PROMPT
-    )
+    prompt = rubric._system_prompt
+    assert prompt.startswith(GRADER_SYSTEM_PROMPT)
+    assert "check that file on disk" in prompt
+    assert "Open only files that a criterion or the transcript names" in prompt
 
 
 def test_revision_then_pass_clears_the_rubric(tmp_path):
