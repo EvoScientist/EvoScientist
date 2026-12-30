@@ -198,7 +198,7 @@ uv run EvoSci setup        # Node.js, the agent's Python, WebUI: whatever is mis
 uv run pre-commit install
 ```
 
-**Docker (sandboxes shell commands to mounted volumes):**
+**Docker (keeps the agent's shell commands off the host; the mounted folders are guarded by approvals):**
 ```bash
 mkdir -p workspace   # create first on Linux so Docker doesn't make it root-owned
 docker run --rm -v evosci-data:/home/evosci/.evoscientist ghcr.io/evoscientist/evoscientist:latest setup   # once
@@ -258,7 +258,8 @@ Run `EvoSci -h` for the full flag reference, or type `/help` inside a session fo
 **Approvals & safety:**
 - Shell commands, deletions, scheduled tasks, and background agents require confirmation by default. Approving a background agent also approves the commands it runs. Skip prompts with `--auto-approve`, run chosen command prefixes without a prompt with `EvoSci config set shell_allow_list "pytest,ruff"`, or approve for the rest of the session at any prompt (**Auto-approve for this session** in the TUI, **Approve all (session)** in the classic CLI, `3` in chat replies).
 - The allow list matches prefixes only, and the agent can write files in the workspace without asking (except EvoScientist's own settings and data). Any listed command that runs code (`python`, `pip`, `git`, or `pytest` on a test file the agent wrote) lets it run arbitrary code unprompted, so only list commands you'd approve every time anyway.
-- **Dangerous mode** skips approval prompts and lifts the workspace sandbox—use only when you fully trust the task. `--dangerous` applies to this session's own agent; `EvoSci config set dangerous_mode true` is persistent and also covers the background server and WebUI. See [SECURITY.md](SECURITY.md).
+- **Command sandbox:** on Linux and macOS, shell commands run in an OS sandbox that lets them write only to the workspace and a few named folders; EvoScientist says at start-up which sandbox runs, or why none does. Add a folder with `EvoSci config set sandbox_writable_paths ...`, or approve one for a single command. See the [sandbox guide](docs/guides/sandbox.md).
+- **Dangerous mode** skips approval prompts, turns the command sandbox off, and lets the file tools reach the whole filesystem—use only when you fully trust the task. `--dangerous` applies to this session's own agent; `EvoSci config set dangerous_mode true` is persistent and also covers the background server and WebUI. See [SECURITY.md](SECURITY.md).
 - Disable clarifying questions with `EvoSci config set enable_ask_user false`.
 
 </details>
@@ -320,6 +321,7 @@ Browse the full documentation index in **[docs/README.md](docs/README.md)**:
 - **[Custom Endpoints](docs/guides/custom-endpoints.md)** — vLLM, LM Studio, LiteLLM, and OpenAI/Anthropic-compatible gateways
 - **[Subscription Sign-In](docs/recipes/subscription-oauth.md)** — Claude Pro/Max (`ccproxy`) and ChatGPT Plus/Pro without API keys
 - **[Goals (`/goal`)](docs/guides/goal.md)** & **[Rubrics (`--rubric` / `/rubric`)](docs/guides/rubric.md)** — Self-checking acceptance criteria
+- **[Command Sandbox](docs/guides/sandbox.md)** — Where commands may write, per platform, and how to allow more
 - **[Model Retries](docs/guides/model-retry.md)** — Transient failure budgets and fallback chains
 - **[Editors (ACP)](docs/guides/acp.md)** — EvoScientist inside Zed and other editors that embed agents
 - **[`stream-json` Protocol](docs/guides/stream-json.md)** — Headless JSONL integration for SDKs and scripts

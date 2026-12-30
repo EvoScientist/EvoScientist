@@ -15,6 +15,7 @@ New to EvoScientist? Read in this order:
 | Guide | What it covers |
 |---|---|
 | [Installation](guides/install.md) | One-line install options, `--cn` mirrors, Docker, proxies, custom TLS certs, `EvoSci update`, and clean uninstall |
+| [The Command Sandbox](guides/sandbox.md) | Which sandbox runs per platform, what commands may write, `sandbox_writable_paths` and `extra_write_paths`, what each start-up reason means, and what v0.5.0 changes |
 | [Custom Endpoints](guides/custom-endpoints.md) | Pointing `custom-openai` / `custom-anthropic` at vLLM, LM Studio, LiteLLM, or internal gateways |
 | [Working Toward a Goal](guides/goal.md) | `/goal` in the TUI & CLI: draft acceptance criteria, review them, and grade every turn until met |
 | [Grading With a Rubric](guides/rubric.md) | Explicit checklists via `--rubric` (single-shot) or `/rubric` (interactive), exit codes, and deferral |

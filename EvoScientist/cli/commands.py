@@ -2322,7 +2322,7 @@ def serve(
     dangerous: bool = typer.Option(
         False,
         "--dangerous",
-        help="DANGEROUS: real-filesystem access (no workspace confinement); implies --auto-approve",
+        help="DANGEROUS: real-filesystem access (no workspace confinement, no command sandbox); implies --auto-approve",
     ),
     debug: bool = typer.Option(
         False,
@@ -3278,7 +3278,7 @@ def _main_callback(
     dangerous: bool = typer.Option(
         False,
         "--dangerous",
-        help="DANGEROUS: real-filesystem access (no workspace confinement); implies --auto-approve",
+        help="DANGEROUS: real-filesystem access (no workspace confinement, no command sandbox); implies --auto-approve",
     ),
     auth_mode: str | None = typer.Option(
         None,

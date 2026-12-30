@@ -204,7 +204,7 @@ uv run EvoSci setup        # 按需安装 Node.js、智能体的 Python 环境�
 uv run pre-commit install
 ```
 
-**Docker（将 shell 命令沙箱限制在挂载目录内）：**
+**Docker（让智能体的 shell 命令不触及宿主机；挂载的目录由审批保护）：**
 ```bash
 mkdir -p workspace   # Linux 下请先创建，避免 Docker 以 root 身份创建该目录
 docker run --rm -v evosci-data:/home/evosci/.evoscientist ghcr.io/evoscientist/evoscientist:latest setup   # 首次运行一次
@@ -264,7 +264,8 @@ EvoSci -p "query" --rubric @criteria.md       # 按验收清单自动评分修�
 **审批与安全：**
 - 默认情况下，shell 命令、删除、定时任务和后台智能体都需要确认；批准一个后台智能体，也就批准了它要运行的命令。可用 `--auto-approve` 跳过确认，用 `EvoSci config set shell_allow_list "pytest,ruff"` 让指定的命令前缀免确认运行，或在任意确认提示中对本次会话全部放行（TUI 里选 **Auto-approve for this session**，经典 CLI 里选 **Approve all (session)**，频道里回复 `3`）。
 - 放行列表只匹配命令前缀，而智能体在工作区里写文件无需确认（EvoScientist 自己的设置和数据除外）。只要放行的命令能运行代码——`python`、`pip`、`git`，或对智能体自己写的测试文件运行 `pytest`——智能体就能不经确认运行任意代码，所以只放行那些你每次都会批准的命令。
-- **危险模式**会跳过审批提示并解除工作区沙箱——仅在完全信任任务时使用。`--dangerous` 只作用于当前会话自己的智能体；`EvoSci config set dangerous_mode true` 会持久生效，并同样作用于后台服务与 WebUI。详见 [SECURITY.md](SECURITY.md)。
+- **命令沙箱：** 在 Linux 和 macOS 上，shell 命令在操作系统沙箱中运行，只能写入工作区和少数指定目录；EvoScientist 启动时会说明运行的是哪种沙箱，或为什么没有沙箱。可用 `EvoSci config set sandbox_writable_paths ...` 添加目录，或只为单条命令批准一个目录。详见[沙箱指南](docs/guides/sandbox.md)。
+- **危险模式**会跳过审批提示、关闭命令沙箱，并让文件工具访问整个文件系统——仅在完全信任任务时使用。`--dangerous` 只作用于当前会话自己的智能体；`EvoSci config set dangerous_mode true` 会持久生效，并同样作用于后台服务与 WebUI。详见 [SECURITY.md](SECURITY.md)。
 - 关闭澄清提问：`EvoSci config set enable_ask_user false`。
 
 </details>
@@ -326,6 +327,7 @@ for state in EvoScientist_agent.stream(
 - **[自定义接口](docs/guides/custom-endpoints.md)** — vLLM、LM Studio、LiteLLM 以及兼容 OpenAI/Anthropic 的网关
 - **[订阅登录](docs/recipes/subscription-oauth.md)** — 无需 API Key，使用 Claude Pro/Max（`ccproxy`）与 ChatGPT Plus/Pro
 - **[目标（`/goal`）](docs/guides/goal.md)** 与 **[验收清单（`--rubric` / `/rubric`）](docs/guides/rubric.md)** — 自动检查的验收标准
+- **[命令沙箱](docs/guides/sandbox.md)** — 各平台上命令可写入的位置，以及如何放开更多目录
 - **[模型重试](docs/guides/model-retry.md)** — 临时故障的重试预算与备用模型链
 - **[编辑器接入（ACP）](docs/guides/acp.md)** — 在 Zed 等支持 agent 的编辑器中使用 EvoScientist
 - **[`stream-json` 协议](docs/guides/stream-json.md)** — 面向 SDK 与脚本的无头 JSONL 集成

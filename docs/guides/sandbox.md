@@ -4,6 +4,48 @@ EvoScientist runs the agent's shell commands in an OS sandbox where one can run.
 
 The sections below keep their links when their headings change, so a message from an older release still lands in the right place.
 
+## Where it runs
+
+| Platform | Commands run under | Notes |
+|---|---|---|
+| Linux | bubblewrap | Where it can start: installed, and user namespaces allowed. |
+| Linux, bubblewrap blocked | Landlock | Ubuntu 24.04 before an [administrator allows bubblewrap](#ubuntu-apparmor), most containers. Linux 5.19 or later; [leaves some paths open](#landlock-limits). |
+| macOS | Seatbelt | `/usr/bin/sandbox-exec`, which macOS ships. |
+| Native Windows | no sandbox | Approvals and the command checks. For a sandbox, use WSL2 (it runs as Linux) or Docker. |
+| EvoScientist's Docker image | no sandbox | The container is the boundary. |
+
+Everywhere, `dangerous_mode` turns the sandbox off for the session. It is the only way to turn it off, and it also turns approvals off.
+
+Programs that mount or rely on setuid (Apptainer, Singularity, `sudo`, FUSE tools) do not work inside the sandbox; a session that needs them needs `dangerous_mode`.
+
+## What commands may write
+
+By default, sandboxed commands may write:
+
+- the workspace (in `--mode=run`, the run folder), apart from its `skills/` and `media/` folders;
+- their own `$TMPDIR`, a private folder EvoScientist makes for each process (use it instead of `/tmp`);
+- the research environment and the package caches (`~/.cache`, `~/.npm`, conda's `pkgs`, and the folders their variables name, such as `PIP_CACHE_DIR` or `HF_HOME`);
+- the agent's Python environment when it is a venv or conda environment of its own, and the repository's git folder when the workspace is a subfolder of a repository;
+- `~/.ssh/known_hosts`, which can be appended to but not replaced through a temporary file: `ssh-keygen -R` needs `~/.ssh` in `extra_write_paths`.
+
+Everything else is read-only for commands, including the rest of your home folder, EvoScientist's config, data and memories folders, and the files listed in [SECURITY.md](../../SECURITY.md) (shell start-up files, programs started at login, git and credential files). So by default commands cannot, for example, run `git config --global`, `pip install --user`, `uv tool install`, or `conda create` into your home folder. The agent's prompt names the folders its commands may write.
+
+A folder from this list that does not exist yet is made before a sandboxed command runs, so the first command after a fresh install may leave new empty folders such as `~/.npm`. Under bubblewrap, a read-only path that does not exist yet (such as the workspace's `skills/`) can be created by a command; it is protected from the next command on.
+
+## Writing more
+
+There are two ways, so that turning the sandbox off is never the only one:
+
+- **A folder for every session:** add it to `sandbox_writable_paths`, comma-separated; a path written with a leading `-` drops a built-in folder.
+
+  ```bash
+  EvoSci config set sandbox_writable_paths "/scratch/me, ~/datasets, -~/.npm"
+  EvoSci config get sandbox_writable_paths   # the resulting list
+  ```
+
+  It is read when EvoScientist starts: run `EvoSci server stop` and start again. The WebUI cannot change it.
+- **A folder for one command:** the agent can ask to run a command with `extra_write_paths`, which you approve on the card like any other command. Everything below such a path is writable for that command apart from EvoScientist's config, data and memories folders: with `~` named and the workspace under it, the workspace's `skills/` is writable too. On a Landlock run, a path that holds one of those folders, such as `~`, is refused. Runs that never pause for a person (scheduled tasks, background agents) cannot use it.
+
 ## Why commands run without the sandbox
 
 <a id="dangerous-mode"></a>
@@ -104,6 +146,22 @@ The start-up message names these in a word ("Not protected on this run: skills/,
 ### A start-up file behind a link
 
 When a shell start-up file (such as `~/.bashrc`) is a link in a folder commands may write, bubblewrap keeps the file it points to read-only but cannot protect the link itself: a command can replace it. The sandbox stays on, and the start-up message names the link. Replace the link with the file it points to to close this.
+
+## Good to know
+
+- **The background server has its own sandbox.** Async sub-agents, scheduled tasks and the WebUI's turns run in the background server, which may have started without this session's `--dangerous` or in another environment. The start-up message names the server's sandbox when it differs, and `EvoSci server status` shows it. A workspace the launcher cannot confine (under Landlock, one at the home folder) still runs without the sandbox; the session says so.
+- **`--mode=run`:** the run folder's sandbox is decided on its own. It can only be on where the workspace's is off (a workspace at the home folder under Landlock), never the other way round.
+- **Filesystems:** ext4, tmpfs, overlayfs, NFSv3/v4 and FUSE were measured under Landlock. On 9p (a Windows drive under WSL2) a grant holds only while EvoScientist keeps the folder open. Lustre, GPFS, BeeGFS and other cluster filesystems are untested.
+- **tmux** makes its socket in `/tmp/tmux-<uid>`, not in `$TMPDIR`, so a command that starts tmux cannot make it; start it with `TMUX_TMPDIR="$TMPDIR"`. A tmux or screen server that already runs outside the sandbox runs what a command sends it unconfined (see [SECURITY.md](../../SECURITY.md#the-command-sandbox)).
+- **A reason this release does not know** (from a newer background server) is shown with its own text and no link.
+- **`EVOSCIENTIST_SANDBOX`**, which turned the sandbox on in earlier releases, is no longer read.
+
+<details>
+<summary>Old threads and scheduled tasks that use <code>/</code> paths</summary>
+
+Before the sandbox, commands and file tools saw the workspace as `/` (`/report.md`). On a sandboxed run they use real paths: a saved scheduled task or an old thread that still names `/report.md` gets a refusal that names the path. Update the task's prompt to a path relative to the workspace (`report.md`), or to its full path.
+
+</details>
 
 <a id="v0-5-0"></a>
 ## What changes in v0.5.0
