@@ -337,15 +337,20 @@ def _writable(folder: Path, scope: WriteScope) -> bool:
 
 
 def _without_missing(scope: WriteScope) -> WriteScope:
-    """The scope without the writable entries still missing: bubblewrap skips
-    a ``--bind-try`` source only when its lookup fails with ``ENOENT``, and
-    one under a file (``ENOTDIR``) would refuse every command."""
+    """The scope without the entries still missing: bubblewrap skips a
+    ``--bind-try`` or ``--ro-bind-try`` source only when its lookup fails with
+    ``ENOENT``, and one under a file (``ENOTDIR``, a file at
+    ``~/.config/systemd``) would refuse every command. A missing not-writable
+    path holds nothing to protect."""
 
     def present(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:
         return tuple(e for e in entries if os.path.exists(e.path))
 
     return dataclasses.replace(
-        scope, writable=present(scope.writable), reopened=present(scope.reopened)
+        scope,
+        writable=present(scope.writable),
+        protected=present(scope.protected),
+        reopened=present(scope.reopened),
     )
 
 

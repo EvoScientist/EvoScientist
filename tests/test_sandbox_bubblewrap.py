@@ -849,6 +849,18 @@ def test_a_listed_file_in_a_home_workspace_stays_as_it_is(home, work):
     assert not [p for p in missing if os.path.lexists(p)]
 
 
+def test_a_file_where_a_listed_folder_would_be_leaves_commands_running(home, work):
+    # bubblewrap skips a missing source only for ENOENT, not for ENOTDIR.
+    nested = next(
+        f.entry.path for f in listed_files() if f.entry.path.parent != resolved(home)
+    )
+    nested.parent.write_text("a file, not a folder\n")
+
+    result = _run(home, "touch inside.txt && echo RAN")
+
+    assert result.exit_code == 0, result.output
+
+
 def test_a_start_up_file_linked_to_the_workspace_leaves_it_writable(home, work):
     startup = next(f.entry for f in listed_files() if f.entry.role is Role.STARTUP)
     startup.path.symlink_to(home)
