@@ -582,8 +582,6 @@ class _V3EventProcessor:
         existing_messages: object = None,
         process_value_messages: bool = False,
         events: "ToolSelectionView | None" = None,
-        async_media_runs: dict[str, str] | None = None,
-        notified_async_runs: dict[str, str] | None = None,
     ) -> None:
         from ..middleware.events import NO_OP_SINK
 
@@ -593,11 +591,6 @@ class _V3EventProcessor:
             existing_summarization_event
         )
         self._seen_value_message_keys = self._message_keys(existing_messages)
-        self._async_media_runs = async_media_runs
-        self._announcing = notified_async_runs or {}
-        self._pending_async_runs: dict[str, str] = {}
-        self._initial_async_tasks: RawMap | None = None
-        self._live_async_values: RawMap | None = None
         # Snapshot recovery delivers messages the transport did not stream. It
         # is suspended once root text streams and resumed when that text is
         # discarded, since the answer that replaces it may not stream.
@@ -784,7 +777,6 @@ class _V3EventProcessor:
             if interrupts:
                 events.extend(self._process_update_event({"__interrupt__": interrupts}))
             if not namespace:
-                self.track_async_checks(_event_data(event))
                 if self._process_value_message_snapshots:
                     events.extend(self._process_value_messages(_event_data(event)))
                 elif self._value_recovery:
@@ -1013,67 +1005,6 @@ class _V3EventProcessor:
         else:
             key = ("body", str(raw_role), repr(content))
         return _AssistantValueMessage(key=key, content=content)
-
-    def set_async_baseline(self, data: object) -> None:
-        """Recover against this run's input without rewinding a live revision."""
-        if self._async_media_runs is None:
-            return
-        values = _as_raw_map(data) or {}
-        self._initial_async_tasks = _as_raw_map(values.get("async_tasks", {}))
-        # Read-back skips events already received live. A success seen just
-        # before disconnect may only now be identifiable as this turn's.
-        if self._live_async_values is not None:
-            self.track_async_checks(self._live_async_values)
-            self._live_async_values = None
-
-    def track_async_checks(self, data: object) -> None:
-        """A check or list can finish a task before the notifier polls it.
-
-        Only a transition in this turn counts. A restored thread can contain
-        old successes and running tasks already announced by a notification.
-        """
-        runs = self._async_media_runs
-        if runs is None:
-            return
-        values = _as_raw_map(data) or {}
-        tasks = _as_raw_map(values.get("async_tasks"))
-        if not tasks:
-            return
-        notified = _as_raw_map(values.get("notified_async_runs")) or {}
-        initial = self._initial_async_tasks
-        if initial is None:
-            self._live_async_values = {
-                "async_tasks": tasks,
-                "notified_async_runs": notified,
-            }
-        pending = ("running", "pending", "waiting")
-        for task_id, value in tasks.items():
-            task = _as_raw_map(value) or {}
-            run_id = task.get("run_id")
-            if not isinstance(run_id, str) or not run_id:
-                continue
-            # A revision or notification can supersede an earlier success.
-            if run_id in notified:
-                # The notification's own input marks its runs as announced
-                # before the reply has delivered their attachments.
-                if self._announcing.get(run_id) != task_id:
-                    runs.pop(task_id, None)
-                continue
-            if task_id in runs and runs[task_id] != run_id:
-                del runs[task_id]
-            if task.get("status") in pending:
-                self._pending_async_runs[task_id] = run_id
-            elif task.get("status") == "success":
-                if self._pending_async_runs.get(task_id) == run_id:
-                    runs[task_id] = run_id
-                elif initial is not None:
-                    # Both streams may have missed the entire child run.
-                    previous = _as_raw_map(initial.get(task_id)) or {}
-                    if (
-                        previous.get("run_id") != run_id
-                        or previous.get("status") in pending
-                    ):
-                        runs[task_id] = run_id
 
     def _mark_value_messages_seen(self, data: object) -> None:
         data_map = _as_raw_map(data)
@@ -1999,7 +1930,6 @@ async def stream_agent_events(
     *,
     bg_processes: dict[str, dict] | None = None,
     notified_async_runs: dict[str, str] | None = None,
-    async_media_runs: dict[str, str] | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Stream events from a DeepAgents/LangGraph v3 run.
 
@@ -2130,8 +2060,6 @@ async def stream_agent_events(
             subagents,
             existing_summarization_event,
             events=events,
-            async_media_runs=async_media_runs,
-            notified_async_runs=notified_async_runs,
         )
         queue: asyncio.Queue[Any] = asyncio.Queue()
         producer_done = object()

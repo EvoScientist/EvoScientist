@@ -8,10 +8,12 @@ and ``read_file`` name the file in ``file_path``.
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from EvoScientist.gateway import GraphTarget
 from EvoScientist.stream import display as display_mod
 from tests.fakes.common import FakeGraphGateway, stub_consumer
 
@@ -185,26 +187,41 @@ def child_pause(request):
     return approval_interrupt(1), outcome, b"draft"
 
 
+def _finished_task(first: bool = True) -> dict[str, str]:
+    """The record of a run that a check in this turn saw finished."""
+    now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    run_id = "first" if first else "second"
+    return {"run_id": run_id, "status": "success", "last_updated_at": now}
+
+
 def _revised_child_gateway(monkeypatch, workspace, pause):
     from tests.fakes.tui import DONE
 
-    plot = workspace.root / "plot.png"
+    (workspace.root / "first.png").write_bytes(b"draft")
+    (workspace.root / "second.png").write_bytes(b"final")
+    (workspace.root / "old.png").write_bytes(b"sent in an earlier turn")
+    old = {
+        "run_id": "old",
+        "status": "success",
+        "last_updated_at": "2026-01-01T00:00:00Z",
+    }
 
     async def parent(request):
-        if not request.async_media_runs:
-            request.async_media_runs["child"] = "first"
-            plot.write_bytes(b"draft")
+        first = len(gateway.requests) == 1
+        tasks = {"child": _finished_task(first), "old": old}
+        gateway.state_values = {"async_tasks": tasks}
+        if first:
             yield pause
             yield DONE
         else:
-            request.async_media_runs["child"] = "second"
-            plot.write_bytes(b"final")
             for event in _END:
                 yield event
 
+    async def written_by(_task_id, run_id):
+        return _file_tool_turn("write_file", {"file_path": f"/{run_id}.png"})
+
     gateway = FakeGraphGateway(stream=parent)
-    writes = _file_tool_turn("write_file", {"file_path": "/plot.png"})
-    monkeypatch.setattr(gateway, "get_run_events", AsyncMock(return_value=writes))
+    monkeypatch.setattr(gateway, "get_run_events", written_by)
     return gateway
 
 
@@ -316,11 +333,21 @@ class TestRichLoop:
         )
         assert sent == [expected]
 
-    @pytest.mark.parametrize("tool", ["check_async_task", "list_async_tasks"])
-    def test_channel_observes_child_before_the_notifier(
-        self, monkeypatch, workspace, tool
+    @pytest.mark.parametrize(
+        ("tool", "tracked"),
+        [
+            ("check_async_task", "revision"),
+            ("list_async_tasks", "revision"),
+            pytest.param("check_async_task", "replaced", id="run-replaced"),
+            pytest.param(None, "revision", id="notice"),
+        ],
+    )
+    def test_a_finished_child_sends_its_figure(
+        self, monkeypatch, workspace, tool, tracked
     ):
-        """A check suppresses the later completion notice. Send the revision now."""
+        """A check suppresses the later completion notice, so its turn sends the
+        revision's figure, also when another client's run replaced the tracked one.
+        Without a check the notice's turn sends it."""
         from langchain.agents import create_agent
         from langchain_core.messages import AIMessage, ToolMessage
         from langgraph.checkpoint.memory import InMemorySaver
@@ -358,9 +385,12 @@ class TestRichLoop:
         threads.input_states["child", "revision"] = {"values": {"messages": old}}
         threads.run_states["child", "revision"] = {"values": {"messages": current}}
         client = FakeLangGraphClient(threads)
+        done = {"run_id": "revision", "status": "success"}
+        replaced = {"run_id": "replaced", "status": "interrupted"}
         client.runs.get = AsyncMock(
-            return_value={"run_id": "revision", "status": "success"}
+            return_value=done if tracked == "revision" else replaced
         )
+        client.runs.list = AsyncMock(return_value=[done])
         client.threads.search = AsyncMock(
             return_value=[{"status": "idle", "extracted": {}}]
         )
@@ -376,17 +406,20 @@ class TestRichLoop:
             "task_id": "child",
             "thread_id": "child",
             "agent_name": "writer",
-            "run_id": "revision",
+            "run_id": tracked,
             "status": "running",
-            "last_updated_at": "before",
+            "last_updated_at": "2026-01-01T00:00:00Z",
         }
         args = {"task_id": "child"} if tool == "check_async_task" else {}
         agent = create_agent(
             model=Scripted(
                 replies=[
                     "started",
-                    AIMessage("", tool_calls=[tool_call(tool, **args)]),
-                    "done",
+                    *(
+                        [AIMessage("", tool_calls=[tool_call(tool, **args)])]
+                        if tool
+                        else []
+                    ),
                 ]
             ),
             middleware=[
@@ -399,17 +432,17 @@ class TestRichLoop:
             {"configurable": {"thread_id": "parent"}},
         )
         sent = []
-        for message in ("ready?", "thanks"):
-            display_mod._run_streaming(
-                agent=agent,
-                message=message,
-                thread_id="parent",
-                show_thinking=False,
-                interactive=False,
-                on_file_write=sent.append,
-                work_dir=workspace.root,
-                gateway=LocalGraphGateway(),
-            )
+        display_mod._run_streaming(
+            agent=agent,
+            message="ready?",
+            thread_id="parent",
+            show_thinking=False,
+            interactive=False,
+            on_file_write=sent.append,
+            work_dir=workspace.root,
+            gateway=LocalGraphGateway(),
+            notified_async_runs=None if tool else {"revision": "child"},
+        )
         assert [p.source for p in sent] == [str((workspace.root / "fig.png").resolve())]
 
 
@@ -1213,16 +1246,23 @@ async def test_async_reads_skip_received_input_and_deduplicate(tmp_path):
                 _result(str(i), "read_file"),
             ]
         )
-    gateway = MagicMock(get_run_events=AsyncMock(return_value=events))
+    tasks = {"lost": {"run_id": "x"}, "worker": {"run_id": "r"}}
+    gateway = FakeGraphGateway(state_values={"async_tasks": tasks})
+    # A child whose history cannot be read does not hold back the others.
+    gateway.get_run_events = AsyncMock(side_effect=[RuntimeError("gone"), events])
     seen = []
     await display_mod.forward_async_writes(
         gateway,
-        {"worker": "r"},
+        GraphTarget(),
+        "parent",
         set(),
         _bytes_sent_to(seen),
         tmp_path,
+        since="",
+        announced={"x": "lost", "r": "worker"},
         media_dir=None,
         routes=None,
         received_files=display_mod.received_media_state([str(incoming)]),
+        failed_media_copies=set(),
     )
     assert seen == [b"result"]

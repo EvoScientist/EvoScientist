@@ -127,8 +127,6 @@ class RunRequest:
     """Terminal process records to checkpoint with a notification message."""
     notified_async_runs: dict[str, str] | None = None
     """Map of async run IDs to task IDs announced in this notification message."""
-    async_media_runs: dict[str, str] | None = None
-    """Channel turn output: task IDs to successful runs, seeded by notifications."""
 
 
 @dataclass(frozen=True, slots=True)

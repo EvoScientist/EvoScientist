@@ -51,7 +51,6 @@ if TYPE_CHECKING:
     from ..paths import SessionDirs
     from ..runtime import AsyncRuntime
     from ..stream.display import ReceivedFiles
-    from .async_notifier import AsyncTaskNotification
 
 _channel_logger = logging.getLogger(__name__)
 
@@ -659,8 +658,8 @@ def _hitl_result_timeout() -> float:
 # Later, when an async sub-agent notification fires a synthetic agent turn
 # for that same thread_id, the notifier path pushes the synthesized final
 # response back to the same chat — otherwise the follow-up would only render
-# locally and the channel user would never see it. Forward the final response
-# with the media written by the completed runs.
+# locally and the channel user would never see it. It carries the final
+# response and the turn's media files (no mid-turn thinking/todo).
 
 
 @dataclass(frozen=True)
@@ -814,30 +813,22 @@ def forget_channel_origin(thread_id: str | None) -> None:
 
 
 class NotificationReply:
-    """Collect a turn's snapshots for the channel that triggered it."""
+    """The chat a notification turn answers, and the media files it will get."""
 
-    def __init__(
-        self, thread_id: str | None, notifs: list[AsyncTaskNotification]
-    ) -> None:
+    def __init__(self, thread_id: str | None) -> None:
         self.thread_id = thread_id
+        # Fixed here: another chat can write on the thread before the reply goes.
         self.origin = get_channel_origin(thread_id)
         self.received_files = self.origin.received_files if self.origin else None
         if self.origin and self.received_files is None:
             self.received_files = {}
-        self.on_media = self._collect if self.origin else None
-        self._lock = threading.Lock()
-        self._media: list[str] | None = []
-        # A check during the turn may add a sibling or supersede a notified run.
-        self.runs = {
-            n.task_id: n.run_id
-            for n in notifs
-            if n.kind == "agent" and n.status == "success" and n.run_id
-        }
+        self.media: list[str] = []
+        self.on_media = self.media.append if self.origin else None
 
     def rich_media_options(
         self, dirs: SessionDirs, gateway: GraphGateway, config: Any
     ) -> dict[str, Any]:
-        """Use the normal channel resolver and the stream's shared media_sent."""
+        """The ``run_streaming`` options that collect the turn's media files."""
         if self.origin is None:
             return {}
         from ..EvoScientist import file_tool_routes
@@ -852,39 +843,11 @@ class NotificationReply:
             "dangerous": sandbox_dangerous_mode(gateway, config),
         }
 
-    def _collect(self, path: str) -> None:
-        # A cancelled Rich worker can outlive its caller.
-        with self._lock:
-            if self._media is not None:
-                self._media.append(path)
-                return
-        _release_unsent_media([path])
-
-    def close(self) -> None:
-        with self._lock:
-            media, self._media = self._media, None
-        if media:
-            _release_unsent_media(media)
-
     def publish(self, content: str) -> bool:
-        if self.origin is None:
-            return False
-        with self._lock:
-            if self._media is None or not publish_to_channel_origin(
-                self.thread_id, content, media=self._media, origin=self.origin
-            ):
-                return False
-            # The scheduled send now owns the snapshots.
-            self._media = None
-        return True
-
-
-def _release_unsent_media(media: list[str]) -> None:
-    from ..stream.display import MediaSnapshot
-
-    for path in media:
-        if isinstance(path, MediaSnapshot):
-            path.delete()
+        # A copy: a stopped worker may still add a file.
+        return self.origin is not None and publish_to_channel_origin(
+            self.thread_id, content, media=[*self.media], origin=self.origin
+        )
 
 
 def publish_to_channel_origin(
@@ -923,30 +886,23 @@ def publish_to_channel_origin(
         return False
 
     async def _publish_and_record() -> None:
-        try:
-            await bus.publish_outbound(
-                OutboundMessage(
-                    channel=origin.channel_type,
-                    chat_id=origin.chat_id,
-                    content=content,
-                    media=media or [],
-                    metadata=origin.metadata or {},
-                )
+        await bus.publish_outbound(
+            OutboundMessage(
+                channel=origin.channel_type,
+                chat_id=origin.chat_id,
+                content=content,
+                media=media or [],
+                metadata=origin.metadata or {},
             )
-        except (Exception, asyncio.CancelledError):
-            _release_unsent_media(media or [])
-            raise
-        # The queued message owns any snapshots even if statistics fail.
+        )
         # Mirror the normal channel-reply path, which records a "sent"
         # message after a successful publish so per-channel stats stay
         # accurate for forwarded notifications too.
         manager.record_message(origin.channel_type, "sent")
 
-    publish = _publish_and_record()
     try:
-        future = asyncio.run_coroutine_threadsafe(publish, loop)
+        future = asyncio.run_coroutine_threadsafe(_publish_and_record(), loop)
     except Exception as exc:
-        publish.close()
         _channel_logger.warning(
             "Async notification publish to %s:%s failed to schedule: %s",
             origin.channel_type,

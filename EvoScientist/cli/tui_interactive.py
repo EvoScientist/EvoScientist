@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable, Coroutine
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -1450,7 +1450,7 @@ def run_textual_interactive(
                 self._append_system(line_text, style=line_style)
             # Like the keyboard input path, the turn runs as an independent task.
             effective_tid = target_thread_id or self._conversation_tid
-            reply = _ch_mod.NotificationReply(effective_tid, notifs)
+            reply = _ch_mod.NotificationReply(effective_tid)
             from ..stream.display import is_stream_cancel_requested
 
             sent = False
@@ -1467,35 +1467,30 @@ def run_textual_interactive(
 
             async def _run_and_publish() -> None:
                 nonlocal stopped
-                try:
-                    response = await self._run_turn(
-                        text,
-                        skip_user_message=True,
-                        resolve_mentions=False,
-                        thread_id_override=target_thread_id,
-                        # A notifier turn only finishes a grading the thread deferred.
-                        rubric_mode="followup",
-                        on_request_sent=mark_sent,
-                        on_request_refused=mark_refused,
-                        bg_processes=bg_processes,
-                        notified_async_runs=notified_async_runs,
-                        async_media_runs=reply.runs,
-                        on_media_cb=reply.on_media,
-                        received_files=reply.received_files,
-                        chat=_ch_mod.channel_origin_message(effective_tid),
-                    )
-                    # Read here, not in the done-callback: a turn started from the
-                    # queue clears the stop flag before that callback runs.
-                    stopped = is_stream_cancel_requested()
-                    if refused:
-                        # Retried with the requeued batch; the answer comes then.
-                        return
-                    if sent and stopped:
-                        response = response or "Interrupted by user"
-                    published = reply.publish(response or "")
-                finally:
-                    reply.close()
-                if published:
+                response = await self._run_turn(
+                    text,
+                    skip_user_message=True,
+                    resolve_mentions=False,
+                    thread_id_override=target_thread_id,
+                    # A notifier turn only finishes a grading the thread deferred.
+                    rubric_mode="followup",
+                    on_request_sent=mark_sent,
+                    on_request_refused=mark_refused,
+                    bg_processes=bg_processes,
+                    notified_async_runs=notified_async_runs,
+                    on_media_cb=reply.on_media,
+                    received_files=reply.received_files,
+                    chat=_ch_mod.channel_origin_message(effective_tid),
+                )
+                # Read here, not in the done-callback: a turn started from the
+                # queue clears the stop flag before that callback runs.
+                stopped = is_stream_cancel_requested()
+                if refused:
+                    # Retried with the requeued batch; the answer comes then.
+                    return
+                if sent and stopped:
+                    response = response or "Interrupted by user"
+                if reply.publish(response or ""):
                     # Mirror a normal channel turn's closing "Replied to" line
                     # so the forwarded notification reads as terminated.
                     _origin = reply.origin
@@ -1847,7 +1842,6 @@ def run_textual_interactive(
             goal_request: dict[str, Any] | None = None,
             bg_processes: dict[str, dict] | None = None,
             notified_async_runs: dict[str, str] | None = None,
-            async_media_runs: dict[str, str] | None = None,
             on_request_sent: Callable[[], None] | None = None,
             on_request_refused: Callable[[], None] | None = None,
         ) -> str:
@@ -1946,8 +1940,7 @@ def run_textual_interactive(
             _thinking_sent = False
             _todo_sent = False
             _media_sent: set[str] = set()
-            if on_media_cb and async_media_runs is None:
-                async_media_runs = {}
+            _turn_started = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             # Media paths resolve as the sandbox resolves them.
             _media_dangerous = on_media_cb is not None and sandbox_dangerous_mode(
                 self._runtime_gateways.graph_gateway, config
@@ -2384,7 +2377,6 @@ def run_textual_interactive(
                                 goal_request=goal_request,
                                 bg_processes=bg_processes,
                                 notified_async_runs=notified_async_runs,
-                                async_media_runs=async_media_runs,
                             )
                         ),
                         cancel_scope,
@@ -3119,13 +3111,18 @@ def run_textual_interactive(
                             # answer and usage come with the resumed run's end.
                             if _hitl_resuming:
                                 continue
-                            if on_media_cb and async_media_runs:
+                            if on_media_cb:
                                 await forward_async_writes(
                                     graph_gateway,
-                                    async_media_runs,
+                                    GraphTarget(
+                                        local_graph=agent, **self._dirs.metadata()
+                                    ),
+                                    thread_id_override or self._conversation_tid,
                                     _media_sent,
                                     on_media_cb,
                                     self._dirs.work_dir,
+                                    since=_turn_started,
+                                    announced=notified_async_runs,
                                     media_dir=self._dirs.sandbox_media_dir,
                                     routes=_media_routes,
                                     received_files=received_files,
@@ -3440,7 +3437,6 @@ def run_textual_interactive(
             goal_request: dict[str, Any] | None = None,
             bg_processes: dict[str, dict] | None = None,
             notified_async_runs: dict[str, str] | None = None,
-            async_media_runs: dict[str, str] | None = None,
             on_media_cb: Callable[[str], None] | None = None,
             received_files: ReceivedFiles | None = None,
             on_request_sent: Callable[[], None] | None = None,
@@ -3542,7 +3538,6 @@ def run_textual_interactive(
                         notified_async_runs=notified_async_runs,
                         on_request_sent=on_request_sent,
                         on_request_refused=on_request_refused,
-                        async_media_runs=async_media_runs,
                         on_media_cb=on_media_cb,
                         received_files=received_files,
                         **chat_prompts,

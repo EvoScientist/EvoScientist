@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -158,8 +159,11 @@ def test_serve_attaches_async_plot_to_the_parent_reply(
 
     async def parent(request):
         # The parent also lists a sibling, suppressing its later notification.
-        if getattr(request, "async_media_runs", None) is not None:
-            request.async_media_runs["writer"] = "second"
+        gateway.state_values["async_tasks"]["writer"] = {
+            "run_id": "second",
+            "status": "success",
+            "last_updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
         for event in (
             _file_events("read_file", "/retained.svg")
             + _file_events("write_file", "/parent.pdf")
@@ -187,7 +191,7 @@ def test_serve_attaches_async_plot_to_the_parent_reply(
             gateway = state.runtime_gateways.graph_gateway
             gateway.stream = parent
             gateway.state_values = {"async_tasks": {"child": {"run_id": "run"}}}
-            monkeypatch.setattr(gateway, "get_run_events", writes, raising=False)
+            monkeypatch.setattr(gateway, "get_run_events", writes)
             msg = _make_msg(metadata={"thread_root": "root-1"})
             msg.media = [str(original)]
             channel_cli.remember_channel_origin(state.thread_id, msg)
@@ -393,8 +397,8 @@ def test_remember_with_falsy_thread_id_noop(monkeypatch):
         assert channel_cli._thread_channel_origins == {}
 
 
-@pytest.mark.parametrize("fail", ["no_bus", "scheduling", "cancelled"])
-def test_unscheduled_reply_releases_its_copy(monkeypatch, workspace, fail):
+@pytest.mark.parametrize("published", [True, False])
+def test_unsent_reply_releases_its_copy(monkeypatch, workspace, published):
     from pathlib import Path
 
     from EvoScientist.stream import display
@@ -402,57 +406,47 @@ def test_unscheduled_reply_releases_its_copy(monkeypatch, workspace, fail):
     original = workspace.root / "figure.png"
     original.write_bytes(b"original")
     channel_cli.remember_channel_origin("pin", _make_msg())
-    reply = channel_cli.NotificationReply("pin", [])
-    if fail == "no_bus":
-        monkeypatch.setattr(channel_cli, "_bus_loop", None)
-    elif fail == "scheduling":
-        monkeypatch.setattr(channel_cli, "_manager", MagicMock())
-        monkeypatch.setattr(channel_cli, "_bus_loop", MagicMock())
-        monkeypatch.setattr(
-            asyncio,
-            "run_coroutine_threadsafe",
-            MagicMock(side_effect=RuntimeError("closed")),
-        )
+    reply = channel_cli.NotificationReply("pin")
+    monkeypatch.setattr(channel_cli, "_bus_loop", None)
     copy = display._snapshot_media_file(str(original))
-    assert copy
-    try:
-        reply.on_media(copy)
-        if fail != "cancelled":
-            assert not reply.publish("" if fail == "no_bus" else "report")
-    finally:
-        reply.close()
-    assert not Path(copy).exists()
-    if fail == "cancelled":
-        late = display._snapshot_media_file(str(original))
-        assert late
-        reply.on_media(late)
-        assert not Path(late).exists()
+    path = Path(str(copy))
+    reply.on_media(copy)
+    del copy
+    if published:
+        assert not reply.publish("report")
+    assert path.exists()
+    del reply
+    assert not path.exists()
     assert original.read_bytes() == b"original"
 
 
-@pytest.mark.parametrize(
-    "end",
-    [
-        None,
-        [],
-        [{"next": ["model"]}],
-        [{"interrupts": [{"id": "ask", "value": "question"}]}],
-    ],
-)
-async def test_missing_child_history_warns_except_for_pauses(caplog, end):
+def test_a_late_file_does_not_join_a_sent_reply(monkeypatch):
+    sent = []
+    monkeypatch.setattr(
+        channel_cli,
+        "publish_to_channel_origin",
+        lambda *_args, media, **_kwargs: sent.append(media) or True,
+    )
+    channel_cli.remember_channel_origin("pin", _make_msg())
+    reply = channel_cli.NotificationReply("pin")
+    reply.on_media("figure.png")
+    assert reply.publish("report")
+    reply.on_media("late.png")
+    assert sent == [["figure.png"]]
+
+
+@pytest.mark.parametrize("warns", [True, False], ids=["missing", "unfinished"])
+async def test_only_a_missing_child_history_warns(caplog, warns):
     from unittest.mock import AsyncMock
 
     from EvoScientist.gateway.server import async_run_events
 
-    history = AsyncMock(side_effect=[[]] if end is None else [[{"values": {}}], end])
+    draft = {"messages": [{"type": "ai", "content": "draft", "id": "a"}]}
+    history = [[{"values": {"messages": []}}], [{"next": ["model"], "values": draft}]]
     client = MagicMock()
-    client.threads.get_history = history
+    client.threads.get_history = AsyncMock(side_effect=[[]] if warns else history)
     assert await async_run_events(client, "child-thread", "child-run") == []
-    if end and "interrupts" in end[0]:
-        assert "child-run" not in caplog.text
-    else:
-        assert "child-run" in caplog.text
-        assert "child-thread" in caplog.text
+    assert ("child-run on thread child-thread" in caplog.text) is warns
 
 
 @pytest.mark.parametrize("copy_failed", [False, True])
@@ -480,7 +474,8 @@ async def test_rich_notification_sends_child_plot(monkeypatch, workspace, copy_f
         yield {"type": "text", "content": "complete"}
         yield {"type": "done", "response": "complete"}
 
-    gateway = FakeGraphGateway(stream=parent)
+    tasks = {"async_tasks": {"child": {"run_id": "run", "status": "running"}}}
+    gateway = FakeGraphGateway(stream=parent, state_values=tasks)
     (workspace.root / "retained.svg").write_bytes(b"retained")
     (workspace.root / "figure.png").write_bytes(b"original")
 
@@ -509,19 +504,20 @@ async def test_rich_notification_sends_child_plot(monkeypatch, workspace, copy_f
 
     async def consume(*, run_message, current_thread_id, **_kwargs):
         tid = current_thread_id or "rich-case"
+        announced = {"notified_async_runs": {"run": "child"}}
         channel_cli.remember_channel_origin(tid, _make_msg(chat_id="recipient"))
         notice = async_notifier.AsyncTaskNotification(
             "child", "worker", "success", "", origin_cli_thread_id=tid, run_id="run"
         )
         try:
             if current_thread_id is None:
-                await run_message("report", [notice], _tid=tid)
+                await run_message("report", [notice], _tid=tid, **announced)
             else:
-                await run_message("report", [notice])
+                await run_message("report", [notice], **announced)
         finally:
             done.set()
 
-    monkeypatch.setattr(gateway, "get_run_events", history, raising=False)
+    monkeypatch.setattr(gateway, "get_run_events", history)
     monkeypatch.setattr(
         async_notifier, "has_pending_notifications", lambda *_: not done.is_set()
     )

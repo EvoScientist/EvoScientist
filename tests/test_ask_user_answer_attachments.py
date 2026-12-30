@@ -406,7 +406,7 @@ async def test_channel_question_answer_attachments(
             # A later async notification must still recognise the user's answer.
             from EvoScientist.stream.display import received_media_state
 
-            followup = channel_mod.NotificationReply(gateway.requests[0].thread_id, [])
+            followup = channel_mod.NotificationReply(gateway.requests[0].thread_id)
             assert followup.received_files == received_media_state(
                 [str(workspace.root / "media" / "paper.pdf")]
             )

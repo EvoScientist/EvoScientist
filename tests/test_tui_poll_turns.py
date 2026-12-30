@@ -1344,6 +1344,8 @@ async def test_queued_channel_during_notification_keeps_original_recipient(
 ):
     from pathlib import Path
 
+    from EvoScientist.stream.display import received_media_state
+
     monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
     runs = _Runs()
     app = await _app(monkeypatch, workspace)
@@ -1356,42 +1358,36 @@ async def test_queued_channel_during_notification_keeps_original_recipient(
             p.delete()
         return True
 
+    def reads(*paths):
+        return [
+            {**event, "name": "read_file", "id": path}
+            for path in paths
+            for event in (
+                {"type": "tool_call", "args": {"file_path": path}},
+                {"type": "tool_result", "success": True},
+            )
+        ]
+
     async def read_child(*args):
         entered.set()
         await release.wait()
-        return [
-            {
-                "type": "tool_call",
-                "name": "read_file",
-                "args": {"file_path": "/chart.png"},
-                "id": "p",
-            },
-            {"type": "tool_result", "name": "read_file", "success": True, "id": "p"},
-        ]
+        return reads("/chart.png", "/upload.png")
 
     stream = runs.gateway.stream_events
 
     async def parent(request):
         async for event in stream(request):
             if event["type"] == "done" and _label(request.message) == NOTICE:
-                yield {
-                    "type": "tool_call",
-                    "name": "read_file",
-                    "args": {"file_path": "/retained.svg"},
-                    "id": "r",
-                }
-                yield {
-                    "type": "tool_result",
-                    "name": "read_file",
-                    "success": True,
-                    "id": "r",
-                }
+                for read in reads("/retained.svg", "/upload.png"):
+                    yield read
             yield event
 
     (workspace.root / "retained.svg").write_bytes(b"retained")
     (workspace.root / "chart.png").write_bytes(b"chart")
+    upload = workspace.root / "upload.png"
+    upload.write_bytes(b"from the user")
     monkeypatch.setattr(runs.gateway, "stream_events", parent)
-    monkeypatch.setattr(runs.gateway, "get_run_events", read_child, raising=False)
+    monkeypatch.setattr(runs.gateway, "get_run_events", read_child)
     monkeypatch.setattr(channel_mod, "publish_to_channel_origin", publish)
     async with app.run_test(size=(100, 40)) as pilot:
         await pilot.pause()
@@ -1403,6 +1399,7 @@ async def test_queued_channel_during_notification_keeps_original_recipient(
             chat_id="original",
             sender="alice",
             metadata={"id": "1"},
+            received_files=received_media_state([str(upload)]),
         )
         expected = channel_mod.get_channel_origin(tid)
         try:

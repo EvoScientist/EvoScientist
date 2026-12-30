@@ -1333,7 +1333,7 @@ def cmd_interactive(
                 meta = build_metadata(state["dirs"], model)
                 await _refresh_status_snapshot(text, reset_streaming_text=True)
                 ready_agent = await _await_agent_ready()
-                reply = _ch_mod.NotificationReply(_notif_tid, notifs)
+                reply = _ch_mod.NotificationReply(_notif_tid)
                 try:
                     with _ch_mod.origin_prompt_options(
                         _notif_tid, received_files=reply.received_files
@@ -1344,7 +1344,6 @@ def cmd_interactive(
                             message=text,
                             bg_processes=bg_processes,
                             notified_async_runs=notified_async_runs,
-                            async_media_runs=reply.runs,
                             # Falls back to live state["thread_id"] if no override is
                             # passed (legacy / direct-call paths). Dedup reader has no
                             # fallback and returns {} for a falsey id; the asymmetry
@@ -1366,14 +1365,11 @@ def cmd_interactive(
                             gateway=runtime_gateways.graph_gateway,
                             runtime=async_runtime,
                         )
-                    published = reply.publish(response or "")
                 except ThreadBusyError:
                     # The thread turned busy after the check.
                     _requeue()
                     return
-                finally:
-                    reply.close()
-                if published:
+                if reply.publish(response or ""):
                     # Forwarded to a channel — print the same closing
                     # "Replied to" line a normal channel turn shows, so the
                     # forwarded block reads as terminated on screen.

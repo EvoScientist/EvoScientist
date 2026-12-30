@@ -2167,7 +2167,7 @@ def _serve_drain_notifications(
         for line_text, line_style in format_notification_lines(notifs):
             console.print(line_text, style=line_style, markup=False)
         meta = _serve_turn_metadata(runtime_state.dirs, model, tid, channel_runtime)
-        reply = NotificationReply(tid, notifs)
+        reply = NotificationReply(tid)
         try:
             # Nobody may be at serve's terminal to answer.
             with origin_prompt_options(
@@ -2179,7 +2179,6 @@ def _serve_drain_notifications(
                     message=text,
                     bg_processes=bg_processes,
                     notified_async_runs=notified_async_runs,
-                    async_media_runs=reply.runs,
                     thread_id=tid,
                     show_thinking=show_thinking,
                     interactive=True,
@@ -2194,14 +2193,11 @@ def _serve_drain_notifications(
                     # No chat is served meanwhile.
                     queue_close_only=True,
                 )
-            published = reply.publish(response or "")
         except ThreadBusyError:
             # The thread turned busy after the check.
             requeue()
             return
-        finally:
-            reply.close()
-        if published:
+        if reply.publish(response or ""):
             # Mirror a normal channel turn's closing "Replied to" line so the
             # forwarded notification reads as terminated in the serve log.
             origin = reply.origin

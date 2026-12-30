@@ -20,6 +20,7 @@ import weakref
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar
 
@@ -283,17 +284,29 @@ def forward_media_result(
 
 async def forward_async_writes(
     gateway: GraphGateway,
-    runs: dict[str, str],
+    target: GraphTarget,
+    thread_id: str,
     media_sent: set[str],
     send_fn: Callable[[str], Any],
     work_dir: str | Path | None,
     *,
+    since: str,
+    announced: dict[str, str] | None,
     media_dir: str | Path | None,
     routes: dict[str, Any] | None,
-    received_files: ReceivedFiles | None = None,
-    failed_media_copies: set[str] | None = None,
+    received_files: ReceivedFiles | None,
+    failed_media_copies: set[str],
 ) -> None:
-    """Forward media opened or written by completed children in the server sandbox."""
+    """Forward media opened or written by the sub-agent runs this turn reports.
+
+    See :func:`~EvoScientist.cli.async_notifier.runs_reported_by_turn` for
+    *since* and *announced*. The runs used the server's sandbox.
+    """
+    from ..cli.async_notifier import runs_reported_by_turn
+
+    runs = await runs_reported_by_turn(
+        gateway, target, thread_id, since=since, announced=announced
+    )
     for task_id, run_id in runs.items():
         try:
             events = await gateway.get_run_events(task_id, run_id)
@@ -303,8 +316,7 @@ async def forward_async_writes(
             )
             continue
         child = StreamState()
-        if failed_media_copies is not None:
-            child.failed_media_copies = failed_media_copies
+        child.failed_media_copies = failed_media_copies
         for event in events:
             if event.get("name") not in _MEDIA_TOOLS:
                 continue
@@ -2246,7 +2258,6 @@ def _run_streaming(
     approve_all_at_start: bool = False,
     bg_processes: dict[str, dict] | None = None,
     notified_async_runs: dict[str, str] | None = None,
-    async_media_runs: dict[str, str] | None = None,
     goal_request: dict[str, Any] | None = None,
     _state: StreamState | None = None,
     _media_sent: set[str] | None = None,
@@ -2326,7 +2337,6 @@ def _run_streaming(
                 goal_request=goal_request,
                 bg_processes=bg_processes,
                 notified_async_runs=notified_async_runs,
-                async_media_runs=async_media_runs,
                 _state=_state,
                 _media_sent=_media_sent,
                 _sent_thinking_text=_sent_thinking_text,
@@ -2341,8 +2351,7 @@ def _run_streaming(
     state = _state if _state is not None else StreamState()
     if _media_sent is None:
         _media_sent = set()
-    if on_file_write and async_media_runs is None:
-        async_media_runs = {}
+    turn_started = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     _MIN_THINKING_LEN = 200
     typed: list[Any] = []  # Keys for the next input prompt, unless the turn is stopped.
 
@@ -2359,16 +2368,17 @@ def _run_streaming(
     turn_granted = approve_all_at_start
     approve_all_carry = turn_granted or _session_auto_approve
 
-    media_deferred = False
-
     async def _send_child_media() -> None:
-        if on_file_write and async_media_runs:
+        if on_file_write:
             await forward_async_writes(
                 gateway,
-                async_media_runs,
+                _graph_target_for_local_agent(agent, metadata),
+                thread_id,
                 _media_sent,
                 on_file_write,
                 work_dir,
+                since=turn_started,
+                announced=notified_async_runs,
                 media_dir=media_dir,
                 routes=routes,
                 received_files=received_files,
@@ -2376,8 +2386,7 @@ def _run_streaming(
             )
 
     async def _consume() -> None:
-        nonlocal _sent_thinking_text, _todo_sent, media_deferred
-        media_deferred = False
+        nonlocal _sent_thinking_text, _todo_sent
         event_stream = gateway.stream_events(
             RunRequest(
                 message=message,
@@ -2393,7 +2402,6 @@ def _run_streaming(
                 goal_request=goal_request,
                 bg_processes=bg_processes,
                 notified_async_runs=notified_async_runs,
-                async_media_runs=async_media_runs,
             )
         )
         try:
@@ -2450,14 +2458,13 @@ def _run_streaming(
                         received_files=received_files,
                     )
 
-                    if event_type == "done" and async_media_runs:
-                        # A resume may replace a child's file at the same path.
-                        media_deferred = (
-                            state.pending_ask_user is not None
-                            or state.pending_interrupt is not None
-                        )
-                        if not media_deferred:
-                            await _send_child_media()
+                # A resumed run may still revise a child's file.
+                if (
+                    event_type == "done"
+                    and state.pending_ask_user is None
+                    and state.pending_interrupt is None
+                ):
+                    await _send_child_media()
 
                 if on_stream_event is not None:
                     callback_result = on_stream_event(event_type, state)
@@ -2631,11 +2638,7 @@ def _run_streaming(
 
         try:
             runtime.run_sync(_run_close, on_submitted=_register_close)
-            if (
-                media_deferred
-                and not stopped
-                and not is_stream_cancel_requested(cancel_scope)
-            ):
+            if not stopped and not is_stream_cancel_requested(cancel_scope):
                 runtime.run_sync(_send_child_media)
             if joined:
                 _show_detached_ends(cut=False)
