@@ -281,8 +281,8 @@ def check_writable_paths(value: str) -> tuple[str, str | None]:
 
     Raises ``ValueError`` for a path that is not absolute once ``~`` is
     expanded: it would move with the folder a process runs in. Warns, and
-    still stores, for an added path that does not exist yet and for a drop
-    that is not a built-in folder.
+    still stores, for an added path that does not exist yet or goes through
+    a link, and for a drop that is not a built-in folder.
     """
     adds, drops = parse_writable_paths(value)
     for path in adds + drops:
@@ -301,6 +301,13 @@ def check_writable_paths(value: str) -> tuple[str, str | None]:
             "command after it is created, or after a restart if it is created "
             "as a link"
         )
+    notes.extend(
+        f"{p} goes through a link, so each start of EvoScientist uses the folder "
+        f"it leads to then ({resolved(p)} now); to keep that folder whatever "
+        "the link becomes, add the folder itself"
+        for p in adds
+        if _through_link(p)
+    )
     builtins = {entry.path for entry in builtin_writable()}
     no_effect = [p for p in drops if resolved(p) not in builtins]
     if no_effect:
@@ -311,6 +318,19 @@ def check_writable_paths(value: str) -> tuple[str, str | None]:
         )
     stored = ", ".join([*adds, *(f"-{p}" for p in drops)])
     return stored, "; ".join(notes) or None
+
+
+def _through_link(path: str) -> bool:
+    """Whether a link lies on ``path``, apart from the home folder and the
+    folders above it, which belong to the account (on some machines the home
+    folder itself is a link)."""
+    named = Path(os.path.abspath(os.path.expanduser(path)))
+    home = Path(os.path.abspath(os.path.expanduser("~")))
+    for i in range(2, len(named.parts) + 1):
+        part = Path(*named.parts[:i])
+        if part != home and part not in home.parents and os.path.islink(part):
+            return True
+    return False
 
 
 def effective_writable(

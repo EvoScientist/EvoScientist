@@ -925,6 +925,46 @@ def test_the_setting_is_validated(monkeypatch, value, error, warning):
     assert (got is None) if warning is None else (warning in got)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="links need privileges there")
+@pytest.mark.parametrize(
+    ("value", "linked", "warns"),
+    [
+        ("~/data", "data", True),
+        ("~/proj/data", "proj", True),
+        ("~/data", None, False),
+        # The account's own: the home folder reached through a link.
+        ("~/data", "home", False),
+    ],
+)
+def test_an_added_path_through_a_link_is_named(
+    monkeypatch, tmp_path, value, linked, warns
+):
+    from EvoScientist.config.settings import validate_setting
+
+    real = tmp_path / "real-home"
+    real.mkdir()
+    home = tmp_path / "home"
+    if linked == "home":
+        home.symlink_to(real)
+    else:
+        home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    target = tmp_path / "elsewhere"
+    (target / "data").mkdir(parents=True)
+    if linked == "data":
+        (home / "data").symlink_to(target / "data")
+    elif linked == "proj":
+        (home / "proj").symlink_to(target)
+    else:
+        (home / "data").mkdir()
+
+    _, got = validate_setting("sandbox_writable_paths", value)
+
+    assert ("goes through a link" in (got or "")) is warns, got
+    if warns:
+        assert str(target / "data") in got
+
+
 @pytest.fixture
 def config_file():
     from EvoScientist.config.settings import get_config_path
