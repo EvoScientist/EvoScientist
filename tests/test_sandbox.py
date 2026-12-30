@@ -1327,19 +1327,37 @@ def test_a_writable_folder_that_leads_elsewhere_is_named_once(
 
 
 @POSIX
+@pytest.mark.parametrize("replaced", ["the link", "a folder a link leads to"])
 def test_a_link_re_pointed_in_one_session_is_left_out_of_a_later_one(
-    monkeypatch, tmp_path, caplog
+    monkeypatch, tmp_path, caplog, replaced
 ):
+    from EvoScientist import paths
+
     stand_in = use_launcher(monkeypatch, InPlace())
     first, later = tmp_path / "ws", tmp_path / "other-ws"
     first.mkdir()
     later.mkdir()
-    named = linked_entry(monkeypatch, tmp_path, first, "added link")
+    if replaced == "the link":
+        named = linked_entry(monkeypatch, tmp_path, first, "added link")
+    else:
+        # Both names configured, the link first: only the link's entry is
+        # kept, and the folder itself is what a command then replaces.
+        named = tmp_path / "target"
+        named.mkdir()
+        (first / "alias").symlink_to(named)
+        monkeypatch.setattr(paths, "CONFIG_DIR", tmp_path / "config")
+        paths.CONFIG_DIR.mkdir()
+        (paths.CONFIG_DIR / "config.yaml").write_text(
+            f'sandbox_writable_paths: "{first / "alias"}, {named}"\n', encoding="utf-8"
+        )
     make_backend(first).execute("true")
 
     outside = tmp_path / "outside"
     outside.mkdir()
-    named.unlink()
+    if named.is_symlink():
+        named.unlink()
+    else:
+        named.rename(tmp_path / "moved")
     named.symlink_to(outside)
     # Another folder set in the same process, as a --mode=run folder is.
     backend = make_backend(later)
@@ -1347,8 +1365,27 @@ def test_a_link_re_pointed_in_one_session_is_left_out_of_a_later_one(
         backend.execute("true")
 
     assert _paths(stand_in.calls[-1][1].writable, Role.USER_ADDED) == set()
-    said = [r.getMessage() for r in caplog.records if str(named) in r.getMessage()]
-    assert len(said) == 1, said
+    if replaced == "the link":
+        said = [r.getMessage() for r in caplog.records if str(named) in r.getMessage()]
+        assert len(said) == 1, said
+
+
+@POSIX
+def test_a_session_keeps_its_own_folder_named_like_an_earlier_link(
+    monkeypatch, tmp_path
+):
+    stand_in = use_launcher(monkeypatch, InPlace())
+    first = tmp_path / "ws"
+    first.mkdir()
+    named = linked_entry(monkeypatch, tmp_path, first, "added link")
+    make_backend(first).execute("true")
+
+    # The configured link becomes a real folder, and a session works in it.
+    named.unlink()
+    named.mkdir()
+    make_backend(named).execute("true")
+
+    assert _paths(stand_in.calls[-1][1].writable, Role.WORKSPACE) == {resolved(named)}
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")

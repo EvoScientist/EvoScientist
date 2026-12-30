@@ -510,10 +510,12 @@ class Sandbox:
 # Where each writable entry led when a session of this process first
 # resolved it, by the path as named: a link that a command re-pointed in one
 # session must not widen a session opened later (another workspace, a
-# --mode=run folder). The workspace, TMPDIR, git folder and agent env carry no
-# link, so each is keyed by itself and kept.
+# --mode=run folder).
 _first_place: dict[Path, Path] = {}
 _first_place_lock = threading.Lock()
+# A session's own folders: recorded, but never left out over an earlier
+# configured link whose name a later session's folder now has.
+_SESSION_OWNED = (Role.WORKSPACE, Role.TMPDIR, Role.GIT, Role.AGENT_ENV)
 
 
 def _pinned(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:
@@ -524,7 +526,10 @@ def _pinned(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:
         named = entry.link or entry.path
         with _first_place_lock:
             first = _first_place.setdefault(named, entry.path)
-        if first == entry.path:
+            # The destination leads to itself: replaced by a link later, it is
+            # no first sighting (a second name for it may have hidden it).
+            _first_place.setdefault(entry.path, entry.path)
+        if first == entry.path or entry.role in _SESSION_OWNED:
             kept.append(entry)
         else:
             _warn_repointed(named, first)
