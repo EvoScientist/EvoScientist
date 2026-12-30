@@ -702,7 +702,8 @@ def test_evoscientists_python_in_a_fixed_folder_stays_read_only(
     big = resolved(target)
     evo = big / "miniconda3"
     evo.mkdir()
-    monkeypatch.setattr(sys, "base_prefix", str(evo))
+    # Named through the link, as some Pythons keep it.
+    monkeypatch.setattr(sys, "base_prefix", str(target / "miniconda3"))
     outside = tmp_path / "outside"
     outside.mkdir()
     backend = make_backend(work)

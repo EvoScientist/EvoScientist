@@ -395,6 +395,14 @@ def _entry(path: str | Path, kind: Kind, role: Role) -> Entry:
     return Entry(target, kind, role, link=named if named != target else None)
 
 
+@functools.cache
+def _own_python(prefix: str) -> Entry:
+    """The Python EvoScientist runs on, resolved once: ``sys.base_prefix``
+    does not change, and resolved per command it would follow a link that a
+    command replaced. As named too: uv's link to it (cpython-3.13-...)."""
+    return _entry(prefix, Kind.DIR, Role.EVO_PYTHON)
+
+
 def _kind(path: Path) -> Kind:
     # os.path.isfile, not Path.is_file: under a folder the user cannot enter
     # the latter raises PermissionError (Python 3.11 to 3.13); such a path is
@@ -469,10 +477,11 @@ def build_scope(
     # runs on: removing or reinstalling it breaks EvoScientist. A writable
     # folder inside it (conda's pkgs/ and envs/ when EvoScientist runs on
     # conda's base) leaves it writable: protecting it would refuse those.
-    evo_python = resolved(sys.base_prefix)
-    if any(e.path == evo_python or e.path in evo_python.parents for e in writable):
-        # As named: uv's link to it (cpython-3.13-...) leads there too.
-        protected.append(_entry(sys.base_prefix, Kind.DIR, Role.EVO_PYTHON))
+    evo_python = _own_python(sys.base_prefix)
+    if any(
+        e.path == evo_python.path or e.path in evo_python.path.parents for e in writable
+    ):
+        protected.append(evo_python)
 
     reopened = [_entry(research_env, Kind.DIR, Role.RESEARCH_ENV)]
     # Not when it is a link: this layer wins over the not-writable paths, so a
