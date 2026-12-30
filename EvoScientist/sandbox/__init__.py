@@ -421,18 +421,22 @@ class Sandbox:
         )
 
     def _scope(self, extra: Sequence[str] = ()) -> WriteScope:
-        """One command's scope: the not-writable entries and ``extra`` as
-        the filesystem is now, the writable and reopened ones as when the
-        state was decided, less those whose path now leads elsewhere."""
+        """One command's scope: the writable and reopened entries as when the
+        state was decided, less those whose path now leads elsewhere; the
+        not-writable entries, decided from those, and ``extra`` as the
+        filesystem is now."""
         session = self._session
         assert session is not None
         return dataclasses.replace(
-            self._build(extra),
-            writable=_unmoved(session.writable),
+            self._build(extra, fixed_writable=_unmoved(session.writable)),
             reopened=_unmoved(session.reopened),
         )
 
-    def _build(self, extra: Sequence[str] = ()) -> WriteScope:
+    def _build(
+        self,
+        extra: Sequence[str] = (),
+        fixed_writable: Sequence[Entry] | None = None,
+    ) -> WriteScope:
         from .. import paths
         from ..setup.research_env import env_dir
 
@@ -449,6 +453,7 @@ class Sandbox:
             memories_dir=paths.MEMORIES_DIR,
             research_env=env_dir(),
             extra=extra,
+            fixed_writable=fixed_writable,
         )
 
     def refusal(self, extra_write_paths: Sequence[str]) -> str | None:

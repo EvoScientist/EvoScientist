@@ -379,29 +379,35 @@ def build_scope(
     memories_dir: Path,
     research_env: Path,
     extra: Sequence[str] = (),
+    fixed_writable: Sequence[Entry] | None = None,
 ) -> WriteScope:
     """The write scope of one command. Reads nothing but the filesystem's
     symlinks and which paths are files.
 
     An AutoSkills session works in its proposal folder, inside memories, so
     that folder is reopened in layer 3 instead of being the workspace.
+    ``fixed_writable`` are the writable entries to use instead of resolving
+    them now: the session's, as when its state was decided.
     """
     home = Path(os.path.expanduser("~"))
     work = resolved(folders.work_dir)
 
-    writable = []
-    if not folders.autoskill:
-        writable.append(Entry(work, Kind.DIR, Role.WORKSPACE))
-    writable.append(Entry(resolved(tmpdir), Kind.DIR, Role.TMPDIR))
-    # Before the next two, for a folder that is one of them too: _unique keeps
-    # the first.
-    writable.extend(effective_writable(writable_paths))
-    # The session resolved these. A link that a command left in their place since
-    # would open the folder it leads to.
-    if agent_env is not None and resolved(agent_env) == agent_env:
-        writable.append(Entry(agent_env, Kind.DIR, Role.AGENT_ENV))
-    if git_dir is not None and resolved(git_dir) == git_dir:
-        writable.append(Entry(git_dir, Kind.DIR, Role.GIT))
+    if fixed_writable is not None:
+        writable = list(fixed_writable)
+    else:
+        writable = []
+        if not folders.autoskill:
+            writable.append(Entry(work, Kind.DIR, Role.WORKSPACE))
+        writable.append(Entry(resolved(tmpdir), Kind.DIR, Role.TMPDIR))
+        # Before the next two, for a folder that is one of them too: _unique
+        # keeps the first.
+        writable.extend(effective_writable(writable_paths))
+        # The session resolved these. A link that a command left in their place
+        # since would open the folder it leads to.
+        if agent_env is not None and resolved(agent_env) == agent_env:
+            writable.append(Entry(agent_env, Kind.DIR, Role.AGENT_ENV))
+        if git_dir is not None and resolved(git_dir) == git_dir:
+            writable.append(Entry(git_dir, Kind.DIR, Role.GIT))
 
     xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip() or home / ".config"
     protected = [

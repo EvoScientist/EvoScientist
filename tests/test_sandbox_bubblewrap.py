@@ -698,6 +698,32 @@ def test_a_writable_folder_replaced_by_a_link_does_not_move_the_scope(
     assert len(moved) == (entry != "added link")
 
 
+def test_evoscientists_python_in_a_fixed_folder_stays_read_only(
+    monkeypatch, tmp_path, work
+):
+    target = linked_entry(monkeypatch, tmp_path, work, "added link")
+    big = resolved(target)
+    evo = big / "miniconda3"
+    evo.mkdir()
+    monkeypatch.setattr(sys, "base_prefix", str(evo))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    backend = make_backend(work)
+    assert backend._sandbox.state.on, backend._sandbox.state.reason
+    t, o = shlex.quote(str(target)), shlex.quote(str(outside))
+
+    # The link no longer leads to the folder that holds EvoScientist's Python,
+    # which stays writable for commands.
+    swapped = backend.execute(f"rm {t} && ln -s {o} {t}")
+    result = backend.execute(f"touch {big}/kept; touch {evo}/changed; echo RAN")
+
+    assert swapped.exit_code == 0, swapped.output
+    assert "RAN" in result.output, result.output
+    assert (big / "kept").exists()
+    assert not (evo / "changed").exists()
+    assert "Read-only file system" in result.output
+
+
 @pytest.mark.skipif(
     shutil.which("git") is None or shutil.which("ssh-keygen") is None,
     reason="needs git and ssh-keygen",
