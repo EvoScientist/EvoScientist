@@ -14,7 +14,6 @@ class Code(StrEnum):
     here, so a reader (start-up message, server record, consent check) can
     tell them apart without parsing text."""
 
-    NOT_ENABLED = "not_enabled"
     DANGEROUS_MODE = "dangerous_mode"
     NO_LAUNCHER = "no_launcher"
     TMPDIR_UNAVAILABLE = "tmpdir_unavailable"

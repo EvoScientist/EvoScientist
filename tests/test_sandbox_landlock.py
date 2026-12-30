@@ -479,7 +479,6 @@ def test_where_bubblewrap_cannot_start_landlock_runs(monkeypatch, tmp_path, stan
     from EvoScientist.sandbox import bubblewrap as bw
 
     monkeypatch.setattr(bw, "BWRAP_PATHS", (str(tmp_path / "missing"),))
-    monkeypatch.setenv(sandbox.OPT_IN, "1")
     monkeypatch.setattr(launcher_mod, "LAUNCHERS", REAL_LAUNCHERS)
     work = tmp_path / "ws"
     work.mkdir()
@@ -512,7 +511,6 @@ def test_after_bubblewrap_the_state_names_both_launchers(
         (prefix / uv_tool.DOCKER_MARKER).write_text("")
     monkeypatch.setattr(sys, "prefix", str(prefix))
     first = Reason(Code.BWRAP_MISSING, "bubblewrap is not installed.")
-    monkeypatch.setenv(sandbox.OPT_IN, "1")
     monkeypatch.setattr(
         launcher_mod,
         "LAUNCHERS",

@@ -18,8 +18,6 @@ from EvoScientist.sandbox.state import Code, Note, NoteKind, Reason, SandboxStat
 from tests.fakes.sandbox import POSIX, evo_folders, fresh_sandbox, scope_of
 
 GUIDE = Path(__file__).resolve().parents[1] / "docs" / "guides" / "sandbox.md"
-# Goes with the opt-in.
-_UNMAPPED = {Code.NOT_ENABLED}
 
 
 @pytest.fixture(autouse=True)
@@ -44,7 +42,6 @@ def test_every_link_opens_a_section_of_the_guide():
     anchors = [
         message.reason_anchor(code, platform)
         for code in Code
-        if code not in _UNMAPPED
         for platform in ("linux", "darwin", "win32", "freebsd14")
     ]
     anchors += [message.note_anchor(kind) for kind in NoteKind]
@@ -205,7 +202,6 @@ def test_a_landlock_run_after_apparmor_fits_one_line(monkeypatch, tmp_path, work
         def probe(self):
             return blocked
 
-    monkeypatch.setenv(sandbox.OPT_IN, "1")
     monkeypatch.setattr(
         launcher_mod, "LAUNCHERS", {sys.platform: [Blocked, ll.Landlock]}
     )

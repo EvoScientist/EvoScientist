@@ -5,10 +5,7 @@ through :meth:`Sandbox.wrap` between ``agent_shell.prepare`` and ``Popen``.
 Reads and the network stay open; writes are limited to the session's
 :class:`~.scope.WriteScope`. A platform launcher (:mod:`.launcher`) enforces
 the scope; where none can run, the state is off with the reason and commands
-run as before.
-
-Until the sandbox is on by default, it runs only with ``EVOSCIENTIST_SANDBOX=1``
-in the environment EvoScientist (and its background server) started with.
+run as before. ``dangerous_mode`` is the only way to turn it off.
 """
 
 from __future__ import annotations
@@ -76,7 +73,6 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-OPT_IN = "EVOSCIENTIST_SANDBOX"
 # A short folder: a Unix socket path is limited to about 100 bytes, and a
 # TMPDIR inside a deep workspace breaks multiprocessing managers on Python 3.12.
 TMP_ROOT = "/tmp"
@@ -87,16 +83,6 @@ TMP_ROOT = "/tmp"
 _MAX_SITE_ROOT = 46
 _GIT_TIMEOUT = 10
 _PYTHON_TIMEOUT = 10
-
-
-@functools.cache
-def _opted_in() -> bool:
-    value = os.environ.get(OPT_IN, "").strip()
-    if value and value != "1":
-        logger.warning(
-            f"{OPT_IN}={value!r} is ignored; set it to 1 to try the sandbox."
-        )
-    return value == "1"
 
 
 # --------------------------------------------------------------------------- #
@@ -409,13 +395,6 @@ class Sandbox:
         return self._state
 
     def _decide(self) -> SandboxState:
-        if not _opted_in():
-            return self._off(
-                Code.NOT_ENABLED,
-                f"The sandbox is not enabled yet. To try it, start EvoScientist with "
-                f"{OPT_IN}=1 (run `EvoSci server stop` first, so the background "
-                "server starts with it too).",
-            )
         if self._dangerous:
             return self._off(Code.DANGEROUS_MODE, DANGEROUS_TEXT)
         picked = pick()

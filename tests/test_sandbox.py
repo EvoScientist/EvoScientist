@@ -182,23 +182,36 @@ class Checked(InPlace):
         return self.result
 
 
+def test_the_sandbox_is_on_by_default_where_a_launcher_runs(monkeypatch, tmp_path):
+    # Nothing set in the environment: the variable that turned it on in
+    # earlier releases is not read either way.
+    monkeypatch.delenv("EVOSCIENTIST_SANDBOX", raising=False)
+    use_launcher(monkeypatch, InPlace())
+    work = tmp_path / "ws"
+    work.mkdir()
+
+    state = sandbox.for_session(work, None, None, dangerous=False).state
+
+    assert (state.launcher, state.reason) == ("stand-in", None)
+    monkeypatch.setenv("EVOSCIENTIST_SANDBOX", "0")
+    other = tmp_path / "other"
+    other.mkdir()
+    assert sandbox.for_session(other, None, None, dangerous=False).state.on
+
+
 @pytest.mark.parametrize(
-    ("opt_in", "dangerous", "launchers", "tmp_ok", "code"),
+    ("dangerous", "launchers", "tmp_ok", "code"),
     [
-        (None, False, "in-place", True, Code.NOT_ENABLED),
-        ("true", False, "in-place", True, Code.NOT_ENABLED),
-        ("1", True, "in-place", True, Code.DANGEROUS_MODE),
-        ("1", False, "none", True, Code.NO_LAUNCHER),
-        ("1", False, "unavailable", True, Code.USERNS_BLOCKED),
-        ("1", False, "in-place", False, Code.TMPDIR_UNAVAILABLE),
-        ("1", False, "session refused", True, Code.WORKSPACE_HOLDS_HOME),
+        (True, "in-place", True, Code.DANGEROUS_MODE),
+        (False, "none", True, Code.NO_LAUNCHER),
+        (False, "unavailable", True, Code.USERNS_BLOCKED),
+        (False, "in-place", False, Code.TMPDIR_UNAVAILABLE),
+        (False, "session refused", True, Code.WORKSPACE_HOLDS_HOME),
     ],
 )
 def test_state_is_off_with_its_reason_and_the_launch_is_unchanged(
-    monkeypatch, tmp_path, opt_in, dangerous, launchers, tmp_ok, code
+    monkeypatch, tmp_path, dangerous, launchers, tmp_ok, code
 ):
-    if opt_in is not None:
-        monkeypatch.setenv(sandbox.OPT_IN, opt_in)
     table = {
         "in-place": [InPlace],
         "none": [],
@@ -351,16 +364,18 @@ def test_two_first_reads_decide_the_state_once(monkeypatch, tmp_path):
     assert states[0] is states[1]
 
 
-def test_a_project_env_file_cannot_turn_the_sandbox_on(monkeypatch, tmp_path):
+def test_a_project_env_file_cannot_turn_the_sandbox_off(monkeypatch, tmp_path):
     from EvoScientist.config.settings import get_effective_config
 
     use_launcher(monkeypatch, InPlace())
-    monkeypatch.delenv(sandbox.OPT_IN)
+    monkeypatch.delenv("EVOSCIENTIST_DANGEROUS_MODE", raising=False)
     project = tmp_path / "project"
     project.mkdir()
     dotenv = project / ".env"
     dotenv.write_text(
-        f"{sandbox.OPT_IN}=1\nEVOSCIENTIST_LOG_LEVEL=debug\n", encoding="utf-8"
+        "EVOSCIENTIST_DANGEROUS_MODE=true\nEVOSCIENTIST_SANDBOX=0\n"
+        "EVOSCIENTIST_LOG_LEVEL=debug\n",
+        encoding="utf-8",
     )
     monkeypatch.chdir(project)
     # Undo conftest's stand-in, so the merge really reads this file; a server
@@ -373,11 +388,15 @@ def test_a_project_env_file_cannot_turn_the_sandbox_on(monkeypatch, tmp_path):
 
     merged = get_effective_config()
 
-    # The file was read: a key it may set applies.
+    # The file was read: a key it may set applies; dangerous_mode, the only
+    # way to turn the sandbox off, is not one.
     assert merged.log_level == "debug"
-    assert sandbox.OPT_IN not in os.environ
-    state = sandbox.for_session(project, None, None, dangerous=False).state
-    assert state.reason.code is Code.NOT_ENABLED
+    assert merged.dangerous_mode is False
+    assert "EVOSCIENTIST_DANGEROUS_MODE" not in os.environ
+    state = sandbox.for_session(
+        project, None, None, dangerous=merged.dangerous_mode
+    ).state
+    assert state.on
 
 
 # --------------------------------------------------------------------------- #

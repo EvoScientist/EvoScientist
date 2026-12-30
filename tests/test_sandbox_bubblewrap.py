@@ -82,7 +82,6 @@ def home(monkeypatch, tmp_path):
 def _turn_on(monkeypatch):
     """bubblewrap as the only launcher, so these tests never run under the
     Landlock fallback where bubblewrap cannot start."""
-    monkeypatch.setenv(sandbox.OPT_IN, "1")
     monkeypatch.setattr(
         launcher_mod, "LAUNCHERS", {"linux": [launcher_mod._bubblewrap]}
     )
@@ -652,7 +651,6 @@ def test_the_state_says_why_bubblewrap_cannot_run(
     reason="the CI step that runs before bubblewrap's AppArmor profile is loaded",
 )
 def test_ubuntus_apparmor_restriction_hands_over_to_landlock(monkeypatch, tmp_path):
-    monkeypatch.setenv(sandbox.OPT_IN, "1")
     monkeypatch.setattr(launcher_mod, "LAUNCHERS", REAL_LAUNCHERS)
     work = tmp_path / "ws"
     work.mkdir()
