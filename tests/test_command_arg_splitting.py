@@ -101,6 +101,24 @@ class TestMCPAddKeepsBackslashes:
             await manager.execute(r'/mcp add demo "C:\My Skills\demo\"', ctx)
         assert add.call_args.kwargs["command"] == "C:\\My Skills\\demo\\"
 
+    @pytest.mark.parametrize("quote", ['"', "'"])
+    async def test_a_later_option_does_not_change_how_a_path_closes(
+        self, tmp_path, windows, quote
+    ):
+        """Only the character right after the pair decides, not a later quote."""
+        ctx = _ctx(tmp_path)
+        with patch(
+            "EvoScientist.mcp.add_mcp_server",
+            return_value={"transport": "stdio"},
+        ) as add:
+            await manager.execute(
+                f"/mcp add demo server {quote}C:\\My Data\\{quote}"
+                f" --env {quote}MODE=test{quote}",
+                ctx,
+            )
+        assert add.call_args.kwargs["args"] == ["C:\\My Data\\"]
+        assert add.call_args.kwargs["env"] == {"MODE": "test"}
+
 
 class TestScheduleKeepsBackslashes:
     async def test_prompt_and_rubric_reach_the_scheduler_as_typed(

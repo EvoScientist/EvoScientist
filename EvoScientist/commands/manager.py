@@ -62,17 +62,20 @@ def _split_windows(command_str: str) -> list[str]:
         char = command_str[i]
         if quote is not None:
             # A backslash before the region's own quote keeps that quote
-            # inside the token, but only when a later quote can still close
-            # the region. When none is left, the pair is a Windows path's
-            # last separator plus the closing quote: the region ends and the
+            # inside the token, but only when the token continues right
+            # after it (a JSON value's ``\"key\"``). If whitespace or the
+            # end of the line follows, the pair is a Windows path's last
+            # separator plus the closing quote, so the region ends and the
             # backslash stays in the token.
             if char == "\\" and i + 1 < length and command_str[i + 1] == quote:
-                if quote in command_str[i + 2 :]:
+                after = command_str[i + 2 : i + 3]
+                if after and not after.isspace():
                     buf.append(quote)
+                    i += 2
                 else:
                     buf.append(char)
                     quote = None
-                i += 2
+                    i += 2
                 continue
             if char == quote:
                 quote = None
