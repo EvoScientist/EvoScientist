@@ -91,9 +91,8 @@ class InstallSkill(Command):
         from ...cli.agent import _shorten_path
         from ...tools.skills_manager import install_skill
 
-        raw = " ".join(args)
         local = "--local" in args
-        source = raw.replace("--local", "").strip()
+        source = " ".join(arg for arg in args if arg != "--local").strip()
 
         if not source:
             ctx.ui.append_system(
