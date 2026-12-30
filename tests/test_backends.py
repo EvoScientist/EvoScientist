@@ -3388,6 +3388,110 @@ class TestOwnFoldersInWorkspace:
         assert backend.write(paths.file_tool_path(target), "new").error is None
 
 
+class TestListedFilesInWorkspace:
+    """A workspace at the home folder holds the files a later shell, login or
+    git run reads; file tools refuse them on every run but a dangerous one."""
+
+    @pytest.fixture
+    def home(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        # Windows' Documents and Startup inside it too.
+        monkeypatch.setattr(
+            "EvoScientist.sandbox.scope._shell_folder", lambda guid: str(home / guid)
+        )
+        return home
+
+    @staticmethod
+    def _picked(home):
+        """A file of each group, or a folder where it lists none."""
+        from EvoScientist.sandbox.scope import Kind, listed_files
+
+        picked = {}
+        for listed in reversed(listed_files()):
+            entry = listed.entry
+            if picked.get(listed.group, entry).kind is Kind.DIR:
+                picked[listed.group] = entry
+        return [
+            entry.path / "x" if entry.kind is Kind.DIR else entry.path
+            for entry in picked.values()
+        ]
+
+    @pytest.mark.parametrize("exists", [True, False])
+    @pytest.mark.parametrize("spell", [str, str.upper])
+    def test_file_tools_refuse_a_listed_file(self, home, exists, spell):
+        backend = CustomSandboxBackend(root_dir=str(home))
+        picked = self._picked(home)
+        assert len(picked) == 3
+        for target in picked:
+            if exists:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("old")
+            path = spell("/" + target.relative_to(home).as_posix())
+
+            for result in (
+                backend.write(path, "new"),
+                backend.edit(path, "old", "new"),
+            ):
+                assert "is read by a later shell, login or git run" in result.error
+                assert "run a shell command" in result.error
+            assert target.exists() is exists
+            if exists:
+                assert target.read_text() == "old"
+        assert backend.write("/notes.md", "new").error is None
+
+    def test_file_tools_refuse_a_link_to_a_listed_file_and_its_target(self, home):
+        from EvoScientist.sandbox.scope import Kind, listed_files
+
+        rc = next(f.entry.path for f in listed_files() if f.entry.kind is Kind.FILE)
+        dotfile = home / "dotfiles" / "rc"
+        dotfile.parent.mkdir()
+        dotfile.write_text("old")
+        try:
+            rc.symlink_to(dotfile)
+            (home / "rc-link").symlink_to(rc)
+        except OSError:
+            pytest.skip("this system does not allow symlinks")
+        backend = CustomSandboxBackend(root_dir=str(home))
+
+        for path in (f"/{rc.name}", "/dotfiles/rc", "/rc-link"):
+            assert backend.write(path, "new").error
+            assert backend.edit(path, "old", "new").error
+        assert dotfile.read_text() == "old"
+
+    def test_dangerous_mode_changes_a_listed_file(self, home):
+        backend = CustomSandboxBackend(root_dir=str(home), dangerous=True)
+        for target in self._picked(home):
+            assert backend.write(paths.file_tool_path(target), "new").error is None
+
+    @pytest.mark.parametrize(
+        "case", ["exists", "missing", "missing in a listed folder"]
+    )
+    def test_a_sandboxed_run_names_the_command_for_the_case(
+        self, sandboxed, home, case
+    ):
+        from EvoScientist.sandbox.scope import Kind, listed_files
+
+        listed = [f.entry for f in listed_files()]
+        if case == "missing in a listed folder":
+            target = next(e.path for e in listed if e.kind is Kind.DIR) / "x"
+        else:
+            target = next(e.path for e in listed if e.kind is Kind.FILE)
+        if case == "exists":
+            target.write_text("old")
+        backend = CustomSandboxBackend(root_dir=str(home), virtual_mode=True)
+        assert backend.sandboxed
+
+        error = backend.write(target.as_posix(), "new").error
+
+        # A missing file a command may create needs no extra path, which
+        # cannot name a missing file on Linux.
+        assert ("`extra_write_paths` naming it" in error) is (case != "missing")
+        assert ("run a shell command" in error) is (case == "missing")
+
+
 class TestResolvePathDangerous:
     """Dangerous mode passes real absolute paths through unmangled."""
 

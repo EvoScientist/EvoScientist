@@ -41,6 +41,7 @@ from deepagents.backends.protocol import (
 from . import paths, sandbox, shell_syntax
 from .cancellation import bind_cancel_event, current_cancel_event
 from .sandbox import SandboxRefused
+from .sandbox.scope import Kind, listed_files
 
 if TYPE_CHECKING:
     from langgraph.types import Command
@@ -4154,6 +4155,56 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
                 return True
         return False
 
+    def _listed_file_error(self, file_path: str) -> str | None:
+        """The refusal for a path on the list of home folder files a later
+        shell, login or git run reads (``sandbox.scope.listed_files``), also
+        through a link and when it does not exist yet; None for any other."""
+        if self._dangerous:
+            return None
+        try:
+            target = self._resolve_path(file_path)
+        except (OSError, RuntimeError, ValueError):
+            # The write or edit reports the path itself.
+            return None
+        for listed in listed_files():
+            entry = listed.entry
+            inside = (target,) if entry.kind is Kind.FILE else (target, *target.parents)
+            if any(_same_path(p, entry.path) for p in inside):
+                break
+        else:
+            return None
+        blocked = (
+            f"Blocked: {file_path} is read by a later shell, login or git run, "
+            "so file tools do not change it."
+        )
+        if self.sandboxed and not (
+            not os.path.lexists(target) and self._commands_may_write(target.parent)
+        ):
+            return (
+                f"{blocked} To change it, run a command with `extra_write_paths` "
+                "naming it; the user approves it."
+            )
+        return f"{blocked} To change it, run a shell command."
+
+    def _commands_may_write(self, folder: Path) -> bool:
+        """Whether the session's commands may create a file in ``folder``:
+        the last of the scope's layers that holds it decides (a launcher can
+        be stricter: `extra_write_paths` cannot name a missing file on Linux,
+        so a command that creates one is the way there)."""
+        scope = self._sandbox.state.scope
+        assert scope is not None
+        writable = False
+        for layer, grants in (
+            (scope.writable, True),
+            (scope.protected, False),
+            (scope.reopened, True),
+        ):
+            if any(
+                _same_path(p, e.path) for e in layer for p in (folder, *folder.parents)
+            ):
+                writable = grants
+        return writable
+
     def _tool_paths(self, items: list | None) -> list | None:
         """Spell result paths the way the file tools accept them: on a
         sandboxed run by the real path, or by the route of their folder.
@@ -4256,6 +4307,8 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
             return WriteResult(error=self._MEDIA_READ_ONLY_ERROR)
         if self._is_own_file(file_path):
             return WriteResult(error=self._OWN_FILES_ERROR)
+        if listed := self._listed_file_error(file_path):
+            return WriteResult(error=listed)
         return super().write(file_path, content)
 
     def edit(
@@ -4269,6 +4322,8 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
             return EditResult(error=self._MEDIA_READ_ONLY_ERROR)
         if self._is_own_file(file_path):
             return EditResult(error=self._OWN_FILES_ERROR)
+        if listed := self._listed_file_error(file_path):
+            return EditResult(error=listed)
         return super().edit(file_path, old_string, new_string, replace_all)
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
