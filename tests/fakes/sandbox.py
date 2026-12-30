@@ -4,6 +4,7 @@ waits for files and processes, and the folders a write scope is built from."""
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import time
 from collections.abc import Iterator
@@ -89,6 +90,50 @@ def make_backend(work: Path, **kwargs):
     from EvoScientist.backends import CustomSandboxBackend
 
     return CustomSandboxBackend(root_dir=str(work), virtual_mode=True, **kwargs)
+
+
+LINKED_ENTRIES = ("added link", "nested added", "git folder", "agent env")
+
+
+def linked_entry(monkeypatch, tmp_path: Path, work: Path, entry: str) -> Path:
+    """Set up ``entry`` (one of :data:`LINKED_ENTRIES`) as a writable folder
+    of the next session in ``work``, and return the path a command then
+    replaces with a link."""
+    from EvoScientist import paths
+
+    def writable_paths(value: str) -> None:
+        monkeypatch.setattr(paths, "CONFIG_DIR", tmp_path / "config")
+        paths.CONFIG_DIR.mkdir(exist_ok=True)
+        (paths.CONFIG_DIR / "config.yaml").write_text(
+            f'sandbox_writable_paths: "{value}"\n', encoding="utf-8"
+        )
+
+    big = tmp_path / "big"
+    if entry == "added link":
+        # The folder the user added is a link in the workspace.
+        big.mkdir()
+        (work / "data").symlink_to(big)
+        writable_paths(str(work / "data"))
+        return work / "data"
+    if entry == "nested added":
+        # Two added folders outside the workspace, one inside the other.
+        (big / "inner").mkdir(parents=True)
+        writable_paths(f"{big}, {big / 'inner'}")
+        return big / "inner"
+    if entry == "git folder":
+        subprocess.run(["git", "init", "-q"], cwd=work, check=True)
+        return work / ".git"
+    env = work / ".venv"
+    (env / "bin").mkdir(parents=True)
+    (env / "pyvenv.cfg").write_text("")
+    # The session asks the interpreter for its sys.prefix.
+    (env / "bin" / "python").write_text(f'#!/bin/sh\necho "{env}"\n')
+    (env / "bin" / "python").chmod(0o755)
+    monkeypatch.setattr(
+        "EvoScientist.setup.research_env.agent_python",
+        lambda: str(env / "bin" / "python"),
+    )
+    return env
 
 
 def wait_for(path: Path, timeout: float = 10.0) -> str:

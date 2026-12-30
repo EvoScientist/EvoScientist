@@ -10,6 +10,7 @@ bubblewrap can start; the ``sandbox-linux`` CI job sets
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -26,11 +27,13 @@ from EvoScientist.sandbox import launcher as launcher_mod
 from EvoScientist.sandbox.scope import SessionFolders, resolved
 from EvoScientist.sandbox.state import Code
 from tests.fakes.sandbox import (
+    LINKED_ENTRIES,
     POSIX,
     children_running,
     evo_folders,
     fresh_sandbox,
     gone,
+    linked_entry,
     make_backend,
     running_anywhere,
     scope_of,
@@ -667,6 +670,32 @@ def test_a_sandboxed_run_passes_commands_as_written(tmp_path, work, command, wri
         assert "Read-only file system" in result.output
     assert outside.exists()
     assert not (work / "tmp").exists()
+
+
+@pytest.mark.parametrize("entry", LINKED_ENTRIES)
+def test_a_writable_folder_replaced_by_a_link_does_not_move_the_scope(
+    monkeypatch, tmp_path, work, caplog, entry
+):
+    if entry == "git folder" and shutil.which("git") is None:
+        pytest.skip("needs git")
+    target = linked_entry(monkeypatch, tmp_path, work, entry)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    backend = make_backend(work)
+    assert backend._sandbox.state.on, backend._sandbox.state.reason
+    t, o = shlex.quote(str(target)), shlex.quote(str(outside))
+
+    swapped = backend.execute(f"rm -rf {t} && ln -s {o} {t}")
+    for _ in range(2):
+        result = backend.execute(f"touch {o}/direct; touch {t}/through; echo RAN")
+
+    assert swapped.exit_code == 0, swapped.output
+    assert "RAN" in result.output, result.output
+    assert result.output.count("Read-only file system") == 2, result.output
+    assert list(outside.iterdir()) == []
+    # The added link itself was never an entry: the folder it led to is.
+    moved = [r for r in caplog.records if str(target) in r.getMessage()]
+    assert len(moved) == (entry != "added link")
 
 
 @pytest.mark.skipif(

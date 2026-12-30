@@ -333,6 +333,11 @@ class _Session:
     git_dir: Path | None
     agent_env: Path | None
     writable_paths: str
+    # The writable and reopened entries as resolved when the state was
+    # decided: a command that replaces one of their paths with a link must
+    # not move what the next command may write.
+    writable: tuple[Entry, ...] = ()
+    reopened: tuple[Entry, ...] = ()
 
 
 class Sandbox:
@@ -400,7 +405,9 @@ class Sandbox:
             # config.yaml only; a change applies after a restart.
             writable_paths=load_config().sandbox_writable_paths,
         )
-        scope = self._scope()
+        scope = self._build()
+        self._session.writable = scope.writable
+        self._session.reopened = scope.reopened
         checked = launcher.check(scope)
         if isinstance(checked, Reason):
             return self._off(checked.code, checked.text)
@@ -414,6 +421,18 @@ class Sandbox:
         )
 
     def _scope(self, extra: Sequence[str] = ()) -> WriteScope:
+        """One command's scope: the not-writable entries and ``extra`` as
+        the filesystem is now, the writable and reopened ones as when the
+        state was decided, less those whose path now leads elsewhere."""
+        session = self._session
+        assert session is not None
+        return dataclasses.replace(
+            self._build(extra),
+            writable=_unmoved(session.writable),
+            reopened=_unmoved(session.reopened),
+        )
+
+    def _build(self, extra: Sequence[str] = ()) -> WriteScope:
         from .. import paths
         from ..setup.research_env import env_dir
 
@@ -480,6 +499,27 @@ class Sandbox:
             shell_pid=_tracked_pid(name, wrapped.shell_pid),
             release=wrapped.release,
         )
+
+
+def _unmoved(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:
+    """``entries`` less those whose path no longer resolves to itself: a
+    launcher would follow the new link to wherever it leads."""
+    kept = []
+    for entry in entries:
+        if resolved(entry.path) == entry.path:
+            kept.append(entry)
+        else:
+            _warn_moved(entry.path)
+    return tuple(kept)
+
+
+@functools.cache
+def _warn_moved(path: Path) -> None:
+    logger.warning(
+        f"Commands may no longer write {path}: it now leads to {resolved(path)}, "
+        "not to where it led when the session started. If that change is "
+        f"wanted, {RESTART}."
+    )
 
 
 def _launcher_failed(name: str, exc: Exception) -> SandboxRefused:

@@ -298,7 +298,8 @@ def check_writable_paths(value: str) -> tuple[str, str | None]:
     if missing:
         notes.append(
             f"{', '.join(missing)} does not exist yet; it counts from the first "
-            "command after it is created"
+            "command after it is created, or after a restart if it is created "
+            "as a link"
         )
     builtins = {entry.path for entry in builtin_writable()}
     no_effect = [p for p in drops if resolved(p) not in builtins]
