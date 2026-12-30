@@ -151,8 +151,9 @@ def arguments(
 
     bubblewrap applies mounts in order and a later one covers an earlier one:
     the base, the GPU ``devices``, then the writable folders, the not-writable
-    paths inside them, the writable entries inside those, ``scope.extra``,
-    and after an extra path EvoScientist's own folders read-only again. A
+    paths inside them, the writable entries inside those and the not-writable
+    paths inside these again, ``scope.extra``, and after an extra path
+    EvoScientist's own folders read-only again. A
     not-writable path that neither lies in nor holds a writable mount needs
     no mount: the read-only root covers it.
     """
@@ -177,6 +178,10 @@ def arguments(
     for entry in scope.reopened:
         if not _inside(entry.path.parent, extras):
             args += _bind("--bind-try", entry)
+    # A not-writable path inside a writable-again folder (`~/.bashrc` linked
+    # into the research environment) is bound read-only again after it.
+    again = [e for e in kept if any(r.path in e.path.parents for r in scope.reopened)]
+    args += _protect(again, mounts)
     if scope.extra:
         before = dataclasses.replace(scope, protected=kept, extra=())
         for entry in scope.extra:
@@ -190,6 +195,7 @@ def arguments(
         for entry in scope.reopened:
             if _inside(entry.path, [e.path for e in evo]):
                 args += _bind("--bind-try", entry)
+        args += _protect(again, mounts)
     return [*args, *_PRIVILEGE, "--", *argv]
 
 

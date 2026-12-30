@@ -433,6 +433,34 @@ def test_a_linked_zdotdir_is_named_once_for_its_files(monkeypatch, tmp_path, hom
 
 @POSIX
 @pytest.mark.parametrize("extra", [False, True])
+def test_a_start_up_file_linked_into_the_research_environment_stays_read_only(
+    tmp_path, home, extra
+):
+    evo = evo_folders(tmp_path)
+    evo["research_env"].mkdir(parents=True)
+    rc = evo["research_env"] / "rc"
+    rc.write_text("")
+    startup = next(f.entry for f in listed_files() if f.entry.role is Role.STARTUP)
+    startup.path.symlink_to(rc)
+    # An extra path binds EvoScientist's folders and the environment again.
+    named = [str(tmp_path / "other")] if extra else []
+    scope = scope_of(evo, SessionFolders(tmp_path / "ws", None, None), extra=named)
+
+    args = bw.arguments(["true"], scope, [])
+
+    mounts = [
+        (args[i - 1], a)
+        for i, a in enumerate(args)
+        if a in {str(resolved(rc)), str(resolved(evo["research_env"]))}
+    ][::2]
+    # The last mount over the file is read-only.
+    last = max(i for i, (_, p) in enumerate(mounts) if p == str(resolved(rc)))
+    assert mounts[last][0] == "--ro-bind-try"
+    assert last == len(mounts) - 1
+
+
+@POSIX
+@pytest.mark.parametrize("extra", [False, True])
 def test_a_linked_evoscientist_folder_that_holds_the_workspace_is_not_bound(
     tmp_path, home, extra
 ):
