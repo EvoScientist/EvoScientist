@@ -469,7 +469,9 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
                 if stop.is_set():
                     for task in asyncio.all_tasks(fresh_loop):
                         task.cancel()
-                fresh_loop.call_later(0.1, _cancel_on_stop)
+                    fresh_loop.call_soon(_cancel_on_stop)
+                else:
+                    fresh_loop.call_later(0.1, _cancel_on_stop)
 
             fresh_loop.call_soon(_cancel_on_stop)
 
