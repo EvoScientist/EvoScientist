@@ -538,12 +538,22 @@ class TestFeishuSendErrorCodes:
         [
             # IP not allowed: plain text would fail too, so no fallback, no retry.
             ([99991401], None, False, []),
+            # A different message format or a new message cannot restore access.
+            ([230002], "om_1", False, []),
+            ([230006], None, False, []),
+            ([230013], None, False, []),
+            ([230018], "om_1", False, []),
+            ([230027], None, False, []),
+            ([230035], "om_1", False, []),
+            ([230053], None, False, []),
+            ([232009], "om_1", False, []),
             # Rate limited: one post per attempt, retried after the rate-limit delay.
             ([99991400, 99991400], None, False, [FeishuChannel._rate_limit_delay]),
             # A rejected rich-text body: plain text goes through.
             ([230001, 0], None, True, []),
             # A rate-limited reply is retried as a reply, not posted outside the thread.
             ([99991400, 0], "om_1", True, [FeishuChannel._rate_limit_delay]),
+            ([230020, 0], "om_1", True, [FeishuChannel._rate_limit_delay]),
         ],
     )
     async def test_error_code_decides_the_fallback_and_the_retry(
@@ -565,6 +575,64 @@ class TestFeishuSendErrorCodes:
         assert [c.args[0] for c in sleep.await_args_list] == delays
         if reply_to:
             assert all(c.args[0].endswith(f"/{reply_to}/reply") for c in posts)
+
+    @pytest.mark.parametrize("reply_to", [None, "om_1"])
+    async def test_a_rejected_token_is_renewed_for_the_retry(
+        self, monkeypatch, reply_to
+    ):
+        channel = self._channel([99991663, 0])
+        channel._fetch_token = AsyncMock(return_value=("new-token", 7200))
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+        result = await channel.send(
+            OutboundMessage(
+                channel="feishu", chat_id="oc_1", content="hi", reply_to=reply_to
+            )
+        )
+
+        assert result is True
+        posts = channel._http_client.post.await_args_list
+        assert [c.kwargs["headers"]["Authorization"] for c in posts] == [
+            "Bearer fake-token",
+            "Bearer new-token",
+        ]
+        # The retry sends the same form; no fallback goes out with the old token.
+        assert posts[0].args == posts[1].args
+        assert posts[0].kwargs["json"] == posts[1].kwargs["json"]
+
+    async def test_a_token_rejected_every_time_stops_after_the_retries(
+        self, monkeypatch
+    ):
+        channel = self._channel([99991663, 99991663])
+        channel._fetch_token = AsyncMock(return_value=("new-token", 7200))
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+        result = await channel.send(
+            OutboundMessage(channel="feishu", chat_id="oc_1", content="hi")
+        )
+
+        assert result is False
+        assert channel._http_client.post.await_count == 2
+        channel._fetch_token.assert_awaited_once()
+
+    async def test_a_late_rejection_of_an_old_token_keeps_the_new_one(self):
+        channel = self._channel([99991663])
+
+        with pytest.raises(RuntimeError, match="99991663"):
+            await channel._feishu_send("url", {}, {"Authorization": "Bearer old-token"})
+
+        channel._fetch_token = AsyncMock()
+        assert await channel._ensure_token() == "fake-token"
+        channel._fetch_token.assert_not_awaited()
+
+    async def test_an_upload_with_a_rejected_token_renews_it(self, tmp_path):
+        channel = self._channel([99991663])
+        channel._fetch_token = AsyncMock(return_value=("new-token", 7200))
+        file = tmp_path / "report.pdf"
+        file.write_bytes(b"report")
+
+        assert await channel.send_media("oc_1", str(file)) is False
+        assert await channel._ensure_token() == "new-token"
 
     @pytest.mark.parametrize(
         ("codes", "sent"),
