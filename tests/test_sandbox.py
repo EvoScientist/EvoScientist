@@ -1086,8 +1086,12 @@ def test_config_get_shows_the_built_in_folders_with_the_changes(
 
     assert result.exit_code == 0, result.output
     text = "\n".join(str(c.args[0]) for c in printed.call_args_list)
+    # The files file tools refuse, on every platform.
+    for listed in listed_files():
+        assert f"{listed.group}: " in text
+        assert listed.written in text
     if platform == "win32":
-        # An add does not make a sandbox: nothing is listed.
+        # An add does not make a sandbox: no folder is listed.
         assert "No sandbox on this platform" in text
         assert "Built-in folders" not in text
         return
@@ -1095,6 +1099,21 @@ def test_config_get_shows_the_built_in_folders_with_the_changes(
     assert str(resolved(added)) in text
     assert str(resolved("~/.cache")) in text
     assert str(resolved("~/.npm")) not in text
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+def test_security_md_names_every_listed_file(monkeypatch, tmp_path, platform):
+    monkeypatch.setenv("ZDOTDIR", str(tmp_path / "zdot"))
+    monkeypatch.setattr(
+        "EvoScientist.sandbox.scope._shell_folder", lambda guid: str(tmp_path / guid)
+    )
+    text = (Path(__file__).parents[1] / "SECURITY.md").read_text(encoding="utf-8")
+
+    missing = [
+        f.written for f in listed_files(platform) if f"`{f.written}`" not in text
+    ]
+
+    assert missing == []
 
 
 def test_config_get_with_a_value_of_the_wrong_type(config_file):

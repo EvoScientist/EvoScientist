@@ -2663,7 +2663,11 @@ def _print_sandbox_writable_paths(value: str) -> None:
     from ..sandbox.scope import builtin_writable, effective_writable
 
     if not builtin_writable():
-        console.print("No sandbox on this platform, so no folders apply.")
+        console.print(
+            "No sandbox on this platform, so no folders apply. File tools do not "
+            "change these files, which a later shell, login or git run reads:"
+        )
+        _print_listed_files()
         return
     entries = effective_writable(value)
     console.print(
@@ -2678,14 +2682,26 @@ def _print_sandbox_writable_paths(value: str) -> None:
         "environment and the repository's git folder."
     )
     console.print(
-        "Never writable, even when added: ~/.ssh (apart from known_hosts), "
-        "~/.netrc, ~/.gitconfig, ~/.config/git/config, ~/.git-credentials, "
-        "EvoScientist's config folder, its "
+        "Never writable, even when added: EvoScientist's config folder, its "
         "data folder (apart from the research environment and the Node "
         "`EvoSci setup` installed) and memories (apart from AutoSkills' "
         "proposal folder, for AutoSkills only), the workspace's skills/ "
-        "and media/, and the Python installation EvoScientist runs on."
+        "and media/, the Python installation EvoScientist runs on, and these "
+        "files, which a later shell, login or git run reads (file tools do not "
+        "change them either; commands may write ~/.ssh/known_hosts):"
     )
+    _print_listed_files()
+
+
+def _print_listed_files() -> None:
+    """The listed home folder files, by group, as SECURITY.md names them."""
+    from ..sandbox.scope import listed_files
+
+    groups: dict[str, list[str]] = {}
+    for listed in listed_files():
+        groups.setdefault(listed.group, []).append(listed.written)
+    for group, written in groups.items():
+        console.print(f"  {group}: {escape(', '.join(written))}")
 
 
 @config_app.command("set")
