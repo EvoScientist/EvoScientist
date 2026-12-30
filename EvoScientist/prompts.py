@@ -257,7 +257,7 @@ pip install pandas
 
 **Long-running commands** (> 30 seconds): prefer the `run_in_background` tool — it launches the command detached, streams output to a log, and returns a process id immediately. Then use `check_process(<id>)` for status + recent output, `stop_process(<id>)` to kill it, and `list_processes()` to see all background processes.
 
-{manual_background}Stop only processes you started, by their id (`stop_process(<id>)`, or `kill <PID>` with the PID you captured), never by name or pattern (`pkill`, `killall`, `kill $(pgrep ...)`): those can stop EvoScientist itself.
+{manual_background}Stop only processes you started, by their id (`stop_process(<id>)`{manual_stop}), never by name or pattern (`pkill`, `killall`, `kill $(pgrep ...)`): those can stop EvoScientist itself.
 
 **Before heavy compute**: Estimate runtime. If likely > 5 minutes, use background execution from the start. If GPU memory is uncertain, start with a small test run (1 epoch, small batch) before the full run.
 
@@ -276,8 +276,11 @@ def _shell_guidelines_core(log_path: str | None) -> str:
     """``log_path`` is where a job put in the background by hand writes: virtual
     ``/output.log``, or ``./output.log`` where ``/`` is the host root (dangerous
     mode and a sandboxed run). None: such a job could not be stopped again."""
-    manual = _MANUAL_BACKGROUND.format(log_path=log_path) if log_path else ""
-    return _SHELL_GUIDELINES_CORE.format(manual_background=manual)
+    manual = stop = ""
+    if log_path:
+        manual = _MANUAL_BACKGROUND.format(log_path=log_path)
+        stop = ", or `kill <PID>` with the PID you captured"
+    return _SHELL_GUIDELINES_CORE.format(manual_background=manual, manual_stop=stop)
 
 
 # Sandbox (default) header: virtual `/` workspace.

@@ -330,6 +330,7 @@ def test_every_agent_is_told_the_work_folders_real_path(request, work, launcher)
     assert FROZEN_ROOT not in main
     assert ("`chmod` and `chown` are refused" in main) is (launcher == "landlock")
     assert ("cannot stop a process" in main) is (launcher == "seatbelt")
+    assert ("`kill <PID>`" in main) is (launcher != "seatbelt")
     assert f"Work folder: {real}" in main
     assert f"Work folder: {real}" in sub
     # The sub-agent's own prompt names its outputs relative to the work folder.

@@ -450,3 +450,17 @@ def test_a_command_sees_every_process_and_stops_only_its_own(work):
 
     assert gone(lambda: psutil.pid_exists(child))
     assert bg.poll_status(job) == "interrupted"
+
+
+def test_what_a_finished_job_left_behind_can_be_stopped(work):
+    """No command may ``kill`` it, so ``stop_process`` does."""
+    box = sandbox.for_session(work, None, None, dangerous=False)
+    job = bg.launch("sleep 59 & echo $! > pid", str(work), sandbox=box)
+    left = int(wait_for(work / "pid"))
+    assert gone(lambda: bg.poll_status(job) == "running")
+    assert _run(work, f"kill {left}")[0] != 0
+
+    answer = bg.stop(job)
+
+    assert "Stopped" in answer
+    assert gone(lambda: psutil.pid_exists(left))
