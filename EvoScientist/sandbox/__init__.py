@@ -39,7 +39,15 @@ from .scope import (
     build_scope,
     resolved,
 )
-from .state import RESTART, Code, Note, NoteKind, Reason, SandboxState
+from .state import (
+    DANGEROUS_TEXT,
+    RESTART,
+    Code,
+    Note,
+    NoteKind,
+    Reason,
+    SandboxState,
+)
 
 if TYPE_CHECKING:
     from ..agent_shell import ShellLaunch
@@ -63,6 +71,7 @@ __all__ = [
     "agent_environment",
     "for_session",
     "git_common_dir",
+    "process_facts",
 ]
 
 logger = logging.getLogger(__name__)
@@ -389,10 +398,7 @@ class Sandbox:
                 "server starts with it too).",
             )
         if self._dangerous:
-            return self._off(
-                Code.DANGEROUS_MODE,
-                "dangerous_mode is on, so commands run without the sandbox.",
-            )
+            return self._off(Code.DANGEROUS_MODE, DANGEROUS_TEXT)
         picked = pick()
         launcher, skipped = picked.launcher, picked.skipped
         if launcher is None:
@@ -612,6 +618,32 @@ def _warn_moved(path: Path) -> None:
         f"through a link made since the session started. If that change is "
         f"wanted, {RESTART}."
     )
+
+
+def process_facts(*, dangerous: bool) -> dict:
+    """What holds for every session of this process, for the server's
+    record: ``dangerous_mode``, and without it the launcher (None when there
+    is none) with the reason and the launchers tried before. A workspace can
+    still run without the sandbox (Landlock and a workspace at the home
+    folder); only its own state says so."""
+    if dangerous:
+        return {
+            "dangerous_mode": True,
+            "launcher": None,
+            "code": Code.DANGEROUS_MODE.value,
+            "text": DANGEROUS_TEXT,
+            "skipped": [],
+        }
+    picked = pick()
+    facts: dict = {
+        "dangerous_mode": False,
+        "launcher": picked.launcher.name if picked.launcher is not None else None,
+        "skipped": [[r.code.value, r.text] for r in picked.skipped],
+    }
+    if picked.reason is not None:
+        facts["code"] = picked.reason.code.value
+        facts["text"] = picked.reason.text
+    return facts
 
 
 def _launcher_failed(name: str, exc: Exception) -> SandboxRefused:

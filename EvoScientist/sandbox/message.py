@@ -120,6 +120,38 @@ def describe(state: SandboxState, *, platform: str | None = None) -> str:
     return " ".join(p for p in parts if p)
 
 
+def facts_state(facts: object) -> SandboxState | None:
+    """A process's facts as :func:`~EvoScientist.sandbox.process_facts`
+    gives them (a server's record, a registration answer), as a state
+    without a scope; None for anything else, such as an older server's
+    record without them. A reason code this release does not know (a newer
+    server's) is kept as text."""
+    if not isinstance(facts, dict) or not isinstance(facts.get("skipped"), list):
+        return None
+    skipped = []
+    for item in facts["skipped"]:
+        if isinstance(item, list) and len(item) == 2:
+            skipped.append(_reason(*item))
+    launcher = facts.get("launcher")
+    if isinstance(launcher, str):
+        return SandboxState(launcher, None, None, None, "", skipped=tuple(skipped))
+    code, text = facts.get("code"), facts.get("text")
+    if not isinstance(code, str) or not isinstance(text, str):
+        return None
+    return SandboxState(
+        None, _reason(code, text), None, None, "", skipped=tuple(skipped)
+    )
+
+
+def _reason(code: object, text: object) -> Reason:
+    try:
+        known: object = Code(code)
+    except ValueError:
+        known = str(code)
+    # An unknown code is a plain string: it maps to no section.
+    return Reason(known, str(text))  # type: ignore[arg-type]
+
+
 def upgrade_notice(state: SandboxState) -> str | None:
     """What v0.5.0 changes for this run: only for a run without a sandbox,
     outside ``dangerous_mode``. The official image consents to unattended

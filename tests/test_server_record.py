@@ -284,14 +284,42 @@ def test_mark_serving_without_agents_shell_still_writes(server_env, monkeypatch)
     assert _read()[PYTHON_KEY] is None
 
 
-def test_mark_serving_rewrites_phase(server_env):
+@pytest.mark.parametrize("dangerous", [False, True])
+def test_mark_serving_rewrites_phase_with_the_servers_sandbox(
+    server_env, monkeypatch, dangerous
+):
+    from EvoScientist import sandbox
+
+    monkeypatch.setenv("EVOSCIENTIST_DANGEROUS_MODE", "true" if dangerous else "false")
+    server_record.write_record()
+
+    server_record.mark_serving()
+
+    record = _read()
+    assert record[server_record.PHASE_KEY] == server_record.SERVING
+    # The tests' sandbox has no launcher.
+    facts = record[server_record.SANDBOX_KEY]
+    assert facts["dangerous_mode"] is dangerous
+    assert facts["code"] == ("dangerous_mode" if dangerous else "no_launcher")
+    assert facts == sandbox.process_facts(dangerous=dangerous)
+    server_record.remove_record()
+    assert not server_record.record_path().exists()
+
+
+def test_a_sandbox_that_cannot_be_read_is_left_out_of_the_record(
+    server_env, monkeypatch, caplog
+):
+    def _broken(**_k):
+        raise RuntimeError("probe failed")
+
+    monkeypatch.setattr("EvoScientist.sandbox.process_facts", _broken)
     server_record.write_record()
 
     server_record.mark_serving()
 
     assert _read()[server_record.PHASE_KEY] == server_record.SERVING
-    server_record.remove_record()
-    assert not server_record.record_path().exists()
+    assert server_record.SANDBOX_KEY not in _read()
+    assert "Could not read the server's sandbox" in caplog.text
 
 
 def test_mark_serving_failure_is_logged_only(server_env, monkeypatch, caplog):

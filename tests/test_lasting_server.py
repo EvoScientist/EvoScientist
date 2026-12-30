@@ -11,7 +11,7 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from EvoScientist import paths
+from EvoScientist import paths, sandbox
 from EvoScientist.cli._app import app
 from EvoScientist.config.settings import get_config_path
 from EvoScientist.langgraph_dev import manager, registration, server_home, server_record
@@ -646,6 +646,39 @@ def test_server_status_says_to_restart_older_releases_server(monkeypatch):
     output = _status_output()
 
     assert "older EvoScientist release" in output
+
+
+@pytest.mark.parametrize(
+    ("facts", "shown"),
+    [
+        (
+            {"dangerous_mode": False, "launcher": "bubblewrap", "skipped": []},
+            "sandbox: Sandbox: commands run under bubblewrap.",
+        ),
+        (
+            sandbox.process_facts(dangerous=True),
+            "sandbox: Sandbox: off. dangerous_mode is on",
+        ),
+        # A newer server's reason: its text, with no section to link.
+        (
+            {"launcher": None, "code": "new", "text": "Why.", "skipped": []},
+            "sandbox: Sandbox: off. Why.",
+        ),
+        (None, "sandbox: not reported (a server from an older release)"),
+    ],
+    ids=["on", "dangerous", "unknown reason", "older server"],
+)
+def test_server_status_shows_the_servers_sandbox(monkeypatch, facts, shown):
+    fields = {} if facts is None else {server_record.SANDBOX_KEY: facts}
+    _status_server(monkeypatch, projects=[], record=_record(fields=fields))
+
+    output = _status_output()
+
+    assert shown in output
+    # Only the server's facts: a workspace's own state can still be off.
+    assert ("its session says so" in output) is (shown.endswith("bubblewrap."))
+    if facts is not None and facts.get("code") == "new":
+        assert "docs/guides" not in output
 
 
 def test_server_status_names_lock_held_without_record(monkeypatch):

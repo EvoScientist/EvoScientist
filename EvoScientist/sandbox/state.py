@@ -43,6 +43,9 @@ RESTART = (
 )
 
 
+DANGEROUS_TEXT = "dangerous_mode is on, so commands run without the sandbox."
+
+
 @dataclass(frozen=True)
 class Reason:
     code: Code
