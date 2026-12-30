@@ -119,10 +119,9 @@ def arguments(scope: WriteScope) -> list[str]:
         if filters:  # without one, a rule applies to every path
             rules.append(f"({action} {filters})\n")
 
-    writable, reopened = _paths(scope.writable), _paths(scope.reopened)
-    extras = _paths(scope.extra)
+    reopened, extras = _paths(scope.reopened), _paths(scope.extra)
     evo = _paths(e for e in scope.protected if e.role in EVO_ROLES)
-    rule("allow file-write*", "subpath", writable)
+    rule("allow file-write*", "subpath", _paths(scope.writable))
     rule("deny file-write*", "subpath", _paths(scope.protected))
     rule("allow file-write*", "subpath", reopened)
     if extras:
@@ -131,15 +130,12 @@ def arguments(scope: WriteScope) -> list[str]:
         rule("allow file-write*", "subpath", reopened)
 
     # An extra path opens what lies in it, apart from EvoScientist's folders.
-    # Outside every granted folder all writes are refused already.
-    granted = {*writable, *reopened, *extras}
     fixed = [
         part
         for entry in (*scope.writable, *scope.protected, *scope.reopened)
         if entry.role not in _MAY_BE_REMADE
         and (_inside(entry.path, evo) or not _inside(entry.path, extras))
         for part in _way(entry.link or entry.path)
-        if _inside(part, granted)
     ]
     rule("deny file-write-create file-write-unlink", "literal", fixed)
     params = [f"-D{name}={path}" for path, name in names.items()]

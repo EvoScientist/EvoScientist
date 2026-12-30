@@ -734,16 +734,11 @@ def test_an_add_and_a_built_in_drop_take_effect(tmp_path):
     locked = tmp_path / "locked"
     locked.mkdir(mode=0)
     unreachable = locked / "x"
-    # `..` after a link leaves the folder that the link leads to.
-    (tmp_path / "far" / "deep").mkdir(parents=True)
-    (tmp_path / "link").symlink_to(tmp_path / "far" / "deep")
-    beside = os.path.join(tmp_path, "link", "..", "beside")
 
     # The last three come from a config.yaml edited by hand.
     try:
         entries = effective_writable(
-            f"{added}, {unreachable}, {beside}, -~/.npm, relative/data, -.cache, "
-            "/bad\0path",
+            f"{added}, {unreachable}, -~/.npm, relative/data, -.cache, /bad\0path",
             platform="linux",
             environ={},
         )
@@ -751,11 +746,23 @@ def test_an_add_and_a_built_in_drop_take_effect(tmp_path):
         locked.chmod(0o700)
 
     paths = {e.path for e in entries}
-    assert {resolved(added), resolved(beside)} <= paths
+    assert resolved(added) in paths
     assert {e.path: e.kind for e in entries}[resolved(unreachable)] is Kind.DIR
     assert resolved("~/.npm") not in paths
     assert resolved("~/.cache") in paths
     assert resolved("relative/data") not in paths
+
+
+@POSIX
+def test_dots_after_a_link_leave_the_folder_that_it_leads_to(tmp_path):
+    (tmp_path / "far" / "deep").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "far" / "deep")
+
+    entries = effective_writable(
+        f"{tmp_path}/link/../beside", platform="linux", environ={}
+    )
+
+    assert resolved(tmp_path / "far" / "beside") in {e.path for e in entries}
 
 
 @pytest.mark.parametrize(

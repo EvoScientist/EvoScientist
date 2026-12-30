@@ -296,7 +296,7 @@ def test_writes_land_only_in_the_scope(tmp_path, work, command, writes):
         ("mv .evoscientist moved", False),
         # Every link on the way to one, and the folder it leads to.
         ("mv dotfiles moved", False),
-        ("mv lib moved", False),  # its link names it as //...
+        ("mv lib moved", False),  # its link names it as //.../LIB
         ("ln -sfn other .gitconfig", False),
         ("ln -sfn other/gitconfig dotfiles/link", False),
         ("ln -sfn other skills", False),
@@ -314,7 +314,7 @@ def test_a_home_folder_as_the_workspace(home, work, command, writes):
         (home / file).write_text("")
     (home / "dotfiles" / "link").symlink_to("gitconfig")
     (home / ".gitconfig").symlink_to("dotfiles/link")
-    (home / "skills").symlink_to(f"/{home}/lib/skills")
+    (home / "skills").symlink_to(f"/{home.parent}/{home.name.upper()}/lib/skills")
 
     code, out = _run(home, command)
 
