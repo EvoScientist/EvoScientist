@@ -3445,7 +3445,7 @@ class TestListedFilesInWorkspace:
         for target in picked:
             assert dangerous.write(paths.file_tool_path(target), "new").error is None
 
-    @pytest.mark.parametrize("link", ["the file", "a folder"])
+    @pytest.mark.parametrize("link", ["the file", "a folder", "a link to a link"])
     def test_file_tools_refuse_a_file_through_a_link_in_a_listed_folder(
         self, home, link
     ):
@@ -3461,9 +3461,16 @@ class TestListedFilesInWorkspace:
                 (folder / "rc").symlink_to(outside / "rc")
             else:
                 (folder / "sub").symlink_to(outside)
+            if link == "a link to a link":
+                # Resolved at once, the path skips the listed folder.
+                (home / "alias").symlink_to(folder / "sub")
         except OSError:
             pytest.skip("this system does not allow symlinks")
-        named = folder / ("rc" if link == "the file" else "sub/rc")
+        named = {
+            "the file": folder / "rc",
+            "a folder": folder / "sub" / "rc",
+            "a link to a link": home / "alias" / "rc",
+        }[link]
         path = "/" + named.relative_to(home).as_posix()
         backend = CustomSandboxBackend(root_dir=str(home))
 

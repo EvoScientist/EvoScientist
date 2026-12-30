@@ -3169,6 +3169,24 @@ def _file_mutation_lock(
         return _FILE_MUTATION_LOCKS.setdefault(key, threading.Lock())
 
 
+def _link_steps(path: Path) -> list[Path]:
+    """*path* and each path it leads to, one link at a time: a link that
+    passes through another (``/alias`` to ``~/.config/fish/conf.d``, itself a
+    link elsewhere) names every folder on its way."""
+    steps = [path]
+    done, rest = Path(path.anchor), list(path.parts[1:])
+    for _ in range(40):  # Linux's own limit on links followed
+        while rest and not os.path.islink(done / rest[0]):
+            done = done / rest.pop(0)
+        if not rest:
+            break
+        link = done / rest.pop(0)
+        target = Path(os.path.normpath(done / os.readlink(link)))
+        done, rest = Path(target.anchor), [*target.parts[1:], *rest]
+        steps.append(done.joinpath(*rest))
+    return steps
+
+
 def _same_path(a: Path, b: Path) -> bool:
     """Whether two resolved paths name one file. When one does not exist yet
     they compare without case, since the disk may ignore it."""
@@ -4173,12 +4191,7 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         named = Path(
             os.path.abspath(self.cwd / self._workspace_key(file_path).lstrip("/"))
         )
-        parts = named.parts
-        # The folders up to step i resolved, the rest as named.
-        route = dict.fromkeys(
-            Path(os.path.realpath(Path(*parts[:i]))).joinpath(*parts[i:])
-            for i in range(1, len(parts) + 1)
-        )
+        route = dict.fromkeys(_link_steps(named))
         route.setdefault(target)
         for listed in listed_files():
             entry = listed.entry
