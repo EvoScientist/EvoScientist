@@ -34,6 +34,7 @@ from tests.fakes.sandbox import (
     gone,
     linked_entry,
     make_backend,
+    run_wrapped,
     running_anywhere,
     scope_of,
     sleeping,
@@ -744,6 +745,25 @@ def test_a_sandboxed_run_passes_commands_as_written(tmp_path, work, command, out
         assert outcome in result.output
     assert outside.exists()
     assert not (work / "tmp").exists()
+
+
+def test_a_workspace_moved_away_under_an_extra_path_is_left_out(tmp_path, work):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    box = sandbox.for_session(work, None, None, dangerous=False)
+    assert box.state.on, box.state.reason
+    w, o = shlex.quote(str(work)), shlex.quote(str(outside))
+
+    # Approved for the folder above the workspace, so it may move the workspace
+    # (under bubblewrap the workspace is a mount, which cannot be moved).
+    moved = run_wrapped(
+        box, f"mv {w} {w}-moved && ln -s {o} {w} && echo MOVED", [str(tmp_path)]
+    )
+    out = run_wrapped(box, f"touch {w}/through; touch {o}/direct; echo RAN")
+
+    assert "MOVED" in moved, moved
+    assert "RAN" in out, out
+    assert list(outside.iterdir()) == []
 
 
 @pytest.mark.parametrize("entry", LINKED_ENTRIES)

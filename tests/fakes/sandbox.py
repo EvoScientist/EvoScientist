@@ -136,6 +136,23 @@ def linked_entry(monkeypatch, tmp_path: Path, work: Path, entry: str) -> Path:
     return env
 
 
+def run_wrapped(box, command: str, extra: list[str] | None = None) -> str:
+    """Run ``command`` through ``box.wrap`` as ``execute`` does, with
+    ``extra`` as the call's approved ``extra_write_paths``; return its output."""
+    from EvoScientist import agent_shell
+
+    launch = box.wrap(agent_shell.prepare(command, None), extra_write_paths=extra or [])
+    proc = subprocess.Popen(
+        launch.args, env=launch.env, pass_fds=launch.pass_fds,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )  # fmt: skip
+    launch.close_pass_fds()
+    launch.pid(proc)
+    out = proc.communicate(timeout=60)[0]
+    launch.cleanup()
+    return out
+
+
 def wait_for(path: Path, timeout: float = 10.0) -> str:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
