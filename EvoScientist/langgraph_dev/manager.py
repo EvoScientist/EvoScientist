@@ -888,8 +888,8 @@ def _wait_exit(
 ) -> bool:
     """Wait up to ``timeout`` for ``process`` to exit; through ``popen`` when we
     spawned it, so the handle is reaped. True when it exited. What it starts
-    meanwhile is added to ``children``, except on Windows, where its job ends
-    them with it (``join_server_job``)."""
+    meanwhile is added to ``children``. Windows gets one look, when the time is
+    up: a server that has its own job ends them itself (``join_server_job``)."""
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -897,11 +897,12 @@ def _wait_exit(
             return True
         except (subprocess.TimeoutExpired, psutil.TimeoutExpired):
             pass
-        if os.name != "nt":
+        late = time.monotonic() >= deadline
+        if late or os.name != "nt":
             with contextlib.suppress(psutil.Error, OSError):
                 found = process.children(recursive=True)
                 children += [child for child in found if child not in children]
-        if time.monotonic() >= deadline:
+        if late:
             return False
 
 
@@ -942,20 +943,16 @@ def _end_server_tree(
     try:
         # Before the server: its run can then record that the command was ended,
         # and the next server does not start it again.
-        _terminate(children)
-        told = len(children)
+        told: set[int] = set()
+        _signal(children, told)
         server.terminate()
         if _wait_exit(server, popen, _TERMINATE_TIMEOUT, children):
             # What started since would go on, and start more, in the grace.
-            _terminate(children[told:])
+            _signal(children, told)
         else:
             # Before the children: it starts the next command when one ends.
             server.kill()
-            for child in children:
-                try:
-                    child.kill()
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    pass
+            _signal(children, set(), kill=True)
             # Reap our handle; the kill above was SIGKILL / TerminateProcess.
             _wait_exit(server, popen, 2, children)
     except psutil.NoSuchProcess:
@@ -963,13 +960,31 @@ def _end_server_tree(
     _kill_survivors(children)
 
 
-def _terminate(children: list[psutil.Process]) -> None:
-    """Terminate ``children``, parents first as psutil lists them: a shell goes
-    on to its next command when only the running one is ended."""
-    for child in children:
+def _signal(
+    children: list[psutil.Process], told: set[int], *, kill: bool = False
+) -> None:
+    """Terminate or kill ``children``, parents first as psutil lists them. On POSIX
+    a command leads a process group, which gets the signal as one: its shell may
+    just have started a step that is not listed. Who is in ``told`` had the signal:
+    a second SIGTERM would cut short the cleanup that the first one began."""
+    found = []
+    for child in children:  # before any signal: a cleanup may leave its group
+        with contextlib.suppress(OSError):  # it is gone
+            group = None if os.name == "nt" else os.getpgid(child.pid)
+            found.append((child, group))
+    for child, group in found:
         try:
-            child.terminate()
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            if child.pid in told or not child.is_running():
+                continue
+            if group == child.pid:
+                os.killpg(group, signal.SIGKILL if kill else signal.SIGTERM)
+            elif group not in told:
+                if kill:
+                    child.kill()
+                else:
+                    child.terminate()
+            told.add(child.pid)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
             pass
 
 
@@ -982,11 +997,7 @@ def _kill_survivors(children: list[psutil.Process]) -> None:
         _, alive = psutil.wait_procs(children, timeout=_SURVIVOR_GRACE)
     except psutil.Error:
         alive = children
-    for child in alive:
-        try:
-            child.kill()
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            pass
+    _signal(alive, set(), kill=True)
 
 
 def _create_time(pid: int) -> float | None:

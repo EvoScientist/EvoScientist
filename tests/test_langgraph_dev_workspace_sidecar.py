@@ -884,10 +884,27 @@ def test_clean_stop_that_exits_in_time_is_never_terminated(monkeypatch, stop_ste
 def test_clean_stop_that_does_not_exit_ends_hard_with_a_warning(
     monkeypatch, stop_steps, caplog
 ):
-    proc = _sleeper()
+    """What the server started after the Ctrl+Break ends with it."""
+    code = (
+        "import subprocess, sys, time\n"
+        "sys.stdin.readline()\n"
+        "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        "print(c.pid, flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    )
+    late = []
+
+    def _start_a_child():
+        proc.stdin.write(b"\n")
+        proc.stdin.flush()
+        late.append(psutil.Process(int(proc.stdout.readline())))
+
     try:
         monkeypatch.setattr(manager, "CLEAN_STOP_TIMEOUT", 0.2)
-        _clean_stop(monkeypatch, stop_steps)  # sent, but ignored
+        _clean_stop(monkeypatch, stop_steps, then=_start_a_child)  # does not exit
         with caplog.at_level("WARNING", logger=manager.__name__):
             manager._end_server_tree(proc.pid, proc, break_group=True)
         assert _server_steps(stop_steps, proc.pid) == [
@@ -896,10 +913,12 @@ def test_clean_stop_that_does_not_exit_ends_hard_with_a_warning(
         ]
         assert proc.poll() is not None
         assert "did not exit within 0.2 s of Ctrl+Break" in caplog.text
+        assert psutil.wait_procs(late, timeout=5)[1] == []
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+        for p in (proc, *late):
+            with contextlib.suppress(psutil.NoSuchProcess):
+                p.kill()
+        proc.communicate()
 
 
 def test_failed_clean_stop_ends_hard_at_once(monkeypatch, stop_steps):
@@ -1000,7 +1019,9 @@ _SERVER_WITH_CHILD = (
     "    'print(\"ready\", flush=True)\\n'\n"
     "    'time.sleep(30)\\n'\n"
     ")\n"
-    "c = subprocess.Popen([sys.executable, '-c', child], stdout=subprocess.PIPE)\n"
+    "c = subprocess.Popen(\n"
+    "    [sys.executable, '-c', child], stdout=subprocess.PIPE, start_new_session=True\n"
+    ")\n"
     "c.stdout.readline()\n"
     "print(c.pid, flush=True)\n"
     "time.sleep(30)\n"
@@ -1033,13 +1054,66 @@ def test_hard_stop_kills_a_child_that_outlives_its_server(monkeypatch):
         proc.stdout.close()
 
 
+@pytest.fixture
+def slow_killpg(monkeypatch):
+    """Leaves time for what a signal sets off before the stop goes on."""
+    killpg = os.killpg
+
+    def _slowed(*args):
+        killpg(*args)
+        time.sleep(0.05)
+
+    monkeypatch.setattr(os, "killpg", _slowed)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the POSIX stop")
+def test_stop_lets_a_command_clean_up(monkeypatch, tmp_path, slow_killpg):
+    """A second SIGTERM, or one to what the cleanup starts, would cut it short."""
+    step = (
+        "import os, signal, subprocess, sys, time\n"
+        "signal.signal(signal.SIGTERM, lambda *_: sys.exit())\n"
+        "try:\n"
+        "    print(os.getpgrp(), flush=True)\n"
+        "    time.sleep(30)\n"
+        "finally:\n"
+        "    os.setsid()\n"  # out of the group that had the signal
+        "    subprocess.run(['sleep', '0.6'], check=True)\n"
+        "    open('saved', 'w').close()\n"
+    )
+    server = (
+        "import os, signal, subprocess, sys, time\n"
+        "signal.signal(signal.SIGTERM, lambda *_: (time.sleep(0.3), os._exit(0)))\n"
+        "shell = ['sh', '-c', 'trap : TERM; \"$0\" -c \"$1\"; :', *sys.argv[1:]]\n"
+        "subprocess.Popen(shell, start_new_session=True)\n"
+        "time.sleep(30)\n"
+    )
+    monkeypatch.setattr(manager, "_SURVIVOR_GRACE", 10)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", server, sys.executable, step],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+    )
+    command = None
+    try:
+        command = int(proc.stdout.readline())
+        manager._end_server_tree(proc.pid, proc)
+    finally:
+        proc.kill()
+        proc.wait()
+        proc.stdout.close()
+        if command is not None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(command, signal.SIGKILL)
+    assert (tmp_path / "saved").exists()
+
+
 _SERVER_WITH_COMMANDS = """
 import os, signal, subprocess, sys, threading, time
 
 def run_commands():
     while True:
         command = subprocess.Popen(
-            "sleep 2; sleep 30",
+            "sleep 2; sleep 30; :",
             shell=True,
             start_new_session=True,
             stdout=subprocess.DEVNULL,
@@ -1062,21 +1136,22 @@ while True:
 
 @pytest.mark.skipif(os.name == "nt", reason="the POSIX stop")
 @pytest.mark.parametrize("exits", [True, False])
-def test_stop_ends_the_commands_that_start_meanwhile(monkeypatch, exits):
+def test_stop_ends_the_commands_that_start_meanwhile(monkeypatch, exits, slow_killpg):
     """A server that starts the next command when one ends, as the real one does
     when more wait than it has threads, and exits on SIGTERM or ignores it. No
-    command is left, or goes on to its second step."""
+    command is left, though each goes on to its second step once it is listed."""
+    children = psutil.Process.children
 
-    def _slowed(send):
-        def _send(process):
-            send(process)
-            time.sleep(0.02)  # enough for what the signal sets off
+    def _outdated(process, **kwargs):
+        found = children(process, **kwargs)
+        for step in found:
+            with contextlib.suppress(psutil.Error):
+                if step.cmdline() == ["sleep", "2"]:
+                    step.kill()
+        time.sleep(0.02)
+        return found
 
-        return _send
-
-    for name in ("terminate", "kill"):
-        send = getattr(psutil.Process, name)
-        monkeypatch.setattr(psutil.Process, name, _slowed(send))
+    monkeypatch.setattr(manager, "_SURVIVOR_GRACE", 10)
     if not exits:
         monkeypatch.setattr(manager, "_TERMINATE_TIMEOUT", 0.5)
     proc = subprocess.Popen(
@@ -1088,7 +1163,10 @@ def test_stop_ends_the_commands_that_start_meanwhile(monkeypatch, exits):
         commands += [int(proc.stdout.readline()) for _ in range(4)]
         while len(psutil.Process(proc.pid).children(recursive=True)) < 8:
             time.sleep(0.01)  # until each runs its first step
+        monkeypatch.setattr(psutil.Process, "children", _outdated)
+        started = time.monotonic()
         manager._end_server_tree(proc.pid, proc)
+        assert time.monotonic() - started < 10, "commands went on in the grace"
     finally:
         proc.kill()
         proc.wait()
