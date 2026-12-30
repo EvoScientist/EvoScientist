@@ -1326,16 +1326,36 @@ def test_a_writable_folder_that_leads_elsewhere_is_named_once(
     assert len(said) == 1, said
 
 
+def _venv(monkeypatch, folder: Path, named: Path) -> None:
+    """A venv at ``folder`` whose python reports ``named`` as its prefix, as
+    the agent's python that ``named`` holds."""
+    (folder / "bin").mkdir(parents=True, exist_ok=True)
+    (folder / "pyvenv.cfg").write_text("")
+    (folder / "bin" / "python").write_text(f'#!/bin/sh\necho "{named}"\n')
+    (folder / "bin" / "python").chmod(0o755)
+    monkeypatch.setattr(
+        "EvoScientist.setup.research_env.agent_python",
+        lambda: str(named / "bin" / "python"),
+    )
+
+
 @POSIX
 @pytest.mark.parametrize(
-    "replaced", ["the link", "a folder a link leads to", "a configured git folder"]
+    "replaced",
+    [
+        "the link",
+        "a folder a link leads to",
+        "the git folder",
+        "a configured git folder",
+        "the agent env",
+    ],
 )
 def test_a_link_re_pointed_in_one_session_is_left_out_of_a_later_one(
     monkeypatch, tmp_path, caplog, replaced
 ):
     from EvoScientist import paths
 
-    if replaced == "a configured git folder" and shutil.which("git") is None:
+    if "git" in replaced and shutil.which("git") is None:
         pytest.skip("needs git")
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(resolved(tmp_path)))
 
@@ -1359,19 +1379,26 @@ def test_a_link_re_pointed_in_one_session_is_left_out_of_a_later_one(
         named.mkdir()
         (first / "alias").symlink_to(named)
         writable_paths(f"{first / 'alias'}, {named}")
-    else:
-        # Configured and the session's git folder; the later session works in
-        # a subfolder, whose git lookup then gives the link's target.
+    elif "git folder" in replaced:
+        # The later session works in a subfolder, whose git lookup then gives
+        # the link's target.
         _git(first, "init", "-q")
         named, later = first / ".git", first / "sub"
         later.mkdir()
-        writable_paths(str(named))
+        if replaced == "a configured git folder":
+            writable_paths(str(named))
+    else:
+        named = first / ".venv"
+        _venv(monkeypatch, named, named)
     make_backend(first).execute("true")
 
     outside = tmp_path / "outside"
     outside.mkdir()
-    if replaced == "a configured git folder":
+    if "git folder" in replaced:
         _git(tmp_path, "init", "-q", "--bare", str(outside))
+    elif replaced == "the agent env":
+        # A venv reports the name it was started by.
+        _venv(monkeypatch, outside, named)
     if named.is_symlink():
         named.unlink()
     else:

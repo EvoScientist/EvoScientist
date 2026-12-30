@@ -244,6 +244,17 @@ def git_common_dir(work_dir: str | Path) -> Path | None:
     return resolved(Path(work_dir) / out)
 
 
+def _git_name(work_dir: Path, found: Path) -> Path:
+    """The ``.git`` in ``work_dir`` or a folder above it that leads to
+    ``found``, git's answer, or ``found`` itself (a worktree's or a
+    submodule's): from a subfolder, git names the target of a link that
+    stands in that ``.git``'s place."""
+    for folder in (work_dir, *work_dir.parents):
+        if resolved(folder / ".git") == found:
+            return folder / ".git"
+    return found
+
+
 def _python_prefix(python: str, cwd: Path) -> str | None:
     """The ``sys.prefix`` ``python`` reports, run in ``cwd``, or None.
 
@@ -399,11 +410,15 @@ class Sandbox:
         agent_env, note = agent_environment(
             python, prefix, (sys.prefix, sys.base_prefix)
         )
+        git_dir = git_common_dir(self.folders.work_dir)
         session = _Session(
             launcher=launcher,
             tmpdir=tmpdir,
-            git_dir=git_common_dir(self.folders.work_dir),
-            agent_env=agent_env,
+            # As named, so that a link a command left in their place is seen.
+            git_dir=None
+            if git_dir is None
+            else _git_name(self.folders.work_dir, git_dir),
+            agent_env=None if agent_env is None else Path(prefix).absolute(),
             # config.yaml only; a change applies after a restart.
             writable_paths=load_config().sandbox_writable_paths,
         )

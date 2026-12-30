@@ -449,11 +449,12 @@ def build_scope(
         # Before the next two, for a folder that is one of them too: _unique
         # keeps the first.
         writable.extend(effective_writable(writable_paths))
-        # The session resolved these.
+        # The session looked these up; as named, so that a link in their
+        # place shows.
         if agent_env is not None:
-            writable.append(Entry(agent_env, Kind.DIR, Role.AGENT_ENV))
+            writable.append(_entry(agent_env, Kind.DIR, Role.AGENT_ENV))
         if git_dir is not None:
-            writable.append(Entry(git_dir, Kind.DIR, Role.GIT))
+            writable.append(_entry(git_dir, Kind.DIR, Role.GIT))
 
     xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip() or home / ".config"
     protected = [
