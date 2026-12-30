@@ -615,6 +615,34 @@ class _ThreadEvents:
         return event
 
 
+async def async_run_events(
+    client: LangGraphClient, thread_id: str, run_id: str
+) -> list[GraphEvent]:
+    """A revision uses the same thread. Neither earlier nor later writes belong to it."""
+    start = await client.threads.get_history(
+        thread_id, limit=1, metadata={"run_id": run_id, "source": "input"}
+    )
+    if not start:
+        logger.warning(
+            "No input checkpoint for async run %s on thread %s", run_id, thread_id
+        )
+        return []
+    end = await client.threads.get_history(
+        thread_id, limit=1, metadata={"run_id": run_id}
+    )
+    if not end or end[0].get("next"):
+        logger.info("Async run %s on thread %s did not finish", run_id, thread_id)
+        return []
+    processor = _StreamEventProcessor(StreamEventEmitter(), _SubagentRegistry(), None)
+    return (
+        processor.complete_turn_from_messages(
+            _state_values(end[0]).get("messages"),
+            _state_values(start[0]).get("messages"),
+        )
+        or []
+    )
+
+
 def _messages_from_state(state: ThreadState) -> list[BaseMessage]:
     values = state.get("values")
     if not isinstance(values, dict):
@@ -1894,6 +1922,9 @@ class LangGraphServerGateway:
         headless frontends (``events is None``) have the WARNING log only.
         """
         self._notify(_RECOVERED_TURN_NOTICE)
+
+    async def get_run_events(self, thread_id: str, run_id: str) -> list[GraphEvent]:
+        return await async_run_events(self.thread_store.client, thread_id, run_id)
 
     async def get_process_status(
         self,
