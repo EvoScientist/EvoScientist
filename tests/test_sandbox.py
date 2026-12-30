@@ -1288,6 +1288,7 @@ def test_a_node_installed_mid_session_is_writable_from_the_next_command(
         "built-in link",
         "made as a link",
         "moved within the scope",
+        "a link moved within the scope",
     ],
 )
 def test_a_writable_folder_that_leads_elsewhere_is_named_once(
@@ -1316,6 +1317,11 @@ def test_a_writable_folder_that_leads_elsewhere_is_named_once(
         named = work / ".venv"
         _venv(monkeypatch, named, named)
         other = work / ".venv-old"
+    elif case == "a link moved within the scope":
+        named, other = work / ".venv", work / ".venv-3.12"
+        named.symlink_to(work / ".venv-3.11")
+        _venv(monkeypatch, work / ".venv-3.11", named)
+        other.mkdir()
     else:
         named = home / "later"
         monkeypatch.setattr(paths, "CONFIG_DIR", tmp_path / "config")
@@ -1337,7 +1343,7 @@ def test_a_writable_folder_that_leads_elsewhere_is_named_once(
         backend.execute("true")
 
     said = [r.getMessage() for r in caplog.records if str(named) in r.getMessage()]
-    assert len(said) == (case != "moved within the scope"), said
+    assert len(said) == ("within the scope" not in case), said
 
 
 def _venv(monkeypatch, folder: Path, named: Path) -> None:

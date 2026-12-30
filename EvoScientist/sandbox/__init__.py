@@ -578,9 +578,10 @@ def _unmoved(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:
         if resolved(entry.path) != entry.path:
             moved.append(entry.path)
             continue
-        if entry.link is not None and resolved(entry.link) != entry.path:
-            _warn_relinked(entry.link, entry.path)
         kept.append(entry)
+    for entry in kept:
+        if entry.link is not None and not _within_kept(entry.link, kept):
+            _warn_relinked(entry.link, entry.path)
     for path in moved:
         if not _within_kept(path, kept):
             _warn_moved(path)
