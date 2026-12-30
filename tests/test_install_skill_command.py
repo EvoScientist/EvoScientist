@@ -13,6 +13,7 @@ def _ctx(workspace):
     from EvoScientist.commands.base import CommandContext
 
     ui = MagicMock()
+    ui.flush = AsyncMock()
     ui.supports_interactive = True
     return CommandContext(
         agent=None, thread_id="tid", ui=ui, dirs=SessionDirs(workspace)
@@ -31,6 +32,44 @@ async def test_skills_table_shows_square_brackets(workspace):
 
 
 class TestInstallSkill:
+    @pytest.mark.parametrize(
+        ("source", "expected"),
+        [
+            (r".\samples\demo", r".\samples\demo"),
+            (r'"C:\My Skills\demo\"', "C:\\My Skills\\demo\\"),
+            (r"\\server\share\demo", r"\\server\share\demo"),
+        ],
+    )
+    async def test_windows_path_through_dispatch(self, workspace, source, expected):
+        from EvoScientist.commands import manager
+
+        ctx, _ = _ctx(workspace)
+        with (
+            patch(
+                "EvoScientist.tools.skills_manager.install_skill",
+                return_value={"error": "probe"},
+            ) as install,
+            patch("sys.platform", "win32"),
+        ):
+            await manager.execute(f"/install-skill {source} --local", ctx)
+        assert install.call_args.args == (expected,)
+        assert install.call_args.kwargs["global_install"] is False
+
+    async def test_local_inside_folder_name_is_not_a_flag(self, workspace, monkeypatch):
+        from EvoScientist.commands import manager
+
+        monkeypatch.chdir(workspace.root)
+        destination = workspace.root / "global-skills"
+        monkeypatch.setattr("EvoScientist.paths.GLOBAL_SKILLS_DIR", destination)
+        source = workspace.root / "samples--local" / "demo"
+        source.mkdir(parents=True)
+        text = "---\nname: demo\ndescription: Example\n---\nLocal skill.\n"
+        (source / "SKILL.md").write_text(text, encoding="utf-8")
+        ctx, _ = _ctx(workspace)
+        await manager.execute("/install-skill ./samples--local/demo", ctx)
+        installed = destination / "demo" / "SKILL.md"
+        assert installed.read_text(encoding="utf-8") == text
+
     async def test_usage_message_when_no_args(self, workspace):
         from EvoScientist.commands.implementation.skills import InstallSkill
 
