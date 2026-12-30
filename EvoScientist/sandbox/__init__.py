@@ -408,6 +408,9 @@ class Sandbox:
             writable_paths=load_config().sandbox_writable_paths,
         )
         scope = self._build(session)
+        pinned = _pinned(scope.writable)
+        if pinned != scope.writable:
+            scope = self._build(session, fixed_writable=pinned)
         session.writable = scope.writable
         # Only now: a command's scope reads the writable entries.
         self._session = session
@@ -502,6 +505,39 @@ class Sandbox:
             shell_pid=_tracked_pid(name, wrapped.shell_pid),
             release=wrapped.release,
         )
+
+
+# Where each writable entry led when a session of this process first
+# resolved it, by the path as named: a link that a command re-pointed in one
+# session must not widen a session opened later (another workspace, a
+# --mode=run folder). The workspace, TMPDIR, git folder and agent env carry no
+# link, so each is keyed by itself and kept.
+_first_place: dict[Path, Path] = {}
+_first_place_lock = threading.Lock()
+
+
+def _pinned(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:
+    """``entries`` less those that lead elsewhere than when this process
+    first resolved them."""
+    kept = []
+    for entry in entries:
+        named = entry.link or entry.path
+        with _first_place_lock:
+            first = _first_place.setdefault(named, entry.path)
+        if first == entry.path:
+            kept.append(entry)
+        else:
+            _warn_repointed(named, first)
+    return tuple(kept)
+
+
+@functools.cache
+def _warn_repointed(named: Path, first: Path) -> None:
+    logger.warning(
+        f"Commands may not write {named}: it now leads to {resolved(named)}, not "
+        f"to {first} as when this EvoScientist process first used it. If that "
+        f"change is wanted, {RESTART}."
+    )
 
 
 def _unmoved(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:

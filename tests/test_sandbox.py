@@ -1324,6 +1324,31 @@ def test_a_writable_folder_that_leads_elsewhere_is_named_once(
     assert len(said) == 1, said
 
 
+@POSIX
+def test_a_link_re_pointed_in_one_session_is_left_out_of_a_later_one(
+    monkeypatch, tmp_path, caplog
+):
+    stand_in = use_launcher(monkeypatch, InPlace())
+    first, later = tmp_path / "ws", tmp_path / "other-ws"
+    first.mkdir()
+    later.mkdir()
+    named = linked_entry(monkeypatch, tmp_path, first, "added link")
+    make_backend(first).execute("true")
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    named.unlink()
+    named.symlink_to(outside)
+    # Another folder set in the same process, as a --mode=run folder is.
+    backend = make_backend(later)
+    for _ in range(2):
+        backend.execute("true")
+
+    assert _paths(stand_in.calls[-1][1].writable, Role.USER_ADDED) == set()
+    said = [r.getMessage() for r in caplog.records if str(named) in r.getMessage()]
+    assert len(said) == 1, said
+
+
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 def test_the_git_common_folder(monkeypatch, tmp_path):
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(resolved(tmp_path)))

@@ -282,7 +282,8 @@ def _fresh_langgraph_dev_state(monkeypatch):
 @pytest.fixture(autouse=True)
 def _sandbox_off(monkeypatch):
     """Every test starts with the sandbox off: no launcher is listed, and the
-    per-process launcher and session caches are empty before and after it,
+    per-process launcher and session caches, and the record of where shared
+    writable folders first led, are empty before and after it,
     so one test's state never reaches the next on the same worker. The
     ``sandboxed`` fixture turns it on."""
     from EvoScientist import sandbox
@@ -292,6 +293,7 @@ def _sandbox_off(monkeypatch):
         sandbox._opted_in.cache_clear()
         launcher.pick.cache_clear()
         sandbox._session_sandbox.cache_clear()
+        sandbox._first_place.clear()
 
     clear()
     monkeypatch.setattr(launcher, "LAUNCHERS", {})
