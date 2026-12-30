@@ -70,7 +70,7 @@ __all__ = [
     "WriteScope",
     "agent_environment",
     "for_session",
-    "git_common_dir",
+    "git_folders",
     "process_facts",
 ]
 
@@ -228,16 +228,18 @@ def _ready_tmpdir(path: Path) -> None:
 # --------------------------------------------------------------------------- #
 # Per-session lookups
 # --------------------------------------------------------------------------- #
-def git_common_dir(work_dir: str | Path) -> Path | None:
+def git_folders(work_dir: str | Path) -> tuple[Path | None, Path | None]:
     """The repository's git folder for ``work_dir`` as git reports it (the
     main repository's for a worktree, ``.git/modules/...`` for a submodule),
-    or None outside a repository or without git."""
+    and the repository's top folder when ``work_dir`` is a subfolder of it
+    (None at a repository's, a worktree's or a submodule's top); both None
+    outside a repository or without git."""
     git = shutil.which("git")
     if git is None:
-        return None
+        return None, None
     try:
         result = subprocess.run(
-            [git, "rev-parse", "--git-common-dir"],
+            [git, "rev-parse", "--git-common-dir", "--show-prefix"],
             cwd=str(work_dir),
             capture_output=True,
             stdin=subprocess.DEVNULL,
@@ -247,12 +249,17 @@ def git_common_dir(work_dir: str | Path) -> Path | None:
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         logger.debug(f"git rev-parse --git-common-dir in {work_dir}: {exc}")
-        return None
-    out = result.stdout.strip()
-    if result.returncode != 0 or not out:
-        return None
+        return None, None
+    # One line each; the prefix's is empty at the top.
+    lines = result.stdout.splitlines()
+    if result.returncode != 0 or not lines or not lines[0].strip():
+        return None, None
     # A relative answer is relative to the folder git ran in.
-    return resolved(Path(work_dir) / out)
+    common = resolved(Path(work_dir) / lines[0].strip())
+    prefix = lines[1].strip().strip("/") if len(lines) > 1 else ""
+    if not prefix:
+        return common, None
+    return common, resolved(work_dir).parents[len(Path(prefix).parts) - 1]
 
 
 def _git_name(work_dir: Path, found: Path) -> Path:
@@ -435,7 +442,7 @@ class Sandbox:
         agent_env, note = agent_environment(
             python, prefix, (sys.prefix, sys.base_prefix)
         )
-        git_dir = git_common_dir(self.folders.work_dir)
+        git_dir, repository = git_folders(self.folders.work_dir)
         session = _Session(
             launcher=launcher,
             tmpdir=tmpdir,
@@ -465,6 +472,7 @@ class Sandbox:
             agent_python_note=note,
             notes=tuple(checked),
             skipped=skipped,
+            repository=repository,
         )
 
     def _scope(self, extra: Sequence[str] = ()) -> WriteScope:

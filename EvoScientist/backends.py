@@ -4710,6 +4710,15 @@ def sandboxed_work_dir(backend: Any) -> str | None:
     return shell.cwd.as_posix() if shell is not None else None
 
 
+def sandboxed_write_folders(backend: Any) -> list[str] | None:
+    """The other folders commands may write on a sandboxed run, named (see
+    :func:`EvoScientist.sandbox.message.write_folders`), else None."""
+    from .sandbox.message import write_folders
+
+    shell = sandboxed_shell(backend)
+    return None if shell is None else write_folders(shell.command_sandbox.state)
+
+
 def _routed_file_path(
     backend: BackendProtocol, key: str, *, tool_name: str | None = None
 ) -> Path | None:

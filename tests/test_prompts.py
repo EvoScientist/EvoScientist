@@ -156,6 +156,75 @@ class TestDangerousShellGuidelines:
         assert "Your current working directory is `.`." in result
 
 
+class TestSandboxedShellGuidelines:
+    """The sandboxed prompt names where commands may write; the prompts
+    without a sandbox keep their own advice. S09 merges the prompts and
+    drops the second half."""
+
+    @staticmethod
+    def _sandboxed(launcher="bubblewrap", **kwargs):
+        from EvoScientist.prompts import SandboxedRun
+
+        run = SandboxedRun(
+            work_dir="/ws/sub",
+            skills_dirs=("/ws/skills",),
+            memories_dir="/data/memories",
+            launcher=launcher,
+            **kwargs,
+        )
+        return get_system_prompt(sandboxed=run)
+
+    NEW_LINES = (
+        "Commands run in an OS sandbox",
+        "it applies after EvoScientist restarts",
+        "`skills/` and `media/` folders are read-only for commands",
+    )
+
+    def test_it_names_the_folders_and_the_repository(self):
+        result = self._sandboxed(
+            write_folders=("the research environment `/env`", "the package caches"),
+            repository="/ws",
+        )
+
+        assert (
+            "write only in the work folder, `$TMPDIR` (not `/tmp`), the research "
+            "environment `/env`, the package caches." in result
+        )
+        assert "a subfolder of the git repository `/ws`" in result
+        assert "do not switch branches, reset or stash" in result
+        for line in self.NEW_LINES:
+            assert line in result
+        assert "a few other folders" not in result
+
+    def test_no_repository_line_at_a_repositorys_top(self):
+        assert "git repository" not in self._sandboxed()
+
+    @pytest.mark.parametrize(
+        ("launcher", "kill"),
+        [("bubblewrap", True), ("landlock", True), ("seatbelt", False)],
+    )
+    def test_background_jobs_by_the_process_tools(self, launcher, kill):
+        result = self._sandboxed(launcher)
+
+        assert "`check_process(<id>)`" in result
+        assert "`stop_process(<id>)`" in result
+        # On a sandboxed Mac a command cannot stop a job an earlier one started.
+        assert ("kill <PID>" in result) is kill
+
+    @pytest.mark.parametrize(
+        "variant", ["default", "dangerous", "bash on windows", "dangerous on windows"]
+    )
+    def test_the_prompts_without_a_sandbox_keep_their_advice(self, variant):
+        result = get_system_prompt(
+            dangerous="dangerous" in variant, bash_on_windows="windows" in variant
+        )
+
+        assert "check: ps -p <PID>   ·   stop: kill <PID>" in result
+        for line in self.NEW_LINES:
+            assert line not in result
+        assert "sandbox_writable_paths" not in result
+
+
 class TestBashOnWindowsShellGuidelines:
     def test_off_by_default(self):
         assert "Git for Windows" not in get_system_prompt()

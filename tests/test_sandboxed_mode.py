@@ -9,6 +9,8 @@ command that slipped through never reaches the host."""
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -336,6 +338,36 @@ def test_every_agent_is_told_the_work_folders_real_path(request, work, launcher)
     # The sub-agent's own prompt names its outputs relative to the work folder.
     assert "/artifacts/" not in sub
     assert "artifacts/" in sub
+
+
+@pytest.mark.usefixtures("no_mcp", "sandboxed")
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("folder", ["the repository's top", "a run folder in it"])
+def test_the_prompts_name_where_commands_write_and_the_repository(
+    monkeypatch, work, folder
+):
+    from EvoScientist.setup.research_env import env_dir
+
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(work.parent.resolve()))
+    subprocess.run(["git", "init", "-q"], cwd=work, check=True)
+    run_dir = work / "runs" / "r1" if folder == "a run folder in it" else None
+    if run_dir is not None:
+        run_dir.mkdir(parents=True)
+    task = _call("task", description="plot it", subagent_type="code-agent")
+
+    _run(work, AIMessage("", tool_calls=[task]), run_dir=run_dir)
+    main, sub = (str(messages[0].content) for messages in CALLS[:2])
+
+    research = f"the research environment `{env_dir().resolve().as_posix()}`"
+    assert research in main
+    # The sub-agent, which gets no shell guidance, is told it per turn; the
+    # main agent's line stays as it was.
+    assert "Commands write only in the work folder, `$TMPDIR`" in sub
+    assert research in sub
+    assert "Commands write only" not in main
+    # --mode=run in a repository-root workspace: the run folder is a subfolder.
+    repository = f"a subfolder of the git repository `{work.resolve().as_posix()}`"
+    assert (repository in main) is (run_dir is not None)
 
 
 # The reads each nested agent makes before it answers.

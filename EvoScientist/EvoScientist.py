@@ -309,11 +309,20 @@ def _configured_system_prompt(cfg, work_dir: str | Path, backend=None) -> str:
     shell = sandboxed_shell(backend)
     sandboxed = None
     if shell is not None:
+        from .sandbox.message import write_folders
+
+        # The state's, decided once: the prompt stays the same when the
+        # server rebuilds it mid-session.
+        state = shell.command_sandbox.state
         sandboxed = SandboxedRun(
             work_dir=shell.cwd.as_posix(),
             skills_dirs=shell.skills_dirs,
             memories_dir=Path(_paths_mod.MEMORIES_DIR).as_posix(),
-            launcher=str(shell.command_sandbox.state.launcher),
+            launcher=str(state.launcher),
+            write_folders=tuple(write_folders(state)),
+            repository=None
+            if state.repository is None
+            else state.repository.as_posix(),
         )
     return get_system_prompt(
         dangerous=cfg.dangerous_mode,
@@ -355,7 +364,7 @@ def _inject_subagent_middleware(
     then replaces the stock frozen-window instance in that subagent's
     core slot (#466).
     """
-    from .backends import sandboxed_work_dir
+    from .backends import sandboxed_work_dir, sandboxed_write_folders
     from .middleware import (
         ConfigurableModelMiddleware,
         ContextOverflowMapperMiddleware,
@@ -384,6 +393,7 @@ def _inject_subagent_middleware(
     memory_dir = str(_paths_mod.MEMORIES_DIR)
     memory_scheduler = default_memory_scheduler()
     sandboxed_dir = sandboxed_work_dir(backend)
+    sandboxed_writes = sandboxed_write_folders(backend)
     for sa in subs:
         name = str(sa.get("name") or "sub-agent")
         source_type = MemorySourceType.SUBAGENT
@@ -428,7 +438,10 @@ def _inject_subagent_middleware(
             # ``chat_model`` on the pure path, else defer to the factory's
             # ``_ensure_chat_model()`` fallback (when ``chat_model=None``).
             create_context_editing_middleware(chat_model),
-            create_runtime_context_middleware(work_dir=sandboxed_dir),
+            # Sub-agents get no shell guidance: where commands may write.
+            create_runtime_context_middleware(
+                work_dir=sandboxed_dir, write_folders=sandboxed_writes
+            ),
             ToolErrorHandlerMiddleware(),
             TodoListMiddleware(),
             WindowsFilePathMiddleware(),
@@ -948,7 +961,7 @@ def _get_default_middleware(
             ``create_deep_agent``; with a backend, the skills listing lists
             them (none: no listing).
     """
-    from .backends import sandboxed_work_dir
+    from .backends import sandboxed_work_dir, sandboxed_write_folders
     from .middleware import (
         ConfigurableModelMiddleware,
         ContextOverflowMapperMiddleware,
@@ -1078,7 +1091,15 @@ def _get_default_middleware(
     ]
     if cfg.enable_scheduler and not for_async_subagent:
         mw.append(create_scheduler_middleware(workspace))
-    mw.append(create_runtime_context_middleware(work_dir=sandboxed_work_dir(backend)))
+    mw.append(
+        create_runtime_context_middleware(
+            work_dir=sandboxed_work_dir(backend),
+            # An async sub-agent gets no shell guidance either.
+            write_folders=(
+                sandboxed_write_folders(backend) if for_async_subagent else None
+            ),
+        )
+    )
     if memory_controls.memory_enabled:
         mw.append(memory_middleware)
     if memory_controls.worker_needed(worker_target):

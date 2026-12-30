@@ -136,6 +136,54 @@ def test_the_agents_python_is_named_only_when_left_out(left_out):
     assert not line.endswith(" ")
 
 
+@pytest.mark.parametrize("agent", ["the research environment", "a venv", None])
+def test_the_prompt_names_each_folder_commands_may_write_once(
+    monkeypatch, tmp_path, agent
+):
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    evo = evo_folders(tmp_path)
+    work = tmp_path / "repo" / "sub"
+    added, missing, big = tmp_path / "scratch", tmp_path / "gone", tmp_path / "big"
+    for folder in (work, added, big, evo["research_env"]):
+        folder.mkdir(parents=True)
+    agent_env = {
+        "the research environment": evo["research_env"],
+        "a venv": work / ".venv",
+        None: None,
+    }[agent]
+    scope = scope_of(
+        evo,
+        SessionFolders(work, None, None),
+        f"{added}, {missing}, {big}",
+        git_dir=tmp_path / "repo" / ".git",
+        agent_env=agent_env,
+    )
+    # Landlock left one added folder out of this run.
+    left_out = Note(NoteKind.LEFT_OUT, "Not writable.", resolved(big), True)
+    state = SandboxState("landlock", None, scope, agent_env, "", notes=(left_out,))
+
+    named = message.write_folders(state)
+
+    research = f"the research environment `{resolved(evo['research_env'])}`"
+    expected = [
+        research
+        + (" (the agent's Python)" if agent == "the research environment" else ""),
+        f"the repository's git folder `{resolved(tmp_path / 'repo' / '.git')}`",
+        # Only what is writable on this run: not the missing one, nor the one
+        # Landlock left out.
+        f"the folders added in `sandbox_writable_paths` (`{resolved(added)}`)",
+    ]
+    if agent == "a venv":
+        # Inside the work folder: covered by it already, so not named.
+        assert all(".venv" not in n for n in named)
+    assert named[: len(expected)] == expected
+    # The package caches, as one item.
+    (caches,) = [n for n in named if n.startswith("the package caches")]
+    assert f"`{resolved(home / '.cache')}`" in caches
+
+
 @POSIX
 @pytest.mark.parametrize("workspace", ["a project folder", "the home folder"])
 def test_a_landlock_run_after_apparmor_fits_one_line(monkeypatch, tmp_path, workspace):

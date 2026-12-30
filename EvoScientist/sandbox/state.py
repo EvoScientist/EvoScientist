@@ -91,6 +91,8 @@ class SandboxState:
     the next command. ``notes`` are a launcher's caveats (paths it cannot
     protect, a kernel gap). ``skipped`` are the reasons of the launchers
     tried before the one that decided (bubblewrap's, on a Landlock run).
+    ``repository`` is the top folder of the repository the work folder is a
+    subfolder of, whose other files commands cannot write.
     """
 
     launcher: str | None
@@ -100,6 +102,7 @@ class SandboxState:
     agent_python_note: str
     notes: tuple[Note, ...] = ()
     skipped: tuple[Reason, ...] = ()
+    repository: Path | None = None
 
     @property
     def on(self) -> bool:

@@ -182,6 +182,52 @@ def answered(value: object) -> View | None:
     )
 
 
+def write_folders(state: SandboxState) -> list[str]:
+    """The folders besides the work folder and ``$TMPDIR`` that commands may
+    write on this run, named for the agent's prompt, from the scope the state
+    was decided with (so the text stays the same for the session). A folder
+    from ``sandbox_writable_paths`` is named only while it is writable here:
+    not when missing, nor when Landlock left it out."""
+    if state.scope is None:
+        return []
+    scope = state.scope
+    work = next((e.path for e in scope.writable if e.role is Role.WORKSPACE), None)
+    left_out = {n.subject for n in state.notes if n.kind is NoteKind.LEFT_OUT}
+    entries = [*scope.writable, *scope.reopened]
+
+    def named_already(path: Path) -> bool:
+        # The work folder covers what lies in it.
+        return path in left_out or (
+            work is not None and (path == work or work in path.parents)
+        )
+
+    def paths(role: Role) -> list[Path]:
+        return list(
+            dict.fromkeys(
+                e.path for e in entries if e.role is role and not named_already(e.path)
+            )
+        )
+
+    named: list[str] = []
+    research, agent = paths(Role.RESEARCH_ENV), paths(Role.AGENT_ENV)
+    for path in research:
+        both = " (the agent's Python)" if path in agent else ""
+        named.append(f"the research environment `{path}`{both}")
+    named.extend(
+        f"the agent's Python environment `{p}`" for p in agent if p not in research
+    )
+    named.extend(f"the repository's git folder `{p}`" for p in paths(Role.GIT))
+    added = [p for p in paths(Role.USER_ADDED) if p.is_dir()]
+    if added:
+        listed = ", ".join(f"`{p}`" for p in added)
+        named.append(f"the folders added in `sandbox_writable_paths` ({listed})")
+    caches = [*paths(Role.CACHE), *paths(Role.PRIVATE_NODE)]
+    if caches:
+        named.append(f"the package caches ({', '.join(f'`{p}`' for p in caches)})")
+    named.extend(f"the system's temporary folder `{p}`" for p in paths(Role.USER_TEMP))
+    return named
+
+
 def facts_state(facts: object) -> SandboxState | None:
     """A process's facts as :func:`~EvoScientist.sandbox.process_facts`
     gives them (a server's record, a registration answer), as a state

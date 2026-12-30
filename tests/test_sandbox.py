@@ -1659,9 +1659,16 @@ def test_the_git_common_folder(monkeypatch, tmp_path):
     _git(main, "worktree", "add", "-q", str(tmp_path / "wt"))
     _git(main, "submodule", "add", "-q", str(lib), "mod")
 
-    assert sandbox.git_common_dir(main / "sub") == resolved(main / ".git")
-    assert sandbox.git_common_dir(tmp_path / "wt") == resolved(main / ".git")
-    assert sandbox.git_common_dir(main / "mod") == resolved(
-        main / ".git" / "modules" / "mod"
+    (main / "sub" / "deep").mkdir()
+
+    # The repository's top is named only for a subfolder of it.
+    git = resolved(main / ".git")
+    assert sandbox.git_folders(main) == (git, None)
+    assert sandbox.git_folders(main / "sub") == (git, resolved(main))
+    assert sandbox.git_folders(main / "sub" / "deep") == (git, resolved(main))
+    assert sandbox.git_folders(tmp_path / "wt") == (git, None)
+    assert sandbox.git_folders(main / "mod") == (
+        resolved(main / ".git" / "modules" / "mod"),
+        None,
     )
-    assert sandbox.git_common_dir(outside) is None
+    assert sandbox.git_folders(outside) == (None, None)
