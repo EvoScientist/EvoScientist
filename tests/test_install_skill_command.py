@@ -32,29 +32,6 @@ async def test_skills_table_shows_square_brackets(workspace):
 
 
 class TestInstallSkill:
-    @pytest.mark.parametrize(
-        ("source", "expected"),
-        [
-            (r".\samples\demo", r".\samples\demo"),
-            (r'"C:\My Skills\demo\"', "C:\\My Skills\\demo\\"),
-            (r"\\server\share\demo", r"\\server\share\demo"),
-        ],
-    )
-    async def test_windows_path_through_dispatch(self, workspace, source, expected):
-        from EvoScientist.commands import manager
-
-        ctx, _ = _ctx(workspace)
-        with (
-            patch(
-                "EvoScientist.tools.skills_manager.install_skill",
-                return_value={"error": "probe"},
-            ) as install,
-            patch("sys.platform", "win32"),
-        ):
-            await manager.execute(f"/install-skill {source} --local", ctx)
-        assert install.call_args.args == (expected,)
-        assert install.call_args.kwargs["global_install"] is False
-
     async def test_local_inside_folder_name_is_not_a_flag(self, workspace, monkeypatch):
         from EvoScientist.commands import manager
 

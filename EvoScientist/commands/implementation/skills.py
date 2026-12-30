@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import shlex
-import sys
 from typing import ClassVar
 
 from ...stream.console import PlainTable
@@ -92,18 +90,6 @@ class InstallSkill(Command):
     async def execute(self, ctx: CommandContext, args: list[str]) -> None:
         from ...cli.agent import _shorten_path
         from ...tools.skills_manager import install_skill
-
-        # The dispatcher's shell split consumes Windows path separators.
-        # Keep quote grouping, including a final backslash before a closing quote.
-        if sys.platform == "win32" and "\\" in ctx.raw_args:
-            lexer = shlex.shlex(ctx.raw_args, posix=True)
-            lexer.whitespace_split = True
-            lexer.commenters = ""
-            lexer.escape = ""
-            try:
-                args = list(lexer)
-            except ValueError:
-                args = ctx.raw_args.split()  # Unbalanced quotes, as in the dispatcher.
 
         local = "--local" in args
         source = " ".join(arg for arg in args if arg != "--local").strip()
