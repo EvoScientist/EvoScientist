@@ -978,11 +978,10 @@ def _signal(
                 continue
             if group == child.pid:
                 os.killpg(group, signal.SIGKILL if kill else signal.SIGTERM)
+            elif kill:
+                child.kill()
             elif group not in told:
-                if kill:
-                    child.kill()
-                else:
-                    child.terminate()
+                child.terminate()
             told.add(child.pid)
         except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
             pass
