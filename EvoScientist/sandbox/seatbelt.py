@@ -101,10 +101,10 @@ def arguments(scope: WriteScope) -> list[str]:
     """``sandbox-exec``'s options that confine a command to ``scope``.
 
     The paths are parameters, so no name is read as part of a rule. A rule goes
-    by the path, not the file, and the next command's scope follows the links it
-    finds. So the last rule keeps in place all that the scope was built from:
-    otherwise a command could rename the folder of a not-writable file and
-    change it there, or leave a link where a writable folder was.
+    by the path, not the file. So the last rule keeps in place all that the scope
+    was built from: otherwise a command could rename the folder of a not-writable
+    file and change it there, or leave a link where a writable folder was, which
+    the next start would follow.
     """
     rules, names = [_BASE], {}
 
