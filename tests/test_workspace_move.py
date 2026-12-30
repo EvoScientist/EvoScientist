@@ -4,13 +4,14 @@ folder to the new one, and nothing changed when it runs again."""
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from types import SimpleNamespace
 
 import aiosqlite
 import pytest
 
-from EvoScientist import sessions
+from EvoScientist import paths, sessions
 from EvoScientist.langgraph_dev import legacy_import, workspace_move
 from EvoScientist.langgraph_dev.assistants import chat_assistant_id
 from EvoScientist.memory import project
@@ -498,15 +499,41 @@ async def test_move_project_refuses_unregistered_old_into_registered_new(
     assert refused.value.code == "not_registered"
 
 
-async def test_move_project_finishes_move_cut_short_at_start(moving):
+@pytest.mark.parametrize("startup", [True, False], ids=["startup", "retry"])
+async def test_pending_move_resolves_destination_off_event_loop(
+    moving, monkeypatch, startup
+):
     projects, old, new, task = await _arrange(moving)
     projects.record_move(old.key, new.key)
+    loop_thread = threading.get_ident()
+    normalize = paths.normalize_path
 
-    await workspace_move.resume_pending_move()
+    def checked(path):
+        # On Windows, resolving even an absolute path can call os.getcwd().
+        assert threading.get_ident() != loop_thread
+        return normalize(path)
+
+    monkeypatch.setattr(paths, "normalize_path", checked)
+    if startup:
+        await workspace_move.resume_pending_move()
+    else:
+        report = await workspace_move.move_project(old, new)
+        assert report.resumed
 
     assert projects.pending_move() is None
     assert projects.is_registered(new.key)
     assert task["assistant_id"] == uuid.UUID(chat_assistant_id(new))
+
+
+async def test_invalid_pending_move_does_not_prevent_startup(moving, caplog):
+    projects, old, new, _task = await _arrange(moving)
+    invalid = new.key + "\x00"
+    projects.record_move(old.key, invalid)
+
+    await workspace_move.resume_pending_move()
+
+    assert projects.pending_move() == (old.key, invalid)
+    assert "Could not finish moving" in caplog.text
 
 
 async def test_move_project_refuses_other_move_while_one_is_pending(moving, tmp_path):

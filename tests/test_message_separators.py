@@ -325,29 +325,6 @@ def test_state_partial_discard_preserves_contiguous_resumed_text():
 
 
 @pytest.mark.asyncio
-async def test_selector_finish_flush_keeps_text_in_its_original_message():
-    from EvoScientist.stream.sink import SessionEventSink
-
-    sink = SessionEventSink()
-    sink.on_tool_selection_started(30)
-    out = await collect_events(
-        FakeV3Agent(
-            [
-                message_delta("Kept."),
-                message_finish(),
-                message_delta("Answer: "),
-                message_delta("{x"),
-                message_finish(),
-            ]
-        ),
-        events=sink,
-    )
-    text = "".join(e["content"] for e in out if e["type"] == "text")
-    assert text == next(e for e in out if e["type"] == "done")["response"]
-    assert text == "Kept.\n\nAnswer: {x"
-
-
-@pytest.mark.asyncio
 async def test_snapshot_messages_keep_distinct_paragraphs():
     from EvoScientist.stream.emitter import StreamEventEmitter
     from EvoScientist.stream.events import _SubagentRegistry, _V3EventProcessor

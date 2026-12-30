@@ -20,12 +20,12 @@ from email.message import EmailMessage
 from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from email.utils import parseaddr
+from email.utils import getaddresses, parseaddr
 from pathlib import Path
 
 from ..base import Channel, ChannelError, RawIncoming, attachment_filename
 from ..capabilities import EMAIL as EMAIL_CAPS
-from ..config import BaseChannelConfig
+from ..config import BaseChannelConfig, secret_field
 from ..mixins import PollingMixin
 
 logger = logging.getLogger(__name__)
@@ -50,18 +50,94 @@ def _strip_html(text: str) -> str:
     return html.unescape(text).strip()
 
 
+# The name each provider's mail servers put at the start of their
+# ``Authentication-Results`` header, by IMAP host.
+_AUTH_SERVERS = {
+    "imap.gmail.com": "mx.google.com",
+    "imap.googlemail.com": "mx.google.com",
+}
+
+
+def _parse_auth_results(header: str) -> tuple[str, list[tuple[str, str, dict]]]:
+    """An ``Authentication-Results`` header as the server that wrote it and its
+    ``(method, result, properties)`` entries."""
+    text = re.sub(r'"[^"]*"', "quoted", header)
+    while (stripped := re.sub(r"\([^()]*\)", " ", text)) != text:
+        text = stripped
+    server, *entries = text.lower().split(";")
+    checks = []
+    for entry in entries:
+        pairs = [token.partition("=")[::2] for token in entry.split()]
+        if pairs:
+            checks.append((*pairs[0], dict(pairs[1:])))
+    return (server.split() or [""])[0], checks
+
+
+def _covers(verified: str, domain: str) -> bool:
+    """Whether *verified* is *domain* or a parent of it, but no bare ``com``."""
+    return "." in verified and f".{domain}".endswith(f".{verified}")
+
+
+def _one_line(header) -> str:
+    """*header* without its line breaks: Python takes one in a quoted name for the
+    closing quote, and can then read an address in that name as the sender's."""
+    return re.sub(r"[\r\n]", "", str(header))
+
+
+def _sender_verified(msg, auth_server: str) -> bool:
+    """Whether the receiving mail server *auth_server* vouches that *msg* comes
+    from the domain in its ``From`` header, which anyone can write."""
+    senders = getaddresses([_one_line(v) for v in msg.get_all("From", [])])
+    results = msg.get_all("Authentication-Results", [])
+    if len(senders) != 1 or len(msg.get_all("Subject", [])) > 1 or not results:
+        return False
+    # Servers add their header on top; the sender can have written lower ones.
+    header = str(results[0])
+    # A quoted address or an escape is the sender's text, and could imitate a
+    # result.
+    if '"@' in header or "\\" in header:
+        return False
+    server, checks = _parse_auth_results(header)
+    if server != auth_server.lower():
+        return False
+    # Gmail breaks its lines after a ";" only: any other break is the sender's
+    # first line, which started with a space.
+    if server == "mx.google.com" and re.search(r"[^;\s]\s*\n", header):
+        return False
+    domain = senders[0][1].rpartition("@")[2].lower()
+    dmarc = [c for c in checks if c[0] == "dmarc" and c[1] in ("pass", "fail")]
+    if dmarc:
+        _, result, props = dmarc[0]
+        # rspamd names the domain that has the DMARC record, often a parent.
+        return (
+            len(dmarc) == 1
+            and result == "pass"
+            and _covers(props.get("header.from", ""), domain)
+        )
+    # No DMARC verdict: a signature by the sender's domain will do.
+    return any(
+        method == "dkim"
+        and result == "pass"
+        and _covers(
+            props.get("header.d") or props.get("header.i", "").rpartition("@")[2],
+            domain,
+        )
+        for method, result, props in checks
+    )
+
+
 @dataclass
 class EmailConfig(BaseChannelConfig):
     imap_host: str = ""
     imap_port: int = 993
     imap_username: str = ""
-    imap_password: str = ""
+    imap_password: str = secret_field()
     imap_mailbox: str = "INBOX"
     imap_use_ssl: bool = True
     smtp_host: str = ""
     smtp_port: int = 587
     smtp_username: str = ""
-    smtp_password: str = ""
+    smtp_password: str = secret_field()
     smtp_starttls: bool = (
         True  # True=STARTTLS (port 587), False=implicit SSL (port 465)
     )
@@ -70,6 +146,7 @@ class EmailConfig(BaseChannelConfig):
     mark_seen: bool = True
     max_body_chars: int = 12000
     subject_prefix: str = "Re: "
+    auth_server: str = ""
     text_chunk_limit: int = 4096
 
 
@@ -99,12 +176,20 @@ class EmailChannel(Channel, PollingMixin):
         self._processed_unseen_mids: set[bytes] = set()
         self._deferred_unseen_mids: dict[bytes, None] = {}
         self._imap_uidvalidity: bytes | None = None
+        self._refused: set[str] = set()
 
     async def start(self) -> None:
         cfg = self.config
         if not cfg.imap_host or not cfg.imap_username:
             raise ChannelError("Email imap_host and imap_username are required")
         gen = self._imap_generation
+        if self._restricts_senders() and not self._auth_server():
+            logger.warning(
+                "Email: the sender's address is not verified, so a forged From "
+                "header passes email_allowed_senders. To check it, see "
+                "email_auth_server in https://github.com/EvoScientist/EvoScientist"
+                "/blob/main/EvoScientist/channels/README.md#email-imap--smtp"
+            )
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, self._connect_imap_for, gen)
         if self._imap_generation != gen:
@@ -114,6 +199,21 @@ class EmailChannel(Channel, PollingMixin):
             f"Email channel started (IMAP: {cfg.imap_host}, poll {cfg.poll_interval}s)"
         )
         await self._start_polling()
+
+    def _restricts_senders(self) -> bool:
+        return bool(self.config.allowed_senders) and self.dm_policy != "open"
+
+    def _auth_server(self) -> str:
+        """The mail server whose sender check is trusted; empty for no check."""
+        # YAML reads an unquoted ``off`` as false and ``on`` as true.
+        name = str(self.config.auth_server).strip().lower()
+        if name in ("off", "false"):
+            return ""
+        known = _AUTH_SERVERS.get(self.config.imap_host.strip().lower(), "")
+        if name in ("on", "true"):
+            # No header can match this text, so all mail is refused.
+            return known or "an unknown server (name it in email_auth_server)"
+        return name or known
 
     async def _cleanup(self) -> None:
         with self._imap_lock:
@@ -223,9 +323,11 @@ class EmailChannel(Channel, PollingMixin):
                 self._discard_imap(conn)
                 return
             conn.login(cfg.imap_username, cfg.imap_password)
-            status, data = conn.select(cfg.imap_mailbox)
-            if status != "OK":
-                raise imaplib.IMAP4.error(f"SELECT {cfg.imap_mailbox} failed: {data}")
+            select_res = conn.select(cfg.imap_mailbox)
+            if isinstance(select_res, tuple) and select_res and select_res[0] != "OK":
+                raise imaplib.IMAP4.error(
+                    f"SELECT {cfg.imap_mailbox} failed: {select_res[1:]}"
+                )
             uidvalidity = self._read_uidvalidity(conn)
             with self._imap_lock:
                 if self._pending_imap is conn:
@@ -267,8 +369,10 @@ class EmailChannel(Channel, PollingMixin):
             conn = self._imap
         if conn is not None:
             try:
-                status, _ = conn.noop()
-                if status == "OK":
+                noop_res = conn.noop()
+                if noop_res is None or (
+                    isinstance(noop_res, tuple) and noop_res and noop_res[0] == "OK"
+                ):
                     return
             except Exception:
                 pass
@@ -348,7 +452,7 @@ class EmailChannel(Channel, PollingMixin):
                 conn = self._imap
                 uidvalidity = self._imap_uidvalidity
             results = []
-            use_uid = not self.config.mark_seen
+            use_uid = not self.config.mark_seen and callable(getattr(conn, "uid", None))
             try:
                 if use_uid:
                     st, data = conn.uid("SEARCH", None, "UNSEEN")
@@ -396,8 +500,59 @@ class EmailChannel(Channel, PollingMixin):
                         ):
                             self._defer_failed_mid(mid, gen, uidvalidity)
                             continue
-                        msg = email_lib.message_from_bytes(msg_data[0][1])
-                        from_name, from_addr = parseaddr(msg.get("From", ""))
+                        raw = msg_data[0][1]
+                        msg = email_lib.message_from_bytes(raw)
+                        from_name, from_addr = parseaddr(_one_line(msg.get("From", "")))
+                        if self._restricts_senders():
+                            auth_server = self._auth_server()
+                            listed = from_addr in self.config.allowed_senders
+                            # A server can read ``X-Note : hi``, or a stray CR or LF, as part
+                            # of a header that nobody signed. For Python, the text starts there.
+                            plain = re.match(
+                                rb"(([!-9;-~]+:|[ \t])[^\r\n]*\r\n)++(\r\n|\Z)", raw
+                            )
+                            accepted = listed and (
+                                not auth_server
+                                or (plain and _sender_verified(msg, auth_server))
+                            )
+                            # Refused mail that stays unread comes back at every poll.
+                            key = str(msg.get("Message-ID") or mid)
+                            if listed and not accepted and key not in self._refused:
+                                self._refused.add(key)
+                                logger.warning(
+                                    f"Email from {from_addr} ignored: no result from "
+                                    f"{auth_server} verifies its sender. If that address "
+                                    "really sent it, set up DKIM or DMARC for its domain, or "
+                                    "turn the check off with `EvoSci config set "
+                                    "email_auth_server off` and restart. Then have the email "
+                                    "sent again."
+                                )
+                            if not accepted:
+                                self._trace_event(
+                                    "inbound_refused",
+                                    sender_id=from_addr,
+                                    listed=listed,
+                                )
+                                self._clear_deferred_mid(mid, gen, uidvalidity)
+                                if self.config.mark_seen:
+                                    try:
+                                        conn.store(mid, "+FLAGS", "\\Seen")
+                                    except (
+                                        OSError,
+                                        EOFError,
+                                        imaplib.IMAP4.error,
+                                    ) as e:
+                                        logger.error(f"IMAP store \\Seen failed: {e}")
+                                        self._discard_imap(conn)
+                                        break
+                                elif use_uid:
+                                    with self._imap_lock:
+                                        if (
+                                            self._imap_generation == gen
+                                            and self._imap_uidvalidity == uidvalidity
+                                        ):
+                                            self._processed_unseen_mids.add(mid)
+                                continue
                         body = self._extract_body(msg)
                         if len(body) > self.config.max_body_chars:
                             body = (

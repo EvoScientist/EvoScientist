@@ -17,7 +17,7 @@ path, which then calls :meth:`ProviderStreamError.model_dump`
 Also lives here: the pure-function helpers the middleware uses to
 build the envelope (provider tag from ``ModelRequest.model``, SDK
 field extractors, env-driven API-key redaction). They stay next to
-:class:`ProviderStreamError` because the middleware is their only
+:class:`ProviderStreamError` because the middleware is their main
 consumer.
 """
 
@@ -177,12 +177,6 @@ def _redact_api_keys(message: str) -> str:
 # "openai/anthropic SDK, but not native" instead of getting a
 # misleading concrete tag. Update when a new routed provider is
 # added to ``models.py``.
-#
-# Related sibling: ``_PROVIDER_EXC_MODULE_PREFIXES`` in
-# ``middleware/error_normalization.py`` — the exception-side
-# provider allow-list. Adding a whole new provider SDK (not just a
-# new base_url routed through an existing one) means updating that
-# list too.
 
 _HOST_TO_PROVIDER: dict[str, str] = {
     "api.openai.com": "openai",

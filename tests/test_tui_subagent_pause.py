@@ -442,64 +442,27 @@ async def test_ctrl_c_on_the_widget_marks_only_the_asking_box_rejected(
     assert agent.next == ()
 
 
-@pytest.mark.parametrize(
-    ("other", "reads"),
-    [
-        ([_result(2, "sub-2a")], "success"),
-        ([], "interrupted"),
-    ],
-    ids=["finished with the same command", "another tool with the same arguments"],
-)
-async def test_only_an_open_call_of_the_asked_tool_marks_its_box(
-    monkeypatch, workspace, other, reads
+async def test_the_asking_box_is_found_by_its_open_call_not_by_the_arguments(
+    monkeypatch, workspace
 ):
-    """The second sub-agent works on. A call of its own that already has its
-    result, or that is another tool's, is not the one the approval names."""
+    """A card shows where its extra paths lead, not as the call named them, and
+    another sub-agent's finished call can have the same id."""
     no_config_rule(monkeypatch)
-    look_alike = {**_call(2, "sub-2a"), "args": {"command": "echo 1"}}
-    if not other:
-        look_alike["name"] = "run_in_background"
+    asked = approval_interrupt(1)
+    asked["action_requests"][0]["args"]["extra_write_paths"] = ["/data/out"]
+    same = {**_call(2), "args": asked["action_requests"][0]["args"]}
+    done = [_call(2, "sub-1"), _result(2, "sub-1")]
     turn = await ctrl_c_turn(
         monkeypatch,
         workspace,
-        [
-            [
-                *_sub_agent(1),
-                _sub_agent(2)[0],
-                look_alike,
-                *other,
-                _call(2),
-                approval_interrupt(1),
-            ],
-            FINISHED,
-        ],
+        [[_sub_agent(2)[0], *done, same, *_sub_agent(1), asked], FINISHED],
         parked_agent(name="task"),
         hold=asyncio.Event(),  # never set: the second sub-agent is still working
         when=lambda app: app._approval_future is not None,
     )
     assert {call: status for call, (status, _shown) in turn.tools.items()} == {
         "sub-1": "rejected",
-        "sub-2a": reads,
         "sub-2": "interrupted",
-    }
-
-
-async def test_two_boxes_asking_for_the_same_command_are_both_at_a_pause(
-    monkeypatch, workspace
-):
-    no_config_rule(monkeypatch)
-    same = {**_call(2), "args": {"command": "echo 1"}}
-    turn = await ctrl_c_turn(
-        monkeypatch,
-        workspace,
-        [[*_sub_agent(1), _sub_agent(2)[0], same, approval_interrupt(1)], FINISHED],
-        parked_agent(name="task"),
-        hold=asyncio.Event(),
-        when=lambda app: app._approval_future is not None,
-    )
-    assert {call: status for call, (status, _shown) in turn.tools.items()} == {
-        "sub-1": "rejected",
-        "sub-2": "rejected",
     }
 
 

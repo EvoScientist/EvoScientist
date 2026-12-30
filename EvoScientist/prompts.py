@@ -22,6 +22,8 @@ Style notes
 3. Skill internals belong in ``SKILL.md`` — keep here only *which* skill, *when*.
 """
 
+from dataclasses import dataclass
+
 # =============================================================================
 # Identity
 # =============================================================================
@@ -247,8 +249,8 @@ WRITING_GUIDELINES = """# Writing Guidelines
 # that matters to the agent.
 
 # Mode-independent core of the shell guidelines. ``{log_path}`` is the manual-
-# background redirect target: virtual ``/output.log`` (sandbox) or real
-# ``./output.log`` (dangerous mode, where ``/`` is the host root).
+# background redirect target: virtual ``/output.log``, or ``./output.log`` where
+# ``/`` is the host root (dangerous mode and a sandboxed run).
 _SHELL_GUIDELINES_CORE = """**Short commands** (< 30 seconds): Run directly
 ```bash
 python script.py
@@ -289,6 +291,57 @@ You operate on the **host filesystem with real absolute paths** — there is no 
 When using the `execute` tool for shell commands:
 
 **Limits**: Commands default to a 300s timeout (a deployment may override this default) and 100 KB output. For a known long command (e.g. a download), pass `timeout` (up to 3600s): `execute(command="wget ...", timeout=600)`. For unbounded tasks, use background execution (below)."""
+
+# Sandboxed run: real paths for commands and file tools alike. ``{work_dir}``
+# is the work folder's real path (the run folder in --mode=run).
+_SHELL_GUIDELINES_REAL_PATHS_HEADER = """# Shell Execution Guidelines
+
+**Paths**: Your work folder is `{work_dir}`. Commands and file tools take the same paths: a path in the work folder, written in full or relative to it (`report.md` and `{work_dir}/report.md` are the same file). File tools reach the work folder, `/skills/` and `/memories/`; reach any other file with commands.
+
+**Skills and memories in commands**: `/skills/` and `/memories/` exist only for the file tools. In commands, use the real folders: skills are in {skills_dirs} (the first that has a skill wins), memories in `{memories_dir}`. `/large_tool_results/` and `/conversation_history/` are folders in the work folder: in commands, leave out the leading `/`.
+
+**Sandbox**: Commands run in a sandbox. They can read anywhere, but write only in the work folder, `$TMPDIR` (not `/tmp`) and a few other folders. When a command must write elsewhere, write in the work folder instead, ask the user to add the folder to `sandbox_writable_paths` in their config, or, where a person approves commands, call `execute` again with `extra_write_paths`.{landlock}
+
+When using the `execute` tool for shell commands:
+
+**Sandbox limits**: Commands default to a 300s timeout (a deployment may override this default) and 100 KB output. For a known long command (e.g. a download), pass `timeout` (up to 3600s): `execute(command="wget ...", timeout=600)`. For unbounded tasks, use background execution (below)."""
+
+_SHELL_GUIDELINES_LANDLOCK = " `chmod` and `chown` are refused here."
+
+
+@dataclass(frozen=True)
+class SandboxedRun:
+    """What the prompt of a sandboxed run names: the work folder's real path,
+    the skills folders in the order they are searched, the memories folder,
+    and the launcher."""
+
+    work_dir: str
+    skills_dirs: tuple[str, ...]
+    memories_dir: str
+    launcher: str
+
+
+def _sandboxed_shell_guidelines(run: SandboxedRun) -> str:
+    header = _SHELL_GUIDELINES_REAL_PATHS_HEADER.format(
+        work_dir=run.work_dir,
+        skills_dirs=", ".join(f"`{folder}`" for folder in run.skills_dirs),
+        memories_dir=run.memories_dir,
+        landlock=_SHELL_GUIDELINES_LANDLOCK if run.launcher == "landlock" else "",
+    )
+    body = _SHELL_GUIDELINES_CORE.format(log_path="./output.log")
+    return f"{header}\n\n{body}\n"
+
+
+def workspace_root_phrase(work_dir: str | None) -> str:
+    """How a nested agent's prompt names the root of its file tools: the
+    work folder's real path on a sandboxed run (*work_dir*), else ``/``."""
+    if work_dir is None:
+        return "the workspace (`/`)"
+    return (
+        f"the workspace `{work_dir}`: name a file by its full path or by its "
+        "path relative to the workspace"
+    )
+
 
 _SHELL_GUIDELINES_DANGEROUS_FOOTER = """
 
@@ -427,9 +480,11 @@ reports that a command was **blocked** (for example piping downloaded content in
 shell), decide what should happen rather than treating the task as failed:
 - If the command is not actually needed, tell the sub-agent a safer approach via
   `update_async_task(task_id, ...)`.
-- If it IS needed, get the user's decision first (ask them when you are able to), then
-  re-dispatch with `update_async_task(task_id, ...)` describing the approved step. That
-  starts a fresh run on the same thread, so the sub-agent keeps its context.
+- If it IS needed, run it yourself with `execute` and continue the sub-agent with
+  `update_async_task(task_id, ...)`, saying the step is done. Where approvals are on,
+  the user approves both calls before they run, so don't also ask them first. If your
+  own `execute` refuses it too, have the script downloaded to a file and run from
+  there, or tell the user what to run.
 - Never silently drop the task because one command was refused.
 """
 
@@ -477,6 +532,7 @@ def get_system_prompt(
     dangerous: bool = False,
     cwd: str | None = None,
     bash_on_windows: bool = False,
+    sandboxed: SandboxedRun | None = None,
 ) -> str:
     """Generate the complete static system prompt.
 
@@ -486,7 +542,7 @@ def get_system_prompt(
     2. :data:`EXPERIMENT_WORKFLOW`
     3. :data:`REPORT_TEMPLATE`
     4. :data:`WRITING_GUIDELINES`
-    5. :data:`SHELL_GUIDELINES` (or :data:`SHELL_GUIDELINES_DANGEROUS`)
+    5. :data:`SHELL_GUIDELINES` (or those of the modes below)
     6. :data:`DELEGATION_STRATEGY`
     7. :data:`ASYNC_NOTIFICATIONS`
 
@@ -498,23 +554,27 @@ def get_system_prompt(
 
     Args:
         dangerous: When True, use the real-filesystem shell guidance
-            (no virtual workspace) instead of the sandboxed default.
+            (no virtual workspace) instead of the default.
         cwd: Real absolute working directory shown to the agent in
             dangerous mode. Falls back to ``.`` when not provided.
         bash_on_windows: The agent's commands run in Git Bash on Windows
             (:func:`EvoScientist.agent_shell.uses_bash`); the guidelines say
             so, and dangerous mode shows Windows paths with forward slashes.
+        sandboxed: Set on a sandboxed run, whose commands and file tools use
+            real paths: the guidelines name its folders instead of a virtual
+            ``/`` workspace.
 
     Returns:
         Combined static system prompt string.
     """
-    shell_guidelines = (
-        _build_shell_guidelines(
+    if sandboxed is not None:
+        shell_guidelines = _sandboxed_shell_guidelines(sandboxed)
+    elif dangerous or bash_on_windows:
+        shell_guidelines = _build_shell_guidelines(
             dangerous=dangerous, cwd=cwd, bash_on_windows=bash_on_windows
         )
-        if dangerous or bash_on_windows
-        else SHELL_GUIDELINES
-    )
+    else:
+        shell_guidelines = SHELL_GUIDELINES
     sections = [
         EVOSCIENTIST_IDENTITY,
         EXPERIMENT_WORKFLOW,

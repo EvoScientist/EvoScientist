@@ -13,6 +13,7 @@ import pytest
 import typer
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph_sdk.errors import NotFoundError
+from rich.console import Console
 
 from EvoScientist.gateway import (
     GraphTarget,
@@ -492,19 +493,34 @@ def test_cmd_run_passes_local_graph_gateway(monkeypatch):
     assert seen["gateway"].thread_store is thread_store
 
 
-def test_cmd_run_converts_stream_failure_to_controlled_exit(monkeypatch):
+@pytest.mark.parametrize(
+    ("message", "event_first", "about_the_key"),
+    [
+        ("provider unavailable [x]", False, False),
+        ("400 - reason: API_KEY_INVALID", True, True),
+    ],
+)
+def test_cmd_run_converts_stream_failure_to_controlled_exit(
+    monkeypatch, message, event_first, about_the_key
+):
     from EvoScientist.cli import interactive
+    from EvoScientist.stream import display
+
+    provider_error = RuntimeError(message)
+
+    async def fail(_request):
+        yield {"type": "text", "content": "Half an answer"}
+        if event_first:  # as the gateways do
+            yield {"type": "error", "message": message}
+        raise provider_error
 
     runtime_gateways = RuntimeGateways(
         thread_store=FakeThreadStore(),
-        graph_gateway=FakeGraphGateway(),
+        graph_gateway=FakeGraphGateway(stream=fail),
     )
-    provider_error = RuntimeError("provider unavailable")
-    monkeypatch.setattr(
-        interactive,
-        "run_streaming",
-        MagicMock(side_effect=provider_error),
-    )
+    console = Console(record=True, width=200)
+    monkeypatch.setattr(interactive, "console", console)
+    monkeypatch.setattr(display, "console", console)
 
     with pytest.raises(typer.Exit) as exc_info:
         interactive.cmd_run(
@@ -518,6 +534,10 @@ def test_cmd_run_converts_stream_failure_to_controlled_exit(monkeypatch):
 
     assert exc_info.value.exit_code == 1
     assert exc_info.value.__cause__ is provider_error
+    out = console.export_text()
+    assert f"Error: {message}" in out.splitlines()
+    assert out.count(message) == 1
+    assert ("EvoSci onboard" in out) is about_the_key
 
 
 async def test_langgraph_server_thread_store_delegates_to_sdk_threads():
@@ -1184,17 +1204,8 @@ class _RecordingSessionEvents:
     def __init__(self) -> None:
         self.calls: list[tuple] = []
 
-    def on_tool_selection_started(self, total_tools: int) -> None:
-        self.calls.append(("started", total_tools))
-
-    def on_tool_selection(self, selected, total_tools: int) -> None:
-        self.calls.append(("selection", list(selected), total_tools))
-
-    def on_tool_selection_ended(self) -> None:
-        self.calls.append(("ended",))
-
     def emit_fallback_notice(self, text: str, style: str = "yellow") -> None:
-        self.calls.append(("fallback", text, style))
+        self.calls.append((text, style))
 
 
 def _custom_stream_event(payload: object) -> dict:
@@ -1204,27 +1215,10 @@ def _custom_stream_event(payload: object) -> dict:
 async def test_langgraph_server_gateway_delivers_custom_middleware_events():
     """Tagged middleware payloads on the ``custom`` channel reach the
     gateway's ``events`` sink — the delivery path for server-side
-    tool-selection / fallback narration (StreamBroadcastSink mirror)."""
+    fallback narration (StreamBroadcastSink mirror)."""
     stream = FakeLangGraphThreadStream(
         "abc12345",
         events=[
-            _custom_stream_event(
-                {
-                    "evoscientist": {
-                        "kind": "tool_selection_started",
-                        "total_tools": 9,
-                    }
-                }
-            ),
-            _custom_stream_event(
-                {
-                    "evoscientist": {
-                        "kind": "tool_selection",
-                        "selected": ["read_file"],
-                        "total_tools": 9,
-                    }
-                }
-            ),
             {
                 "method": "messages",
                 "params": {
@@ -1244,7 +1238,6 @@ async def test_langgraph_server_gateway_delivers_custom_middleware_events():
                     }
                 }
             ),
-            _custom_stream_event({"evoscientist": {"kind": "tool_selection_ended"}}),
             {
                 "method": "messages",
                 "params": {
@@ -1259,10 +1252,7 @@ async def test_langgraph_server_gateway_delivers_custom_middleware_events():
         states={"abc12345": {"values": {}}},
         streams={"abc12345": stream},
     )
-    # Real session sink: fallback renders via the callback; tool-selection
-    # writes are only recorded, and the gateway must poll the read side and
-    # emit a tool_selection event (frontends render that event type on both
-    # backends).
+    # Real session sink: fallback renders via the callback.
     fallback_lines: list[tuple[str, str]] = []
     from EvoScientist.stream.sink import SessionEventSink
 
@@ -1281,41 +1271,23 @@ async def test_langgraph_server_gateway_delivers_custom_middleware_events():
         )
     ]
 
-    # Fallback notice rendered via the sink's display callback...
     assert fallback_lines == [("fb", "red")]
-    # ...and the pending tool selection was polled off the read side and
-    # yielded as a stream event in the same shape the local path emits.
-    assert {
-        "type": "tool_selection",
-        "tools": ["read_file"],
-    } in events
-    # The selection is decided before the model produces text, so its
-    # event must reach the stream before the first text delta.
-    tool_selection_idx = events.index(
-        {"type": "tool_selection", "tools": ["read_file"]}
-    )
-    first_text_idx = next(i for i, e in enumerate(events) if e["type"] == "text")
-    assert tool_selection_idx < first_text_idx
     # Normal graph events unaffected.
-    assert [e["type"] for e in events if e["type"] != "tool_selection"] == [
-        "text",
-        "done",
-    ]
+    assert [e["type"] for e in events] == ["text", "done"]
 
 
 async def test_langgraph_server_gateway_ignores_untagged_custom_events():
-    """Custom-channel traffic without the middleware tag is not ours — it
-    must be ignored, and malformed tagged payloads degrade to silence
-    instead of failing the run."""
+    """Custom-channel traffic without the middleware tag is not ours, and a
+    tagged event may be of a kind that only an older server sends: both are
+    ignored instead of failing the run."""
     stream = FakeLangGraphThreadStream(
         "abc12345",
         events=[
-            _custom_stream_event({"someone_else": {"kind": "tool_selection_started"}}),
-            _custom_stream_event({"evoscientist": {"kind": "tool_selection_started"}}),
+            _custom_stream_event({"someone_else": {"kind": "fallback_notice"}}),
             _custom_stream_event(
-                {"evoscientist": {"kind": "tool_selection", "selected": "not-a-list"}}
+                {"evoscientist": {"kind": "tool_selection_started", "total_tools": 9}}
             ),
-            _custom_stream_event({"evoscientist": {"kind": "unknown_kind"}}),
+            _custom_stream_event({"evoscientist": "not-a-mapping"}),
             {
                 "method": "messages",
                 "params": {
@@ -1343,21 +1315,20 @@ async def test_langgraph_server_gateway_ignores_untagged_custom_events():
         )
     ]
 
-    # Untagged traffic, missing fields (started without total_tools),
-    # wrong-typed fields (selected not a list), and unknown kinds all
-    # degrade to silence — nothing dispatches, run completes.
     assert sink.calls == []
     assert events[-1]["type"] == "done"
 
 
-async def test_langgraph_server_gateway_custom_events_dropped_headless():
-    """``events=None`` (headless single-shot) must drop custom payloads
-    silently — no crash, run completes."""
+@pytest.mark.parametrize(
+    "sink", [None, MagicMock(**{"emit_fallback_notice.side_effect": OSError})]
+)
+async def test_a_notice_that_cannot_be_shown_does_not_end_the_run(sink):
+    """A headless run has no sink, and a closed terminal refuses the text."""
     stream = FakeLangGraphThreadStream(
         "abc12345",
         events=[
             _custom_stream_event(
-                {"evoscientist": {"kind": "tool_selection_started", "total_tools": 1}}
+                {"evoscientist": {"kind": "fallback_notice", "text": "fb"}}
             ),
             {
                 "method": "messages",
@@ -1374,7 +1345,7 @@ async def test_langgraph_server_gateway_custom_events_dropped_headless():
         streams={"abc12345": stream},
     )
     gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=FakeLangGraphClient(threads)),
+        LangGraphServerThreadStore(client=FakeLangGraphClient(threads)), events=sink
     )
 
     events = [

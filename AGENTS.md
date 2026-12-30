@@ -139,7 +139,7 @@ Keep docs human-readable, accurate, and durable.
 | `EvoScientist/gateway/` | UI-agnostic runtime layer bridging local in-process runs and the shared LangGraph server |
 | `EvoScientist/subagents/` | Built-in sub-agent YAML specs and expert containers |
 | `EvoScientist/memory/` | Cross-session profile memory, observation extraction/linking, and AutoSkills distillation |
-| `EvoScientist/middleware/` | Memory injection, context editing/overflow, summarization, tool selection, model fallback and retry, `ask_user`, goal/rubric |
+| `EvoScientist/middleware/` | Memory injection, context editing/overflow, summarization, MCP tool search, model fallback and retry, `ask_user`, goal/rubric |
 | `EvoScientist/channels/` | Unified message bus, middleware pipeline, and messaging platform adapters |
 | `EvoScientist/mcp/` | `mcp.yaml` config, client lifecycle, wildcard tool filtering, and per-agent tool routing |
 | `EvoScientist/cron/`, `proactive/` | Cron scheduled tasks and proactive channel follow-ups |

@@ -16,7 +16,6 @@ pytest.importorskip("textual")
 
 from langchain_core.messages import AIMessage
 
-from EvoScientist.cli.widgets.approval_widget import ApprovalWidget
 from EvoScientist.cli.widgets.tool_call_widget import ToolCallWidget
 from EvoScientist.gateway import RuntimeGateways
 from EvoScientist.stream import display as display_mod
@@ -116,6 +115,8 @@ async def capture_app(monkeypatch, workspace, *, show_thinking: bool = False) ->
             "EvoTextualInteractiveApp was not captured — _no_run was never "
             "called, meaning the factory crashed before constructing the app."
         )
+    # Whatever the developer's TEXTUAL_ANIMATIONS says.
+    app.animation_level = "full"
     return app
 
 
@@ -137,7 +138,28 @@ def approval_interrupt(n: int) -> dict:
     return {
         "type": "interrupt",
         "interrupt_id": f"approval-{n}",
-        "action_requests": [{"name": "execute", "args": {"command": f"echo {n}"}}],
+        "action_requests": [
+            {
+                "name": "execute",
+                "args": {"command": f"echo {n}"},
+                "tool_call_id": f"sub-{n}",
+            }
+        ],
+    }
+
+
+def choices_interrupt(*questions: list[str]) -> dict:
+    """The stream event for multiple-choice questions, each a list of choices."""
+    return {
+        **ASK,
+        "questions": [
+            {
+                "question": f"{choices[0]}?",
+                "type": "multiple_choice",
+                "choices": [{"value": choice} for choice in choices],
+            }
+            for choices in questions
+        ],
     }
 
 
@@ -200,6 +222,7 @@ async def ctrl_c_turn(
     again_when=None,
     stream=None,
     press=True,
+    size=(80, 24),
 ):
     """Run a turn as the app's turn task and press Ctrl+C once ``when(app)``
     holds; with ``again_when``, press it a second time once that holds.
@@ -209,7 +232,7 @@ async def ctrl_c_turn(
         stream=stream or scripted_stream(script, hold=hold), checkpoint=agent
     )
     try:
-        async with app.run_test(size=(80, 24)) as pilot:
+        async with app.run_test(size=size) as pilot:
             await pilot.pause()
             app._runtime_gateways = RuntimeGateways(
                 thread_store=gateway.thread_store, graph_gateway=gateway
@@ -249,7 +272,8 @@ async def ctrl_c_turn(
                 for widget in app.query(ToolCallWidget)
             }
             input_off = app.query_one("#prompt").disabled
-            approvals_left = len(list(app.query(ApprovalWidget)))
+            input_title = app.query_one("#input-row").border_title
+            dialogs_left = len(app.query("ApprovalWidget, AskUserWidget"))
             session_grant = app._hitl_auto_approve
     finally:
         display_mod.discard_stream_cancel()
@@ -259,7 +283,8 @@ async def ctrl_c_turn(
         cancelled=task.cancelled(),
         cancel_requests=task.cancelling(),
         input_off=input_off,
-        approvals_left=approvals_left,
+        input_title=input_title,
+        dialogs_left=dialogs_left,
         session_grant=session_grant,
     )
 
