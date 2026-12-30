@@ -222,10 +222,10 @@ def test_state_is_off_with_its_reason_and_the_launch_is_unchanged(
     assert not box.state.on
     assert box.state.reason.code is code
     if launchers == "unavailable":
-        # Every launcher's cause, then once what that means.
-        assert box.state.reason.text == (
-            "no bwrap blocked Commands run without the sandbox."
-        )
+        # The last launcher's cause and once what that means; the earlier
+        # ones kept apart, for the start-up line and its links.
+        assert box.state.reason.text == "blocked Commands run without the sandbox."
+        assert box.state.skipped == (sandbox.Reason(Code.BWRAP_MISSING, "no bwrap"),)
     from EvoScientist.agent_shell import ShellLaunch
 
     launch = ShellLaunch(args="echo hi", env=None)
@@ -304,14 +304,15 @@ def test_the_tmpdir_folder_goes_into_a_short_inherited_tmpdir(
 
 
 def test_the_launchers_session_check_gives_the_states_notes(monkeypatch, tmp_path):
-    stand_in = use_launcher(monkeypatch, Checked(("skills/ stays writable",)))
+    note = sandbox.Note(sandbox.NoteKind.UNPROTECTED, "skills/ stays writable")
+    stand_in = use_launcher(monkeypatch, Checked((note,)))
     work = tmp_path / "ws"
     work.mkdir()
 
     state = sandbox.for_session(work, None, None, dangerous=False).state
 
     assert state.on
-    assert state.notes == ("skills/ stays writable",)
+    assert state.notes == (note,)
     assert stand_in.scopes == [state.scope]
 
 

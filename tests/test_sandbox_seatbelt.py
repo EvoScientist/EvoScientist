@@ -82,7 +82,8 @@ def work(monkeypatch, tmp_path, home):
         pytest.skip("Seatbelt is the macOS launcher")
     monkeypatch.setenv(sandbox.OPT_IN, "1")
     monkeypatch.setattr(launcher_mod, "LAUNCHERS", REAL_LAUNCHERS)
-    launcher, reason = launcher_mod.pick()
+    picked = launcher_mod.pick()
+    launcher, reason = picked.launcher, picked.reason
     if launcher is None:
         if os.environ.get("EVO_TEST_SEATBELT") == "required":
             pytest.fail(f"Seatbelt cannot start: {reason.text}")

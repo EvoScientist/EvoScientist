@@ -31,7 +31,7 @@ from EvoScientist.sandbox.scope import (
     listed_files,
     resolved,
 )
-from EvoScientist.sandbox.state import Code
+from EvoScientist.sandbox.state import Code, Note, NoteKind
 from tests.fakes.sandbox import (
     LINKED_ENTRIES,
     POSIX,
@@ -404,8 +404,13 @@ def test_a_linked_start_up_file_keeps_the_sandbox_on_and_is_named(
     args = bw.arguments(["true"], scope, [])
 
     assert checked == (
-        f"{startup.path} is a link in a folder commands may write, so a command "
-        "can replace it.",
+        Note(
+            NoteKind.LINKED_STARTUP,
+            f"{startup.path} is a link in a folder commands may write, so a "
+            "command can replace it.",
+            startup.path,
+            startup.kind is Kind.DIR,
+        ),
     )
     assert bw.Bubblewrap().refusal(scope) is None
     # What it leads to stays read-only, unless that is the workspace itself.
@@ -426,8 +431,14 @@ def test_a_linked_zdotdir_is_named_once_for_its_files(monkeypatch, tmp_path, hom
     checked = bw.Bubblewrap().check(scope)
 
     assert checked == (
-        f"{home / 'zdot'} is a link in a folder commands may write, so a command "
-        f"can replace it and change {zsh[0].link}.",
+        Note(
+            NoteKind.LINKED_STARTUP,
+            f"{home / 'zdot'} is a link in a folder commands may write, so a "
+            f"command can replace it and change {zsh[0].link}.",
+            home / "zdot",
+            # A folder on the way to the listed files.
+            True,
+        ),
     )
 
 
@@ -592,7 +603,7 @@ def test_an_extra_path_that_does_not_exist_is_refused(tmp_path, home):
         ("the official image", Code.OFFICIAL_IMAGE, False),
         ("no bwrap", Code.BWRAP_MISSING, False),
         ("a container", Code.IN_CONTAINER, False),
-        ("AppArmor's restriction", Code.USERNS_BLOCKED, True),
+        ("AppArmor's restriction", Code.APPARMOR_USERNS, True),
         ("anything else", Code.USERNS_BLOCKED, False),
     ],
 )
@@ -649,10 +660,10 @@ def test_ubuntus_apparmor_restriction_hands_over_to_landlock(monkeypatch, tmp_pa
     reason = bw.Bubblewrap().probe()
     state = sandbox.for_session(work, None, None, dangerous=False).state
 
-    assert reason.code is Code.USERNS_BLOCKED
+    assert reason.code is Code.APPARMOR_USERNS
     assert "AppArmor" in reason.text
     assert state.launcher == "landlock"
-    assert "bubblewrap cannot start here (userns_blocked)" in state.notes[0]
+    assert state.skipped == (reason,)
 
 
 # --------------------------------------------------------------------------- #
@@ -733,7 +744,8 @@ def work(monkeypatch, tmp_path, home):
     """The sandbox on with the registered launcher, or a skip (a failure in
     the CI job) where bubblewrap cannot start."""
     _turn_on(monkeypatch)
-    launcher, reason = launcher_mod.pick()
+    picked = launcher_mod.pick()
+    launcher, reason = picked.launcher, picked.reason
     if launcher is None:
         if os.environ.get("EVO_TEST_BWRAP") == "required":
             pytest.fail(f"bubblewrap cannot start: {reason.text}")

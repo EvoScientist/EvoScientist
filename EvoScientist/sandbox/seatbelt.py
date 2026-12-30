@@ -22,7 +22,7 @@ from .scope import (
     is_kept,
     way,
 )
-from .state import Code, Reason
+from .state import Code, Note, Reason
 
 # By its full path: a command could put another one on PATH.
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
@@ -89,7 +89,7 @@ class Seatbelt:
             failure = f"exits {result.returncode} at start: {said}"
         return Reason(Code.SANDBOX_EXEC_FAILED, f"{SANDBOX_EXEC} {failure}")
 
-    def check(self, scope: WriteScope) -> tuple[str, ...]:
+    def check(self, scope: WriteScope) -> tuple[Note, ...]:
         return ()
 
     def refusal(self, scope: WriteScope) -> None:

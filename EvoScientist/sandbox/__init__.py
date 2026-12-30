@@ -39,7 +39,7 @@ from .scope import (
     build_scope,
     resolved,
 )
-from .state import RESTART, Code, Reason, SandboxState
+from .state import RESTART, Code, Note, NoteKind, Reason, SandboxState
 
 if TYPE_CHECKING:
     from ..agent_shell import ShellLaunch
@@ -50,6 +50,8 @@ __all__ = [
     "Entry",
     "Kind",
     "Launcher",
+    "Note",
+    "NoteKind",
     "Reason",
     "Role",
     "Sandbox",
@@ -361,13 +363,16 @@ class Sandbox:
         self._dangerous = dangerous
         self._session: _Session | None = None
 
-    def _off(self, code: Code, text: str) -> SandboxState:
+    def _off(
+        self, code: Code, text: str, skipped: tuple[Reason, ...] = ()
+    ) -> SandboxState:
         return SandboxState(
             launcher=None,
             reason=Reason(code, text),
             scope=None,
             agent_python=None,
             agent_python_note="",
+            skipped=skipped,
         )
 
     @functools.cached_property
@@ -388,10 +393,11 @@ class Sandbox:
                 Code.DANGEROUS_MODE,
                 "dangerous_mode is on, so commands run without the sandbox.",
             )
-        launcher, reason = pick()
+        picked = pick()
+        launcher, skipped = picked.launcher, picked.skipped
         if launcher is None:
-            assert reason is not None
-            return self._off(reason.code, reason.text)
+            assert picked.reason is not None
+            return self._off(picked.reason.code, picked.reason.text, skipped)
         try:
             tmpdir = _process_tmpdir()
         except OSError as exc:
@@ -399,6 +405,7 @@ class Sandbox:
                 Code.TMPDIR_UNAVAILABLE,
                 f"Could not create the commands' temporary folder in {TMP_ROOT} "
                 f"({exc}). {_tmp_fix(exc)}, then {RESTART}.",
+                skipped,
             )
         from ..config.settings import load_config
         from ..setup.research_env import agent_python
@@ -431,7 +438,7 @@ class Sandbox:
         self._session = session
         checked = launcher.check(scope)
         if isinstance(checked, Reason):
-            return self._off(checked.code, checked.text)
+            return self._off(checked.code, checked.text, skipped)
         return SandboxState(
             launcher=launcher.name,
             reason=None,
@@ -439,6 +446,7 @@ class Sandbox:
             agent_python=agent_env,
             agent_python_note=note,
             notes=tuple(checked),
+            skipped=skipped,
         )
 
     def _scope(self, extra: Sequence[str] = ()) -> WriteScope:

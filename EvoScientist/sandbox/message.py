@@ -1,0 +1,203 @@
+"""The words every surface shows for a sandbox state.
+
+One line for the state (which sandbox, or why there is none and where the
+guide says what to do), and the v0.5.0 notice for a run without one. The
+full sentences stay in the state; the line names each caveat in a word and
+links the guide's section, whose anchor ids are fixed (a test checks that
+each one exists).
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+from .scope import Role, resolved
+from .state import Code, Note, NoteKind, Reason, SandboxState
+
+DOCS_URL = (
+    "https://github.com/EvoScientist/EvoScientist/blob/main/docs/guides/sandbox.md"
+)
+UPGRADE_ANCHOR = "v0-5-0"
+
+_ANCHORS: dict[Code, str] = {
+    Code.DANGEROUS_MODE: "dangerous-mode",
+    Code.TMPDIR_UNAVAILABLE: "temporary-folder",
+    Code.SANDBOX_EXEC_MISSING: "macos",
+    Code.SANDBOX_EXEC_FAILED: "macos",
+    Code.ALREADY_SANDBOXED: "macos-already-sandboxed",
+    Code.BWRAP_MISSING: "install-bubblewrap",
+    Code.APPARMOR_USERNS: "ubuntu-apparmor",
+    Code.USERNS_BLOCKED: "user-namespaces",
+    Code.IN_CONTAINER: "containers",
+    Code.OFFICIAL_IMAGE: "docker",
+    Code.PROTECTED_LINK: "protected-links",
+    Code.LANDLOCK_UNAVAILABLE: "landlock",
+    Code.WORKSPACE_HOLDS_HOME: "landlock-workspace",
+    Code.WORKSPACE_HOLDS_EVOSCIENTIST: "landlock-workspace",
+}
+# No launcher: native Windows, or a platform none was written for.
+_NO_LAUNCHER_ANCHORS = {"win32": "windows"}
+_NO_LAUNCHER_ANCHOR = "other-platforms"
+
+_NOTE_ANCHORS: dict[NoteKind, str] = {
+    NoteKind.UNPROTECTED: "landlock-limits",
+    NoteKind.LEFT_OUT: "landlock-limits",
+    NoteKind.NINE_P: "landlock-limits",
+    NoteKind.OWN_PYTHON: "landlock-limits",
+    NoteKind.TRUNCATION: "landlock-limits",
+    NoteKind.ROOT: "landlock-limits",
+    NoteKind.LINKED_STARTUP: "linked-start-up-files",
+}
+
+# bubblewrap's reasons in a few words, for a run that went on to Landlock
+# (or found no launcher): the guide's section has the fix.
+_SKIPPED_WORDS: dict[Code, str] = {
+    Code.BWRAP_MISSING: "bubblewrap is not installed",
+    Code.APPARMOR_USERNS: (
+        "bubblewrap is blocked by Ubuntu's AppArmor restriction (an "
+        "administrator can allow it)"
+    ),
+    Code.USERNS_BLOCKED: (
+        "bubblewrap cannot start here (user namespaces may be turned off)"
+    ),
+    Code.IN_CONTAINER: "bubblewrap cannot start inside this container",
+}
+
+_LAUNCHER_NAMES = {"bubblewrap": "bubblewrap", "landlock": "Landlock"}
+
+# Caveats without a path, named in a word.
+_NOTE_WORDS: dict[NoteKind, str] = {
+    NoteKind.OWN_PYTHON: "EvoScientist's Python",
+    NoteKind.TRUNCATION: "truncation by path",
+    NoteKind.ROOT: "root's privileges",
+}
+_NOT_PROTECTED = (
+    NoteKind.UNPROTECTED,
+    NoteKind.LINKED_STARTUP,
+    NoteKind.OWN_PYTHON,
+    NoteKind.TRUNCATION,
+    NoteKind.ROOT,
+)
+
+
+def docs_link(anchor: str) -> str:
+    return f"{DOCS_URL}#{anchor}"
+
+
+def reason_anchor(code: Code, platform: str | None = None) -> str | None:
+    """The guide's section for ``code``, or None for a code it has none for."""
+    if code is Code.NO_LAUNCHER:
+        platform = platform or sys.platform
+        return _NO_LAUNCHER_ANCHORS.get(platform, _NO_LAUNCHER_ANCHOR)
+    return _ANCHORS.get(code)
+
+
+def note_anchor(kind: NoteKind) -> str:
+    return _NOTE_ANCHORS[kind]
+
+
+def describe(state: SandboxState, *, platform: str | None = None) -> str:
+    """The state in one line: the sandbox and what it leaves out, or the
+    reason there is none with the guide's section for it."""
+    skipped = " ".join(_skipped(r, platform) for r in state.skipped)
+    if not state.on:
+        assert state.reason is not None
+        parts = ["Sandbox: off.", skipped, state.reason.text]
+        anchor = reason_anchor(state.reason.code, platform)
+        if anchor is not None:
+            parts.append(f"See {docs_link(anchor)}")
+        return " ".join(p for p in parts if p)
+    assert state.launcher is not None
+    name = _LAUNCHER_NAMES.get(state.launcher, state.launcher.capitalize())
+    parts = [f"Sandbox: commands run under {name}.", skipped]
+    if state.agent_python is None and state.agent_python_note:
+        parts.append(
+            "The agent's Python environment stays read-only: "
+            f"{state.agent_python_note}."
+        )
+    parts.extend(_notes(state))
+    return " ".join(p for p in parts if p)
+
+
+def upgrade_notice(state: SandboxState) -> str | None:
+    """What v0.5.0 changes for this run: only for a run without a sandbox,
+    outside ``dangerous_mode``. The official image consents to unattended
+    runs by default, so it is not told to."""
+    if state.on:
+        return None
+    assert state.reason is not None
+    code = state.reason.code
+    if code is Code.DANGEROUS_MODE:
+        return None
+    consent = (
+        ""
+        if code is Code.OFFICIAL_IMAGE
+        else ", and runs that never pause for a person run commands only "
+        "once you have consented"
+    )
+    return (
+        "From v0.5.0, runs without a sandbox lose the command rewrite and the "
+        f"text checks; approvals and the always-refused list stay{consent}. "
+        f"See {docs_link(UPGRADE_ANCHOR)}"
+    )
+
+
+def _skipped(reason: Reason, platform: str | None) -> str:
+    words = _SKIPPED_WORDS.get(reason.code)
+    anchor = reason_anchor(reason.code, platform)
+    if words is None:
+        return reason.text if anchor is None else f"{reason.text} ({docs_link(anchor)})"
+    return f"{words[0].upper()}{words[1:]}" + (
+        "." if anchor is None else f": {docs_link(anchor)}."
+    )
+
+
+def _notes(state: SandboxState) -> list[str]:
+    if not state.notes:
+        return []
+    work = None
+    if state.scope is not None:
+        work = next(
+            (e.path for e in state.scope.writable if e.role is Role.WORKSPACE), None
+        )
+
+    def named(kinds: tuple[NoteKind, ...]) -> list[str]:
+        out: list[str] = []
+        for note in state.notes:
+            if note.kind not in kinds:
+                continue
+            word = (
+                _shown(note, work)
+                if note.kind not in _NOTE_WORDS
+                else _NOTE_WORDS[note.kind]
+            )
+            if word not in out:
+                out.append(word)
+        return out
+
+    lines = []
+    for label, kinds in (
+        ("Not protected on this run", _NOT_PROTECTED),
+        ("Not writable on this run", (NoteKind.LEFT_OUT,)),
+        ("On a 9p drive", (NoteKind.NINE_P,)),
+    ):
+        names = named(kinds)
+        if names:
+            lines.append(f"{label}: {', '.join(names)}.")
+    lines.append(f"Details: {docs_link(note_anchor(state.notes[0].kind))}")
+    return lines
+
+
+def _shown(note: Note, work: Path | None) -> str:
+    """The note's path, relative to the workspace or the home folder when
+    it lies in one."""
+    assert note.subject is not None
+    path = note.subject
+    suffix = "/" if note.folder else ""
+    if work is not None and work in path.parents:
+        return f"{path.relative_to(work).as_posix()}{suffix}"
+    home = resolved(Path("~"))
+    if home in path.parents:
+        return f"~/{path.relative_to(home).as_posix()}{suffix}"
+    return f"{path}{suffix}"

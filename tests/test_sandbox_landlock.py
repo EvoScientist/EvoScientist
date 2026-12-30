@@ -24,7 +24,7 @@ from EvoScientist import background as bg
 from EvoScientist.sandbox import landlock as ll
 from EvoScientist.sandbox import launcher as launcher_mod
 from EvoScientist.sandbox.scope import SessionFolders, listed_files, resolved
-from EvoScientist.sandbox.state import Code, Reason
+from EvoScientist.sandbox.state import Code, NoteKind, Reason
 from tests.fakes.sandbox import (
     POSIX,
     children_running,
@@ -176,16 +176,11 @@ def test_a_workspace_landlock_cannot_confine_turns_it_off(
     ws.mkdir(parents=True, exist_ok=True)
     scope = scope_of(evo, SessionFolders(ws, None, None))
     launcher = _launcher()
-    launcher.skipped = (Reason(Code.USERNS_BLOCKED, "blocked; the fix"),)
 
     reason = launcher.check(scope)
 
     assert reason.code is code
     assert words in reason.text
-    # bubblewrap's cause and fix: it would sandbox this session.
-    assert (
-        "bubblewrap cannot start here (userns_blocked): blocked; the fix" in reason.text
-    )
     with pytest.raises(sandbox.SandboxRefused):
         _launcher().wrap(["true"], scope, ws)
 
@@ -224,12 +219,17 @@ def test_what_landlock_cannot_protect_is_named_or_left_out(
     )
     launcher = _launcher()
 
-    notes = "\n".join(launcher.check(scope))
+    checked = launcher.check(scope)
+    notes = "\n".join(n.text for n in checked)
     granted = _granted(launcher, scope, ws)
 
+    subjects = {n.kind: set() for n in checked}
+    for n in checked:
+        subjects[n.kind].add(n.subject)
     in_ws = [f.entry.path for f in listed_files() if f.env == "XDG_CONFIG_HOME"]
     for path in (ws / "skills", ws / "media", *in_ws):
         assert f"{resolved(path)} is writable on this run" in notes
+        assert resolved(path) in subjects[NoteKind.UNPROTECTED]
     assert str(resolved(git)) in granted
     # The folder holding EvoScientist's Python stays granted, and is named.
     assert str(resolved(downloads)) in granted
@@ -237,6 +237,7 @@ def test_what_landlock_cannot_protect_is_named_or_left_out(
     assert f"lies in {resolved(downloads)}, which commands may write" in notes
     for path in (home, home / ".ssh" / "keys", zdot):
         assert f"{resolved(path)} is not writable on this run" in notes
+        assert resolved(path) in subjects[NoteKind.LEFT_OUT]
         assert str(resolved(path)) not in granted
     assert f"{resolved(drafts)} is not writable" not in notes
     # Covered by the workspace's grant, and still made when missing.
@@ -244,6 +245,7 @@ def test_what_landlock_cannot_protect_is_named_or_left_out(
     # On 9p the folder is granted, and named for its limits.
     assert str(resolved(nine)) in granted
     assert f"{resolved(nine)} is on a 9p filesystem" in notes
+    assert resolved(nine) in subjects[NoteKind.NINE_P]
     assert "ABI 4" not in notes
 
 
@@ -258,7 +260,7 @@ def test_the_research_environment_as_the_agents_python_is_not_called_unwritable(
     scope = scope_of(evo, SessionFolders(ws, None, None), agent_env=evo["research_env"])
     launcher = _launcher()
 
-    notes = "\n".join(launcher.check(scope))
+    notes = "\n".join(n.text for n in launcher.check(scope))
     granted = _granted(launcher, scope, ws)
 
     assert "is not writable on this run" not in notes
@@ -319,7 +321,7 @@ def test_a_workspace_on_9p_is_held_open_for_landlocks_grant(
     assert _held_open(resolved(out)) == 1
     _granted(launcher, scope, ws)
 
-    assert any(f"{resolved(ws)} is on a 9p filesystem" in n for n in notes)
+    assert any(f"{resolved(ws)} is on a 9p filesystem" in n.text for n in notes)
     assert str(resolved(ws)) in first
     # Held once, across commands, and by this process only.
     assert _held_open(resolved(ws)) == _held_open(resolved(out)) == 1
@@ -346,17 +348,15 @@ def test_the_truncation_gap_and_the_launchers_python_are_named(
     added = "~/opt" if layout == "both" else ""
     scope = scope_of(evo_folders(home), SessionFolders(ws, None, None), added)
     launcher = _launcher(abi)
-    launcher.skipped = (Reason(Code.USERNS_BLOCKED, "blocked; the fix"),)
 
     notes = launcher.check(scope)
 
-    # bubblewrap's cause and fix stay in the note.
-    assert "bubblewrap cannot start here (userns_blocked): blocked; the fix" in notes[0]
-    named = [n for n in notes if "EvoScientist's own Python" in n]
+    named = [n for n in notes if n.kind is NoteKind.OWN_PYTHON]
     expected = {"base": [base], "venv": [venv], "both": [venv, base]}
     for note, python in zip(named, expected.get(layout, []), strict=True):
-        assert str(resolved(python)) in note
-    assert any("truncating a file" in n for n in notes) is (abi == 2)
+        assert str(resolved(python)) in note.text
+        assert note.subject == resolved(python)
+    assert any(n.kind is NoteKind.TRUNCATION for n in notes) is (abi == 2)
 
 
 @pytest.mark.parametrize("root", [True, False])
@@ -368,7 +368,7 @@ def test_root_is_named(monkeypatch, tmp_path, home, stand_in, root):
 
     notes = _launcher().check(scope)
 
-    assert any("runs as root" in n for n in notes) is root
+    assert any(n.kind is NoteKind.ROOT for n in notes) is root
 
 
 @POSIX
@@ -487,7 +487,7 @@ def test_where_bubblewrap_cannot_start_landlock_runs(monkeypatch, tmp_path, stan
     state = sandbox.for_session(work, None, None, dangerous=False).state
 
     assert state.launcher == "landlock"
-    assert "bubblewrap cannot start here (bwrap_missing)" in state.notes[0]
+    assert [r.code for r in state.skipped] == [Code.BWRAP_MISSING]
 
 
 class _Unavailable:
@@ -525,15 +525,16 @@ def test_after_bubblewrap_the_state_names_both_launchers(
 
     if machine == "Landlock":
         assert state.launcher == "landlock"
-        assert "bubblewrap cannot start here (bwrap_missing)" in state.notes[0]
+        assert state.skipped == (first,)
     elif machine == "the official image":
         # Decided once, before either launcher is tried.
         assert state.reason.code is Code.OFFICIAL_IMAGE
         assert state.reason.text.count("official Docker image") == 1
-        assert "bubblewrap" not in state.reason.text
+        assert state.skipped == ()
     else:
         assert state.reason.code is Code.LANDLOCK_UNAVAILABLE
-        assert state.reason.text.startswith("bubblewrap is not installed. Landlock")
+        assert state.reason.text.startswith("Landlock cannot run either")
+        assert state.skipped == (first,)
 
 
 # --------------------------------------------------------------------------- #
@@ -978,4 +979,4 @@ def test_privileges_and_the_state(work):
     elif os.environ.get("EVO_TEST_LANDLOCK") == "required":
         pytest.fail("sudo -n true fails outside the sandbox: nothing to compare")
     assert state.launcher == "landlock"
-    assert any(f"{resolved(work / 'media')} is writable" in n for n in state.notes)
+    assert any(f"{resolved(work / 'media')} is writable" in n.text for n in state.notes)

@@ -32,8 +32,8 @@ from ._linux import (
     read_report,
 )
 from .launcher import SandboxRefused, Wrapped, make_missing_folders
-from .scope import EVO_ROLES, Entry, Role, WriteScope, resolved
-from .state import Code, Reason
+from .scope import EVO_ROLES, Entry, Kind, Role, WriteScope, resolved
+from .state import Code, Note, NoteKind, Reason
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +111,6 @@ class Landlock:
 
     def __init__(self) -> None:
         self.abi = 0
-        self.skipped: tuple[Reason, ...] = ()
         # 9p folders held open for the life of the process (see _plan).
         self._pins: dict[Path, int] = {}
         self._pins_lock = threading.Lock()
@@ -131,19 +130,9 @@ class Landlock:
         self.abi = abi
         return None
 
-    def check(self, scope: WriteScope) -> Reason | tuple[str, ...]:
+    def check(self, scope: WriteScope) -> Reason | tuple[Note, ...]:
         plan = _plan(scope, self.abi)
-        if not self.skipped:
-            return plan if isinstance(plan, Reason) else tuple(plan.notes)
-        # With bubblewrap's cause and fix: running it keeps the paths Landlock
-        # cannot protect read-only too, so it can take workspaces Landlock
-        # refuses.
-        codes = ", ".join(dict.fromkeys(r.code.value for r in self.skipped))
-        texts = " ".join(dict.fromkeys(r.text for r in self.skipped))
-        why = f"bubblewrap cannot start here ({codes}): {texts}"
-        if isinstance(plan, Reason):
-            return Reason(plan.code, f"{plan.text} Landlock was tried because {why}")
-        return (f"Commands run under Landlock because {why}", *plan.notes)
+        return plan if isinstance(plan, Reason) else tuple(plan.notes)
 
     def refusal(self, scope: WriteScope) -> str | None:
         plan = _plan(scope, self.abi)
@@ -249,7 +238,7 @@ def _unavailable(exc: OSError) -> Reason:
 @dataclass(frozen=True)
 class _Plan:
     granted: list[Entry]
-    notes: list[str]
+    notes: list[Note]
     # Writable entries another grant covers: no rule of their own, but made
     # when missing like the granted ones.
     covered: list[Entry]
@@ -269,16 +258,21 @@ def _plan(scope: WriteScope, abi: int) -> Reason | _Plan:
     """
     home = resolved(Path("~"))
     work = next((e for e in scope.writable if e.role is Role.WORKSPACE), None)
-    notes: list[str] = []
+    notes: list[Note] = []
     noted: set[Path] = set()
 
     def note_writable(entry: Entry, where: Path) -> None:
         if entry.path not in noted:
             noted.add(entry.path)
             notes.append(
-                f"{entry.path} is writable on this run where it overlaps "
-                f"{where}: Landlock cannot keep part of a granted folder "
-                "read-only."
+                Note(
+                    NoteKind.UNPROTECTED,
+                    f"{entry.path} is writable on this run where it overlaps "
+                    f"{where}: Landlock cannot keep part of a granted folder "
+                    "read-only.",
+                    entry.path,
+                    entry.kind is Kind.DIR,
+                )
             )
 
     granted: list[Entry] = []
@@ -324,8 +318,13 @@ def _plan(scope: WriteScope, abi: int) -> Reason | _Plan:
         ]
         if held:
             notes.append(
-                f"{entry.path} is not writable on this run: it overlaps "
-                f"{held[0].path}, which must stay read-only."
+                Note(
+                    NoteKind.LEFT_OUT,
+                    f"{entry.path} is not writable on this run: it overlaps "
+                    f"{held[0].path}, which must stay read-only.",
+                    entry.path,
+                    entry.kind is Kind.DIR,
+                )
             )
             continue
         granted.append(entry)
@@ -337,11 +336,16 @@ def _plan(scope: WriteScope, abi: int) -> Reason | _Plan:
     # launcher pins these folders for the life of the process.
     for path in [e.path for e in granted if filesystem_type(e.path) == V9FS_MAGIC]:
         notes.append(
-            f"{path} is on a 9p filesystem (a Windows drive under WSL2): "
-            "Landlock's grant there holds only while EvoScientist keeps the "
-            "folder open, which it does until it exits. If the folder is "
-            "renamed, or removed and made again, writes there are refused "
-            "until EvoScientist restarts."
+            Note(
+                NoteKind.NINE_P,
+                f"{path} is on a 9p filesystem (a Windows drive under WSL2): "
+                "Landlock's grant there holds only while EvoScientist keeps the "
+                "folder open, which it does until it exits. If the folder is "
+                "renamed, or removed and made again, writes there are refused "
+                "until EvoScientist restarts.",
+                path,
+                True,
+            )
         )
 
     # The launcher runs on sys.executable: its venv (sys.prefix) and that
@@ -351,21 +355,33 @@ def _plan(scope: WriteScope, abi: int) -> Reason | _Plan:
         if holder is None:
             continue
         notes.append(
-            f"EvoScientist's own Python ({python}) lies in {holder}, which "
-            "commands may write; a change there runs in the next command's "
-            "launcher before Landlock applies, and in EvoScientist at its next "
-            "start."
+            Note(
+                NoteKind.OWN_PYTHON,
+                f"EvoScientist's own Python ({python}) lies in {holder}, which "
+                "commands may write; a change there runs in the next command's "
+                "launcher before Landlock applies, and in EvoScientist at its "
+                "next start.",
+                python,
+                True,
+            )
         )
     if abi < 3:
         notes.append(
-            f"This kernel offers Landlock ABI {abi}, which does not refuse "
-            "truncating a file by its path outside the write scope."
+            Note(
+                NoteKind.TRUNCATION,
+                f"This kernel offers Landlock ABI {abi}, which does not refuse "
+                "truncating a file by its path outside the write scope.",
+            )
         )
     if _is_root():
         notes.append(
-            "EvoScientist runs as root, and Landlock leaves root's privileges "
-            "to commands: writes through /proc/sys and loading kernel modules "
-            "are not refused. Run EvoScientist as a regular user to close this."
+            Note(
+                NoteKind.ROOT,
+                "EvoScientist runs as root, and Landlock leaves root's "
+                "privileges to commands: writes through /proc/sys and loading "
+                "kernel modules are not refused. Run EvoScientist as a regular "
+                "user to close this.",
+            )
         )
     return _Plan(granted, notes, covered)
 

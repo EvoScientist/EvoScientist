@@ -1,0 +1,183 @@
+"""The start-up words for a sandbox state: the line, its links into the
+guide, and the v0.5.0 notice."""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+from EvoScientist import sandbox
+from EvoScientist.sandbox import landlock as ll
+from EvoScientist.sandbox import launcher as launcher_mod
+from EvoScientist.sandbox import message
+from EvoScientist.sandbox.scope import SessionFolders, resolved
+from EvoScientist.sandbox.state import Code, Note, NoteKind, Reason, SandboxState
+from tests.fakes.sandbox import POSIX, evo_folders, fresh_sandbox, scope_of
+
+GUIDE = Path(__file__).resolve().parents[1] / "docs" / "guides" / "sandbox.md"
+# Goes with the opt-in.
+_UNMAPPED = {Code.NOT_ENABLED}
+
+
+@pytest.fixture(autouse=True)
+def _fresh(monkeypatch, tmp_path):
+    yield from fresh_sandbox(monkeypatch, tmp_path)
+
+
+def _off(code: Code, text: str = "Why.", skipped=()) -> SandboxState:
+    return SandboxState(None, Reason(code, text), None, None, "", skipped=skipped)
+
+
+def _on(notes=(), work: Path | None = None, **kwargs) -> SandboxState:
+    scope = None
+    if work is not None:
+        scope = scope_of(evo_folders(work.parent), SessionFolders(work, None, None))
+    fields = {"agent_python": Path("/env"), "agent_python_note": "", **kwargs}
+    return SandboxState("landlock", None, scope, notes=tuple(notes), **fields)
+
+
+def test_every_link_opens_a_section_of_the_guide():
+    ids = set(re.findall(r'<a id="([^"]+)"></a>', GUIDE.read_text(encoding="utf-8")))
+    anchors = [
+        message.reason_anchor(code, platform)
+        for code in Code
+        if code not in _UNMAPPED
+        for platform in ("linux", "darwin", "win32", "freebsd14")
+    ]
+    anchors += [message.note_anchor(kind) for kind in NoteKind]
+    anchors.append(message.UPGRADE_ANCHOR)
+
+    # A new reason or caveat needs its section, and every section is there.
+    assert None not in anchors
+    assert set(anchors) <= ids
+    # Windows and the platforms without a launcher have sections of their own.
+    assert message.reason_anchor(Code.NO_LAUNCHER, "win32") != message.reason_anchor(
+        Code.NO_LAUNCHER, "freebsd14"
+    )
+
+
+@pytest.mark.parametrize("code", list(Code))
+def test_an_off_line_gives_the_reason_once_with_its_section(code):
+    line = message.describe(_off(code, "Commands run without it."), platform="linux")
+
+    anchor = message.reason_anchor(code, "linux")
+    tail = "" if anchor is None else f" See {message.docs_link(anchor)}"
+    assert line == f"Sandbox: off. Commands run without it.{tail}"
+
+
+@pytest.mark.parametrize(
+    ("state", "notice"),
+    [
+        (_on(), None),
+        (_off(Code.DANGEROUS_MODE), None),
+        (_off(Code.OFFICIAL_IMAGE), "without consent"),
+        (_off(Code.NO_LAUNCHER), "with consent"),
+        (_off(Code.WORKSPACE_HOLDS_HOME), "with consent"),
+    ],
+)
+def test_the_upgrade_notice_is_for_runs_without_a_sandbox(state, notice):
+    text = message.upgrade_notice(state)
+
+    if notice is None:
+        assert text is None
+        return
+    assert "v0.5.0" in text
+    assert message.docs_link(message.UPGRADE_ANCHOR) in text
+    # The official image consents to unattended runs by default.
+    assert ("consented" in text) is (notice == "with consent")
+
+
+@pytest.mark.parametrize(
+    ("kind", "subject", "folder", "word"),
+    [
+        (
+            NoteKind.UNPROTECTED,
+            "ws/skills",
+            True,
+            "Not protected on this run: skills/.",
+        ),
+        (NoteKind.LINKED_STARTUP, "home/.bashrc", False, "~/.bashrc."),
+        (NoteKind.OWN_PYTHON, "ws/.venv", True, "EvoScientist's Python."),
+        (NoteKind.TRUNCATION, None, False, "truncation by path."),
+        (NoteKind.ROOT, None, False, "root's privileges."),
+        (NoteKind.LEFT_OUT, "/mnt/big", True, "Not writable on this run: /mnt/big/."),
+        (NoteKind.NINE_P, "home/drive", True, "On a 9p drive: ~/drive/."),
+    ],
+)
+def test_each_caveat_is_named_in_a_word(
+    monkeypatch, tmp_path, kind, subject, folder, word
+):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    work = tmp_path / "ws"
+    if subject is not None:
+        subject = Path(subject) if subject.startswith("/") else tmp_path / subject
+    note = Note(kind, "The whole sentence.", subject, folder)
+
+    line = message.describe(_on([note], work))
+
+    assert word in line
+    assert "The whole sentence." not in line
+    assert line.endswith(f"Details: {message.docs_link(message.note_anchor(kind))}")
+
+
+@pytest.mark.parametrize("left_out", [True, False])
+def test_the_agents_python_is_named_only_when_left_out(left_out):
+    note = "/venv is the environment EvoScientist runs from"
+    state = _on(
+        agent_python=None if left_out else Path("/venv"), agent_python_note=note
+    )
+
+    line = message.describe(state)
+
+    assert (note in line) is left_out
+    assert not line.endswith(" ")
+
+
+@POSIX
+@pytest.mark.parametrize("workspace", ["a project folder", "the home folder"])
+def test_a_landlock_run_after_apparmor_fits_one_line(monkeypatch, tmp_path, workspace):
+    """The measured Ubuntu 24.04 case: AppArmor blocks bubblewrap, Landlock
+    runs, and the workspace's skills/ and media/ stay writable."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(ll, "landlock_abi", lambda: 4)
+    monkeypatch.setattr(ll, "filesystem_type", lambda path: None)
+    monkeypatch.setattr(
+        "EvoScientist.setup.research_env.agent_python", lambda: sys.executable
+    )
+    blocked = Reason(Code.APPARMOR_USERNS, "Ubuntu's AppArmor restriction ...")
+
+    class Blocked:
+        name = "bubblewrap"
+
+        def probe(self):
+            return blocked
+
+    monkeypatch.setenv(sandbox.OPT_IN, "1")
+    monkeypatch.setattr(
+        launcher_mod, "LAUNCHERS", {sys.platform: [Blocked, ll.Landlock]}
+    )
+    work = home if workspace == "the home folder" else tmp_path / "project"
+    work.mkdir(exist_ok=True)
+
+    state = sandbox.for_session(work, work / "skills", None, dangerous=False).state
+    line = message.describe(state)
+
+    apparmor = (
+        "Bubblewrap is blocked by Ubuntu's AppArmor restriction (an administrator "
+        f"can allow it): {message.docs_link('ubuntu-apparmor')}."
+    )
+    if workspace == "the home folder":
+        assert line.startswith(f"Sandbox: off. {apparmor} The workspace {work}")
+        assert line.endswith(f"See {message.docs_link('landlock-workspace')}")
+        return
+    assert line == (
+        f"Sandbox: commands run under Landlock. {apparmor} The agent's Python "
+        f"environment stays read-only: {resolved(sys.prefix)} is the environment "
+        "EvoScientist runs from. Not protected on this run: skills/, media/. "
+        f"Details: {message.docs_link('landlock-limits')}"
+    )
