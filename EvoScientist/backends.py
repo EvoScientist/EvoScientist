@@ -4168,6 +4168,12 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
             return None
         for listed in listed_files():
             entry = listed.entry
+            # A listed link to the workspace or a folder above it would refuse
+            # every file in the workspace; commands keep it writable too.
+            if entry.link is not None and any(
+                _same_path(entry.path, p) for p in (self.cwd, *self.cwd.parents)
+            ):
+                continue
             inside = (target,) if entry.kind is Kind.FILE else (target, *target.parents)
             if any(_same_path(p, entry.path) for p in inside):
                 break
@@ -4187,23 +4193,18 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         return f"{blocked} To change it, run a shell command."
 
     def _commands_may_write(self, folder: Path) -> bool:
-        """Whether the session's commands may create a file in ``folder``:
-        the last of the scope's layers that holds it decides (a launcher can
-        be stricter: `extra_write_paths` cannot name a missing file on Linux,
-        so a command that creates one is the way there)."""
+        """Whether the session's commands may create a file in ``folder``, which
+        lies in the workspace as everything file tools write does: no
+        not-writable entry that exists holds it. A missing one is not mounted
+        (bubblewrap), so a command can make it."""
         scope = self._sandbox.state.scope
         assert scope is not None
-        writable = False
-        for layer, grants in (
-            (scope.writable, True),
-            (scope.protected, False),
-            (scope.reopened, True),
-        ):
-            if any(
-                _same_path(p, e.path) for e in layer for p in (folder, *folder.parents)
-            ):
-                writable = grants
-        return writable
+        return not any(
+            _same_path(p, e.path)
+            for e in scope.protected
+            if os.path.lexists(e.path)
+            for p in (folder, *folder.parents)
+        )
 
     def _tool_paths(self, items: list | None) -> list | None:
         """Spell result paths the way the file tools accept them: on a

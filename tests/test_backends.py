@@ -3441,6 +3441,22 @@ class TestListedFilesInWorkspace:
             if exists:
                 assert target.read_text() == "old"
         assert backend.write("/notes.md", "new").error is None
+        dangerous = CustomSandboxBackend(root_dir=str(home), dangerous=True)
+        for target in picked:
+            assert dangerous.write(paths.file_tool_path(target), "new").error is None
+
+    def test_a_listed_folder_linked_to_the_workspace_leaves_it_writable(self, home):
+        from EvoScientist.sandbox.scope import Kind, listed_files
+
+        folder = next(f.entry.path for f in listed_files() if f.entry.kind is Kind.DIR)
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            folder.symlink_to(home)
+        except OSError:
+            pytest.skip("this system does not allow symlinks")
+        backend = CustomSandboxBackend(root_dir=str(home))
+
+        assert backend.write("/notes.md", "new").error is None
 
     def test_file_tools_refuse_a_link_to_a_listed_file_and_its_target(self, home):
         from EvoScientist.sandbox.scope import Kind, listed_files
@@ -3461,22 +3477,27 @@ class TestListedFilesInWorkspace:
             assert backend.edit(path, "old", "new").error
         assert dotfile.read_text() == "old"
 
-    def test_dangerous_mode_changes_a_listed_file(self, home):
-        backend = CustomSandboxBackend(root_dir=str(home), dangerous=True)
-        for target in self._picked(home):
-            assert backend.write(paths.file_tool_path(target), "new").error is None
-
     @pytest.mark.parametrize(
-        "case", ["exists", "missing", "missing in a listed folder"]
+        ("case", "extra"),
+        [
+            ("exists", True),
+            ("missing", False),
+            # The folder is protected; a missing one is not mounted.
+            ("missing in a listed folder", True),
+            ("missing in a missing listed folder", False),
+        ],
     )
     def test_a_sandboxed_run_names_the_command_for_the_case(
-        self, sandboxed, home, case
+        self, sandboxed, home, case, extra
     ):
         from EvoScientist.sandbox.scope import Kind, listed_files
 
         listed = [f.entry for f in listed_files()]
-        if case == "missing in a listed folder":
-            target = next(e.path for e in listed if e.kind is Kind.DIR) / "x"
+        if case.startswith("missing in"):
+            folder = next(e.path for e in listed if e.kind is Kind.DIR)
+            target = folder / "x"
+            if case == "missing in a listed folder":
+                folder.mkdir(parents=True)
         else:
             target = next(e.path for e in listed if e.kind is Kind.FILE)
         if case == "exists":
@@ -3488,8 +3509,8 @@ class TestListedFilesInWorkspace:
 
         # A missing file a command may create needs no extra path, which
         # cannot name a missing file on Linux.
-        assert ("`extra_write_paths` naming it" in error) is (case != "missing")
-        assert ("run a shell command" in error) is (case == "missing")
+        assert ("`extra_write_paths` naming it" in error) is extra
+        assert ("run a shell command" in error) is not extra
 
 
 class TestResolvePathDangerous:
