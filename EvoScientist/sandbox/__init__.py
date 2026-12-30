@@ -535,7 +535,7 @@ def _pinned(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:
     process first resolved them. An entry with no link is a real folder at
     the name given, so nothing redirected it, though an earlier link may have
     had that name."""
-    kept = []
+    kept, left_out = [], []
     for entry in entries:
         named = entry.link or entry.path
         with _first_place_lock:
@@ -546,8 +546,18 @@ def _pinned(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:
         if first == entry.path or entry.link is None:
             kept.append(entry)
         else:
+            left_out.append((named, first))
+    for named, first in left_out:
+        if not _within_kept(named, kept):
             _warn_repointed(named, first)
     return tuple(kept)
+
+
+def _within_kept(path: Path, kept: list[Entry]) -> bool:
+    """Whether ``path`` now leads into a kept entry, so commands may write
+    there anyway (``mv .venv .venv-old && ln -s .venv-old .venv``)."""
+    now = resolved(path)
+    return any(e.path == now or e.path in now.parents for e in kept)
 
 
 @functools.cache
@@ -563,14 +573,17 @@ def _unmoved(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:
     """``entries`` less those whose path no longer resolves to itself: a
     launcher would follow the new link to wherever it leads. One whose link,
     as named, now leads elsewhere stays: only the link moved."""
-    kept = []
+    kept, moved = [], []
     for entry in entries:
         if resolved(entry.path) != entry.path:
-            _warn_moved(entry.path)
+            moved.append(entry.path)
             continue
         if entry.link is not None and resolved(entry.link) != entry.path:
             _warn_relinked(entry.link, entry.path)
         kept.append(entry)
+    for path in moved:
+        if not _within_kept(path, kept):
+            _warn_moved(path)
     return tuple(kept)
 
 

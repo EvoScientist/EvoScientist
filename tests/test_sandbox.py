@@ -1281,7 +1281,14 @@ def test_a_node_installed_mid_session_is_writable_from_the_next_command(
 
 @POSIX
 @pytest.mark.parametrize(
-    "case", ["moved", "added link", "built-in link", "made as a link"]
+    "case",
+    [
+        "moved",
+        "added link",
+        "built-in link",
+        "made as a link",
+        "moved within the scope",
+    ],
 )
 def test_a_writable_folder_that_leads_elsewhere_is_named_once(
     monkeypatch, tmp_path, caplog, case
@@ -1304,6 +1311,11 @@ def test_a_writable_folder_that_leads_elsewhere_is_named_once(
         (tmp_path / "cache").mkdir()
         named = home / ".cache"
         named.symlink_to(tmp_path / "cache")
+    elif case == "moved within the scope":
+        # mv .venv .venv-old && ln -s .venv-old .venv: still writable.
+        named = work / ".venv"
+        _venv(monkeypatch, named, named)
+        other = work / ".venv-old"
     else:
         named = home / "later"
         monkeypatch.setattr(paths, "CONFIG_DIR", tmp_path / "config")
@@ -1314,7 +1326,9 @@ def test_a_writable_folder_that_leads_elsewhere_is_named_once(
     backend = make_backend(work)
     backend.execute("true")
 
-    if named.is_symlink():
+    if case == "moved within the scope":
+        named.rename(other)
+    elif named.is_symlink():
         named.unlink()
     elif named.exists():
         shutil.rmtree(named)
@@ -1323,7 +1337,7 @@ def test_a_writable_folder_that_leads_elsewhere_is_named_once(
         backend.execute("true")
 
     said = [r.getMessage() for r in caplog.records if str(named) in r.getMessage()]
-    assert len(said) == 1, said
+    assert len(said) == (case != "moved within the scope"), said
 
 
 def _venv(monkeypatch, folder: Path, named: Path) -> None:
