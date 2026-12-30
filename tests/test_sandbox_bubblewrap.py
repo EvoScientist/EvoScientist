@@ -662,6 +662,9 @@ def test_ubuntus_apparmor_restriction_hands_over_to_landlock(monkeypatch, tmp_pa
     assert "AppArmor" in reason.text
     assert state.launcher == "landlock"
     assert state.skipped == (reason,)
+    from EvoScientist.sandbox import message
+
+    assert message.docs_link("ubuntu-apparmor") in message.describe(state)
 
 
 # --------------------------------------------------------------------------- #
@@ -942,6 +945,18 @@ def test_evoscientists_python_in_a_fixed_folder_stays_read_only(
     assert (big / "kept").exists()
     assert not (evo / "changed").exists()
     assert "Read-only file system" in result.output
+
+
+def test_a_real_bubblewrap_state_in_one_start_up_line(work):
+    from EvoScientist.sandbox import message
+
+    state = sandbox.for_session(work, None, None, dangerous=False).state
+
+    line = message.describe(state)
+    assert line.startswith("Sandbox: commands run under bubblewrap.")
+    # bubblewrap keeps the workspace's own folders read-only: nothing to name.
+    assert "Not protected" not in line
+    assert message.upgrade_notice(state) is None
 
 
 def test_a_listed_file_in_a_home_workspace_stays_as_it_is(home, work):

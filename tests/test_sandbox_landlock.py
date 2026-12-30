@@ -487,6 +487,13 @@ def test_where_bubblewrap_cannot_start_landlock_runs(monkeypatch, tmp_path, stan
 
     assert state.launcher == "landlock"
     assert [r.code for r in state.skipped] == [Code.BWRAP_MISSING]
+    # The real state, in one start-up line.
+    from EvoScientist.sandbox import message
+
+    assert message.describe(state).startswith(
+        "Sandbox: commands run under Landlock. Bubblewrap is not installed: "
+        f"{message.docs_link('install-bubblewrap')}."
+    )
 
 
 class _Unavailable:
