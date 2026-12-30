@@ -31,7 +31,10 @@ def test_serve_workdir_has_highest_priority(monkeypatch, tmp_path, capsys):
     assert captured["workspace"] == Workspace(expected)
     assert captured["dirs"] == SessionDirs(Workspace(expected))
     assert captured["media_dir"] == Workspace(expected).media_dir
-    assert "cli [ws]" in plain(capsys.readouterr().out)
+    out = plain(capsys.readouterr().out)
+    assert "cli [ws]" in out
+    # A terminal surface: the sandbox is said both ways (off in the tests).
+    assert "Sandbox: off." in out
     assert cli_ws.is_dir()
     assert ("ensure_dirs", None) in order
 

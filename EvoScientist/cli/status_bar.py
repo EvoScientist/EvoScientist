@@ -265,11 +265,14 @@ def build_status_fragments(
     width: int,
     *,
     rubric_badge: str | None = None,
+    sandbox_badge: str | None = None,
 ) -> list[tuple[str, str]]:
     """Build prompt_toolkit formatted-text fragments for the status bar.
 
     ``rubric_badge`` (``on`` / ``next`` / ``on+next``, or ``goal: <status>``)
-    says which acceptance checklists the thread holds; shown on wide bars only.
+    says which acceptance checklists the thread holds; ``sandbox_badge``
+    (``sandbox: <launcher>`` or ``sandbox: off``, None while it is not known)
+    where the session's commands run. Both are shown on wide bars only.
     """
     now = datetime.now()
     duration_label = format_duration_compact(started_at, now=now)
@@ -323,6 +326,15 @@ def build_status_fragments(
                 ("class:status-bar", " "),
             ]
         )
+    if sandbox_badge and width >= 76:
+        style = "warn" if sandbox_badge.endswith(": off") else "dim"
+        frags.extend(
+            [
+                ("class:status-bar-dim", "│ "),
+                (f"class:status-bar-{style}", sandbox_badge),
+                ("class:status-bar", " "),
+            ]
+        )
 
     _append_memory_indicator(
         frags,
@@ -344,6 +356,7 @@ def build_status_text(
     width: int,
     *,
     rubric_badge: str | None = None,
+    sandbox_badge: str | None = None,
 ):
     """Build a Rich Text object for the persistent TUI status bar."""
     from rich.text import Text
@@ -359,7 +372,11 @@ def build_status_text(
     }
     text = Text(no_wrap=True, overflow="crop")
     for style, content in build_status_fragments(
-        snapshot, started_at, width, rubric_badge=rubric_badge
+        snapshot,
+        started_at,
+        width,
+        rubric_badge=rubric_badge,
+        sandbox_badge=sandbox_badge,
     ):
         rich_style = rich_styles.get(
             style.removeprefix("class:"),

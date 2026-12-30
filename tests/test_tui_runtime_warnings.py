@@ -54,6 +54,36 @@ def _aborted(abort):
     return pytest.raises(ValueError, match="interrupted") if abort else nullcontext()
 
 
+@pytest.mark.parametrize("on", [False, True])
+async def test_the_sessions_sandbox_is_a_badge_and_once_a_chat_line_when_off(
+    monkeypatch, workspace, on
+):
+    """A 20-second toast would be gone before it is read, and the badge
+    hides on narrow terminals: an "off" goes into the chat, once."""
+    from EvoScientist.cli.widgets.system_message import SystemMessage
+    from EvoScientist.sandbox.message import View
+
+    view = View("landlock" if on else None, None, "Sandbox: the line.", "Notice.")
+    app = await capture_app(monkeypatch, workspace)
+    monkeypatch.setattr(
+        "EvoScientist.cli.sandbox_notice.session_view", lambda *_a, **_k: view
+    )
+    async with app.run_test(size=(80, 24)) as pilot:
+        await app._agent_loader.await_ready()
+        await pilot.pause()
+        # /new or /resume reads it again: an unchanged message is not repeated.
+        app._show_sandbox()
+        await pilot.pause()
+
+        said = [
+            w
+            for w in app.query(SystemMessage)
+            if "Sandbox: the line." in str(w.render())
+        ]
+        assert len(said) == (0 if on else 1)
+        assert app._sandbox_badge == ("sandbox: landlock" if on else "sandbox: off")
+
+
 async def test_tui_session_runs_inside_the_context(monkeypatch, workspace, console):
     from EvoScientist.cli import tui_logging
 

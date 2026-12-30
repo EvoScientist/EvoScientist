@@ -175,7 +175,9 @@ async def test_agent_shell_notices_are_shown_in_the_app(monkeypatch, workspace):
     notice = "Run `EvoSci setup` [/x]"
     asked: list = []
     monkeypatch.setattr(
-        tui_mod, "_agent_shell_notices", lambda *a: asked.append(a) or [notice]
+        tui_mod,
+        "_agent_shell_notices",
+        lambda *a, **k: asked.append((a, k)) or [notice],
     )
     app = await capture_app(monkeypatch, workspace)
     async with app.run_test(size=(80, 24)) as pilot:
@@ -185,8 +187,9 @@ async def test_agent_shell_notices_are_shown_in_the_app(monkeypatch, workspace):
         (shown,) = [n for n in app._notifications if n.message == notice]
         assert shown.severity == "warning"
         assert shown.markup is False
-    # For the turns' own backend: the --dangerous note depends on it.
-    assert asked == [("local",)]
+    # For the turns' own backend: the --dangerous note depends on it, and
+    # the server's sandbox on the session's dangerous_mode.
+    assert asked == [(("local",), {"dangerous": False})]
 
 
 @pytest.mark.parametrize("smaller", [(80, 24), (40, 80)])

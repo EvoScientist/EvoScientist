@@ -856,6 +856,12 @@ def _ensure_async_subagent_server(
         if _lg_manager.SERVER_UNAVAILABLE_REASON is not None:
             console.print(f"[dim]{escape(_lg_manager.SERVER_UNAVAILABLE_REASON)}[/dim]")
     _print_server_notices()
+    if backend != "langgraph_server":
+        # The turns run here; what runs in the server may be sandboxed
+        # otherwise.
+        from .sandbox_notice import server_line
+
+        print_sandbox(server_line(dangerous=getattr(config, "dangerous_mode", False)))
 
 
 def print_exposure_warnings(
@@ -2409,6 +2415,15 @@ def serve(
         runtime=async_runtime,
         graph_gateway=runtime_gateways.graph_gateway,
     )
+    from .sandbox_notice import session_view
+
+    print_sandbox(
+        session_view(
+            dirs,
+            dangerous=getattr(config, "dangerous_mode", False),
+            backend=gateway_backend,
+        )
+    )
     tid = async_runtime.run_sync(
         lambda: runtime_gateways.graph_gateway.create_thread(
             GraphTarget(**dirs.metadata())
@@ -3634,6 +3649,17 @@ def _main_callback(
                     runtime=async_runtime,
                     graph_gateway=graph_gateway,
                 )
+                # Logged, as the agent's setup hint is: stdout holds the
+                # answer (or the JSON stream). Only when off.
+                from .sandbox_notice import session_view
+
+                view = session_view(
+                    session_dirs,
+                    dangerous=getattr(config, "dangerous_mode", False),
+                    backend=gateway_backend,
+                )
+                if view is not None and not view.on:
+                    logging.getLogger(__name__).warning(view.message)
                 rubric_result: str | None = None
                 try:
                     if effective_output_format == "stream-json":

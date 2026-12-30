@@ -130,7 +130,7 @@ def test_ensure_dev_server_spawns_on_local_backend_with_anthropic_oauth(
     ("backend", "async_subagents"), [("local", False), ("langgraph_server", True)]
 )
 async def test_standalone_agent_runs_subagents_in_turn_on_local_backend(
-    monkeypatch, workspace, backend, async_subagents
+    monkeypatch, workspace, caplog, backend, async_subagents
 ):
     import EvoScientist.EvoScientist as agent_module
 
@@ -140,12 +140,17 @@ async def test_standalone_agent_runs_subagents_in_turn_on_local_backend(
         agent_module, "create_cli_agent", lambda **kwargs: built.update(kwargs)
     )
 
-    await standalone._create_standalone_agent(workspace, config, backend)
+    with caplog.at_level("WARNING"):
+        await standalone._create_standalone_agent(workspace, config, backend)
 
     # No config passed: the build uses the user's (async sub-agents on).
     agent_config = built["config"] if built["config"] is not None else config
     assert agent_config.enable_async_subagents is async_subagents
     assert config.enable_async_subagents is True
+    # Turns run here on the local backend: this runner's sandbox (off in
+    # the tests) is logged; the server's answer covers the other.
+    off = [m for m in caplog.messages if m.startswith("Sandbox: off.")]
+    assert len(off) == (backend == "local")
 
 
 @pytest.mark.parametrize("backend", ["local", "langgraph_server"])

@@ -202,6 +202,46 @@ def test_cli_prints_the_server_python_warning(monkeypatch, drift):
     assert any("/conda/bin/python" in line for line in printed) is (drift is not None)
 
 
+@pytest.mark.parametrize(
+    ("session_dangerous", "server_dangerous", "shown"),
+    [
+        (True, False, True),
+        (False, True, True),
+        (False, False, False),
+        (True, None, False),
+    ],
+    ids=["session only", "server only", "same", "older server"],
+)
+def test_a_server_sandboxed_otherwise_than_the_session_is_named(
+    monkeypatch, session_dangerous, server_dangerous, shown
+):
+    """Async sub-agents, scheduled tasks and the WebUI's turns run in the
+    server, whose sandbox the session's --dangerous does not change."""
+    from EvoScientist import sandbox
+    from EvoScientist.langgraph_dev import manager, server_record
+
+    fields = (
+        {}
+        if server_dangerous is None
+        else {
+            server_record.SANDBOX_KEY: sandbox.process_facts(dangerous=server_dangerous)
+        }
+    )
+    monkeypatch.setattr(
+        manager,
+        "read_record",
+        lambda **_k: manager.ServerRecord(
+            pid=1, port=6174, host="127.0.0.1", fields=fields
+        ),
+    )
+    config = SimpleNamespace(
+        langgraph_dev_host="127.0.0.1", dangerous_mode=session_dangerous
+    )
+    printed = _run_ensure_backend(monkeypatch, config, exposure=ServerExposure())
+
+    assert any("The background server" in line for line in printed) is shown
+
+
 def test_background_agent_server_starts_even_when_async_subagents_disabled(
     monkeypatch, workspace
 ):

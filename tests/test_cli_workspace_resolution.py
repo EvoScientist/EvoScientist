@@ -407,13 +407,16 @@ def test_one_shot_resume_without_stored_dirs_keeps_launch_dirs(monkeypatch, tmp_
     assert got["run_dirs"] == SessionDirs(Workspace(tmp_path))
 
 
-def test_one_shot_new_thread_keeps_launch_dirs(monkeypatch, tmp_path):
+def test_one_shot_new_thread_keeps_launch_dirs(monkeypatch, tmp_path, caplog):
     monkeypatch.chdir(tmp_path)
-    got = _run_prompt(monkeypatch, _config(), thread_id=None, stored=None)
+    with caplog.at_level("WARNING", logger="EvoScientist.cli.commands"):
+        got = _run_prompt(monkeypatch, _config(), thread_id=None, stored=None)
     assert got["thread_id"] == "new-thread"
     assert got["run_dirs"] == SessionDirs(Workspace(tmp_path))
     assert got["prespawned"] == [SessionDirs(Workspace(tmp_path))]
     assert got["synced"] == []
+    # The tests' sandbox is off: said in the log, never next to the answer.
+    assert any(m.startswith("Sandbox: off.") for m in caplog.messages)
 
 
 def test_webui_mode_run_works_in_root(monkeypatch, tmp_path):

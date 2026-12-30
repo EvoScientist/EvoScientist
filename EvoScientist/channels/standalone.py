@@ -51,9 +51,20 @@ async def _create_standalone_agent(
         )
     config = copy.copy(config)
     config.enable_async_subagents = False
-    return await asyncio.to_thread(
+    agent = await asyncio.to_thread(
         _load_agent, workspace=workspace, config=config, graph_gateway=graph_gateway
     )
+    # The turns run here: this runner's own sandbox, logged only when off.
+    from ..backends import session_sandbox_state
+    from ..paths import SessionDirs
+    from ..sandbox.message import view
+
+    state = session_sandbox_state(
+        SessionDirs(workspace), dangerous=getattr(config, "dangerous_mode", False)
+    )
+    if not state.on:
+        logger.warning(view(state).message)
+    return agent
 
 
 def _channel_trace_enabled(channel: Channel) -> bool:
