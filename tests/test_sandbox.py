@@ -1371,21 +1371,40 @@ def test_a_link_re_pointed_in_one_session_is_left_out_of_a_later_one(
 
 
 @POSIX
+@pytest.mark.parametrize("own", ["workspace", "git folder", "agent env"])
 def test_a_session_keeps_its_own_folder_named_like_an_earlier_link(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, own
 ):
+    if own == "git folder" and shutil.which("git") is None:
+        pytest.skip("needs git")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(resolved(tmp_path)))
     stand_in = use_launcher(monkeypatch, InPlace())
-    first = tmp_path / "ws"
+    first, later = tmp_path / "ws", tmp_path / "later"
     first.mkdir()
+    later.mkdir()
     named = linked_entry(monkeypatch, tmp_path, first, "added link")
     make_backend(first).execute("true")
 
-    # The configured link becomes a real folder, and a session works in it.
+    # The configured link becomes a real folder, and a later session's own.
     named.unlink()
     named.mkdir()
-    make_backend(named).execute("true")
+    if own == "workspace":
+        later = named
+    elif own == "git folder":
+        _git(tmp_path, "init", "-q", "--separate-git-dir", str(named), str(later))
+    else:
+        (named / "bin").mkdir()
+        (named / "pyvenv.cfg").write_text("")
+        (named / "bin" / "python").write_text(f'#!/bin/sh\necho "{named}"\n')
+        (named / "bin" / "python").chmod(0o755)
+        monkeypatch.setattr(
+            "EvoScientist.setup.research_env.agent_python",
+            lambda: str(named / "bin" / "python"),
+        )
+    make_backend(later).execute("true")
 
-    assert _paths(stand_in.calls[-1][1].writable, Role.WORKSPACE) == {resolved(named)}
+    # Whichever role the scope kept for it: a configured copy may come first.
+    assert resolved(named) in {e.path for e in stand_in.calls[-1][1].writable}
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")

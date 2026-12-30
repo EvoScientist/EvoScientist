@@ -428,6 +428,21 @@ def test_an_extra_path_opens_all_but_evoscientists_folders(home, work):
     assert _run(work, "echo x > ~/other.txt", (home / "new.txt",))[0] != 0
 
 
+def test_a_workspace_moved_away_under_an_extra_path_opens_nothing(home, work):
+    """A command approved for the folder above the workspace moves it and
+    leaves a link to the home folder in its place: the next command's
+    workspace is still the folder the session started with."""
+    moved = work.parent / "moved"
+    command = f"mv '{work}' '{moved}' && ln -s ~ '{work}'"
+    assert _run(work, command, extra=(work.parent,)) == (0, "")
+
+    code, out = _run(work, "echo x > ~/f")
+
+    assert code != 0, out
+    assert REFUSED in out
+    assert not (home / "f").exists()
+
+
 # --------------------------------------------------------------------------- #
 # Processes
 # --------------------------------------------------------------------------- #

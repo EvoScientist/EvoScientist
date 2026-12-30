@@ -408,7 +408,15 @@ class Sandbox:
             writable_paths=load_config().sandbox_writable_paths,
         )
         scope = self._build(session)
-        pinned = _pinned(scope.writable)
+        # The session's own folders, whichever role _unique kept for them. An
+        # AutoSkills session has its folder reopened, not as a workspace.
+        work = () if self.folders.autoskill else (self.folders.work_dir,)
+        own = frozenset(
+            resolved(p)
+            for p in (*work, session.tmpdir, session.git_dir, session.agent_env)
+            if p is not None
+        )
+        pinned = _pinned(scope.writable, own)
         if pinned != scope.writable:
             scope = self._build(session, fixed_writable=pinned)
         session.writable = scope.writable
@@ -513,14 +521,12 @@ class Sandbox:
 # --mode=run folder).
 _first_place: dict[Path, Path] = {}
 _first_place_lock = threading.Lock()
-# A session's own folders: recorded, but never left out over an earlier
-# configured link whose name a later session's folder now has.
-_SESSION_OWNED = (Role.WORKSPACE, Role.TMPDIR, Role.GIT, Role.AGENT_ENV)
 
 
-def _pinned(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:
+def _pinned(entries: tuple[Entry, ...], own: frozenset[Path]) -> tuple[Entry, ...]:
     """``entries`` less those that lead elsewhere than when this process
-    first resolved them."""
+    first resolved them. The session's own folders (``own``) are recorded but
+    always kept: an earlier configured link may have had their name."""
     kept = []
     for entry in entries:
         named = entry.link or entry.path
@@ -529,7 +535,7 @@ def _pinned(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:
             # The destination leads to itself: replaced by a link later, it is
             # no first sighting (a second name for it may have hidden it).
             _first_place.setdefault(entry.path, entry.path)
-        if first == entry.path or entry.role in _SESSION_OWNED:
+        if first == entry.path or entry.path in own:
             kept.append(entry)
         else:
             _warn_repointed(named, first)
