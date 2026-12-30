@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import re
 from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import Any
 
@@ -10,50 +11,73 @@ from langchain_core.callbacks import (
     AsyncCallbackManagerForLLMRun,
     CallbackManagerForLLMRun,
 )
-from langchain_core.messages import BaseMessage
+from langchain_core.messages import BaseMessage, ToolCallChunk
 from langchain_core.outputs import ChatGenerationChunk, ChatResult
 
 from .patches import _OpenAICompatContent
 
+# A reply's calls so far by index and id, the latest last: the name, and the
+# arguments without the text of their strings.
+_Begun = dict[Any, dict[str, tuple[str, str]]]
+
+# A JSON string, also one that has not ended yet.
+_STRING = re.compile(r'"(?:[^"\\]|\\.)*+("?)')
+
+
+def _begins_call(fragment: ToolCallChunk, latest: tuple[str, str] | None) -> bool:
+    """Whether a fragment with an unknown id begins a call, or goes on with the
+    latest one at its index."""
+    if latest is None:
+        return bool(fragment["id"])
+    if not fragment["id"] or not fragment["name"]:
+        return False
+    name, args = latest
+    if fragment["name"] != name:
+        return True
+    if not args.strip():
+        return not fragment["args"]
+    # The server may repeat the name too: a call has ended when its brackets closed.
+    return args.count("{") <= args.count("}")
+
 
 def _join_call_fragments(
-    chunk: ChatGenerationChunk, begun: dict[Any, dict[str, str]]
+    chunk: ChatGenerationChunk, begun: _Begun
 ) -> ChatGenerationChunk:
     """Give every fragment of a streamed call the call's id, and its name only once.
 
-    LangChain joins fragments by index and id, and adds up their names. *begun*:
-    the names of the reply's calls so far, by index and id, the latest last.
+    LangChain joins fragments by index and id, and adds up their names.
     """
     for call in getattr(chunk.message, "tool_call_chunks", ()):
         # Without an index it is a whole call.
-        names = {} if call["index"] is None else begun.setdefault(call["index"], {})
-        if call["id"] and "" in names:
-            names[call["id"]] = names.pop("")  # the call began without its id
-        begins = call["id"] and (call["name"] or not names)
-        if call["id"] not in names and not begins:
-            call["id"] = next(reversed(names), "")
-        name = names.pop(call["id"], "")
+        calls = {} if call["index"] is None else begun.setdefault(call["index"], {})
+        if call["id"] and "" in calls:
+            calls[call["id"]] = calls.pop("")  # the call began without its id
+        latest = next(reversed(calls), "")
+        if call["id"] not in calls and not _begins_call(call, calls.get(latest)):
+            call["id"] = latest
+        name, args = calls.pop(call["id"], ("", ""))
         if call["name"] in ("", name):
             call["name"] = None
-        names[call["id"]] = name + (call["name"] or "")
+        args = _STRING.sub(lambda s: "" if s[1] else '"', args + (call["args"] or ""))
+        calls[call["id"]] = name + (call["name"] or ""), args
     return chunk
 
 
 class StreamedCallsMixin:
     """Keep the fragments of a streamed tool call together.
 
-    Some servers send a new id (LM Studio) or the name again with every one.
+    Some servers send a new id (LM Studio), the name again or both with every one.
     """
 
     def _stream(self, *args: Any, **kwargs: Any) -> Iterator[ChatGenerationChunk]:
-        begun: dict[Any, dict[str, str]] = {}
+        begun: _Begun = {}
         for chunk in super()._stream(*args, **kwargs):  # type: ignore[attr-defined]
             yield _join_call_fragments(chunk, begun)
 
     async def _astream(
         self, *args: Any, **kwargs: Any
     ) -> AsyncIterator[ChatGenerationChunk]:
-        begun: dict[Any, dict[str, str]] = {}
+        begun: _Begun = {}
         async for chunk in super()._astream(*args, **kwargs):  # type: ignore[attr-defined]
             yield _join_call_fragments(chunk, begun)
 

@@ -2258,6 +2258,20 @@ class TestPatchOpenAICompatContent:
         ),
         pytest.param(
             [
+                (0, "c1", "ls", "\n"),
+                (0, "c2", "ls", '{"path"'),
+                (0, "c3", "ls", ': {"a": "}}\\'),
+                (0, "c4", "ls", '"{'),
+                (0, "c5", "ls", '{"}'),
+                (0, "c6", "ls", "}"),
+                (0, "c7", "ls", '{"path": '),
+                (0, "c8", "ls", '"/b"}'),
+            ],
+            [("c1", "ls", {"path": {"a": '}}"{{'}}), ("c7", "ls", {"path": "/b"})],
+            id="new id and the name in every fragment",
+        ),
+        pytest.param(
+            [
                 (0, "c1", "ls", ""),
                 (0, "c1", "ls", '{"path": '),
                 (0, None, "ls", '"/a"}'),
@@ -2278,7 +2292,7 @@ class TestPatchOpenAICompatContent:
             id="the name in parts",
         ),
         pytest.param(
-            [(0, None, "ls", ""), (0, None, None, '{"path": "/a"}')],
+            [(0, None, "ls", None), (0, None, None, '{"path": "/a"}')],
             [("", "ls", {"path": "/a"})],
             id="no id",
         ),
@@ -2325,6 +2339,16 @@ class TestPatchOpenAICompatContent:
             ],
             [("c1", "ls", {"path": "/a"}), ("c2", "ls", {"path": "/b"})],
             id="two calls at one index in turns",
+        ),
+        pytest.param(
+            [(0, "c1", "pwd", ""), (0, "c2", "ls", '{"path": "/a"}')],
+            [("c1", "pwd", {}), ("c2", "ls", {"path": "/a"})],
+            id="two tools at one index",
+        ),
+        pytest.param(
+            [(0, "c1", "ls", '{"path": "/a"}}'), (0, "c2", "ls", '{"path": "/b"}')],
+            [("c1", "ls", '{"path": "/a"}}'), ("c2", "ls", {"path": "/b"})],
+            id="two calls at one index, the first with a bracket too many",
         ),
         pytest.param(
             [
@@ -2388,7 +2412,8 @@ async def test_the_fragments_of_a_streamed_call_stay_together(
 
     for chunks in list(model.stream("hi")), [c async for c in model.astream("hi")]:
         reply = reduce(add, chunks)
-        assert [(c["id"], c["name"], c["args"]) for c in reply.tool_calls] == calls
+        made = reply.invalid_tool_calls + reply.tool_calls
+        assert [(c["id"], c["name"], c["args"]) for c in made] == calls
         # LangGraph's v3 events, which the server gateway reads, keep the last id
         # and name that an index gets.
         parts = [part for chunk in chunks for part in chunk.tool_call_chunks]
