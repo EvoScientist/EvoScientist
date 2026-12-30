@@ -137,14 +137,36 @@ async def test_the_granting_answer_holds_and_the_next_call_silences_the_turn(tmp
     assert third["messages"][-1].text == "All done."
 
 
-async def test_an_approval_for_a_call_without_an_id_has_an_empty_tool_call_id(
-    tmp_path,
-):
-    """As the stream guide documents: the field is there, empty."""
-    agent = _agent(tmp_path, [_execute(None, "echo 1 > one.txt")])
+async def test_calls_without_an_id_are_each_answered(tmp_path):
+    """An approval shows the id as it came, empty if there was none (stream guide)."""
+    agent = _agent(
+        tmp_path,
+        [
+            AIMessage(
+                "",
+                tool_calls=[
+                    _call(None, "execute", command="echo a > a.txt"),
+                    _call(" ", "execute", command="echo b > b.txt"),
+                    _call("", "execute", command="echo x > x.txt"),
+                    _call(" ", "write_file", file_path="/w.txt", content="w"),
+                ],
+            ),
+            AIMessage("Done."),
+        ],
+    )
     parked = await agent.ainvoke({"messages": [("user", "go")]}, config=_config())
     (interrupt,) = parked["__interrupt__"]
-    assert [r["tool_call_id"] for r in interrupt.value["action_requests"]] == [""]
+    ids = [r["tool_call_id"] for r in interrupt.value["action_requests"]]
+    assert ids == ["", " ", ""]
+
+    done = await agent.ainvoke(
+        _resume(interrupt, APPROVE, REJECT, _edit("echo edited > e.txt")),
+        config=_config(),
+    )
+    assert _written(tmp_path) == ["a.txt", "e.txt", "w.txt"]
+    # The history shows a result only when it has an id.
+    results = {m.tool_call_id for m in done["messages"] if m.type == "tool"}
+    assert len(results - {" "}) == 3
 
 
 async def test_a_sync_subagent_sees_the_parents_grant(tmp_path):
@@ -312,13 +334,13 @@ async def test_an_approving_answer_keeps_the_grant(tmp_path, caplog, monkeypatch
     parked = await agent.ainvoke({"messages": [("user", "go")]}, config=_config())
     (interrupt,) = parked["__interrupt__"]
     configs = []
-    stream = agent.astream_events
+    stream = agent.astream
 
     def _spy(*args, **kwargs):
         configs.append(kwargs["config"])
         return stream(*args, **kwargs)
 
-    monkeypatch.setattr(agent, "astream_events", _spy)
+    monkeypatch.setattr(agent, "astream", _spy)
     with caplog.at_level(logging.WARNING, logger="EvoScientist.stream.events"):
         async for _ in stream_agent_events(
             agent,

@@ -2,8 +2,7 @@ from __future__ import annotations
 
 from typing import ClassVar
 
-from rich.table import Table
-
+from ...stream.console import PlainTable
 from ..base import Argument, Command, CommandContext
 from ..manager import manager
 
@@ -57,7 +56,7 @@ class SkillsCommand(Command):
         for title, group, color in sections:
             if not group:
                 continue
-            table = Table(title=f"{title} ({len(group)})", show_header=True)
+            table = PlainTable(title=f"{title} ({len(group)})", show_header=True)
             table.add_column("Name", style=color)
             table.add_column("Description", style="dim")
             table.add_column("Tags", style="dim")
@@ -92,9 +91,8 @@ class InstallSkill(Command):
         from ...cli.agent import _shorten_path
         from ...tools.skills_manager import install_skill
 
-        raw = " ".join(args)
         local = "--local" in args
-        source = raw.replace("--local", "").strip()
+        source = " ".join(arg for arg in args if arg != "--local").strip()
 
         if not source:
             ctx.ui.append_system(
@@ -122,11 +120,18 @@ class InstallSkill(Command):
             f"({'workspace' if local else 'global'})",
             style="dim",
         )
+        from ...backends import session_sandboxed
+        from ...config import get_effective_config
+
+        cfg = ctx.config if ctx.config is not None else get_effective_config()
         result = install_skill(
             source,
             global_install=not local,
             workspace=workspace,
             work_dir=ctx.work_dir,
+            # A person's relative path still starts in their own folder.
+            sandboxed=session_sandboxed(ctx.dirs, dangerous=cfg.dangerous_mode),
+            from_cwd=True,
         )
         if result.get("batch"):
             for item in result.get("installed", []):

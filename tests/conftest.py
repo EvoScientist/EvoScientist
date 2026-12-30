@@ -35,6 +35,9 @@ def pytest_configure(config):
     os.environ["USERPROFILE"] = str(_test_home)
     for name in ("XDG_CONFIG_HOME", "EVOSCIENTIST_DATA_DIR"):
         os.environ.pop(name, None)
+    # The shared Rich console takes its width from COLUMNS when it is created;
+    # pin it so printed output wraps the same everywhere.
+    os.environ["COLUMNS"] = "200"
 
 
 def pytest_unconfigure(config):
@@ -277,6 +280,39 @@ def _fresh_langgraph_dev_state(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _sandbox_off(monkeypatch):
+    """Every test starts with the sandbox off: no launcher is listed, and the
+    per-process launcher and session caches are empty before and after it,
+    so one test's state never reaches the next on the same worker. The
+    ``sandboxed`` fixture turns it on."""
+    from EvoScientist import sandbox
+    from EvoScientist.sandbox import launcher
+
+    def clear():
+        sandbox._opted_in.cache_clear()
+        launcher.pick.cache_clear()
+        sandbox._session_sandbox.cache_clear()
+
+    clear()
+    monkeypatch.setattr(launcher, "LAUNCHERS", {})
+    yield
+    clear()
+
+
+@pytest.fixture
+def sandboxed(monkeypatch, tmp_path):
+    """A sandboxed run: the sandbox is on with a stand-in launcher that
+    records each command and runs nothing in its place (see ``StandIn``).
+    Returns the launcher."""
+    from tests.fakes.sandbox import StandIn, fresh_sandbox, use_launcher
+
+    fresh = fresh_sandbox(monkeypatch, tmp_path)
+    next(fresh)
+    yield use_launcher(monkeypatch, StandIn())
+    next(fresh, None)
+
+
+@pytest.fixture(autouse=True)
 def _quickjs_snapshots_without_diffs(monkeypatch):
     """Store every QuickJS snapshot whole, as ``encode_snapshot`` itself does
     when a diff would not pay off. Diffing it against the previous turn's
@@ -317,6 +353,14 @@ def _restore_logging_setup():
         logging.getLogger(name).setLevel(level)
     for handler, formatter in formatters:
         handler.setFormatter(formatter)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_secret_registry(monkeypatch):
+    """Building a channel registers its secrets for the whole process."""
+    from EvoScientist.channels import logging_caps
+
+    monkeypatch.setattr(logging_caps, "_registry", logging_caps._SecretRegistry())
 
 
 @pytest.fixture(autouse=True)

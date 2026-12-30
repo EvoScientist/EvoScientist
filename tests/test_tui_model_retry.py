@@ -220,32 +220,6 @@ async def test_a_subagent_retry_notice_follows_its_box(monkeypatch, workspace):
         assert not list(app.query(LoadingWidget))
 
 
-async def test_a_retry_notice_follows_the_tool_selection_line(monkeypatch, workspace):
-    from EvoScientist.cli.widgets.loading_widget import LoadingWidget
-    from EvoScientist.cli.widgets.tool_selection_widget import ToolSelectionWidget
-
-    app = await capture_app(monkeypatch, workspace)
-    async with app.run_test() as pilot:
-        nothing = {"text_chars": 0, "thinking_chars": 0, "tool_call_ids": []}
-        gated = GatedStream(
-            # The selection line leaves the turn's first spinner up, above it.
-            {"type": "tool_selection", "tools": ["ls", "read_file"]},
-            _retry(nothing),
-            "waiting",
-            {"type": "text", "content": "Answer."},
-            {"type": "done", "response": "Answer."},
-        )
-        await run_gated(app, workspace, gated)
-
-        *_, selection, notice, last = await gated.chat_at(app, pilot, "waiting")
-        assert isinstance(selection, ToolSelectionWidget)
-        assert str(notice.render()).startswith("Model request failed")
-        assert isinstance(last, LoadingWidget)
-        gated.go_on("waiting")
-        await finish_turns(app, pilot)
-        assert not list(app.query(LoadingWidget))
-
-
 async def test_a_retry_after_a_pause_that_found_the_spinner_up(monkeypatch, workspace):
     from tests.fakes.tui import FINISHED_REPLY, run_turn
     from tests.fakes.tui import approval_interrupt as _interrupt

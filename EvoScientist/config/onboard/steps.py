@@ -545,7 +545,7 @@ def _step_oauth_auth_mode(
                 return "api_key"
         else:
             console.print(
-                '  [dim]Skipped. Install manually: pip install "evoscientist[oauth]"[/dim]'
+                '  [dim]Skipped. Install manually: pip install "evoscientist\\[oauth]"[/dim]'
             )
             return "api_key"
 
@@ -694,11 +694,11 @@ def _step_provider_api_key(
     )
 
 
-def _step_base_url(config: EvoScientistConfig, current_value: str | None = None) -> str:
+def _step_base_url(provider: str, current_value: str | None = None) -> str:
     """Prompt for custom provider base URL.
 
     Args:
-        config: Current configuration.
+        provider: The custom provider being set up.
         current_value: Current base URL value (if None, defaults to empty).
 
     Returns:
@@ -707,13 +707,17 @@ def _step_base_url(config: EvoScientistConfig, current_value: str | None = None)
     current = current_value if current_value is not None else ""
     hint = f"Current: {current}" if current else ""
     default = current or ""
+    # The Anthropic SDK appends /v1 itself.
+    path = "" if provider == "custom-anthropic" else "/v1"
 
     url = questionary.text(
         f"Base URL{' (' + hint + ', Enter to keep)' if hint else ''}:",
         default=default,
         style=WIZARD_STYLE,
         qmark=QMARK,
-        placeholder=FormattedText([("fg:#858585", " e.g. https://api.example.com/v1")])
+        placeholder=FormattedText(
+            [("fg:#858585", f" e.g. https://api.example.com{path}")]
+        )
         if not default
         else None,
     ).ask()
@@ -935,8 +939,8 @@ def _step_model(
 def _step_auxiliary_enable(config: EvoScientistConfig) -> bool:
     """Step 3.25: Choose whether to assemble a co-pilot (auxiliary) model.
 
-    The co-pilot runs background/helper LLM calls — EvoMemory (memory workers)
-    and the main agent's tool selector — so it can be a cheaper/faster model.
+    The co-pilot runs background/helper LLM calls — EvoMemory (memory workers),
+    scheduled tasks and grading — so it can be a cheaper/faster model.
     Returns True when the user picks "Assemble"; the caller then runs the
     provider/key/model pickers. Returns False to keep the pilot (main model)
     everywhere.
@@ -1488,7 +1492,7 @@ def _step_mcp_servers() -> list[str]:
     if not selected:
         _print_step_skipped("MCP Servers", "none selected")
         console.print(
-            "  [dim]Add later with: EvoSci mcp add <name> <command> [--env-ref KEY] -- [args][/dim]"
+            "  [dim]Add later with: EvoSci mcp add <name> <command> [--env-ref KEY] -- \\[args][/dim]"
         )
         return []
 
