@@ -1234,6 +1234,27 @@ def test_the_git_folder_is_looked_up_once_per_session(monkeypatch, tmp_path):
     assert _paths(stand_in.calls[-1][1].writable, Role.GIT) == set()
 
 
+@POSIX
+def test_a_node_installed_mid_session_is_writable_from_the_next_command(
+    monkeypatch, tmp_path
+):
+    from EvoScientist import paths
+
+    monkeypatch.setattr(paths, "DATA_DIR", tmp_path / "data")
+    stand_in = use_launcher(monkeypatch, InPlace())
+    work = tmp_path / "ws"
+    work.mkdir()
+    backend = make_backend(work)
+    backend.execute("true")
+
+    # What `/mcp add` of an npx server installs while the session runs.
+    node = tmp_path / "data" / "tools" / "node-v22.0.0"
+    node.mkdir(parents=True)
+    backend.execute("true")
+
+    assert _paths(stand_in.calls[-1][1].reopened, Role.PRIVATE_NODE) == {resolved(node)}
+
+
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 def test_the_git_common_folder(monkeypatch, tmp_path):
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(resolved(tmp_path)))

@@ -333,11 +333,13 @@ class _Session:
     git_dir: Path | None
     agent_env: Path | None
     writable_paths: str
-    # The writable and reopened entries as resolved when the state was
-    # decided: a command that replaces one of their paths with a link must
-    # not move what the next command may write.
+    # The writable entries as resolved when the state was decided: a command
+    # that replaces one of their paths with a link must not move what the next
+    # command may write. The reopened entries are built for each command: all
+    # but known_hosts (which build_scope checks) lie in EvoScientist's data
+    # folder, which no command may write, and a Node installed mid-session
+    # joins them.
     writable: tuple[Entry, ...] = ()
-    reopened: tuple[Entry, ...] = ()
 
 
 class Sandbox:
@@ -407,7 +409,6 @@ class Sandbox:
         )
         scope = self._build()
         self._session.writable = scope.writable
-        self._session.reopened = scope.reopened
         checked = launcher.check(scope)
         if isinstance(checked, Reason):
             return self._off(checked.code, checked.text)
@@ -421,16 +422,12 @@ class Sandbox:
         )
 
     def _scope(self, extra: Sequence[str] = ()) -> WriteScope:
-        """One command's scope: the writable and reopened entries as when the
-        state was decided, less those whose path now leads elsewhere; the
-        not-writable entries, decided from those, and ``extra`` as the
-        filesystem is now."""
+        """One command's scope: the writable entries as when the state was
+        decided, less those whose path now leads elsewhere; the rest, decided
+        from those, and ``extra`` as the filesystem is now."""
         session = self._session
         assert session is not None
-        return dataclasses.replace(
-            self._build(extra, fixed_writable=_unmoved(session.writable)),
-            reopened=_unmoved(session.reopened),
-        )
+        return self._build(extra, fixed_writable=_unmoved(session.writable))
 
     def _build(
         self,
