@@ -54,14 +54,19 @@ class Role(StrEnum):
     EXTRA = "extra"
 
 
+# EvoScientist's own folders: read-only again after an extra path (see
+# Launcher.wrap).
+EVO_ROLES = (Role.EVO_CONFIG, Role.EVO_DATA, Role.MEMORIES)
+
+
 @dataclass(frozen=True)
 class Entry:
     path: Path  # absolute, symlinks resolved
     kind: Kind
     role: Role
-    # A protected entry's path as named (absolute, `~` expanded, links kept)
-    # when it differs from ``path``: a link to the protected file can be
-    # removed or replaced unless the launcher protects the link too.
+    # The path as named (absolute, `~` expanded, links kept) when it differs
+    # from ``path``: a command can replace the link unless the launcher keeps
+    # that in place too.
     link: Path | None = None
 
 
@@ -204,18 +209,16 @@ def builtin_writable(
             raw = [_expand_vars(p, environ) for p in raw]
         # After the expansion: an empty variable leaves an empty item, which
         # would name the current folder.
-        paths = [resolved(p.strip()) for p in raw if p.strip()]
+        found = [_entry(p.strip(), row.kind, row.role) for p in raw if p.strip()]
         if row.role is Role.USER_TEMP:
-            paths = [p for p in paths if p != resolved("/tmp")]
-        entries.extend(Entry(p, row.kind, row.role) for p in paths)
+            found = [e for e in found if e.path != resolved("/tmp")]
+        entries.extend(found)
     if key == "darwin":
         entries.extend(_darwin_user_dirs())
     # conda's own package cache sits in its base environment.
     conda = environ.get("CONDA_EXE", "").strip()
     if conda and not environ.get("CONDA_PKGS_DIRS", "").strip():
-        entries.append(
-            Entry(resolved(Path(conda).parent.parent / "pkgs"), Kind.DIR, Role.CACHE)
-        )
+        entries.append(_entry(Path(conda).parent.parent / "pkgs", Kind.DIR, Role.CACHE))
     return _unique(entries)
 
 
@@ -325,7 +328,7 @@ def effective_writable(
     drops = [p for p in drops if _usable(p)]
     dropped = {resolved(p) for p in drops}
     kept = [e for e in builtin_writable(platform, environ) if e.path not in dropped]
-    added = [Entry(resolved(p), _kind(resolved(p)), Role.USER_ADDED) for p in adds]
+    added = [_entry(p, _kind(resolved(p)), Role.USER_ADDED) for p in adds]
     return _unique([*kept, *added])
 
 
@@ -342,9 +345,9 @@ def _warn_skipped(path: str) -> None:
     )
 
 
-def _protected(path: str | Path, kind: Kind, role: Role) -> Entry:
-    """A not-writable entry: its target, and the path as named when a link
-    is on the way (``~/.gitconfig`` linked into a dotfiles folder)."""
+def _entry(path: str | Path, kind: Kind, role: Role) -> Entry:
+    """The entry for a path: its target, and the path as named when a link is
+    on the way (``~/.gitconfig`` linked into a dotfiles folder)."""
     named = Path(os.path.abspath(os.path.expanduser(str(path))))
     target = resolved(named)
     return Entry(target, kind, role, link=named if named != target else None)
@@ -381,55 +384,59 @@ def build_scope(
     """
     home = Path(os.path.expanduser("~"))
     work = resolved(folders.work_dir)
-    research = resolved(research_env)
 
     writable = []
     if not folders.autoskill:
         writable.append(Entry(work, Kind.DIR, Role.WORKSPACE))
     writable.append(Entry(resolved(tmpdir), Kind.DIR, Role.TMPDIR))
-    if agent_env is not None:
-        writable.append(Entry(resolved(agent_env), Kind.DIR, Role.AGENT_ENV))
-    if git_dir is not None:
-        writable.append(Entry(resolved(git_dir), Kind.DIR, Role.GIT))
+    # Before the next two, for a folder that is one of them too: _unique keeps
+    # the first.
     writable.extend(effective_writable(writable_paths))
+    # The session resolved these. Resolved again here, a link that a command left
+    # in their place would open the folder it leads to.
+    if agent_env is not None:
+        writable.append(Entry(agent_env, Kind.DIR, Role.AGENT_ENV))
+    if git_dir is not None:
+        writable.append(Entry(git_dir, Kind.DIR, Role.GIT))
 
     xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip() or home / ".config"
     protected = [
-        _protected(home / ".netrc", Kind.FILE, Role.CREDENTIALS),
-        _protected(home / ".gitconfig", Kind.FILE, Role.CREDENTIALS),
+        _entry(home / ".netrc", Kind.FILE, Role.CREDENTIALS),
+        _entry(home / ".gitconfig", Kind.FILE, Role.CREDENTIALS),
         # git's other global config, and its credential stores: git writes
         # ~/.git-credentials unless only the XDG one exists.
-        _protected(Path(xdg_config) / "git" / "config", Kind.FILE, Role.CREDENTIALS),
-        _protected(
-            Path(xdg_config) / "git" / "credentials", Kind.FILE, Role.CREDENTIALS
-        ),
-        _protected(home / ".git-credentials", Kind.FILE, Role.CREDENTIALS),
-        _protected(home / ".ssh", Kind.DIR, Role.CREDENTIALS),
-        _protected(config_dir, Kind.DIR, Role.EVO_CONFIG),
-        _protected(data_dir, Kind.DIR, Role.EVO_DATA),
-        _protected(memories_dir, Kind.DIR, Role.MEMORIES),
+        _entry(Path(xdg_config) / "git" / "config", Kind.FILE, Role.CREDENTIALS),
+        _entry(Path(xdg_config) / "git" / "credentials", Kind.FILE, Role.CREDENTIALS),
+        _entry(home / ".git-credentials", Kind.FILE, Role.CREDENTIALS),
+        _entry(home / ".ssh", Kind.DIR, Role.CREDENTIALS),
+        _entry(config_dir, Kind.DIR, Role.EVO_CONFIG),
+        _entry(data_dir, Kind.DIR, Role.EVO_DATA),
+        _entry(memories_dir, Kind.DIR, Role.MEMORIES),
     ]
     if folders.skills_dir is not None:
-        protected.append(_protected(folders.skills_dir, Kind.DIR, Role.WS_SKILLS))
+        protected.append(_entry(folders.skills_dir, Kind.DIR, Role.WS_SKILLS))
     if folders.media_dir is not None:
-        protected.append(_protected(folders.media_dir, Kind.DIR, Role.WS_MEDIA))
+        protected.append(_entry(folders.media_dir, Kind.DIR, Role.WS_MEDIA))
     # uv's Python downloads stay writable, apart from the one EvoScientist
     # runs on: removing or reinstalling it breaks EvoScientist. A writable
     # folder inside it (conda's pkgs/ and envs/ when EvoScientist runs on
     # conda's base) leaves it writable: protecting it would refuse those.
     evo_python = resolved(sys.base_prefix)
     if any(e.path == evo_python or e.path in evo_python.parents for e in writable):
-        protected.append(_protected(evo_python, Kind.DIR, Role.EVO_PYTHON))
+        # As named: uv's link to it (cpython-3.13-...) leads there too.
+        protected.append(_entry(sys.base_prefix, Kind.DIR, Role.EVO_PYTHON))
 
-    reopened = [
-        Entry(resolved(home / ".ssh" / "known_hosts"), Kind.FILE, Role.HOME_FILE),
-        Entry(research, Kind.DIR, Role.RESEARCH_ENV),
-    ]
+    reopened = [_entry(research_env, Kind.DIR, Role.RESEARCH_ENV)]
+    # Not when it is a link: this layer wins over the not-writable paths, so a
+    # link that a command with an extra path left there would open any file.
+    known_hosts = resolved(home / ".ssh") / "known_hosts"
+    if not os.path.islink(known_hosts):
+        reopened.append(Entry(known_hosts, Kind.FILE, Role.HOME_FILE))
     # The Node `EvoSci setup` installs is npm's global prefix, so `npm install
     # -g` writes there. Only the Node folders: the rest of tools/ holds the
     # agent's git config and EvoScientist's own records.
     reopened.extend(
-        Entry(resolved(node), Kind.DIR, Role.PRIVATE_NODE)
+        _entry(node, Kind.DIR, Role.PRIVATE_NODE)
         for node in sorted(Path(data_dir).glob("tools/node-v*"))
         if node.is_dir()
     )

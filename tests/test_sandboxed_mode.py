@@ -300,7 +300,7 @@ def _main_and_subagent_prompts(work: Path) -> tuple[str, str]:
 
 
 @pytest.mark.usefixtures("no_mcp")
-@pytest.mark.parametrize("launcher", ["bubblewrap", "landlock", None])
+@pytest.mark.parametrize("launcher", ["bubblewrap", "landlock", "seatbelt", None])
 def test_every_agent_is_told_the_work_folders_real_path(request, work, launcher):
     if launcher is not None:
         request.getfixturevalue("sandboxed").name = launcher
@@ -322,12 +322,14 @@ def test_every_agent_is_told_the_work_folders_real_path(request, work, launcher)
         Path(paths.MEMORIES_DIR).as_posix(),
     ):
         assert f"`{folder}`" in main
-    assert "> ./output.log" in main
+    # Seatbelt could not stop a job put in the background by hand again.
+    assert ("> ./output.log" in main) is (launcher != "seatbelt")
     assert "> /output.log" not in main
     assert "sandbox_writable_paths" in main
     assert "extra_write_paths" in main
     assert FROZEN_ROOT not in main
     assert ("`chmod` and `chown` are refused" in main) is (launcher == "landlock")
+    assert ("cannot stop a process" in main) is (launcher == "seatbelt")
     assert f"Work folder: {real}" in main
     assert f"Work folder: {real}" in sub
     # The sub-agent's own prompt names its outputs relative to the work folder.

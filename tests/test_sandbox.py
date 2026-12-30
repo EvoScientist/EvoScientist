@@ -1172,8 +1172,14 @@ def test_the_git_folder_is_looked_up_once_per_session(monkeypatch, tmp_path):
     assert _paths(stand_in.calls[-1][1].writable, Role.GIT) == set()
     # A session started in a subfolder of it gets its git folder.
     (work / "sub").mkdir()
-    make_backend(work / "sub").execute("true")
-    assert _paths(stand_in.calls[-1][1].writable, Role.GIT) == {resolved(work / ".git")}
+    backend, git = make_backend(work / "sub"), resolved(work / ".git")
+    backend.execute("true")
+    assert _paths(stand_in.calls[-1][1].writable, Role.GIT) == {git}
+    # A link that a command leaves in its place is not followed.
+    git.rename(work / "moved")
+    git.symlink_to(tmp_path)
+    backend.execute("true")
+    assert _paths(stand_in.calls[-1][1].writable, Role.GIT) == {git}
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")

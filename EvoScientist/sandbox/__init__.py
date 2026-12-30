@@ -470,6 +470,8 @@ class Sandbox:
             raise _launcher_failed(name, exc) from exc
         env = dict(os.environ if launch.env is None else launch.env)
         env["TMPDIR"] = str(session.tmpdir)
+        # zsh writes a here-document to $TMPPREFIX*, by default in /tmp.
+        env["TMPPREFIX"] = str(session.tmpdir / "zsh")
         return dataclasses.replace(
             launch,
             args=list(wrapped.argv),
@@ -546,5 +548,8 @@ def for_session(
         media = None
     else:
         media = resolved(media_dir) if media_dir is not None else work / "media"
-    skills = resolved(skills_dir) if skills_dir is not None else None
+    skills = None
+    if skills_dir is not None:
+        # The folder's own name is kept: when it is a link, the scope says so.
+        skills = resolved(Path(skills_dir).parent) / Path(skills_dir).name
     return _session_sandbox(work, skills, media, dangerous, autoskill)
