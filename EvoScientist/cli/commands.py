@@ -99,15 +99,15 @@ _ASYNC_RUNTIME_META_KEY = "evoscientist.async_runtime"
 
 
 def _close_cli_async_runtime(runtime: AsyncRuntime) -> None:
-    """Close the owned runtime or surface a controlled CLI shutdown failure."""
+    """Close the owned runtime. A timeout, as while a name lookup hangs, is only a
+    warning: the command keeps its exit code."""
     try:
         runtime.close()
     except TimeoutError as exc:
         typer.echo(
-            f"Error: Async runtime shutdown did not complete: {exc}",
+            f"Warning: Async runtime shutdown did not complete: {exc}",
             err=True,
         )
-        raise typer.Exit(1) from None
 
 
 def _get_cli_async_runtime(ctx: typer.Context) -> AsyncRuntime:

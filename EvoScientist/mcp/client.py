@@ -1414,12 +1414,19 @@ def load_server_tools(
         return {}
 
     if runtime is None:
-        with AsyncRuntime(thread_name="evosci-mcp-runtime") as owned_runtime:
+        owned_runtime = AsyncRuntime(thread_name="evosci-mcp-runtime")
+        owned_runtime.start()
+        try:
             return load_server_tools(
                 config,
                 on_progress=on_progress,
                 runtime=owned_runtime,
             )
+        finally:
+            # A name lookup that hangs cannot be cancelled. It must not cost the
+            # loaded tools: the runtime ends by itself once the lookup returns.
+            with contextlib.suppress(TimeoutError):
+                owned_runtime.close()
 
     try:
         return runtime.run_sync(lambda: _load_tools(config, on_progress=on_progress))
