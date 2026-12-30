@@ -22,7 +22,8 @@ def pytest_configure(config):
 
     ``EvoScientist.paths`` resolves the data and config folders from it at
     import, so a fixture would act too late. ``XDG_CONFIG_HOME`` and
-    ``EVOSCIENTIST_DATA_DIR`` would override it, so they go too.
+    ``EVOSCIENTIST_DATA_DIR`` would override it, so they go too, as does
+    ``ZDOTDIR``, which moves listed start-up files out of it.
     """
     global _test_home
     if "EvoScientist" in sys.modules:
@@ -33,7 +34,7 @@ def pytest_configure(config):
     _test_home = Path(tempfile.mkdtemp(prefix="evosci-test-home-"))
     os.environ["HOME"] = str(_test_home)
     os.environ["USERPROFILE"] = str(_test_home)
-    for name in ("XDG_CONFIG_HOME", "EVOSCIENTIST_DATA_DIR"):
+    for name in ("XDG_CONFIG_HOME", "EVOSCIENTIST_DATA_DIR", "ZDOTDIR"):
         os.environ.pop(name, None)
     # The shared Rich console takes its width from COLUMNS when it is created;
     # pin it so printed output wraps the same everywhere.

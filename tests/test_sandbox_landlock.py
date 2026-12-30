@@ -23,7 +23,7 @@ from EvoScientist import agent_shell, sandbox, uv_tool
 from EvoScientist import background as bg
 from EvoScientist.sandbox import landlock as ll
 from EvoScientist.sandbox import launcher as launcher_mod
-from EvoScientist.sandbox.scope import SessionFolders, resolved
+from EvoScientist.sandbox.scope import SessionFolders, listed_files, resolved
 from EvoScientist.sandbox.state import Code, Reason
 from tests.fakes.sandbox import (
     POSIX,
@@ -199,12 +199,14 @@ def test_what_landlock_cannot_protect_is_named_or_left_out(
     git = tmp_path / "main" / ".git"
     nine = tmp_path / "nine"
     downloads = tmp_path / "uv" / "python"
+    zdot = tmp_path / "zdot"
     for path in (ws / "xdg", git, nine, home / ".ssh" / "keys", downloads / "3.12"):
         path.mkdir(parents=True)
     # EvoScientist runs on one of uv's Python downloads.
     monkeypatch.setattr(sys, "base_prefix", str(downloads / "3.12"))
-    # Credentials inside the workspace: Landlock stays on and says so.
+    # Listed files inside the workspace: Landlock stays on and says so.
     monkeypatch.setenv("XDG_CONFIG_HOME", str(ws / "xdg"))
+    monkeypatch.setenv("ZDOTDIR", str(zdot))
     monkeypatch.setattr(
         ll, "filesystem_type", lambda p: ll.V9FS_MAGIC if p == resolved(nine) else 0
     )
@@ -217,7 +219,7 @@ def test_what_landlock_cannot_protect_is_named_or_left_out(
     scope = scope_of(
         evo,
         SessionFolders(ws, ws / "skills", ws / "media"),
-        f"~, ~/.ssh/keys, {nine}, {drafts}, {downloads}, {output}",
+        f"~, ~/.ssh/keys, {nine}, {drafts}, {downloads}, {output}, {zdot}",
         git_dir=git,
     )
     launcher = _launcher()
@@ -225,14 +227,15 @@ def test_what_landlock_cannot_protect_is_named_or_left_out(
     notes = "\n".join(launcher.check(scope))
     granted = _granted(launcher, scope, ws)
 
-    for path in (ws / "skills", ws / "media", ws / "xdg" / "git" / "config"):
+    in_ws = [f.entry.path for f in listed_files() if f.env == "XDG_CONFIG_HOME"]
+    for path in (ws / "skills", ws / "media", *in_ws):
         assert f"{resolved(path)} is writable on this run" in notes
     assert str(resolved(git)) in granted
     # The folder holding EvoScientist's Python stays granted, and is named.
     assert str(resolved(downloads)) in granted
     assert f"{resolved(downloads)} is not writable" not in notes
     assert f"lies in {resolved(downloads)}, which commands may write" in notes
-    for path in (home, home / ".ssh" / "keys"):
+    for path in (home, home / ".ssh" / "keys", zdot):
         assert f"{resolved(path)} is not writable on this run" in notes
         assert str(resolved(path)) not in granted
     assert f"{resolved(drafts)} is not writable" not in notes

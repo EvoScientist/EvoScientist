@@ -1,8 +1,9 @@
 """The write scope: which paths an agent command may write.
 
 The scope comes in three ordered layers. Layer 1 holds what is writable,
-layer 2 what stays refused even inside layer 1 (credentials, EvoScientist's
-own folders, the workspace's ``skills/`` and ``media/``), and layer 3 the few
+layer 2 what stays refused even inside layer 1 (the home folder files a later
+shell, login or git run reads, EvoScientist's own folders, the workspace's
+``skills/`` and ``media/``), and layer 3 the few
 entries inside a layer-2 folder that are writable again. A path in
 ``sandbox_writable_paths`` lands in layer 1 only, so the not-writable paths
 win over the setting too.
@@ -42,6 +43,7 @@ class Role(StrEnum):
     GIT = "git"
     USER_ADDED = "user_added"
     HOME_FILE = "home_file"
+    STARTUP = "startup"  # a later shell or login runs it
     CREDENTIALS = "credentials"
     EVO_CONFIG = "evo_config"
     EVO_DATA = "evo_data"
@@ -173,6 +175,83 @@ _BUILTINS: dict[str, tuple[_Row, ...]] = {
         _UV_PYTHON,
     ),
 }
+
+
+@dataclass(frozen=True)
+class ListedFile:
+    """A home folder file or folder that a later shell, login or git run
+    reads: sandboxed commands may not write it, and file tools refuse it."""
+
+    written: str  # as `config get` and SECURITY.md name it
+    group: str
+    env: str | None  # the variable that moves it
+    entry: Entry
+
+
+@dataclass(frozen=True)
+class _Listed:
+    env: str | None  # the folder it lies in; None: the home folder
+    name: str
+    kind: Kind
+    role: Role
+    group: str
+    platforms: tuple[str, ...] = ("linux", "darwin", "win32")
+
+    @property
+    def written(self) -> str:
+        folder = {None: "~", "XDG_CONFIG_HOME": "~/.config"}.get(
+            self.env, f"${self.env}"
+        )
+        return f"{folder}/{self.name}" + ("/" if self.kind is Kind.DIR else "")
+
+
+# The variable's folder when it is unset; None: the rows are left out.
+_LISTED_FOLDERS = {"XDG_CONFIG_HOME": "~/.config", "ZDOTDIR": None}
+_SHELLS = "Shell start-up files"
+_LOGIN = "Programs started at login"
+_GIT = "Git and credentials"
+_ZSH = (".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout")
+_BASH = (".profile", ".bash_profile", ".bash_login", ".bashrc", ".bash_logout")
+_LISTED = (
+    *(_Listed(None, name, Kind.FILE, Role.STARTUP, _SHELLS) for name in _BASH),
+    *(_Listed(None, name, Kind.FILE, Role.STARTUP, _SHELLS) for name in _ZSH),
+    *(_Listed("ZDOTDIR", name, Kind.FILE, Role.STARTUP, _SHELLS) for name in _ZSH),
+    _Listed("XDG_CONFIG_HOME", "fish", Kind.DIR, Role.STARTUP, _SHELLS),
+    _Listed(None, "Library/LaunchAgents", Kind.DIR, Role.STARTUP, _LOGIN, ("darwin",)),
+    _Listed("XDG_CONFIG_HOME", "autostart", Kind.DIR, Role.STARTUP, _LOGIN, ("linux",)),
+    _Listed(
+        "XDG_CONFIG_HOME", "systemd/user", Kind.DIR, Role.STARTUP, _LOGIN, ("linux",)
+    ),
+    _Listed(None, ".gitconfig", Kind.FILE, Role.CREDENTIALS, _GIT),
+    # git's other global config, and its credential stores: git writes
+    # ~/.git-credentials unless only the XDG one exists.
+    _Listed("XDG_CONFIG_HOME", "git/config", Kind.FILE, Role.CREDENTIALS, _GIT),
+    _Listed("XDG_CONFIG_HOME", "git/credentials", Kind.FILE, Role.CREDENTIALS, _GIT),
+    _Listed(None, ".git-credentials", Kind.FILE, Role.CREDENTIALS, _GIT),
+    _Listed(None, ".netrc", Kind.FILE, Role.CREDENTIALS, _GIT),
+    _Listed(None, ".ssh", Kind.DIR, Role.CREDENTIALS, _GIT),
+)
+
+
+def listed_files(platform: str | None = None) -> tuple[ListedFile, ...]:
+    """The listed files on ``platform``, each moved by its variable when that
+    is set. Not complete: a file that one of them loads is not listed."""
+    platform = platform or sys.platform
+    key = platform if platform in ("darwin", "win32") else "linux"
+    home = os.path.expanduser("~")
+    listed = []
+    for row in _LISTED:
+        if key not in row.platforms:
+            continue
+        folder = home
+        if row.env is not None:
+            folder = os.environ.get(row.env, "").strip() or _LISTED_FOLDERS[row.env]
+            if folder is None:
+                continue
+        path = os.path.join(os.path.expanduser(folder), row.name)
+        entry = _entry(path, row.kind, row.role)
+        listed.append(ListedFile(row.written, row.group, row.env, entry))
+    return tuple(listed)
 
 
 def _platform_key(platform: str) -> str | None:
@@ -452,16 +531,8 @@ def build_scope(
         if git_dir is not None:
             writable.append(_entry(git_dir, Kind.DIR, Role.GIT))
 
-    xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip() or home / ".config"
     protected = [
-        _entry(home / ".netrc", Kind.FILE, Role.CREDENTIALS),
-        _entry(home / ".gitconfig", Kind.FILE, Role.CREDENTIALS),
-        # git's other global config, and its credential stores: git writes
-        # ~/.git-credentials unless only the XDG one exists.
-        _entry(Path(xdg_config) / "git" / "config", Kind.FILE, Role.CREDENTIALS),
-        _entry(Path(xdg_config) / "git" / "credentials", Kind.FILE, Role.CREDENTIALS),
-        _entry(home / ".git-credentials", Kind.FILE, Role.CREDENTIALS),
-        _entry(home / ".ssh", Kind.DIR, Role.CREDENTIALS),
+        *(listed.entry for listed in listed_files()),
         _entry(config_dir, Kind.DIR, Role.EVO_CONFIG),
         _entry(data_dir, Kind.DIR, Role.EVO_DATA),
         _entry(memories_dir, Kind.DIR, Role.MEMORIES),

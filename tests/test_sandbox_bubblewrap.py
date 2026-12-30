@@ -24,7 +24,7 @@ from EvoScientist import background as bg
 from EvoScientist.sandbox import _linux as linux
 from EvoScientist.sandbox import bubblewrap as bw
 from EvoScientist.sandbox import launcher as launcher_mod
-from EvoScientist.sandbox.scope import SessionFolders, resolved
+from EvoScientist.sandbox.scope import Kind, SessionFolders, listed_files, resolved
 from EvoScientist.sandbox.state import Code
 from tests.fakes.sandbox import (
     LINKED_ENTRIES,
@@ -174,8 +174,8 @@ def test_the_mounts_follow_the_layers(tmp_path, home, case):
     elif case == "run folder":
         assert options(ws / "skills") == []
     elif case == "home":
-        for path in (".netrc", ".gitconfig", ".ssh", "skills", ".config/git/config"):
-            assert options(home / path) == ["--ro-bind-try"]
+        for path in [ws / "skills", *(f.entry.path for f in listed_files())]:
+            assert options(path) == ["--ro-bind-try"]
         # The folders above one stay plain folders of the workspace.
         assert options(home / ".config") == options(home / ".config" / "git") == []
     elif case == "autoskills":
@@ -720,6 +720,36 @@ def test_evoscientists_python_in_a_fixed_folder_stays_read_only(
     assert (big / "kept").exists()
     assert not (evo / "changed").exists()
     assert "Read-only file system" in result.output
+
+
+def test_a_listed_file_in_a_home_workspace_stays_as_it_is(home, work):
+    listed = listed_files()
+    # A file and a folder of each group that has one; the rest are missing.
+    picked = {(f.group, f.entry.kind): f.entry.path for f in reversed(listed)}
+    for (_, kind), path in picked.items():
+        if kind is Kind.FILE:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("kept\n")
+        else:
+            path.mkdir(parents=True)
+    missing = [f.entry.path for f in listed if f.entry.path not in picked.values()]
+    body = "".join(
+        f'echo x >> "{p}"; rm -f "{p}"; echo x > new; mv -f new "{p}"; '
+        if kind is Kind.FILE
+        else f'touch "{p}/x"; rm -rf "{p}"; mv "{p}" "{p}.moved"; '
+        for (_, kind), p in picked.items()
+    )
+
+    result = _run(home, body)
+
+    for (_, kind), path in picked.items():
+        if kind is Kind.FILE:
+            assert path.read_text() == "kept\n", result.output
+        else:
+            assert os.listdir(path) == [], result.output
+            assert not os.path.lexists(f"{path}.moved")
+    # The launch made none of the missing ones.
+    assert not [p for p in missing if os.path.lexists(p)]
 
 
 @pytest.mark.skipif(

@@ -24,6 +24,7 @@ from EvoScientist.sandbox.scope import (
     Role,
     SessionFolders,
     effective_writable,
+    listed_files,
     resolved,
 )
 from EvoScientist.sandbox.state import Code
@@ -595,14 +596,8 @@ def test_the_three_layers(tmp_path, evo, case):
     # Not writable, even when the workspace holds them; skills/ is missing.
     assert not (ws / "skills").exists()
     assert _paths(scope.protected, Role.WS_SKILLS) == {resolved(ws / "skills")}
-    assert {e.path: e.kind for e in scope.protected if e.role is Role.CREDENTIALS} == {
-        resolved(home / ".netrc"): Kind.FILE,
-        resolved(home / ".gitconfig"): Kind.FILE,
-        resolved(home / ".config" / "git" / "config"): Kind.FILE,
-        resolved(home / ".config" / "git" / "credentials"): Kind.FILE,
-        resolved(home / ".git-credentials"): Kind.FILE,
-        resolved(home / ".ssh"): Kind.DIR,
-    }
+    # Every listed file, also when the workspace is the home folder.
+    assert {f.entry for f in listed_files()} <= set(scope.protected)
     assert _paths(scope.protected, Role.EVO_CONFIG) == {resolved(evo["config_dir"])}
     assert _paths(scope.protected, Role.EVO_DATA) == {resolved(evo["data_dir"])}
     assert _paths(scope.protected, Role.MEMORIES) == {resolved(evo["memories_dir"])}
@@ -627,14 +622,31 @@ def test_the_whole_git_folder_is_writable(tmp_path, evo):
     assert not [e for e in scope.protected if resolved(git) in e.path.parents]
 
 
-def test_git_follows_xdg_config_home(monkeypatch, tmp_path, evo):
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+@pytest.mark.parametrize("variable", ["XDG_CONFIG_HOME", "ZDOTDIR"])
+def test_listed_files_follow_their_variable(monkeypatch, tmp_path, platform, variable):
+    home = resolved("~")
+    unset = listed_files(platform)
+    monkeypatch.setenv(variable, str(tmp_path / "moved"))
 
-    scope = scope_of(evo, SessionFolders(tmp_path / "ws", None, None))
+    listed = listed_files(platform)
 
-    assert {
-        resolved(tmp_path / "xdg" / "git" / name) for name in ("config", "credentials")
-    } <= _paths(scope.protected, Role.CREDENTIALS)
+    moved = [f for f in listed if f.env == variable]
+    assert moved
+    assert all(resolved(tmp_path / "moved") in f.entry.path.parents for f in moved)
+    # zsh reads both; ~/.config is replaced.
+    others = [f for f in unset if f.env != variable]
+    assert [f for f in listed if f.env != variable] == others
+    assert all(home in f.entry.path.parents for f in unset)
+    if variable == "ZDOTDIR":
+        assert not [f for f in unset if f.env == variable]
+
+
+def test_each_platform_lists_its_own_programs_started_at_login():
+    platforms = ("linux", "darwin", "win32")
+    written = [{f.written for f in listed_files(p)} for p in platforms]
+
+    assert len(set(map(frozenset, written))) == len(platforms)
 
 
 @POSIX
@@ -720,8 +732,7 @@ def test_an_added_home_or_gitconfig_leaves_the_not_writable_paths_refused(
         resolved(home),
         resolved(home / ".gitconfig"),
     }
-    assert resolved(home / ".gitconfig") in _paths(scope.protected, Role.CREDENTIALS)
-    assert resolved(home / ".ssh") in _paths(scope.protected, Role.CREDENTIALS)
+    assert {f.entry for f in listed_files()} <= set(scope.protected)
     reopened = {e.path for e in scope.reopened}
     assert resolved(home / ".gitconfig") not in reopened
 
