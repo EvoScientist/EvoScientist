@@ -753,6 +753,18 @@ def test_an_add_and_a_built_in_drop_take_effect(tmp_path):
     assert resolved("relative/data") not in paths
 
 
+@POSIX
+def test_dots_after_a_link_leave_the_folder_that_it_leads_to(tmp_path):
+    (tmp_path / "far" / "deep").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "far" / "deep")
+
+    entries = effective_writable(
+        f"{tmp_path}/link/../beside", platform="linux", environ={}
+    )
+
+    assert resolved(tmp_path / "far" / "beside") in {e.path for e in entries}
+
+
 @pytest.mark.parametrize(
     ("platform", "environ", "moved", "default"),
     [
@@ -1172,8 +1184,14 @@ def test_the_git_folder_is_looked_up_once_per_session(monkeypatch, tmp_path):
     assert _paths(stand_in.calls[-1][1].writable, Role.GIT) == set()
     # A session started in a subfolder of it gets its git folder.
     (work / "sub").mkdir()
-    make_backend(work / "sub").execute("true")
-    assert _paths(stand_in.calls[-1][1].writable, Role.GIT) == {resolved(work / ".git")}
+    backend, git = make_backend(work / "sub"), resolved(work / ".git")
+    backend.execute("true")
+    assert _paths(stand_in.calls[-1][1].writable, Role.GIT) == {git}
+    # A link that a command leaves in its place opens nothing.
+    git.rename(work / "moved")
+    git.symlink_to(tmp_path)
+    backend.execute("true")
+    assert _paths(stand_in.calls[-1][1].writable, Role.GIT) == set()
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")

@@ -34,6 +34,7 @@ from acp.schema import (
     AllowedOutcome,
     CloseSessionResponse,
     ConfigOptionUpdate,
+    ContentToolCallContent,
     CurrentModeUpdate,
     DeleteSessionResponse,
     Implementation,
@@ -52,6 +53,7 @@ from acp.schema import (
 )
 
 from ..middleware.events import NoOpSink
+from ..stream.utils import approval_target
 from .options import (
     MODE_ASK,
     MODE_AUTO,
@@ -64,9 +66,11 @@ from .options import (
     provider_ready,
 )
 from .translate import (
+    _MOUNTS,
     ChildSessions,
     Translator,
     agent_message,
+    text,
     tool_kind,
     tool_title,
 )
@@ -174,12 +178,15 @@ def _tool_path(uri: str, work_dir: Path, *, dangerous: bool) -> str:
     path = normalize_path(
         host_file_tool_path(f"//{host}{location}" if host else location)
     )
-    if dangerous:
-        tool_path = file_tool_path(path)
-    elif path.is_relative_to(work_dir):
-        tool_path = "/" + path.relative_to(work_dir).as_posix()
-    else:
+    if not dangerous and not path.is_relative_to(work_dir):
         return uri
+    # The real path: file tools and commands take it with or without the
+    # sandbox (``/rel`` would be refused on a sandboxed run).
+    tool_path = file_tool_path(path)
+    if not dangerous and f"{tool_path}/".startswith(_MOUNTS):
+        # A work folder whose real path starts like a route (/skills/...):
+        # the route would take that spelling, so name it as before.
+        tool_path = "/" + path.relative_to(work_dir).as_posix()
     return f"{tool_path} ({parsed.fragment})" if parsed.fragment else tool_path
 
 
@@ -1180,6 +1187,7 @@ class EvoScientistAgent:
     ) -> list[dict[str, Any]] | None:
         """One decision per action of an approval; ``None`` when the user
         allowed none of the calls they were asked about."""
+        from ..backends import is_extra_write_paths_call
         from ..channels.interaction import config_policy_snapshot
 
         decisions: list[dict[str, Any]] = []
@@ -1193,7 +1201,10 @@ class EvoScientistAgent:
                 # Allowed or refused by the config rules; a refusal keeps its
                 # reason for the agent.
                 decision = decided[0]
-            elif session.mode == MODE_AUTO or name in session.grants:
+            elif (
+                session.mode == MODE_AUTO or name in session.grants
+            ) and not is_extra_write_paths_call(request):
+                # Only a person approves extra_write_paths.
                 decision = {"type": "approve"}
             else:
                 choice = await self._ask(session, translator, event, request)
@@ -1234,12 +1245,19 @@ class EvoScientistAgent:
         event: Mapping[str, Any],
         request: Mapping[str, Any],
     ) -> str:
+        from ..backends import shown_extra_write_paths
         from ..config.settings import HITL_ALWAYS_PROMPT_TOOLS
 
         assert self._conn is not None
         name = str(request.get("name") or "")
         args = request.get("args") if isinstance(request.get("args"), Mapping) else {}
+        extra = shown_extra_write_paths(request)
         title = tool_title(name, args)
+        if extra:
+            # Also on a sub-agent's call folded onto its task's card. Quoted:
+            # a path may hold ", " too (backslashes are escaped already).
+            quoted = ", ".join('"' + path.replace('"', '\\"') + '"' for path in extra)
+            title += f" (also writes {quoted})"
         # A sub-agent's call is asked in its child session, which showed it;
         # without child sessions it is shown on its ``task``, and only the
         # title changes, so the task card keeps its kind and input.
@@ -1255,6 +1273,7 @@ class EvoScientistAgent:
                 title=f"{event.get('subagent') or 'sub-agent'}: {title}",
             )
         else:
+            target = approval_target(name, dict(args))
             tool_call = ToolCallUpdate(
                 tool_call_id=str(
                     request.get("tool_call_id") or event.get("interrupt_id")
@@ -1262,9 +1281,14 @@ class EvoScientistAgent:
                 title=title,
                 kind=tool_kind(name),
                 raw_input=dict(args),
+                # An editor shows only this and the title, which cuts long
+                # instructions.
+                content=None
+                if target in title
+                else [ContentToolCallContent(type="content", content=text(target))],
             )
         options = [PermissionOption(option_id=_ALLOW, name="Allow", kind="allow_once")]
-        if name not in HITL_ALWAYS_PROMPT_TOOLS:
+        if name not in HITL_ALWAYS_PROMPT_TOOLS and not extra:
             options.append(
                 PermissionOption(
                     option_id=_ALLOW_SESSION,

@@ -7,6 +7,7 @@ can distinguish "picker handled the no-op case" from "user cancelled".
 from unittest.mock import MagicMock, patch
 
 from EvoScientist.paths import SessionDirs
+from tests.fakes.common import plain
 
 _INDEX = [
     {
@@ -25,14 +26,16 @@ _INDEX = [
 
 
 class TestPickSkillsInteractive:
-    def test_no_tag_match_returns_empty_list(self):
+    def test_no_tag_match_returns_empty_list(self, capsys):
         """Pre-filter with no matches → [] (not None). Caller should
         suppress its own "cancelled" message since the picker already
         printed a specific one."""
         from EvoScientist.cli.skills_cmd import _pick_skills_interactive
 
-        result = _pick_skills_interactive(_INDEX, set(), "nonexistent-tag")
-        assert result == []
+        index = [{**_INDEX[0], "tags": ["r[dev]"]}]
+        assert _pick_skills_interactive(index, set(), "[/s]") == []
+        shown = plain(capsys.readouterr().out)
+        assert "No skills found with tag: [/s] Available tags: r[dev] (1)" in shown
 
     def test_all_installed_returns_empty_list(self):
         """If every skill matching the tag is already installed → []."""

@@ -882,7 +882,7 @@ class TestCutOffStdioDiscoveryKillsServer:
 
         result = await asyncio.wait_for(load, timeout=15)
 
-        assert result == {"stubborn": []}
+        assert isinstance(result["stubborn"], TimeoutError)
         # The kill can still be finishing when ``_load_tools`` returns, so
         # wait for the process to go away rather than check it only once.
         pid = int(pidfile.read_text())
@@ -964,18 +964,28 @@ class TestOwnedRuntimeLoading:
         ]
         assert executions[0][1] is executions[1][1]
 
-    def test_direct_caller_gets_a_scoped_runtime(self, monkeypatch):
+    @pytest.mark.parametrize("close_times_out", [False, True])
+    def test_direct_caller_gets_a_scoped_runtime(self, monkeypatch, close_times_out):
+        """Its close times out while a name lookup hangs; the tools are kept."""
         execution: dict[str, object] = {}
+        tool = _make_tool("search")
+        close = AsyncRuntime.close
 
         async def fake_load(_config, *, on_progress=None, timeout=None):
             execution["thread"] = threading.current_thread().name
             execution["loop"] = asyncio.get_running_loop()
-            return {"server": []}
+            return {"server": [tool]}
+
+        def close_late(runtime):
+            close(runtime)
+            raise TimeoutError
 
         monkeypatch.setattr("EvoScientist.mcp.client._load_tools", fake_load)
+        if close_times_out:
+            monkeypatch.setattr(AsyncRuntime, "close", close_late)
         config = {"server": {"transport": "http", "url": "http://example.test"}}
 
-        assert load_mcp_tools(config) == {"main": []}
+        assert load_mcp_tools(config) == {"main": [tool]}
         assert execution["thread"] == "evosci-mcp-runtime"
         assert isinstance(execution["loop"], asyncio.AbstractEventLoop)
         assert not any(
@@ -1511,7 +1521,8 @@ class TestLoadToolsProgressCallback:
 
         result = await _load_tools(config, on_progress=record)
 
-        assert result == {"srv": [], "ok_srv": ["a"]}
+        assert result["ok_srv"] == ["a"]
+        assert isinstance(result["srv"], ConnectionError)
         by_server: dict[str, list[tuple[str, str]]] = {}
         for event, name, detail in events:
             by_server.setdefault(name, []).append((event, detail))
@@ -1551,7 +1562,8 @@ class TestLoadToolsProgressCallback:
         )
 
         assert seen == ["srv"]
-        assert result == {"fs": [], "srv": ["tool1"]}
+        assert result["srv"] == ["tool1"]
+        assert isinstance(result["fs"], FileNotFoundError)
         assert events[:2] == [
             ("start", "fs", ""),
             (
@@ -1560,29 +1572,6 @@ class TestLoadToolsProgressCallback:
                 "npx was not found on PATH. Run 'EvoSci setup' to install Node.js",
             ),
         ]
-
-    async def test_unresolved_node_server_in_langgraph_dev_names_server_stop(
-        self, monkeypatch, tmp_path
-    ):
-        """The server keeps a failed load until it restarts, so EvoSci setup
-        alone does not bring the server's tools back."""
-        from EvoScientist.mcp import client as mcp_client
-
-        monkeypatch.setattr(paths, "SERVER_PROCESS", True)
-        monkeypatch.setattr(mcp_client, "_ensure_node_for_stdio", lambda _c: None)
-        monkeypatch.setattr(
-            mcp_client.sys, "executable", str(tmp_path / "nowhere" / "python")
-        )
-        monkeypatch.setenv("PATH", str(tmp_path / "empty"))
-        events: list[tuple[str, str, str]] = []
-
-        await mcp_client._load_tools(
-            {"fs": {"transport": "stdio", "command": "npx", "args": []}},
-            on_progress=lambda *e: events.append(e),
-        )
-
-        (failure,) = [e for e in events if e[0] == "error"]
-        assert "EvoSci server stop" in failure[2]
 
     async def test_unresolved_node_server_alone_returns_its_failure(
         self, monkeypatch, tmp_path
@@ -1595,7 +1584,8 @@ class TestLoadToolsProgressCallback:
         )
         monkeypatch.setenv("PATH", str(tmp_path / "empty"))
         config = {"fs": {"transport": "stdio", "command": "npx"}}
-        assert await mcp_client._load_tools(config) == {"fs": []}
+        result = await mcp_client._load_tools(config)
+        assert isinstance(result["fs"], FileNotFoundError)
 
     def test_node_server_with_its_own_path_is_resolved_there(
         self, monkeypatch, tmp_path
@@ -1722,7 +1712,8 @@ class TestLoadToolsProgressCallback:
             timeout=5,
         )
 
-        assert result == {"ok_srv": ["a"], "slow_srv": []}
+        assert result["ok_srv"] == ["a"]
+        assert isinstance(result["slow_srv"], TimeoutError)
         assert cancelled.is_set()
         by_server = {}
         for ev, name, detail in events:
@@ -1925,7 +1916,7 @@ class TestNetworkDiscoveryDeadline:
             timeout=1,
         )
 
-        assert result == {"hung": []}
+        assert isinstance(result["hung"], TimeoutError)
         assert ("error", "hung", "timed out after 0.02s") in events
 
     @pytest.mark.parametrize("sleep", ["asyncio", "anyio"])
@@ -2326,10 +2317,28 @@ _OLD_SERVER = textwrap.dedent(
                 send(mid, result={"nextCursor": "2", "tools": [
                     {"name": "pid", "inputSchema": {"type": "object"},
                      "outputSchema": {"type": "object"}},
-                    {"name": "refuse", "inputSchema": {"type": "object"}}]})
+                    {"name": "refuse", "inputSchema": {
+                        "type": "object", "properties": None, "required": None,
+                        "additionalProperties": {}}}]})
             else:
                 send(mid, result={"nextCursor": "", "tools": [
-                    {"name": "work", "inputSchema": {"type": "object"}}]})
+                    {"name": "broken", "inputSchema": {
+                        "type": "object", "$ref": "#/$defs/Gone"}},
+                    {"name": "half", "inputSchema": {
+                        "type": "object",
+                        "properties": {"repo": {"$ref": "#/$defs/Gone"}}}},
+                    {"name": "link", "inputSchema": {
+                        "type": "object", "$ref": "#/$defs/Link",
+                        "$defs": {"Link": {
+                            "properties": {"$ref": {"type": "string"}}}}}},
+                    {"name": "idle", "inputSchema": {
+                        "type": "object", "$ref": "#/$defs/Idle",
+                        "$defs": {"Idle": {"properties": None, "required": None}}}},
+                    {"name": "work", "inputSchema": {
+                        "type": "object", "properties": {}, "$ref": "#/$defs/Work",
+                        "$defs": {"Work": {
+                            "properties": {"hours": {"type": "integer"}},
+                            "required": ["hours"]}}}}]})
         elif method == "tools/call" and params["name"] == "refuse":
             send(mid, error={"code": -32602, "message": "query is too short"})
         elif method == "tools/call" and params["name"] == "work":
@@ -2376,7 +2385,29 @@ class TestLoadedTools:
 
     async def test_server_that_wants_initialize_first_loads(self, old_server):
         tools = (await mcp_client.aload_mcp_tools(old_server))["main"]
-        assert [tool.name for tool in tools] == ["pid", "refuse", "work"]
+        assert [tool.name for tool in tools] == ["pid", "refuse", "idle", "work"]
+
+    async def test_a_warning_names_each_tool_left_out(self, old_server, caplog):
+        """No model could be sent them, and a search that finds one would fail."""
+        await mcp_client.aload_mcp_tools(old_server)
+        skipped = [m for m in caplog.messages if "skipping" in m]
+        for message, tool in zip(skipped, ("broken", "half", "link"), strict=True):
+            assert message.startswith(f"MCP server 'old': skipping tool '{tool}'")
+        assert "Reference '#/$defs/Gone' not found." in skipped[0]
+
+    async def test_tool_search_can_read_the_tools(self, old_server):
+        """It shows the user's name for a server, whose own may be a default, and
+        reads the parameters, which this server leaves out, sets to null or
+        refers to."""
+        config = {"my notes": old_server["old"]}
+        tools = (await mcp_client.aload_mcp_tools(config))["main"]
+        assert {t.metadata["mcp"]["server"]["name"] for t in tools} == {"my notes"}
+        pid, refuse, idle, work = (t.args_schema for t in tools)
+        assert pid == {"type": "object", "properties": {}}
+        assert refuse == {**pid, "additionalProperties": {}}
+        assert (idle["properties"], idle.get("required", [])) == ({}, [])
+        assert work["properties"] == {"hours": {"type": "integer"}}
+        assert work["required"] == ["hours"]
 
     async def test_overlapping_calls_do_not_share_a_server(self, old_server):
         pid_tool, *_ = (await mcp_client.aload_mcp_tools(old_server))["main"]
@@ -2385,7 +2416,7 @@ class TestLoadedTools:
         assert _text(one) != _text(two)
 
     async def test_agent_reads_why_the_server_refused_a_call(self, old_server):
-        _, refuse, _ = (await mcp_client.aload_mcp_tools(old_server))["main"]
+        _, refuse, *_ = (await mcp_client.aload_mcp_tools(old_server))["main"]
         message = await _call(refuse)
         assert message.status == "error"
         assert _text(message).endswith("-32602. query is too short")

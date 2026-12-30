@@ -21,16 +21,18 @@ from .proactive_mode import _read_proactive_mode
 from .utils import _tool_name
 
 
+def session_tools() -> list[Any]:
+    """The MCP tools an editor attached to the thread that runs."""
+    thread_id = _current_thread_id()
+    if thread_id is None or _read_proactive_mode():
+        return []
+    return session_sets.tools_for(thread_id)
+
+
 class SessionMCPMiddleware(AgentMiddleware):
     """Adds the thread's editor MCP tools to model calls and runs them."""
 
     name = "session_mcp"
-
-    def _tools(self) -> list[Any]:
-        thread_id = _current_thread_id()
-        if thread_id is None or _read_proactive_mode():
-            return []
-        return session_sets.tools_for(thread_id)
 
     def wrap_model_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
         # The editor's tools are asynchronous: synchronous runs go without them.
@@ -41,7 +43,7 @@ class SessionMCPMiddleware(AgentMiddleware):
     ) -> Any:
         tools = list(request.tools)
         taken = {_tool_name(tool) for tool in tools}
-        for tool in self._tools():
+        for tool in session_tools():
             # Providers refuse a request that names two tools alike.
             if tool.name not in taken:
                 taken.add(tool.name)
@@ -61,7 +63,7 @@ class SessionMCPMiddleware(AgentMiddleware):
         if request.tool is not None:
             return await handler(request)
         name = request.tool_call.get("name")
-        tool = next((t for t in self._tools() if t.name == name), None)
+        tool = next((t for t in session_tools() if t.name == name), None)
         if tool is not None:
             return await handler(request.override(tool=tool))
         thread_id = _current_thread_id()

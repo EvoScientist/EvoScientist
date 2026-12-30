@@ -20,6 +20,7 @@ class Code(StrEnum):
     TMPDIR_UNAVAILABLE = "tmpdir_unavailable"
     # macOS (Seatbelt)
     SANDBOX_EXEC_MISSING = "sandbox_exec_missing"
+    SANDBOX_EXEC_FAILED = "sandbox_exec_failed"
     ALREADY_SANDBOXED = "already_sandboxed"
     # Linux (bubblewrap)
     BWRAP_MISSING = "bwrap_missing"

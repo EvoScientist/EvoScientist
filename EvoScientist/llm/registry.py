@@ -78,14 +78,6 @@ def _is_mandatory_thinking_kimi(model_id: str) -> bool:
     return short_id.startswith("kimi-k3") or short_id == "kimi-for-coding"
 
 
-def _openrouter_needs_json_schema(model_name: str) -> bool:
-    """Moonshot rejects a forced tool choice while thinking is enabled, and the
-    K3 family cannot disable thinking. Moonshot-specific: do NOT widen."""
-    return model_name.startswith("moonshotai/") and _is_mandatory_thinking_kimi(
-        model_name
-    )
-
-
 # Model registry: list of (short_name, model_id, provider)
 # Allows same short_name across different providers.
 _MODEL_ENTRIES: list[tuple[str, str, str]] = [
@@ -103,6 +95,8 @@ _MODEL_ENTRIES: list[tuple[str, str, str]] = [
     # Anthropic (current generation)
     ("claude-fable-5-2", "claude-fable-5-2", "anthropic"),
     ("claude-fable-5-1", "claude-fable-5-1", "anthropic"),
+    ("claude-opus-5-6", "claude-opus-5-6", "anthropic"),
+    ("claude-sonnet-5-6", "claude-sonnet-5-6", "anthropic"),
     ("claude-opus-5-5", "claude-opus-5-5", "anthropic"),
     ("claude-sonnet-5-5", "claude-sonnet-5-5", "anthropic"),
     ("claude-haiku-5-5", "claude-haiku-5-5", "anthropic"),
@@ -179,6 +173,8 @@ _MODEL_ENTRIES: list[tuple[str, str, str]] = [
     # OpenRouter
     ("claude-fable-5.2", "anthropic/claude-fable-5.2", "openrouter"),
     ("claude-fable-5.1", "anthropic/claude-fable-5.1", "openrouter"),
+    ("claude-opus-5.6", "anthropic/claude-opus-5.6", "openrouter"),
+    ("claude-sonnet-5.6", "anthropic/claude-sonnet-5.6", "openrouter"),
     ("claude-opus-5.5", "anthropic/claude-opus-5.5", "openrouter"),
     ("claude-sonnet-5.5", "anthropic/claude-sonnet-5.5", "openrouter"),
     ("claude-haiku-5.5", "anthropic/claude-haiku-5.5", "openrouter"),
@@ -208,7 +204,6 @@ _MODEL_ENTRIES: list[tuple[str, str, str]] = [
     ("minimax-m3", "minimax/minimax-m3", "openrouter"),
     ("mimo-v2.6-pro", "xiaomi/mimo-v2.6-pro", "openrouter"),
     ("mimo-v2.6-flash", "xiaomi/mimo-v2.6-flash", "openrouter"),
-    ("grok-build-0.1", "x-ai/grok-build-0.1", "openrouter"),
     ("grok-4.7", "x-ai/grok-4.7", "openrouter"),
     ("hy4", "tencent/hy4", "openrouter"),
     ("hy4-flash", "tencent/hy4-flash", "openrouter"),

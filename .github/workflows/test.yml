@@ -82,3 +82,25 @@ jobs:
         run: uv run pytest tests/test_sandbox_bubblewrap.py -v -n 4
         env:
           EVO_TEST_BWRAP: required
+
+  # The macOS sandbox under the real sandbox-exec, on the runners' two
+  # versions. The rest of the suite does not run on macOS.
+  sandbox-macos:
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v9.0.0
+        with:
+          python-version: "3.12"
+          cache-dependency-glob: "**/pyproject.toml"
+      - name: Install dependencies
+        run: uv sync --dev
+      - name: Run the sandbox tests under Seatbelt
+        run: uv run pytest tests/test_sandbox.py tests/test_sandbox_seatbelt.py tests/test_sandboxed_mode.py -v -n 3
+        env:
+          EVO_TEST_SEATBELT: required

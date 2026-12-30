@@ -12,6 +12,8 @@ from rich.text import Text
 from textual.events import Click
 from textual.widgets import Static
 
+from .chat_scroll import keep_start_in_view
+
 _SPINNER_FRAMES = "\u280b\u2819\u2839\u2838\u283c\u2834\u2826\u2827\u2807\u280f"
 _MAX_DISPLAY_CHARS = 1000
 _MAX_EXPANDED_CHARS = 5000
@@ -125,3 +127,4 @@ class ThinkingWidget(Static):
             return
         self._collapsed = not self._collapsed
         self._refresh_display()
+        keep_start_in_view(self)

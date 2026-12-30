@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import re
 import threading
@@ -14,6 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 from langgraph_sdk.client import LangGraphClient
+from rich.console import Console
 
 from EvoScientist.backends import REJECT_WAIT_NOTICE_GRACE_SECONDS
 from EvoScientist.channels.base import Channel
@@ -34,6 +36,18 @@ from EvoScientist.paths import Workspace
 TEST_WORKSPACE = Workspace("/nonexistent/evosci-test-workspace")
 
 _DEFAULT_COPY_RESPONSE = object()
+
+
+def printed(renderable: object) -> str:
+    """What a terminal shows for *renderable*."""
+    out = io.StringIO()
+    Console(file=out, width=200, color_system=None).print(renderable)
+    return out.getvalue()
+
+
+def plain(output: str) -> str:
+    """Printed *output* without its colors and line breaks."""
+    return " ".join(re.sub(r"\x1b\[[0-9;]*m", "", output).split())
 
 
 class BusLoopThread:
@@ -1312,10 +1326,6 @@ def build_default_middleware(workspace, *, for_async_subagent: bool):
     from EvoScientist.EvoScientist import _get_default_middleware
 
     with (
-        patch(
-            "EvoScientist.middleware.create_tool_selector_middleware",
-            return_value=[MagicMock()],
-        ),
         patch(
             "EvoScientist.EvoScientist._ensure_chat_model",
             return_value=MagicMock(profile={"max_input_tokens": 200_000}),

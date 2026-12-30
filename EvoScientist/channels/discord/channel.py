@@ -8,14 +8,14 @@ from datetime import datetime
 
 from ..base import Channel, ChannelError, RawIncoming
 from ..capabilities import DISCORD as DISCORD_CAPS
-from ..config import BaseChannelConfig
+from ..config import BaseChannelConfig, secret_field
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass
 class DiscordConfig(BaseChannelConfig):
-    bot_token: str = ""
+    bot_token: str = secret_field()
     text_chunk_limit: int = 2000
 
 
@@ -253,8 +253,9 @@ class DiscordChannel(Channel):
                     annotations.append(too_large)
                     continue
                 try:
-                    safe_name = attachment.filename.replace("/", "_")
-                    file_path = self._media_path(f"{attachment.id}_{safe_name}")
+                    file_path = self._media_path(
+                        f"{attachment.id}_{attachment.filename}"
+                    )
                     await attachment.save(file_path)
                     media_paths.append(str(file_path))
                     annotations.append(f"[attachment: {file_path}]")

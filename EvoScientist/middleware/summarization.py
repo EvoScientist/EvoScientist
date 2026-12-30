@@ -43,14 +43,17 @@ from langgraph.constants import TAG_NOSTREAM
 
 from .. import paths
 from ..llm.context_window import get_context_window, resolve_context_window
+from ..message_meta import encodable
 from .configurable_model import (
     _read_model_override,
     build_override_model,
 )
 from .proactive_mode import _read_proactive_mode
+from .tool_search import listed_tools
 
 if TYPE_CHECKING:
     from langchain.agents.middleware.types import ModelRequest
+    from langchain_core.messages import AnyMessage, SystemMessage
 
     from .model_retry import ModelRetryMiddleware
 
@@ -364,6 +367,19 @@ class _PerRunLimitsSummarizationMiddleware(SummarizationMiddleware):
             return await handler(request)
         await self._async_sync_limits(request)
         return await super().awrap_model_call(request, handler)
+
+    def _filter_summary_messages(self, messages: list[AnyMessage]) -> list[AnyMessage]:
+        # The history file is written from these, as UTF-8.
+        return encodable(super()._filter_summary_messages(messages))
+
+    def _count_tokens(
+        self,
+        messages: list[AnyMessage],
+        system_message: SystemMessage | None,
+        tools: list[Any],
+    ) -> int:
+        # The tool search is further in: what it hides from the model is still here.
+        return super()._count_tokens(messages, system_message, listed_tools(tools))
 
     def _get_profile_limits(self) -> int | None:
         state = self._synced_state.get()

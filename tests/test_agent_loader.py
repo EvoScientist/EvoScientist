@@ -237,6 +237,15 @@ class TestBackgroundAgentLoaderAwaitReady:
 
         assert len(captured["kwargs"]) == 1
 
+    async def test_returns_the_agent_the_moment_its_load_ends(self):
+        """The load's own callback has not run yet then."""
+        agent = object()
+        loader = BackgroundAgentLoader(lambda **_: agent)
+        loader.start()
+        while not loader.task.done():
+            await asyncio.sleep(0)
+        assert await loader.await_ready() is agent
+
     async def test_raises_if_started_not_called(self):
         loader = BackgroundAgentLoader(_make_loader_fn())
 
