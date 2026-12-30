@@ -334,13 +334,13 @@ async def test_an_approving_answer_keeps_the_grant(tmp_path, caplog, monkeypatch
     parked = await agent.ainvoke({"messages": [("user", "go")]}, config=_config())
     (interrupt,) = parked["__interrupt__"]
     configs = []
-    stream = agent.astream_events
+    stream = agent.astream
 
     def _spy(*args, **kwargs):
         configs.append(kwargs["config"])
         return stream(*args, **kwargs)
 
-    monkeypatch.setattr(agent, "astream_events", _spy)
+    monkeypatch.setattr(agent, "astream", _spy)
     with caplog.at_level(logging.WARNING, logger="EvoScientist.stream.events"):
         async for _ in stream_agent_events(
             agent,
