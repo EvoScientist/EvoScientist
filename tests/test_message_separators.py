@@ -4,8 +4,8 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from EvoScientist.stream.state import StreamState
-from tests.fakes.stream_v3 import (
-    FakeV3Agent,
+from tests.fakes.stream import (
+    FakeStreamAgent,
     collect_events,
     message_delta,
     message_finish,
@@ -30,7 +30,7 @@ from tests.fakes.stream_v3 import (
     ],
 )
 async def test_joined_messages_have_blank_line_in_events_done_and_state(events):
-    out = await collect_events(FakeV3Agent(events))
+    out = await collect_events(FakeStreamAgent(events))
     text = "".join(e["content"] for e in out if e["type"] == "text")
     state = StreamState()
     for event in out:
@@ -43,7 +43,7 @@ async def test_joined_messages_have_blank_line_in_events_done_and_state(events):
 @pytest.mark.asyncio
 async def test_deltas_within_a_message_are_not_separated():
     out = await collect_events(
-        FakeV3Agent(
+        FakeStreamAgent(
             [
                 message_delta("Hel"),
                 message_delta("lo"),
@@ -60,10 +60,10 @@ async def test_deltas_within_a_message_are_not_separated():
 @pytest.mark.asyncio
 async def test_retry_discards_separator_with_failed_text_in_every_buffer():
     from EvoScientist.channels.consumer import apply_model_discard
-    from tests.fakes.stream_v3 import model_call_end, model_call_start, retry_event
+    from tests.fakes.stream import model_call_end, model_call_start, retry_event
 
     out = await collect_events(
-        FakeV3Agent(
+        FakeStreamAgent(
             [
                 model_call_start("1"),
                 message_delta("Kept."),
@@ -97,7 +97,7 @@ async def test_retry_discards_separator_with_failed_text_in_every_buffer():
 @pytest.mark.asyncio
 async def test_whole_message_with_existing_blank_line_is_not_double_spaced():
     out = await collect_events(
-        FakeV3Agent(
+        FakeStreamAgent(
             [
                 whole_message(AIMessage(content="First.\n\n")),
                 whole_message(AIMessage(content="Second.")),
@@ -120,7 +120,7 @@ async def test_standalone_consumer_sends_separated_response(workspace):
     from tests.fakes.common import FakeGraphGateway, StubChannel
 
     events = await collect_events(
-        FakeV3Agent(
+        FakeStreamAgent(
             [
                 message_delta("Checking."),
                 message_finish(),
@@ -153,7 +153,7 @@ async def test_standalone_consumer_sends_separated_response(workspace):
 @pytest.mark.asyncio
 async def test_leading_newlines_in_whole_message_do_not_duplicate_separator():
     out = await collect_events(
-        FakeV3Agent(
+        FakeStreamAgent(
             [
                 whole_message(AIMessage(content="First.")),
                 whole_message(AIMessage(content="\n\nSecond.")),
@@ -168,7 +168,7 @@ async def test_leading_newlines_in_whole_message_do_not_duplicate_separator():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finish", [False, True])
 async def test_rubric_revision_separator_is_emitted_and_last_pass_stays_clean(finish):
-    from tests.fakes.stream_v3 import custom_subagent_event
+    from tests.fakes.stream import custom_subagent_event
 
     events = [message_delta("Draft.")]
     if finish:
@@ -180,7 +180,7 @@ async def test_rubric_revision_separator_is_emitted_and_last_pass_stays_clean(fi
         message_delta("Revision."),
         message_finish(),
     ]
-    out = await collect_events(FakeV3Agent(events))
+    out = await collect_events(FakeStreamAgent(events))
     done = next(e for e in out if e["type"] == "done")
     text = "".join(e["content"] for e in out if e["type"] == "text")
     assert text == done["response"] == "Draft.\n\nRevision."
@@ -189,10 +189,10 @@ async def test_rubric_revision_separator_is_emitted_and_last_pass_stays_clean(fi
 
 @pytest.mark.asyncio
 async def test_discard_restores_message_boundary_before_another_delta():
-    from tests.fakes.stream_v3 import model_call_end, model_call_start, retry_event
+    from tests.fakes.stream import model_call_end, model_call_start, retry_event
 
     out = await collect_events(
-        FakeV3Agent(
+        FakeStreamAgent(
             [
                 model_call_start("1"),
                 message_delta("Kept."),
@@ -224,7 +224,7 @@ async def test_state_joins_separate_processor_rounds(before, after, boundary):
     state = StreamState()
     for content in (before, after):
         out = await collect_events(
-            FakeV3Agent([message_delta(content), message_finish()])
+            FakeStreamAgent([message_delta(content), message_finish()])
         )
         # Each round keeps its own emitted text and done.response unchanged.
         assert "".join(e["content"] for e in out if e["type"] == "text") == content
@@ -251,14 +251,14 @@ def test_state_round_boundary_survives_empty_delta_and_other_events(boundary):
 
 @pytest.mark.asyncio
 async def test_state_resumed_round_retry_retains_one_boundary():
-    from tests.fakes.stream_v3 import model_call_end, model_call_start, retry_event
+    from tests.fakes.stream import model_call_end, model_call_start, retry_event
 
     state = StreamState()
     first = await collect_events(
-        FakeV3Agent([message_delta("Before."), message_finish()])
+        FakeStreamAgent([message_delta("Before."), message_finish()])
     )
     resumed = await collect_events(
-        FakeV3Agent(
+        FakeStreamAgent(
             [
                 model_call_start("1"),
                 message_delta("Failed."),
@@ -324,21 +324,20 @@ def test_state_partial_discard_preserves_contiguous_resumed_text():
     assert state.response_text == "Before.\n\nKept. Good"
 
 
-@pytest.mark.asyncio
-async def test_snapshot_messages_keep_distinct_paragraphs():
+def test_snapshot_messages_keep_distinct_paragraphs():
     from EvoScientist.stream.emitter import StreamEventEmitter
-    from EvoScientist.stream.events import _SubagentRegistry, _V3EventProcessor
-    from tests.fakes.stream_v3 import protocol_event
+    from EvoScientist.stream.events import _StreamEventProcessor, _SubagentRegistry
+    from tests.fakes.stream import stream_part
 
-    processor = _V3EventProcessor(
+    processor = _StreamEventProcessor(
         StreamEventEmitter(),
         _SubagentRegistry(),
         None,
         existing_messages=[],
         process_value_messages=True,
     )
-    out = await processor.process(
-        protocol_event(
+    out = processor.process(
+        stream_part(
             "values",
             {
                 "messages": [
@@ -384,7 +383,7 @@ def test_rich_loop_reply_keeps_paragraph_between_approval_rounds(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_root_rubric_separator_does_not_inflate_child_retry_discard():
-    from tests.fakes.stream_v3 import (
+    from tests.fakes.stream import (
         FakeSubagent,
         custom_subagent_event,
         model_call_end,
@@ -394,7 +393,7 @@ async def test_root_rubric_separator_does_not_inflate_child_retry_discard():
 
     child = ("tools:research",)
     out = await collect_events(
-        FakeV3Agent(
+        FakeStreamAgent(
             [
                 message_delta("Draft."),
                 message_finish(),

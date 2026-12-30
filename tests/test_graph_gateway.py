@@ -1778,24 +1778,20 @@ def _value_snapshot(
     }
 
 
-def _root_text_delta(text: str) -> dict[str, object]:
+def _root_message_event(event: str, **data) -> dict[str, object]:
     return {
         "method": "messages",
-        "params": {
-            "namespace": [],
-            "data": {
-                "event": "content-block-delta",
-                "delta": {"type": "text-delta", "text": text},
-            },
-        },
+        "params": {"namespace": [], "data": {"event": event, **data}},
     }
+
+
+def _root_text_delta(text: str) -> dict[str, object]:
+    delta = {"type": "text-delta", "text": text}
+    return _root_message_event("content-block-delta", delta=delta)
 
 
 def _root_message_finish() -> dict[str, object]:
-    return {
-        "method": "messages",
-        "params": {"namespace": [], "data": {"event": "message-finish"}},
-    }
+    return _root_message_event("message-finish")
 
 
 async def _collect_server_gateway_stream(
@@ -1922,6 +1918,24 @@ async def test_langgraph_server_gateway_values_do_not_duplicate_message_stream()
         {"type": "text", "content": "new"},
         {"type": "done", "content": "new", "response": "new"},
     ]
+
+
+async def test_langgraph_server_gateway_keeps_messages_apart():
+    """Also when only the start of the next message marks the end of one."""
+    events = await _collect_server_gateway_stream(
+        [
+            _root_text_delta("Checking."),
+            _root_text_delta("\n"),
+            _root_message_event(
+                "content-block-finish", content={"type": "text", "text": "Checking.\n"}
+            ),
+            _root_message_event("message-start", role="ai", id="ai-2"),
+            _root_text_delta("Done."),
+            _root_message_finish(),
+        ]
+    )
+
+    assert events[-1]["response"] == "Checking.\n\nDone."
 
 
 async def test_langgraph_server_gateway_ignores_non_root_value_messages():
@@ -4133,6 +4147,8 @@ async def test_langgraph_server_gateway_streamed_retry_after_a_discard_is_not_du
 
     texts = [event["content"] for event in events if event["type"] == "text"]
     assert texts == ["WRO", "new"]
+    retry = next(event for event in events if event["type"] == "model_retry")
+    assert retry["discarded"]["text_chars"] == len("WRO")
     assert events[-1]["response"] == "new"
 
 

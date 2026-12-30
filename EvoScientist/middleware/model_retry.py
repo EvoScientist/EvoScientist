@@ -157,15 +157,12 @@ def _body_of(exc: BaseException) -> dict[str, Any] | None:
 
 def _error_finished(exc: BaseException) -> Any | None:
     """The error-finished AI message an exception carries, if any."""
-    from ..llm.errors import ModelErrorFinishError
+    from ..llm.errors import ModelErrorFinishError, is_error_finish
 
     if isinstance(exc, ModelErrorFinishError):
         return exc.ai_message
     message = getattr(exc, "ai_message", None)
-    metadata = getattr(message, "response_metadata", None) or {}
-    if str(metadata.get("finish_reason", "")).lower() == "error":
-        return message
-    return None
+    return message if is_error_finish(message) else None
 
 
 def _hard_exclusion(exc: BaseException) -> bool:

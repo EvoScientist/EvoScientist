@@ -22,7 +22,7 @@ from EvoScientist.middleware.file_diffs import (
 )
 from EvoScientist.paths import Workspace, file_tool_path
 from EvoScientist.stream.events import stream_agent_events
-from tests.fakes.stream_v3 import FakeV3Agent, protocol_event
+from tests.fakes.stream import FakeStreamAgent, stream_part
 
 
 def test_a_long_diff_keeps_only_its_counts():
@@ -239,13 +239,13 @@ async def test_a_file_change_follows_the_tool_result_of_a_real_run(stack, tmp_pa
 async def test_a_reported_file_change_becomes_one_event():
     """The server forwards the middleware's custom event as it was written."""
     change = file_change("/a.txt", "old\n", "new\n")
-    reported = protocol_event(
+    reported = stream_part(
         "custom", {"type": "file_change", "tool_call_id": "tc1", "file_change": change}
     )
-    not_a_change = protocol_event(
+    not_a_change = stream_part(
         "custom", {"type": "file_change", "tool_call_id": "tc2", "file_change": {}}
     )
-    agent = FakeV3Agent([reported, reported, not_a_change])
+    agent = FakeStreamAgent([reported, reported, not_a_change])
 
     events = [e async for e in stream_agent_events(agent, "go", "t-1")]
 
@@ -254,13 +254,13 @@ async def test_a_reported_file_change_becomes_one_event():
 
 
 @pytest.mark.parametrize("live", ["nothing", "the result", "the change"])
-async def test_a_turn_completed_from_its_messages_shows_each_change_once(live):
+def test_a_turn_completed_from_its_messages_shows_each_change_once(live):
     """A server turn whose live events fell short is completed from the
     stored messages, with the changes the stream did not show."""
     from langchain_core.messages import HumanMessage
 
     from EvoScientist.stream.emitter import StreamEventEmitter
-    from EvoScientist.stream.events import _SubagentRegistry, _V3EventProcessor
+    from EvoScientist.stream.events import _StreamEventProcessor, _SubagentRegistry
 
     change = file_change("/a.txt", None, "hi\n")
     start = [HumanMessage("go", id="h1")]
@@ -279,20 +279,20 @@ async def test_a_turn_completed_from_its_messages_shows_each_change_once(live):
     reported = {"type": "file_change", "tool_call_id": "call_w", "file_change": change}
     live_events = {
         "nothing": [],
-        "the result": [protocol_event("tools", finished)],
+        "the result": [stream_part("tools", finished)],
         "the change": [
-            protocol_event("tools", finished),
-            protocol_event("custom", reported),
+            stream_part("tools", finished),
+            stream_part("custom", reported),
         ],
     }[live]
     # The stream ends in a sub-agent whose call has the same id.
-    live_events.append(protocol_event("custom", reported, ["tools:a"]))
+    live_events.append(stream_part("custom", reported, ["tools:a"]))
     registry = _SubagentRegistry()
     registry.register(("tools:a",), "alpha")
-    processor = _V3EventProcessor(StreamEventEmitter(), registry, None)
+    processor = _StreamEventProcessor(StreamEventEmitter(), registry, None)
     shown = []
     for event in live_events:
-        shown += await processor.process(event)
+        shown += processor.process(event)
 
     shown += processor.complete_turn_from_messages(messages, start)
 
@@ -301,15 +301,15 @@ async def test_a_turn_completed_from_its_messages_shows_each_change_once(live):
     assert root.index("tool_result") < root.index("file_change")
 
 
-async def test_changes_of_two_subagents_sharing_a_call_id_are_both_shown():
+def test_changes_of_two_subagents_sharing_a_call_id_are_both_shown():
     """Some providers number their calls: two sub-agents can both have a ``tc1``."""
     from EvoScientist.stream.emitter import StreamEventEmitter
-    from EvoScientist.stream.events import _SubagentRegistry, _V3EventProcessor
+    from EvoScientist.stream.events import _StreamEventProcessor, _SubagentRegistry
 
     registry = _SubagentRegistry()
     registry.register(("tools:a",), "alpha")
     registry.register(("tools:b",), "beta")
-    processor = _V3EventProcessor(StreamEventEmitter(), registry, None)
+    processor = _StreamEventProcessor(StreamEventEmitter(), registry, None)
 
     shown = []
     for namespace, path in ((["tools:a"], "/a.txt"), (["tools:b"], "/b.txt")) * 2:
@@ -318,7 +318,7 @@ async def test_changes_of_two_subagents_sharing_a_call_id_are_both_shown():
             "tool_call_id": "tc1",
             "file_change": file_change(path, "old\n", "new\n"),
         }
-        shown += await processor.process(protocol_event("custom", payload, namespace))
+        shown += processor.process(stream_part("custom", payload, namespace))
 
     assert [(e["instance_id"], e["file_change"]["path"]) for e in shown] == [
         ("tools:a", "/a.txt"),
