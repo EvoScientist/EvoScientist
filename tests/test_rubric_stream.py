@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
 from deepagents import create_deep_agent
 from deepagents.backends import FilesystemBackend
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -40,10 +39,6 @@ async def _collect(agent, message, thread_id, rubric=None):
     ]
 
 
-_EXPERIMENTAL_STREAM = "ignore:The v3 streaming protocol on Pregel is experimental"
-
-
-@pytest.mark.filterwarnings(_EXPERIMENTAL_STREAM)
 async def test_nested_grader_is_not_shown_as_a_subagent(tmp_path):
     # One-word replies: the fake model streams word by word and the stream
     # pipeline drops whitespace-only chunks.
@@ -63,7 +58,6 @@ async def test_nested_grader_is_not_shown_as_a_subagent(tmp_path):
     ] == "draft\n\nrevised"
 
 
-@pytest.mark.filterwarnings(_EXPERIMENTAL_STREAM)
 async def test_plain_turn_after_a_stale_rubric_is_not_graded(tmp_path):
     agent, grader = _deep(tmp_path, [PASS], ["ok"], require_run_marker=True)
     cfg = {"configurable": {"thread_id": "t1"}}
@@ -131,7 +125,6 @@ async def _parked_at_an_approval(tmp_path):
     return agent, grader
 
 
-@pytest.mark.filterwarnings(_EXPERIMENTAL_STREAM)
 async def test_approval_from_the_grading_client_keeps_the_run_graded(tmp_path):
     agent, grader = await _parked_at_an_approval(tmp_path)
 
@@ -143,7 +136,6 @@ async def test_approval_from_the_grading_client_keeps_the_run_graded(tmp_path):
     assert grader.calls == 1
 
 
-@pytest.mark.filterwarnings(_EXPERIMENTAL_STREAM)
 async def test_approval_from_another_client_is_not_graded(tmp_path):
     agent, grader = await _parked_at_an_approval(tmp_path)
 
@@ -156,9 +148,9 @@ async def test_approval_from_another_client_is_not_graded(tmp_path):
 
 
 async def test_a_subagent_that_only_shares_the_graders_name_is_shown():
-    from tests.fakes.stream_v3 import (
+    from tests.fakes.stream import (
+        FakeStreamAgent,
         FakeSubagent,
-        FakeV3Agent,
         collect_events,
         tool_finished,
         tool_started,
@@ -166,7 +158,7 @@ async def test_a_subagent_that_only_shares_the_graders_name_is_shown():
 
     # Started by the task tool, so it does not run below the grading hook.
     namespace = ("tools:1",)
-    agent = FakeV3Agent(
+    agent = FakeStreamAgent(
         [
             tool_started("ls", tool_call_id="t1", namespace=namespace),
             tool_finished("[]", tool_call_id="t1", namespace=namespace),
@@ -184,46 +176,46 @@ async def test_a_subagent_that_only_shares_the_graders_name_is_shown():
     ]
 
 
-@pytest.mark.filterwarnings(_EXPERIMENTAL_STREAM)
-async def test_graded_run_cut_off_anywhere_is_completed_from_its_messages(
-    tmp_path, monkeypatch
-):
+async def test_graded_run_cut_off_anywhere_is_completed_from_its_messages(tmp_path):
     """A graded turn stores the draft, the grader's feedback (a user-side
     message) and the revision; the answer shown joins draft and revision with
-    a blank line. Wherever a stream stops, the stored messages complete it to
-    the live answer."""
+    a blank line. Wherever the server's events stop, the stored messages
+    complete it to that answer."""
     import copy
+
+    from langgraph.stream.transformers import CustomTransformer
 
     from EvoScientist.stream import events as events_mod
     from EvoScientist.stream.emitter import StreamEventEmitter
+    from EvoScientist.stream.v3_payloads import _as_stream_part
 
     agent, _grader = _deep(
         tmp_path, [FAIL, PASS], ["a longer draft answer", "the revised final answer"]
     )
-    envelopes: list[dict] = []
-    process = events_mod._V3EventProcessor.process
-
-    async def recording(self, event):
-        envelopes.append(copy.deepcopy(event))
-        return await process(self, event)
-
-    monkeypatch.setattr(events_mod._V3EventProcessor, "process", recording)
-    live = await _collect(agent, "do it", "t1", rubric="- c1")
-    monkeypatch.setattr(events_mod._V3EventProcessor, "process", process)
-    answer = [e for e in live if e["type"] == "done"][-1]["response"]
-    assert answer == "a longer draft answer\n\nthe revised final answer"
-    messages = agent.get_state({"configurable": {"thread_id": "t1"}}).values["messages"]
+    config = {"configurable": {"thread_id": "t1"}}
+    stream = await agent.astream_events(
+        await events_mod.build_agent_stream_input("do it", rubric="- c1"),
+        config,
+        version="v3",
+        transformers=[CustomTransformer],
+    )
+    async with stream:
+        envelopes = [copy.deepcopy(envelope) async for envelope in stream]
+    messages = agent.get_state(config).values["messages"]
+    answer = "a longer draft answer\n\nthe revised final answer"
 
     for cut in range(len(envelopes) + 1):
-        processor = events_mod._V3EventProcessor(
+        processor = events_mod._StreamEventProcessor(
             StreamEventEmitter(),
             events_mod._SubagentRegistry(),
             None,
             [],
             process_value_messages=True,
         )
+        events = []
         for envelope in envelopes[:cut]:
-            await processor.process(copy.deepcopy(envelope))
+            events += processor.process(_as_stream_part(copy.deepcopy(envelope)))
         # A new thread: the run started with no messages.
-        assert processor.complete_turn_from_messages(messages, []) is not None, cut
-        assert processor.full_response == answer, cut
+        events += processor.complete_turn_from_messages(messages, [])
+        shown = "".join(e["content"] for e in events if e["type"] == "text")
+        assert shown == processor.full_response == answer, cut

@@ -604,10 +604,8 @@ def test_an_edit_ends_the_running_retries_first(mcp, tmp_path):
 
 
 def test_an_edit_whose_load_broke_can_be_undone(mcp, monkeypatch, tmp_path, caplog):
-    from EvoScientist.mcp import client
-
-    def fail(*_args, **_kwargs):
-        raise TimeoutError("evosci-mcp-runtime tasks did not settle")
+    def fail(*_args):
+        raise RuntimeError("can't start new thread")
 
     _write_servers("http", "down")
     mcp.answers = {"down": refused}
@@ -615,8 +613,8 @@ def test_an_edit_whose_load_broke_can_be_undone(mcp, monkeypatch, tmp_path, capl
     mcp.graphs.get("EvoScientist", dirs)
     _write_servers("http", "other", tick=2)
     with monkeypatch.context() as patch:
-        patch.setattr(client, "load_server_tools", fail)
-        with pytest.raises(TimeoutError):
+        patch.setattr("threading.Thread.start", fail)
+        with pytest.raises(RuntimeError, match="new thread"):
             mcp.graphs.get("EvoScientist", dirs)
     mcp.now += 30
     mcp.graphs.get("proactive", dirs)

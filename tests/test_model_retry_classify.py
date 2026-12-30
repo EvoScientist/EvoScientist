@@ -469,12 +469,13 @@ def test_graph_bubble_up_and_context_overflow_are_never_transient():
     assert is_transient(ContextOverflowError("too long")) is False
 
 
-def test_structured_output_error_with_error_finished_message_is_transient():
+@pytest.mark.parametrize("reason", ["error", "errorerror"])
+def test_structured_output_error_with_error_finished_message_is_transient(reason):
     from langchain.agents.structured_output import StructuredOutputValidationError
     from langchain_core.messages import AIMessage
 
     errored = AIMessage(
-        content="", id="lc_run--g1", response_metadata={"finish_reason": "error"}
+        content="", id="lc_run--g1", response_metadata={"finish_reason": reason}
     )
     exc = StructuredOutputValidationError(
         "GraderResponse", ValueError("no json"), errored
