@@ -249,8 +249,10 @@ def _unique(entries: Iterable[Entry]) -> tuple[Entry, ...]:
     seen: set[Path] = set()
     out = []
     for entry in entries:
-        if entry.path not in seen:
-            seen.add(entry.path)
+        # A second link to a folder counts: it has to stay in place too.
+        names = {entry.path, entry.link or entry.path}
+        if not names <= seen:
+            seen |= names
             out.append(entry)
     return tuple(out)
 
@@ -348,7 +350,8 @@ def _warn_skipped(path: str) -> None:
 def _entry(path: str | Path, kind: Kind, role: Role) -> Entry:
     """The entry for a path: its target, and the path as named when a link is
     on the way (``~/.gitconfig`` linked into a dotfiles folder)."""
-    named = Path(os.path.abspath(os.path.expanduser(str(path))))
+    # `..` stays: after a link it leads elsewhere than the text says.
+    named = Path(os.path.expanduser(str(path))).absolute()
     target = resolved(named)
     return Entry(target, kind, role, link=named if named != target else None)
 
@@ -392,11 +395,11 @@ def build_scope(
     # Before the next two, for a folder that is one of them too: _unique keeps
     # the first.
     writable.extend(effective_writable(writable_paths))
-    # The session resolved these. Resolved again here, a link that a command left
-    # in their place would open the folder it leads to.
-    if agent_env is not None:
+    # The session resolved these. A link that a command left in their place since
+    # would open the folder it leads to.
+    if agent_env is not None and resolved(agent_env) == agent_env:
         writable.append(Entry(agent_env, Kind.DIR, Role.AGENT_ENV))
-    if git_dir is not None:
+    if git_dir is not None and resolved(git_dir) == git_dir:
         writable.append(Entry(git_dir, Kind.DIR, Role.GIT))
 
     xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip() or home / ".config"

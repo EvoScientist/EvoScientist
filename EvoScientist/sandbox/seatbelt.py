@@ -149,9 +149,10 @@ def arguments(scope: WriteScope) -> list[str]:
 def _way(path: Path) -> Iterator[Path]:
     """Where each folder and link that ``path`` leads through really lies,
     itself included."""
-    here, rest, links = Path(path.anchor), list(path.parts[1:]), 0
+    here, rest, links = path, list(path.parts), 0
     while rest:
-        part = rest.pop(0)
+        # macOS reads a leading "//" as "/", a rule does not.
+        part = rest.pop(0).replace("//", "/")
         here = here.parent if part == ".." else here / part
         yield here
         if links < _MAX_LINKS and os.path.islink(here):

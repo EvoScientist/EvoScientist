@@ -734,11 +734,16 @@ def test_an_add_and_a_built_in_drop_take_effect(tmp_path):
     locked = tmp_path / "locked"
     locked.mkdir(mode=0)
     unreachable = locked / "x"
+    # `..` after a link leaves the folder that the link leads to.
+    (tmp_path / "far" / "deep").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "far" / "deep")
+    beside = os.path.join(tmp_path, "link", "..", "beside")
 
     # The last three come from a config.yaml edited by hand.
     try:
         entries = effective_writable(
-            f"{added}, {unreachable}, -~/.npm, relative/data, -.cache, /bad\0path",
+            f"{added}, {unreachable}, {beside}, -~/.npm, relative/data, -.cache, "
+            "/bad\0path",
             platform="linux",
             environ={},
         )
@@ -746,7 +751,7 @@ def test_an_add_and_a_built_in_drop_take_effect(tmp_path):
         locked.chmod(0o700)
 
     paths = {e.path for e in entries}
-    assert resolved(added) in paths
+    assert {resolved(added), resolved(beside)} <= paths
     assert {e.path: e.kind for e in entries}[resolved(unreachable)] is Kind.DIR
     assert resolved("~/.npm") not in paths
     assert resolved("~/.cache") in paths
@@ -1175,11 +1180,11 @@ def test_the_git_folder_is_looked_up_once_per_session(monkeypatch, tmp_path):
     backend, git = make_backend(work / "sub"), resolved(work / ".git")
     backend.execute("true")
     assert _paths(stand_in.calls[-1][1].writable, Role.GIT) == {git}
-    # A link that a command leaves in its place is not followed.
+    # A link that a command leaves in its place opens nothing.
     git.rename(work / "moved")
     git.symlink_to(tmp_path)
     backend.execute("true")
-    assert _paths(stand_in.calls[-1][1].writable, Role.GIT) == {git}
+    assert _paths(stand_in.calls[-1][1].writable, Role.GIT) == set()
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")

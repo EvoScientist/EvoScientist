@@ -296,6 +296,7 @@ def test_writes_land_only_in_the_scope(tmp_path, work, command, writes):
         ("mv .evoscientist moved", False),
         # Every link on the way to one, and the folder it leads to.
         ("mv dotfiles moved", False),
+        ("mv lib moved", False),  # its link names it as //...
         ("ln -sfn other .gitconfig", False),
         ("ln -sfn other/gitconfig dotfiles/link", False),
         ("ln -sfn other skills", False),
@@ -307,13 +308,13 @@ def test_writes_land_only_in_the_scope(tmp_path, work, command, writes):
     ],
 )
 def test_a_home_folder_as_the_workspace(home, work, command, writes):
-    for folder in (".ssh", "dotfiles", "dotfiles/skills", "other"):
-        (home / folder).mkdir()
+    for folder in (".ssh", "dotfiles", "lib/skills", "other"):
+        (home / folder).mkdir(parents=True)
     for file in (".ssh/known_hosts", "dotfiles/gitconfig", "other/gitconfig"):
         (home / file).write_text("")
     (home / "dotfiles" / "link").symlink_to("gitconfig")
     (home / ".gitconfig").symlink_to("dotfiles/link")
-    (home / "skills").symlink_to("dotfiles/skills")
+    (home / "skills").symlink_to(f"/{home}/lib/skills")
 
     code, out = _run(home, command)
 
@@ -341,8 +342,8 @@ def test_a_link_left_in_a_writable_place_opens_nothing(
 ):
     """The next command's scope is read from the disk again."""
     place = Path(place.format(home=home, work=work))
-    if added:
-        _add_writable(place)
+    if added:  # and the folder that work/data leads to, by its own name
+        _add_writable(f"{home / 'big'}, {place}")
     outside = home / "outside"
     for folder in (outside, home / "big", home / ".ssh", work / "venv" / "bin"):
         folder.mkdir(parents=True)
