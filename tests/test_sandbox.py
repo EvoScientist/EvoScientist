@@ -931,9 +931,20 @@ def test_the_setting_is_validated(monkeypatch, value, error, warning):
     [
         ("~/data", "data", True),
         ("~/proj/data", "proj", True),
+        # The link counts, though `..` leaves it in the text.
+        ("~/lnk/../data", "lnk", True),
         ("~/data", None, False),
-        # The account's own: the home folder reached through a link.
-        ("~/data", "home", False),
+        # A command cannot replace a link in a folder this user cannot write,
+        # such as a home folder reached through one.
+        pytest.param(
+            "~/data",
+            "home in a read-only folder",
+            False,
+            marks=pytest.mark.skipif(
+                hasattr(os, "geteuid") and os.geteuid() == 0,
+                reason="root writes any folder",
+            ),
+        ),
     ],
 )
 def test_an_added_path_through_a_link_is_named(
@@ -944,21 +955,31 @@ def test_an_added_path_through_a_link_is_named(
     real = tmp_path / "real-home"
     real.mkdir()
     home = tmp_path / "home"
-    if linked == "home":
+    if linked == "home in a read-only folder":
+        home = tmp_path / "locked" / "home"
+        home.parent.mkdir()
         home.symlink_to(real)
+        home.parent.chmod(0o555)
     else:
         home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     target = tmp_path / "elsewhere"
     (target / "data").mkdir(parents=True)
+    (target / "sub").mkdir()
     if linked == "data":
         (home / "data").symlink_to(target / "data")
     elif linked == "proj":
         (home / "proj").symlink_to(target)
+    elif linked == "lnk":
+        (home / "lnk").symlink_to(target / "sub")
     else:
         (home / "data").mkdir()
 
-    _, got = validate_setting("sandbox_writable_paths", value)
+    try:
+        _, got = validate_setting("sandbox_writable_paths", value)
+    finally:
+        if home.parent.name == "locked":
+            home.parent.chmod(0o700)
 
     assert ("goes through a link" in (got or "")) is warns, got
     if warns:

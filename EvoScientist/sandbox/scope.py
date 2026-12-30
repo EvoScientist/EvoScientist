@@ -321,14 +321,15 @@ def check_writable_paths(value: str) -> tuple[str, str | None]:
 
 
 def _through_link(path: str) -> bool:
-    """Whether a link lies on ``path``, apart from the home folder and the
-    folders above it, which belong to the account (on some machines the home
-    folder itself is a link)."""
-    named = Path(os.path.abspath(os.path.expanduser(path)))
-    home = Path(os.path.abspath(os.path.expanduser("~")))
+    """Whether ``path``, as named, goes through a link a command could
+    replace: one in a folder this user may write. A link in a folder the user
+    cannot write stays put (``/var/run`` on Linux, ``/tmp`` on macOS, often
+    the home folder itself)."""
+    # `..` stays: after a link it leads elsewhere than the text says.
+    named = Path(os.path.expanduser(path)).absolute()
     for i in range(2, len(named.parts) + 1):
         part = Path(*named.parts[:i])
-        if part != home and part not in home.parents and os.path.islink(part):
+        if os.path.islink(part) and os.access(part.parent, os.W_OK):
             return True
     return False
 
