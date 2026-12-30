@@ -80,6 +80,27 @@ class TestMCPAddKeepsBackslashes:
             await manager.execute(f"/mcp add demo {spelling}", ctx)
         assert add.call_args.kwargs["command"] == expected
 
+    async def test_escaped_quotes_stay_inside_a_json_argument(self, tmp_path, windows):
+        """A JSON value needs ``\\"`` to survive as a quote, not end the token."""
+        ctx = _ctx(tmp_path)
+        with patch(
+            "EvoScientist.mcp.add_mcp_server",
+            return_value={"transport": "stdio"},
+        ) as add:
+            await manager.execute(
+                r'/mcp add demo server "{\"key\": \"two words\"}"', ctx
+            )
+        assert add.call_args.kwargs["args"] == ['{"key": "two words"}']
+
+    async def test_quoted_path_ending_in_a_separator(self, tmp_path, windows):
+        ctx = _ctx(tmp_path)
+        with patch(
+            "EvoScientist.mcp.add_mcp_server",
+            return_value={"transport": "stdio"},
+        ) as add:
+            await manager.execute(r'/mcp add demo "C:\My Skills\demo\"', ctx)
+        assert add.call_args.kwargs["command"] == "C:\\My Skills\\demo\\"
+
 
 class TestScheduleKeepsBackslashes:
     async def test_prompt_and_rubric_reach_the_scheduler_as_typed(

@@ -19,20 +19,87 @@ def split_command_args(command_str: str) -> list[str]:
     also eats LaTeX and regex escapes in free-text arguments, such as
     ``/schedule add ... --rubric Check \\alpha+\\beta``.
 
-    On Windows the splitter therefore stops treating ``\\`` as an escape
-    character while still grouping quoted text and splitting on whitespace;
-    elsewhere ``shlex``'s POSIX rules are what a shell user expects.
+    On Windows a backslash therefore only escapes a quote, so an embedded
+    ``\\"`` inside a double-quoted argument (a JSON value, for instance)
+    still closes over the inner quote instead of ending the token. Every
+    other backslash is literal: path separators survive and a quoted path
+    may even end in one. Elsewhere ``shlex``'s POSIX rules are what a shell
+    user expects.
     """
-    lexer = shlex.shlex(command_str, posix=True)
-    lexer.whitespace_split = True
-    lexer.commenters = ""
     if sys.platform == "win32":
-        lexer.escape = ""
+        try:
+            return _split_windows(command_str)
+        except ValueError:
+            return command_str.split()
     try:
-        return list(lexer)
+        return shlex.split(command_str)
     except ValueError:
         # Fallback for unbalanced quotes
         return command_str.split()
+
+
+def _split_windows(command_str: str) -> list[str]:
+    """Split on Windows, where ``\\`` is a path separator, not an escape.
+
+    Quoted regions are kept whole; the only escape honoured is a backslash
+    before the region's own quote character, which lets an embedded ``\\"``
+    stay inside the argument (a JSON value, for instance). When that pair
+    ends the line the quote closes the region and the backslash stays, so
+    ``"C:\\My Skills\\demo\\"`` keeps its last separator.
+    """
+    tokens: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    started = False
+    i, length = 0, len(command_str)
+
+    def flush() -> None:
+        nonlocal buf, started
+        tokens.append("".join(buf))
+        buf, started = [], False
+
+    while i < length:
+        char = command_str[i]
+        if quote is not None:
+            # A backslash before the region's own quote keeps that quote
+            # inside the token, but only when a later quote can still close
+            # the region. When none is left, the pair is a Windows path's
+            # last separator plus the closing quote: the region ends and the
+            # backslash stays in the token.
+            if char == "\\" and i + 1 < length and command_str[i + 1] == quote:
+                if quote in command_str[i + 2 :]:
+                    buf.append(quote)
+                else:
+                    buf.append(char)
+                    quote = None
+                i += 2
+                continue
+            if char == quote:
+                quote = None
+                i += 1
+                continue
+            buf.append(char)
+            i += 1
+            continue
+        if char in "\"'":
+            quote = char
+            started = True
+            i += 1
+            continue
+        if char.isspace():
+            if started:
+                flush()
+            i += 1
+            continue
+        buf.append(char)
+        started = True
+        i += 1
+
+    if quote is not None:
+        raise ValueError("No closing quotation")
+    if started:
+        flush()
+    return tokens
 
 
 class CommandManager:
