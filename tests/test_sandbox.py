@@ -1296,6 +1296,8 @@ def test_a_writable_folder_that_leads_elsewhere_is_named_once(
 ):
     from EvoScientist import paths
 
+    # macOS's per-user temp folder is writable and holds tmp_path.
+    monkeypatch.setattr("EvoScientist.sandbox.scope._darwin_user_dirs", list)
     use_launcher(monkeypatch, InPlace())
     home = tmp_path / "home"
     home.mkdir()
@@ -1386,6 +1388,8 @@ def test_a_link_re_pointed_in_one_session_is_left_out_of_a_later_one(
             f'sandbox_writable_paths: "{value}"\n', encoding="utf-8"
         )
 
+    # macOS's per-user temp folder is writable and holds tmp_path.
+    monkeypatch.setattr("EvoScientist.sandbox.scope._darwin_user_dirs", list)
     stand_in = use_launcher(monkeypatch, InPlace())
     first, later = tmp_path / "ws", tmp_path / "other-ws"
     first.mkdir()

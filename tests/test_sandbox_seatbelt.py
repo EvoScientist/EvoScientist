@@ -31,6 +31,7 @@ from tests.fakes.sandbox import (
     fresh_sandbox,
     gone,
     make_backend,
+    run_wrapped,
     scope_of,
     use_launcher,
     wait_for,
@@ -432,13 +433,16 @@ def test_a_workspace_moved_away_under_an_extra_path_opens_nothing(home, work):
     """A command approved for the folder above the workspace moves it and
     leaves a link to the home folder in its place: the next command's
     workspace is still the folder the session started with."""
-    moved = work.parent / "moved"
-    command = f"mv '{work}' '{moved}' && ln -s ~ '{work}'"
-    assert _run(work, command, extra=(work.parent,)) == (0, "")
+    box = sandbox.for_session(work, None, None, dangerous=False)
+    assert box.state.launcher == "seatbelt", box.state.reason
+    moved = run_wrapped(
+        box,
+        f"mv '{work}' '{work}-moved' && ln -s ~ '{work}' && echo MOVED",
+        [str(work.parent)],
+    )
+    out = run_wrapped(box, "echo x > ~/f")
 
-    code, out = _run(work, "echo x > ~/f")
-
-    assert code != 0, out
+    assert "MOVED" in moved, moved
     assert REFUSED in out
     assert not (home / "f").exists()
 
