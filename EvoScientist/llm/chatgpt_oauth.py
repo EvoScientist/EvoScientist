@@ -36,16 +36,6 @@ from pathlib import Path
 from typing import Any, ClassVar, Literal
 
 from filelock import FileLock
-from langchain_core.callbacks import (
-    AsyncCallbackManagerForLLMRun,
-    CallbackManagerForLLMRun,
-)
-from langchain_core.language_models.chat_models import (
-    agenerate_from_stream,
-    generate_from_stream,
-)
-from langchain_core.messages import BaseMessage
-from langchain_core.outputs import ChatResult
 from langchain_openai.chat_models.codex import _ChatOpenAICodex
 from langchain_openai.chatgpt_oauth import (
     CHATGPT_CLIENT_ID,
@@ -219,37 +209,7 @@ class _LockedTokenProvider:
         return (await self.aget_token()).access_token
 
 
-class EvoChatOpenAICodex(_ChatOpenAICodex):
-    """ChatGPT-plan model whose non-stream entry points read the stream.
-
-    The backend only accepts streamed requests, so a copy with
-    ``disable_streaming=True`` still gets a stream back.
-    """
-
-    def _generate(
-        self,
-        messages: list[BaseMessage],
-        stop: list[str] | None = None,
-        run_manager: CallbackManagerForLLMRun | None = None,
-        **kwargs: Any,
-    ) -> ChatResult:
-        return generate_from_stream(
-            self._stream(messages, stop=stop, run_manager=run_manager, **kwargs)
-        )
-
-    async def _agenerate(
-        self,
-        messages: list[BaseMessage],
-        stop: list[str] | None = None,
-        run_manager: AsyncCallbackManagerForLLMRun | None = None,
-        **kwargs: Any,
-    ) -> ChatResult:
-        return await agenerate_from_stream(
-            self._astream(messages, stop=stop, run_manager=run_manager, **kwargs)
-        )
-
-
-def build_model(model_id: str, **kwargs: Any) -> EvoChatOpenAICodex:
+def build_model(model_id: str, **kwargs: Any) -> _ChatOpenAICodex:
     """Build the ChatGPT-plan model for ``model_id``.
 
     Raises:
@@ -262,7 +222,7 @@ def build_model(model_id: str, **kwargs: Any) -> EvoChatOpenAICodex:
     with warnings.catch_warnings():
         # Upstream's one-time "experimental and unofficial" notice; onboarding shows ours.
         warnings.simplefilter("ignore", UserWarning)
-        model = EvoChatOpenAICodex(
+        model = _ChatOpenAICodex(
             model=model_id, token_provider=_LockedTokenProvider(path), **kwargs
         )
     model.profile = {**(model.profile or {}), "max_input_tokens": CONTEXT_WINDOW}

@@ -11,12 +11,13 @@ import pytest
 import EvoScientist.ccproxy_manager as ccproxy_mod
 from EvoScientist.cli import commands
 from EvoScientist.paths import SessionDirs, Workspace
+from tests.fakes.common import plain
 from tests.fakes.serve import run_serve_once, serve_config
 
 
-def test_serve_workdir_has_highest_priority(monkeypatch, tmp_path):
+def test_serve_workdir_has_highest_priority(monkeypatch, tmp_path, capsys):
     cfg_ws = tmp_path / "cfg_ws"
-    cli_ws = tmp_path / "cli_ws"
+    cli_ws = tmp_path / "cli [ws]"
     config = serve_config(default_workdir=str(cfg_ws), channel_send_thinking=True)
 
     order, captured = run_serve_once(
@@ -30,6 +31,7 @@ def test_serve_workdir_has_highest_priority(monkeypatch, tmp_path):
     assert captured["workspace"] == Workspace(expected)
     assert captured["dirs"] == SessionDirs(Workspace(expected))
     assert captured["media_dir"] == Workspace(expected).media_dir
+    assert "cli [ws]" in plain(capsys.readouterr().out)
     assert cli_ws.is_dir()
     assert ("ensure_dirs", None) in order
 
@@ -402,3 +404,43 @@ def test_configure_logging_scrubs_url_secrets_from_errors_and_warnings(monkeypat
     assert "is slow" in output
     assert "ticket=t1" not in output
     assert "proxy-secret" not in output
+
+
+def test_configure_logging_redacts_registered_secrets(monkeypatch):
+    """Warnings are printed by the handler itself, errors by RichHandler."""
+    import io
+    import logging
+    from types import SimpleNamespace
+
+    from rich.console import Console
+
+    import EvoScientist.cli.commands as commands
+    import EvoScientist.config as cfg_mod
+    from EvoScientist.channels.logging_caps import register_secret
+
+    buffer = io.StringIO()
+    monkeypatch.setattr(commands, "console", Console(file=buffer, width=500))
+    monkeypatch.setattr(
+        cfg_mod,
+        "get_effective_config",
+        lambda *_a: SimpleNamespace(log_level="DEBUG"),
+    )
+    root = logging.getLogger()
+    root_handlers, root_level = root.handlers[:], root.level
+    try:
+        commands._configure_logging()
+        register_secret("123456:FAKE-bot-token")
+        log = logging.getLogger("telegram.ext")
+        log.warning("retrying with token 123456:FAKE-bot-token")
+        try:
+            raise RuntimeError("The token `123456:FAKE-bot-token` was rejected")
+        except RuntimeError:
+            log.exception("Channel telegram error")
+    finally:
+        root.handlers[:] = root_handlers
+        root.setLevel(root_level)
+
+    output = buffer.getvalue()
+    assert "retrying with token ***" in output
+    assert "Channel telegram error" in output
+    assert "FAKE-bot-token" not in output

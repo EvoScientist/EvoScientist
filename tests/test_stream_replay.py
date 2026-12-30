@@ -39,6 +39,7 @@ def _thread() -> list:
                 {"name": "execute", "args": {"command": "ls"}, "id": "c1"},
                 {"name": "read_file", "args": {"file_path": "/x"}, "id": "c2"},
             ],
+            response_metadata={"model_provider": "anthropic"},
         ),
         ToolMessage("a.txt", tool_call_id="c1", name="execute"),
         {"not": "a message"},
@@ -51,6 +52,8 @@ def _thread() -> list:
                 {"name": "write_file", "args": {"file_path": "/notes.md"}, "id": "c3"},
                 {"name": "task", "args": {"subagent_type": "writer"}, "id": "c4"},
             ],
+            additional_kwargs={"reasoning_content": "Write them."},
+            response_metadata={"model_provider": "openai"},
         ),
         ToolMessage(
             "Updated file /notes.md",
@@ -59,7 +62,20 @@ def _thread() -> list:
             artifact=_CHANGE,
         ),
         ToolMessage("The writer's report.", tool_call_id="c4", name="task"),
-        AIMessage("Done."),
+        AIMessage(
+            content=[
+                {"type": "reasoning", "summary": []},
+                {
+                    "type": "reasoning",
+                    "summary": [
+                        {"type": "summary_text", "text": "Both are "},
+                        {"type": "summary_text", "text": "written."},
+                    ],
+                },
+                {"type": "text", "text": "Done."},
+            ],
+            response_metadata={"model_provider": "openai"},
+        ),
     ]
 
 
@@ -90,6 +106,7 @@ def test_history_events_replays_a_turn_in_order():
             "success": False,
             "id": "c2",
         },
+        {"type": "thinking", "content": "Write them.", "id": 0},
         {
             "type": "tool_call",
             "name": "write_file",
@@ -117,6 +134,7 @@ def test_history_events_replays_a_turn_in_order():
             "success": True,
             "id": "c4",
         },
+        {"type": "thinking", "content": "Both are written.", "id": 0},
         {"type": "text", "content": "\n\nDone."},
     ]
 

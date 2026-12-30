@@ -419,6 +419,16 @@ class TestLoadSaveReset:
         assert config.provider == "openai"
         assert not hasattr(config, "unknown_field")
 
+    def test_load_reads_an_unquoted_off(self, temp_config_dir, clean_env):
+        """YAML turns a bare ``off`` into False."""
+        config_path = get_config_path()
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text("require_mention: off\nmemory_observation_writer: off\n")
+
+        config = load_config()
+        assert config.require_mention == "off"
+        assert config.memory_observation_writer is MemoryObservationWriter.OFF
+
 
 # =============================================================================
 # Test get/set single values

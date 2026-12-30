@@ -16,14 +16,14 @@ from ..base import (
     RawIncoming,
 )
 from ..capabilities import TELEGRAM as TELEGRAM_CAPS
-from ..config import BaseChannelConfig
+from ..config import BaseChannelConfig, secret_field
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass
 class TelegramConfig(BaseChannelConfig):
-    bot_token: str = ""
+    bot_token: str = secret_field()
     text_chunk_limit: int = 4096
 
 

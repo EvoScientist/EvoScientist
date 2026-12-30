@@ -170,6 +170,15 @@ class TestFormatToolCompact:
         )
         assert write_result == "Updating memory"
 
+    def test_a_refusal_that_names_the_memories_folder_is_not_an_update(self):
+        shown = format_tool_compact_with_result(
+            "write_file",
+            {"file_path": "/tmp/x.md"},
+            "Error: /tmp/x.md is outside the work folder /w. File tools reach "
+            "the work folder, /skills/ and /memories/ only.",
+        )
+        assert shown == "write_file(/tmp/x.md)"
+
     def test_profile_memory_inference_uses_profile_template_headings(self, monkeypatch):
         from EvoScientist.middleware import memory
         from EvoScientist.stream import utils

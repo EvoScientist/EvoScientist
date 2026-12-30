@@ -8,34 +8,33 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from rich.text import Text
 from textual.binding import Binding, BindingType
 from textual.containers import Container  # type: ignore[import-untyped]
 from textual.message import Message  # type: ignore[import-untyped]
-from textual.widget import Widget  # type: ignore[import-untyped]
 from textual.widgets import Static  # type: ignore[import-untyped]
+
+from ...backends import asks_a_person, shown_extra_write_paths
+from ...stream.utils import approval_target
+from .answer_list import AnswerList
 
 if TYPE_CHECKING:
     from textual import events
     from textual.app import ComposeResult
 
-# Max length for truncated shell command display
-_COMMAND_TRUNCATE_LENGTH: int = 120
 
-
-class ApprovalWidget(Widget):
+class ApprovalWidget(AnswerList):
     """Widget that displays pending tool approvals and collects user decisions.
 
-    Keyboard-driven: y/n/a or 1/2/3 quick keys, arrow keys to navigate,
+    Keyboard-driven: y/n or 1/2 quick keys, a/3 or arrow keys to navigate,
     Enter to confirm. Posts ``ApprovalWidget.Decided`` when user chooses.
     """
 
-    can_focus = True
     can_focus_children = False
 
     DEFAULT_CSS = """
     ApprovalWidget {
         height: auto;
-        max-height: 12;
         margin: 1 0;
         padding: 0 1;
         background: $surface;
@@ -47,8 +46,17 @@ class ApprovalWidget(Widget):
         color: $warning;
     }
     ApprovalWidget .approval-command {
-        height: 1;
+        height: auto;
         margin: 0 0 0 2;
+    }
+    ApprovalWidget .approval-path {
+        height: auto;
+        margin: 0 0 0 4;
+    }
+    ApprovalWidget .approval-note {
+        height: auto;
+        color: $text-muted;
+        text-style: italic;
     }
     ApprovalWidget .approval-options {
         height: auto;
@@ -61,25 +69,19 @@ class ApprovalWidget(Widget):
         background: $primary;
         text-style: bold;
     }
-    ApprovalWidget .approval-help {
-        height: 1;
-        color: $text-muted;
-        text-style: italic;
-    }
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("up", "move_up", "Up", show=False),
-        Binding("k", "move_up", "Up", show=False),
         Binding("down", "move_down", "Down", show=False),
-        Binding("j", "move_down", "Down", show=False),
-        Binding("enter", "select", "Select", show=False),
-        Binding("1", "select_approve", "Approve", show=False),
-        Binding("y", "select_approve", "Approve", show=False),
-        Binding("2", "select_reject", "Reject", show=False),
-        Binding("n", "select_reject", "Reject", show=False),
-        Binding("3", "select_auto", "Auto-approve", show=False),
-        Binding("a", "select_auto", "Auto-approve", show=False),
+        # The app's arrow keys have priority, and would overtake these without it.
+        Binding("enter", "select", "Select", show=False, priority=True),
+        Binding("1", "select_approve", "Approve", show=False, priority=True),
+        Binding("y", "select_approve", "Approve", show=False, priority=True),
+        Binding("2", "select_reject", "Reject", show=False, priority=True),
+        Binding("n", "select_reject", "Reject", show=False, priority=True),
+        Binding("3", "pick_auto", "Auto-approve", show=False, priority=True),
+        Binding("a", "pick_auto", "Auto-approve", show=False, priority=True),
         Binding("escape", "select_reject", "Reject", show=False),
     ]
 
@@ -98,17 +100,7 @@ class ApprovalWidget(Widget):
     def __init__(self, action_requests: list, **kwargs) -> None:
         super().__init__(**kwargs)
         self._action_requests = action_requests
-        self._selected = 0
         self._option_widgets: list[Static] = []
-
-    @staticmethod
-    def _extract_command(args: dict) -> str:
-        """Pull the display-worthy target out of a tool's args dict.
-
-        Checks `command`/`path` first, then deepagents 0.7.0's `delete`
-        tool key `file_path` — without it, `delete` shows no target.
-        """
-        return args.get("command", args.get("path", args.get("file_path", "")))
 
     def compose(self) -> ComposeResult:
         self._option_widgets = []
@@ -120,19 +112,22 @@ class ApprovalWidget(Widget):
             title = f">>> {count} Tool Calls Require Approval <<<"
         yield Static(title, classes="approval-title")
 
-        # Show each action request as a compact line
-        for req in self._action_requests:
+        for i, req in enumerate(self._action_requests, 1):
             name = req.get("name", "")
-            args = req.get("args", {})
-            command = self._extract_command(args) if isinstance(args, dict) else ""
-            if command:
-                cmd_str = str(command)
-                if len(cmd_str) > _COMMAND_TRUNCATE_LENGTH:
-                    cmd_str = cmd_str[:_COMMAND_TRUNCATE_LENGTH] + "..."
-                label = f"[bold #f59e0b]{cmd_str}[/bold #f59e0b]"
-            else:
-                label = f"[bold]{name}[/bold]"
-            yield Static(label, classes="approval-command")
+            target = approval_target(name, req.get("args"))
+            if count > 1:
+                target = f"{i}. {name}: {target}"
+            yield Static(
+                Text(target or name, style="bold #f59e0b"), classes="approval-command"
+            )
+            for path in shown_extra_write_paths(req):
+                yield Static(Text(f"extra write path: {path}"), classes="approval-path")
+        if asks_a_person(self._action_requests):
+            yield Static(
+                "Auto-approve for this session approves this card too; later "
+                "calls with extra write paths still ask.",
+                classes="approval-note",
+            )
 
         # Options as Static text (not buttons)
         with Container(classes="approval-options"):
@@ -141,45 +136,49 @@ class ApprovalWidget(Widget):
                 self._option_widgets.append(widget)
                 yield widget
 
-        yield Static(
-            "↑/↓ navigate · Enter select · y/n/a quick keys · Esc reject",
-            classes="approval-help",
-        )
+        yield self._help
 
-    def on_mount(self) -> None:
+    def open(self, *, draft: bool) -> None:
+        """Take the keyboard. With a *draft* in the input, letters still go there,
+        and so does Enter until an arrow key has picked an answer."""
+        self._pick(-1 if draft else 0, draft=draft)
+        self.disabled = False
+        self._take_keyboard()
+
+    def _pick(self, option: int, *, draft: bool) -> None:
+        self._selected = option
+        self._draft = draft
         self._update_options()
-        self.focus()
+        self._help.update(
+            "↑/↓ then Enter to answer · Esc reject · other keys go to your message"
+            if draft
+            else "↑/↓/a navigate · Enter select · y/n · Esc reject · PgUp/PgDn scroll"
+        )
 
     def _update_options(self) -> None:
         n = len(self._action_requests)
-        if n == 1:
-            options = [
-                "1. Approve (y)",
-                "2. Reject (n)",
-                "3. Auto-approve for this session (a)",
-            ]
-        else:
-            options = [
-                f"1. Approve all {n} (y)",
-                f"2. Reject all {n} (n)",
-                "3. Auto-approve for this session (a)",
-            ]
+        all_n = f" all {n}" if n != 1 else ""
+        options = [
+            (f"1. Approve{all_n}", "y"),
+            (f"2. Reject{all_n}", "n"),
+            ("3. Auto-approve for this session", "a"),
+        ]
 
-        for i, (text, widget) in enumerate(
+        for i, ((text, key), widget) in enumerate(
             zip(options, self._option_widgets, strict=True)
         ):
             cursor = "▸ " if i == self._selected else "  "
-            widget.update(f"{cursor}{text}")
+            widget.update(f"{cursor}{text}" + ("" if self._draft else f" ({key})"))
             widget.remove_class("approval-option-selected")
             if i == self._selected:
                 widget.add_class("approval-option-selected")
 
     def action_move_up(self) -> None:
-        self._selected = (self._selected - 1) % 3
+        self._move(-1, 3)
         self._update_options()
 
     def action_move_down(self) -> None:
-        self._selected = (self._selected + 1) % 3
+        self._move(1, 3)
         self._update_options()
 
     def action_select(self) -> None:
@@ -195,10 +194,10 @@ class ApprovalWidget(Widget):
         self._update_options()
         self._handle_selection(1)
 
-    def action_select_auto(self) -> None:
-        self._selected = 2
-        self._update_options()
-        self._handle_selection(2)
+    def action_pick_auto(self) -> None:
+        """Leave it to Enter: it lasts for the session, and the key can be the start
+        of a message."""
+        self._pick(2, draft=True)
 
     def _handle_selection(self, option: int) -> None:
         n = len(self._action_requests) or 1
@@ -216,4 +215,5 @@ class ApprovalWidget(Widget):
 
     def on_blur(self, event: events.Blur) -> None:
         """Re-focus to keep focus trapped until decision is made."""
-        self.call_after_refresh(self.focus)
+        # Not scrolled: a long card's options would leave the screen.
+        self.call_after_refresh(self.focus, scroll_visible=False)
