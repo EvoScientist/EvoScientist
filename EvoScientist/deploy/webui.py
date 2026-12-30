@@ -238,7 +238,7 @@ def run_webui(config: Any, workspace_dir: str | None = None) -> None:
 
             # The backend as it answered the registration: it may be one another
             # session started.
-            print_exposure_warnings(result.exposure, to=console)
+            print_exposure_warnings(result.exposure, to=console, sandbox=True)
             if not is_loopback_host(cfg.webui_host):
                 console.print(
                     "[bold white on red] ⚠ PUBLIC BIND [/bold white on red] "

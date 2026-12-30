@@ -453,6 +453,20 @@ def test_public_bind_warning_when_backend_exposed(monkeypatch):
     assert any("PUBLIC BIND" in line for line in captured["printed"])
 
 
+def test_the_webui_launcher_shows_the_workspaces_sandbox(monkeypatch):
+    from EvoScientist.langgraph_dev import registration
+
+    answer = {"launcher": None, "code": "no_launcher", "line": "Sandbox: off. Why."}
+    monkeypatch.setattr(
+        registration,
+        "register_folder",
+        lambda *_a, **_k: registration.ServerExposure.of("127.0.0.1", False, answer),
+    )
+    captured = _run_webui_once(monkeypatch, _make_config())
+
+    assert any("Sandbox: off. Why." in line for line in captured["printed"])
+
+
 def test_no_public_bind_warning_when_backend_on_loopback(monkeypatch):
     """The warning must be silenceable, or it degrades into background noise
     that users learn to skip past."""

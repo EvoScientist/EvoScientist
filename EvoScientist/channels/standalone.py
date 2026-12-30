@@ -318,7 +318,11 @@ def _ensure_standalone_dev_server(
         return
 
     from ..langgraph_dev import manager
-    from ..langgraph_dev.registration import ServerUnusableError, exposure_messages
+    from ..langgraph_dev.registration import (
+        ServerUnusableError,
+        exposure_messages,
+        sandbox_off,
+    )
     from ..paths import ensure_dirs
 
     ensure_dirs()
@@ -332,6 +336,9 @@ def _ensure_standalone_dev_server(
     # one too.
     for message in exposure_messages(manager.SERVER_EXPOSURE):
         logger.warning(message)
+    # The runner's turns run in the server: its sandbox is theirs.
+    if backend == "langgraph_server" and (off := sandbox_off(manager.SERVER_EXPOSURE)):
+        logger.warning(off.message)
 
 
 def run_standalone(

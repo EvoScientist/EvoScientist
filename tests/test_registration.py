@@ -160,6 +160,29 @@ def test_register_folder_returns_server_exposure(
     assert (answered.public_host is not None, answered.tunnel) == (public, tunnel)
 
 
+@pytest.mark.parametrize("answered", ["off", "older server", "garbled"])
+def test_register_folder_returns_the_projects_sandbox(
+    monkeypatch, secret, tmp_path, answered
+):
+    from EvoScientist.sandbox import message
+    from EvoScientist.sandbox.state import Code, Reason, SandboxState
+
+    state = SandboxState(None, Reason(Code.NO_LAUNCHER, "Why."), None, None, "")
+    sandbox = {
+        "off": message.answer(state),
+        "older server": None,
+        "garbled": {"line": 3},
+    }[answered]
+    body = {"workspace_dir": "x"} | ({} if sandbox is None else {"sandbox": sandbox})
+    _answer(monkeypatch, 200, body)
+
+    exposure = real_register(Workspace(tmp_path), url=URL)
+
+    expected = message.view(state) if answered == "off" else None
+    assert exposure.sandbox == expected
+    assert registration.sandbox_off(exposure) == expected
+
+
 @pytest.mark.parametrize(
     ("status", "body", "error", "match"),
     [

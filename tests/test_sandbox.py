@@ -316,6 +316,41 @@ def test_the_launchers_session_check_gives_the_states_notes(monkeypatch, tmp_pat
     assert stand_in.scopes == [state.scope]
 
 
+def test_two_first_reads_decide_the_state_once(monkeypatch, tmp_path):
+    """The server's registration and its graph build may read a new
+    session's state at once; its git and Python lookups run once."""
+    import threading
+
+    entered = threading.Event()
+    second = threading.Event()
+
+    class Slow(Checked):
+        def check(self, scope):
+            if entered.is_set():
+                second.set()
+            entered.set()
+            # Without the lock the second reader comes in here; with it, the
+            # first one goes on after the wait. Never red on a slow host.
+            second.wait(1)
+            return super().check(scope)
+
+    stand_in = use_launcher(monkeypatch, Slow(()))
+    work = tmp_path / "ws"
+    work.mkdir()
+    box = sandbox.for_session(work, None, None, dangerous=False)
+    states = []
+    readers = [threading.Thread(target=lambda: states.append(box.state)) for _ in "ab"]
+
+    readers[0].start()
+    assert entered.wait(5)
+    readers[1].start()
+    for reader in readers:
+        reader.join(5)
+
+    assert len(stand_in.scopes) == 1
+    assert states[0] is states[1]
+
+
 def test_a_project_env_file_cannot_turn_the_sandbox_on(monkeypatch, tmp_path):
     from EvoScientist.config.settings import get_effective_config
 

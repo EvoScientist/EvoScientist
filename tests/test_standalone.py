@@ -47,17 +47,22 @@ def _patch_manager(monkeypatch, *, gateway_backend, default_workdir):
     return config, ensure_calls
 
 
-def test_ensure_dev_server_logs_server_exposure(monkeypatch, tmp_path, caplog):
+@pytest.mark.parametrize("sandbox", ["off", "on"])
+def test_ensure_dev_server_logs_server_exposure(monkeypatch, tmp_path, caplog, sandbox):
     import EvoScientist.langgraph_dev.manager as manager_mod
     from EvoScientist.langgraph_dev.registration import (
         ServerExposure,
         exposure_messages,
     )
+    from EvoScientist.sandbox.message import View
 
     config, _calls = _patch_manager(
         monkeypatch, gateway_backend="langgraph_server", default_workdir=str(tmp_path)
     )
-    exposure = ServerExposure.of("0.0.0.0", False)
+    view = View(
+        "bubblewrap" if sandbox == "on" else None, None, "Sandbox: the line.", None
+    )
+    exposure = ServerExposure("0.0.0.0", False, view)
     monkeypatch.setattr(manager_mod, "SERVER_EXPOSURE", exposure)
 
     with caplog.at_level("WARNING"):
@@ -66,6 +71,8 @@ def test_ensure_dev_server_logs_server_exposure(monkeypatch, tmp_path, caplog):
         )
 
     assert set(exposure_messages(exposure)) <= set(caplog.messages)
+    # The runner's turns run in the server: only a sandbox that is off is said.
+    assert ("Sandbox: the line." in caplog.messages) is (sandbox == "off")
 
 
 def test_ensure_dev_server_unusable_server_exits(monkeypatch, tmp_path):

@@ -72,6 +72,7 @@ def _run_deploy_once(
     printed: list | None = None,
     server: Server | None = None,
     inherited: dict | None = None,
+    sandbox: dict | None = None,
 ):
     """Run ``deploy()`` end-to-end with all external dependencies mocked.
     *port_occupied*: something holds the port, this data folder's server
@@ -136,7 +137,7 @@ def _run_deploy_once(
     def _fake_register_folder(workspace, **_k):
         captured["workspace_passed"] = str(workspace.root)
         spawn = server.spawns[0]
-        return registration.ServerExposure.of(spawn["host"], spawn["tunnel"])
+        return registration.ServerExposure.of(spawn["host"], spawn["tunnel"], sandbox)
 
     monkeypatch.setattr(registration, "register_folder", _fake_register_folder)
 
@@ -458,6 +459,23 @@ def test_deploy_warns_on_public_bind(monkeypatch, tmp_path, exposed_host):
     assert any("PUBLIC BIND" in line for line in captured["printed"]), (
         f"binding {exposed_host} reaches other machines and MUST warn"
     )
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_deploy_shows_the_workspaces_sandbox_both_ways(monkeypatch, tmp_path, on):
+    answer = {
+        "launcher": "landlock" if on else None,
+        "code": None if on else "no_launcher",
+        "line": "Sandbox: the line.",
+        "notice": None if on else "From v0.5.0, the notice.",
+    }
+    config = _make_config(default_workdir=str(tmp_path))
+    captured = _run_deploy_once(monkeypatch, config, sandbox=answer)
+
+    printed = " ".join(captured["printed"])
+    assert "Sandbox: the line." in printed
+    assert ("From v0.5.0" in printed) is not on
+    assert ("⚠ Sandbox" in printed) is not on
 
 
 @pytest.mark.parametrize("loopback_host", ["127.0.0.1", "::1", "localhost"])

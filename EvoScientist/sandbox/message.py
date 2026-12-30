@@ -9,7 +9,10 @@ each one exists).
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from .scope import Role, resolved
@@ -118,6 +121,65 @@ def describe(state: SandboxState, *, platform: str | None = None) -> str:
         )
     parts.extend(_notes(state))
     return " ".join(p for p in parts if p)
+
+
+@dataclass(frozen=True)
+class View:
+    """What a surface shows for a session's sandbox: the launcher (None
+    when off), the reason's code, the line and the v0.5.0 notice."""
+
+    launcher: str | None
+    code: str | None
+    line: str
+    notice: str | None = None
+
+    @property
+    def on(self) -> bool:
+        return self.launcher is not None
+
+    @property
+    def message(self) -> str:
+        """The line and the notice, for a surface that shows one string."""
+        return self.line if self.notice is None else f"{self.line} {self.notice}"
+
+    @property
+    def key(self) -> str:
+        """Changes whenever :attr:`message` does: a surface that shows a
+        message once shows a new one again."""
+        return hashlib.sha256(self.message.encode("utf-8")).hexdigest()[:16]
+
+    @property
+    def badge(self) -> str:
+        return f"sandbox: {self.launcher}" if self.on else "sandbox: off"
+
+
+def view(state: SandboxState, *, platform: str | None = None) -> View:
+    return View(
+        state.launcher,
+        None if state.reason is None else str(state.reason.code),
+        describe(state, platform=platform),
+        upgrade_notice(state),
+    )
+
+
+def answer(state: SandboxState) -> dict:
+    """A session's state for another process (the server's registration
+    answer), in the words of the process that runs its commands."""
+    return dataclasses.asdict(view(state))
+
+
+def answered(value: object) -> View | None:
+    """The :class:`View` in an :func:`answer`; None for anything else, such
+    as an older server's answer without one."""
+    if not isinstance(value, dict) or not isinstance(value.get("line"), str):
+        return None
+    launcher, code, notice = (value.get(k) for k in ("launcher", "code", "notice"))
+    return View(
+        launcher if isinstance(launcher, str) else None,
+        code if isinstance(code, str) else None,
+        value["line"],
+        notice if isinstance(notice, str) else None,
+    )
 
 
 def facts_state(facts: object) -> SandboxState | None:

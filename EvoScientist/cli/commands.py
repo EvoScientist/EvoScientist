@@ -858,11 +858,14 @@ def _ensure_async_subagent_server(
     _print_server_notices()
 
 
-def print_exposure_warnings(exposure: Any, *, to: Any = None) -> None:
+def print_exposure_warnings(
+    exposure: Any, *, to: Any = None, sandbox: bool = False
+) -> None:
     """Print the warnings for a server with *exposure* (a
     :class:`~EvoScientist.langgraph_dev.registration.ServerExposure`, or
     ``None``) on the console *to* (this module's by default), as every
-    terminal surface shows them."""
+    terminal surface shows them; with *sandbox*, also the sandbox the server
+    gives the registered project, for a surface whose turns all run there."""
     from ..langgraph_dev.registration import exposure_warnings
 
     for label, message in exposure_warnings(exposure):
@@ -870,12 +873,30 @@ def print_exposure_warnings(exposure: Any, *, to: Any = None) -> None:
             f"[bold white on red] ⚠ {label} [/bold white on red] "
             f"[bold red]{escape(message)}[/bold red]"
         )
+    if sandbox and exposure is not None:
+        print_sandbox(exposure.sandbox, to=to)
 
 
-def _print_server_notices() -> None:
+def print_sandbox(view: Any, *, to: Any = None) -> None:
+    """Print a sandbox :class:`~EvoScientist.sandbox.message.View` (None:
+    nothing to say) on a terminal: the line when on; the line and the v0.5.0
+    notice as a warning when off."""
+    if view is None:
+        return
+    out = to or console
+    if view.on:
+        out.print(f"[dim]{escape(view.line)}[/dim]")
+        return
+    out.print(f"[yellow]⚠ {escape(view.line)}[/yellow]")
+    if view.notice is not None:
+        out.print(f"[yellow]{escape(view.notice)}[/yellow]")
+
+
+def _print_server_notices(*, sandbox: bool = False) -> None:
     """What the user should know about the server a start found or started:
     its ccproxy missing, an older release's server, drift since its launch,
-    and a public bind or tunnel."""
+    and a public bind or tunnel; with *sandbox*, the project's sandbox there
+    (``EvoSci server start``: sessions show their own)."""
     from ..langgraph_dev import manager as _lg_manager
 
     if _lg_manager.CCPROXY_MISSING is not None:
@@ -890,7 +911,7 @@ def _print_server_notices() -> None:
     # The server serves every project, so a public bind or tunnel, whichever
     # session started it, exposes this one too; the server said so when it
     # registered the project.
-    print_exposure_warnings(_lg_manager.SERVER_EXPOSURE)
+    print_exposure_warnings(_lg_manager.SERVER_EXPOSURE, sandbox=sandbox)
 
 
 def dangerous_flag_note(backend: str | None, *, webui: bool = False) -> str | None:

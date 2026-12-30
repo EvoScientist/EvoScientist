@@ -108,7 +108,7 @@ def start_background(workdir: str | None) -> None:
             "and keeps running for every EvoSci session until "
             "[bold]EvoSci server stop[/bold]."
         )
-    _print_server_notices()
+    _print_server_notices(sandbox=True)
 
 
 @server_app.command("status")

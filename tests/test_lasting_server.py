@@ -74,6 +74,20 @@ def test_server_start_starts_server_for_project(started, tmp_path):
     assert "EvoSci server stop" in " ".join(result.output.split())
 
 
+def test_server_start_shows_the_projects_sandbox(started, monkeypatch, tmp_path):
+    answer = {"launcher": "bubblewrap", "code": None, "line": "Sandbox: on there."}
+    monkeypatch.setattr(
+        manager,
+        "SERVER_EXPOSURE",
+        registration.ServerExposure.of("127.0.0.1", False, answer),
+    )
+
+    result = CliRunner().invoke(app, ["server", "start", "--workdir", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert "Sandbox: on there." in result.output
+
+
 def test_server_start_running_server_serves_project_too(started, monkeypatch, tmp_path):
     monkeypatch.setattr(manager, "is_langgraph_dev_running", lambda **_k: True)
 

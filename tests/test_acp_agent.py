@@ -2918,6 +2918,37 @@ async def test_drift_found_by_one_session_reaches_open_ones_once(
     assert editor.messages().count(_DRIFT) == 1
 
 
+@pytest.mark.parametrize("on", [False, True])
+async def test_a_session_whose_commands_run_without_a_sandbox_is_told(
+    monkeypatch, tmp_path, config, on
+):
+    from EvoScientist.langgraph_dev import manager
+    from EvoScientist.langgraph_dev.registration import ServerExposure
+
+    gateway = FakeGraphGateway(stream=scripted_stream([[DONE]]))
+    editor = FakeEditor()
+    agent = await _agent(monkeypatch, config, gateway, editor)
+    answer = {
+        "launcher": "bubblewrap" if on else None,
+        "line": "Sandbox: the line.",
+        "notice": None if on else "The notice.",
+    }
+
+    def serve(_config, _folder):
+        manager.SERVER_EXPOSURE = ServerExposure.of("127.0.0.1", False, answer)
+        return ServerResult(served=True)
+
+    monkeypatch.setattr(manager, "SERVER_EXPOSURE", None)
+    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
+
+    sid = (await agent.new_session(cwd=str(tmp_path))).session_id
+    await agent.prompt(session_id=sid, prompt=_text("hi"))
+
+    said = editor.messages()
+    assert ("Sandbox: the line. The notice." in said) is not on
+    assert ("Sandbox: the line." in said) is not on
+
+
 @pytest.mark.parametrize("editor_mcp", [False, True])
 async def test_an_approval_resumes_after_the_server_was_stopped_meanwhile(
     monkeypatch, tmp_path, config, editor_mcp

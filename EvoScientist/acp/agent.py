@@ -226,6 +226,9 @@ class EvoScientistAgent:
         self._subagents = False
         # Said to every session while the server runs older settings.
         self._drift_notice = ""
+        # Said to a project's sessions whose commands run without a sandbox,
+        # by project key, as the server last answered its registration.
+        self._sandbox_notices: dict[str, str | None] = {}
 
     def on_connect(self, conn: Client) -> None:
         self._conn = conn
@@ -447,6 +450,8 @@ class EvoScientistAgent:
             models=await model_entries(config),
             notices=[self._drift_notice] * bool(self._drift_notice),
         )
+        if (off := self._sandbox_notices.get(dirs.workspace.key)) is not None:
+            session.notices.append(off)
         if mcp_servers:
             from .mcp import SessionMCP, editor_servers
 
@@ -786,7 +791,10 @@ class EvoScientistAgent:
 
     async def _register(self, folder: Path) -> None:
         """Register *folder* with the server, which makes its assistant."""
+        from ..langgraph_dev import manager
         from ..langgraph_dev.manager import ServerUnusableError
+        from ..langgraph_dev.registration import sandbox_off
+        from ..paths import Workspace
 
         try:
             result = await self._serve(folder)
@@ -796,6 +804,12 @@ class EvoScientistAgent:
             raise await self._server_error(
                 f"The EvoScientist server cannot serve {folder}: {result.error}"
             )
+        # The server just answered this folder's registration; the turns run
+        # there, so its sandbox is theirs.
+        off = sandbox_off(manager.SERVER_EXPOSURE)
+        self._sandbox_notices[Workspace(folder).key] = (
+            None if off is None else off.message
+        )
 
     async def set_session_mode(
         self, session_id: str, mode_id: str, **kwargs: Any

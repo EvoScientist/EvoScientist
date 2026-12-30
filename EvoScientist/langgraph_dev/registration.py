@@ -18,6 +18,7 @@ from typing import Any
 import httpx
 
 from ..paths import Workspace
+from ..sandbox.message import View, answered
 from .boundary import is_loopback_host
 
 # Seconds a registration may take: it restores the project's threads, which
@@ -347,20 +348,23 @@ _EXPOSED = (
 
 @dataclass(frozen=True)
 class ServerExposure:
-    """How a server can be reached from other machines: the address it
-    listens on when that is not loopback, and whether it has a public
-    tunnel."""
+    """What a server answered when it registered a project: how it can be
+    reached from other machines (the address it listens on when that is not
+    loopback, and whether it has a public tunnel), and the sandbox the
+    project's sessions get there (None from an older server)."""
 
     public_host: str | None = None
     tunnel: bool = False
+    sandbox: View | None = None
 
     @classmethod
-    def of(cls, host: object, tunnel: object) -> ServerExposure:
+    def of(cls, host: object, tunnel: object, sandbox: object = None) -> ServerExposure:
         """The exposure of a server bound to *host*; anything but a loopback
         address counts as public, an empty one (every interface) too."""
+        view = answered(sandbox)
         if not isinstance(host, str) or is_loopback_host(host):
-            return cls(None, tunnel is True)
-        return cls(host.strip() or "every interface", tunnel is True)
+            return cls(None, tunnel is True, view)
+        return cls(host.strip() or "every interface", tunnel is True, view)
 
 
 def exposure_warnings(exposure: ServerExposure | None) -> list[tuple[str, str]]:
@@ -392,6 +396,14 @@ def exposure_messages(exposure: ServerExposure | None) -> list[str]:
     """The messages of :func:`exposure_warnings`, for a surface without
     labels (a list of warnings, a log)."""
     return [message for _, message in exposure_warnings(exposure)]
+
+
+def sandbox_off(exposure: ServerExposure | None) -> View | None:
+    """The registered project's sandbox as the server answered it, when its
+    sessions there run without one; for a surface that speaks only then."""
+    if exposure is None or exposure.sandbox is None or exposure.sandbox.on:
+        return None
+    return exposure.sandbox
 
 
 def apply_autoskills_settings(config: object) -> str | None:
@@ -513,7 +525,9 @@ def register_folder(workspace: Workspace, *, url: str) -> ServerExposure:
     if not isinstance(body, dict):
         body = {}
     if response.status_code == 200:
-        return ServerExposure.of(body.get("host"), body.get("tunnel"))
+        return ServerExposure.of(
+            body.get("host"), body.get("tunnel"), body.get("sandbox")
+        )
     error = body.get("error")
     if error == "folder_missing":
         if not workspace.root.is_dir() and is_known_project(workspace):

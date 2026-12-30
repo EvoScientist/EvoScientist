@@ -371,6 +371,10 @@ class Sandbox:
         self.folders = folders
         self._dangerous = dangerous
         self._session: _Session | None = None
+        self._state: SandboxState | None = None
+        # The first read runs the git and Python lookups: the server's
+        # registration and its graph build may both make it.
+        self._state_lock = threading.Lock()
 
     def _off(
         self, code: Code, text: str, skipped: tuple[Reason, ...] = ()
@@ -384,12 +388,20 @@ class Sandbox:
             skipped=skipped,
         )
 
-    @functools.cached_property
+    @property
     def state(self) -> SandboxState:
         """Decided on first read, which is when an agent is built: the
         state picks the run's mode (real paths or the rewritten ones), so
         the git lookup, the commands' temporary folder and the launcher's
-        check run then, not at the first command."""
+        check run then, not at the first command. Read once also when two
+        threads read it first."""
+        if self._state is None:
+            with self._state_lock:
+                if self._state is None:
+                    self._state = self._decide()
+        return self._state
+
+    def _decide(self) -> SandboxState:
         if not _opted_in():
             return self._off(
                 Code.NOT_ENABLED,

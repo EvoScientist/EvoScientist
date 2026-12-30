@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -82,6 +83,8 @@ class Harness:
         self.tunnel_url: str | None = None
         # What a reused backend answers the registration.
         self.exposure = registration.ServerExposure()
+        # The sandbox a started backend answers for the workspace.
+        self.sandbox: dict | None = None
         self.registered: list[Workspace] = []
         self.job: Any = None
         # "eof": a pipe closed right after ``ready``; "eof-now": already
@@ -188,7 +191,7 @@ class Harness:
         if self.started is None:
             return self.exposure
         return registration.ServerExposure.of(
-            self.started["host"], self.started.get("tunnel")
+            self.started["host"], self.started.get("tunnel"), self.sandbox
         )
 
     # -- running ---------------------------------------------------------- #
@@ -426,6 +429,39 @@ def test_dangerous_mode_and_tunnel_warn_in_ready(h, capsys):
     assert any("DANGEROUS MODE" in w for w in warnings)
     tunnel = registration.ServerExposure.of("127.0.0.1", True)
     assert set(registration.exposure_messages(tunnel)) <= set(warnings)
+
+
+@pytest.mark.parametrize("sandbox", ["on", "off", "dangerous"])
+def test_the_workspaces_sandbox_is_said_once_per_reason(h, capsys, sandbox):
+    """The app shows ``warnings`` at every start, and the sandbox notice
+    once per id."""
+    from EvoScientist.sandbox import message
+    from EvoScientist.sandbox.state import Code, Reason, SandboxState
+
+    reason = {
+        "on": None,
+        "off": Reason(Code.NO_LAUNCHER, "No sandbox here."),
+        "dangerous": Reason(Code.DANGEROUS_MODE, "dangerous_mode is on."),
+    }[sandbox]
+    state = SandboxState(
+        "bubblewrap" if reason is None else None, reason, None, Path("/env"), ""
+    )
+    h.config.dangerous_mode = sandbox == "dangerous"
+    h.sandbox = message.answer(state)
+
+    _, lines = h.run(capsys)
+
+    ready = _by_event(lines, "ready")
+    view = message.view(state)
+    if sandbox == "off":
+        assert ready["sandbox_notice"] == {"id": view.key, "text": view.message}
+        assert "v0.5.0" in ready["sandbox_notice"]["text"]
+    else:
+        assert "sandbox_notice" not in ready
+    # Folded into the warning the app already shows for dangerous_mode.
+    dangerous = [w for w in ready["warnings"] if w.startswith("DANGEROUS MODE")]
+    assert [view.line in w for w in dangerous] == [True] * (sandbox == "dangerous")
+    assert not any(view.line == w for w in ready["warnings"])
 
 
 class _FakeJob:
