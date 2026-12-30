@@ -952,10 +952,9 @@ def test_a_real_bubblewrap_state_in_one_start_up_line(work):
 
     state = sandbox.for_session(work, None, None, dangerous=False).state
 
-    line = message.describe(state)
-    assert line.startswith("Sandbox: commands run under bubblewrap.")
-    # bubblewrap keeps the workspace's own folders read-only: nothing to name.
-    assert "Not protected" not in line
+    # bubblewrap keeps the workspace's own folders read-only, and the tests'
+    # shell has no python to leave out: nothing more to say.
+    assert message.describe(state) == "Sandbox: commands run under bubblewrap."
     assert message.upgrade_notice(state) is None
 
 

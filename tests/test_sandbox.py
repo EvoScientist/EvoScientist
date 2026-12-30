@@ -1315,6 +1315,7 @@ def test_each_backend_builder_hands_its_folders_to_the_sandbox(
         ("system", False),
         ("own venv", False),
         ("no prefix reported", False),
+        ("no python", False),
         pytest.param("own installation", False, marks=POSIX),
         pytest.param("installation", True, marks=POSIX),
         pytest.param("installation of another user", False, marks=POSIX),
@@ -1349,12 +1350,16 @@ def test_the_agents_environment(monkeypatch, tmp_path, layout, added):
     if layout == "own installation":  # the base of EvoScientist's venv
         base = str(prefix)
 
-    reported = None if layout == "no prefix reported" else str(prefix)
+    reported = None if layout in ("no prefix reported", "no python") else str(prefix)
+    if layout == "no python":
+        python = None
 
     env, note = sandbox.agent_environment(python, reported, (venv, base))
 
     assert (env == resolved(prefix)) if added else (env is None)
-    assert note
+    # Why it was left out, which the start-up line says; nothing was left out
+    # of a shell without python.
+    assert bool(note) is (layout != "no python")
 
 
 @POSIX

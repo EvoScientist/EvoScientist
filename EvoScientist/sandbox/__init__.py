@@ -286,7 +286,8 @@ def _python_prefix(python: str, cwd: Path) -> str | None:
 def agent_environment(
     python: str | None, prefix: str | None, own_prefixes: Sequence[str]
 ) -> tuple[Path | None, str]:
-    """The agent's Python environment when it may be written, and why or why not.
+    """The agent's Python environment when it may be written, and why or why not
+    (no reason when the agent's shell has no ``python``).
 
     ``prefix`` is the ``sys.prefix`` the agent's ``python`` reports. A venv,
     a conda environment, or a Python installation this user owns (pyenv's)
@@ -295,7 +296,8 @@ def agent_environment(
     (``own_prefixes``: its venv and that venv's base) are not.
     """
     if python is None:
-        return None, "the agent's shell has no python"
+        # Nothing was left out, so there is nothing to say.
+        return None, ""
     if prefix is None:
         return None, f"{python} did not say where it is installed"
     root = Path(prefix)
