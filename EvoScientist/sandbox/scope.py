@@ -297,9 +297,9 @@ def check_writable_paths(value: str) -> tuple[str, str | None]:
     missing = [p for p in adds if not os.path.exists(os.path.expanduser(p))]
     if missing:
         notes.append(
-            f"{', '.join(missing)} does not exist yet; it counts from the first "
-            "command after it is created, or after a restart if it is created "
-            "as a link"
+            f"{', '.join(missing)} does not exist yet; a sandboxed command "
+            "creates it as a folder where it can, and a link made there instead "
+            "counts after a restart"
         )
     notes.extend(
         f"{p} goes through a link, so each start of EvoScientist uses the folder "
@@ -408,7 +408,8 @@ def build_scope(
     An AutoSkills session works in its proposal folder, inside memories, so
     that folder is reopened in layer 3 instead of being the workspace.
     ``fixed_writable`` are the writable entries to use instead of resolving
-    them now: the session's, as when its state was decided.
+    them now: the session's, as when its state was decided. ``writable_paths``,
+    ``tmpdir``, ``git_dir`` and ``agent_env`` are then not read.
     """
     home = Path(os.path.expanduser("~"))
     work = resolved(folders.work_dir)

@@ -399,7 +399,7 @@ class Sandbox:
         agent_env, note = agent_environment(
             python, prefix, (sys.prefix, sys.base_prefix)
         )
-        self._session = _Session(
+        session = _Session(
             launcher=launcher,
             tmpdir=tmpdir,
             git_dir=git_common_dir(self.folders.work_dir),
@@ -407,8 +407,10 @@ class Sandbox:
             # config.yaml only; a change applies after a restart.
             writable_paths=load_config().sandbox_writable_paths,
         )
-        scope = self._build()
-        self._session.writable = scope.writable
+        scope = self._build(session)
+        session.writable = scope.writable
+        # Only now: a command's scope reads the writable entries.
+        self._session = session
         checked = launcher.check(scope)
         if isinstance(checked, Reason):
             return self._off(checked.code, checked.text)
@@ -427,18 +429,17 @@ class Sandbox:
         from those, and ``extra`` as the filesystem is now."""
         session = self._session
         assert session is not None
-        return self._build(extra, fixed_writable=_unmoved(session.writable))
+        return self._build(session, extra, fixed_writable=_unmoved(session.writable))
 
     def _build(
         self,
+        session: _Session,
         extra: Sequence[str] = (),
         fixed_writable: Sequence[Entry] | None = None,
     ) -> WriteScope:
         from .. import paths
         from ..setup.research_env import env_dir
 
-        session = self._session
-        assert session is not None
         return build_scope(
             self.folders,
             session.writable_paths,
@@ -521,9 +522,9 @@ def _unmoved(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:
 @functools.cache
 def _warn_relinked(link: Path, path: Path) -> None:
     logger.warning(
-        f"{link} now leads to {resolved(link)}, not to {path} as when the session "
-        f"started: commands may still write {path}, but not through the link. "
-        f"If that change is wanted, {RESTART}."
+        f"{link} no longer leads to {path}, as it did when the session started. "
+        f"Commands may still write {path}; a write through {link} counts where "
+        f"it leads now, like any other path. If that change is wanted, {RESTART}."
     )
 
 
@@ -531,7 +532,7 @@ def _warn_relinked(link: Path, path: Path) -> None:
 def _warn_moved(path: Path) -> None:
     logger.warning(
         f"Commands may no longer write {path}: it now leads to {resolved(path)}, "
-        "not to where it led when the session started. If that change is "
+        f"through a link made since the session started. If that change is "
         f"wanted, {RESTART}."
     )
 
