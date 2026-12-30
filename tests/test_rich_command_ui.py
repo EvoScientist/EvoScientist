@@ -328,6 +328,54 @@ class TestPhaseCMigrated:
         picker.assert_called_once()
 
 
+def test_the_sandbox_is_a_badge_and_once_a_line_when_off(monkeypatch, tmp_path, capsys):
+    """The tests' sandbox is off (no launcher): the toolbar says so once the
+    agent is loaded, and the full line is printed once, not again after
+    ``/new`` loads the agent again."""
+    from EvoScientist.cli import interactive
+    from EvoScientist.config import EvoScientistConfig
+    from EvoScientist.gateway import RuntimeGateways
+    from EvoScientist.paths import SessionDirs, Workspace
+
+    monkeypatch.chdir(tmp_path)
+    store = FakeThreadStore(resolved_thread_id="tid", messages=[])
+    lines = ["/new"]
+    badges: list = []
+
+    async def typed(*_a, bottom_toolbar, **_kw):
+        for _ in range(500):  # until the load decided the sandbox
+            fragments = bottom_toolbar()
+            if any(text.startswith("sandbox:") for _s, text in fragments):
+                break
+            await asyncio.sleep(0.01)
+        badges.append([f for f in fragments if f[1].startswith("sandbox:")])
+        if lines:
+            return lines.pop(0)
+        raise EOFError
+
+    def gateways(*_a, **_kw):
+        gateway = FakeGraphGateway(thread_store=store)
+        return RuntimeGateways(graph_gateway=gateway, thread_store=store)
+
+    for name, fake in {
+        "PromptSession": lambda **_kw: SimpleNamespace(prompt_async=typed),
+        "patch_stdout": lambda **_kw: nullcontext(),
+        "get_checkpointer": nullcontext,
+        "_load_agent": lambda **_kw: object(),
+        "create_runtime_gateways_for_config": gateways,
+        "build_session_status_snapshot": AsyncMock(return_value=status_snapshot()),
+    }.items():
+        monkeypatch.setattr(interactive, name, fake)
+    interactive.cmd_interactive(
+        dirs=SessionDirs(Workspace(tmp_path)), config=EvoScientistConfig()
+    )
+
+    shown = plain(capsys.readouterr().out)
+    assert badges[-1] == [("class:status-bar-warn", "sandbox: off")]
+    assert shown.count("Sandbox: off.") == 1
+    assert "From v0.5.0" in shown
+
+
 def test_a_session_shows_square_brackets(monkeypatch, tmp_path, capsys):
     from EvoScientist.cli import channel, interactive
     from EvoScientist.config import EvoScientistConfig
