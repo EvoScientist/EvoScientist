@@ -88,15 +88,16 @@ class Bubblewrap:
         if link is None:
             # Start-up files keep the sandbox on: a command can create a
             # missing one too.
-            notes = {
-                part: (
-                    f"{part} is a link in a folder commands may write, so a "
-                    "command can replace it"
-                    + ("." if part == entry.link else f" and change {entry.link}.")
-                )
-                for entry, part in _replaceable_links(scope)
-                if entry.role is Role.STARTUP
-            }
+            # One note per link, naming the first listed file behind it.
+            notes: dict[Path, str] = {}
+            for entry, part in _replaceable_links(scope):
+                if entry.role is Role.STARTUP:
+                    notes.setdefault(
+                        part,
+                        f"{part} is a link in a folder commands may write, so a "
+                        "command can replace it"
+                        + ("." if part == entry.link else f" and change {entry.link}."),
+                    )
             return tuple(notes.values())
         return Reason(
             Code.PROTECTED_LINK,

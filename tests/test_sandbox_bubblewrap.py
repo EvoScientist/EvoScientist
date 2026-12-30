@@ -416,6 +416,42 @@ def test_a_linked_start_up_file_keeps_the_sandbox_on_and_is_named(
 
 
 @POSIX
+def test_a_linked_zdotdir_is_named_once_for_its_files(monkeypatch, tmp_path, home):
+    (home / "dotfiles" / "zsh").mkdir(parents=True)
+    (home / "zdot").symlink_to(home / "dotfiles" / "zsh")
+    monkeypatch.setenv("ZDOTDIR", str(home / "zdot"))
+    zsh = [f.entry for f in listed_files() if f.env == "ZDOTDIR"]
+    scope = scope_of(evo_folders(tmp_path), SessionFolders(home, None, None))
+
+    checked = bw.Bubblewrap().check(scope)
+
+    assert checked == (
+        f"{home / 'zdot'} is a link in a folder commands may write, so a command "
+        f"can replace it and change {zsh[0].link}.",
+    )
+
+
+@POSIX
+@pytest.mark.parametrize("extra", [False, True])
+def test_a_linked_evoscientist_folder_that_holds_the_workspace_is_not_bound(
+    tmp_path, home, extra
+):
+    # The link lies in the data folder, which commands may not write.
+    evo = evo_folders(tmp_path)
+    ws = tmp_path / "top" / "ws"
+    for folder in (ws, evo["data_dir"], tmp_path / "other"):
+        folder.mkdir(parents=True)
+    evo["memories_dir"].symlink_to(tmp_path / "top")
+    named = [str(tmp_path / "other")] if extra else []
+    scope = scope_of(evo, SessionFolders(ws, None, None), extra=named)
+
+    args = bw.arguments(["true"], scope, [])
+
+    # Bound, it would turn the workspace read-only, also after an extra path.
+    assert str(resolved(tmp_path / "top")) not in args
+
+
+@POSIX
 def test_a_linked_evoscientist_folder_in_an_extra_path_is_refused(tmp_path, home):
     # A command could replace the link, and EvoScientist would read its own
     # folder from there at the next start.

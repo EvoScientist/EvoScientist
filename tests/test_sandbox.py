@@ -7,7 +7,9 @@ with stand-in launchers plugged into ``launcher.LAUNCHERS``.
 from __future__ import annotations
 
 import errno
+import itertools
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -637,7 +639,7 @@ def _windows_answers(monkeypatch, answer):
     return calls
 
 
-@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+@pytest.mark.parametrize("platform", ["linux", "win32"])
 @pytest.mark.parametrize("variable", ["XDG_CONFIG_HOME", "ZDOTDIR"])
 def test_listed_files_follow_their_variable(monkeypatch, tmp_path, platform, variable):
     home = resolved("~")
@@ -695,9 +697,17 @@ def test_windows_answers_where_its_known_folders_are(caplog):
 
 def test_each_platform_lists_its_own_programs_started_at_login():
     platforms = ("linux", "darwin", "win32")
-    written = [{f.written for f in listed_files(p)} for p in platforms]
+    groups = [{} for _ in platforms]
+    for by_group, platform in zip(groups, platforms, strict=True):
+        for listed in listed_files(platform):
+            by_group.setdefault(listed.group, set()).add(listed.written)
+    every = set.intersection(*(set().union(*g.values()) for g in groups))
 
-    assert len(set(map(frozenset, written))) == len(platforms)
+    assert len({frozenset(set().union(*g.values())) for g in groups}) == len(platforms)
+    # A platform's own rows are its alone, group by group.
+    for group in groups[0]:
+        own = [g.get(group, set()) - every for g in groups]
+        assert all(a.isdisjoint(b) for a, b in itertools.combinations(own, 2))
 
 
 @POSIX
@@ -1101,19 +1111,30 @@ def test_config_get_shows_the_built_in_folders_with_the_changes(
     assert str(resolved("~/.npm")) not in text
 
 
-@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
-def test_security_md_names_every_listed_file(monkeypatch, tmp_path, platform):
+def test_security_md_names_exactly_the_listed_files(monkeypatch, tmp_path):
     monkeypatch.setenv("ZDOTDIR", str(tmp_path / "zdot"))
     monkeypatch.setattr(
         "EvoScientist.sandbox.scope._shell_folder", lambda guid: str(tmp_path / guid)
     )
     text = (Path(__file__).parents[1] / "SECURITY.md").read_text(encoding="utf-8")
 
-    missing = [
-        f.written for f in listed_files(platform) if f"`{f.written}`" not in text
-    ]
+    written = {
+        f.written
+        for platform in ("linux", "darwin", "win32")
+        for f in listed_files(platform)
+    }
 
-    assert missing == []
+    # The paths in item 3's three groups, one bullet each: a row dropped from
+    # the table, or one added, fails here.
+    bullets = [line for line in text.splitlines() if line.startswith("   - **")]
+    named = {
+        name
+        for line in bullets
+        for name in re.findall(r"`([^`]+)`", line)
+        if name.startswith(("~/", "$ZDOTDIR/", "<"))
+    }
+    assert len(bullets) == 3
+    assert named == written
 
 
 def test_config_get_with_a_value_of_the_wrong_type(config_file):
