@@ -379,6 +379,10 @@ def _step_channels(
         # required IM permissions attached, then returns app_id + app_secret.
         if ch_name == "feishu":
             region = None
+            # Both Region prompts default to the saved domain, so pressing
+            # Enter never switches an existing Lark setup to Feishu.
+            saved_domain = getattr(config, "feishu_domain", "") or ""
+            default_region = "lark" if "larksuite" in saved_domain else "feishu"
             scan_choices = [
                 Choice(
                     title="Scan QR code  (recommended — auto-create app, fill App ID & Secret)",
@@ -433,7 +437,7 @@ def _step_channels(
                 region = questionary.select(
                     "Region:",
                     choices=region_choices,
-                    default="feishu",
+                    default=default_region,
                     style=WIZARD_STYLE,
                     qmark=f"  {QMARK}",
                     use_indicator=True,
@@ -487,7 +491,6 @@ def _step_channels(
                 # A failed scan already has the region answer; only manual
                 # entry still needs to ask, defaulting to the saved domain.
                 if region is None:
-                    current_domain = getattr(config, "feishu_domain", "") or ""
                     region_choices = [
                         Choice(
                             title="Feishu (飞书, mainland China)", value="feishu"
@@ -497,9 +500,7 @@ def _step_channels(
                     region = questionary.select(
                         "Region:",
                         choices=region_choices,
-                        default=(
-                            "lark" if "larksuite" in current_domain else "feishu"
-                        ),
+                        default=default_region,
                         style=WIZARD_STYLE,
                         qmark=f"  {QMARK}",
                         use_indicator=True,
