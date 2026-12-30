@@ -1327,11 +1327,24 @@ def test_a_writable_folder_that_leads_elsewhere_is_named_once(
 
 
 @POSIX
-@pytest.mark.parametrize("replaced", ["the link", "a folder a link leads to"])
+@pytest.mark.parametrize(
+    "replaced", ["the link", "a folder a link leads to", "a configured git folder"]
+)
 def test_a_link_re_pointed_in_one_session_is_left_out_of_a_later_one(
     monkeypatch, tmp_path, caplog, replaced
 ):
     from EvoScientist import paths
+
+    if replaced == "a configured git folder" and shutil.which("git") is None:
+        pytest.skip("needs git")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(resolved(tmp_path)))
+
+    def writable_paths(value: str) -> None:
+        monkeypatch.setattr(paths, "CONFIG_DIR", tmp_path / "config")
+        paths.CONFIG_DIR.mkdir()
+        (paths.CONFIG_DIR / "config.yaml").write_text(
+            f'sandbox_writable_paths: "{value}"\n', encoding="utf-8"
+        )
 
     stand_in = use_launcher(monkeypatch, InPlace())
     first, later = tmp_path / "ws", tmp_path / "other-ws"
@@ -1339,21 +1352,26 @@ def test_a_link_re_pointed_in_one_session_is_left_out_of_a_later_one(
     later.mkdir()
     if replaced == "the link":
         named = linked_entry(monkeypatch, tmp_path, first, "added link")
-    else:
+    elif replaced == "a folder a link leads to":
         # Both names configured, the link first: only the link's entry is
         # kept, and the folder itself is what a command then replaces.
         named = tmp_path / "target"
         named.mkdir()
         (first / "alias").symlink_to(named)
-        monkeypatch.setattr(paths, "CONFIG_DIR", tmp_path / "config")
-        paths.CONFIG_DIR.mkdir()
-        (paths.CONFIG_DIR / "config.yaml").write_text(
-            f'sandbox_writable_paths: "{first / "alias"}, {named}"\n', encoding="utf-8"
-        )
+        writable_paths(f"{first / 'alias'}, {named}")
+    else:
+        # Configured and the session's git folder; the later session works in
+        # a subfolder, whose git lookup then gives the link's target.
+        _git(first, "init", "-q")
+        named, later = first / ".git", first / "sub"
+        later.mkdir()
+        writable_paths(str(named))
     make_backend(first).execute("true")
 
     outside = tmp_path / "outside"
     outside.mkdir()
+    if replaced == "a configured git folder":
+        _git(tmp_path, "init", "-q", "--bare", str(outside))
     if named.is_symlink():
         named.unlink()
     else:
@@ -1364,7 +1382,7 @@ def test_a_link_re_pointed_in_one_session_is_left_out_of_a_later_one(
     for _ in range(2):
         backend.execute("true")
 
-    assert _paths(stand_in.calls[-1][1].writable, Role.USER_ADDED) == set()
+    assert resolved(outside) not in {e.path for e in stand_in.calls[-1][1].writable}
     if replaced == "the link":
         said = [r.getMessage() for r in caplog.records if str(named) in r.getMessage()]
         assert len(said) == 1, said
