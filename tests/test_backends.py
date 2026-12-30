@@ -3445,6 +3445,32 @@ class TestListedFilesInWorkspace:
         for target in picked:
             assert dangerous.write(paths.file_tool_path(target), "new").error is None
 
+    @pytest.mark.parametrize("link", ["the file", "a folder"])
+    def test_file_tools_refuse_a_file_through_a_link_in_a_listed_folder(
+        self, home, link
+    ):
+        from EvoScientist.sandbox.scope import Kind, listed_files
+
+        folder = next(f.entry.path for f in listed_files() if f.entry.kind is Kind.DIR)
+        folder.mkdir(parents=True)
+        outside = home / "dotfiles"
+        outside.mkdir()
+        (outside / "rc").write_text("old")
+        try:
+            if link == "the file":
+                (folder / "rc").symlink_to(outside / "rc")
+            else:
+                (folder / "sub").symlink_to(outside)
+        except OSError:
+            pytest.skip("this system does not allow symlinks")
+        named = folder / ("rc" if link == "the file" else "sub/rc")
+        path = "/" + named.relative_to(home).as_posix()
+        backend = CustomSandboxBackend(root_dir=str(home))
+
+        assert backend.write(path, "new").error
+        assert backend.edit(path, "old", "new").error
+        assert (outside / "rc").read_text() == "old"
+
     def test_a_listed_folder_linked_to_the_workspace_leaves_it_writable(self, home):
         from EvoScientist.sandbox.scope import Kind, listed_files
 

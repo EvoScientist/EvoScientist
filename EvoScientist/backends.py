@@ -4158,7 +4158,11 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
     def _listed_file_error(self, file_path: str) -> str | None:
         """The refusal for a path on the list of home folder files a later
         shell, login or git run reads (``sandbox.scope.listed_files``), also
-        through a link and when it does not exist yet; None for any other."""
+        through a link and when it does not exist yet; None for any other.
+
+        Every step from the path as named to the file it resolves to is
+        checked: a link inside a listed folder (``~/.config/fish/conf.d``)
+        leads out of it, yet the shell reads the file through it."""
         if self._dangerous:
             return None
         try:
@@ -4166,6 +4170,16 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         except (OSError, RuntimeError, ValueError):
             # The write or edit reports the path itself.
             return None
+        named = Path(
+            os.path.abspath(self.cwd / self._workspace_key(file_path).lstrip("/"))
+        )
+        parts = named.parts
+        # The folders up to step i resolved, the rest as named.
+        route = dict.fromkeys(
+            Path(os.path.realpath(Path(*parts[:i]))).joinpath(*parts[i:])
+            for i in range(1, len(parts) + 1)
+        )
+        route.setdefault(target)
         for listed in listed_files():
             entry = listed.entry
             # A listed link to the workspace or a folder above it would refuse
@@ -4174,8 +4188,11 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
                 _same_path(entry.path, p) for p in (self.cwd, *self.cwd.parents)
             ):
                 continue
-            inside = (target,) if entry.kind is Kind.FILE else (target, *target.parents)
-            if any(_same_path(p, entry.path) for p in inside):
+            if any(
+                _same_path(q, entry.path)
+                for step in route
+                for q in ((step,) if entry.kind is Kind.FILE else (step, *step.parents))
+            ):
                 break
         else:
             return None
