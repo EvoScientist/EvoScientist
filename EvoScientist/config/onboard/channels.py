@@ -492,9 +492,7 @@ def _step_channels(
                 # entry still needs to ask, defaulting to the saved domain.
                 if region is None:
                     region_choices = [
-                        Choice(
-                            title="Feishu (飞书, mainland China)", value="feishu"
-                        ),
+                        Choice(title="Feishu (飞书, mainland China)", value="feishu"),
                         Choice(title="Lark (overseas)", value="lark"),
                     ]
                     region = questionary.select(
