@@ -805,7 +805,7 @@ class TestFeishuWebSocketMode:
             with pytest.raises(ChannelError, match="lark-oapi"):
                 await channel.start()
 
-    async def test_websocket_connection_is_requested_from_feishu_domain(self):
+    async def test_websocket_connection_is_requested_from_feishu_domain(self, caplog):
         pytest.importorskip("lark_oapi")
         from lark_oapi.ws.exception import ClientException
 
@@ -828,6 +828,7 @@ class TestFeishuWebSocketMode:
         with (
             patch.object(channel, "_refresh_token", AsyncMock()),
             patch("lark_oapi.ws.client.requests.post", side_effect=refuse),
+            caplog.at_level("ERROR"),
         ):
             await channel.start()
             await asyncio.to_thread(channel._lark_ws_thread.join, 5)
@@ -835,6 +836,7 @@ class TestFeishuWebSocketMode:
 
         assert len(asked) == 1
         assert asked[0].startswith("https://open.larksuite.com/")
+        assert "feishu_domain (https://open.larksuite.com)" in caplog.text
 
     async def test_invalid_subscription_mode_raises(self):
         config = FeishuConfig(
