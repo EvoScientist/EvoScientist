@@ -180,7 +180,12 @@ def test_the_mounts_follow_the_layers(tmp_path, home, case):
     elif case == "run folder":
         assert options(ws / "skills") == []
     elif case == "home":
-        for path in [ws / "skills", *(f.entry.path for f in listed_files())]:
+        # Windows' known folders lie outside this home folder.
+        listed = [f.entry.path for f in listed_files()]
+        for path in [
+            ws / "skills",
+            *(p for p in listed if resolved(home) in p.parents),
+        ]:
             assert options(path) == ["--ro-bind-try"]
         # The folders above one stay plain folders of the workspace.
         assert options(home / ".config") == options(home / ".config" / "git") == []
