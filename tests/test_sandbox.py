@@ -34,6 +34,7 @@ from tests.fakes.sandbox import (
     evo_folders,
     fresh_sandbox,
     gone,
+    linked_entry,
     make_backend,
     scope_of,
     use_launcher,
@@ -1274,6 +1275,53 @@ def test_a_node_installed_mid_session_is_writable_from_the_next_command(
     backend.execute("true")
 
     assert _paths(stand_in.calls[-1][1].reopened, Role.PRIVATE_NODE) == {resolved(node)}
+
+
+@POSIX
+@pytest.mark.parametrize(
+    "case", ["moved", "added link", "built-in link", "made as a link"]
+)
+def test_a_writable_folder_that_leads_elsewhere_is_named_once(
+    monkeypatch, tmp_path, caplog, case
+):
+    from EvoScientist import paths
+
+    use_launcher(monkeypatch, InPlace())
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    work, other = tmp_path / "ws", tmp_path / "other"
+    work.mkdir()
+    other.mkdir()
+    if case == "moved":
+        named = linked_entry(monkeypatch, tmp_path, work, "nested added")
+    elif case == "added link":
+        named = linked_entry(monkeypatch, tmp_path, work, "added link")
+    elif case == "built-in link":
+        (tmp_path / "cache").mkdir()
+        named = home / ".cache"
+        named.symlink_to(tmp_path / "cache")
+    else:
+        named = home / "later"
+        monkeypatch.setattr(paths, "CONFIG_DIR", tmp_path / "config")
+        paths.CONFIG_DIR.mkdir()
+        (paths.CONFIG_DIR / "config.yaml").write_text(
+            f'sandbox_writable_paths: "{named}"\n', encoding="utf-8"
+        )
+    backend = make_backend(work)
+    backend.execute("true")
+
+    if named.is_symlink():
+        named.unlink()
+    elif named.exists():
+        shutil.rmtree(named)
+    named.symlink_to(other)
+    for _ in range(2):
+        backend.execute("true")
+
+    said = [r.getMessage() for r in caplog.records if str(named) in r.getMessage()]
+    assert len(said) == 1, said
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")

@@ -143,8 +143,9 @@ def run_wrapped(box, command: str, extra: list[str] | None = None) -> str:
 
     launch = box.wrap(agent_shell.prepare(command, None), extra_write_paths=extra or [])
     proc = subprocess.Popen(
-        launch.args, env=launch.env, pass_fds=launch.pass_fds,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        launch.args, env=launch.env, cwd=box.folders.work_dir,
+        pass_fds=launch.pass_fds, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True,
     )  # fmt: skip
     launch.close_pass_fds()
     launch.pid(proc)

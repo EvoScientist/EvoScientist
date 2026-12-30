@@ -35,6 +35,7 @@ from tests.fakes.sandbox import (
     gone,
     linked_entry,
     make_backend,
+    run_wrapped,
     running_anywhere,
     scope_of,
     sleeping,
@@ -674,7 +675,7 @@ def test_a_sandboxed_run_passes_commands_as_written(tmp_path, work, command, wri
 
 @pytest.mark.parametrize("entry", LINKED_ENTRIES)
 def test_a_writable_folder_replaced_by_a_link_does_not_move_the_scope(
-    monkeypatch, tmp_path, work, caplog, entry
+    monkeypatch, tmp_path, work, entry
 ):
     if entry == "git folder" and shutil.which("git") is None:
         pytest.skip("needs git")
@@ -686,16 +687,12 @@ def test_a_writable_folder_replaced_by_a_link_does_not_move_the_scope(
     t, o = shlex.quote(str(target)), shlex.quote(str(outside))
 
     swapped = backend.execute(f"rm -rf {t} && ln -s {o} {t}")
-    for _ in range(2):
-        result = backend.execute(f"touch {o}/direct; touch {t}/through; echo RAN")
+    result = backend.execute(f"touch {o}/direct; touch {t}/through; echo RAN")
 
     assert swapped.exit_code == 0, swapped.output
     assert "RAN" in result.output, result.output
     assert result.output.count("Read-only file system") == 2, result.output
     assert list(outside.iterdir()) == []
-    # Once over two commands: the moved folder, or for the added link the link.
-    moved = [r for r in caplog.records if str(target) in r.getMessage()]
-    assert len(moved) == 1, [r.getMessage() for r in moved]
 
 
 def test_evoscientists_python_in_a_fixed_folder_stays_read_only(
@@ -772,18 +769,7 @@ def test_programs_replace_protected_files_inside_an_extra_path(
     )
     if "~" in named:
         command += "git config --global user.probe x && echo GIT"
-    launch = box.wrap(
-        agent_shell.prepare(command, None),
-        extra_write_paths=[os.path.expanduser(path) for path in named],
-    )
-    proc = subprocess.Popen(
-        launch.args, env=launch.env, cwd=work, pass_fds=launch.pass_fds,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-    )  # fmt: skip
-    launch.close_pass_fds()
-    launch.pid(proc)
-    out = proc.communicate(timeout=60)[0]
-    launch.cleanup()
+    out = run_wrapped(box, command, [os.path.expanduser(path) for path in named])
 
     assert "SSH" in out.split(), out
     assert "example.com" not in known.read_text()

@@ -26,7 +26,6 @@ from EvoScientist.sandbox import launcher as launcher_mod
 from EvoScientist.sandbox.scope import SessionFolders, resolved
 from EvoScientist.sandbox.state import Code, Reason
 from tests.fakes.sandbox import (
-    LINKED_ENTRIES,
     POSIX,
     children_running,
     evo_folders,
@@ -766,13 +765,12 @@ def test_a_workspace_moved_away_under_an_extra_path_is_left_out(tmp_path, work):
     assert list(outside.iterdir()) == []
 
 
-@pytest.mark.parametrize("entry", LINKED_ENTRIES)
 def test_a_writable_folder_replaced_by_a_link_does_not_move_the_scope(
-    monkeypatch, tmp_path, work, entry
+    monkeypatch, tmp_path, work
 ):
-    if entry == "git folder" and shutil.which("git") is None:
-        pytest.skip("needs git")
-    target = linked_entry(monkeypatch, tmp_path, work, entry)
+    # The other cases of the bubblewrap test need no own Landlock row: here a
+    # folder inside another added one has a rule of its own, opened by path.
+    target = linked_entry(monkeypatch, tmp_path, work, "nested added")
     outside = tmp_path / "outside"
     outside.mkdir()
     backend = make_backend(work)
