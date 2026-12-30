@@ -15,7 +15,7 @@ import logging
 import os
 import re
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -324,14 +324,31 @@ def _through_link(path: str) -> bool:
     """Whether ``path``, as named, goes through a link a command could
     replace: one in a folder this user may write. A link in a folder the user
     cannot write stays put (``/var/run`` on Linux, ``/tmp`` on macOS, often
-    the home folder itself)."""
+    the home folder itself). Each link's target is walked too."""
     # `..` stays: after a link it leads elsewhere than the text says.
     named = Path(os.path.expanduser(path)).absolute()
-    for i in range(2, len(named.parts) + 1):
-        part = Path(*named.parts[:i])
-        if os.path.islink(part) and os.access(part.parent, os.W_OK):
-            return True
-    return False
+    return any(
+        os.path.islink(part) and os.access(part.parent, os.W_OK) for part in way(named)
+    )
+
+
+# How many links macOS follows in one path (MAXSYMLINKS).
+_MAX_LINKS = 32
+
+
+def way(path: Path) -> Iterator[Path]:
+    """Where each folder and link that ``path`` leads through really lies,
+    itself included."""
+    here, rest, links = path, list(path.parts), 0
+    while rest:
+        # macOS reads a leading "//" as "/", a rule does not.
+        part = rest.pop(0).replace("//", "/")
+        here = here.parent if part == ".." else here / part
+        yield here
+        if links < _MAX_LINKS and os.path.islink(here):
+            links += 1
+            rest[:0] = Path(os.readlink(here)).parts
+            here = here.parent
 
 
 def effective_writable(

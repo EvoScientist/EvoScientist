@@ -926,6 +926,11 @@ def test_the_setting_is_validated(monkeypatch, value, error, warning):
     assert (got is None) if warning is None else (warning in got)
 
 
+_NOT_ROOT = pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root writes any folder"
+)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="links need privileges there")
 @pytest.mark.parametrize(
     ("value", "linked", "warns"),
@@ -936,16 +941,10 @@ def test_the_setting_is_validated(monkeypatch, value, error, warning):
         ("~/lnk/../data", "lnk", True),
         ("~/data", None, False),
         # A command cannot replace a link in a folder this user cannot write,
-        # such as a home folder reached through one.
-        pytest.param(
-            "~/data",
-            "home in a read-only folder",
-            False,
-            marks=pytest.mark.skipif(
-                hasattr(os, "geteuid") and os.geteuid() == 0,
-                reason="root writes any folder",
-            ),
-        ),
+        # such as a home folder reached through one...
+        pytest.param("~/data", "home", False, marks=_NOT_ROOT),
+        # ...but it can replace the one that link leads to.
+        pytest.param("{locked}/alias/data", "chain", True, marks=_NOT_ROOT),
     ],
 )
 def test_an_added_path_through_a_link_is_named(
@@ -955,12 +954,12 @@ def test_an_added_path_through_a_link_is_named(
 
     real = tmp_path / "real-home"
     real.mkdir()
+    locked = tmp_path / "locked"
+    locked.mkdir()
     home = tmp_path / "home"
-    if linked == "home in a read-only folder":
-        home = tmp_path / "locked" / "home"
-        home.parent.mkdir()
+    if linked == "home":
+        home = locked / "home"
         home.symlink_to(real)
-        home.parent.chmod(0o555)
     else:
         home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -973,14 +972,17 @@ def test_an_added_path_through_a_link_is_named(
         (home / "proj").symlink_to(target)
     elif linked == "lnk":
         (home / "lnk").symlink_to(target / "sub")
+    elif linked == "chain":
+        (home / "hop").symlink_to(target)
+        (locked / "alias").symlink_to(home / "hop")
     else:
         (home / "data").mkdir()
+    locked.chmod(0o555)
 
     try:
-        _, got = validate_setting("sandbox_writable_paths", value)
+        _, got = validate_setting("sandbox_writable_paths", value.format(locked=locked))
     finally:
-        if home.parent.name == "locked":
-            home.parent.chmod(0o700)
+        locked.chmod(0o700)
 
     assert ("goes through a link" in (got or "")) is warns, got
     if warns:
