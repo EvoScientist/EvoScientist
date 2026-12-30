@@ -1889,10 +1889,16 @@ class TestStepChannels:
                 "webhook",
                 True,
             ]
-            mock_q.password.return_value.ask.side_effect = ["secret", "tok", ""]
-            mock_q.text.return_value.ask.return_value = "id"
+            # Blank manual answers keep the existing credentials.
+            mock_q.password.return_value.ask.side_effect = ["", "", ""]
+            mock_q.text.return_value.ask.return_value = ""
             result = _step_channels(
-                EvoScientistConfig(feishu_domain="https://open.larksuite.com")
+                EvoScientistConfig(
+                    feishu_domain="https://open.larksuite.com",
+                    feishu_app_id="existing-id",
+                    feishu_app_secret="existing-secret",
+                    feishu_verification_token="existing-token",
+                )
             )
 
         mock_register.assert_called_once_with(initial_domain="lark")
@@ -1900,6 +1906,12 @@ class TestStepChannels:
         assert region_call.args[0] == "Region:"
         assert region_call.kwargs["default"] == "lark"
         assert result["feishu_domain"] == "https://open.larksuite.com"
+        # Existing credentials are preserved: the failed scan and blank
+        # manual answers must not overwrite the saved App ID or Secret,
+        # and the verification token is carried through unchanged.
+        assert "feishu_app_id" not in result
+        assert "feishu_app_secret" not in result
+        assert result["feishu_verification_token"] == "existing-token"
         prompts = [call.args[0] for call in mock_q.select.call_args_list]
         assert prompts.count("Region:") == 1
 
