@@ -246,15 +246,11 @@ def _darwin_user_dirs() -> list[Entry]:
 
 
 def _unique(entries: Iterable[Entry]) -> tuple[Entry, ...]:
-    seen: set[Path] = set()
-    out = []
+    out: dict[Path, Entry] = {}
     for entry in entries:
         # A second link to a folder counts: it has to stay in place too.
-        names = {entry.path, entry.link or entry.path}
-        if not names <= seen:
-            seen |= names
-            out.append(entry)
-    return tuple(out)
+        out.setdefault(entry.link or entry.path, entry)
+    return tuple(out.values())
 
 
 # --------------------------------------------------------------------------- #

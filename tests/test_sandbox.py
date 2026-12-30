@@ -1387,12 +1387,12 @@ def test_a_link_re_pointed_in_one_session_is_left_out_of_a_later_one(
     if replaced == "the link":
         named = linked_entry(monkeypatch, tmp_path, first, "added link")
     elif replaced == "a folder a link leads to":
-        # Both names configured, the link first: only the link's entry is
-        # kept, and the folder itself is what a command then replaces.
+        # Only the link is configured. A command replaces the folder itself,
+        # which the later session finds as its agent's environment.
         named = tmp_path / "target"
         named.mkdir()
         (first / "alias").symlink_to(named)
-        writable_paths(f"{first / 'alias'}, {named}")
+        writable_paths(str(first / "alias"))
     elif "git folder" in replaced:
         # The later session works in a subfolder, whose git lookup then gives
         # the link's target.
@@ -1410,7 +1410,7 @@ def test_a_link_re_pointed_in_one_session_is_left_out_of_a_later_one(
     outside.mkdir()
     if "git folder" in replaced:
         _git(tmp_path, "init", "-q", "--bare", str(outside))
-    elif replaced == "the agent env":
+    elif replaced != "the link":
         # A venv reports the name it was started by.
         _venv(monkeypatch, outside, named)
     if named.is_symlink():
@@ -1427,6 +1427,33 @@ def test_a_link_re_pointed_in_one_session_is_left_out_of_a_later_one(
     if replaced == "the link":
         said = [r.getMessage() for r in caplog.records if str(named) in r.getMessage()]
         assert len(said) == 1, said
+
+
+@POSIX
+def test_a_re_pointed_link_does_not_hide_the_folder_it_now_leads_to(
+    monkeypatch, tmp_path
+):
+    from EvoScientist import paths
+
+    stand_in = use_launcher(monkeypatch, InPlace())
+    v1, v2, current = tmp_path / "v1", tmp_path / "v2", tmp_path / "current"
+    v1.mkdir()
+    v2.mkdir()
+    current.symlink_to(v1)
+    monkeypatch.setattr(paths, "CONFIG_DIR", tmp_path / "config")
+    paths.CONFIG_DIR.mkdir()
+    (paths.CONFIG_DIR / "config.yaml").write_text(
+        f'sandbox_writable_paths: "{current}, {v2}"\n', encoding="utf-8"
+    )
+    first, later = tmp_path / "ws", tmp_path / "other-ws"
+    first.mkdir()
+    later.mkdir()
+    make_backend(first).execute("true")
+    current.unlink()
+    current.symlink_to(v2)
+    make_backend(later).execute("true")
+
+    assert resolved(v2) in {e.path for e in stand_in.calls[1][1].writable}
 
 
 @POSIX

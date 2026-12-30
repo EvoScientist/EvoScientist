@@ -541,7 +541,7 @@ def _pinned(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:
         with _first_place_lock:
             first = _first_place.setdefault(named, entry.path)
             # The destination leads to itself: replaced by a link later, it is
-            # no first sighting (a second name for it may have hidden it).
+            # no first sighting for a session that names it directly.
             _first_place.setdefault(entry.path, entry.path)
         if first == entry.path or entry.link is None:
             kept.append(entry)
