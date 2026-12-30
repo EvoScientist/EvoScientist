@@ -2665,7 +2665,8 @@ def _print_sandbox_writable_paths(value: str) -> None:
     if not builtin_writable():
         console.print(
             "No sandbox on this platform, so no folders apply. File tools do not "
-            "change these files, which a later shell, login or git run reads:"
+            "change these files, which a later shell, login or git run reads "
+            "(except in dangerous_mode):"
         )
         _print_listed_files()
         return
@@ -2688,7 +2689,8 @@ def _print_sandbox_writable_paths(value: str) -> None:
         "proposal folder, for AutoSkills only), the workspace's skills/ "
         "and media/, the Python installation EvoScientist runs on, and these "
         "files, which a later shell, login or git run reads (file tools do not "
-        "change them either; commands may write ~/.ssh/known_hosts):"
+        "change them either, except in dangerous_mode; commands may write "
+        "~/.ssh/known_hosts):"
     )
     _print_listed_files()
 
@@ -2702,6 +2704,7 @@ def _print_listed_files() -> None:
         groups.setdefault(listed.group, []).append(listed.written)
     for group, written in groups.items():
         console.print(f"  {group}: {escape(', '.join(written))}")
+    console.print("  (~/.config stands for $XDG_CONFIG_HOME when that is set.)")
 
 
 @config_app.command("set")
