@@ -324,8 +324,10 @@ def _shell_folder(guid: str) -> str:
     ole32.CoTaskMemFree.restype = None
     folder_id = GUID.from_buffer_copy(uuid.UUID(guid).bytes_le)
     out = ctypes.c_void_p()
+    # KF_FLAG_DONT_VERIFY: a folder that does not exist yet (no Startup folder,
+    # or a home folder set elsewhere through USERPROFILE) is still the answer.
     result = shell32.SHGetKnownFolderPath(
-        ctypes.byref(folder_id), 0, None, ctypes.byref(out)
+        ctypes.byref(folder_id), 0x4000, None, ctypes.byref(out)
     )
     try:
         if result != 0:
