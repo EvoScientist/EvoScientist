@@ -26,7 +26,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.graph import END, START, StateGraph
+from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import Command, interrupt
 
 from EvoScientist.middleware.tool_history_repair import ToolHistoryRepairMiddleware
@@ -294,9 +294,6 @@ async def _run_turn(
     return collected
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The v3 streaming protocol on Pregel is experimental"
-)
 async def test_early_subagent_approval_waits_for_persisted_task_interrupt():
     """A client leaving at the pause event can resume the sub-agent approval."""
     from deepagents import create_deep_agent
@@ -402,6 +399,51 @@ async def test_early_subagent_approval_waits_for_persisted_task_interrupt():
     assert (await graph.aget_state(cfg)).next == ()
 
 
+class _LateInterruptSaver(InMemorySaver):
+    """Saves a pause only once the thread's state is read again."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._state_read = asyncio.Event()
+
+    async def aget_tuple(self, config):
+        self._state_read.set()
+        return await super().aget_tuple(config)
+
+    async def aput_writes(self, config, writes, task_id, task_path=""):
+        if writes[0][0] == "__interrupt__":
+            self._state_read.clear()
+            await self._state_read.wait()
+        await super().aput_writes(config, writes, task_id, task_path)
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        pytest.param(
+            {"action_requests": [{"name": "execute", "args": {}}]}, id="approval"
+        ),
+        pytest.param(
+            {"type": "ask_user", "questions": [{"question": "Which?"}]}, id="question"
+        ),
+    ],
+)
+async def test_a_client_that_leaves_at_a_pause_finds_it_saved(request_):
+    """Otherwise the answer would have nothing to resume."""
+    graph = StateGraph(MessagesState)
+    graph.add_node("ask", lambda _: {"messages": [interrupt(request_)]})
+    graph.add_edge(START, "ask")
+    agent = graph.compile(checkpointer=_LateInterruptSaver())
+
+    async with aclosing(stream_agent_events(agent, "hi", "t-leave")) as events:
+        async for event in events:
+            if interrupt_id := event.get("interrupt_id"):
+                break
+
+    state = await agent.aget_state({"configurable": {"thread_id": "t-leave"}})
+    assert [pause.id for pause in state.interrupts] == [interrupt_id]
+
+
 async def test_checkpointed_interrupt_wait_stops_on_state_read_error():
     """An unavailable checkpoint must not delay an emitted pause."""
     from EvoScientist.stream.events import _wait_for_checkpointed_interrupt
@@ -505,7 +547,7 @@ async def test_uncheckpointed_resume_uses_stream_error_path(initial_state):
 
             return SimpleNamespace(next=(), tasks=(), interrupts=(), values={})
 
-        async def astream_events(self, *args, **kwargs):
+        def astream(self, *args, **kwargs):
             self.stream_started = True
             raise RuntimeError("Cannot use Command(resume=...) without checkpointer")
 

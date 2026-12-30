@@ -9,16 +9,20 @@ still turn the sandbox off for one session.
 from __future__ import annotations
 
 import functools
+import logging
+import os
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 from .. import uv_tool
-from .scope import WriteScope
+from .scope import Entry, Kind, WriteScope
 from .state import Code, Reason
+
+logger = logging.getLogger(__name__)
 
 
 class SandboxRefused(RuntimeError):
@@ -39,7 +43,7 @@ class Wrapped:
     ``shell_pid`` gives the shell's pid once the launcher confirmed the
     start: ``Popen.pid`` when the launcher execs the shell in place
     (Landlock), the shell's own when it stays its parent (bubblewrap). None
-    means ``Popen.pid``, with nothing to confirm. Every caller calls it
+    means ``Popen.pid``, with nothing to confirm (Seatbelt). Every caller calls it
     once, and it must return or raise within a few seconds: a launcher that
     waits for a report reads it with a deadline, and the report ends early
     when the process dies. ``execute`` calls it after the process can be
@@ -91,6 +95,23 @@ class Launcher(Protocol):
         :class:`SandboxRefused` when the command cannot be confined."""
 
 
+def make_missing_folders(entries: Iterable[Entry]) -> None:
+    """Create the missing folders among ``entries`` before the launch, or
+    leave one out when it cannot be (logged at debug level); nothing is
+    removed after.
+
+    A missing ``sandbox_writable_paths`` entry cannot be told from a file, so
+    it is created as a folder too. A missing writable file (``known_hosts``)
+    is not created.
+    """
+    for entry in entries:
+        if entry.kind is Kind.DIR and not os.path.lexists(entry.path):
+            try:
+                os.makedirs(entry.path, exist_ok=True)
+            except OSError as exc:
+                logger.debug(f"Left out {entry.path}: {exc}")
+
+
 def _bubblewrap() -> Launcher:
     from .bubblewrap import Bubblewrap
 
@@ -103,9 +124,18 @@ def _landlock() -> Launcher:
     return Landlock()
 
 
+def _seatbelt() -> Launcher:
+    from .seatbelt import Seatbelt
+
+    return Seatbelt()
+
+
 # Launcher factories per ``sys.platform``, in the order they are tried. A
 # factory imports its module, so other platforms never load it.
-LAUNCHERS: dict[str, list[Callable[[], Launcher]]] = {"linux": [_bubblewrap, _landlock]}
+LAUNCHERS: dict[str, list[Callable[[], Launcher]]] = {
+    "linux": [_bubblewrap, _landlock],
+    "darwin": [_seatbelt],
+}
 
 
 @functools.cache

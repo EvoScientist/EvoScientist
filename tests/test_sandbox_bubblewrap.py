@@ -298,6 +298,9 @@ def test_a_writable_folder_that_cannot_be_made_is_left_out(tmp_path, home):
         # research environment inside it is writable again.
         ("a linked memories folder in the data folder", None),
         ("a linked memories folder in the research environment", "memories"),
+        # Common, so they are left as they are.
+        ("a linked skills folder in the workspace", None),
+        ("a link to uv's Python", None),
     ],
 )
 def test_a_replaceable_link_to_a_protected_path_turns_the_sandbox_off(
@@ -321,12 +324,18 @@ def test_a_replaceable_link_to_a_protected_path_turns_the_sandbox_off(
         holder.mkdir(parents=True)
         evo["memories_dir"] = holder / "memories"
         evo["memories_dir"].symlink_to(dotfiles)
+    elif layout.startswith("a linked skills"):
+        (home / "skills").symlink_to(dotfiles)
+    elif layout.startswith("a link to uv"):
+        monkeypatch.setenv("UV_PYTHON_INSTALL_DIR", str(tmp_path))
+        (tmp_path / "cpython-3.13").symlink_to(dotfiles)
+        monkeypatch.setattr(sys, "base_prefix", str(tmp_path / "cpython-3.13"))
     else:
         link = tmp_path / "home-link"
         link.symlink_to(home)
         monkeypatch.setenv("HOME", str(link))
         ws = link
-    scope = scope_of(evo, SessionFolders(ws, None, None))
+    scope = scope_of(evo, SessionFolders(ws, ws / "skills", None))
 
     checked = bw.Bubblewrap().check(scope)
 
