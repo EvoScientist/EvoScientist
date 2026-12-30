@@ -1,4 +1,5 @@
-"""Explicit refusals must fail local turns or become task notices, including v3 assembled messages."""
+"""Explicit refusals must fail the turn or become task notices, also in the messages that
+the server gateway's v3 events are assembled into."""
 
 from __future__ import annotations
 
@@ -90,11 +91,17 @@ async def test_refusal_detection_passes_normal_response(use_async):
     assert message.content == [{"type": "text", "text": "Partial answer"}]
 
 
-@pytest.mark.parametrize(("case", "use_async"), [("empty", True), ("partial", False)])
-async def test_refusal_detection_raises_on_metadata_only_refusal(use_async, case):
+@pytest.mark.parametrize(
+    ("case", "reason", "use_async"),
+    # Merged chunks join a reason that the server sent twice.
+    [("empty", "refusal", True), ("partial", "refusalrefusal", False)],
+)
+async def test_refusal_detection_raises_on_metadata_only_refusal(
+    use_async, reason, case
+):
     text = {"type": "text", "text": "Partial answer"}
     content = {"empty": [], "partial": [text]}[case]
-    message = _message(content=content)
+    message = _message(reason, content=content)
     response = ModelResponse(result=[message])
     middleware = [errors.ModelRefusalDetectionMiddleware()]
     with pytest.raises(ModelRefusalError, match=r"safety.*Cannot continue") as caught:
@@ -201,10 +208,8 @@ async def test_local_gateway_fails_turn_on_streamed_refusal(
     output = io.StringIO()
     failed = reason == "refusal" and not with_fallback
     if failed:
-        with pytest.raises(ProviderStreamError, match="Model refused") as caught:
+        with pytest.raises(ProviderStreamError, match="Model refused"):
             await stream_json(LocalGraphGateway(), request, out=output)
-        metadata = caught.value.__cause__.raw_message.response_metadata
-        assert metadata["output_version"] == "v1"
     else:
         answer = await stream_json(LocalGraphGateway(), request, out=output)
         expected = "Fallback answer" if reason == "refusal" else "Partial answer"

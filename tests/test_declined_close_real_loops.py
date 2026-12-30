@@ -204,21 +204,6 @@ async def test_the_tui_lets_a_working_sibling_finish_then_closes_the_decline(
     assert (rows["a1"], rows["b1"], rows["b2"]) == ("rejected", "success", "success")
 
 
-def _slow_protocol_events(monkeypatch, seconds: float) -> None:
-    """Hold back the decoder's protocol events (tool calls, approvals), so the
-    sub-agent ends, which another producer announces, overtake them."""
-    from EvoScientist.stream import events as events_mod
-
-    process = events_mod._V3EventProcessor.process
-
-    async def _late(self, event):
-        await asyncio.sleep(seconds)
-        return await process(self, event)
-
-    if seconds:
-        monkeypatch.setattr(events_mod._V3EventProcessor, "process", _late)
-
-
 async def _thread_shows_the_pause(agent, thread_id: str) -> None:
     """Wait until the thread records the approval. An answer that leaves
     before that meets another, existing race: the resume finds nothing parked."""
@@ -240,13 +225,11 @@ async def _tui(monkeypatch, workspace, agent, answer):
     return app, gateway
 
 
-@pytest.mark.parametrize("lag", [0.0, 0.05])
 async def test_the_tui_marks_both_sub_agent_commands_when_the_first_is_declined(
-    monkeypatch, workspace, tmp_path, lag
+    monkeypatch, workspace, tmp_path
 ):
     """Two sub-agents each ask to run a command and the first approval is
     declined: the second is not asked, nothing runs, both rows read rejected."""
-    _slow_protocol_events(monkeypatch, lag)
     scripts = {
         "go": [AIMessage("", tool_calls=[_task("t1", "SUBA"), _task("t2", "SUBB")])],
         "SUBA": [
@@ -284,13 +267,11 @@ async def test_the_tui_marks_both_sub_agent_commands_when_the_first_is_declined(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the command is a POSIX loop")
-@pytest.mark.parametrize("lag", [0.0, 0.05])
 async def test_the_tui_shows_an_approved_sub_agent_command_as_running(
-    monkeypatch, workspace, tmp_path, lag
+    monkeypatch, workspace, tmp_path
 ):
     """The command says when it has started and then waits for a file, so the
     row can be read while it runs."""
-    _slow_protocol_events(monkeypatch, lag)
     waiting = (
         "echo started > started.txt; "
         "while [ ! -f go.txt ]; do sleep 0.05; done; echo a > a.txt"

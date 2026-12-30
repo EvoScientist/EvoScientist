@@ -9,11 +9,11 @@ from langgraph.types import Interrupt
 
 from EvoScientist.stream.emitter import StreamEvent, StreamEventEmitter
 from EvoScientist.stream.state import StreamState
-from tests.fakes.stream_v3 import (
-    FakeV3Agent,
+from tests.fakes.stream import (
+    FakeStreamAgent,
     collect_events,
     message_delta,
-    protocol_event,
+    stream_part,
 )
 
 # =============================================================================
@@ -359,10 +359,10 @@ class TestInterruptEventParsing:
             ]
         }
 
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 message_delta("thinking..."),
-                protocol_event("updates", interrupt_data),
+                stream_part("updates", interrupt_data),
             ]
         )
         events = await collect_events(agent, message="test", thread_id="thread-1")
@@ -377,9 +377,9 @@ class TestInterruptEventParsing:
 
     async def test_updates_without_interrupt_skipped(self):
         """Regular updates mode data is skipped as before."""
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
-                protocol_event("updates", {"some_node": {"key": "value"}}),
+                stream_part("updates", {"some_node": {"key": "value"}}),
             ]
         )
         events = await collect_events(agent, message="test", thread_id="thread-1")

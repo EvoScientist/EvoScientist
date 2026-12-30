@@ -1,4 +1,4 @@
-"""Summarization event helpers for stream v3 updates."""
+"""Summarization event helpers for stream updates."""
 
 import re
 from collections.abc import Mapping
