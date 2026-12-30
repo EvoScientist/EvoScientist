@@ -2,10 +2,37 @@ from __future__ import annotations
 
 import logging
 import shlex
+import sys
 
 from .base import Command, CommandContext
 
 _logger = logging.getLogger(__name__)
+
+
+def split_command_args(command_str: str) -> list[str]:
+    """Split a slash command line into tokens the way the dispatcher needs.
+
+    ``shlex.split`` applies POSIX rules, where a backslash escapes the next
+    character. That is wrong on Windows, where ``\\`` separates path
+    components: ``/mcp add demo D:\\tools\\server.exe`` would reach the
+    command as ``D:toolsserver.exe`` and be saved that way. The same split
+    also eats LaTeX and regex escapes in free-text arguments, such as
+    ``/schedule add ... --rubric Check \\alpha+\\beta``.
+
+    On Windows the splitter therefore stops treating ``\\`` as an escape
+    character while still grouping quoted text and splitting on whitespace;
+    elsewhere ``shlex``'s POSIX rules are what a shell user expects.
+    """
+    lexer = shlex.shlex(command_str, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    if sys.platform == "win32":
+        lexer.escape = ""
+    try:
+        return list(lexer)
+    except ValueError:
+        # Fallback for unbalanced quotes
+        return command_str.split()
 
 
 class CommandManager:
@@ -37,10 +64,7 @@ class CommandManager:
         command_str = command_str.strip()
         if not command_str:
             return None
-        try:
-            parts = shlex.split(command_str)
-        except ValueError:
-            parts = command_str.split()
+        parts = split_command_args(command_str)
         if not parts:
             return None
         cmd = self.get_command(parts[0])
@@ -67,11 +91,7 @@ class CommandManager:
         if not command_str:
             return False
 
-        try:
-            parts = shlex.split(command_str)
-        except ValueError:
-            # Fallback for unbalanced quotes
-            parts = command_str.split()
+        parts = split_command_args(command_str)
 
         if not parts:
             return False
