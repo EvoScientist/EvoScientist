@@ -248,9 +248,7 @@ WRITING_GUIDELINES = """# Writing Guidelines
 # documented default, and the per-command `timeout` override is the mechanism
 # that matters to the agent.
 
-# Mode-independent core of the shell guidelines. ``{log_path}`` is the manual-
-# background redirect target: virtual ``/output.log``, or ``./output.log`` where
-# ``/`` is the host root (dangerous mode and a sandboxed run).
+# Mode-independent core of the shell guidelines.
 _SHELL_GUIDELINES_CORE = """**Short commands** (< 30 seconds): Run directly
 ```bash
 python script.py
@@ -259,17 +257,31 @@ pip install pandas
 
 **Long-running commands** (> 30 seconds): prefer the `run_in_background` tool — it launches the command detached, streams output to a log, and returns a process id immediately. Then use `check_process(<id>)` for status + recent output, `stop_process(<id>)` to kill it, and `list_processes()` to see all background processes.
 
-If you must background manually instead, you MUST redirect output to a file (otherwise the call blocks) and capture the PID:
+{manual_background}Stop only processes you started, by their id (`stop_process(<id>)`{manual_stop}), never by name or pattern (`pkill`, `killall`, `kill $(pgrep ...)`): those can stop EvoScientist itself.
+
+**Before heavy compute**: Estimate runtime. If likely > 5 minutes, use background execution from the start. If GPU memory is uncertain, start with a small test run (1 epoch, small batch) before the full run.
+
+This prevents blocking the conversation during long operations."""
+
+_MANUAL_BACKGROUND = """If you must background manually instead, you MUST redirect output to a file (otherwise the call blocks) and capture the PID:
 ```bash
 python long_task.py > {log_path} 2>&1 &
 echo "PID: $!"          # check: ps -p <PID>   ·   stop: kill <PID>   ·   read: cat {log_path}
 ```
 
-Stop only processes you started, by their id (`stop_process(<id>)`, or `kill <PID>` with the PID you captured), never by name or pattern (`pkill`, `killall`, `kill $(pgrep ...)`): those can stop EvoScientist itself.
+"""
 
-**Before heavy compute**: Estimate runtime. If likely > 5 minutes, use background execution from the start. If GPU memory is uncertain, start with a small test run (1 epoch, small batch) before the full run.
 
-This prevents blocking the conversation during long operations."""
+def _shell_guidelines_core(log_path: str | None) -> str:
+    """``log_path`` is where a job put in the background by hand writes: virtual
+    ``/output.log``, or ``./output.log`` where ``/`` is the host root (dangerous
+    mode and a sandboxed run). None: such a job could not be stopped again."""
+    manual = stop = ""
+    if log_path:
+        manual = _MANUAL_BACKGROUND.format(log_path=log_path)
+        stop = ", or `kill <PID>` with the PID you captured"
+    return _SHELL_GUIDELINES_CORE.format(manual_background=manual, manual_stop=stop)
+
 
 # Sandbox (default) header: virtual `/` workspace.
 _SHELL_GUIDELINES_SANDBOX_HEADER = """# Shell Execution Guidelines
@@ -300,13 +312,20 @@ _SHELL_GUIDELINES_REAL_PATHS_HEADER = """# Shell Execution Guidelines
 
 **Skills and memories in commands**: `/skills/` and `/memories/` exist only for the file tools. In commands, use the real folders: skills are in {skills_dirs} (the first that has a skill wins), memories in `{memories_dir}`. `/large_tool_results/` and `/conversation_history/` are folders in the work folder: in commands, leave out the leading `/`.
 
-**Sandbox**: Commands run in a sandbox. They can read anywhere, but write only in the work folder, `$TMPDIR` (not `/tmp`) and a few other folders. When a command must write elsewhere, write in the work folder instead, ask the user to add the folder to `sandbox_writable_paths` in their config, or, where a person approves commands, call `execute` again with `extra_write_paths`.{landlock}
+**Sandbox**: Commands run in a sandbox. They can read anywhere, but write only in the work folder, `$TMPDIR` (not `/tmp`) and a few other folders. When a command must write elsewhere, write in the work folder instead, ask the user to add the folder to `sandbox_writable_paths` in their config, or, where a person approves commands, call `execute` again with `extra_write_paths`.{launcher}
 
 When using the `execute` tool for shell commands:
 
 **Sandbox limits**: Commands default to a 300s timeout (a deployment may override this default) and 100 KB output. For a known long command (e.g. a download), pass `timeout` (up to 3600s): `execute(command="wget ...", timeout=600)`. For unbounded tasks, use background execution (below)."""
 
-_SHELL_GUIDELINES_LANDLOCK = " `chmod` and `chown` are refused here."
+# What a command cannot do under one launcher only.
+_SHELL_GUIDELINES_LAUNCHER = {
+    "landlock": " `chmod` and `chown` are refused here.",
+    "seatbelt": (
+        " A command cannot stop a process that an earlier command started: start "
+        "long jobs with `run_in_background` and stop them with `stop_process`."
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -326,9 +345,11 @@ def _sandboxed_shell_guidelines(run: SandboxedRun) -> str:
         work_dir=run.work_dir,
         skills_dirs=", ".join(f"`{folder}`" for folder in run.skills_dirs),
         memories_dir=run.memories_dir,
-        landlock=_SHELL_GUIDELINES_LANDLOCK if run.launcher == "landlock" else "",
+        launcher=_SHELL_GUIDELINES_LAUNCHER.get(run.launcher, ""),
     )
-    body = _SHELL_GUIDELINES_CORE.format(log_path="./output.log")
+    body = _shell_guidelines_core(
+        None if run.launcher == "seatbelt" else "./output.log"
+    )
     return f"{header}\n\n{body}\n"
 
 
@@ -395,12 +416,12 @@ def _build_shell_guidelines(
         )
         if bash_on_windows:
             header = f"{header}\n\n{_SHELL_BASH_ON_WINDOWS_DANGEROUS}"
-        body = _SHELL_GUIDELINES_CORE.format(log_path="./output.log")
+        body = _shell_guidelines_core("./output.log")
         return f"{header}\n\n{body}{_SHELL_GUIDELINES_DANGEROUS_FOOTER}\n"
     header = _SHELL_GUIDELINES_SANDBOX_HEADER
     if bash_on_windows:
         header = f"{header}\n\n{_SHELL_BASH_ON_WINDOWS_SANDBOX}"
-    body = _SHELL_GUIDELINES_CORE.format(log_path="/output.log")
+    body = _shell_guidelines_core("/output.log")
     return f"{header}\n\n{body}\n"
 
 
