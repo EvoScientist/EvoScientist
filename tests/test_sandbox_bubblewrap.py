@@ -24,7 +24,13 @@ from EvoScientist import background as bg
 from EvoScientist.sandbox import _linux as linux
 from EvoScientist.sandbox import bubblewrap as bw
 from EvoScientist.sandbox import launcher as launcher_mod
-from EvoScientist.sandbox.scope import Kind, SessionFolders, listed_files, resolved
+from EvoScientist.sandbox.scope import (
+    Kind,
+    Role,
+    SessionFolders,
+    listed_files,
+    resolved,
+)
 from EvoScientist.sandbox.state import Code
 from tests.fakes.sandbox import (
     LINKED_ENTRIES,
@@ -305,6 +311,8 @@ def test_a_writable_folder_that_cannot_be_made_is_left_out(tmp_path, home):
         # Common, so they are left as they are.
         ("a linked skills folder in the workspace", None),
         ("a link to uv's Python", None),
+        # Bound, it would turn the workspace read-only.
+        ("a .netrc linked to the workspace", ".netrc"),
     ],
 )
 def test_a_replaceable_link_to_a_protected_path_turns_the_sandbox_off(
@@ -315,7 +323,9 @@ def test_a_replaceable_link_to_a_protected_path_turns_the_sandbox_off(
     (dotfiles / "gitconfig").write_text("")
     ws = home
     evo = evo_folders(tmp_path)
-    if layout.startswith("a linked .gitconfig"):
+    if layout.startswith("a .netrc"):
+        (home / ".netrc").symlink_to(home)
+    elif layout.startswith("a linked .gitconfig"):
         (home / ".gitconfig").symlink_to(dotfiles / "gitconfig")
         if "outside" in layout:
             ws = tmp_path / "ws"
@@ -352,6 +362,52 @@ def test_a_replaceable_link_to_a_protected_path_turns_the_sandbox_off(
             bw.Bubblewrap().wrap(["true"], scope, ws)
     else:
         assert checked == ()
+
+
+@POSIX
+@pytest.mark.parametrize(
+    ("kind", "target", "bound"),
+    [
+        (Kind.FILE, "a file in the workspace", True),
+        (Kind.FILE, "the workspace", False),
+        (Kind.FILE, "a folder", False),
+        (Kind.DIR, "the workspace", False),
+        (Kind.DIR, "a folder", True),
+    ],
+)
+def test_a_linked_start_up_file_keeps_the_sandbox_on_and_is_named(
+    tmp_path, home, kind, target, bound
+):
+    startup = next(
+        f.entry
+        for f in listed_files()
+        if f.entry.role is Role.STARTUP and f.entry.kind is kind
+    )
+    files = {
+        "a file in the workspace": home / "dotfiles" / "rc",
+        "the workspace": home,
+        "a folder": home / "rc-folder",
+    }
+    (home / "dotfiles").mkdir()
+    (home / "dotfiles" / "rc").write_text("")
+    (home / "rc-folder").mkdir()
+    startup.path.parent.mkdir(parents=True, exist_ok=True)
+    startup.path.symlink_to(files[target])
+    scope = scope_of(evo_folders(tmp_path), SessionFolders(home, None, None))
+
+    checked = bw.Bubblewrap().check(scope)
+    args = bw.arguments(["true"], scope, [])
+
+    assert checked == (
+        f"{startup.path} is a link in a folder commands may write, so a command "
+        "can replace it.",
+    )
+    assert bw.Bubblewrap().refusal(scope) is None
+    # What it leads to stays read-only, unless that is the workspace itself.
+    mounted = [
+        args[i - 1] for i, a in enumerate(args) if a == str(resolved(files[target]))
+    ]
+    assert ("--ro-bind-try" in mounted) is bound
 
 
 @POSIX
@@ -750,6 +806,17 @@ def test_a_listed_file_in_a_home_workspace_stays_as_it_is(home, work):
             assert not os.path.lexists(f"{path}.moved")
     # The launch made none of the missing ones.
     assert not [p for p in missing if os.path.lexists(p)]
+
+
+def test_a_start_up_file_linked_to_the_workspace_leaves_it_writable(home, work):
+    startup = next(f.entry for f in listed_files() if f.entry.role is Role.STARTUP)
+    startup.path.symlink_to(home)
+
+    result = _run(home, f'touch written && rm "{startup.path}"')
+
+    assert result.exit_code == 0, result.output
+    assert (home / "written").exists()
+    assert not os.path.lexists(startup.path)
 
 
 @pytest.mark.skipif(

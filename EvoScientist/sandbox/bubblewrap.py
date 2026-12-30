@@ -15,7 +15,7 @@ import dataclasses
 import logging
 import os
 import subprocess
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 
 from ._linux import (
@@ -25,7 +25,7 @@ from ._linux import (
     read_report,
 )
 from .launcher import SandboxRefused, Wrapped, make_missing_folders
-from .scope import EVO_ROLES, Entry, Role, WriteScope, resolved
+from .scope import EVO_ROLES, Entry, Kind, Role, WriteScope, resolved
 from .state import RESTART, Code, Reason
 
 logger = logging.getLogger(__name__)
@@ -86,7 +86,18 @@ class Bubblewrap:
     def check(self, scope: WriteScope) -> Reason | tuple[str, ...]:
         link = _replaceable_link(scope)
         if link is None:
-            return ()
+            # Start-up files keep the sandbox on: a command can create a
+            # missing one too.
+            notes = {
+                part: (
+                    f"{part} is a link in a folder commands may write, so a "
+                    "command can replace it"
+                    + ("." if part == entry.link else f" and change {entry.link}.")
+                )
+                for entry, part in _replaceable_links(scope)
+                if entry.role is Role.STARTUP
+            }
+            return tuple(notes.values())
         return Reason(
             Code.PROTECTED_LINK,
             f"Commands run without the sandbox: {link} Then {RESTART}.",
@@ -158,7 +169,9 @@ def arguments(
     # own would stay under the extra bind, and a program that replaces the
     # file (`git config --global`, `ssh-keygen -R`) would fail with EBUSY.
     extras = [e.path for e in scope.extra]
-    kept = tuple(e for e in scope.protected if not _inside(e.path, extras))
+    kept = tuple(
+        e for e in scope.protected if not _inside(e.path, extras) and _bound(e, scope)
+    )
     args += _protect(kept, mounts)
     for entry in scope.reopened:
         if not _inside(entry.path.parent, extras):
@@ -171,7 +184,7 @@ def arguments(
                 _inside(entry.path.parent, extras) or _writable(entry.path, before)
             ):
                 args += _bind("--bind", entry)
-        evo = [e for e in scope.protected if e.role in EVO_ROLES]
+        evo = [e for e in scope.protected if e.role in EVO_ROLES and _bound(e, scope)]
         args += _protect(evo, mounts)
         for entry in scope.reopened:
             if _inside(entry.path, [e.path for e in evo]):
@@ -260,10 +273,25 @@ def _failure_reason(failure: str) -> Reason:
 
 def _replaceable_link(scope: WriteScope) -> str | None:
     """Why and how to fix it, when a link on the way to a not-writable path
-    lies in a folder commands may write: bubblewrap cannot mount on a link,
-    so a command could replace it and the path would lead to a file of its
-    own. A link in a folder an extra path grants is writable for that
-    command, unless it leads to one of EvoScientist's folders."""
+    other than a start-up file lies in a folder commands may write."""
+    for entry, part in _replaceable_links(scope):
+        if entry.role is not Role.STARTUP:
+            return (
+                f"{part} is a link in a folder commands may write, so a "
+                f"command could replace it and change {entry.link}, which "
+                "must stay read-only. Replace the link with what it points "
+                f"to ({resolved(part)}), or work in a folder that does not "
+                "hold it."
+            )
+    return None
+
+
+def _replaceable_links(scope: WriteScope) -> Iterator[tuple[Entry, Path]]:
+    """Each not-writable entry with a link on its way that lies in a folder
+    commands may write: bubblewrap cannot mount on a link, so a command
+    could replace it and the path would lead to a file of its own. A link in
+    a folder an extra path grants is writable for that command, unless it
+    leads to one of EvoScientist's folders."""
     extras = [e.path for e in scope.extra]
     for entry in scope.protected:
         if entry.link is None or entry.role in _LINK_MAY_CHANGE:
@@ -279,14 +307,21 @@ def _replaceable_link(scope: WriteScope) -> str | None:
             if entry.role not in EVO_ROLES and _inside(folder, extras):
                 continue
             if _writable(folder, scope):
-                return (
-                    f"{part} is a link in a folder commands may write, so a "
-                    f"command could replace it and change {entry.link}, which "
-                    "must stay read-only. Replace the link with what it points "
-                    f"to ({resolved(part)}), or work in a folder that does not "
-                    "hold it."
-                )
-    return None
+                yield entry, part
+
+
+def _bound(entry: Entry, scope: WriteScope) -> bool:
+    """Whether a not-writable entry's target can be bound read-only. Not
+    the target of a link that is or holds the workspace, which would turn
+    the workspace read-only (`ln -s ~ ~/.zlogin`), nor a folder that a link
+    named as a file leads to; the link itself is then what
+    :func:`_replaceable_links` finds."""
+    if entry.link is None:
+        return True
+    work = [e.path for e in scope.writable if e.role is Role.WORKSPACE]
+    if any(_inside(w, [entry.path]) for w in work):
+        return False
+    return not (entry.kind is Kind.FILE and os.path.isdir(entry.path))
 
 
 def _writable(folder: Path, scope: WriteScope) -> bool:
