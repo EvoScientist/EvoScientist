@@ -93,8 +93,11 @@ async def test_tools_have_names_that_providers_accept(tmp_path):
 
     await session_sets.attach("t-1", [_counter(n) for n in similar], str(tmp_path))
 
-    names = [tool.name for tool in session_sets.tools_for("t-1")]
+    tools = session_sets.tools_for("t-1")
+    names = [tool.name for tool in tools]
     assert {f"My_Notes_v1_{tool}" for tool in _TOOLS} < set(names)
+    # Tool search tells the model the names as they are.
+    assert {t.metadata["mcp"]["server"]["name"] for t in tools} == set(similar)
     assert len(set(names)) == len(similar) * len(_TOOLS)
     assert all(re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_-]{,63}", name) for name in names)
     pids = {

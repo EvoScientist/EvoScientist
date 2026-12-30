@@ -205,7 +205,6 @@ async def test_prompt_streams_the_turn_as_updates(monkeypatch, tmp_path, config)
                 "id": "t1",
                 "file_change": {"path": "/a.txt", "diff": diff},
             },
-            {"type": "tool_selection", "tools": []},
             DONE,
         ]
     ]

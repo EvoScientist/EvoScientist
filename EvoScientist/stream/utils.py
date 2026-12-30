@@ -361,8 +361,8 @@ def format_tool_compact(name: str, args: dict | None) -> str:
             target = target[:57] + "\u2026"
         return f"{name}({target})"
 
-    # Web search
-    if name_lower in ("tavily_search", "internet_search"):
+    # Web search, MCP tool search
+    if name_lower in ("tavily_search", "internet_search", "tool_search"):
         query = _text_arg(args, "query")
         if len(query) > 40:
             query = query[:37] + "\u2026"

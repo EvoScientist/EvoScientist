@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
@@ -47,14 +48,14 @@ class TestMcpToolCaching:
 
     def load(self, **options) -> dict[str, list[str]]:
         """Build the agent. Returns the URLs behind each agent's MCP tools."""
-        kwargs = agent_module.load_mcp_and_build_kwargs(
-            None,
-            [],
-            workspace=self.workspace,
-            cfg=EvoScientistConfig(enable_async_subagents=False),
-            chat_model=FakeListChatModel(responses=[]),
-            **options,
-        )
+        with patch("deepagents.create_deep_agent") as create:
+            agent_module.create_cli_agent(
+                workspace=self.workspace,
+                config=EvoScientistConfig(enable_async_subagents=False),
+                chat_model=FakeListChatModel(responses=[]),
+                **options,
+            )
+        kwargs = create.call_args.kwargs
         agents = [{"name": "main", "tools": kwargs["tools"]}, *kwargs["subagents"]]
         return {
             agent["name"]: urls
