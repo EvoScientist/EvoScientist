@@ -156,6 +156,7 @@ When a shell start-up file (such as `~/.bashrc`) is a link in a folder commands 
 - **`--mode=run`:** the run folder's sandbox is decided on its own. It can only be on where the workspace's is off (a workspace at the home folder under Landlock), never the other way round.
 - **Filesystems:** ext4, tmpfs, overlayfs, NFSv3/v4 and FUSE were measured under Landlock. On 9p (a Windows drive under WSL2) a grant holds only while EvoScientist keeps the folder open. Lustre, GPFS, BeeGFS and other cluster filesystems are untested.
 - **tmux** makes its socket in `/tmp/tmux-<uid>`, not in `$TMPDIR`, so a command that starts tmux cannot make it; start it with `TMUX_TMPDIR="$TMPDIR"`. A tmux or screen server that already runs outside the sandbox runs what a command sends it unconfined (see [SECURITY.md](../../SECURITY.md#the-command-sandbox)).
+- **ssh with `ControlMaster auto`** and a `ControlPath` in `~/.ssh` cannot make its socket there, so `ssh`, `rsync` and `git push` over ssh end with exit code 255 unless a shared connection is already open outside the sandbox. `sandbox_writable_paths` cannot open `~/.ssh`, which is on the list. Use `ssh -o ControlMaster=no` (for git, `GIT_SSH_COMMAND="ssh -o ControlMaster=no"`), or a `ControlPath` in a folder added to `sandbox_writable_paths`.
 - **A reason this release does not know** (from a newer background server) is shown with its own text and no link.
 - **`EVOSCIENTIST_SANDBOX`**, which turned the sandbox on in earlier releases, is no longer read.
 
