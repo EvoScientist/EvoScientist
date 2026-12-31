@@ -12,6 +12,7 @@ the command.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import logging
 import os
 import subprocess
@@ -308,6 +309,9 @@ def _replaceable_links(scope: WriteScope) -> Iterator[tuple[Entry, Path]]:
     a folder an extra path grants is writable for that command, unless it
     leads to one of EvoScientist's folders."""
     extras = [e.path for e in scope.extra]
+    # Each call builds every mount; with a linked home folder all entries ask
+    # about the same folder.
+    writable = functools.cache(lambda folder: _writable(folder, scope))
     for entry in scope.protected:
         if entry.link is None or entry.role in _LINK_MAY_CHANGE:
             continue
@@ -321,7 +325,7 @@ def _replaceable_links(scope: WriteScope) -> Iterator[tuple[Entry, Path]]:
             folder = resolved(part.parent)
             if entry.role not in EVO_ROLES and _inside(folder, extras):
                 continue
-            if _writable(folder, scope):
+            if writable(folder):
                 yield entry, part
 
 
