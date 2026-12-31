@@ -226,7 +226,7 @@ def answered(value: object) -> View | None:
         code if isinstance(code, str) else None,
         value["line"],
         notice if isinstance(notice, str) else None,
-        answer if answer in set(consent.Consent) else None,
+        answer if isinstance(answer, str) and answer in set(consent.Consent) else None,
     )
 
 

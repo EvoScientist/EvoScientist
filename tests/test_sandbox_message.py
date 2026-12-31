@@ -130,11 +130,13 @@ def test_the_consent_sentence_makes_the_message_new(unattended_consent):
     assert message.view(state).key != without.key
 
 
-def test_an_older_or_newer_answer_has_no_consent_to_act_on():
+@pytest.mark.parametrize("value", ["absent", "later", ["yes"], {"yes": True}])
+def test_an_older_newer_or_garbled_answer_has_no_consent_to_act_on(value):
     line = {"launcher": None, "code": "no_launcher", "line": "Sandbox: off."}
+    if value != "absent":
+        line["consent"] = value
 
     assert message.answered(line).consent is None
-    assert message.answered({**line, "consent": "later"}).consent is None
 
 
 @pytest.mark.parametrize(
