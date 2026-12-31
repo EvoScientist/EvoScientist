@@ -856,9 +856,14 @@ def _ensure_async_subagent_server(
         if _lg_manager.SERVER_UNAVAILABLE_REASON is not None:
             console.print(f"[dim]{escape(_lg_manager.SERVER_UNAVAILABLE_REASON)}[/dim]")
     _print_server_notices()
+    _print_server_sandbox(config, backend)
+
+
+def _print_server_sandbox(config: Any, backend: str | None) -> None:
+    """The server's sandbox when this session's turns run here and it
+    differs: what runs in the server (async sub-agents, scheduled tasks) may
+    be sandboxed otherwise."""
     if backend != "langgraph_server":
-        # The turns run here; what runs in the server may be sandboxed
-        # otherwise.
         from .sandbox_notice import server_line
 
         print_sandbox(server_line(dangerous=getattr(config, "dangerous_mode", False)))
@@ -3622,6 +3627,9 @@ def _main_callback(
                             config=config,
                             backend=gateway_backend,
                         )
+                        if not prespawn:
+                            # The server started only now, for these folders.
+                            _print_server_sandbox(config, gateway_backend)
                     elif resolution.matches:
                         console.print(
                             f"[yellow]Ambiguous thread ID '{escape(thread_id)}'. Matches:[/yellow]"

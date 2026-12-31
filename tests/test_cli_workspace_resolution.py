@@ -285,9 +285,16 @@ def _run_prompt(
 
 
 def test_one_shot_resume_uses_thread_workspace(monkeypatch, tmp_path):
+    from EvoScientist.sandbox.message import View
+
     launch, other = tmp_path / "launch", tmp_path / "other"
     launch.mkdir()
     monkeypatch.chdir(launch)
+    # The server started for the thread's folders is sandboxed otherwise.
+    monkeypatch.setattr(
+        "EvoScientist.cli.sandbox_notice.server_line",
+        lambda **_k: View(None, None, "The background server: Sandbox: off."),
+    )
 
     got = _run_prompt(
         monkeypatch,
@@ -302,8 +309,9 @@ def test_one_shot_resume_uses_thread_workspace(monkeypatch, tmp_path):
     assert Path(got["agent_work_dir"]) == other.resolve()
     assert got["run_dirs"] == restored
     assert got["synced"] == [restored]
-    # The server is started once, for the thread's folders.
+    # The server is started once, for the thread's folders, and named.
     assert got["prespawned"] == []
+    assert any("The background server" in line for line in got["printed"])
 
 
 def test_one_shot_in_process_opens_the_checkpointer_for_the_agent(
