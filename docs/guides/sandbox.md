@@ -16,7 +16,7 @@ The sections below keep their links when their headings change, so a message fro
 
 Everywhere, `dangerous_mode` turns the sandbox off for the session. It is the only way to turn it off, and it also turns approvals off.
 
-Programs that mount or rely on setuid (Apptainer, Singularity, `sudo`, FUSE tools) do not work inside the sandbox; a session that needs them needs `dangerous_mode`.
+Programs that mount or rely on setuid (Apptainer, Singularity, FUSE tools) do not work inside the sandbox; a session that needs them needs `dangerous_mode`. `sudo` is refused with or without it: run privileged commands in your own terminal.
 
 ## What commands may write
 
@@ -51,7 +51,7 @@ There are two ways, so that turning the sandbox off is never the only one:
 <a id="dangerous-mode"></a>
 ### `dangerous_mode` is on
 
-`dangerous_mode` turns the sandbox off for the session, as well as the approvals. It is the only way to turn the sandbox off. Use it for a session that needs tools the sandbox cannot run, such as programs that mount or rely on setuid (Apptainer, Singularity, `sudo`, FUSE tools).
+`dangerous_mode` turns the sandbox off for the session, as well as the approvals. It is the only way to turn the sandbox off. Use it for a session that needs tools the sandbox cannot run, such as programs that mount or rely on setuid (Apptainer, Singularity, FUSE tools).
 
 <a id="windows"></a>
 ### Native Windows
@@ -159,7 +159,7 @@ When a shell start-up file (such as `~/.bashrc`) is a link in a folder commands 
 <details>
 <summary>Old threads and scheduled tasks that use <code>/</code> paths</summary>
 
-Before the sandbox, commands and file tools saw the workspace as `/` (`/report.md`). On a sandboxed run they use real paths: a saved scheduled task or an old thread that still names `/report.md` gets a refusal that names the path. Update the task's prompt to a path relative to the workspace (`report.md`), or to its full path.
+Before the sandbox, commands and file tools saw the workspace as `/` (`/report.md`). On a sandboxed run they use real paths. A file tool given `/report.md` by a saved scheduled task or an old thread refuses it and names the path to use; a command reads `/report.md` at the root of the machine instead, and cannot write there. Update the task's prompt to a path relative to the workspace (`report.md`), or to its full path, before it runs again.
 
 </details>
 
