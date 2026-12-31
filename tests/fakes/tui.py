@@ -81,7 +81,8 @@ async def capture_app(monkeypatch, workspace, *, show_thinking: bool = False) ->
 
     monkeypatch.setattr("EvoScientist.cli.tui_interactive.mode", "dev", raising=False)
     # The tests' sandbox is off; its line would be one more chat child in
-    # every layout test. ``test_tui_sandbox_line`` covers it.
+    # every layout test. ``test_the_sessions_sandbox_is_a_badge_and_once_a_chat_line_when_off``
+    # in ``test_tui_runtime_warnings.py`` covers it.
     monkeypatch.setattr(
         "EvoScientist.cli.sandbox_notice.session_view", lambda *_a, **_k: None
     )

@@ -1,6 +1,5 @@
 """The sandbox of a session with an agent of its own (the Rich CLI, the TUI,
-``-p``, ``EvoSci serve``, standalone channels), and the background server's
-when that differs."""
+``-p``, ``EvoSci serve``), and the background server's when that differs."""
 
 from __future__ import annotations
 

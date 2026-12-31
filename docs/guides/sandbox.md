@@ -25,7 +25,7 @@ By default, sandboxed commands may write:
 - the workspace (in `--mode=run`, the run folder), apart from its `skills/` and `media/` folders;
 - their own `$TMPDIR`, a private folder EvoScientist makes for each process (use it instead of `/tmp`);
 - the research environment and the package caches (`~/.cache`, `~/.npm`, conda's `pkgs`, and the folders their variables name, such as `PIP_CACHE_DIR` or `HF_HOME`);
-- the agent's Python environment when it is a venv or conda environment of its own, and the repository's git folder when the workspace is a subfolder of a repository;
+- the agent's Python environment when it is a venv or conda environment of its own, and the repository's git folder when it lies outside the workspace (a workspace in a subfolder of a repository, a worktree or a submodule);
 - `~/.ssh/known_hosts`, which can be appended to but not replaced through a temporary file: `ssh-keygen -R` needs `~/.ssh` in `extra_write_paths`.
 
 Everything else is read-only for commands, including the rest of your home folder, EvoScientist's config, data and memories folders, and the files listed in [SECURITY.md](../../SECURITY.md) (shell start-up files, programs started at login, git and credential files). So by default commands cannot, for example, run `git config --global`, `pip install --user`, `uv tool install`, or `conda create` into your home folder. The agent's prompt names the folders its commands may write.

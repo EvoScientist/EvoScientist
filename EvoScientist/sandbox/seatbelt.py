@@ -54,7 +54,6 @@ class Seatbelt:
     """The launcher for macOS (see :class:`~.launcher.Launcher`)."""
 
     name = "seatbelt"
-    skipped: tuple[Reason, ...] = ()
 
     def probe(self) -> Reason | None:
         try:
