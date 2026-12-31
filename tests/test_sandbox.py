@@ -260,7 +260,7 @@ def test_state_is_off_with_its_reason_and_the_launch_is_unchanged(
 )
 def test_a_tmpdir_that_cannot_be_created_names_the_cause(monkeypatch, error, fix):
     def mkdtemp(**kwargs):
-        raise OSError(error, os.strerror(error))
+        raise OSError(error, os.strerror(error), "/tmp/evo-x7q2")
 
     use_launcher(monkeypatch, InPlace())
     monkeypatch.setattr(sandbox.tempfile, "mkdtemp", mkdtemp)
@@ -269,6 +269,9 @@ def test_a_tmpdir_that_cannot_be_created_names_the_cause(monkeypatch, error, fix
 
     assert reason.code is Code.TMPDIR_UNAVAILABLE
     assert fix in reason.text
+    # The folder mkdtemp tried has a random name: in the text it would give
+    # the notice a new id at each start.
+    assert "evo-x7q2" not in reason.text
     # A background server keeps the old state until it is stopped.
     assert "EvoSci server stop" in reason.text
 

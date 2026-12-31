@@ -419,7 +419,7 @@ class Sandbox:
             return self._off(
                 Code.TMPDIR_UNAVAILABLE,
                 f"Could not create the commands' temporary folder in {TMP_ROOT} "
-                f"({exc}). {_tmp_fix(exc)}, then {RESTART}.",
+                f"({exc.strerror or exc}). {_tmp_fix(exc)}, then {RESTART}.",
                 skipped,
             )
         from ..config.settings import load_config
