@@ -231,7 +231,8 @@ class EmailChannel(Channel, PollingMixin):
         sock = getattr(conn, "sock", None)
         if sock is not None:
             with contextlib.suppress(Exception):
-                sock.shutdown(socket.SHUT_RDWR)
+                # SSLSocket.shutdown() drops TLS first, while a login may be on its way.
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
             with contextlib.suppress(Exception):
                 sock.close()
 
