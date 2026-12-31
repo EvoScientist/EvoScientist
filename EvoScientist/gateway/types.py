@@ -368,6 +368,9 @@ class GraphGateway(Protocol):
         as "not yet terminal".
         """
 
+    async def get_run_events(self, thread_id: str, run_id: str) -> list[GraphEvent]:
+        """Replay just the messages produced by this async sub-agent run."""
+
     async def get_process_status(
         self,
         target: GraphTarget,

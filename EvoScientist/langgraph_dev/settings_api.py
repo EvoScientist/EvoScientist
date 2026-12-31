@@ -63,9 +63,24 @@ from EvoScientist.config.settings import (
 
 logger = logging.getLogger(__name__)
 
-# Fields that decide what the agent may run and who can reach the server.
-# The WebUI may be reachable from other machines, so they change only with
-# ``EvoSci config set``.
+
+def _config_fields() -> list[str]:
+    return [f.name for f in fields(EvoScientistConfig)]
+
+
+# Each channel's settings share the prefix of its ``<channel>_allowed_senders``.
+_CHANNEL_PREFIXES = (
+    "channel_",
+    *(
+        name.removesuffix("allowed_senders")
+        for name in _config_fields()
+        if name.endswith("_allowed_senders")
+    ),
+)
+
+# Fields that decide what the agent may run and who can reach it: the approval
+# and bind settings, and all channel settings. The WebUI may be reachable from
+# other machines, so they change only with ``EvoSci config set``.
 READ_ONLY_FIELDS: frozenset[str] = frozenset(
     {
         "dangerous_mode",
@@ -77,26 +92,14 @@ READ_ONLY_FIELDS: frozenset[str] = frozenset(
         "langgraph_dev_host",
         "webui_host",
         "backend_allowed_origins",
-        # Run by the Signal channel (``subprocess.Popen``).
-        "signal_cli_path",
-        # Who reaches the agent through a channel.
+        # Shared by all channels.
         "dm_policy",
         "require_mention",
-        "discord_allowed_channels",
-        "slack_allowed_channels",
-        "wechat_personal_dm_policy",
-        "wechat_personal_group_policy",
-        "wechat_personal_group_allowed",
+        "shared_webhook_port",
     }
-) | frozenset(
-    f.name for f in fields(EvoScientistConfig) if f.name.endswith("_allowed_senders")
-)
+) | frozenset(name for name in _config_fields() if name.startswith(_CHANNEL_PREFIXES))
 
 _READ_ONLY_MESSAGE = "read-only over this API; use EvoSci config set"
-
-
-def _config_fields() -> list[str]:
-    return [f.name for f in fields(EvoScientistConfig)]
 
 
 # =============================================================================
@@ -272,14 +275,14 @@ def _masked(name: str, value: Any) -> Any:
 def setup_needed(config: EvoScientistConfig) -> bool:
     """Whether the selected provider cannot run with this configuration.
 
-    Follows the runtime: a key from the environment counts,
-    Ollama needs no key, OAuth mode needs none, and only the custom
+    Follows the runtime: a key from the environment counts, Ollama and the
+    custom endpoints need no key, OAuth mode needs none, and only the custom
     endpoints need a base URL (the others have a default address).
     """
     spec = PROVIDERS.get(config.provider)
     if spec is None:
         return True
-    if spec.needs_base_url and not getattr(config, spec.base_url_field or "", ""):
+    if spec.needs_base_url and not configured_base_url(spec, config):
         return True
     if not spec.needs_key:
         return False
@@ -492,7 +495,7 @@ def _json_type_error(name: str, value: Any) -> str | None:
 def patch_settings(body: Any) -> tuple[int, dict[str, Any]]:
     """Apply a ``PATCH /api/settings`` body; return ``(status, payload)``.
 
-    ``""`` or GET's ``{"set": ...}`` for a secret keeps the stored one, and a
+    ``""`` or GET's ``{"set": ...}`` for an API key keeps the stored one, and a
     URL sent back with ``***@`` keeps the stored user and password when its
     host is the stored one (another host gets ``400``). A JSON
     value other than text must fit the field's type; text is coerced as
@@ -650,6 +653,7 @@ def check_key_request(body: Any) -> tuple[int, dict[str, Any]]:
     environment) is tested, and only against the stored base
     URL. A variable the server copied from the file at start reads as the
     file's current value, so a key saved since then is the one tested.
+    With no key stored either, a custom endpoint gets the runtime's placeholder.
     Without ``base_url``, the stored base URL or the provider's default is
     used.
     """
@@ -689,8 +693,13 @@ def check_key_request(body: Any) -> tuple[int, dict[str, Any]]:
             }
     if base_url is None:
         base_url = configured_base_url(spec, effective)
+    keyless = not key and spec.needs_base_url
+    if keyless:
+        key = "not-needed"  # as the runtime sends
 
     result: KeyCheck = run_check(spec, key, base_url)
+    if keyless and result.status == "invalid":
+        result = KeyCheck("empty", "The endpoint asks for an API key")
     payload: dict[str, Any] = {
         "ok": result.ok,
         "status": result.status,

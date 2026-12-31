@@ -1343,9 +1343,6 @@ def _assemble(tmp_path, monkeypatch, *, auto_mode: bool, for_async_subagent=Fals
     workspace.mkdir(exist_ok=True)
     monkeypatch.setattr(paths, "MEMORIES_DIR", tmp_path / "memories")
     with (
-        patch(
-            "EvoScientist.middleware.create_tool_selector_middleware", return_value=[]
-        ),
         patch("EvoScientist.EvoScientist._ensure_chat_model") as mock_model,
         patch("EvoScientist.EvoScientist._ensure_config") as mock_config,
     ):

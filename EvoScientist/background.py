@@ -32,6 +32,8 @@ from typing import TYPE_CHECKING, Any, Final
 
 import psutil
 
+from .message_meta import encodable
+
 if TYPE_CHECKING:
     from .sandbox import Sandbox
 
@@ -55,6 +57,8 @@ class BgProcess:
     started_at: str  # ISO-8601 UTC (record/display)
     started_ts: float  # epoch seconds (elapsed computation)
     origin_thread_id: str | None = None  # CLI thread/session that launched it
+    # Under Seatbelt no later command may signal what the job leaves behind.
+    kill_refused: bool = False
     returncode: int | None = None
     finished_at: str | None = None
     finished_ts: float | None = None  # epoch at exit; freezes elapsed once done
@@ -352,7 +356,7 @@ def launch(
 
     proc = BgProcess(
         process_id=process_id,
-        name=name or command[:40],
+        name=encodable(name or command[:40]),
         command=command,
         popen=popen,
         pid=pid,
@@ -360,6 +364,7 @@ def launch(
         started_at=_now_iso(),
         started_ts=time.time(),
         origin_thread_id=origin_thread_id,
+        kill_refused=sandbox is not None and sandbox.state.launcher == "seatbelt",
     )
     with _LOCK:
         _PROCESSES[process_id] = proc
@@ -541,7 +546,8 @@ def stop(process_id: str) -> str:
     group, ``nohup ... &`` children included; when members remain that it may not
     signal, the answer says so instead of "Stopped".
     A job that already finished is not signalled: processes of its group that are
-    still running (a command left behind with ``nohup ... &``) are named instead.
+    still running (a command left behind with ``nohup ... &``) are named instead,
+    or stopped too when the agent could not ``kill`` them.
     """
     with _LOCK:
         proc = _PROCESSES.get(process_id)
@@ -563,11 +569,13 @@ def stop(process_id: str) -> str:
         survivors = _group_members(proc.popen)
         if not survivors:
             return f"{text}."
-        return (
-            f"{text}, but processes it started are still running: pids "
-            f"{', '.join(map(str, survivors))}. stop_process does not stop them; "
-            "use kill <PID> if they should stop."
-        )
+        if not proc.kill_refused:
+            return (
+                f"{text}, but processes it started are still running: pids "
+                f"{', '.join(map(str, survivors))}. stop_process does not stop them; "
+                "use kill <PID> if they should stop."
+            )
+        _kill_process_tree(proc.popen, forceful=False)
 
     def survivors_answer() -> str | None:
         survivors = _group_members(proc.popen)

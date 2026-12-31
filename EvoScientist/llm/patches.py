@@ -11,6 +11,8 @@ Patches:
       applied at import)
     - _patch_langgraph_goto_none_crash: handle Command(goto=None)
       defensively in langgraph and langgraph-api (langgraph 1.2.9 workaround)
+    - _patch_langgraph_sanitise_objects: send a langgraph-api event whose
+      message or interrupt holds an unpaired surrogate
     - _patch_deepagents_bound_reasoning_claude_only: after a summary, drop
       kept ``anthropic``-tagged thinking for Claude only (installed by
       ``create_per_run_summarization_middleware``)
@@ -37,6 +39,9 @@ from contextvars import ContextVar
 from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage
+
+from ..message_meta import encodable
+from .registry import _is_mandatory_thinking_kimi
 
 
 # ---------------------------------------------------------------------------
@@ -638,6 +643,16 @@ def _normalize_anthropic_replay_messages(
     return cleaned if changed else messages
 
 
+def _fill_missing_thinking(formatted: list[dict[str, Any]]) -> None:
+    """Put an empty thinking block in the tool-call turns that have none, such as
+    another model's: Kimi refuses them."""
+    for message in formatted:
+        blocks = message["content"]
+        types = [block["type"] for block in blocks if isinstance(block, dict)]
+        if "tool_use" in types and "thinking" not in types:
+            blocks.insert(0, {"type": "thinking", "thinking": "", "signature": ""})
+
+
 def _patch_anthropic_strip_foreign_reasoning() -> None:
     global _anthropic_foreign_reasoning_patched
     if _anthropic_foreign_reasoning_patched:
@@ -650,9 +665,13 @@ def _patch_anthropic_strip_foreign_reasoning() -> None:
         # Forward extra args: langchain-anthropic 1.7.3 added a required `model=` kwarg.
         @functools.wraps(_orig)
         def _patched(messages: Sequence[BaseMessage], *args: Any, **kwargs: Any) -> Any:
-            return _orig(
+            system, formatted = _orig(
                 _normalize_anthropic_replay_messages(messages), *args, **kwargs
             )
+            if _is_mandatory_thinking_kimi(kwargs.get("model") or ""):
+                _fill_missing_thinking(formatted)
+            # It reads a streamed call's arguments again, from their raw JSON.
+            return system, encodable(formatted)
 
         _mod._format_messages = _patched
         _anthropic_foreign_reasoning_patched = True
@@ -661,94 +680,33 @@ def _patch_anthropic_strip_foreign_reasoning() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Patch (lazy, OpenRouter only): default structured output to json_schema for
-# Moonshot's always-thinking models (the kimi-k3 family).
+# Patch (lazy, OpenRouter): keep the provider's own finish reason.
 #
-# Moonshot rejects a forced tool choice while thinking is enabled with HTTP 400:
-#   "tool_choice 'specified' is incompatible with thinking enabled"
-# and kimi-k3's thinking cannot be disabled, so the function_calling default of
-# ChatOpenRouter.with_structured_output fails every structured-output call
-# (LLMToolSelectorMiddleware included). These endpoints support
-# response_format json_schema, which needs no tool_choice — route them there.
-# Moonshot-specific: other mandatory-reasoning models keep function_calling.
-# Gated on the instance's model_name, so copies behave correctly and other
-# models keep the function_calling default.
+# For most models OpenRouter says "tool_calls" when the output limit cuts a reply
+# off inside a tool call; only ``native_finish_reason`` names the limit.
+# langchain-openrouter reads it, but the SDK's models lack the field and drop it.
 # ---------------------------------------------------------------------------
-_openrouter_structured_output_patched = False
-
-
-def _patch_openrouter_structured_output() -> None:
-    global _openrouter_structured_output_patched
-    if _openrouter_structured_output_patched:
-        return
+@functools.cache
+def _patch_openrouter_native_finish_reason() -> None:
     try:
-        from langchain_openrouter import ChatOpenRouter
+        from openrouter import components as sdk
 
-        _orig = ChatOpenRouter.with_structured_output
+        class Choice(sdk.ChatChoice):
+            native_finish_reason: Any = None
 
-        def _patched(
-            self: Any,
-            schema: Any = None,
-            *,
-            method: str = "function_calling",
-            **kwargs: Any,
-        ) -> Any:
-            if method == "function_calling":
-                from .models import _openrouter_needs_json_schema
+        class StreamChoice(sdk.ChatStreamChoice):
+            native_finish_reason: Any = None
 
-                if _openrouter_needs_json_schema(self.model_name):
-                    method = "json_schema"
-            return _orig(self, schema, method=method, **kwargs)
+        class Result(sdk.ChatResult):
+            choices: list[Choice]
 
-        ChatOpenRouter.with_structured_output = _patched
-        _openrouter_structured_output_patched = True
-    except Exception:
-        pass
+        class StreamChunk(sdk.ChatStreamChunk):
+            choices: list[StreamChoice]
 
+        class StreamingResponse(sdk.ChatStreamingResponse):
+            data: StreamChunk
 
-# ---------------------------------------------------------------------------
-# Patch (lazy, Anthropic protocol): default structured output to json_schema
-# for mandatory-thinking Kimi models (K3 / Kimi For Coding).
-#
-# These endpoints run with thinking always on and reject a forced tool choice
-# with HTTP 400 ("tool_choice 'specified' is incompatible with thinking
-# enabled") — ChatAnthropic's function_calling default forces tool_choice, so
-# every structured-output call (LLMToolSelectorMiddleware included) fails.
-# With thinking declared, langchain-anthropic falls back to tool_choice auto,
-# but the model then calls the tool only sometimes (OutputParserException).
-# These endpoints accept output_config.format (verified live via OpenRouter's
-# Anthropic-compatible edge), which needs no tool_choice — route them there.
-# Gated on the instance's model, so copies behave correctly and Claude models
-# keep the function_calling default.
-# ---------------------------------------------------------------------------
-_anthropic_structured_output_patched = False
-
-
-def _patch_anthropic_structured_output() -> None:
-    global _anthropic_structured_output_patched
-    if _anthropic_structured_output_patched:
-        return
-    try:
-        from langchain_anthropic import ChatAnthropic
-
-        _orig = ChatAnthropic.with_structured_output
-
-        def _patched(
-            self: Any,
-            schema: Any = None,
-            *,
-            method: str = "function_calling",
-            **kwargs: Any,
-        ) -> Any:
-            if method == "function_calling":
-                from .models import _is_mandatory_thinking_kimi
-
-                if _is_mandatory_thinking_kimi(self.model):
-                    method = "json_schema"
-            return _orig(self, schema, method=method, **kwargs)
-
-        ChatAnthropic.with_structured_output = _patched
-        _anthropic_structured_output_patched = True
+        sdk.ChatResult, sdk.ChatStreamingResponse = Result, StreamingResponse
     except Exception:
         pass
 
@@ -760,7 +718,7 @@ def _patch_anthropic_structured_output() -> None:
 # Claude models with preserved thinking sign each thinking block with the
 # conversation that produced it (system prompt, tools, every earlier message).
 # EvoScientist rewrites that prefix between calls (memory and runtime context
-# in the system prompt, context editing, summarization, tool selection), and
+# in the system prompt, context editing, summarization), and
 # the API then answers 400 "bound to a different conversation": for every
 # account on Claude Fable 5.2, for newer accounts on earlier models. Such a
 # request is sent again. With adaptive thinking it first carries
@@ -1407,6 +1365,49 @@ _patch_langgraph_goto_none_crash()
 
 
 # ---------------------------------------------------------------------------
+# Patch: langgraph-api puts ``?`` for an unpaired surrogate (half an emoji) only in
+# plain containers; one in a message or an interrupt ends the run with a TypeError.
+# ---------------------------------------------------------------------------
+def _patch_langgraph_sanitise_objects() -> None:
+    """Make ``_sanitise`` look inside the objects the encoder itself opens."""
+    try:
+        from langgraph_api import serde as _serde
+    except ImportError:
+        return
+
+    _orig = getattr(_serde, "_sanitise", None)
+    if _orig is None or hasattr(_orig, "_evosci_opens_objects"):
+        return
+
+    @functools.wraps(_orig)
+    def _patched(o: Any) -> Any:
+        if dataclasses.is_dataclass(type(o)):
+            o = {f.name: getattr(o, f.name) for f in dataclasses.fields(o)}
+        elif (opened := _serde.default(o)) is not None:
+            o = opened
+        return _orig(o)
+
+    _patched._evosci_opens_objects = True  # type: ignore[attr-defined]
+    _serde._sanitise = _patched
+
+
+_patch_langgraph_sanitise_objects()
+
+
+def _from_anthropic_compatible(message: BaseMessage) -> bool:
+    """Whether a model named other than Claude wrote *message* over Anthropic's
+    protocol. A reply without a model name counts as Claude's."""
+    metadata = message.response_metadata
+    model = str(metadata.get("model_name") or "").lower()
+    return (
+        metadata.get("model_provider") == "anthropic"
+        and bool(model)
+        and "claude" not in model
+        and "anthropic" not in model
+    )
+
+
+# ---------------------------------------------------------------------------
 # Patch: deepagents (0.7.30+) drops the ``thinking`` blocks of messages kept
 # across a summary whenever they are tagged ``model_provider == "anthropic"``.
 # Only Claude binds them to the earlier history; every Anthropic-protocol reply
@@ -1428,14 +1429,7 @@ def _patch_deepagents_bound_reasoning_claude_only() -> None:
 
     @functools.wraps(_orig)
     def _patched(message: AIMessage) -> frozenset[str]:
-        metadata = message.response_metadata
-        model = str(metadata.get("model_name") or "").lower()
-        if (
-            metadata.get("model_provider") == "anthropic"
-            and model
-            and "claude" not in model
-            and "anthropic" not in model
-        ):
+        if _from_anthropic_compatible(message):
             return frozenset()
         return _orig(message)
 

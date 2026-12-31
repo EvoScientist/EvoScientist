@@ -14,11 +14,11 @@ from importlib.metadata import version as _pkg_version
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
-import click
 import typer
 from rich.markup import escape
 from rich.table import Table
 
+from ..channels.logging_caps import redact_secrets
 from ..commands.base import (
     ChannelRuntime,
     Command,
@@ -33,6 +33,7 @@ from ..gateway import (
     ThreadBusyError,
 )
 from ..llm.context_window import DEFAULT_CONTEXT_WINDOW_FALLBACK, resolve_context_window
+from ..llm.errors import _redact_api_keys
 from ..paths import (
     SessionDirs,
     Workspace,
@@ -41,6 +42,7 @@ from ..paths import (
 )
 from ..runtime import AsyncRuntime
 from ..stream.console import console
+from ..stream.utils import truncate
 from . import (
     acp_cmd,  # noqa: F401 — registers `EvoSci acp`
     async_notifier,
@@ -58,6 +60,7 @@ from .agent import (
 )
 from .channel import (
     ChannelMessage,
+    NotificationReply,
     _channel_message_cancel_scope,
     _channels_stop,
     _claim_or_complete_channel_request,
@@ -72,6 +75,7 @@ from .channel import (
     dispatch_channel_slash_command,
     forget_channel_origin,
     get_channel_origin,
+    origin_prompt_options,
     publish_to_channel_origin,
     remember_channel_origin,
     restore_channel_origin,
@@ -96,15 +100,15 @@ _ASYNC_RUNTIME_META_KEY = "evoscientist.async_runtime"
 
 
 def _close_cli_async_runtime(runtime: AsyncRuntime) -> None:
-    """Close the owned runtime or surface a controlled CLI shutdown failure."""
+    """Close the owned runtime. A timeout, as while a name lookup hangs, is only a
+    warning: the command keeps its exit code."""
     try:
         runtime.close()
     except TimeoutError as exc:
-        click.echo(
-            f"Error: Async runtime shutdown did not complete: {exc}",
+        typer.echo(
+            f"Warning: Async runtime shutdown did not complete: {exc}",
             err=True,
         )
-        raise click.exceptions.Exit(1) from None
 
 
 def _get_cli_async_runtime(ctx: typer.Context) -> AsyncRuntime:
@@ -1444,6 +1448,11 @@ async def compact_conversation(
 _serve_logger = logging.getLogger(__name__)
 
 
+def _serve_print(source: str, text: str) -> None:
+    """Print a line of serve's log. Names and messages may hold square brackets."""
+    console.print(f"[{source}] {text}", style="dim", markup=False)
+
+
 @dataclass(slots=True)
 class ServeRuntimeState:
     """Mutable serve-mode runtime shared by the poll loop and slash callbacks."""
@@ -1511,7 +1520,7 @@ def _make_serve_start_new_session_cb(
         await _apply_serve_resume_state(
             runtime_state, channel_runtime, thread_id=new_tid, dirs=root
         )
-        console.print(f"[dim][serve] New thread: {new_tid}[/dim]")
+        _serve_print("serve", f"New thread: {new_tid}")
 
     return _cb
 
@@ -1790,9 +1799,7 @@ def _make_serve_proactive_switch(
             )
 
         runtime_state.async_runtime.run_sync(_go)
-        console.print(
-            f"[dim][serve] Continuing thread {thread_id} (proactive push)[/dim]"
-        )
+        _serve_print("serve", f"Continuing thread {thread_id} (proactive push)")
 
     return _switch
 
@@ -1928,13 +1935,11 @@ def _serve_process_message(
     if not _claim_or_complete_channel_request(msg):
         return
 
-    remember_channel_origin(runtime_state.thread_id, msg)
+    received_files = remember_channel_origin(runtime_state.thread_id, msg)
 
     dirs = runtime_state.dirs
 
-    console.print(
-        f"[dim][{msg.channel_type}] {msg.sender}: {escape(msg.content[:80])}[/dim]"
-    )
+    _serve_print(msg.channel_type, f"{msg.sender}: {msg.content[:80]}")
 
     # -- channel callback helpers (same pattern as interactive.py) --
 
@@ -1985,10 +1990,6 @@ def _serve_process_message(
             action_requests, msg, human_budget_exhausted=human_budget_exhausted
         )
 
-    from ..stream.display import received_media_state
-
-    received_files = received_media_state(msg.media)
-
     def _ask_user_prompt(ask_user_data: dict) -> dict:
         return channel_ask_user_prompt(
             ask_user_data, msg, received_files=received_files
@@ -2013,7 +2014,9 @@ def _serve_process_message(
                     thread_id=runtime_state.thread_id,
                     dirs=dirs,
                     checkpointer=None,
-                    append_system=lambda t, s="dim": console.print(t, style=s),
+                    append_system=lambda t, s="dim": console.print(
+                        t, style=s, markup=False
+                    ),
                     start_new_session_cb=start_new_session_cb
                     or _make_serve_start_new_session_cb(
                         runtime_state,
@@ -2051,7 +2054,7 @@ def _serve_process_message(
             # dispatch above; re-bind the now-current thread to this channel
             # so async-notifier turns on it still forward back here.
             remember_channel_origin(runtime_state.thread_id, msg)
-            console.print(f"[dim][{msg.channel_type}] Replied to {msg.sender}[/dim]")
+            _serve_print(msg.channel_type, f"Replied to {msg.sender}")
             return
 
         from ..EvoScientist import file_tool_routes
@@ -2092,16 +2095,17 @@ def _serve_process_message(
                 runtime=runtime_state.async_runtime,
             )
         except (ThreadBusyError, PauseNotClosedError) as e:
-            # An expected refusal, not a failure: the chat gets its wording
-            # (the console already shows the server's error event).
+            # An expected refusal, not a failure: the chat gets its wording.
             response = str(e)
         except Exception as e:
+            from .interactive import _print_turn_error
+
             response = f"Error: {e}"
-            console.print(f"[red]Serve error: {e}[/red]")
+            _print_turn_error(e)
 
         pending_channel_sends.settle()
         _set_channel_response(msg.msg_id, response)
-        console.print(f"[dim][{msg.channel_type}] Replied to {msg.sender}[/dim]")
+        _serve_print(msg.channel_type, f"Replied to {msg.sender}")
     finally:
         _complete_channel_request(msg.msg_id)
 
@@ -2163,35 +2167,44 @@ def _serve_drain_notifications(
         for line_text, line_style in format_notification_lines(notifs):
             console.print(line_text, style=line_style, markup=False)
         meta = _serve_turn_metadata(runtime_state.dirs, model, tid, channel_runtime)
+        reply = NotificationReply(tid)
         try:
-            response = run_streaming(
-                ui_backend="cli",
-                agent=runtime_state.agent,
-                message=text,
-                bg_processes=bg_processes,
-                notified_async_runs=notified_async_runs,
-                thread_id=tid,
-                show_thinking=show_thinking,
-                interactive=True,
-                metadata=meta,
-                configurable_extra=active_teams_configurable_extra(channel_runtime),
-                gateway=gateway,
-                runtime=runtime_state.async_runtime,
-                # Nobody can stop this turn, and no chat is served meanwhile.
-                queue_close_only=True,
-            )
+            # Nobody may be at serve's terminal to answer.
+            with origin_prompt_options(
+                tid, received_files=reply.received_files
+            ) as chat_options:
+                response = run_streaming(
+                    ui_backend="cli",
+                    agent=runtime_state.agent,
+                    message=text,
+                    bg_processes=bg_processes,
+                    notified_async_runs=notified_async_runs,
+                    thread_id=tid,
+                    show_thinking=show_thinking,
+                    interactive=True,
+                    metadata=meta,
+                    configurable_extra=active_teams_configurable_extra(channel_runtime),
+                    gateway=gateway,
+                    runtime=runtime_state.async_runtime,
+                    **chat_options,
+                    **reply.rich_media_options(
+                        runtime_state.dirs, gateway, runtime_state.config
+                    ),
+                    # No chat is served meanwhile.
+                    queue_close_only=True,
+                )
         except ThreadBusyError:
             # The thread turned busy after the check.
             requeue()
             return
-        if publish_to_channel_origin(tid, response or ""):
+        if reply.publish(response or ""):
             # Mirror a normal channel turn's closing "Replied to" line so the
             # forwarded notification reads as terminated in the serve log.
-            origin = get_channel_origin(tid)
+            origin = reply.origin
             if origin is not None:
-                console.print(
-                    f"[dim][{origin.channel_type}] Replied to "
-                    f"{origin.sender or origin.chat_id}[/dim]"
+                _serve_print(
+                    origin.channel_type,
+                    f"Replied to {origin.sender or origin.chat_id}",
                 )
 
     async def _run_notification_message_async(
@@ -2435,7 +2448,11 @@ def serve(
     console.print("[green]Serve mode started (bus mode).[/green]")
 
     console.print(f"[dim]Thread: {tid}[/dim]")
-    console.print(f"[dim]Workspace: {_shorten_path(str(dirs.workspace.root))}[/dim]")
+    console.print(
+        f"Workspace: {_shorten_path(str(dirs.workspace.root))}",
+        style="dim",
+        markup=False,
+    )
     console.print("[dim]Press Ctrl+C to stop.[/dim]\n")
 
     # Explicit SIGINT/SIGTERM handlers.  Python's default SIGINT raises
@@ -2787,7 +2804,7 @@ def mcp_config(
     status = _show_mcp_config(name or "", show_blank_line=False)
     if status == "empty":
         console.print(
-            "[dim]Add one with:[/dim] EvoSci mcp add <name> <transport> <command-or-url> [args...]"
+            "[dim]Add one with:[/dim] EvoSci mcp add <name> <command-or-url> \\[args...]"
         )
         return
     if status == "missing":
@@ -3672,24 +3689,39 @@ def _main_callback(
         )
 
 
-# Upstream's logger and its two records for a grader attempt that raised.
-_GRADER_LOGGER = "deepagents.middleware.rubric"
-_GRADER_FAILURE_RECORDS = ("grader failed", "coverage retry raised")
+# Failures a run carries on after, by logger: a grader attempt or a tool that raised.
+_HANDLED_FAILURES = {
+    "deepagents.middleware.rubric": ("grader failed", "coverage retry raised"),
+    "EvoScientist.middleware.tool_error_handler": ("raised an exception",),
+}
 
 
-def _grader_failure_on_one_line(record: logging.LogRecord) -> logging.LogRecord:
-    """A copy of upstream's grader-failure record with the reason instead of the traceback.
+def _handled_failure_on_one_line(record: logging.LogRecord) -> logging.LogRecord:
+    """A copy of a handled failure's record with the reason instead of the traceback.
 
-    The verdict already says why; the record itself keeps its traceback for other handlers.
+    The record itself keeps its traceback for other handlers.
     """
-    if record.name != _GRADER_LOGGER or not record.exc_info:
+    markers = _HANDLED_FAILURES.get(record.name, ())
+    if not record.exc_info or not any(
+        marker in record.getMessage() for marker in markers
+    ):
         return record
-    message = record.getMessage()
-    if not any(marker in message for marker in _GRADER_FAILURE_RECORDS):
+
+    from ..middleware.model_retry import _iter_tree
+
+    reasons: dict[str, str] = {}
+    try:
+        for exc in _iter_tree(record.exc_info[1], context=True):
+            text = " ".join(map(str.strip, str(exc).splitlines()))
+            text = _redact_api_keys(redact_secrets(text))
+            reason = f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+            # Once per text: a wrapper often repeats that of the error it wraps.
+            reasons.setdefault(text or reason, reason)
+    except Exception:  # an error that cannot be read is printed in full
         return record
-    exc = record.exc_info[1]
+    line = f"{record.getMessage()}: {' Caused by: '.join(reasons.values())}"
     short = copy.copy(record)
-    short.msg = f"{message}: {type(exc).__name__}: {exc}"
+    short.msg = truncate(line, 1000, "... (truncated)")
     short.args = None
     short.exc_info = None
     short.exc_text = None
@@ -3703,7 +3735,6 @@ def _configure_logging():
     from ..channels.logging_caps import (
         quiet_credential_url_loggers,
         redact_root_handlers,
-        scrub_url_secrets,
     )
     from ..config import get_effective_config
 
@@ -3725,11 +3756,11 @@ def _configure_logging():
 
         def emit(self, record: logging.LogRecord) -> None:
             if not verbose_logging:
-                record = _grader_failure_on_one_line(record)
+                record = _handled_failure_on_one_line(record)
             if record.levelno == logging.WARNING:
                 # Use Rich console to print dim warning
                 # Printed directly, so the formatter's scrub never sees it.
-                msg = scrub_url_secrets(record.getMessage())
+                msg = redact_secrets(record.getMessage())
                 console.print(
                     f"[dim yellow]\u26a0\ufe0f  Warning:[/dim yellow] [dim]{escape(msg)}[/dim]"
                 )

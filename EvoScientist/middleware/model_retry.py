@@ -80,8 +80,9 @@ _OPENROUTER_CODE = re.compile(r"\(code: (\d+)\)")
 _REASON_MAX = 200
 
 
-def _iter_tree(exc: BaseException) -> Iterator[BaseException]:
-    """Outside-in over ``__cause__`` and exception-group members, never ``__context__``."""
+def _iter_tree(exc: BaseException, *, context: bool = False) -> Iterator[BaseException]:
+    """Outside-in over ``__cause__`` and exception-group members; ``__context__``
+    only with *context*, for an error raised without ``from`` (not ``from None``)."""
     pending = [exc]
     seen: set[int] = set()
     while pending:
@@ -92,6 +93,8 @@ def _iter_tree(exc: BaseException) -> Iterator[BaseException]:
         yield current
         pending.extend(getattr(current, "exceptions", None) or ())
         cause = getattr(current, "__cause__", None)
+        if cause is None and context and not current.__suppress_context__:
+            cause = current.__context__
         if cause is not None:
             pending.append(cause)
 
@@ -154,15 +157,12 @@ def _body_of(exc: BaseException) -> dict[str, Any] | None:
 
 def _error_finished(exc: BaseException) -> Any | None:
     """The error-finished AI message an exception carries, if any."""
-    from ..llm.errors import ModelErrorFinishError
+    from ..llm.errors import ModelErrorFinishError, is_error_finish
 
     if isinstance(exc, ModelErrorFinishError):
         return exc.ai_message
     message = getattr(exc, "ai_message", None)
-    metadata = getattr(message, "response_metadata", None) or {}
-    if str(metadata.get("finish_reason", "")).lower() == "error":
-        return message
-    return None
+    return message if is_error_finish(message) else None
 
 
 def _hard_exclusion(exc: BaseException) -> bool:
@@ -627,10 +627,15 @@ class ModelCallBoundaryMiddleware(AgentMiddleware):
         )
 
     @staticmethod
-    def _status(response: ModelResponse) -> str:
-        from .error_normalization import _error_finished_message
+    def _status(request: ModelRequest, response: ModelResponse) -> str:
+        """``error`` for a reply that the layers around this one refuse."""
+        from .error_normalization import _check_truncated_output
 
-        return "error" if _error_finished_message(response) is not None else "clean"
+        try:
+            _check_truncated_output(request, response)
+        except Exception:
+            return "error"
+        return "clean"
 
     async def awrap_model_call(
         self,
@@ -643,7 +648,7 @@ class ModelCallBoundaryMiddleware(AgentMiddleware):
         except BaseException:
             self._end(request, call, "failed")
             raise
-        self._end(request, call, self._status(response))
+        self._end(request, call, self._status(request, response))
         return response
 
     def wrap_model_call(
@@ -657,5 +662,5 @@ class ModelCallBoundaryMiddleware(AgentMiddleware):
         except BaseException:
             self._end(request, call, "failed")
             raise
-        self._end(request, call, self._status(response))
+        self._end(request, call, self._status(request, response))
         return response

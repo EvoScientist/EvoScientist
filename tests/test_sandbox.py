@@ -34,6 +34,7 @@ from tests.fakes.sandbox import (
     evo_folders,
     fresh_sandbox,
     gone,
+    linked_entry,
     make_backend,
     scope_of,
     use_launcher,
@@ -753,6 +754,18 @@ def test_an_add_and_a_built_in_drop_take_effect(tmp_path):
     assert resolved("relative/data") not in paths
 
 
+@POSIX
+def test_dots_after_a_link_leave_the_folder_that_it_leads_to(tmp_path):
+    (tmp_path / "far" / "deep").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "far" / "deep")
+
+    entries = effective_writable(
+        f"{tmp_path}/link/../beside", platform="linux", environ={}
+    )
+
+    assert resolved(tmp_path / "far" / "beside") in {e.path for e in entries}
+
+
 @pytest.mark.parametrize(
     ("platform", "environ", "moved", "default"),
     [
@@ -911,6 +924,69 @@ def test_the_setting_is_validated(monkeypatch, value, error, warning):
         value = value.replace("-/", "-C:/")
     _, got = validate_setting("sandbox_writable_paths", value)
     assert (got is None) if warning is None else (warning in got)
+
+
+_NOT_ROOT = pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root writes any folder"
+)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="links need privileges there")
+@pytest.mark.parametrize(
+    ("value", "linked", "warns"),
+    [
+        ("~/data", "data", True),
+        ("~/proj/data", "proj", True),
+        # The link counts, though `..` leaves it in the text.
+        ("~/lnk/../data", "lnk", True),
+        ("~/data", None, False),
+        # A command cannot replace a link in a folder this user cannot write,
+        # such as a home folder reached through one...
+        pytest.param("~/data", "home", False, marks=_NOT_ROOT),
+        # ...but it can replace the one that link leads to.
+        pytest.param("{locked}/alias/data", "chain", True, marks=_NOT_ROOT),
+    ],
+)
+def test_an_added_path_through_a_link_is_named(
+    monkeypatch, tmp_path, value, linked, warns
+):
+    from EvoScientist.config.settings import validate_setting
+
+    real = tmp_path / "real-home"
+    real.mkdir()
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    home = tmp_path / "home"
+    if linked == "home":
+        home = locked / "home"
+        home.symlink_to(real)
+    else:
+        home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    target = tmp_path / "elsewhere"
+    (target / "data").mkdir(parents=True)
+    (target / "sub").mkdir()
+    if linked == "data":
+        (home / "data").symlink_to(target / "data")
+    elif linked == "proj":
+        (home / "proj").symlink_to(target)
+    elif linked == "lnk":
+        (home / "lnk").symlink_to(target / "sub")
+    elif linked == "chain":
+        (home / "hop").symlink_to(target)
+        (locked / "alias").symlink_to(home / "hop")
+    else:
+        (home / "data").mkdir()
+    locked.chmod(0o555)
+
+    try:
+        _, got = validate_setting("sandbox_writable_paths", value.format(locked=locked))
+    finally:
+        locked.chmod(0o700)
+
+    assert ("goes through a link" in (got or "")) is warns, got
+    if warns:
+        assert str(target / "data") in got
 
 
 @pytest.fixture
@@ -1172,8 +1248,259 @@ def test_the_git_folder_is_looked_up_once_per_session(monkeypatch, tmp_path):
     assert _paths(stand_in.calls[-1][1].writable, Role.GIT) == set()
     # A session started in a subfolder of it gets its git folder.
     (work / "sub").mkdir()
-    make_backend(work / "sub").execute("true")
-    assert _paths(stand_in.calls[-1][1].writable, Role.GIT) == {resolved(work / ".git")}
+    backend, git = make_backend(work / "sub"), resolved(work / ".git")
+    backend.execute("true")
+    assert _paths(stand_in.calls[-1][1].writable, Role.GIT) == {git}
+    # A link that a command leaves in its place opens nothing.
+    git.rename(work / "moved")
+    git.symlink_to(tmp_path)
+    backend.execute("true")
+    assert _paths(stand_in.calls[-1][1].writable, Role.GIT) == set()
+
+
+@POSIX
+def test_a_node_installed_mid_session_is_writable_from_the_next_command(
+    monkeypatch, tmp_path
+):
+    from EvoScientist import paths
+
+    monkeypatch.setattr(paths, "DATA_DIR", tmp_path / "data")
+    stand_in = use_launcher(monkeypatch, InPlace())
+    work = tmp_path / "ws"
+    work.mkdir()
+    backend = make_backend(work)
+    backend.execute("true")
+
+    # What `/mcp add` of an npx server installs while the session runs.
+    node = tmp_path / "data" / "tools" / "node-v22.0.0"
+    node.mkdir(parents=True)
+    backend.execute("true")
+
+    assert _paths(stand_in.calls[-1][1].reopened, Role.PRIVATE_NODE) == {resolved(node)}
+
+
+@POSIX
+@pytest.mark.parametrize(
+    "case",
+    [
+        "moved",
+        "added link",
+        "built-in link",
+        "made as a link",
+        "moved within the scope",
+        "a link moved within the scope",
+    ],
+)
+def test_a_writable_folder_that_leads_elsewhere_is_named_once(
+    monkeypatch, tmp_path, caplog, case
+):
+    from EvoScientist import paths
+
+    # macOS's per-user temp folder is writable and holds tmp_path.
+    monkeypatch.setattr("EvoScientist.sandbox.scope._darwin_user_dirs", list)
+    use_launcher(monkeypatch, InPlace())
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    work, other = tmp_path / "ws", tmp_path / "other"
+    work.mkdir()
+    other.mkdir()
+    if case == "moved":
+        named = linked_entry(monkeypatch, tmp_path, work, "nested added")
+    elif case == "added link":
+        named = linked_entry(monkeypatch, tmp_path, work, "added link")
+    elif case == "built-in link":
+        (tmp_path / "cache").mkdir()
+        named = home / ".cache"
+        named.symlink_to(tmp_path / "cache")
+    elif case == "moved within the scope":
+        # mv .venv .venv-old && ln -s .venv-old .venv: still writable.
+        named = work / ".venv"
+        _venv(monkeypatch, named, named)
+        other = work / ".venv-old"
+    elif case == "a link moved within the scope":
+        named, other = work / ".venv", work / ".venv-3.12"
+        named.symlink_to(work / ".venv-3.11")
+        _venv(monkeypatch, work / ".venv-3.11", named)
+        other.mkdir()
+    else:
+        named = home / "later"
+        monkeypatch.setattr(paths, "CONFIG_DIR", tmp_path / "config")
+        paths.CONFIG_DIR.mkdir()
+        (paths.CONFIG_DIR / "config.yaml").write_text(
+            f'sandbox_writable_paths: "{named}"\n', encoding="utf-8"
+        )
+    backend = make_backend(work)
+    backend.execute("true")
+
+    if case == "moved within the scope":
+        named.rename(other)
+    elif named.is_symlink():
+        named.unlink()
+    elif named.exists():
+        shutil.rmtree(named)
+    named.symlink_to(other)
+    for _ in range(2):
+        backend.execute("true")
+
+    said = [r.getMessage() for r in caplog.records if str(named) in r.getMessage()]
+    assert len(said) == ("within the scope" not in case), said
+
+
+def _venv(monkeypatch, folder: Path, named: Path) -> None:
+    """A venv at ``folder`` whose python reports ``named`` as its prefix, as
+    the agent's python that ``named`` holds."""
+    (folder / "bin").mkdir(parents=True, exist_ok=True)
+    (folder / "pyvenv.cfg").write_text("")
+    (folder / "bin" / "python").write_text(f'#!/bin/sh\necho "{named}"\n')
+    (folder / "bin" / "python").chmod(0o755)
+    monkeypatch.setattr(
+        "EvoScientist.setup.research_env.agent_python",
+        lambda: str(named / "bin" / "python"),
+    )
+
+
+@POSIX
+@pytest.mark.parametrize(
+    "replaced",
+    [
+        "the link",
+        "a folder a link leads to",
+        "the git folder",
+        "a configured git folder",
+        "the agent env",
+    ],
+)
+def test_a_link_re_pointed_in_one_session_is_left_out_of_a_later_one(
+    monkeypatch, tmp_path, caplog, replaced
+):
+    from EvoScientist import paths
+
+    if "git" in replaced and shutil.which("git") is None:
+        pytest.skip("needs git")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(resolved(tmp_path)))
+
+    def writable_paths(value: str) -> None:
+        monkeypatch.setattr(paths, "CONFIG_DIR", tmp_path / "config")
+        paths.CONFIG_DIR.mkdir()
+        (paths.CONFIG_DIR / "config.yaml").write_text(
+            f'sandbox_writable_paths: "{value}"\n', encoding="utf-8"
+        )
+
+    # macOS's per-user temp folder is writable and holds tmp_path.
+    monkeypatch.setattr("EvoScientist.sandbox.scope._darwin_user_dirs", list)
+    stand_in = use_launcher(monkeypatch, InPlace())
+    first, later = tmp_path / "ws", tmp_path / "other-ws"
+    first.mkdir()
+    later.mkdir()
+    if replaced == "the link":
+        named = linked_entry(monkeypatch, tmp_path, first, "added link")
+    elif replaced == "a folder a link leads to":
+        # Only the link is configured. A command replaces the folder itself,
+        # which the later session finds as its agent's environment.
+        named = tmp_path / "target"
+        named.mkdir()
+        (first / "alias").symlink_to(named)
+        writable_paths(str(first / "alias"))
+    elif "git folder" in replaced:
+        # The later session works in a subfolder, whose git lookup then gives
+        # the link's target.
+        _git(first, "init", "-q")
+        named, later = first / ".git", first / "sub"
+        later.mkdir()
+        if replaced == "a configured git folder":
+            writable_paths(str(named))
+    else:
+        named = first / ".venv"
+        _venv(monkeypatch, named, named)
+    make_backend(first).execute("true")
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if "git folder" in replaced:
+        _git(tmp_path, "init", "-q", "--bare", str(outside))
+    elif replaced != "the link":
+        # A venv reports the name it was started by.
+        _venv(monkeypatch, outside, named)
+    if named.is_symlink():
+        named.unlink()
+    else:
+        named.rename(tmp_path / "moved")
+    named.symlink_to(outside)
+    # Another folder set in the same process, as a --mode=run folder is.
+    backend = make_backend(later)
+    for _ in range(2):
+        backend.execute("true")
+
+    assert resolved(outside) not in {e.path for e in stand_in.calls[-1][1].writable}
+    if replaced == "the link":
+        said = [r.getMessage() for r in caplog.records if str(named) in r.getMessage()]
+        assert len(said) == 1, said
+
+
+@POSIX
+def test_a_re_pointed_link_does_not_hide_the_folder_it_now_leads_to(
+    monkeypatch, tmp_path
+):
+    from EvoScientist import paths
+
+    stand_in = use_launcher(monkeypatch, InPlace())
+    v1, v2, current = tmp_path / "v1", tmp_path / "v2", tmp_path / "current"
+    v1.mkdir()
+    v2.mkdir()
+    current.symlink_to(v1)
+    monkeypatch.setattr(paths, "CONFIG_DIR", tmp_path / "config")
+    paths.CONFIG_DIR.mkdir()
+    (paths.CONFIG_DIR / "config.yaml").write_text(
+        f'sandbox_writable_paths: "{current}, {v2}"\n', encoding="utf-8"
+    )
+    first, later = tmp_path / "ws", tmp_path / "other-ws"
+    first.mkdir()
+    later.mkdir()
+    make_backend(first).execute("true")
+    current.unlink()
+    current.symlink_to(v2)
+    make_backend(later).execute("true")
+
+    assert resolved(v2) in {e.path for e in stand_in.calls[1][1].writable}
+
+
+@POSIX
+@pytest.mark.parametrize("own", ["workspace", "git folder", "agent env"])
+def test_a_session_keeps_its_own_folder_named_like_an_earlier_link(
+    monkeypatch, tmp_path, own
+):
+    if own == "git folder" and shutil.which("git") is None:
+        pytest.skip("needs git")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(resolved(tmp_path)))
+    stand_in = use_launcher(monkeypatch, InPlace())
+    first, later = tmp_path / "ws", tmp_path / "later"
+    first.mkdir()
+    later.mkdir()
+    named = linked_entry(monkeypatch, tmp_path, first, "added link")
+    make_backend(first).execute("true")
+
+    # The configured link becomes a real folder, and a later session's own.
+    named.unlink()
+    named.mkdir()
+    if own == "workspace":
+        later = named
+    elif own == "git folder":
+        _git(tmp_path, "init", "-q", "--separate-git-dir", str(named), str(later))
+    else:
+        (named / "bin").mkdir()
+        (named / "pyvenv.cfg").write_text("")
+        (named / "bin" / "python").write_text(f'#!/bin/sh\necho "{named}"\n')
+        (named / "bin" / "python").chmod(0o755)
+        monkeypatch.setattr(
+            "EvoScientist.setup.research_env.agent_python",
+            lambda: str(named / "bin" / "python"),
+        )
+    make_backend(later).execute("true")
+
+    # Whichever role the scope kept for it: a configured copy may come first.
+    assert resolved(named) in {e.path for e in stand_in.calls[-1][1].writable}
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")

@@ -2,8 +2,8 @@
 
 Covers ``EvoScientist.EvoScientist._ensure_auxiliary_chat_model`` (fallback to
 the main model when unset) and the wiring in ``_get_default_middleware`` that
-routes the main agent's tool selector to the auxiliary model while keeping
-context editing — and async sub-agents — on the main model.
+grades with the auxiliary model while keeping context editing on the main
+model.
 """
 
 from types import SimpleNamespace
@@ -101,122 +101,51 @@ def _mock_cfg():
     return cfg
 
 
+def _model():
+    return MagicMock(profile={"max_input_tokens": 200_000})
+
+
 class TestAuxiliaryMiddlewareScope:
     """``_get_default_middleware`` routes only the right components to aux."""
 
-    def _capture(self):
-        cap: dict[str, object] = {}
+    def _build(self, workspace, **kwargs):
+        """The models of the grader and of context editing."""
+        with (
+            patch("EvoScientist.middleware.rubric.create_rubric_middleware") as rubric,
+            patch(
+                "EvoScientist.middleware.create_context_editing_middleware"
+            ) as context_editing,
+        ):
+            E._get_default_middleware(
+                workspace=workspace, backend=SimpleNamespace(), **kwargs
+            )
+        return rubric.call_args.kwargs["model"], context_editing.call_args.args[0]
 
-        def fake_tool_selector(*args, model=None, **kwargs):
-            cap["tool_selector"] = model
-            return [MagicMock()]
-
-        def fake_context_editing(model=None, *args, **kwargs):
-            cap["context_editing"] = model
-            return MagicMock()
-
-        return cap, fake_tool_selector, fake_context_editing
-
-    def test_main_agent_tool_selector_aux_context_editing_main(self, workspace):
-        cap, fake_ts, fake_ce = self._capture()
-        main_model, aux_model = object(), object()
+    def test_the_grader_uses_the_auxiliary_model(self, workspace):
+        main_model, aux_model = _model(), _model()
         with (
             patch.object(E, "_ensure_config", return_value=_mock_cfg()),
             patch.object(E, "_ensure_chat_model", return_value=main_model),
             patch.object(E, "_ensure_auxiliary_chat_model", return_value=aux_model),
-            patch(
-                "EvoScientist.middleware.create_tool_selector_middleware",
-                side_effect=fake_ts,
-            ),
-            patch(
-                "EvoScientist.middleware.create_context_editing_middleware",
-                side_effect=fake_ce,
-            ),
         ):
-            E._get_default_middleware(workspace=workspace)
+            assert self._build(workspace) == (aux_model, main_model)
 
-        assert cap["tool_selector"] is aux_model
-        assert cap["context_editing"] is main_model
-
-    def test_async_subagent_tool_selector_stays_main(self, workspace):
-        cap, fake_ts, fake_ce = self._capture()
-        main_model, aux_model = object(), object()
-        with (
-            patch.object(E, "_ensure_config", return_value=_mock_cfg()),
-            patch.object(E, "_ensure_chat_model", return_value=main_model),
-            patch.object(E, "_ensure_auxiliary_chat_model", return_value=aux_model),
-            patch(
-                "EvoScientist.middleware.create_tool_selector_middleware",
-                side_effect=fake_ts,
-            ),
-            patch(
-                "EvoScientist.middleware.create_context_editing_middleware",
-                side_effect=fake_ce,
-            ),
-        ):
-            E._get_default_middleware(workspace=workspace, for_async_subagent=True)
-
-        assert cap["tool_selector"] is main_model
-        assert cap["context_editing"] is main_model
-
-    def test_pure_path_tool_selector_uses_threaded_main_when_aux_empty(self, workspace):
-        cap, fake_ts, fake_ce = self._capture()
+    @pytest.mark.parametrize("auxiliary", [("", ""), ("new-aux", "aux-provider")])
+    def test_pure_path_reads_the_threaded_config(self, workspace, auxiliary):
         cfg = _mock_cfg()
-        cfg.model = "new-main"
-        cfg.provider = "new-provider"
-        cfg.auxiliary_model = ""
-        cfg.auxiliary_provider = ""
-        main_model = object()
-
+        cfg.model, cfg.provider = "new-main", "new-provider"
+        cfg.auxiliary_model, cfg.auxiliary_provider = auxiliary
+        main_model, aux_model = _model(), _model()
         with (
             patch.object(E, "_ensure_config", side_effect=AssertionError),
             patch.object(E, "_ensure_chat_model", side_effect=AssertionError),
             patch.object(E, "_ensure_auxiliary_chat_model", side_effect=AssertionError),
-            patch(
-                "EvoScientist.middleware.create_tool_selector_middleware",
-                side_effect=fake_ts,
-            ),
-            patch(
-                "EvoScientist.middleware.create_context_editing_middleware",
-                side_effect=fake_ce,
-            ),
+            patch("EvoScientist.llm.get_chat_model", return_value=aux_model) as build,
         ):
-            E._get_default_middleware(
-                workspace=workspace, cfg=cfg, chat_model=main_model
-            )
+            models = self._build(workspace, cfg=cfg, chat_model=main_model)
 
-        assert cap["tool_selector"] is main_model
-        assert cap["context_editing"] is main_model
-
-    def test_pure_path_tool_selector_builds_aux_from_threaded_config(self, workspace):
-        cap, fake_ts, fake_ce = self._capture()
-        cfg = _mock_cfg()
-        cfg.model = "new-main"
-        cfg.provider = "new-provider"
-        cfg.auxiliary_model = "new-aux"
-        cfg.auxiliary_provider = "aux-provider"
-        main_model, aux_model = object(), object()
-
-        with (
-            patch.object(E, "_ensure_config", side_effect=AssertionError),
-            patch.object(E, "_ensure_chat_model", side_effect=AssertionError),
-            patch.object(E, "_ensure_auxiliary_chat_model", side_effect=AssertionError),
-            patch(
-                "EvoScientist.llm.get_chat_model", return_value=aux_model
-            ) as get_model,
-            patch(
-                "EvoScientist.middleware.create_tool_selector_middleware",
-                side_effect=fake_ts,
-            ),
-            patch(
-                "EvoScientist.middleware.create_context_editing_middleware",
-                side_effect=fake_ce,
-            ),
-        ):
-            E._get_default_middleware(
-                workspace=workspace, cfg=cfg, chat_model=main_model
-            )
-
-        get_model.assert_called_once_with(model="new-aux", provider="aux-provider")
-        assert cap["tool_selector"] is aux_model
-        assert cap["context_editing"] is main_model
+        if auxiliary == ("", ""):
+            assert models == (main_model, main_model)
+        else:
+            assert models == (aux_model, main_model)
+            build.assert_called_once_with(model="new-aux", provider="aux-provider")

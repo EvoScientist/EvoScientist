@@ -216,7 +216,10 @@ class TestBuildExpertSubagentSpecs:
         skills_dir = tmp_path / "skills"
         skills_dir.mkdir()
         # Two expert skills + one utility skill.
-        _write_expert_skill_file(skills_dir, "expert-a")
+        # YAML reads these two escapes as two halves, not as one emoji.
+        _write_expert_skill_file(
+            skills_dir, "expert-a", description=r'"Launch \ud83d\ude80"'
+        )
         _write_expert_skill_file(skills_dir, "expert-b")
         util = skills_dir / "util-c"
         util.mkdir()
@@ -248,8 +251,10 @@ description: Not an expert
                 tool_registry=registry, workspace=Workspace(tmp_path)
             )
 
-        names = sorted(s["name"] for s in specs)
-        assert names == ["expert-a", "expert-b"]
+        assert sorted((s["name"], s["description"]) for s in specs) == [
+            ("expert-a", "Launch \U0001f680"),
+            ("expert-b", "A test expert skill"),
+        ]
         for s in specs:
             assert s["_async"] is False
             assert s["skills"] == ["/skills/"]
@@ -387,7 +392,7 @@ description: Utility
 
 
 # =============================================================================
-# _fold_expert_subagents (name-collision guard shared by both construction paths)
+# _fold_expert_subagents (name-collision guard)
 # =============================================================================
 
 
@@ -397,10 +402,6 @@ def _spec(name: str) -> dict:
 
 
 class TestFoldExpertSubagents:
-    """Both ``_build_base_kwargs`` and ``load_mcp_and_build_kwargs`` delegate
-    to ``_fold_expert_subagents``, so testing the helper directly covers the
-    "same behaviour in both paths" reviewer requirement."""
-
     def test_appends_expert_specs_when_no_collisions(self, workspace):
         from EvoScientist.EvoScientist import _fold_expert_subagents
 

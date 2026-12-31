@@ -14,7 +14,12 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage, filter_
 from langchain_core.messages.tool import ToolCall
 from langgraph.runtime import Runtime
 
-from ..message_meta import is_pinned_skill, pinned_skill_name, this_run_messages
+from ..message_meta import (
+    encodable,
+    is_pinned_skill,
+    pinned_skill_name,
+    this_run_messages,
+)
 from .types import MemorySourceType
 
 
@@ -234,6 +239,7 @@ def build_memory_source_context(
     if not trajectory:
         return None
 
+    trajectory = encodable(trajectory)  # hashed and sent as UTF-8
     return MemorySourceContext(
         source_type=source_type,
         memory_dir=Path(memory_dir).expanduser(),

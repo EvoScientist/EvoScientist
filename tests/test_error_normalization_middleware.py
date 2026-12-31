@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 from langchain.agents.middleware.types import ModelResponse
 from langchain_core.messages import AIMessage
+from langchain_core.messages.tool import invalid_tool_call
 
 from EvoScientist.llm.errors import ProviderStreamError
 from EvoScientist.middleware.error_normalization import (
@@ -42,10 +43,8 @@ def _fake_model(module: str, cls_name: str, **attrs):
 
 
 def _request(model):
-    """Fake ``ModelRequest`` with just the ``.model`` attribute the
-    middleware reads.
-    """
-    return SimpleNamespace(model=model)
+    """Fake ``ModelRequest`` with just the attributes the middleware reads."""
+    return SimpleNamespace(model=model, state={"messages": []})
 
 
 def _openai_model(base_url: str | None = None):
@@ -186,52 +185,6 @@ class TestNormalize:
             message="quota exceeded",
         )
         assert _normalize(req, pre_wrapped) is None
-
-
-# ---------------------------------------------------------------------------
-# _is_provider_error — used by tool selector to distinguish provider
-# failures (surface) from shape / config failures (degrade)
-# ---------------------------------------------------------------------------
-
-
-class TestIsProviderError:
-    def test_openai_module_is_provider_error(self):
-        from EvoScientist.middleware.error_normalization import _is_provider_error
-
-        assert _is_provider_error(_make_exc(__module__="openai"))
-
-    def test_httpx_timeout_is_provider_error(self):
-        from EvoScientist.middleware.error_normalization import _is_provider_error
-
-        assert _is_provider_error(
-            _make_exc(cls_name="TimeoutException", __module__="httpx")
-        )
-
-    def test_langchain_wrapper_module_is_provider_error(self):
-        from EvoScientist.middleware.error_normalization import _is_provider_error
-
-        assert _is_provider_error(
-            _make_exc(
-                cls_name="BadRequestError",
-                __module__="langchain_openai.chat_models",
-            )
-        )
-
-    def test_pydantic_validation_is_not_provider_error(self):
-        """Structured-output shape failures come from pydantic /
-        langchain, NOT from a provider SDK — the tool selector's
-        graceful-degrade path is right for these.
-        """
-        from EvoScientist.middleware.error_normalization import _is_provider_error
-
-        assert not _is_provider_error(
-            _make_exc(cls_name="ValidationError", __module__="pydantic")
-        )
-
-    def test_builtin_is_not_provider_error(self):
-        from EvoScientist.middleware.error_normalization import _is_provider_error
-
-        assert not _is_provider_error(RuntimeError("x"))
 
 
 # ---------------------------------------------------------------------------
@@ -503,12 +456,13 @@ class TestMiddleware:
         with pytest.raises(ProviderStreamError):
             self._run_awrap(ErrorNormalizationMiddleware(), req, handler)
 
-    def test_empty_structured_text_block_with_length_is_detected(self):
+    @pytest.mark.parametrize("key", ["finish_reason", "done_reason"])
+    def test_empty_structured_text_block_with_length_is_detected(self, key):
         response = ModelResponse(
             result=[
                 AIMessage(
                     content=[{"type": "text", "text": "   "}],
-                    response_metadata={"finish_reason": "length"},
+                    response_metadata={key: "length"},
                 )
             ]
         )
@@ -550,7 +504,19 @@ class TestMiddleware:
             AIMessage(
                 content="",
                 tool_calls=[{"name": "search", "args": {}, "id": "call-1"}],
-                response_metadata={"finish_reason": "length"},
+                response_metadata={"finish_reason": "tool_calls"},
+            ),
+            # Unparsed, but not cut off: raw line breaks, a comma too many, a
+            # wrong bracket.
+            *(
+                AIMessage(
+                    content="",
+                    invalid_tool_calls=[
+                        invalid_tool_call(name="search", args=args, id="call-1")
+                    ],
+                    response_metadata={"finish_reason": "tool_calls"},
+                )
+                for args in ('\n{"q": "a\nb"}', '{"q": 1},', '{"q": [1}')
             ),
             AIMessage(content="", response_metadata={"finish_reason": "stop"}),
             AIMessage(
@@ -577,13 +543,13 @@ class TestMiddleware:
 # --- finish_reason == "error": a failure the provider did not raise ---------
 
 from EvoScientist.llm.errors import ModelErrorFinishError  # noqa: E402
-from EvoScientist.middleware.error_normalization import (  # noqa: E402
-    _check_truncated_output,
-)
 
 
-def _response(message: AIMessage) -> ModelResponse:
-    return ModelResponse(result=[message], structured_response=None)
+def _checked(message: AIMessage) -> ModelResponse:
+    # Errors of an unknown provider come out as they are.
+    request = _request(_fake_model("some.other.pkg", "SomeModel"))
+    response = ModelResponse(result=[message], structured_response=None)
+    return ErrorNormalizationMiddleware().wrap_model_call(request, lambda _: response)
 
 
 def test_check_truncated_output_raises_on_error_finish_before_truncation():
@@ -595,7 +561,7 @@ def test_check_truncated_output_raises_on_error_finish_before_truncation():
         response_metadata={"finish_reason": "error", "status": "incomplete"},
     )
     with pytest.raises(ModelErrorFinishError) as info:
-        _check_truncated_output(_response(message))
+        _checked(message)
     assert info.value.ai_message is message
     text = str(info.value).lower()
     assert "400" not in text
@@ -608,14 +574,14 @@ def test_check_truncated_output_raises_on_error_finish_with_content_or_tool_call
         content="Half a sen", response_metadata={"finish_reason": "error"}
     )
     with pytest.raises(ModelErrorFinishError):
-        _check_truncated_output(_response(with_text))
+        _checked(with_text)
     with_tool = AIMessage(
         content="",
         tool_calls=[{"name": "ls", "args": {}, "id": "t1"}],
         response_metadata={"finish_reason": "error"},
     )
     with pytest.raises(ModelErrorFinishError):
-        _check_truncated_output(_response(with_tool))
+        _checked(with_tool)
 
 
 # ---------------------------------------------------------------------------

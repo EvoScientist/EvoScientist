@@ -12,9 +12,11 @@ import queue
 import random
 import sys
 import threading
+import time
 from collections.abc import Callable, Coroutine
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -43,6 +45,7 @@ from ..gateway import (
     ThreadBusyError,
     create_runtime_gateways_for_config,
 )
+from ..message_meta import encodable
 from ..paths import DATA_DIR, SessionDirs, Workspace
 from ..rubric_session import (
     acknowledge_applied,
@@ -51,6 +54,7 @@ from ..rubric_session import (
 )
 from ..sessions import get_checkpointer
 from ..stream.state import ResearchPhase, StreamState
+from ..stream.utils import TYPING_PAUSE
 from ._agent_loader import BackgroundAgentLoader, MCPProgressTracker
 from ._constants import (
     DANGEROUS_BANNER_LABEL,
@@ -59,6 +63,7 @@ from ._constants import (
     LOGO_LINES,
     WELCOME_SLOGANS,
     build_metadata,
+    is_key_error,
 )
 from .async_notifier import (
     AsyncTasksState,
@@ -113,6 +118,7 @@ _channel_logger = logging.getLogger(__name__)
 # How long an approval widget waits for the user before the approval counts
 # as unanswered.
 _APPROVAL_WIDGET_TIMEOUT = 300.0
+_TYPING = object()  # Ends a wait for a dialog without an answer.
 
 
 def _shorten_path(path: str) -> str:
@@ -517,33 +523,6 @@ _COMPLETIONS_CSS = """
 """
 
 
-def _normalize_chat_scroll(container: Any) -> None:
-    """Repair the chat scroll state after the popup resized the viewport.
-
-    Textual's compositor recomputes ``scroll_y`` for anchored containers
-    bypassing the validator, so when the popup hides and the content fits
-    again, ``scroll_y`` can go negative — the scrollbar then renders as if
-    scrolled to the bottom while the content sits at the top (issue #301
-    family). Runs after refresh so sizes are current.
-    """
-    # force=True: with the content fitting, the scrollbar is hidden and
-    # allow_vertical_scroll is False — an unforced scroll_home would
-    # silently no-op and leave the negative scroll_y in place.
-    if container.is_anchored:
-        if container.max_scroll_y <= 0:
-            container.anchor(False)
-            container.scroll_home(animate=False, immediate=True, force=True)
-    elif container.scroll_y < 0:
-        container.scroll_home(animate=False, immediate=True, force=True)
-    # Resync the scrollbar thumb: watch_scroll_y skips the update while
-    # the scrollbar is hidden (or when the compositor wrote scroll_y via
-    # set_reactive), so a stale position survives until the scrollbar
-    # reappears — rendering as "scrolled to bottom" at the top.
-    scrollbar = getattr(container, "vertical_scrollbar", None)
-    if scrollbar is not None and scrollbar.position != container.scroll_y:
-        scrollbar.position = container.scroll_y
-
-
 def _session_auto_approve_decisions(action_requests: list) -> list[dict]:
     """TUI session "approve all": an explicit human opt-in, so blanket-approve
     everything (dangerous set included), matching the Rich CLI and channel."""
@@ -577,10 +556,8 @@ def run_textual_interactive(
         config = get_effective_config()
 
     # One frontend event sink for the whole TUI session — injected into the
-    # agent's middleware (write side) and the local gateway's streaming path
-    # (read side). The fallback-notice display is bound to the App's
-    # _append_system once the App exists (on_mount); tool-selection needs no
-    # display hook (its widget is mounted from the stream event).
+    # agent's middleware and the gateway. The fallback-notice display is bound
+    # to the App's _append_system once the App exists (on_mount).
     from ..config import GatewaySurface, resolve_gateway_backend
     from ..stream.sink import SessionEventSink
 
@@ -597,13 +574,14 @@ def run_textual_interactive(
         from textual.binding import Binding
         from textual.containers import Container, Horizontal, VerticalScroll
         from textual.css.query import NoMatches
-        from textual.events import MouseUp
+        from textual.events import Event, Key, MouseUp, Paste
         from textual.widget import Widget
         from textual.widgets import Static
 
         from .clipboard import copy_selection_to_clipboard, get_clipboard_text
         from .widgets import (
             AssistantMessage,
+            ChatScreen,
             CompactingWidget,
             LoadingWidget,
             MCPLoaderWidget,
@@ -618,6 +596,7 @@ def run_textual_interactive(
             UserMessage,
         )
         from .widgets.chat_input import ChatTextArea
+        from .widgets.chat_scroll import ChatScroll
     except Exception as e:  # pragma: no cover - runtime fallback path
         raise RuntimeError(
             "Textual TUI backend requires 'textual'. Run: pip install textual"
@@ -641,6 +620,7 @@ def run_textual_interactive(
             height: 1fr;
             padding: 1 2;
             background: #16161a;
+            scrollbar-gutter: stable;
         }
         #welcome {
             height: auto;
@@ -656,6 +636,7 @@ def run_textual_interactive(
             min-height: 3;
             max-height: 10;
             border: solid #0284c7;
+            border-title-color: $warning;
             background: #1e1f26;
             padding: 0 1;
         }
@@ -682,6 +663,8 @@ def run_textual_interactive(
             background: #1e1f26;
             padding: 0 2;
             color: #9ca3af;
+            text-wrap: nowrap;
+            text-overflow: ellipsis;
         }
         """
             + _COMPLETIONS_CSS
@@ -758,12 +741,13 @@ def run_textual_interactive(
             self._rubric_badges: dict[str, str | None] = {}
             self._comp_items: list = []
             self._comp_index: int = -1
-            self._comp_last_height: int = 0
             self._comp_base: str = ""
             self._hitl_auto_approve: bool = False
             self._approval_future: asyncio.Future | None = None
             self._approval_timed_out = False
             self._ask_user_future: asyncio.Future | None = None
+            self._last_typed = float("-inf")
+            self._quick_key = ""
             self._picker_future: asyncio.Future | None = None
             self._browser_future: asyncio.Future | None = None
             self._mcp_browser_future: asyncio.Future | None = None
@@ -792,8 +776,6 @@ def run_textual_interactive(
             self._status_phase: ResearchPhase = ResearchPhase.IDLE
             self._turn_started_at: datetime | None = None
             self._compacting_widget: CompactingWidget | None = None
-            self._chat_following: bool = True
-            self._new_content_below: bool = False
 
         # ── Background agent / MCP loading ───────────────────
 
@@ -914,7 +896,7 @@ def run_textual_interactive(
                 title=title,
             )
             await container.mount(picker)
-            self._anchor_chat(container)
+            container.anchor()
             picker.focus()
 
             return await self._wait_for_thread_pick(picker)
@@ -931,7 +913,7 @@ def run_textual_interactive(
                 pre_filter_tag=pre_filter_tag,
             )
             await container.mount(browser)
-            self._anchor_chat(container)
+            container.anchor()
             browser.focus()
 
             return await self._wait_for_skill_browse(browser)
@@ -948,7 +930,7 @@ def run_textual_interactive(
                 pre_filter_tag=pre_filter_tag,
             )
             await container.mount(browser)
-            self._anchor_chat(container)
+            container.anchor()
             browser.focus()
 
             return await self._wait_for_mcp_browse(browser)
@@ -968,7 +950,7 @@ def run_textual_interactive(
                 current_provider=current_provider,
             )
             await container.mount(picker)
-            self._anchor_chat(container)
+            container.anchor()
             picker.focus()
 
             return await self._wait_for_model_pick(picker)
@@ -979,15 +961,9 @@ def run_textual_interactive(
             for child in list(container.children):
                 if child is not welcome:
                     child.remove()
-            # Issue #301: unconditionally release the anchor and pin to the
-            # top after wiping. The children removed above are laid out
-            # asynchronously, so a ``max_scroll_y`` check at this moment is
-            # stale — relying on it (via ``_anchor_chat``) can re-engage the
-            # anchor and let Textual's compositor push ``scroll_y`` negative
-            # once the new (smaller) content lays out. Always reset.
-            self._release_anchor_and_pin_top(container)
-            self._chat_following = True
-            self._new_content_below = False
+            # Until the user enters something, a tall banner shows its top.
+            container.anchor(False)
+            container.scroll_home(animate=False, immediate=True)
 
         def request_quit(self) -> None:
             self.action_request_quit()
@@ -1104,8 +1080,11 @@ def run_textual_interactive(
 
         # ── Layout ─────────────────────────────────────────────
 
+        def get_default_screen(self) -> ChatScreen:
+            return ChatScreen()
+
         def compose(self) -> ComposeResult:
-            with VerticalScroll(id="chat"):
+            with ChatScroll(id="chat"):
                 yield Static("", id="welcome")
                 # Widgets are mounted directly here by _stream_with_widgets,
                 # _append_system, _mount_renderable, etc.
@@ -1467,11 +1446,9 @@ def run_textual_interactive(
 
             for line_text, line_style in format_notification_lines(notifs):
                 self._append_system(line_text, style=line_style)
-            # Fire-and-forget the turn as an INDEPENDENT task — matches the
-            # keyboard input path (line ~2113). Queue-triggered turns that
-            # `await _run_turn` from inside a nested call_later chain don't
-            # get viewport-follow during streaming (only after completion).
+            # Like the keyboard input path, the turn runs as an independent task.
             effective_tid = target_thread_id or self._conversation_tid
+            reply = _ch_mod.NotificationReply(effective_tid)
             from ..stream.display import is_stream_cancel_requested
 
             sent = False
@@ -1499,6 +1476,9 @@ def run_textual_interactive(
                     on_request_refused=mark_refused,
                     bg_processes=bg_processes,
                     notified_async_runs=notified_async_runs,
+                    on_media_cb=reply.on_media,
+                    received_files=reply.received_files,
+                    chat=_ch_mod.channel_origin_message(effective_tid),
                 )
                 # Read here, not in the done-callback: a turn started from the
                 # queue clears the stop flag before that callback runs.
@@ -1506,10 +1486,12 @@ def run_textual_interactive(
                 if refused:
                     # Retried with the requeued batch; the answer comes then.
                     return
-                if _ch_mod.publish_to_channel_origin(effective_tid, response or ""):
+                if sent and stopped:
+                    response = response or "Interrupted by user"
+                if reply.publish(response or ""):
                     # Mirror a normal channel turn's closing "Replied to" line
                     # so the forwarded notification reads as terminated.
-                    _origin = _ch_mod.get_channel_origin(effective_tid)
+                    _origin = reply.origin
                     if _origin is not None:
                         self._append_system(
                             f"[{_origin.channel_type}: Replied to "
@@ -1562,38 +1544,6 @@ def run_textual_interactive(
 
         # ── Widget helpers ─────────────────────────────────────
 
-        def _anchor_chat(self, container: VerticalScroll | None = None) -> None:
-            """Re-engage the scroll anchor so the viewport pins to the bottom.
-
-            Only engages the anchor when the chat content actually overflows
-            the viewport. Textual's compositor (see ``textual._compositor``)
-            recomputes ``scroll_y`` for anchored widgets via ``set_reactive``
-            — which bypasses the validator — so when anchored content is
-            shorter than the viewport, ``scroll_y`` goes negative and the
-            welcome banner drops below the visible region (issue #301).
-            When content fits, we instead release any prior anchor and pin
-            the viewport to the top.
-            """
-            if container is None:
-                container = self.query_one("#chat", VerticalScroll)
-            if container.max_scroll_y > 0:
-                container.anchor()
-            else:
-                self._release_anchor_and_pin_top(container)
-
-        def _release_anchor_and_pin_top(self, container: VerticalScroll) -> None:
-            """Release any active anchor and force the viewport to the top.
-
-            See ``_anchor_chat`` for why this is needed: Textual's compositor
-            bypasses ``validate_scroll_y`` for anchored widgets, so a leftover
-            anchor with content shorter than the viewport lets ``scroll_y``
-            go negative and pushes the welcome banner out of view (issue #301).
-            """
-            container.anchor(False)
-            # force=True: with content fitting, the scrollbar is hidden and
-            # allow_vertical_scroll is False — unforced scroll_home no-ops.
-            container.scroll_home(animate=False, immediate=True, force=True)
-
         def _append_system(self, text: str, style: str = "dim") -> None:
             """Mount a SystemMessage widget into #chat."""
             container = self.query_one("#chat", VerticalScroll)
@@ -1636,6 +1586,68 @@ def run_textual_interactive(
                     except Exception:
                         pass
 
+        async def on_event(self, event: Event) -> None:
+            # Once each: a key that the focused widget did not use comes back.
+            if isinstance(event, (Key, Paste)) and not event.is_forwarded:
+                if self._approval_future or self._ask_user_future:
+                    self._give_way_to_typing(event)
+                # Every key counts, also one that only moves through the
+                # completions, but not one that answers a dialog.
+                else:
+                    self._last_typed = time.monotonic()
+            await super().on_event(event)
+
+        def _give_way_to_typing(self, event: Key | Paste) -> None:
+            """Give the keyboard back to the input, in time for *event*, when that
+            is no answer to the open dialog."""
+            from .widgets.answer_list import AnswerList
+
+            self.app_focus = True  # A key shows it. The dialog gets the focus back.
+            dialog = self.focused  # Or a question's text field, which takes it all.
+            answer = self._approval_future or self._ask_user_future
+            if not isinstance(dialog, AnswerList) or answer is None or answer.done():
+                return
+            # A second letter before the first could answer: they are a word.
+            if dialog.takes(event) and not (event.is_printable and self._quick_key):
+                if event.is_printable:
+                    self._quick_key = event.character
+                return
+            answer.set_result(_TYPING)
+            self._approval_future = self._ask_user_future = None
+            self._last_typed = time.monotonic()
+            prompt = self.query_one("#prompt", ChatTextArea)
+            prompt.disabled = False
+            if self._quick_key:
+                prompt.insert(self._quick_key)
+            self.screen.set_focus(prompt)
+            dialog.wait()
+
+        async def _wait_for_typing_pause(self, dialog: str) -> None:
+            """Hold *dialog* back while the user types: a key meant for the
+            input would answer it."""
+            row = self.query_one("#input-row")
+            row.border_title = f"{dialog} is waiting. It opens when you stop typing."
+            try:
+                while time.monotonic() - self._last_typed < TYPING_PAUSE:
+                    await asyncio.sleep(0.1)
+            finally:
+                row.border_title = None
+            # The list would take the arrow keys, Tab and Escape from the dialog.
+            self._hide_completions()
+
+        async def _open_dialog(self, dialog, name: str) -> asyncio.Future:
+            """Give *dialog* the keyboard once the user stops typing.
+
+            The future is for its answer, or ``_TYPING`` when the user types again:
+            then the input has the keyboard, and the dialog has to be opened again.
+            """
+            await self._wait_for_typing_pause(name)
+            self._quick_key = ""
+            prompt = self.query_one("#prompt", ChatTextArea)
+            prompt.disabled = True  # so it can't steal the focus
+            dialog.open(draft=bool(prompt.text.strip()))
+            return asyncio.get_running_loop().create_future()
+
         async def _wait_for_approval(self, approval_widget) -> Any:
             """Wait for user to interact with an ApprovalWidget.
 
@@ -1644,17 +1656,22 @@ def run_textual_interactive(
             ``_approval_timed_out`` tells the two apart: Ctrl+C on the widget
             is a refusal, a timeout is not.
             """
-            self._approval_future = asyncio.get_running_loop().create_future()
             self._approval_timed_out = False
-            try:
-                return await asyncio.wait_for(
-                    self._approval_future, timeout=_APPROVAL_WIDGET_TIMEOUT
+            while True:
+                self._approval_future = await self._open_dialog(
+                    approval_widget, "An approval"
                 )
-            except TimeoutError:
-                self._approval_timed_out = True
-                return None
-            finally:
-                self._approval_future = None
+                try:
+                    # wait_for() would lose a Ctrl+C right after a typed key on 3.11.
+                    async with asyncio.timeout(_APPROVAL_WIDGET_TIMEOUT):
+                        answer = await self._approval_future
+                except TimeoutError:
+                    self._approval_timed_out = True
+                    return None
+                finally:
+                    self._approval_future = None
+                if answer is not _TYPING:
+                    return answer
 
         def on_approval_widget_decided(self, event) -> None:  # type: ignore[override]
             """Handle ApprovalWidget.Decided message."""
@@ -1667,12 +1684,13 @@ def run_textual_interactive(
             Returns ``{"answers": [...], "status": "answered"}``
             or ``{"status": "cancelled"}``.
             """
-            loop = asyncio.get_running_loop()
-            self._ask_user_future = loop.create_future()
-            ask_w.set_future(self._ask_user_future)
-
+            result: Any = _TYPING
             try:
-                result = await asyncio.wait_for(self._ask_user_future, timeout=300)
+                while result is _TYPING:
+                    self._ask_user_future = await self._open_dialog(ask_w, "A question")
+                    ask_w.set_future(self._ask_user_future)
+                    async with asyncio.timeout(300):
+                        result = await self._ask_user_future
             except (TimeoutError, asyncio.CancelledError):
                 ask_w.action_cancel()
                 return {"status": "cancelled"}
@@ -1852,14 +1870,13 @@ def run_textual_interactive(
             from ..EvoScientist import file_tool_routes
             from ..gateway.runtime import sandbox_dangerous_mode
             from ..stream.display import (
+                forward_async_writes,
                 forward_media_result,
                 is_stream_cancel_requested,
                 iter_with_stream_cancel,
             )
 
             container = self.query_one("#chat", VerticalScroll)
-            self._chat_following = True
-            self._new_content_below = False
 
             # 1. Mount user message + loading spinner
             if not skip_user_message:
@@ -1882,7 +1899,6 @@ def run_textual_interactive(
             agent = await self._await_agent_ready()
             loading = LoadingWidget()
             await container.mount(loading)
-            container.scroll_end(animate=False)
 
             # 2. Event-driven widget rendering
             state = StreamState()
@@ -1922,6 +1938,7 @@ def run_textual_interactive(
             _thinking_sent = False
             _todo_sent = False
             _media_sent: set[str] = set()
+            _turn_started = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             # Media paths resolve as the sandbox resolves them.
             _media_dangerous = on_media_cb is not None and sandbox_dangerous_mode(
                 self._runtime_gateways.graph_gateway, config
@@ -2332,7 +2349,6 @@ def run_textual_interactive(
                 _hitl_round += 1
                 events = None
                 try:
-                    _anchor_engaged = False
                     _active_teams = list(self._channel_runtime.active_teams)
                     _configurable_extra = merge_configurable_extra(
                         {"active_teams": _active_teams} if _active_teams else None,
@@ -2369,28 +2385,6 @@ def run_textual_interactive(
                         if is_stream_cancel_requested(cancel_scope):
                             response = await _mark_cancelled_response()
                             break
-                        if container.max_scroll_y > 0:
-                            at_end = container.is_vertical_scroll_end
-                            if not _anchor_engaged:
-                                _anchor_engaged = True
-                                if at_end:
-                                    container.anchor()
-                                else:
-                                    self._chat_following = False
-                                    self._new_content_below = True
-                            elif self._chat_following and not at_end:
-                                self._chat_following = False
-                                self._new_content_below = True
-                            elif not self._chat_following and at_end:
-                                container.anchor()
-                                self._chat_following = True
-                                self._new_content_below = False
-                        elif container.is_anchored:
-                            # Content no longer overflows (e.g. loading widget
-                            # was just removed). Release the anchor so the
-                            # compositor doesn't pin scroll_y to a negative
-                            # value on the next layout pass (issue #301).
-                            self._release_anchor_and_pin_top(container)
                         event_type = state.handle_event(event)
 
                         new_phase = state.compute_phase()
@@ -2487,15 +2481,6 @@ def run_textual_interactive(
                                 await container.mount(summarization_w)
                             if content:
                                 summarization_w.append_text(content)
-
-                        elif event_type == "tool_selection":
-                            tools = event.get("tools", [])
-                            if tools:
-                                from .widgets.tool_selection_widget import (
-                                    ToolSelectionWidget,
-                                )
-
-                                await container.mount(ToolSelectionWidget(tools))
 
                         elif event_type == "text":
                             chunk = event.get("content", "")
@@ -2865,27 +2850,25 @@ def run_textual_interactive(
                                     # Interactive TUI: display widget, collect via arrow keys
                                     from .widgets.ask_user_widget import AskUserWidget
 
+                                    await self._wait_for_typing_pause("A question")
                                     _prompt = self.query_one("#prompt", ChatTextArea)
-                                    _prompt.disabled = True
-                                    await _remove_w(drafting_w)
-                                    drafting_w = None
-                                    if not loading_removed:
-                                        await loading.cleanup()
-                                        loading_removed = True
                                     ask_w = AskUserWidget(questions)
-                                    await container.mount(ask_w)
-                                    self.call_after_refresh(ask_w.focus_active)
-                                    # The question can be a turn's first
-                                    # content, when nothing follows the chat yet.
-                                    self.call_after_refresh(
-                                        container.scroll_end, animate=False
-                                    )
-                                    result = await self._wait_for_ask_user(ask_w)
                                     try:
+                                        await _remove_w(drafting_w)
+                                        drafting_w = None
+                                        if not loading_removed:
+                                            await loading.cleanup()
+                                            loading_removed = True
+                                        await container.mount(ask_w)
+                                        result = await self._wait_for_ask_user(ask_w)
                                         await ask_w.remove()
-                                    except Exception:
-                                        pass
-                                    _prompt.disabled = False
+                                    finally:
+                                        # Also when Ctrl+C cuts the mount or the
+                                        # removal: no widget is left, the input is back.
+                                        if ask_w.is_attached:
+                                            ask_w.remove()
+                                        _prompt.disabled = False
+                                        _prompt.focus()
                                 if is_stream_cancel_requested(cancel_scope):
                                     response = await _mark_cancelled_response()
                                     break
@@ -2920,7 +2903,12 @@ def run_textual_interactive(
                             # does, and it is checked before an answer is held
                             # so the loop cannot exit holding an unsent one.
                             # Only an answer produced by the grant carries it.
-                            if self._hitl_auto_approve:
+                            # It does not cover a card with extra_write_paths.
+                            from ..backends import asks_a_person
+
+                            if self._hitl_auto_approve and not asks_a_person(
+                                action_reqs
+                            ):
                                 if hitl_budget_stop(
                                     human_rounds=_human_rounds,
                                     total_rounds=_hitl_round,
@@ -3046,10 +3034,9 @@ def run_textual_interactive(
                                 _hitl_budget_exhausted = True
                                 continue
                             # Interactive TUI: mount approval widget
-                            # Disable main prompt so it can't steal focus
                             _human_rounds += 1  # a human answers the widget
+                            await self._wait_for_typing_pause("An approval")
                             _prompt = self.query_one("#prompt", ChatTextArea)
-                            _prompt.disabled = True
                             from .widgets.approval_widget import ApprovalWidget
 
                             approval_w = ApprovalWidget(action_reqs)
@@ -3078,6 +3065,7 @@ def run_textual_interactive(
                                 if approval_w.is_attached:
                                     approval_w.remove()
                                 _prompt.disabled = False
+                                _prompt.focus()
                             if _approved:
                                 # A stop that came with the choice refuses
                                 # the approval, so it grants nothing either.
@@ -3117,6 +3105,23 @@ def run_textual_interactive(
                             # answer and usage come with the resumed run's end.
                             if _hitl_resuming:
                                 continue
+                            if on_media_cb:
+                                await forward_async_writes(
+                                    graph_gateway,
+                                    GraphTarget(
+                                        local_graph=agent, **self._dirs.metadata()
+                                    ),
+                                    thread_id_override or self._conversation_tid,
+                                    _media_sent,
+                                    on_media_cb,
+                                    self._dirs.work_dir,
+                                    since=_turn_started,
+                                    announced=notified_async_runs,
+                                    media_dir=self._dirs.sandbox_media_dir,
+                                    routes=_media_routes,
+                                    received_files=received_files,
+                                    failed_media_copies=state.failed_media_copies,
+                                )
                             # Clean up transient indicators
                             await _preserve_active_narration()
                             await _remove_w(processing_w)
@@ -3161,10 +3166,6 @@ def run_textual_interactive(
                                     )
                                 )
 
-                        elif event_type == "error":
-                            error_msg = event.get("message", "Unknown error")
-                            self._append_system(f"Error: {error_msg}", style="red")
-
                     response = (state.response_text or "").strip()
 
                 except asyncio.CancelledError:
@@ -3179,27 +3180,17 @@ def run_textual_interactive(
                         and on_request_refused is not None
                     ):
                         on_request_refused()
-                    error_msg = str(exc)
                     response = f"Error: {exc}"
+                    self._append_system(response, style="red")
                     if isinstance(exc, (ThreadBusyError, PauseNotClosedError)):
                         # An expected refusal, not a failure: returned (to a
-                        # channel too) in its own wording; the server's error
-                        # event already showed it.
-                        response = error_msg
-                    elif (
-                        "authentication" in error_msg.lower()
-                        or "api_key" in error_msg.lower()
-                    ):
-                        self._append_system(
-                            "Error: API key not configured.",
-                            style="red",
-                        )
+                        # channel too) in its own wording.
+                        response = str(exc)
+                    elif is_key_error(exc):
                         self._append_system(
                             "Run EvoSci onboard to set up your API key.",
                             style="dim",
                         )
-                    else:
-                        self._append_system(f"Error: {exc}", style="red")
                     # A failed stream resumes nothing: its pause is closed.
                     _answers.clear()
                     _hitl_resuming = False
@@ -3330,11 +3321,6 @@ def run_textual_interactive(
                             and len(state.thinking_text) >= _MIN_THINKING_LEN
                         ):
                             on_thinking_cb(state.thinking_text.rstrip())
-                        # Re-anchor so final content is visible, but only
-                        # if the user hasn't scrolled away.
-                        if self._chat_following:
-                            self._anchor_chat(container)
-                        self._new_content_below = False
                         _cleaned_up = True
                     finally:
                         # A cancelled turn, or one whose cleanup failed, closes its
@@ -3432,7 +3418,7 @@ def run_textual_interactive(
                 graph_gateway, _close_target, _close_tid
             )
             await self._acknowledge_rubric(_close_tid)
-            return response
+            return state.with_media_notice(response)
 
         async def _run_turn(
             self,
@@ -3445,8 +3431,11 @@ def run_textual_interactive(
             goal_request: dict[str, Any] | None = None,
             bg_processes: dict[str, dict] | None = None,
             notified_async_runs: dict[str, str] | None = None,
+            on_media_cb: Callable[[str], None] | None = None,
+            received_files: ReceivedFiles | None = None,
             on_request_sent: Callable[[], None] | None = None,
             on_request_refused: Callable[[], None] | None = None,
+            chat: ChannelMessage | None = None,
         ) -> str:
             """Handle a user turn: stream agent response with widgets.
 
@@ -3475,9 +3464,28 @@ def run_textual_interactive(
                     so a notifier can distinguish an unsent interrupted turn.
                 on_request_refused: Called when the gateway refused the turn
                     because the thread is still busy, so a notifier can retry.
+                chat: The chat that answers the turn's approvals and questions,
+                    in place of the widgets.
             """
             response = ""
             load_failed = False
+            chat_prompts: dict[str, Any] = {}
+            stoppable: AbstractContextManager[None] = nullcontext()
+            if chat is not None:
+                stoppable = _ch_mod.chat_can_stop_turn(chat)
+                ask = {"msg": chat, "stop": threading.Event()}
+                self._stop_channel_prompt = partial(
+                    _ch_mod.stop_channel_interaction, **ask
+                )
+                chat_prompts = {
+                    "channel_hitl_fn": partial(_ch_mod.channel_hitl_prompt, **ask),
+                    "channel_ask_user_fn": partial(
+                        _ch_mod.channel_ask_user_prompt,
+                        received_files=received_files,
+                        **ask,
+                    ),
+                    "approve_all_at_start": _ch_mod.channel_session_granted(chat),
+                }
             try:
                 # Foreground turns share the legacy default scope. Reset it at
                 # the turn boundary; scoped channel stop requests remain armed.
@@ -3488,6 +3496,7 @@ def run_textual_interactive(
                 self._turn_started_at = datetime.now()
                 self._status_phase = ResearchPhase.THINKING
                 self._render_status()
+                self.query_one("#chat", VerticalScroll).anchor()
 
                 # Resolve @file mentions — inject file contents before sending to agent.
                 # Use self._dirs (current session) not a startup-captured
@@ -3510,20 +3519,28 @@ def run_textual_interactive(
                     load_failed = True
                     return ""
 
-                response = await self._stream_with_widgets(
-                    message_to_send,
-                    display_text=user_text,
-                    file_warnings=file_warnings,
-                    skip_user_message=skip_user_message,
-                    thread_id_override=thread_id_override,
-                    rubric_mode=rubric_mode,
-                    goal_request=goal_request,
-                    bg_processes=bg_processes,
-                    notified_async_runs=notified_async_runs,
-                    on_request_sent=on_request_sent,
-                    on_request_refused=on_request_refused,
-                )
+                with stoppable:
+                    response = await self._stream_with_widgets(
+                        message_to_send,
+                        display_text=user_text,
+                        file_warnings=file_warnings,
+                        skip_user_message=skip_user_message,
+                        thread_id_override=thread_id_override,
+                        rubric_mode=rubric_mode,
+                        goal_request=goal_request,
+                        bg_processes=bg_processes,
+                        notified_async_runs=notified_async_runs,
+                        on_request_sent=on_request_sent,
+                        on_request_refused=on_request_refused,
+                        on_media_cb=on_media_cb,
+                        received_files=received_files,
+                        **chat_prompts,
+                    )
             except asyncio.CancelledError:
+                if self._stop_channel_prompt is not None:
+                    # As in ``_process_channel_message``: closing the app must
+                    # not wait for the chat's answer.
+                    self._stop_channel_prompt()
                 self._append_system("\nInterrupted by user", style="dim italic #ffe082")
             finally:
                 self._status_phase = ResearchPhase.IDLE
@@ -3533,6 +3550,7 @@ def run_textual_interactive(
                     # Kept until here: Ctrl+C must still find this turn, and
                     # nothing else may take the app before its queue is sent.
                     self._run_task = None
+                    self._stop_channel_prompt = None
                     self._busy = False
                     # Ctrl+C empties the queue, so after a stop this sends what
                     # was entered since; a failed load would be retried per entry.
@@ -3562,7 +3580,9 @@ def run_textual_interactive(
                 return
             if not _ch_mod._claim_or_complete_channel_request(msg):
                 return
-            _ch_mod.remember_channel_origin(self._conversation_tid, msg)
+            received_files = _ch_mod.remember_channel_origin(
+                self._conversation_tid, msg
+            )
             prompt_stop = threading.Event()
             try:
                 # Taken in the step that checked it: nothing ran in between.
@@ -3574,11 +3594,12 @@ def run_textual_interactive(
                 )
                 self._turn_started_at = datetime.now()
                 self._status_phase = ResearchPhase.THINKING
+                container = self.query_one("#chat", VerticalScroll)
+                container.anchor()
                 await self._refresh_status_snapshot(msg.content)
                 self._render_status()
 
                 # Mount user message first, then "Received" label
-                container = self.query_one("#chat", VerticalScroll)
                 await container.mount(UserMessage(msg.content))
                 self._append_system(
                     f"[{msg.channel_type}: Received from {msg.sender}]",
@@ -3588,15 +3609,20 @@ def run_textual_interactive(
                 # Build channel callbacks (fire-and-forget to avoid blocking UI)
                 def _send_to_channel(coro, label: str) -> None:
                     loop = _ch_mod._bus_loop
-                    if not loop:
+                    try:
+                        if loop is None:
+                            raise RuntimeError("Channel loop is unavailable")
+                        future = asyncio.run_coroutine_threadsafe(coro, loop)
+                    except RuntimeError as exc:
+                        coro.close()
+                        _channel_logger.debug("%s send failed: %s", label, exc)
                         return
-                    future = asyncio.run_coroutine_threadsafe(coro, loop)
                     future.add_done_callback(
                         lambda f: (
                             _channel_logger.debug(
                                 f"{label} send failed: {f.exception()}"
                             )
-                            if f.exception()
+                            if not f.cancelled() and f.exception()
                             else None
                         )
                     )
@@ -3646,10 +3672,6 @@ def run_textual_interactive(
                     return _ch_mod.channel_hitl_prompt(
                         action_requests, msg, stop=prompt_stop, **kwargs
                     )
-
-                from ..stream.display import received_media_state
-
-                received_files = received_media_state(msg.media)
 
                 def _channel_ask_user(ask_user_data: dict) -> dict:
                     """Send ask_user questions to channel user and wait for reply.
@@ -3749,6 +3771,10 @@ def run_textual_interactive(
             """Copy mouse-selected text to clipboard on release."""
             copy_selection_to_clipboard(self)
 
+        def copy_to_clipboard(self, text: str) -> None:
+            """Textual's own copy shortcut (Cmd+C in some terminals) calls this too."""
+            super().copy_to_clipboard(encodable(text))
+
         # ── Input handling ─────────────────────────────────────
 
         async def on_chat_text_area_submitted(
@@ -3794,7 +3820,9 @@ def run_textual_interactive(
             self._start_turn(text)
 
         def _start_turn(self, text: str, **kwargs: Any) -> None:
-            """Schedule a turn that owns the app from this step on."""
+            """Schedule a turn the user asked for here; it owns the app from this
+            step on."""
+            _ch_mod.ask_at_terminal(self._conversation_tid)
             self._own_app(self._run_turn(text, **kwargs))
 
         def _own_app(self, turn: Coroutine[Any, Any, Any]) -> None:
@@ -3885,6 +3913,7 @@ def run_textual_interactive(
                 return
             parts: list[tuple[str, str]] = []
             for msg in self._queued_messages:
+                msg = " ".join(msg.split())
                 preview = msg if len(msg) <= 60 else msg[:57] + "\u2026"
                 parts.append(("\u276f ", "bold"))
                 parts.append((preview, ""))
@@ -4106,6 +4135,7 @@ def run_textual_interactive(
                 )
                 return
 
+            self._give_way_to_typing(Paste(text))
             prompt = self.query_one("#prompt", ChatTextArea)
             prompt.insert(text)
             prompt.focus()
@@ -4116,6 +4146,8 @@ def run_textual_interactive(
             if not (comp_widget.display and self._comp_items):
                 # Try to trigger completions from current input
                 prompt = self.query_one("#prompt", ChatTextArea)
+                if prompt.disabled:
+                    return
                 prompt.focus()
                 text = prompt.value
                 if text.startswith("/"):
@@ -4209,14 +4241,7 @@ def run_textual_interactive(
         def _hide_completions(self) -> None:
             self._comp_items = []
             self._comp_index = -1
-            self._comp_last_height = 0
-            comp_widget = self.query_one("#completions", Static)
-            was_visible = comp_widget.display
-            comp_widget.display = False
-            # Called on every ordinary input change — only a popup that was
-            # actually visible changed the chat viewport.
-            if was_visible:
-                self.call_after_refresh(self._normalize_chat_after_popup)
+            self.query_one("#completions", Static).display = False
 
         def _completion_max_rows(self) -> int:
             return _completion_row_budget(int(getattr(self.size, "height", 0) or 0))
@@ -4226,19 +4251,6 @@ def run_textual_interactive(
                 self._comp_items, self._comp_index, self._completion_max_rows()
             )
             self.query_one("#completions", Static).update(comp_text)
-            # Selection-only navigation keeps the height — skip the (cheap
-            # but per-keystroke) normalize unless the viewport can change.
-            n_lines = len(comp_text.plain.splitlines()) if comp_text.plain else 0
-            if n_lines != self._comp_last_height:
-                self._comp_last_height = n_lines
-                self.call_after_refresh(self._normalize_chat_after_popup)
-
-        def _normalize_chat_after_popup(self) -> None:
-            try:
-                container = self.query_one("#chat", VerticalScroll)
-            except Exception:
-                return
-            _normalize_chat_scroll(container)
 
         # ── Slash commands ─────────────────────────────────────
 
@@ -4255,6 +4267,7 @@ def run_textual_interactive(
                 return
             # Echo the command so the user sees what they ran
             self._append_system(command.strip(), style="cyan")
+            self.query_one("#chat", VerticalScroll).anchor()
 
             # Block new user input while the command runs (important for slow
             # commands like /compact that call an LLM internally).
@@ -4474,9 +4487,8 @@ def run_textual_interactive(
             await container.mount(
                 SystemMessage("── End of history ──", msg_style="dim")
             )
-            # Anchor so the viewport pins to the bottom as Markdown-heavy
-            # AssistantMessages finish their async layout reflows.
-            self._anchor_chat(container)
+            # Markdown finishes its layout later: the end stays in view.
+            container.anchor()
 
         # ── Quit handling ──────────────────────────────────────
 
@@ -4730,6 +4742,7 @@ def run_textual_interactive(
         def _render_status(self) -> None:
             try:
                 status = self.query_one("#status", Static)
+                chat = self.query_one("#chat", VerticalScroll)
             except NoMatches:
                 # The 1 s refresh can fire while the app is being torn down.
                 return
@@ -4751,9 +4764,9 @@ def run_textual_interactive(
                 (hint_label, hint_style),
             )
             if (
-                self._busy
+                self._run_task is not None
                 and self._status_phase != ResearchPhase.THINKING
-                and self._new_content_below
+                and not chat.is_vertical_scroll_end
             ):
                 hint.append(" │ ", style=f"on {STATUS_BAR_BG} {STATUS_DIM}")
                 hint.append(

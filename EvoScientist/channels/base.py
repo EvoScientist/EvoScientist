@@ -24,10 +24,11 @@ from ..paths import file_tool_path
 from ..runtime import AsyncRuntime
 from .bus.events import InboundMessage, OutboundMessage
 from .capabilities import ChannelCapabilities
+from .config import register_config_secrets
 from .debug import TraceMixin, debug_trace_enabled
 from .formatter import UnifiedFormatter
 from .interaction import is_slash_command
-from .logging_caps import scrub_url_secrets
+from .logging_caps import redact_secrets
 from .plugin import ChannelMeta, ChannelPlugin
 
 _logger = logging.getLogger(__name__)
@@ -157,7 +158,8 @@ def classify_media(ext: str) -> str | None:
 def media_path(media_dir: Path, filename: str) -> Path:
     """Ensure *media_dir* exists and return a path inside it."""
     media_dir.mkdir(parents=True, exist_ok=True)
-    return media_dir / filename
+    # All that Windows refuses in a name, the separators included.
+    return media_dir / re.sub(r'[\x00-\x1f\\/:*?"<>|]', "_", filename)
 
 
 # Fixed allowance for prefixes added by current and future channel callers.
@@ -221,9 +223,8 @@ async def download_attachment(
     try:
         import httpx
 
-        safe_name = filename.replace("/", "_")
         prefix = f"{channel_name}_" if channel_name else ""
-        local_path = media_path(media_dir, f"{prefix}{safe_name}")
+        local_path = media_path(media_dir, f"{prefix}{filename}")
 
         async with httpx.AsyncClient(proxy=proxy) as client:
             async with client.stream(
@@ -310,6 +311,7 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         self.meta = ChannelMeta(id=self.name, label=self.name.title())
 
         self.config = config
+        register_config_secrets(config)
 
         # Cache STT config at startup to avoid loading it on every message
         from ..config.settings import load_config as _load_cfg
@@ -722,13 +724,18 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         Returns:
             True if sent successfully, False otherwise.
         """
+        from ..stream.display import MediaSnapshot
+
         if not self._is_ready():
             return False
         try:
-            return await self._send_media_impl(recipient, file_path, caption, metadata)
+            sent = await self._send_media_impl(recipient, file_path, caption, metadata)
         except Exception as e:
             _logger.error(f"{self.name} send_media error: {e}")
             return False
+        if isinstance(file_path, MediaSnapshot):
+            file_path.delete()
+        return sent
 
     async def _send_media_impl(
         self,
@@ -1312,7 +1319,7 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
                 break
             except ChannelError as e:
                 # Shown in the CLI's channel panel, which bypasses logging.
-                self._startup_error = scrub_url_secrets(str(e))
+                self._startup_error = redact_secrets(str(e))
                 self._startup_event.set()
                 self._trace_event(
                     "channel_fatal_error",

@@ -65,12 +65,15 @@ async def _exit(middleware, state, *, sync):
 
 
 @pytest.mark.parametrize("sync", [True, False])
+@pytest.mark.parametrize("text", ["hi", "half an emoji \ud83d"])
 async def test_a_turn_launches_a_worker_and_remembers_where_it_ended(
-    tmp_path, recorder, sync
+    tmp_path, recorder, sync, text
 ):
     middleware = _middleware(tmp_path, recorder)
-    update = await _exit(middleware, {"messages": TURN}, sync=sync)
-    assert len(recorder.launched) == 1
+    turn = [HumanMessage(text, id="h1"), TURN[1]]
+    update = await _exit(middleware, {"messages": turn}, sync=sync)
+    [context] = recorder.launched
+    assert text.replace("\ud83d", "\ufffd") in str(context.trajectory)
     assert update == {"_memory_last_exit": "a1"}
 
 
