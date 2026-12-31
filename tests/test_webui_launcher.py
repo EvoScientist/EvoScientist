@@ -20,6 +20,8 @@ from EvoScientist.deploy import webui as webui_mod
 
 NODE = "/opt/node/bin/node"
 APP = "/data/tools/webui/0.3.1"
+# Marks in the printed lines where wait_ready() ran.
+WAIT_READY = "<wait_ready>"
 
 
 @pytest.fixture(autouse=True)
@@ -203,6 +205,8 @@ def _run_webui_once(
     )
 
     def _wait_ready(self, *a, **k):
+        # On the output's timeline: the real one opens the browser.
+        captured["printed"].append(WAIT_READY)
         _deliver("readiness")
         return self._result()
 
@@ -507,8 +511,8 @@ def test_the_webui_launcher_shows_the_workspaces_sandbox(monkeypatch, terminal, 
     assert any(ALLOW_SENTENCE in line for line in after) is (reply is None)
     if terminal:
         lines = [i for i, line in enumerate(printed) if "top-level command" in line]
-        # The banner follows the browser's opening.
-        assert lines[0] < banner[0]
+        # Answered before wait_ready() opens the browser.
+        assert lines[0] < printed.index(WAIT_READY)
 
 
 def test_no_public_bind_warning_when_backend_on_loopback(monkeypatch):
