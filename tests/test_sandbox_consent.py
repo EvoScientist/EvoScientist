@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import logging
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -301,7 +302,9 @@ def _start(monkeypatch, *, view, interactive=True, reply=True):
         def __init__(self, message, **_k):
             events.append("asked")
 
-        def ask(self):
+        def unsafe_ask(self):
+            if reply is None:
+                raise KeyboardInterrupt  # Ctrl+C at the prompt
             return reply
 
     monkeypatch.setattr(
@@ -365,6 +368,43 @@ def test_the_first_start_at_a_terminal_asks_before_the_ui(
     if asked:
         assert "top-level command only" in text
     assert read_config_mapping().get(KEY) is stored
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="raises a POSIX stop signal")
+@pytest.mark.parametrize("stop", ["SIGTERM", "SIGHUP", "Ctrl+C"])
+def test_a_stop_signal_at_the_question_still_stops_the_command(
+    monkeypatch, config_file, stop
+):
+    """The terminal WebUI asks under its stop-signal guard: a signal there
+    stops it as before; only the Ctrl+C key leaves the answer open."""
+    import signal
+
+    import questionary
+
+    from EvoScientist.cli.sandbox_notice import ask_unattended_consent
+    from EvoScientist.deploy.stop_signals import interrupt_on_stop_signals
+
+    class Confirm:
+        def __init__(self, *_a, **_k):
+            pass
+
+        def unsafe_ask(self):
+            if stop == "Ctrl+C":
+                raise KeyboardInterrupt  # what the key does at the prompt
+            signal.raise_signal(getattr(signal, stop))
+            return True
+
+    monkeypatch.setattr(questionary, "confirm", Confirm)
+    out = Console(file=io.StringIO())
+
+    with interrupt_on_stop_signals():
+        if stop == "Ctrl+C":
+            ask_unattended_consent(ASKING, dangerous=False, out=out)
+        else:
+            with pytest.raises(KeyboardInterrupt):
+                ask_unattended_consent(ASKING, dangerous=False, out=out)
+
+    assert KEY not in read_config_mapping()
 
 
 def test_a_failed_save_says_how_to_save_and_the_start_goes_on(monkeypatch, config_file):

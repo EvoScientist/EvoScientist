@@ -89,8 +89,10 @@ def ask_unattended_consent(view: View | None, *, dangerous: bool, out: Any) -> N
     Asked when the server's answer for the workspace (*view*) says so; with
     no answer (no server needed, or an older one), when no sandbox can run
     on this platform at all, outside ``dangerous_mode``, and the setting is
-    not answered. Ctrl+C stores nothing; a save that fails says so and how
-    to save it, and the start goes on."""
+    not answered. Ctrl+C stores nothing; a stop signal (SIGTERM, SIGHUP)
+    still stops the command; a save that fails says so and how to save it,
+    and the start goes on."""
+    from ..deploy.stop_signals import stop_signalled
     from ..sandbox import consent, launcher
 
     if view is not None:
@@ -114,10 +116,17 @@ def ask_unattended_consent(view: View | None, *, dangerous: bool, out: Any) -> N
 
     out.print(f"[yellow]⚠ {escape(why)}[/yellow]")
     out.print(escape(QUESTION))
-    answer = questionary.confirm(
-        "Allow runs nobody approves to run commands without a sandbox?",
-        default=False,
-    ).ask()
+    try:
+        # Not .ask(): it reads every KeyboardInterrupt as a cancel, also the
+        # one a stop signal raises (deploy/stop_signals.py).
+        answer = questionary.confirm(
+            "Allow runs nobody approves to run commands without a sandbox?",
+            default=False,
+        ).unsafe_ask()
+    except KeyboardInterrupt:
+        if stop_signalled():
+            raise
+        answer = None
     if answer is None:
         out.print("[dim]Not answered; the next start asks again.[/dim]")
         return

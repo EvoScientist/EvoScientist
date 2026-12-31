@@ -480,8 +480,8 @@ def test_the_webui_launcher_shows_the_workspaces_sandbox(monkeypatch, terminal):
         def __init__(self, message, **_k):
             asked.append(message)
 
-        def ask(self):
-            return None  # Ctrl+C: nothing is stored
+        def unsafe_ask(self):
+            raise KeyboardInterrupt  # Ctrl+C: nothing is stored
 
     monkeypatch.setattr(questionary, "confirm", Confirm)
     captured = _run_webui_once(monkeypatch, _make_config())
