@@ -15,6 +15,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from prompt_toolkit.application import create_app_session
+from prompt_toolkit.input import DummyInput
+from prompt_toolkit.output import DummyOutput
 
 from EvoScientist.deploy import webui as webui_mod
 
@@ -501,7 +504,9 @@ def test_the_webui_launcher_shows_the_workspaces_sandbox(monkeypatch, terminal, 
     monkeypatch.setattr(
         "EvoScientist.config.settings.set_config_values", lambda _c: (None, {})
     )
-    captured = _run_webui_once(monkeypatch, _make_config(), interactive=terminal)
+    # The question reads the terminal first; Windows has no console here.
+    with create_app_session(input=DummyInput(), output=DummyOutput()):
+        captured = _run_webui_once(monkeypatch, _make_config(), interactive=terminal)
 
     printed = captured["printed"]
     assert any("Sandbox: off. Why." in line for line in printed)
