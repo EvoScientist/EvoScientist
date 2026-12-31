@@ -145,6 +145,17 @@ def test_discarded_output_ends_its_calls_and_says_so(tmp_path, kind, said):
         ("grep", {"pattern": "TODO", "path": "/src"}, "grep(TODO, /src)"),
         ("tavily_search", {"query": "protein"}, "tavily_search(protein)"),
         ("tavily_search", {}, "tavily_search"),
+        ("tool_search", {"query": "post a message"}, "tool_search(post a message)"),
+        (
+            "start_async_task",
+            {"description": "Draft it", "subagent_type": "writing-agent"},
+            "start_async_task(writing-agent: Draft it)",
+        ),
+        (
+            "update_async_task",
+            {"task_id": "t1", "message": "Use seed 2\nand rerun"},
+            "update_async_task(Use seed 2)",
+        ),
     ],
 )
 def test_tool_title_names_what_the_call_is_about(name, args, title):

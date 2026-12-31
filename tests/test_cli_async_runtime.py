@@ -4,11 +4,14 @@ import asyncio
 import threading
 
 import pytest
+import typer
 from typer.testing import CliRunner
 
 import EvoScientist.cli.commands  # noqa: F401 - registers commands on app
 from EvoScientist.cli import commands
 from EvoScientist.cli._app import app
+from EvoScientist.cli.tui_runtime import STREAM_CANCEL_SETTLE_TIMEOUT
+from EvoScientist.gateway.server import _CANCEL_SECONDS
 
 
 @pytest.mark.parametrize("args", [["sessions"], ["sessions", "stats"]])
@@ -102,30 +105,22 @@ def test_channel_setup_shares_and_closes_cli_runtime(monkeypatch):
     )
 
 
-def test_cli_reports_runtime_close_timeout_without_raw_exception(monkeypatch):
+def test_cli_reports_runtime_close_timeout_and_keeps_the_exit_code(monkeypatch):
     class _TimeoutRuntime:
-        def run_sync(self, factory):
-            return asyncio.run(factory())
+        def __init__(self, *, cancellation_timeout):
+            # Between the server's time to confirm a stop and the turn's to settle.
+            assert _CANCEL_SECONDS < cancellation_timeout < STREAM_CANCEL_SETTLE_TIMEOUT
+
+        def run_sync(self, _factory):
+            raise typer.Exit(3)
 
         def close(self):
             raise TimeoutError("executor work still active")
 
-    async def fake_db_stats():
-        return {
-            "db_path": "/tmp/sessions.db",
-            "size_bytes": 0,
-            "thread_count": 0,
-            "checkpoint_count": 0,
-            "write_count": 0,
-            "top_threads": [],
-        }
-
     monkeypatch.setattr(commands, "AsyncRuntime", _TimeoutRuntime)
-    monkeypatch.setattr("EvoScientist.sessions.db_stats", fake_db_stats)
 
     result = CliRunner().invoke(app, ["sessions", "stats"])
 
-    assert result.exit_code == 1
-    assert "Async runtime shutdown did not complete" in result.output
-    assert "executor work still active" in result.output
-    assert not isinstance(result.exception, TimeoutError)
+    assert result.exit_code == 3
+    assert "Warning: Async runtime shutdown did not complete" in result.stderr
+    assert "executor work still active" in result.stderr

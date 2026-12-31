@@ -124,7 +124,7 @@ def parse_args():
         "--dm-policy",
         choices=["open", "allowlist"],
         default="open",
-        help="Direct-message policy (default: open)",
+        help="Direct-message policy (default: open); --allow applies to both",
     )
     personal.add_argument(
         "--group-policy",

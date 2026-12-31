@@ -1,5 +1,7 @@
 """Shared UI helpers for skill-management commands (picker used by /evoskills)."""
 
+from rich.markup import escape
+
 from ..stream.console import console
 
 
@@ -65,7 +67,7 @@ def _pick_skills_interactive(
         ]
         if not filtered:
             console.print(
-                f"[yellow]No skills found with tag: {pre_filter_tag}[/yellow]"
+                f"[yellow]No skills found with tag: {escape(pre_filter_tag)}[/yellow]"
             )
             tag_counter: Counter[str] = Counter()
             for s in index:
@@ -74,7 +76,7 @@ def _pick_skills_interactive(
             if tag_counter:
                 sorted_tags = sorted(tag_counter.items(), key=lambda x: (-x[1], x[0]))
                 tags_str = ", ".join(f"{tag} ({count})" for tag, count in sorted_tags)
-                console.print(f"[dim]Available tags: {tags_str}[/dim]")
+                console.print(f"[dim]Available tags: {escape(tags_str)}[/dim]")
             return []
     else:
         tag_counter = Counter()

@@ -665,7 +665,7 @@ def _submit_create(
     _write_skill_folder(
         memory_dir,
         skill_name,
-        f"Use when testing the {skill_name} draft.",
+        f"Use when testing the {skill_name} [draft].",
         f"# {skill_name}\n\nSteps.",
     )
     result = submit_autoskill_proposal(
@@ -4529,9 +4529,17 @@ def test_autoskills_list_renders_metadata_without_draft_bodies(tmp_path, monkeyp
 
     output = _command_output(rendered)
     assert "metadata-only" in output
-    assert "Use when testing the metadata-only draft." in output
+    assert "Use when testing the metadata-only [draft]." in output
     assert "Steps." not in output
     assert "body that list must not render" not in output
+
+
+def test_autoskills_help_shows_the_optional_arguments(tmp_path):
+    from EvoScientist.commands.implementation.autoskills import AutoSkillsCommand
+
+    ctx, _messages, rendered = _command_context(tmp_path, tmp_path)
+    asyncio.run(AutoSkillsCommand().execute(ctx, []))
+    assert "approve <id> [scope]" in _command_output(rendered)
 
 
 def test_autoskills_review_renders_only_the_named_draft(tmp_path, monkeypatch):

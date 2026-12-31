@@ -392,7 +392,7 @@ description: Utility
 
 
 # =============================================================================
-# _fold_expert_subagents (name-collision guard shared by both construction paths)
+# _fold_expert_subagents (name-collision guard)
 # =============================================================================
 
 
@@ -402,10 +402,6 @@ def _spec(name: str) -> dict:
 
 
 class TestFoldExpertSubagents:
-    """Both ``_build_base_kwargs`` and ``load_mcp_and_build_kwargs`` delegate
-    to ``_fold_expert_subagents``, so testing the helper directly covers the
-    "same behaviour in both paths" reviewer requirement."""
-
     def test_appends_expert_specs_when_no_collisions(self, workspace):
         from EvoScientist.EvoScientist import _fold_expert_subagents
 
