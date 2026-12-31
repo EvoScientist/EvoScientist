@@ -573,13 +573,14 @@ def _fresh_sandbox(monkeypatch, tmp_path):
     yield from fresh_sandbox(monkeypatch, tmp_path)
 
 
-@pytest.mark.parametrize("readable", [True, False])
+@pytest.mark.parametrize("case", ["readable", "unreadable", "config edited"])
 @pytest.mark.usefixtures("_fresh_sandbox")
 def test_register_workspace_route_answers_the_projects_sandbox(
-    server, secret, monkeypatch, workspace, readable
+    server, secret, monkeypatch, workspace, case
 ):
+    import EvoScientist.EvoScientist as agent_module
     from EvoScientist import backends
-    from EvoScientist.EvoScientist import _get_default_backend
+    from EvoScientist.EvoScientist import _ensure_config, _get_default_backend
     from EvoScientist.sandbox import message
     from tests.fakes.sandbox import use_launcher
 
@@ -588,6 +589,13 @@ def test_register_workspace_route_answers_the_projects_sandbox(
 
     monkeypatch.setattr(workspace_setup, "register_workspace", register)
     launcher = use_launcher(monkeypatch, _Counted())
+    readable = case != "unreadable"
+    if case == "config edited":
+        # The server's graphs keep the config they started with; dangerous_mode
+        # set since then takes a restart, so the answer must not say it.
+        monkeypatch.setattr(agent_module, "_config", None)
+        assert not _ensure_config().dangerous_mode
+        monkeypatch.setenv("EVOSCIENTIST_DANGEROUS_MODE", "true")
     if not readable:
 
         def broken(*_a, **_k):

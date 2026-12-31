@@ -329,8 +329,14 @@ async def register_workspace(request: Request) -> JSONResponse:
     cfg = await asyncio.to_thread(get_effective_config)
     exposure = {"host": cfg.langgraph_dev_host, "tunnel": tunnel_host() is not None}
     # Before the setup, whose chat graph build then reads the same cached
-    # state.
-    sandbox = await asyncio.to_thread(_sandbox_answer, workspace, cfg.dangerous_mode)
+    # state, with the config the graphs were built with (a dangerous_mode set
+    # since then applies after a restart).
+    from EvoScientist.EvoScientist import _ensure_config
+
+    graphs_cfg = await asyncio.to_thread(_ensure_config)
+    sandbox = await asyncio.to_thread(
+        _sandbox_answer, workspace, graphs_cfg.dangerous_mode
+    )
     try:
         async with workspace_setup.registration_lock():
             if (refused := await _moving_away(workspace)) is not None:
