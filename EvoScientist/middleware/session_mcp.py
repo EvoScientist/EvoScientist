@@ -2,11 +2,12 @@
 
 The tools live in the server's memory (``mcp.session_sets``), keyed by thread
 id, and change while a graph is cached: they are added at each model call and
-executed here, since the graph was built without them. While a set is open, a
-tool of ``mcp.yaml`` gives way to the editor's of the same name: its server can
-connect in the middle of a chat that uses the editor's. An async sub-agent
-uses the set of the thread that launched it. Once a set has closed, calls to
-its tools get an error that says so, and the agent carries on.
+executed here, since the graph was built without them. A tool of ``mcp.yaml``
+gives way to the editor's of the same name: its server can connect in the
+middle of a chat that uses the editor's. An async sub-agent uses the set of
+the thread that launched it. Once a set has closed, calls to its tools get an
+error that says so, unless ``mcp.yaml`` has a tool of that name, and the agent
+carries on.
 """
 
 from __future__ import annotations
