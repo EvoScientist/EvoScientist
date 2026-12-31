@@ -470,11 +470,13 @@ def test_the_first_start_at_a_terminal_asks_before_the_ui(
 @pytest.mark.parametrize(
     ("typed_ahead", "answer", "stored"),
     [
-        ("why is the sky blue\r", "n", False),
-        ("\r", "y", True),
+        ("why is the sky blue\r", "n\r", False),
+        ("\r", "y\r", True),
         ("why\x03", "", None),  # Ctrl+C
+        # Typed on after the question opened: a y in it is no answer.
+        ("why is the", " sky blue\x03", None),
     ],
-    ids=["a message", "Enter", "Ctrl+C"],
+    ids=["a message", "Enter", "Ctrl+C", "a sentence going on"],
 )
 def test_what_is_typed_while_the_server_starts_is_no_answer(
     monkeypatch, config_file, typed_ahead, answer, stored

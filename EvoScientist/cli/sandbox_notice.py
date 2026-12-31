@@ -134,6 +134,9 @@ def ask_unattended_consent(exposure: Any, *, dangerous: bool, out: Any) -> Any:
         answer = questionary.confirm(
             "Allow runs nobody approves to run commands without a sandbox?",
             default=False,
+            # Enter answers, not the y or n key itself: a sentence typed on
+            # after the question opened ("why is the sky...") must not.
+            auto_enter=False,
         ).unsafe_ask()
     except (KeyboardInterrupt, EOFError):  # Ctrl+C, Ctrl+D
         if stop_signalled():
