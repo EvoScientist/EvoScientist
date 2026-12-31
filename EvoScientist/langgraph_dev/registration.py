@@ -407,9 +407,9 @@ def sandbox_off(exposure: ServerExposure | None) -> View | None:
 
 
 def asks_unattended_consent(exposure: ServerExposure | None) -> bool:
-    """Whether a start with a person at the terminal asks for consent to
-    unattended runs without a sandbox, by the server's answer for the
-    registered project; False for an older server's answer."""
+    """Whether the server's answer for the registered project calls for
+    asking the user's consent to unattended runs without a sandbox; False
+    for an older server's answer, which says nothing about its sandbox."""
     return (
         exposure is not None and exposure.sandbox is not None and exposure.sandbox.asks
     )

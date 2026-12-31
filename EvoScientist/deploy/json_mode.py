@@ -22,12 +22,13 @@ Events:
   in ``warnings``, which an app shows at every start; under
   ``dangerous_mode`` the sandbox line joins the DANGEROUS MODE warning
   instead.
-  ``ask_unattended_consent`` (a boolean, always there) is true exactly when
-  a start at a terminal would ask the user whether runs nobody approves
-  may run commands without a sandbox: the backend runs this workspace's
-  commands without one, not for ``dangerous_mode`` or the official Docker
-  image, and ``allow_unattended_without_sandbox`` is not answered. False
-  also for a backend that does not report its sandbox. An app that asks
+  ``ask_unattended_consent`` (a boolean, always there) is true when the app
+  should ask the user whether runs nobody approves may run commands without
+  a sandbox: the backend runs this workspace's commands without one, not for
+  ``dangerous_mode`` or the official Docker image, and
+  ``allow_unattended_without_sandbox`` is not answered. False for a backend
+  that does not report its sandbox (a start at a terminal then asks only on
+  a platform with no sandbox at all). An app that asks
   stores the answer with ``EvoSci config set allow_unattended_without_sandbox
   true`` (or ``false``).
   ``url`` is where the backend answers: this data folder's backend is
