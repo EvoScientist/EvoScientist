@@ -18,6 +18,7 @@ Usage:
 
 import logging
 import os
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -77,6 +78,7 @@ HITL_INTERRUPT_ON: dict[str, bool] = dict.fromkeys(
 # =============================================================================
 
 _config = None
+_config_lock = threading.Lock()
 _chat_model = None
 # Track the (model, provider) binding of _chat_model so cache invalidates
 # when config.model/provider change (e.g. via /model). Without this,
@@ -133,11 +135,17 @@ def _apply_env_from_config(cfg) -> None:
 
 
 def _ensure_config(config=None):
-    """Return cached config.  If *config* is passed, cache and use it."""
+    """Return cached config.  If *config* is passed, cache and use it.
+
+    The first read is under a lock: in the server, a run worker's first graph
+    build and the server's record read it at the same time, and both must see
+    one config (the record's sandbox is the one the graphs run with)."""
     if config is not None:
         set_active_config(config)
     if _config is None:
-        set_active_config(get_effective_config())
+        with _config_lock:
+            if _config is None:
+                set_active_config(get_effective_config())
     return _config
 
 

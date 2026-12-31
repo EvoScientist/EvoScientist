@@ -272,12 +272,14 @@ def record_ccproxy(pid: int, created: float | None) -> None:
 
 def _sandbox_facts() -> dict | None:
     """The server's sandbox facts (:func:`~EvoScientist.sandbox.process_facts`);
-    None when they cannot be read, which leaves them out of the record."""
+    None when they cannot be read, which leaves them out of the record. From
+    the config the graphs build with, not the file as it is now: an edit
+    since the first build reaches neither."""
     from .. import sandbox
-    from ..config import get_effective_config
+    from ..EvoScientist import _ensure_config
 
     try:
-        return sandbox.process_facts(dangerous=get_effective_config().dangerous_mode)
+        return sandbox.process_facts(dangerous=_ensure_config().dangerous_mode)
     except Exception:
         logger.warning("Could not read the server's sandbox.", exc_info=True)
         return None
