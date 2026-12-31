@@ -155,6 +155,10 @@ def request_with_only_tool(request: Any, name: str) -> Any:
     return request.override(tools=tools)
 
 
+def is_mcp_tool(tool: Any) -> bool:
+    return "mcp" in (getattr(tool, "metadata", None) or {})
+
+
 def _tool_name(candidate: Any) -> Any:
     if isinstance(candidate, Mapping):
         # A provider schema names its tool at the top or under "function".

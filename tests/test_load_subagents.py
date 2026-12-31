@@ -8,6 +8,7 @@ or integer values from being misinterpreted as booleans.
 from __future__ import annotations
 
 import textwrap
+from types import SimpleNamespace
 
 import pytest
 
@@ -79,17 +80,18 @@ def test_tool_names_are_deferred_until_the_spec_is_selected(tmp_path, caplog):
     assert "_tool_names" not in subs[0]
 
 
-def test_resolve_subagent_tools_preserves_injected_tools():
-    injected = object()
+def test_resolve_subagent_tools_preserves_injected_tools(caplog):
+    injected = SimpleNamespace(name="injected")
     selected_tool = object()
     subagent = {
         "name": "selected-agent",
         "tools": [injected],
-        "_tool_names": ["available"],
+        "_tool_names": ["available", "injected"],
     }
 
     resolve_subagent_tools(subagent, {"available": selected_tool})
 
+    assert not caplog.records
     assert subagent["tools"] == [injected, selected_tool]
     assert "_tool_names" not in subagent
 

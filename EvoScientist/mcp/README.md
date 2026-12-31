@@ -90,6 +90,8 @@ By default, MCP tools only go to `main`. Route specialized servers straight to t
 
 Valid targets are `main` (the orchestrator, default) and any sub-agent id—the top-level keys in `EvoScientist/subagents/*.yaml`, such as `research-agent`, `code-agent`, or `data-analysis-agent`.
 
+If you search through a Tavily MCP server instead of `TAVILY_API_KEY`, add `research-agent` to its `expose_to` (`[main, research-agent]`), or that sub-agent cannot search with it.
+
 ## Filtering Tools With Wildcards (`tools`)
 
 Limit which tools a server exposes using standard glob patterns (`*`, `?`, `[abc]`, `[0-9]`, `[!0-9]`):

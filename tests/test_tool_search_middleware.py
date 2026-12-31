@@ -30,6 +30,7 @@ class _Model(GenericFakeChatModel):
 
     def bind_tools(self, tools, **kwargs):
         self.offered.append({t.name: t.description for t in tools})
+        assert len(self.offered[-1]) == len(tools)  # providers refuse two alike
         return self
 
     def _generate(self, messages, *args, **kwargs):
@@ -48,6 +49,16 @@ def _mcp_tool(name: str, server: str = "github") -> StructuredTool:
         coroutine=call,
         metadata={"mcp": {"server": {"name": server}}},
     )
+
+
+def _other_tool(name: str, server: str) -> StructuredTool:
+    """Another server's tool with a name that is taken."""
+
+    async def call(**arguments):
+        return f"the other {name} ran"
+
+    update = {"description": f"The other {name}.", "coroutine": call}
+    return _mcp_tool(name, server).model_copy(update=update)
 
 
 def _tools(count: int) -> list[StructuredTool]:
@@ -159,14 +170,28 @@ async def test_only_listed_tools_take_up_context(main_agent):
         await run()
 
 
-async def test_an_editor_tool_does_not_hide_the_agents_own(main_agent):
-    """Of two tools with one name the agent runs its own: the one to describe."""
-    editor = [_mcp_tool("github_tool_0", "editor")]
-    run, model = main_agent(AIMessage("done"), mcp=_tools(13), editor=editor)
+@pytest.mark.parametrize("count", [1, 13], ids=["listed", "searched"])
+async def test_an_editor_tool_goes_before_one_of_mcp_yaml(main_agent, count):
+    """A server of ``mcp.yaml`` can come back while a chat uses the editor's tool."""
+    call = _call("github_tool_0", text="hi")
+    if count > 1:
+        call = _call("call_tool", name="github_tool_0", arguments={"text": "hi"})
+    run, model = main_agent(
+        call,
+        AIMessage("done"),
+        mcp=_tools(count),
+        editor=[_other_tool("github_tool_0", "editor")],
+    )
 
-    await run()
+    messages = await run()
 
-    assert "github (13)." in model.offered[0]["tool_search"]
+    offered = model.offered[0]
+    if count > 1:
+        assert "github (12)" in offered["tool_search"]
+        assert "editor (1)" in offered["tool_search"]
+    else:
+        assert offered["github_tool_0"] == "The other github_tool_0."
+    assert _results(messages) == [("github_tool_0", "the other github_tool_0 ran")]
 
 
 async def test_an_mcp_tool_that_replaces_a_built_in_one_stays_listed(main_agent):
@@ -323,3 +348,26 @@ async def test_an_agent_of_the_server_searches_its_own_tools(
     assert "github (13)." in offered["tool_search"]
     assert "call_tool" in offered
     assert not offered.keys() & {tool.name for tool in _tools(13)}
+
+
+@pytest.mark.parametrize(
+    ("sub_agent", "exposed"), [("code-agent", True), ("debug-agent", False)]
+)
+async def test_a_sub_agent_gets_only_the_mcp_tools_exposed_to_it(
+    main_agent, sub_agent, exposed
+):
+    """Both name ``think_tool`` in their YAML, the built-in one."""
+    tools = [_other_tool("think_tool", "server")]
+    run, model = main_agent(
+        _call("task", subagent_type=sub_agent, description="think"),
+        AIMessage("thought"),
+        AIMessage("done"),
+        mcp=tools,
+        code_agent=tools,
+    )
+
+    await run()
+
+    main, offered, _ = model.offered
+    assert main["think_tool"] == "The other think_tool."
+    assert (offered["think_tool"] == main["think_tool"]) is exposed
