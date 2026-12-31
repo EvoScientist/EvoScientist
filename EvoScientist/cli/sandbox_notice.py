@@ -77,7 +77,8 @@ QUESTION = (
     "inside a quoted payload such as `bash -c '...'` or `ssh host '...'`. The "
     "answer covers every run on this machine without a sandbox, whatever the "
     "reason. Change it any time with `EvoSci config set "
-    "allow_unattended_without_sandbox true` (or false)."
+    "allow_unattended_without_sandbox true` (or false). See "
+    f"{message.docs_link(message.CONSENT_ANCHOR)}"
 )
 
 

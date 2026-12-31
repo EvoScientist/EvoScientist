@@ -23,6 +23,7 @@ DOCS_URL = (
     "https://github.com/EvoScientist/EvoScientist/blob/main/docs/guides/sandbox.md"
 )
 UPGRADE_ANCHOR = "v0-5-0"
+CONSENT_ANCHOR = "unattended-runs"
 
 _ANCHORS: dict[Code, str] = {
     Code.DANGEROUS_MODE: "dangerous-mode",

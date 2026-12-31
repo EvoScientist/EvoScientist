@@ -14,7 +14,7 @@ EvoSci -p "Summarize the attention mechanism into notes.md" \
 - **`stdout` is pure JSONL:** One complete JSON object per line—parse line by line with `json.loads`. Nothing human-formatted is ever written to `stdout`.
 - **`stderr` is human logs:** Status messages, resume hints, and error panels go to `stderr`. Treat `stderr` as diagnostics, not protocol.
 - **Forward-compatible dispatch:** Every object has a `type` field. Ignore unrecognized `type` values and unknown fields so new event types never break your parser.
-- **Unattended by default:** `stream-json` implies `--auto-mode` so runs proceed straight to a terminal `done` (or `error`) event. Pass `--no-auto-mode` to emit `interrupt` / `ask_user` events instead—note that the process then ends immediately (`… → interrupt → done → EOF`) rather than blocking on `stdin` (resuming via `--resume` is experimental).
+- **Unattended by default:** `stream-json` implies `--auto-mode` so runs proceed straight to a terminal `done` (or `error`) event. Where no sandbox runs, such a run's commands need your one-time [consent](sandbox.md#unattended-runs); until then each comes back as a tool result starting with `Error:` that names the command to give it. Pass `--no-auto-mode` to emit `interrupt` / `ask_user` events instead—note that the process then ends immediately (`… → interrupt → done → EOF`) rather than blocking on `stdin` (resuming via `--resume` is experimental).
 
 ## Event Types
 

@@ -46,7 +46,7 @@ def test_every_link_opens_a_section_of_the_guide():
         for platform in ("linux", "darwin", "win32", "freebsd14")
     ]
     anchors += [message.note_anchor(kind) for kind in NoteKind]
-    anchors.append(message.UPGRADE_ANCHOR)
+    anchors += [message.UPGRADE_ANCHOR, message.CONSENT_ANCHOR]
 
     # A new reason or caveat needs its section, and every section is there.
     assert None not in anchors
