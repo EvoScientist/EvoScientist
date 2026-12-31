@@ -91,7 +91,7 @@ def ask_unattended_consent(exposure: Any, *, dangerous: bool, out: Any) -> Any:
     so; with no answer from it (the server was not started or could not be
     used, or predates the answer), when no sandbox can run on this platform
     at all, outside ``dangerous_mode``, and the setting is not answered.
-    Ctrl+C stores nothing; a stop signal (SIGTERM, SIGHUP) still stops the
+    Ctrl+C or Ctrl+D stores nothing; a stop signal (SIGTERM, SIGHUP) still stops the
     command; a save that fails says so and how to save it, and the start
     goes on.
 
@@ -131,7 +131,7 @@ def ask_unattended_consent(exposure: Any, *, dangerous: bool, out: Any) -> Any:
             "Allow runs nobody approves to run commands without a sandbox?",
             default=False,
         ).unsafe_ask()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):  # Ctrl+C, Ctrl+D
         if stop_signalled():
             raise
         answer = None

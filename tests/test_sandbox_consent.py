@@ -453,12 +453,13 @@ def test_the_first_start_at_a_terminal_asks_before_the_ui(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="raises a POSIX stop signal")
-@pytest.mark.parametrize("stop", ["SIGTERM", "SIGHUP", "Ctrl+C"])
+@pytest.mark.parametrize("stop", ["SIGTERM", "SIGHUP", "Ctrl+C", "Ctrl+D"])
 def test_a_stop_signal_at_the_question_still_stops_the_command(
     monkeypatch, config_file, stop
 ):
     """The terminal WebUI asks under its stop-signal guard: a signal there
-    stops it as before; only the Ctrl+C key leaves the answer open."""
+    stops it as before; the Ctrl+C and Ctrl+D keys leave the answer open."""
+    keys = {"Ctrl+C": KeyboardInterrupt, "Ctrl+D": EOFError}
     import signal
 
     import questionary
@@ -471,8 +472,8 @@ def test_a_stop_signal_at_the_question_still_stops_the_command(
             pass
 
         def unsafe_ask(self):
-            if stop == "Ctrl+C":
-                raise KeyboardInterrupt  # what the key does at the prompt
+            if stop in keys:
+                raise keys[stop]  # what the key does at the prompt
             signal.raise_signal(getattr(signal, stop))
             return True
 
@@ -480,7 +481,7 @@ def test_a_stop_signal_at_the_question_still_stops_the_command(
     out = Console(file=io.StringIO())
 
     with interrupt_on_stop_signals():
-        if stop == "Ctrl+C":
+        if stop in keys:
             ask_unattended_consent(
                 ServerExposure(sandbox=ASKING), dangerous=False, out=out
             )
