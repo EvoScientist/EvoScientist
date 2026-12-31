@@ -3649,8 +3649,8 @@ def _main_callback(
                     runtime=async_runtime,
                     graph_gateway=graph_gateway,
                 )
-                # Logged, as the agent's setup hint is: stdout holds the
-                # answer (or the JSON stream). Only when off.
+                # Logged, as the agent's setup hint is, and only when off:
+                # a dim warning in text mode, stderr under stream-json.
                 from .sandbox_notice import session_view
 
                 view = session_view(
