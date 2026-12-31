@@ -1058,6 +1058,26 @@ async def test_skip_replay_raises_when_the_cap_trims_the_quiet_window():
             await events.skip_replay()
 
 
+@pytest.mark.parametrize("ticks", range(5))
+async def test_a_cancel_that_meets_an_envelope_is_not_lost(ticks):
+    arrive = asyncio.Event()
+
+    async def source():
+        await arrive.wait()
+        yield {"n": 0}
+        await asyncio.Event().wait()
+
+    async with _ThreadEvents(source()) as events:
+        reading = asyncio.create_task(events.next_within(5.0))
+        await asyncio.sleep(0)
+        arrive.set()
+        for _ in range(ticks):
+            await asyncio.sleep(0)
+        if reading.cancel():
+            with pytest.raises(asyncio.CancelledError):
+                await reading
+
+
 async def test_skip_replay_keeps_the_end_of_stream():
     clock = _Clock()
     async with _ThreadEvents(

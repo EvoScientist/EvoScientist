@@ -415,6 +415,12 @@ def _run_failure_message(event: Mapping[str, Any]) -> str:
     return f"Run failed: {error}"
 
 
+async def _wait_for(aw: Awaitable[Any], timeout: float) -> Any:
+    """Keep cancellation when a read completes in the same tick on Python 3.11."""
+    async with asyncio.timeout(timeout):
+        return await aw
+
+
 class _ThreadEvents:
     """``stream.events`` read ahead into a queue, so the history replay can be skipped.
 
@@ -432,7 +438,7 @@ class _ThreadEvents:
         first_event_seconds: float | None = None,
         max_seconds: float | None = None,
         clock: Callable[[], float] | None = None,
-        wait_for: Callable[..., Any] = asyncio.wait_for,
+        wait_for: Callable[..., Any] = _wait_for,
     ) -> None:
         self._queue: asyncio.Queue[Any] = asyncio.Queue()
         # None means "read the module constants when skip_replay runs" so
@@ -587,15 +593,10 @@ class _ThreadEvents:
 
     async def next_within(self, seconds: float) -> Any:
         """The next envelope, ``_QUIET`` when none arrives in time, ``None`` at the end."""
-        # ``wait_for`` with no time left times out before ``get`` runs, even
-        # with an envelope queued: take a queued one first.
         try:
-            event = self._queue.get_nowait()
-        except asyncio.QueueEmpty:
-            try:
-                event = await self._wait_for(self._queue.get(), seconds)
-            except TimeoutError:
-                return _QUIET
+            event = await self._wait_for(self._queue.get(), seconds)
+        except TimeoutError:
+            return _QUIET
         if event is None:
             self._queue.put_nowait(None)
             return None
@@ -613,6 +614,34 @@ class _ThreadEvents:
         if isinstance(event, Exception):
             raise event
         return event
+
+
+async def async_run_events(
+    client: LangGraphClient, thread_id: str, run_id: str
+) -> list[GraphEvent]:
+    """A revision uses the same thread. Neither earlier nor later writes belong to it."""
+    start = await client.threads.get_history(
+        thread_id, limit=1, metadata={"run_id": run_id, "source": "input"}
+    )
+    if not start:
+        logger.warning(
+            "No input checkpoint for async run %s on thread %s", run_id, thread_id
+        )
+        return []
+    end = await client.threads.get_history(
+        thread_id, limit=1, metadata={"run_id": run_id}
+    )
+    if not end or end[0].get("next"):
+        logger.info("Async run %s on thread %s did not finish", run_id, thread_id)
+        return []
+    processor = _StreamEventProcessor(StreamEventEmitter(), _SubagentRegistry(), None)
+    return (
+        processor.complete_turn_from_messages(
+            _state_values(end[0]).get("messages"),
+            _state_values(start[0]).get("messages"),
+        )
+        or []
+    )
 
 
 def _messages_from_state(state: ThreadState) -> list[BaseMessage]:
@@ -1894,6 +1923,9 @@ class LangGraphServerGateway:
         headless frontends (``events is None``) have the WARNING log only.
         """
         self._notify(_RECOVERED_TURN_NOTICE)
+
+    async def get_run_events(self, thread_id: str, run_id: str) -> list[GraphEvent]:
+        return await async_run_events(self.thread_store.client, thread_id, run_id)
 
     async def get_process_status(
         self,

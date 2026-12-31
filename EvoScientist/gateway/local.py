@@ -300,6 +300,11 @@ class LocalGraphGateway:
         run = await client.runs.get(thread_id, run_id)
         return run["status"]
 
+    async def get_run_events(self, thread_id: str, run_id: str) -> list[GraphEvent]:
+        from .server import async_run_events
+
+        return await async_run_events(self._dev_server_client(), thread_id, run_id)
+
     async def get_process_status(
         self,
         target: GraphTarget,

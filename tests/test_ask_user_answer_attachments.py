@@ -402,6 +402,14 @@ async def test_channel_question_answer_attachments(
         assert "[from:" not in capsys.readouterr().out
         assert sent == [(src, True) for src in _expected(workspace.root, case)]
         assert not any(path.exists() for path in copies)
+        if case == "unchanged":
+            # A later async notification must still recognise the user's answer.
+            from EvoScientist.stream.display import received_media_state
+
+            followup = channel_mod.NotificationReply(gateway.requests[0].thread_id)
+            assert followup.received_files == received_media_state(
+                [str(workspace.root / "media" / "paper.pdf")]
+            )
         assert channel_mod._message_queue.empty()
         assert channel_mod._reply_registry._pending == {}
     finally:

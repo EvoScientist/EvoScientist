@@ -378,6 +378,11 @@ def _step_channels(
         # Unlike QQ, this provisions a brand-new PersonalAgent app with the
         # required IM permissions attached, then returns app_id + app_secret.
         if ch_name == "feishu":
+            region = None
+            # Both Region prompts default to the saved domain, so pressing
+            # Enter never switches an existing Lark setup to Feishu.
+            saved_domain = getattr(config, "feishu_domain", "") or ""
+            default_region = "lark" if "larksuite" in saved_domain else "feishu"
             scan_choices = [
                 Choice(
                     title="Scan QR code  (recommended — auto-create app, fill App ID & Secret)",
@@ -432,7 +437,7 @@ def _step_channels(
                 region = questionary.select(
                     "Region:",
                     choices=region_choices,
-                    default="feishu",
+                    default=default_region,
                     style=WIZARD_STYLE,
                     qmark=f"  {QMARK}",
                     use_indicator=True,
@@ -481,6 +486,30 @@ def _step_channels(
                         "  [yellow]⚠ Scan did not complete — falling"
                         " back to manual entry.[/yellow]"
                     )
+
+            if not _feishu_scanned:
+                # A failed scan already has the region answer; only manual
+                # entry still needs to ask, defaulting to the saved domain.
+                if region is None:
+                    region_choices = [
+                        Choice(title="Feishu (飞书, mainland China)", value="feishu"),
+                        Choice(title="Lark (overseas)", value="lark"),
+                    ]
+                    region = questionary.select(
+                        "Region:",
+                        choices=region_choices,
+                        default=default_region,
+                        style=WIZARD_STYLE,
+                        qmark=f"  {QMARK}",
+                        use_indicator=True,
+                    ).ask()
+                    if region is None:
+                        raise KeyboardInterrupt()
+                updates["feishu_domain"] = (
+                    "https://open.larksuite.com"
+                    if region == "lark"
+                    else "https://open.feishu.cn"
+                )
 
         # WeChat: pick backend (wecom / wechatmp / personal), then prompt
         # backend-specific fields. Personal-WeChat has no static credentials —
