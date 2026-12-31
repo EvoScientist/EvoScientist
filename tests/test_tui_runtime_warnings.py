@@ -54,40 +54,50 @@ def _aborted(abort):
     return pytest.raises(ValueError, match="interrupted") if abort else nullcontext()
 
 
-@pytest.mark.parametrize("on", [False, True])
-async def test_the_sessions_sandbox_is_a_badge_and_once_a_chat_line_when_off(
-    monkeypatch, workspace, on
+@pytest.mark.parametrize(
+    ("launcher", "line", "shown"),
+    [
+        (None, "Sandbox: off. Why.", True),
+        ("landlock", "Sandbox: commands run under Landlock. Not protected: x/.", True),
+        ("bubblewrap", "Sandbox: commands run under bubblewrap.", False),
+    ],
+)
+async def test_the_sessions_sandbox_is_a_badge_and_once_a_chat_line_when_it_says_more(
+    monkeypatch, workspace, launcher, line, shown
 ):
     """A 20-second toast would be gone before it is read, and the badge
-    hides on narrow terminals: an "off" goes into the chat, once."""
-    from EvoScientist.cli.widgets.system_message import SystemMessage
+    hides on narrow terminals: an "off" or a caveat goes into the chat, once."""
     from EvoScientist.sandbox.message import View
+    from tests.fakes.tui import prepare_app, rubric_gateway, submit, system_lines
 
-    view = View("landlock" if on else None, None, "Sandbox: the line.", "Notice.")
+    views = [View(launcher, None, line, None if launcher else "Notice.")]
     app = await capture_app(monkeypatch, workspace)
     monkeypatch.setattr(
-        "EvoScientist.cli.sandbox_notice.session_view", lambda *_a, **_k: view
+        "EvoScientist.cli.sandbox_notice.session_view", lambda *_a, **_k: views[-1]
     )
 
-    def said() -> int:
-        return sum(
-            "Sandbox: the line." in str(w.render()) for w in app.query(SystemMessage)
-        )
+    def said(text: str) -> int:
+        return sum(text in s for s in system_lines(app))
 
-    badge = "sandbox: landlock" if on else "sandbox: off"
     # Wide enough for the status bar to show the badge.
     async with app.run_test(size=(160, 24)) as pilot:
         await app._agent_loader.await_ready()
         await pilot.pause()
         # What the start-up load shows by itself.
-        assert said() == (0 if on else 1)
-        assert badge in str(app.query_one("#status").render())
+        assert said(line) == shown
+        assert views[0].badge in str(app.query_one("#status").render())
 
-        # /new or /resume reads it again: an unchanged message is not repeated.
-        app._show_sandbox()
-        await pilot.pause()
+        # /new loads the agent again and reads the sandbox again: an
+        # unchanged message is not repeated, a changed one is shown.
+        prepare_app(app, workspace, rubric_gateway())
+        views.append(View(launcher, None, line, "Changed."))
+        await submit(app, "/new")
+        for _ in range(40):
+            await pilot.pause()
+            if said("Changed.") or (not shown and not app._busy):
+                break
 
-        assert said() == (0 if on else 1)
+        assert said("Changed.") == shown, system_lines(app)
 
 
 async def test_tui_session_runs_inside_the_context(monkeypatch, workspace, console):

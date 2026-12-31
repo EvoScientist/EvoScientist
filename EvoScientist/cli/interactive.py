@@ -570,15 +570,15 @@ def cmd_interactive(
 
     def _on_agent_loaded(agent: Any) -> None:
         # The build decided the session's sandbox (or the server answered
-        # it): the badge, and the full line once when it is off.
+        # it): the badge, and the full line once when it says more.
         from .commands import print_sandbox
-        from .sandbox_notice import session_view, show_off_once
+        from .sandbox_notice import session_view, show_once
 
         view = session_view(
             state["dirs"], dangerous=config.dangerous_mode, gateway=graph_gateway
         )
         state["sandbox_badge"] = None if view is None else view.badge
-        show_off_once(view, state["sandbox_said"], print_sandbox)
+        show_once(view, state["sandbox_said"], print_sandbox)
         # The start-up refresh ran without an agent: read the thread's
         # checklists now that state can be read (the badge only; a turn may
         # already be building the rest of the status bar).

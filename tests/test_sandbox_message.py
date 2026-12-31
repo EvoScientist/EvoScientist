@@ -132,6 +132,8 @@ def test_the_agents_python_is_named_only_when_left_out(left_out):
 
     assert (note in line) is left_out
     assert not line.endswith(" ")
+    # Without a caveat the line says no more than the status bar's badge.
+    assert message.view(state).plain is not left_out
 
 
 @pytest.mark.skipif(

@@ -828,9 +828,10 @@ def run_textual_interactive(
             self._schedule_channel_start()
 
         def _show_sandbox(self) -> None:
-            """The badge, and the full line in the chat once when the
-            sandbox is off: a warning toast would be gone in seconds."""
-            from .sandbox_notice import session_view, show_off_once
+            """The badge, and the full line in the chat once when it says
+            more (off, or Landlock's caveats): a warning toast would be gone
+            in seconds."""
+            from .sandbox_notice import session_view, show_once
 
             view = session_view(
                 self._dirs,
@@ -839,10 +840,10 @@ def run_textual_interactive(
             )
             self._sandbox_badge = None if view is None else view.badge
 
-            def show(off: Any) -> None:
-                self._append_system(off.message, style="yellow")
+            def show(said: Any) -> None:
+                self._append_system(said.message, style="yellow")
 
-            show_off_once(view, self._sandbox_said, show)
+            show_once(view, self._sandbox_said, show)
 
         def _on_agent_load_failure(self, exc: BaseException) -> None:
             self._append_system(f"Agent failed to load: {exc}", style="red")

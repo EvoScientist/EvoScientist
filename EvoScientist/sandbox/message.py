@@ -112,8 +112,7 @@ def describe(state: SandboxState, *, platform: str | None = None) -> str:
             parts.append(f"See {docs_link(anchor)}")
         return " ".join(p for p in parts if p)
     assert state.launcher is not None
-    name = _LAUNCHER_NAMES.get(state.launcher, state.launcher.capitalize())
-    parts = [f"Sandbox: commands run under {name}.", skipped]
+    parts = [_on_line(state.launcher), skipped]
     if state.agent_python is None and state.agent_python_note:
         parts.append(
             "The agent's Python environment stays read-only: "
@@ -121,6 +120,11 @@ def describe(state: SandboxState, *, platform: str | None = None) -> str:
         )
     parts.extend(_notes(state))
     return " ".join(p for p in parts if p)
+
+
+def _on_line(launcher: str) -> str:
+    name = _LAUNCHER_NAMES.get(launcher, launcher.capitalize())
+    return f"Sandbox: commands run under {name}."
 
 
 @dataclass(frozen=True)
@@ -152,6 +156,12 @@ class View:
     @property
     def badge(self) -> str:
         return f"sandbox: {self.launcher}" if self.on else "sandbox: off"
+
+    @property
+    def plain(self) -> bool:
+        """On, and the line says no more than the badge: no caveat, no
+        launcher skipped on the way."""
+        return self.launcher is not None and self.line == _on_line(self.launcher)
 
 
 def view(state: SandboxState, *, platform: str | None = None) -> View:

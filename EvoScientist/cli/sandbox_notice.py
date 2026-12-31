@@ -28,10 +28,12 @@ def session_view(dirs: Any, *, dangerous: bool, gateway: Any) -> View | None:
     return message.view(session_sandbox_state(dirs, dangerous=dangerous))
 
 
-def show_off_once(view: View | None, said: set[str], show: Any) -> None:
-    """Hand *show* a sandbox that is off, once per message: ``/new`` and
-    ``/resume`` read the state again, and say only what changed."""
-    if view is None or view.on or view.key in said:
+def show_once(view: View | None, said: set[str], show: Any) -> None:
+    """Hand *show* a sandbox that is off, or on with caveats (Landlock's
+    unprotected paths), once per message: the badge says neither, and hides
+    on a narrow terminal. ``/new`` and ``/resume`` read the state again, and
+    say only what changed."""
+    if view is None or view.plain or view.key in said:
         return
     said.add(view.key)
     show(view)

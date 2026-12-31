@@ -328,16 +328,33 @@ class TestPhaseCMigrated:
         picker.assert_called_once()
 
 
-def test_the_sandbox_is_a_badge_and_once_a_line_when_off(monkeypatch, tmp_path, capsys):
-    """The tests' sandbox is off (no launcher): the toolbar says so once the
-    agent is loaded, and the full line is printed once, not again after
-    ``/new`` loads the agent again."""
+@pytest.mark.parametrize(
+    ("launcher", "line", "count"),
+    [
+        # The tests' own sandbox: off, no launcher.
+        (None, "Sandbox: off.", 1),
+        ("landlock", "Sandbox: commands run under Landlock. Not protected: x/.", 1),
+        ("bubblewrap", "Sandbox: commands run under bubblewrap.", 0),
+    ],
+)
+def test_the_sandbox_is_a_badge_and_once_a_line_when_it_says_more(
+    monkeypatch, tmp_path, capsys, launcher, line, count
+):
+    """The toolbar shows the sandbox once the agent is loaded, and a line that
+    says more than the badge (off, or a caveat) is printed once, not again
+    after ``/new`` loads the agent again."""
     from EvoScientist.cli import interactive
     from EvoScientist.cli._agent_loader import BackgroundAgentLoader
     from EvoScientist.config import EvoScientistConfig
     from EvoScientist.gateway import RuntimeGateways
     from EvoScientist.paths import SessionDirs, Workspace
+    from EvoScientist.sandbox.message import View
 
+    if launcher is not None:
+        monkeypatch.setattr(
+            "EvoScientist.cli.sandbox_notice.session_view",
+            lambda *_a, **_k: View(launcher, None, line),
+        )
     monkeypatch.chdir(tmp_path)
     store = FakeThreadStore(resolved_thread_id="tid", messages=[])
     lines = ["/new"]
@@ -386,9 +403,9 @@ def test_the_sandbox_is_a_badge_and_once_a_line_when_off(monkeypatch, tmp_path, 
 
     shown = plain(capsys.readouterr().out)
     assert len(loaded) == 2
-    assert badges[-1] == [("class:status-bar-warn", "sandbox: off")]
-    assert shown.count("Sandbox: off.") == 1
-    assert "From v0.5.0" in shown
+    assert [b[1] for b in badges[-1]] == [f"sandbox: {launcher or 'off'}"]
+    assert shown.count(line) == count
+    assert ("From v0.5.0" in shown) is (launcher is None)
 
 
 def test_a_session_shows_square_brackets(monkeypatch, tmp_path, capsys):

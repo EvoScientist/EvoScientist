@@ -1,6 +1,6 @@
 # The command sandbox
 
-EvoScientist runs the agent's shell commands in an OS sandbox where one can run. Commands may read everything and use the network, but write only to the workspace and a few folders EvoScientist names. At start-up EvoScientist says which sandbox runs, or why none does, and links the section of this page for that reason.
+EvoScientist runs the agent's shell commands in an OS sandbox where one can run. Commands may read everything and use the network, but write only to the workspace and a few folders EvoScientist names. At start-up EvoScientist says which sandbox runs, or why none does, and links the section of this page for that reason. The interactive CLI and the TUI keep a `sandbox:` badge in the status bar and print the full line once, when it says more than the badge: why the sandbox is off, or what it leaves open on this run (see [below](#landlock-limits)). A badge cannot carry either, and it is hidden on a narrow terminal. `EvoSci deploy` and the WebUI launcher print the line at every start; `-p`, `EvoSci serve` and editors (ACP) speak only when the sandbox is off.
 
 The sections below keep their links when their headings change, so a message from an older release still lands in the right place.
 
@@ -132,7 +132,7 @@ Landlock can only grant folders, not keep part of a granted folder read-only. So
 <a id="landlock-limits"></a>
 ### What Landlock does not protect
 
-The start-up message names these in a word ("Not protected on this run: skills/, media/").
+The start-up line names these in a word ("Not protected on this run: skills/, media/"), also in the interactive CLI and the TUI, where the sandbox is otherwise only a badge.
 
 - **Paths inside the workspace** that are read-only under bubblewrap: the workspace's `skills/` and `media/`, memories placed in the workspace, and listed home-folder files that lie in the workspace.
 - **Folders left out:** a folder from `sandbox_writable_paths` that holds or lies in a read-only path is not writable on such a run.
