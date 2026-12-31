@@ -229,6 +229,8 @@ class EvoScientistAgent:
         # Said to a project's sessions whose commands run without a sandbox,
         # by project key, as the server last answered its registration.
         self._sandbox_notices: dict[str, str | None] = {}
+        # Each folder's registration answer, as the call that made it read it.
+        self._answers: dict[str, Any] = {}
 
     def on_connect(self, conn: Client) -> None:
         self._conn = conn
@@ -241,13 +243,19 @@ class EvoScientistAgent:
     async def _serve(self, folder: Path | None) -> Any:
         """Start or find the server, and register *folder* with it. A request
         cancelled during the call leaves it running: a config read still waits."""
+        from ..langgraph_dev import manager
         from ..langgraph_dev.manager import serve_project
         from ..langgraph_dev.registration import prepare_workdir
+        from ..paths import Workspace
 
         def serve() -> Any:
             if folder is not None:
                 prepare_workdir(folder)
-            return serve_project(self._config, folder)
+            result = serve_project(self._config, folder)
+            if folder is not None:
+                # Read under the lock: the next registration rewrites it.
+                self._answers[Workspace(folder).key] = manager.SERVER_EXPOSURE
+            return result
 
         async def call() -> Any:
             try:
@@ -791,7 +799,6 @@ class EvoScientistAgent:
 
     async def _register(self, folder: Path) -> None:
         """Register *folder* with the server, which makes its assistant."""
-        from ..langgraph_dev import manager
         from ..langgraph_dev.manager import ServerUnusableError
         from ..langgraph_dev.registration import sandbox_off
         from ..paths import Workspace
@@ -806,10 +813,22 @@ class EvoScientistAgent:
             )
         # The server just answered this folder's registration; the turns run
         # there, so its sandbox is theirs.
-        off = sandbox_off(manager.SERVER_EXPOSURE)
-        self._sandbox_notices[Workspace(folder).key] = (
-            None if off is None else off.message
-        )
+        key = Workspace(folder).key
+        off = sandbox_off(self._answers.pop(key, None))
+        notice = None if off is None else off.message
+        said = self._sandbox_notices.get(key)
+        self._sandbox_notices[key] = notice
+        if notice == said:
+            return
+        # A server started again may answer otherwise: the open sessions in
+        # this folder hear the new one, not the old one, still unsaid.
+        for session in self._sessions.values():
+            if session.dirs.workspace.key != key:
+                continue
+            if said in session.notices:
+                session.notices.remove(said)
+            if notice is not None:
+                session.notices.append(notice)
 
     async def set_session_mode(
         self, session_id: str, mode_id: str, **kwargs: Any

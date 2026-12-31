@@ -2934,12 +2934,24 @@ async def test_a_session_whose_commands_run_without_a_sandbox_is_told(
         "notice": None if on else "The notice.",
     }
 
+    other = {"launcher": None, "line": "Another folder's.", "notice": "Its notice."}
+    if not on:
+        other = {"launcher": "bubblewrap", "line": "Another folder's.", "notice": None}
+
     def serve(_config, _folder):
         manager.SERVER_EXPOSURE = ServerExposure.of("127.0.0.1", False, answer)
         return ServerResult(served=True)
 
+    note_drift = agent._note_drift
+
+    def then_another_registration(result):
+        # Another folder registers as soon as the lock is free.
+        note_drift(result)
+        manager.SERVER_EXPOSURE = ServerExposure.of("127.0.0.1", False, other)
+
     monkeypatch.setattr(manager, "SERVER_EXPOSURE", None)
     monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
+    monkeypatch.setattr(agent, "_note_drift", then_another_registration)
 
     sid = (await agent.new_session(cwd=str(tmp_path))).session_id
     await agent.prompt(session_id=sid, prompt=_text("hi"))
@@ -2947,6 +2959,42 @@ async def test_a_session_whose_commands_run_without_a_sandbox_is_told(
     said = editor.messages()
     assert ("Sandbox: the line.\nThe notice." in said) is not on
     assert ("Sandbox: the line." in said) is not on
+    assert "Another folder's." not in said
+
+
+async def test_a_server_started_again_tells_open_sessions_its_new_sandbox(
+    monkeypatch, tmp_path, config
+):
+    """The server stopped, and the one started again answers "off"."""
+    from EvoScientist.langgraph_dev import manager
+    from EvoScientist.langgraph_dev.registration import ServerExposure
+
+    gateway = FakeGraphGateway(stream=scripted_stream([[DONE]] * 2))
+    editor = FakeEditor()
+    agent = await _agent(monkeypatch, config, gateway, editor)
+    answers = [
+        {"launcher": "bubblewrap", "line": "Sandbox: on.", "notice": None},
+        {"launcher": None, "line": "Sandbox: off now.", "notice": "The notice."},
+    ]
+
+    def serve(_config, folder):
+        if folder is not None:  # a registration, not the start alone
+            answer = answers.pop(0)
+            manager.SERVER_EXPOSURE = ServerExposure.of("127.0.0.1", False, answer)
+        return ServerResult(served=True)
+
+    monkeypatch.setattr(manager, "SERVER_EXPOSURE", None)
+    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
+    sid = (await agent.new_session(cwd=str(tmp_path))).session_id
+    await agent.prompt(session_id=sid, prompt=_text("hi"))
+    assert "Sandbox:" not in editor.messages()
+
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.ask", lambda _url: "refused"
+    )
+    await agent.prompt(session_id=sid, prompt=_text("again"))
+
+    assert editor.messages().count("Sandbox: off now.\nThe notice.") == 1
 
 
 @pytest.mark.parametrize("editor_mcp", [False, True])
