@@ -13,7 +13,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from .launcher import Wrapped, make_missing_folders
-from .scope import EVO_ROLES, Entry, Role, WriteScope, way
+from .scope import EVO_ROLES, Entry, Role, WriteScope, protectable, way
 from .state import Code, Reason
 
 # By its full path: a command could put another one on PATH.
@@ -117,16 +117,18 @@ def arguments(scope: WriteScope) -> list[str]:
             rules.append(f"({action} {filters})\n")
 
     reopened, extras = _paths(scope.reopened), _paths(scope.extra)
-    evo = _paths(e for e in scope.protected if e.role in EVO_ROLES)
+    own = _paths(e for e in scope.protected if e.role in EVO_ROLES)
+    protected = [e for e in scope.protected if protectable(e, scope)]
+    evo = _paths(e for e in protected if e.role in EVO_ROLES)
     # A not-writable path inside a writable-again folder (`~/.bashrc` linked
     # into the research environment) is denied again after it.
     again = [
         p
-        for p in _paths(scope.protected)
+        for p in _paths(protected)
         if not _inside(p, extras) and not {*p.parents}.isdisjoint(reopened)
     ]
     rule("allow file-write*", "subpath", _paths(scope.writable))
-    rule("deny file-write*", "subpath", _paths(scope.protected))
+    rule("deny file-write*", "subpath", _paths(protected))
     rule("allow file-write*", "subpath", reopened)
     rule("deny file-write*", "subpath", again)
     if extras:
@@ -141,7 +143,7 @@ def arguments(scope: WriteScope) -> list[str]:
         part
         for entry in (*scope.writable, *scope.protected, *scope.reopened)
         if entry.role not in _MAY_BE_REMADE
-        and (_inside(entry.path, evo) or not _inside(entry.path, extras))
+        and (_inside(entry.path, own) or not _inside(entry.path, extras))
         for part in way(entry.link or entry.path)
     ]
     rule("deny file-write-create file-write-unlink", "literal", fixed)

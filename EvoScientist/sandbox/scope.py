@@ -104,6 +104,20 @@ def resolved(path: str | Path) -> Path:
     return Path(os.path.realpath(os.path.expanduser(str(path))))
 
 
+def protectable(entry: Entry, scope: WriteScope) -> bool:
+    """Whether a launcher keeps a not-writable entry's target read-only. Not
+    the target of a link that is or holds the workspace, which would turn the
+    workspace read-only (`ln -s ~ ~/.zlogin`), nor a folder that a link named
+    as a file leads to; the launcher then keeps only the link itself in place.
+    A link above the entry (a linked home folder) is not the entry's own."""
+    if entry.link is None or not os.path.islink(entry.link):
+        return True
+    work = [e.path for e in scope.writable if e.role is Role.WORKSPACE]
+    if any(w == entry.path or entry.path in w.parents for w in work):
+        return False
+    return not (entry.kind is Kind.FILE and os.path.isdir(entry.path))
+
+
 @dataclass(frozen=True)
 class _Row:
     env: str | None  # the variable that moves it; None: fixed

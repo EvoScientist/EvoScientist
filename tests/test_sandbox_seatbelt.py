@@ -185,6 +185,10 @@ def _allowed(scope: WriteScope, operation: str, path: Path) -> bool:
             "",
             "",
         ),
+        # Started in the folder a listed link points to (`~/.config/fish`).
+        ("linked to the workspace", "ws/f", "ws/skills/f", ""),
+        # Denied again after an extra path, it would turn the workspace read-only.
+        ("memories linked above the workspace, extra", "ws/f other/f", "", ""),
     ],
 )
 def test_the_rules_follow_the_scope(tmp_path, home, case, writable, refused, kept):
@@ -192,14 +196,21 @@ def test_the_rules_follow_the_scope(tmp_path, home, case, writable, refused, kep
     if case.startswith("linked"):
         env = evo["research_env"]
         (env / "conf").mkdir(parents=True)
+        ws.mkdir()
         startup = [f.entry for f in listed_files() if f.entry.role is Role.STARTUP]
-        for kind, target in ((Kind.FILE, env / "rc"), (Kind.DIR, env / "conf")):
+        targets = {Kind.FILE: env / "rc", Kind.DIR: env / "conf"}
+        if case == "linked to the workspace":
+            targets = {Kind.FILE: ws, Kind.DIR: ws}
+        for kind, target in targets.items():
             link = next(e.path for e in startup if e.kind is kind)
             link.parent.mkdir(parents=True, exist_ok=True)
             try:
                 link.symlink_to(target)
             except OSError:
                 pytest.skip("this system does not allow symlinks")
+    if case.startswith("memories"):
+        evo["data_dir"].mkdir(parents=True)
+        evo["memories_dir"].symlink_to(tmp_path)
     if case == "run folder":
         folders = SessionFolders(ws / "runs" / "r1", ws / "skills", ws / "media")
     elif case == "autoskills":
@@ -212,6 +223,7 @@ def test_the_rules_follow_the_scope(tmp_path, home, case, writable, refused, kep
         "extra": [str(tmp_path)],
         "linked, extra": [str(evo["research_env"] / "conf" / "rc")],
         "linked, extra above": [str(evo["research_env"])],
+        "memories linked above the workspace, extra": [str(tmp_path / "other")],
     }.get(case, [])
     git_dir = resolved(tmp_path / "main" / ".git") if case == "workspace" else None
     scope = scope_of(evo, folders, extra=extra, git_dir=git_dir)

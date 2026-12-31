@@ -25,7 +25,7 @@ from ._linux import (
     read_report,
 )
 from .launcher import SandboxRefused, Wrapped, make_missing_folders
-from .scope import EVO_ROLES, Entry, Kind, Role, WriteScope, resolved
+from .scope import EVO_ROLES, Entry, Role, WriteScope, protectable, resolved
 from .state import RESTART, Code, Reason
 
 logger = logging.getLogger(__name__)
@@ -172,7 +172,9 @@ def arguments(
     # file (`git config --global`, `ssh-keygen -R`) would fail with EBUSY.
     extras = [e.path for e in scope.extra]
     kept = tuple(
-        e for e in scope.protected if not _inside(e.path, extras) and _bound(e, scope)
+        e
+        for e in scope.protected
+        if not _inside(e.path, extras) and protectable(e, scope)
     )
     args += _protect(kept, mounts)
     for entry in scope.reopened:
@@ -190,7 +192,9 @@ def arguments(
                 _inside(entry.path.parent, extras) or _writable(entry.path, before)
             ):
                 args += _bind("--bind", entry)
-        evo = [e for e in scope.protected if e.role in EVO_ROLES and _bound(e, scope)]
+        evo = [
+            e for e in scope.protected if e.role in EVO_ROLES and protectable(e, scope)
+        ]
         args += _protect(evo, mounts)
         for entry in scope.reopened:
             if _inside(entry.path, [e.path for e in evo]):
@@ -319,21 +323,6 @@ def _replaceable_links(scope: WriteScope) -> Iterator[tuple[Entry, Path]]:
                 continue
             if _writable(folder, scope):
                 yield entry, part
-
-
-def _bound(entry: Entry, scope: WriteScope) -> bool:
-    """Whether a not-writable entry's target can be bound read-only. Not
-    the target of a link that is or holds the workspace, which would turn
-    the workspace read-only (`ln -s ~ ~/.zlogin`), nor a folder that a link
-    named as a file leads to; the link itself is then what
-    :func:`_replaceable_links` finds. A link above the entry (a linked home
-    folder) is not the entry's own."""
-    if entry.link is None or not os.path.islink(entry.link):
-        return True
-    work = [e.path for e in scope.writable if e.role is Role.WORKSPACE]
-    if any(_inside(w, [entry.path]) for w in work):
-        return False
-    return not (entry.kind is Kind.FILE and os.path.isdir(entry.path))
 
 
 def _writable(folder: Path, scope: WriteScope) -> bool:
