@@ -3,6 +3,7 @@ guide, and the v0.5.0 notice."""
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import sys
 from pathlib import Path
@@ -116,18 +117,11 @@ def test_an_off_message_says_how_to_allow_unattended_runs_until_answered(
     if sentence:
         # Between the line, which can end in a link, and the notice.
         assert lines == [shown.line, message.ALLOW_SENTENCE, shown.notice]
+        # An app that shows a message once per key shows it again with it.
+        answered = dataclasses.replace(shown, consent=Consent.YES.value)
+        assert shown.key != answered.key
     # The server's answer carries it to the client.
     assert message.answered(message.answer(state)) == shown
-
-
-def test_the_consent_sentence_makes_the_message_new(unattended_consent):
-    """An app that shows a message once per key shows it again with it."""
-    state = _off(Code.NO_LAUNCHER)
-    unattended_consent(Consent.YES)
-    without = message.view(state)
-    unattended_consent(Consent.NOT_ANSWERED)
-
-    assert message.view(state).key != without.key
 
 
 @pytest.mark.parametrize("value", ["absent", "later", ["yes"], {"yes": True}])

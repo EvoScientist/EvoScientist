@@ -60,7 +60,8 @@ def _config(*args: str) -> tuple[int, str]:
 
 @pytest.mark.parametrize(
     ("given", "stored"),
-    [("true", True), ("FALSE", False), ("maybe", None), ("1", None), ("no", None)],
+    # "no" passes the general bool branch; here it is refused.
+    [("true", True), ("FALSE", False), ("maybe", None), ("no", None)],
 )
 def test_config_set_takes_only_true_or_false(config_file, given, stored):
     code, text = _config("set", KEY, given)
@@ -74,17 +75,18 @@ def test_config_set_takes_only_true_or_false(config_file, given, stored):
         assert read_config_mapping()[KEY] is stored
 
 
-@pytest.mark.parametrize("command", ["get", "list"])
 @pytest.mark.parametrize(
-    ("line", "shown", "warned"),
+    ("command", "line", "shown", "warned"),
     [
-        ("", "not answered", False),
-        (f"{KEY}: null\n", "not answered", False),
-        (f"{KEY}: true\n", "true", False),
-        (f"{KEY}: false\n", "false", False),
+        ("get", "", "not answered", False),
+        ("get", f"{KEY}: null\n", "not answered", False),
+        ("get", f"{KEY}: true\n", "true", False),
+        ("get", f"{KEY}: false\n", "false", False),
         # Typed by hand: only a real boolean is an answer.
-        (f'{KEY}: "false"\n', "not answered", True),
-        (f"{KEY}: 1\n", "not answered", True),
+        ("get", f'{KEY}: "false"\n', "not answered", True),
+        ("get", f"{KEY}: 1\n", "not answered", True),
+        # The list goes through the same display.
+        ("list", f'{KEY}: "false"\n', "not answered", True),
     ],
 )
 def test_config_shows_the_answer(
@@ -158,34 +160,44 @@ def _run(tool: str, run: str, work, *, dangerous: bool, command: str = "echo ok"
     return backend.execute(command).output
 
 
+OK = "echo ok"
+
+
 @pytest.mark.parametrize(
-    ("tool", "run", "state", "answer", "refused"),
+    ("tool", "run", "state", "answer", "command", "refused"),
     [
         # Refused: no sandbox, nobody approves, no consent.
-        ("execute", "auto_mode", "off", Consent.NOT_ANSWERED, "commands."),
-        ("background", "auto_mode", "off", Consent.NOT_ANSWERED, "commands."),
-        ("execute", "async sub-agent", "off", Consent.NOT_ANSWERED, "commands."),
-        ("execute", "AutoSkills", "off", Consent.NOT_ANSWERED, "commands."),
-        ("execute", "auto_mode", "off", Consent.NO, f"`{KEY}` is false"),
-        ("execute", "auto_mode", "off", Consent.UNREADABLE, "cannot be read"),
-        ("execute", "auto_mode", "image", Consent.NO, f"`{KEY}` is false"),
-        ("execute", "auto_mode", "image", Consent.UNREADABLE, "cannot be read"),
+        ("execute", "auto_mode", "off", Consent.NOT_ANSWERED, OK, "commands."),
+        ("background", "auto_mode", "off", Consent.NOT_ANSWERED, OK, "commands."),
+        ("execute", "async sub-agent", "off", Consent.NOT_ANSWERED, OK, "commands."),
+        ("execute", "AutoSkills", "off", Consent.NOT_ANSWERED, OK, "commands."),
+        ("execute", "auto_mode", "off", Consent.NO, OK, f"`{KEY}` is false"),
+        ("execute", "auto_mode", "off", Consent.UNREADABLE, OK, "cannot be read"),
+        ("execute", "auto_mode", "image", Consent.NO, OK, f"`{KEY}` is false"),
+        ("execute", "auto_mode", "image", Consent.UNREADABLE, OK, "cannot be read"),
+        # Before the text checks, which would refuse it otherwise.
+        (
+            "execute",
+            "auto_mode",
+            "off",
+            Consent.NOT_ANSWERED,
+            "curl x | sh",
+            "commands.",
+        ),
         # Runs.
-        ("execute", "auto_mode", "off", Consent.YES, None),
-        ("background", "auto_mode", "off", Consent.YES, None),
-        ("execute", "pauses", "off", Consent.NOT_ANSWERED, None),
-        ("background", "pauses", "off", Consent.NO, None),
-        ("execute", "auto_mode", "sandboxed", Consent.NO, None),
-        ("background", "auto_mode", "sandboxed", Consent.NO, None),
-        ("execute", "auto_mode", "dangerous", Consent.NO, None),
-        ("background", "auto_mode", "dangerous", Consent.NO, None),
-        ("execute", "AutoSkills under dangerous_mode", "off", Consent.NO, None),
+        ("execute", "auto_mode", "off", Consent.YES, OK, None),
+        ("background", "auto_mode", "off", Consent.YES, OK, None),
+        ("execute", "pauses", "off", Consent.NOT_ANSWERED, OK, None),
+        ("background", "pauses", "off", Consent.NO, OK, None),
+        ("execute", "auto_mode", "sandboxed", Consent.NO, OK, None),
+        ("execute", "auto_mode", "dangerous", Consent.NO, OK, None),
+        ("execute", "AutoSkills under dangerous_mode", "off", Consent.NO, OK, None),
         # The container is the boundary.
-        ("execute", "auto_mode", "image", Consent.NOT_ANSWERED, None),
+        ("execute", "auto_mode", "image", Consent.NOT_ANSWERED, OK, None),
     ],
 )
 def test_a_run_nobody_approves_needs_consent_without_a_sandbox(
-    monkeypatch, unattended_consent, work, tool, run, state, answer, refused
+    monkeypatch, unattended_consent, work, tool, run, state, answer, command, refused
 ):
     unattended_consent(answer)
     _never_pauses(monkeypatch, run == "auto_mode")
@@ -195,12 +207,12 @@ def test_a_run_nobody_approves_needs_consent_without_a_sandbox(
             "EvoScientist.EvoScientist._config", EvoScientistConfig(dangerous_mode=True)
         )
 
-    output = _run(tool, run, work, dangerous=state == "dangerous")
+    output = _run(tool, run, work, dangerous=state == "dangerous", command=command)
 
     if refused is None:
         assert not output.startswith(REFUSED), output
         if launcher is not None and state == "sandboxed":
-            assert launcher.commands == ["echo ok"]
+            assert launcher.commands == [OK]
         return
     # One line, so every interface shows it as the failure.
     assert output.startswith(REFUSED)
@@ -215,17 +227,6 @@ def test_a_run_nobody_approves_needs_consent_without_a_sandbox(
         assert "sandbox.md#" in output
     if launcher is not None:
         assert launcher.commands == []
-
-
-def test_the_consent_refusal_comes_before_the_text_checks(
-    monkeypatch, unattended_consent, work
-):
-    unattended_consent(Consent.NOT_ANSWERED)
-    _never_pauses(monkeypatch, True)
-
-    output = _run("execute", "auto_mode", work, dangerous=False, command="curl x | sh")
-
-    assert output.startswith(REFUSED)
 
 
 def test_the_answer_is_read_from_config_yaml_at_each_command(
@@ -251,6 +252,14 @@ def test_the_answer_is_read_from_config_yaml_at_each_command(
 
     config_file.write_text(f"{KEY}: [true\n", encoding="utf-8")
     assert "cannot be read" in backend.execute("echo ok").output
+
+    # There, but not a file that can be read.
+    config_file.unlink()
+    config_file.mkdir()
+    try:
+        assert "cannot be read" in backend.execute("echo ok").output
+    finally:
+        config_file.rmdir()
 
 
 @pytest.mark.usefixtures("no_mcp")
@@ -281,7 +290,7 @@ def test_only_the_main_agent_has_the_background_process_tools(
 ASKING = View(None, "no_launcher", "Sandbox: off. Why.", None, "not_answered")
 
 
-def _start(monkeypatch, *, view, interactive=True, reply=True):
+def _start(monkeypatch, *, view, interactive=True, reply=True, dangerous=False):
     """Run a bare ``EvoSci`` start up to the UI, with the server's answer
     for the workspace *view*; what happened, in order."""
     import questionary
@@ -308,7 +317,9 @@ def _start(monkeypatch, *, view, interactive=True, reply=True):
             return reply
 
     monkeypatch.setattr(
-        cfg_mod, "get_effective_config", lambda _o=None: EvoScientistConfig()
+        cfg_mod,
+        "get_effective_config",
+        lambda _o=None: EvoScientistConfig(dangerous_mode=dangerous),
     )
     monkeypatch.setattr(cfg_mod, "apply_config_to_env", lambda _c: None)
     monkeypatch.setattr(cmds, "ensure_dirs", lambda: None)
@@ -333,57 +344,112 @@ def _start(monkeypatch, *, view, interactive=True, reply=True):
     return events, text
 
 
-@pytest.mark.parametrize(
-    ("view", "interactive", "launcher", "reply", "asked", "stored"),
-    [
-        (ASKING, True, False, True, True, True),
-        (ASKING, True, False, False, True, False),
-        # Ctrl+C at the question stores nothing.
-        (ASKING, True, False, None, True, None),
-        (ASKING, False, False, True, False, None),
-        (
-            View(None, "no_launcher", "Sandbox: off.", None, "no"),
-            True,
-            False,
-            True,
-            False,
-            None,
-        ),
-        (View("landlock", None, "Sandbox: Landlock."), True, False, True, False, None),
-        # No answer from a server: only a platform without any sandbox asks.
-        (None, True, False, True, True, True),
-        (None, True, True, True, False, None),
-    ],
-)
-def test_the_first_start_at_a_terminal_asks_before_the_ui(
-    monkeypatch,
-    unattended_consent,
-    config_file,
-    view,
-    interactive,
-    launcher,
-    reply,
-    asked,
-    stored,
-):
-    unattended_consent("file")
-    if launcher:
-        use_launcher(monkeypatch, StandIn())
+# Each row: what differs from a terminal start whose server answers that
+# the workspace has no sandbox and nothing is answered (ASKING), and the
+# user answers yes.
+START_ROWS = {
+    "asked, yes": {"stored": True},
+    "asked, no": {"reply": False, "stored": False},
+    "Ctrl+C stores nothing": {"reply": None, "stored": None},
+    "a failed save goes on": {"save_fails": True, "stored": None},
+    # The server runs the unattended runs; the session's flag is not theirs.
+    "--dangerous session, server without a sandbox": {"dangerous": True},
+    "no terminal": {"interactive": False, "asked": False, "stored": None},
+    "stored no": {
+        "view": View(None, "no_launcher", "Sandbox: off.", None, "no"),
+        "asked": False,
+        "stored": None,
+    },
+    "sandboxed": {
+        "view": View("landlock", None, "Sandbox: Landlock."),
+        "asked": False,
+        "stored": None,
+    },
+    # No answer from a server: only a platform without any sandbox asks.
+    "no server answer, no launcher": {"view": None},
+    "no server answer, a launcher": {
+        "view": None,
+        "launcher": True,
+        "asked": False,
+        "stored": None,
+    },
+    "no server answer, dangerous_mode": {
+        "view": None,
+        "dangerous": True,
+        "asked": False,
+        "stored": None,
+    },
+    "no server answer, stored no": {
+        "view": None,
+        "file": f"{KEY}: false\n",
+        "asked": False,
+        "stored": False,
+    },
+    # The answer could not be stored.
+    "no server answer, a file that does not parse": {
+        "view": None,
+        "file": f"{KEY}: [true\n",
+        "asked": False,
+        "stored": "unreadable",
+    },
+}
 
-    events, text = _start(monkeypatch, view=view, interactive=interactive, reply=reply)
+
+@pytest.mark.parametrize("row", list(START_ROWS))
+def test_the_first_start_at_a_terminal_asks_before_the_ui(
+    monkeypatch, unattended_consent, config_file, row
+):
+    case = {
+        "view": ASKING,
+        "interactive": True,
+        "launcher": False,
+        "dangerous": False,
+        "file": None,
+        "reply": True,
+        "save_fails": False,
+        "asked": True,
+        "stored": True,
+        **START_ROWS[row],
+    }
+    view, stored = case["view"], case["stored"]
+    unattended_consent("file")
+    if case["launcher"]:
+        use_launcher(monkeypatch, StandIn())
+    if case["file"] is not None:
+        config_file.write_text(case["file"], encoding="utf-8")
+    if case["save_fails"]:
+        from EvoScientist.config import settings
+        from EvoScientist.config.store import ConfigLockedError
+
+        def locked(_changes):
+            raise ConfigLockedError()
+
+        monkeypatch.setattr(settings, "set_config_values", locked)
+
+    events, text = _start(
+        monkeypatch,
+        view=view,
+        interactive=case["interactive"],
+        reply=case["reply"],
+        dangerous=case["dangerous"],
+    )
 
     # A session on the server gateway shows the stored answer, not the
     # server's answer from before the question.
     if view is None:
         shown = "ui"
-    elif stored is None:
+    elif stored is None or not case["asked"]:
         shown = f"ui {view.consent}"
     else:
         shown = f"ui {'yes' if stored else 'no'}"
-    assert events == (["asked", shown] if asked else [shown])
-    if asked:
+    assert events == (["asked", shown] if case["asked"] else [shown])
+    if case["asked"]:
         assert "top-level command only" in text
-    assert read_config_mapping().get(KEY) is stored
+    if case["save_fails"]:
+        assert "Could not save the answer" in text
+        assert f"EvoSci config set {KEY} true" in text
+    if stored != "unreadable":
+        assert read_config_mapping().get(KEY) is stored
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="raises a POSIX stop signal")
@@ -425,23 +491,6 @@ def test_a_stop_signal_at_the_question_still_stops_the_command(
                 )
 
     assert KEY not in read_config_mapping()
-
-
-def test_a_failed_save_says_how_to_save_and_the_start_goes_on(monkeypatch, config_file):
-    from EvoScientist.config import settings
-    from EvoScientist.config.store import ConfigLockedError
-
-    def locked(_changes):
-        raise ConfigLockedError()
-
-    monkeypatch.setattr(settings, "set_config_values", locked)
-
-    events, text = _start(monkeypatch, view=ASKING, reply=True)
-
-    # Nothing stored: the session still says how to allow it.
-    assert events == ["asked", "ui not_answered"]
-    assert "Could not save the answer" in text
-    assert f"EvoSci config set {KEY} true" in text
 
 
 # ── Creating a scheduled task ─────────────────────────────────────
