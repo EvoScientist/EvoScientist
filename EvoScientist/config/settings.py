@@ -26,14 +26,20 @@ from . import store
 logger = logging.getLogger(__name__)
 
 # Tools that run shell commands and need manual HITL approval (subject to
-# shell_allow_list). Single source of truth for every interrupt consumer
-# (stream/display.py, channels/interaction.py) — keep aligned with
-# `HITL_INTERRUPT_ON` in EvoScientist.py.
+# shell_allow_list). With HITL_ALWAYS_PROMPT_TOOLS, the single source of truth
+# for the graph and for every interrupt consumer.
 HITL_SHELL_TOOLS = ("execute", "run_in_background")
 
-# Armed non-shell destructive tools must always prompt — no allow-list carve-outs
-# (their args carry paths, not commands). Keep aligned with HITL_INTERRUPT_ON.
-HITL_ALWAYS_PROMPT_TOOLS = ("delete", "schedule_task")
+# The other armed tools must always prompt: no allow-list carve-outs (their args
+# carry paths or instructions, not commands). A background agent runs commands
+# with nobody to ask, so the instructions it gets are what the user approves: at
+# the start and at every follow-up.
+HITL_ALWAYS_PROMPT_TOOLS = (
+    "delete",
+    "schedule_task",
+    "start_async_task",
+    "update_async_task",
+)
 
 
 class MemoryObservationTarget(StrEnum):
@@ -205,7 +211,7 @@ class EvoScientistConfig:
         provider: Default LLM provider ('anthropic', 'openai', 'google-genai', or 'nvidia').
         model: Default model name (short name or full ID).
         auxiliary_provider: Provider for auxiliary_model (empty = use main provider).
-        auxiliary_model: Model for memory workers + tool selector + scheduler (empty = use main model).
+        auxiliary_model: Model for memory workers + scheduler + grader (empty = use main model).
         default_mode: Default workspace mode ('daemon' or 'run').
         default_workdir: Default workspace directory (empty = use current working directory).
         show_thinking: Whether to show thinking panels in CLI.
@@ -251,8 +257,8 @@ class EvoScientistConfig:
     # model call keeps retrying after it first fails, in seconds; 0 = no retry.
     model_retry_wait_seconds: int = 60  # interactive sessions; memory workers, linker
     auto_mode_retry_wait_seconds: int = 1800  # auto_mode, scheduler, AutoSkills
-    # Optional auxiliary model for background/helper LLM calls (memory workers +
-    # tool selector). Empty = fall back to the main model/provider.
+    # Optional auxiliary model for background/helper LLM calls (memory workers,
+    # scheduler, grader). Empty = fall back to the main model/provider.
     auxiliary_provider: str = ""  # empty = use main provider
     auxiliary_model: str = ""  # empty = use main model
 
@@ -519,6 +525,9 @@ class EvoScientistConfig:
     email_max_body_chars: int = 12000
     email_subject_prefix: str = "Re: "
     email_allowed_senders: str = ""
+    # The mail server whose Authentication-Results header is trusted to verify
+    # senders: "" picks it for known providers, "off" skips the check.
+    email_auth_server: str = ""
 
     # QQ Settings
     qq_app_id: str = ""
@@ -668,6 +677,11 @@ class EvoScientistConfig:
         # `config set` or a config file rather than a CLI flag.
         if self.auto_mode or self.dangerous_mode:
             self.auto_approve = True
+
+        # YAML reads an unquoted ``off`` as False.
+        for name in ("require_mention", "memory_observation_writer"):
+            if getattr(self, name) is False:
+                setattr(self, name, "off")
 
         _normalize_str_enum_fields(self)
         _normalize_literal_fields(self)

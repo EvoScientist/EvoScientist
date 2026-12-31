@@ -1977,7 +1977,8 @@ class TestCreateCheckpointerForLanggraphApi(unittest.IsolatedAsyncioTestCase):
                 assert thread_binding("t") == second
                 assert thread_binding("unknown") is None
 
-    def test_workspace_thread_bindings_skips_unreadable_rows(self):
+    def test_workspace_thread_bindings_reads_newest_stamped_root_rows(self):
+        """An unreadable binding is skipped and logged."""
         import json
         import sqlite3
         import tempfile
@@ -1989,19 +1990,24 @@ class TestCreateCheckpointerForLanggraphApi(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as td:
             valid_workspace = Workspace(os.path.join(td, "valid"))
             valid_workspace.root.mkdir()
+            valid = {"workspace_dir": valid_workspace.key}
+            other = {"workspace_dir": os.path.join(td, "other")}
             db = os.path.join(td, "sessions.db")
             conn = sqlite3.connect(db)
             conn.execute(
                 "CREATE TABLE checkpoints (thread_id TEXT, checkpoint_ns TEXT, "
                 "checkpoint_id TEXT, metadata BLOB)"
             )
-            for thread_id, workspace_dir in (
-                (valid_id, valid_workspace.key),
-                (invalid_id, "/tmp/invalid\x00workspace"),
+            for thread_id, ns, checkpoint_id, meta in (
+                (valid_id, "", "1", other),
+                (valid_id, "", "2", valid),
+                (valid_id, "", "3", {"source": "update"}),
+                (valid_id, "sub", "4", other),
+                (invalid_id, "", "1", {"workspace_dir": "/tmp/invalid\x00workspace"}),
             ):
                 conn.execute(
-                    "INSERT INTO checkpoints VALUES (?, '', '1', ?)",
-                    (thread_id, json.dumps({"workspace_dir": workspace_dir})),
+                    "INSERT INTO checkpoints VALUES (?, ?, ?, ?)",
+                    (thread_id, ns, checkpoint_id, json.dumps(meta)),
                 )
             conn.commit()
             conn.close()
@@ -2082,8 +2088,9 @@ class TestRestoreWebuiThreadsToGlobalStore(unittest.IsolatedAsyncioTestCase):
         con = sqlite3.connect(db_path)
         con.execute(
             "CREATE TABLE IF NOT EXISTS checkpoints "
-            "(thread_id TEXT, checkpoint_ns TEXT, checkpoint_id TEXT PRIMARY KEY, "
-            " parent_checkpoint_id TEXT, type TEXT, checkpoint BLOB, metadata TEXT)"
+            "(thread_id TEXT, checkpoint_ns TEXT, checkpoint_id TEXT, "
+            " parent_checkpoint_id TEXT, type TEXT, checkpoint BLOB, metadata TEXT, "
+            " PRIMARY KEY (thread_id, checkpoint_ns, checkpoint_id))"
         )
         for tid in thread_ids:
             meta_dict: dict = {"updated_at": "2025-01-01T00:00:00+00:00"}
@@ -2102,6 +2109,19 @@ class TestRestoreWebuiThreadsToGlobalStore(unittest.IsolatedAsyncioTestCase):
                 "INSERT INTO checkpoints VALUES (?,?,?,?,?,?,?)",
                 (tid, "", f"{ckpt_prefix}-{tid[:8]}", None, "empty", b"", meta),
             )
+        con.commit()
+        con.close()
+
+    def _add_unreadable_oldest_row(self, db_path: str, thread_id: str) -> None:
+        """Its metadata is not JSON, so extracting a field raises: a start must stop
+        at a thread's newest matching row."""
+        import sqlite3
+
+        con = sqlite3.connect(db_path)
+        con.execute(
+            "INSERT INTO checkpoints VALUES (?, '', '0', NULL, 'empty', '', 'no JSON')",
+            (thread_id,),
+        )
         con.commit()
         con.close()
 
@@ -2308,7 +2328,14 @@ class TestRestoreWebuiThreadsToGlobalStore(unittest.IsolatedAsyncioTestCase):
             self._make_db_with_threads(db, [mine])
             self._make_db_with_threads(db, [other_ws], workspace_dir="/elsewhere")
             self._make_db_with_threads(db, [worker], graph_id="evomemory-turn-worker")
-            self._make_db_with_threads(db, [subagent], graph_id="writing-agent")
+            # Only a state update wrote it: no row names an assistant.
+            self._make_db_with_threads(
+                db,
+                [subagent],
+                assistant_id=None,
+                graph_id="writing-agent",
+                agent_name=None,
+            )
             self._make_db_with_threads(db, [legacy_no_ws], workspace_dir=None)
             with (
                 patch(
@@ -2358,9 +2385,17 @@ class TestRestoreWebuiThreadsToGlobalStore(unittest.IsolatedAsyncioTestCase):
             db = os.path.join(td, "sessions.db")
             self._make_db_with_threads(db, [keep_main, keep_cli])
             self._make_db_with_threads(
-                db, [drop_worker], graph_id="evomemory-turn-worker"
+                db, [drop_worker], graph_id="evomemory-turn-worker", agent_name=None
             )
             self._make_db_with_threads(db, [keep_subagent], graph_id="writing-agent")
+            self._add_unreadable_oldest_row(db, keep_main)
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE writes (thread_id TEXT)")
+            con.executemany(
+                "INSERT INTO writes VALUES (?)", [(keep_main,), (drop_worker,)]
+            )
+            con.commit()
+            con.close()
             with patch(
                 "EvoScientist.sessions.get_db_path",
                 return_value=_mock_path(db),
@@ -2373,9 +2408,11 @@ class TestRestoreWebuiThreadsToGlobalStore(unittest.IsolatedAsyncioTestCase):
             remaining = {
                 r[0] for r in con.execute("SELECT DISTINCT thread_id FROM checkpoints")
             }
+            writes = con.execute("SELECT thread_id FROM writes").fetchall()
             con.close()
 
         assert remaining == {keep_main, keep_cli, keep_subagent}
+        assert writes == [(keep_main,)]
 
     async def test_cli_session_filters_exclude_non_main_graph_rows(self):
         from unittest.mock import patch
@@ -2435,6 +2472,18 @@ class TestRestoreWebuiThreadsToGlobalStore(unittest.IsolatedAsyncioTestCase):
             self._make_db_with_threads(
                 db, [cli_thread], assistant_id=None, graph_id=None
             )
+            self._add_unreadable_oldest_row(db, cli_thread)
+            # A later local state update (/compact) names no graph or agent.
+            self._make_db_with_threads(
+                db,
+                [cli_thread],
+                assistant_id=None,
+                graph_id=None,
+                workspace_dir=None,
+                model=None,
+                agent_name=None,
+                ckpt_prefix="later",
+            )
             # Crashed memory-worker residue: stamps BOTH.
             self._make_db_with_threads(
                 db, [worker_residue], graph_id="evomemory-turn-worker"
@@ -2460,9 +2509,8 @@ class TestRestoreWebuiThreadsToGlobalStore(unittest.IsolatedAsyncioTestCase):
         assert added[0]["metadata"].get("model") == "test-model"
 
     async def test_mixed_cli_webui_rows_keep_assistant_and_graph_id(self):
-        """Interop thread (CLI rows + WebUI rows under one UUID): bare
-        columns under GROUP BY let SQLite pick an arbitrary row's NULL —
-        all metadata fields must be MAX-aggregated (Codex F2)."""
+        """A CLI row before the thread's last run and a state update after it
+        carry no assistant; the restored thread keeps the run's."""
         import sys
         import uuid as _uuid_mod
         from unittest.mock import MagicMock, patch
@@ -2483,14 +2531,15 @@ class TestRestoreWebuiThreadsToGlobalStore(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as td:
             db = os.path.join(td, "sessions.db")
-            # Older CLI row: no assistant_id / graph_id. "a-..." checkpoint
-            # id sorts BEFORE the WebUI row's so a bare-column GROUP BY
-            # would tend to surface this row's NULLs.
+            # Checkpoint IDs order the rows: a CLI row, a WebUI run, an update.
             self._make_db_with_threads(
                 db, [tid], assistant_id=None, graph_id=None, ckpt_prefix="a"
             )
-            # Newer WebUI row on the SAME thread: carries both.
+            self._add_unreadable_oldest_row(db, tid)
             self._make_db_with_threads(db, [tid], assistant_id=asst, ckpt_prefix="b")
+            self._make_db_with_threads(
+                db, [tid], assistant_id=None, model=None, ckpt_prefix="c"
+            )
             with (
                 patch(
                     "EvoScientist.sessions.get_db_path",
@@ -2510,6 +2559,40 @@ class TestRestoreWebuiThreadsToGlobalStore(unittest.IsolatedAsyncioTestCase):
         assert added[0]["metadata"].get("graph_id") == "EvoScientist"
         assert added[0]["metadata"].get("workspace_dir") == Workspace(self._WS).key
         assert added[0]["metadata"].get("model") == "test-model"
+
+    async def test_server_update_after_cli_run_restores_the_cli_runs_model(self):
+        """The look-back stops at the CLI run, which names no assistant."""
+        import sys
+        from unittest.mock import MagicMock, patch
+
+        from EvoScientist.sessions import restore_workspace_threads
+
+        tid = "11111111-1111-1111-1111-111111111111"
+        store: dict = {"threads": []}
+        fake = MagicMock()
+        fake.GLOBAL_STORE = store
+        with tempfile.TemporaryDirectory() as td:
+            db = os.path.join(td, "sessions.db")
+            self._make_db_with_threads(
+                db, [tid], assistant_id=None, graph_id=None, ckpt_prefix="a"
+            )
+            self._add_unreadable_oldest_row(db, tid)
+            self._make_db_with_threads(
+                db, [tid], assistant_id=None, model=None, ckpt_prefix="b"
+            )
+            with (
+                patch("EvoScientist.sessions.get_db_path", return_value=_mock_path(db)),
+                patch.dict(sys.modules, {"langgraph_runtime_inmem.database": fake}),
+            ):
+                await restore_workspace_threads(Workspace(self._WS).key)
+
+        assert [t["metadata"] for t in store["threads"]] == [
+            {
+                "graph_id": "EvoScientist",
+                "workspace_dir": Workspace(self._WS).key,
+                "model": "test-model",
+            }
+        ]
 
     async def test_removes_preloaded_uuid_entries_without_checkpoints(self):
         """Only .pckl UUID entries with no checkpoints are dropped.

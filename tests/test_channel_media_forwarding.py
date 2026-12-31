@@ -8,10 +8,12 @@ and ``read_file`` name the file in ``file_path``.
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from EvoScientist.gateway import GraphTarget
 from EvoScientist.stream import display as display_mod
 from tests.fakes.common import FakeGraphGateway, stub_consumer
 
@@ -59,6 +61,7 @@ CASES = [
 
 # Files written in one step -> the files sent, in order.
 ONE_STEP_CASES = [
+    pytest.param([("/fig.png", True), ("fig.png", True)], ["fig.png"], id="path-alias"),
     pytest.param(
         [("/a.png", True), ("/b.png", True)], ["a.png", "b.png"], id="two-media"
     ),
@@ -150,7 +153,7 @@ def _rich_sent(events, work_dir, received_media=None) -> list[str]:
         gateway=FakeGraphGateway(events=events),
         _state=display_mod.StreamState(),
     )
-    return sent
+    return [path.source for path in sent]
 
 
 async def _tui_sent(monkeypatch, workspace, events, received_media=None) -> list[str]:
@@ -167,7 +170,59 @@ async def _tui_sent(monkeypatch, workspace, events, received_media=None) -> list
         on_media_cb=sent.append,
         received_files=display_mod.received_media_state(received_media),
     )
-    return sent
+    return [path.source for path in sent]
+
+
+@pytest.fixture(params=["resume", "rejected", "unanswered", "round_limit"])
+def child_pause(request):
+    from EvoScientist.channels.interaction import ApprovalOutcome
+    from tests.fakes.tui import ASK, approval_interrupt
+
+    if request.param == "resume":
+        return ASK, None, b"final"
+    outcome = ApprovalOutcome(
+        rejected=request.param == "rejected",
+        budget_exhausted=request.param == "round_limit",
+    )
+    return approval_interrupt(1), outcome, b"draft"
+
+
+def _finished_task(first: bool = True) -> dict[str, str]:
+    """The record of a run that a check in this turn saw finished."""
+    now = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    run_id = "first" if first else "second"
+    return {"run_id": run_id, "status": "success", "last_updated_at": now}
+
+
+def _revised_child_gateway(monkeypatch, workspace, pause):
+    from tests.fakes.tui import DONE
+
+    (workspace.root / "first.png").write_bytes(b"draft")
+    (workspace.root / "second.png").write_bytes(b"final")
+    (workspace.root / "old.png").write_bytes(b"sent in an earlier turn")
+    old = {
+        "run_id": "old",
+        "status": "success",
+        "last_updated_at": "2026-01-01T00:00:00Z",
+    }
+
+    async def parent(request):
+        first = len(gateway.requests) == 1
+        tasks = {"child": _finished_task(first), "old": old}
+        gateway.state_values = {"async_tasks": tasks}
+        if first:
+            yield pause
+            yield DONE
+        else:
+            for event in _END:
+                yield event
+
+    async def written_by(_task_id, run_id):
+        return _file_tool_turn("write_file", {"file_path": f"/{run_id}.png"})
+
+    gateway = FakeGraphGateway(stream=parent)
+    monkeypatch.setattr(gateway, "get_run_events", written_by)
+    return gateway
 
 
 class TestRichLoop:
@@ -259,6 +314,137 @@ class TestRichLoop:
         )
         assert sent == [b"<svg>updated</svg>"]
 
+    def test_child_media_at_a_pause(self, monkeypatch, workspace, child_pause):
+        sent: list[bytes] = []
+        pause, outcome, expected = child_pause
+        gateway = _revised_child_gateway(monkeypatch, workspace, pause)
+        display_mod._run_streaming(
+            agent=None,
+            message="edit plot",
+            thread_id="parent",
+            show_thinking=False,
+            interactive=False,
+            on_file_write=_bytes_sent_to(sent),
+            work_dir=workspace.root,
+            ask_user_prompt_fn=lambda _: {"answers": ["yes"], "status": "answered"},
+            hitl_outcome_fn=lambda _reqs, _exhausted: outcome,
+            gateway=gateway,
+            _state=display_mod.StreamState(),
+        )
+        assert sent == [expected]
+
+    @pytest.mark.parametrize(
+        ("tool", "tracked"),
+        [
+            ("check_async_task", "revision"),
+            ("list_async_tasks", "revision"),
+            pytest.param("check_async_task", "replaced", id="run-replaced"),
+            pytest.param(None, "revision", id="notice"),
+        ],
+    )
+    def test_a_finished_child_sends_its_figure(
+        self, monkeypatch, workspace, tool, tracked
+    ):
+        """A check suppresses the later completion notice, so its turn sends the
+        revision's figure, also when another client's run replaced the tracked one.
+        Without a check the notice's turn sends it."""
+        from langchain.agents import create_agent
+        from langchain_core.messages import AIMessage, ToolMessage
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        from EvoScientist.gateway import LocalGraphGateway
+        from EvoScientist.middleware.expert_async_subagent import (
+            EvoAsyncSubAgentMiddleware,
+        )
+        from tests.fakes.common import FakeLangGraphClient, FakeLangGraphThreadsClient
+        from tests.fakes.goal import Scripted, tool_call
+
+        def step(name, tool, status="success", **args):
+            return [
+                AIMessage("", id=name, tool_calls=[tool_call(tool, name, **args)]),
+                ToolMessage(
+                    "result",
+                    id=name + "-result",
+                    name=tool,
+                    tool_call_id=name,
+                    status=status,
+                ),
+            ]
+
+        _make_files(workspace.root)
+        old = step("before", "write_file", file_path="/a.png")
+        # A script creates the figure. Only the successful read identifies it.
+        current = (
+            old
+            + step("failed", "read_file", "error", file_path="/b.png")
+            + step("script", "write_file", file_path="/plot.py")
+            + step("run", "execute", command="python plot.py")
+            + step("plot", "read_file", file_path="/fig.png")
+        )
+        threads = FakeLangGraphThreadsClient(states={"child": {}})
+        threads.input_states["child", "revision"] = {"values": {"messages": old}}
+        threads.run_states["child", "revision"] = {"values": {"messages": current}}
+        client = FakeLangGraphClient(threads)
+        done = {"run_id": "revision", "status": "success"}
+        replaced = {"run_id": "replaced", "status": "interrupted"}
+        client.runs.get = AsyncMock(
+            return_value=done if tracked == "revision" else replaced
+        )
+        client.runs.list = AsyncMock(return_value=[done])
+        client.threads.search = AsyncMock(
+            return_value=[{"status": "idle", "extracted": {}}]
+        )
+        monkeypatch.setattr(
+            LocalGraphGateway, "_dev_server_client", lambda self: client
+        )
+        monkeypatch.setattr(
+            "deepagents.middleware.async_subagents._ClientCache.get_async",
+            lambda *_: client,
+        )
+        spec = {"name": "writer", "description": "Write a report", "graph_id": "writer"}
+        task = {
+            "task_id": "child",
+            "thread_id": "child",
+            "agent_name": "writer",
+            "run_id": tracked,
+            "status": "running",
+            "last_updated_at": "2026-01-01T00:00:00Z",
+        }
+        args = {"task_id": "child"} if tool == "check_async_task" else {}
+        agent = create_agent(
+            model=Scripted(
+                replies=[
+                    "started",
+                    *(
+                        [AIMessage("", tool_calls=[tool_call(tool, **args)])]
+                        if tool
+                        else []
+                    ),
+                ]
+            ),
+            middleware=[
+                EvoAsyncSubAgentMiddleware(workspace=workspace, async_subagents=[spec])
+            ],
+            checkpointer=InMemorySaver(),
+        )
+        agent.invoke(
+            {"messages": [], "async_tasks": {"child": task}},
+            {"configurable": {"thread_id": "parent"}},
+        )
+        sent = []
+        display_mod._run_streaming(
+            agent=agent,
+            message="ready?",
+            thread_id="parent",
+            show_thinking=False,
+            interactive=False,
+            on_file_write=sent.append,
+            work_dir=workspace.root,
+            gateway=LocalGraphGateway(),
+            notified_async_runs=None if tool else {"revision": "child"},
+        )
+        assert [p.source for p in sent] == [str((workspace.root / "fig.png").resolve())]
+
 
 class TestTui:
     @pytest.fixture(autouse=True)
@@ -274,6 +460,27 @@ class TestTui:
         assert await self._run(monkeypatch, workspace, _one_step(*calls)) == [
             str((workspace.root / name).resolve()) for name in ("a.png", "b.png")
         ]
+
+    async def test_child_media_at_a_pause(self, monkeypatch, workspace, child_pause):
+        from tests.fakes.tui import capture_app, prepare_app
+
+        sent: list[bytes] = []
+        pause, outcome, expected = child_pause
+        gateway = _revised_child_gateway(monkeypatch, workspace, pause)
+        app = await capture_app(monkeypatch, workspace)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            prepare_app(app, workspace, gateway)
+            await app._stream_with_widgets(
+                "edit plot",
+                channel_ask_user_fn=lambda _: {
+                    "answers": ["yes"],
+                    "status": "answered",
+                },
+                channel_hitl_fn=lambda _reqs, human_budget_exhausted=False: outcome,
+                on_media_cb=_bytes_sent_to(sent),
+            )
+        assert sent == [expected]
 
     @pytest.mark.parametrize("tool_name", ["read_file", "write_file"])
     async def test_received_media_read_filter(self, monkeypatch, workspace, tool_name):
@@ -369,7 +576,7 @@ async def _consumer_turn(consumer, media=None) -> list:
 
 
 def _queued_media(queued) -> list[str]:
-    return [path for out in queued for path in out.media]
+    return [path.source for out in queued for path in out.media]
 
 
 class TestStandaloneConsumer:
@@ -392,7 +599,7 @@ class TestStandaloneConsumer:
         events = _file_tool_turn("write_file", {"file_path": "/fig.png"})
         consumer = stub_consumer(workspace, FakeGraphGateway(events=events))
         queued = await _consumer_turn(consumer)
-        assert [(out.content, out.media) for out in queued] == [
+        assert [(out.content, [p.source for p in out.media]) for out in queued] == [
             ("", [str((workspace.root / "fig.png").resolve())]),
             ("finished", []),
         ]
@@ -1025,3 +1232,37 @@ class TestSandboxDangerousMode:
             execute=object.__new__(LangGraphServerGateway),
         )
         assert sandbox_dangerous_mode(gateway, self._config(True)) is False
+
+
+async def test_async_reads_skip_received_input_and_deduplicate(tmp_path):
+    incoming = tmp_path / "input.png"
+    incoming.write_bytes(b"input")
+    (tmp_path / "result.png").write_bytes(b"result")
+    events = []
+    for i, name in enumerate(["/input.png", "/result.png", "result.png"]):
+        events.extend(
+            [
+                _call(str(i), "read_file", {"file_path": name}),
+                _result(str(i), "read_file"),
+            ]
+        )
+    tasks = {"lost": {"run_id": "x"}, "worker": {"run_id": "r"}}
+    gateway = FakeGraphGateway(state_values={"async_tasks": tasks})
+    # A child whose history cannot be read does not hold back the others.
+    gateway.get_run_events = AsyncMock(side_effect=[RuntimeError("gone"), events])
+    seen = []
+    await display_mod.forward_async_writes(
+        gateway,
+        GraphTarget(),
+        "parent",
+        set(),
+        _bytes_sent_to(seen),
+        tmp_path,
+        since="",
+        announced={"x": "lost", "r": "worker"},
+        media_dir=None,
+        routes=None,
+        received_files=display_mod.received_media_state([str(incoming)]),
+        failed_media_copies=set(),
+    )
+    assert seen == [b"result"]

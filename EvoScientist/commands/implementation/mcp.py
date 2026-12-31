@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, ClassVar
 
-from rich.table import Table
+from rich.text import Text
 
+from ...stream.console import PlainTable
 from ..base import Command, CommandContext, SubCommand
 from ..manager import manager
 
@@ -105,7 +106,7 @@ class MCPCommand(Command):
             )
             return
 
-        table = Table(title="MCP Servers", show_header=True)
+        table = PlainTable(title="MCP Servers", show_header=True)
         table.add_column("Server", style="cyan")
         table.add_column("Transport", style="green")
         table.add_column("Tools", style="yellow")
@@ -145,10 +146,9 @@ class MCPCommand(Command):
         servers = {k: v for k, v in config.items() if not name or k == name}
         skipped = {k: v for k, v in skipped.items() if not name or k == name}
         for srv_name, srv in servers.items():
-            table = Table(
-                title=f"MCP Server: {srv_name}",
+            table = PlainTable(
+                title=Text(f"MCP Server: {srv_name}", "bold cyan"),
                 show_header=True,
-                title_style="bold cyan",
             )
             table.add_column("Setting", style="cyan")
             table.add_column("Value")
@@ -168,7 +168,7 @@ class MCPCommand(Command):
                 table.add_row("env", env_str)
 
             tools = srv.get("tools")
-            table.add_row("tools", ", ".join(tools) if tools else "[dim](all)[/dim]")
+            table.add_row("tools", ", ".join(tools) if tools else Text("(all)", "dim"))
             expose_to = srv.get("expose_to", ["main"])
             if isinstance(expose_to, str):
                 expose_to = [expose_to]

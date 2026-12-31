@@ -24,7 +24,7 @@ from typing import Any
 
 from .base import Channel, ChannelError, OutboundMessage
 from .bus import MessageBus
-from .logging_caps import scrub_url_secrets
+from .logging_caps import redact_secrets
 from .middleware import OutboundMiddlewareBase
 from .plugin import ChannelPlugin
 
@@ -149,7 +149,7 @@ class AccountManager:
         except Exception as e:
             state.status = "error"
             # Served by the health endpoint, which bypasses logging.
-            state.error = scrub_url_secrets(str(e))
+            state.error = redact_secrets(str(e))
             logger.error(f"Failed to start account {key}: {e}")
             raise
 
@@ -174,7 +174,7 @@ class AccountManager:
         except Exception as e:
             state.status = "error"
             # Served by the health endpoint, which bypasses logging.
-            state.error = scrub_url_secrets(str(e))
+            state.error = redact_secrets(str(e))
             if state.snapshot is not None:
                 state.snapshot.mark_disconnected(error=state.error)
             logger.error(f"Error stopping account {key}: {e}")
@@ -885,7 +885,7 @@ class ChannelManager:
         health.total_failures += 1
         health.last_failure_time = time.time()
         # Reported by the channel status, which bypasses logging.
-        health.last_failure_error = scrub_url_secrets(error)
+        health.last_failure_error = redact_secrets(error)
 
     async def _send_failure_notice(
         self,

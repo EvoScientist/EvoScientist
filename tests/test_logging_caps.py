@@ -1,12 +1,23 @@
-"""Tests for the credential-logging caps and URL scrubbing."""
+"""Tests for the credential-logging caps, URL scrubbing and secret redaction."""
 
 import io
 import logging
+import os
 import sys
+from unittest.mock import MagicMock
+from urllib.parse import quote, quote_plus
 
+import pytest
+from yarl import URL
+
+from EvoScientist.channels import logging_caps
 from EvoScientist.channels.logging_caps import (
+    SECRET_MIN_LEN,
     RedactingFormatter,
     redact_root_handlers,
+    redact_secrets,
+    register_proxy_secrets,
+    register_secret,
     scrub_url_secrets,
 )
 
@@ -61,3 +72,261 @@ def test_redact_root_handlers_keeps_existing_format(monkeypatch):
     assert stream.getvalue().startswith("[ERROR] GET https://api/x?***")
     assert "a-secret" not in stream.getvalue()
     assert not isinstance(handler.formatter._inner, RedactingFormatter)
+
+
+# ── Registered secrets (#899) ────────────────────────────────────────
+
+# Obviously fake. The ":", "+" and "/" make its URL-encoded forms differ.
+FAKE_TOKEN = "123456:FAKE-bot-token+for/tests"
+MIXED = "fake:secret/with+pl=us@x"
+
+
+def _redacting_root(monkeypatch) -> io.StringIO:
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(logging.Formatter("[%(levelname)s] %(message)s"))
+    monkeypatch.setattr(logging.getLogger(), "handlers", [handler])
+    redact_root_handlers()
+    return stream
+
+
+def test_registered_secret_is_redacted_from_exception_text(monkeypatch):
+    stream = _redacting_root(monkeypatch)
+    register_secret(FAKE_TOKEN)
+
+    try:
+        raise RuntimeError(f"The token `{FAKE_TOKEN}` was rejected by the server.")
+    except RuntimeError:
+        logging.getLogger("lib").exception("Channel telegram error")
+
+    text = stream.getvalue()
+    assert "Traceback" in text
+    assert "RuntimeError: The token `***` was rejected by the server." in text
+    assert "FAKE-bot-token" not in text
+
+
+@pytest.mark.parametrize(
+    ("secret", "logged", "redacted"),
+    [
+        (FAKE_TOKEN, quote_plus(FAKE_TOKEN), True),
+        (FAKE_TOKEN, quote(FAKE_TOKEN, safe=""), True),
+        (FAKE_TOKEN, quote(FAKE_TOKEN), True),
+        ("tok/with:colon-12345", "tok%2fwith%3acolon-12345", True),
+        ("tok/with:colon-12345", "tok%2Fwith%3acolon-12345", True),
+        (
+            MIXED,
+            URL("https://x.invalid").with_query({"s": MIXED}).raw_query_string[2:],
+            True,
+        ),
+        (MIXED, "fake%3asecret/with%2Bpl=us%40x", True),
+        (MIXED, "fake:secret%2fwith+pl%3Dus@x", True),
+        ("Tok/With-Upper-12345", "Tok%2fWith-Upper-12345", True),
+        # Only the hex digits of an escape ignore case.
+        ("Tok/With-Upper-12345", "tok/with-upper-12345", False),
+        ("fake-secret-100%", "fake-secret-100%25", True),
+    ],
+    ids=[
+        "quote_plus",
+        "quote-safe-none",
+        "quote",
+        "lowercase-hex",
+        "mixed-hex-case",
+        "yarl-query",
+        "mixed-escapes",
+        "mixed-escapes-2",
+        "escaped-slash",
+        "case-not-folded",
+        "trailing-percent",
+    ],
+)
+def test_secret_encodings(secret, logged, redacted):
+    assert logged != secret or not redacted
+    register_secret(secret)
+
+    assert (redact_secrets(f"a {logged} b") == "a *** b") is redacted
+
+
+@pytest.mark.parametrize(
+    ("value", "redacted"),
+    [("fake-secret", False), ("fake-secret!", True)],
+    ids=["11-chars", "12-chars"],
+)
+def test_secret_shorter_than_minimum_is_not_registered(value, redacted):
+    assert len(value) in (SECRET_MIN_LEN - 1, SECRET_MIN_LEN)
+    register_secret(value)
+
+    assert (redact_secrets(f"value {value} end") == "value *** end") is redacted
+
+
+def test_secret_with_trailing_newline_is_registered_stripped():
+    register_secret(f"{FAKE_TOKEN}\n")
+
+    assert redact_secrets(f"Bearer {FAKE_TOKEN}") == "Bearer ***"
+
+
+def test_secret_registered_after_logging_setup_is_redacted(monkeypatch):
+    stream = _redacting_root(monkeypatch)
+    log = logging.getLogger("lib")
+    log.error("before %s", FAKE_TOKEN)
+
+    register_secret(FAKE_TOKEN)
+    log.error("after %s", FAKE_TOKEN)
+    register_secret("fake-refreshed-access-token")
+    log.error("GET /botfake-refreshed-access-token/getMe")
+
+    assert stream.getvalue().splitlines() == [
+        f"[ERROR] before {FAKE_TOKEN}",
+        "[ERROR] after ***",
+        "[ERROR] GET /bot***/getMe",
+    ]
+
+
+def test_rotating_slot_keeps_current_and_previous_only():
+    """A reconnect loop must not grow the registry (a ticket every 5 s)."""
+    register_secret("fake-config-secret")
+    for i in range(1000):
+        register_secret(f"fake-ticket-{i:06d}", slot="dingtalk:ticket")
+
+    assert redact_secrets("fake-ticket-000999 fake-ticket-000998") == "*** ***"
+    assert redact_secrets("fake-ticket-000997") == "fake-ticket-000997"
+    assert redact_secrets("fake-ticket-000000") == "fake-ticket-000000"
+    assert redact_secrets("fake-config-secret") == "***"
+
+
+def test_reregistering_current_slot_value_keeps_previous():
+    register_secret("fake-access-token-a", slot="wechat:access_token")
+    register_secret("fake-access-token-b", slot="wechat:access_token")
+    register_secret("fake-access-token-b", slot="wechat:access_token")
+
+    assert redact_secrets("fake-access-token-a fake-access-token-b") == "*** ***"
+
+
+def test_slot_value_that_is_also_configured_stays_after_rotation():
+    register_secret("fake-shared-secret-value")
+    register_secret("fake-shared-secret-value", slot="x:access_token")
+    register_secret("fake-next-token-value-1", slot="x:access_token")
+    register_secret("fake-next-token-value-2", slot="x:access_token")
+
+    assert redact_secrets("fake-shared-secret-value") == "***"
+
+
+def test_secret_containing_another_is_redacted_whole():
+    register_secret("fake-token-abcdef")
+    register_secret("fake-token-abcdef-0123456789")
+
+    assert redact_secrets("a fake-token-abcdef-0123456789 b") == "a *** b"
+    assert redact_secrets("a fake-token-abcdef b") == "a *** b"
+
+
+def test_secret_with_regex_metacharacters_matches_literally():
+    register_secret("fake.token*(x)?[y]+")
+
+    assert redact_secrets("k=fake.token*(x)?[y]+") == "k=***"
+    assert redact_secrets("k=fakeXtokenxxxy") == "k=fakeXtokenxxxy"
+    register_secret("fake.dotted.secret")
+    assert redact_secrets("fakeXdottedXsecret") == "fakeXdottedXsecret"
+
+
+@pytest.mark.parametrize("value", [None, "", b"fake-bytes-secret-value", 1234567890123])
+def test_register_secret_ignores_non_strings_and_empty(value):
+    register_secret(value)
+
+    assert redact_secrets("fake-bytes-secret-value 1234567890123") == (
+        "fake-bytes-secret-value 1234567890123"
+    )
+
+
+def test_proxy_password_is_registered_raw_and_decoded():
+    register_proxy_secrets("http://user:fake-proxy-pass%40word@proxy.invalid:3128")
+
+    assert redact_secrets("fake-proxy-pass%40word") == "***"
+    assert redact_secrets("fake-proxy-pass@word") == "***"
+
+
+@pytest.mark.parametrize("char", list("/?#[@:"))
+def test_proxy_password_with_raw_reserved_character_is_registered(monkeypatch, char):
+    monkeypatch.setattr(logging_caps, "getproxies", dict)
+    password = f"fake-pass{char}word-123"
+
+    register_proxy_secrets(f"http://user:{password}@proxy.invalid:3128")
+
+    assert redact_secrets(f"auth {password}") == "auth ***"
+
+
+def test_proxy_password_with_undecodable_escape_is_registered_raw():
+    """unquote() turns %E9 alone into U+FFFD; only the raw form matches."""
+    register_proxy_secrets("http://user:fake-p%E9ss-word-2@proxy.invalid:3128")
+
+    assert redact_secrets("auth fake-p%E9ss-word-2") == "auth ***"
+
+
+def _clear_env_proxies(monkeypatch) -> None:
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy"):
+            monkeypatch.delenv(name)
+
+
+@pytest.mark.parametrize("name", ["HTTPS_PROXY", "wss_proxy", "Socks_Proxy"])
+def test_proxy_password_from_environment_is_registered(monkeypatch, name):
+    """Any <scheme>_proxy in any case, as httpx and websockets read them."""
+    _clear_env_proxies(monkeypatch)
+    monkeypatch.setenv(name, "http://user:fake-env-proxy-pass@proxy.invalid:3128")
+
+    register_proxy_secrets(None)
+
+    assert redact_secrets("auth fake-env-proxy-pass") == "auth ***"
+
+
+def test_scheme_less_proxy_password_is_registered(monkeypatch):
+    """httpx reads "user:pass@host:port" as an http:// proxy."""
+    _clear_env_proxies(monkeypatch)
+    monkeypatch.setenv("HTTPS_PROXY", "user:fake-pw-secret-123456@proxy.invalid:3128")
+
+    register_proxy_secrets(None)
+
+    assert redact_secrets("auth fake-pw-secret-123456") == "auth ***"
+
+
+@pytest.mark.parametrize(
+    "proxy",
+    [
+        "http://[::1",
+        "http://proxy.invalid:3128",
+        "",
+        b"http://user:fake-proxy-password@proxy.invalid:1",
+        MagicMock(),
+    ],
+    ids=["malformed", "no-password", "empty", "bytes", "mock-config-attr"],
+)
+def test_proxy_without_password_or_malformed_is_ignored(monkeypatch, proxy):
+    monkeypatch.setattr(logging_caps, "getproxies", dict)
+
+    register_proxy_secrets(proxy)
+
+    text = "fake-proxy-password proxy.invalid:3128 [::1"
+    assert redact_secrets(text) == text
+
+
+def test_secret_with_undecodable_byte_from_environment_keeps_redaction_working(
+    monkeypatch,
+):
+    """A non-UTF-8 byte in HTTPS_PROXY reaches Python as a lone surrogate."""
+    _clear_env_proxies(monkeypatch)
+    monkeypatch.setenv(
+        "HTTPS_PROXY", "http://user:fake-p\udce9ss-word-1@proxy.invalid:1"
+    )
+    register_secret("FAKESUPERSECRETVALUE123")
+
+    register_proxy_secrets(None)
+
+    assert redact_secrets("after: token=FAKESUPERSECRETVALUE123") == "after: token=***"
+    assert redact_secrets("fake-p\udce9ss-word-1") == "***"
+
+
+def test_secret_with_lone_high_surrogate_is_redacted():
+    """surrogateescape only maps U+DC80-U+DCFF; other lone surrogates need
+    surrogatepass to be encoded at all."""
+    register_secret("fake-\ud800-secret-1")
+
+    assert redact_secrets("a fake-\ud800-secret-1 b") == "a *** b"
+    assert redact_secrets("a fake-%ED%A0%80-secret-1 b") == "a *** b"

@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import threading
 from datetime import UTC, datetime
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -453,6 +452,70 @@ class TestUnifiedFormatterLinks:
     def test_unclosed_url_does_not_run_on_to_a_later_paren(self, fmt):
         text = "[a](https://a.example/y_(z) then\n1) next"
         assert UnifiedFormatter(fmt).format(text).endswith(" then\n1) next")
+
+    @pytest.mark.parametrize(
+        ("fmt", "text", "expected"),
+        [
+            pytest.param(
+                "html",
+                "_See [**a** b](https://x.example/P_(q_r)?a=1&b=~~c~~)_",
+                '<i>See <a href="https://x.example/P_(q_r)?a=1&amp;b=~~c~~">'
+                "<b>a</b> b</a></i>",
+                id="html",
+            ),
+            pytest.param(
+                "html",
+                '[x](https://x.example/"a")',
+                '<a href="https://x.example/&quot;a&quot;">x</a>',
+                id="html-quote",
+            ),
+            pytest.param(
+                "html",
+                '[x](https://x.example/ "title")',
+                '<a href="https://x.example/">x</a>',
+                id="html-title",
+            ),
+            pytest.param(
+                "slack_mrkdwn",
+                "~~[x](https://x.example/~~a~~)~~",
+                "~<https://x.example/~~a~~|x>~",
+                id="slack",
+            ),
+        ],
+    )
+    def test_url_is_kept_out_of_the_inline_rules(self, fmt, text, expected):
+        assert UnifiedFormatter(fmt).format(text) == expected
+
+    @pytest.mark.parametrize(
+        ("fmt", "expected"),
+        [
+            pytest.param(
+                "html",
+                "Set `<code>timeout</code>` first:\n"
+                '<pre><code class="language-py">x = 1\n</code></pre>\n'
+                "Then call <code>run()</code>.",
+                id="html",
+            ),
+            pytest.param(
+                "slack_mrkdwn",
+                "Set ``timeout`` first:\n```\nx = 1\n```\nThen call `run()`.",
+                id="slack_mrkdwn",
+            ),
+            pytest.param(
+                "discord",
+                "Set ``timeout`` first:\n```py\nx = 1\n```\nThen call `run()`.",
+                id="discord",
+            ),
+            pytest.param(
+                "plain",
+                "Set `timeout` first:\nx = 1\n\nThen call run().",
+                id="plain",
+            ),
+        ],
+    )
+    def test_code_block_after_stray_backtick_is_kept(self, fmt, expected):
+        reply = "Set ``timeout`` first:\n```py\nx = 1\n```\nThen call `run()`."
+        assert UnifiedFormatter(fmt).format(reply) == expected
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -1154,21 +1217,36 @@ class TestChannelReconnect:
         assert ch._startup_event.is_set()
         assert ch._startup_error == "fatal"
 
-    async def test_stored_start_error_hides_url_secrets(self):
+    @pytest.mark.parametrize(
+        ("error", "secret"),
+        [
+            (
+                "Discord bot failed to connect: 407, message='Proxy Authentication"
+                " Required', url='http://user:proxy-secret@proxy:3128'",
+                "proxy-secret",
+            ),
+            (
+                "Discord bot failed to connect: the token `123456:FAKE-bot-token`"
+                " was rejected by the server.",
+                "123456:FAKE-bot-token",
+            ),
+        ],
+        ids=["url-userinfo", "registered-secret"],
+    )
+    async def test_stored_start_error_hides_secrets(self, error, secret):
         """The CLI's channel panel prints the stored error outside logging."""
+        from EvoScientist.channels.logging_caps import register_secret
 
+        register_secret("123456:FAKE-bot-token")
         ch = StubChannel()
 
         async def fatal_start():
-            raise ChannelError(
-                "Discord bot failed to connect: 407, message='Proxy Authentication"
-                " Required', url='http://user:proxy-secret@proxy:3128'"
-            )
+            raise ChannelError(error)
 
         ch.start = fatal_start
         await ch.run()
-        assert ch._startup_error.startswith("Discord bot failed to connect: 407")
-        assert "proxy-secret" not in ch._startup_error
+        assert ch._startup_error.startswith("Discord bot failed to connect: ")
+        assert secret not in ch._startup_error
 
 
 class TestExtractRetryAfter:
@@ -1866,17 +1944,16 @@ class TestInboundConsumer:
         gateway = FakeGraphGateway(stream=stream)
         return gateway
 
-    class _ContendedLock(asyncio.Lock):
-        """Signals when a second holder queues behind the first."""
+    @staticmethod
+    def _watch_second_message(consumer):
+        received = asyncio.Event()
 
-        def __init__(self):
-            super().__init__()
-            self.contended = asyncio.Event()
+        def on_message(msg):
+            if msg.content == "second":
+                received.set()
 
-        async def acquire(self):
-            if self.locked():
-                self.contended.set()
-            return await super().acquire()
+        consumer._on_message_received = on_message
+        return received
 
     async def _replies(self, consumer, count: int) -> list[str]:
         await consumer.bus.publish_inbound(
@@ -1994,7 +2071,7 @@ class TestInboundConsumer:
             stream=stream, generated_thread_ids=["paused", "fresh"]
         )
         consumer = self._make_consumer(tmp_path, graph_gateway=gateway)
-        lock = consumer._chat_locks["stub:c1"] = self._ContendedLock()
+        second = self._watch_second_message(consumer)
         task = asyncio.create_task(consumer.run())
         for content in ("first", "second"):
             await consumer.bus.publish_inbound(
@@ -2002,7 +2079,7 @@ class TestInboundConsumer:
                     channel="stub", sender_id="u1", chat_id="c1", content=content
                 )
             )
-        await asyncio.wait_for(lock.contended.wait(), timeout=5.0)
+        await asyncio.wait_for(second.wait(), timeout=5.0)
         release.set()
         for _ in range(2):
             await asyncio.wait_for(consumer.bus.consume_outbound(), timeout=5.0)
@@ -2023,7 +2100,7 @@ class TestInboundConsumer:
         gateway = self._busy_gateway(1)
         gateway.wait_until_idle = wait_until_idle
         consumer = self._make_consumer(tmp_path, graph_gateway=gateway)
-        lock = consumer._chat_locks["stub:c1"] = self._ContendedLock()
+        second = self._watch_second_message(consumer)
         task = asyncio.create_task(consumer.run())
         history = iter(["earlier chatter"])
         await consumer.bus.publish_inbound(
@@ -2040,7 +2117,7 @@ class TestInboundConsumer:
         await consumer.bus.publish_inbound(
             BusInbound(channel="stub", sender_id="u1", chat_id="c1", content="second")
         )
-        await asyncio.wait_for(lock.contended.wait(), timeout=5.0)
+        await asyncio.wait_for(second.wait(), timeout=5.0)
         idle.set()
         for _ in range(2):
             await asyncio.wait_for(consumer.bus.consume_outbound(), timeout=5.0)
@@ -2310,45 +2387,74 @@ class TestEdgeCases:
         assert "health" in resp
 
 
-class TestStoredErrorsHideUrlSecrets:
+_STORED_ERRORS = pytest.mark.parametrize(
+    ("error", "secret"),
+    [
+        ("407, url='http://user:proxy-secret@proxy:3128'", "proxy-secret"),
+        (
+            "401 Unauthorized: invalid token fake-access-token-0000",
+            "fake-access-token-0000",
+        ),
+    ],
+    ids=["url-userinfo", "registered-secret"],
+)
+
+
+class _FailingPlugin:
+    id = "stub"
+    config_adapter = None
+
+    def __init__(self, *, start_error=None, stop_error=None):
+        self.start_error = start_error
+        self.stop_error = stop_error
+
+    async def start(self, _config, *, account_id):
+        if self.start_error:
+            raise RuntimeError(self.start_error)
+
+    async def stop(self, *, account_id):
+        if self.stop_error:
+            raise RuntimeError(self.stop_error)
+
+
+@_STORED_ERRORS
+class TestStoredErrorsHideSecrets:
     """The health endpoint and channel status serve stored errors outside logging."""
 
-    _PROXY_ERROR = "407, url='http://user:proxy-secret@proxy:3128'"
+    @pytest.fixture(autouse=True)
+    def _registered_token(self):
+        from EvoScientist.channels.logging_caps import register_secret
 
-    async def test_account_start_and_stop_errors_hide_proxy_password(self):
-        error = self._PROXY_ERROR
+        register_secret("fake-access-token-0000")
 
-        class _FailingPlugin:
-            id = "stub"
-            config_adapter = None
-
-            async def start(self, _config, *, account_id):
-                raise RuntimeError(error)
-
-            async def stop(self, *, account_id):
-                raise RuntimeError(error)
-
+    async def test_account_start_error(self, error, secret):
         accounts = AccountManager()
-        accounts.register_plugin(_FailingPlugin())
+        accounts.register_plugin(_FailingPlugin(start_error=error))
         with pytest.raises(RuntimeError):
             await accounts.start_account("stub", "a1")
-        state = accounts._states["stub:a1"]
-        assert state.error.startswith("407")
-        assert "proxy-secret" not in state.error
 
-        state.snapshot = SimpleNamespace(mark_disconnected=MagicMock())
+        stored = accounts.get_state("stub", "a1").error
+        assert stored.startswith(error[:3])
+        assert secret not in stored
+
+    async def test_account_stop_error(self, error, secret):
+        accounts = AccountManager()
+        accounts.register_plugin(_FailingPlugin(stop_error=error))
+        await accounts.start_account("stub", "a1")
         with pytest.raises(RuntimeError):
             await accounts.stop_account("stub", "a1")
-        assert state.error.startswith("407")
-        assert "proxy-secret" not in state.error
-        snapshot_error = state.snapshot.mark_disconnected.call_args.kwargs["error"]
-        assert snapshot_error == state.error
 
-    def test_outbound_failure_error_hides_proxy_password(self, tmp_path):
+        stored = accounts.get_state("stub", "a1").error
+        assert stored.startswith(error[:3])
+        assert secret not in stored
+        assert accounts.get_snapshot("stub", "a1").error == stored
+
+    def test_outbound_failure_error(self, tmp_path, error, secret):
         mgr = ChannelManager(MessageBus(), media_dir=tmp_path)
         mgr.register(StubChannel())
 
-        mgr._record_outbound_failure("stub", self._PROXY_ERROR)
+        mgr._record_outbound_failure("stub", error)
 
-        assert mgr._health["stub"].last_failure_error.startswith("407")
-        assert "proxy-secret" not in mgr._health["stub"].last_failure_error
+        stored = mgr.get_detailed_status()["stub"]["health"]["last_failure_error"]
+        assert stored.startswith(error[:3])
+        assert secret not in stored

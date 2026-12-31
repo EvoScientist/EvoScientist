@@ -20,7 +20,7 @@ from EvoScientist.gateway import RuntimeGateways
 from EvoScientist.gateway.composite import CompositeGraphGateway
 from EvoScientist.paths import SessionDirs, Workspace
 from EvoScientist.runtime import AsyncRuntime
-from tests.fakes.common import FakeGraphGateway, FakeThreadStore
+from tests.fakes.common import FakeGraphGateway, FakeThreadStore, plain
 
 
 @pytest.fixture(autouse=True)
@@ -78,7 +78,8 @@ def test_controller_is_available_on_the_server_gateway(workspace):
     assert build.call_args.kwargs["timeout"] == 10.0
 
 
-def test_the_controller_can_put_back_an_origin_it_forgot(workspace):
+@pytest.mark.parametrize("received_files", [None, {(1, 2): (3, 4)}])
+def test_the_controller_can_put_back_an_origin_it_forgot(workspace, received_files):
     from EvoScientist.cli.channel import forget_channel_origin, restore_channel_origin
 
     composite = MagicMock(spec=CompositeGraphGateway)
@@ -93,10 +94,16 @@ def test_the_controller_can_put_back_an_origin_it_forgot(workspace):
             workspace=workspace,
         )
     restore_channel_origin(
-        "t-origin", channel_type="slack", chat_id="C1", sender="", metadata=None
+        "t-origin",
+        channel_type="slack",
+        chat_id="C1",
+        sender="",
+        metadata=None,
+        received_files=received_files,
     )
     try:
         origin = controller.origin_of("t-origin")
+        assert origin.received_files == received_files
         controller.forget_origin("t-origin")
 
         controller.remember_origin("t-origin", origin)
@@ -357,7 +364,7 @@ async def test_a_failed_server_move_turns_proactive_off_for_the_session():
     assert "did not register" in proactive.unavailable_reason
 
 
-def test_a_push_to_the_restored_thread_resumes_it_in_its_folders(workspace):
+def test_a_push_to_the_restored_thread_resumes_it_in_its_folders(workspace, capsys):
     import asyncio
 
     state = _state(SessionDirs(Workspace("/fresh-ws")))
@@ -377,6 +384,8 @@ def test_a_push_to_the_restored_thread_resumes_it_in_its_folders(workspace):
     apply.assert_awaited_once_with(
         state, runtime, thread_id="restored-tid", dirs=SessionDirs(workspace)
     )
+    shown = plain(capsys.readouterr().out)
+    assert "[serve] Continuing thread restored-tid" in shown
 
 
 def test_serve_restores_then_reconciles_and_deletes_the_cron_when_it_stops(

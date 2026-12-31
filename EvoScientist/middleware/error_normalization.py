@@ -118,15 +118,13 @@ def _has_answer_content(content: object) -> bool:
 
 def _error_finished_message(response: ModelResponse):
     """Return the last AI message when the provider ended it with ``finish_reason == "error"``."""
+    from ..llm.errors import is_error_finish
+
     messages = getattr(response, "result", None) or []
     message = next(
         (item for item in reversed(messages) if isinstance(item, AIMessage)), None
     )
-    if message is None:
-        return None
-    metadata = message.response_metadata or {}
-    reason = str(metadata.get("finish_reason", "")).strip().lower()
-    return message if reason == "error" else None
+    return message if is_error_finish(message) else None
 
 
 def _ends_in_half_call(message: AIMessage) -> bool:
@@ -252,7 +250,9 @@ def _check_refusal_output(response: ModelResponse) -> ModelResponse:
     for message in getattr(response, "result", None) or []:
         if not isinstance(message, AIMessage):
             continue
-        if message.response_metadata.get("stop_reason") != "refusal":
+        # Merged chunks join a reason that the server sent twice.
+        reason = str(message.response_metadata.get("stop_reason"))
+        if not re.fullmatch("(refusal)+", reason):
             continue
         # v3 marks the assembled list as v1, bypassing the Anthropic
         # translator that normally derives this block from stop_details.
@@ -319,46 +319,6 @@ def _should_pass_through(exc: BaseException) -> bool:
     from ``BaseException``.
     """
     return (type(exc).__module__ or "").startswith("langgraph.errors")
-
-
-# Module prefixes for provider SDK exceptions. Consumed by
-# ``_is_provider_error`` to decide whether an exception raised inside
-# a model call should surface as a provider incident or gracefully
-# degrade (used by ``_ConditionalToolSelectorMiddleware``).
-#
-# Related sibling: ``_HOST_TO_PROVIDER`` in ``llm/errors.py`` — the
-# host-side allow-list. Adding a whole new provider SDK means updating
-# both; adding a new routed provider (new base_url through an existing
-# SDK) only touches ``_HOST_TO_PROVIDER``.
-_PROVIDER_EXC_MODULE_PREFIXES: tuple[str, ...] = (
-    "openai",
-    "anthropic",
-    "google.genai",
-    "google.api_core",
-    "openrouter",
-    "langchain_openai",
-    "langchain_deepseek",
-    "langchain_anthropic",
-    "langchain_google_genai",
-    "langchain_openrouter",
-    "httpx",
-)
-
-
-def _is_provider_error(exc: BaseException) -> bool:
-    """True if *exc* looks like it originated inside a provider SDK
-    (openai, anthropic, google.genai, openrouter, httpx, or their
-    langchain wrappers), as opposed to a shape / config error (structured
-    output not supported, malformed schema, missing tool, …).
-
-    Used by callers that need to decide whether an exception from the
-    model call is worth surfacing to the user (provider errors) or
-    can be silently degraded around (shape errors). Cheap alternative
-    to inspecting ``status_code`` / ``request`` because some provider
-    errors — connection errors, timeouts — don't carry those attributes.
-    """
-    module = type(exc).__module__ or ""
-    return any(module.startswith(p) for p in _PROVIDER_EXC_MODULE_PREFIXES)
 
 
 def _normalize(

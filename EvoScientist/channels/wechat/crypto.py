@@ -146,6 +146,10 @@ class WeChatCrypto:
     def __init__(self, token: str, encoding_aes_key: str, app_id: str):
         self.token = token
         self.app_id = app_id
+        if len(encoding_aes_key) != 43:
+            raise ValueError(
+                f"it must be 43 characters long, not {len(encoding_aes_key)}"
+            )
         # Decode the AES key: EncodingAESKey + "=" → base64 decode → 32 bytes
         self.aes_key = base64.b64decode(encoding_aes_key + "=")
         # IV is the first 16 bytes of the key

@@ -115,64 +115,19 @@ async def test_local_gateway_run_carries_the_retry_key(tmp_path, monkeypatch):
     model.calls = 1  # skip the flaky first call
     agent = _agent(tmp_path, model)
     seen = {}
-    original = agent.astream_events
+    original = agent.astream
 
     def _spy(*args, **kwargs):
-        seen["config"] = kwargs.get("config") or (args[1] if len(args) > 1 else None)
+        seen["config"] = kwargs["config"]
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(agent, "astream_events", _spy)
+    monkeypatch.setattr(agent, "astream", _spy)
     async for _ in stream_agent_events(agent, "hi", "t2"):
         pass
     assert seen["config"]["configurable"][MODEL_RETRY_RUN_KEY] == {
         "unattended": True,
         "wait_budget_seconds": 7,
     }
-
-
-class _MetadataStripped:
-    """A v3 stream as the server transport delivers it: message events carry no metadata."""
-
-    def __init__(self, stream):
-        self._stream = stream
-
-    def __getattr__(self, name):
-        return getattr(self._stream, name)
-
-    def __aiter__(self):
-        return self._events()
-
-    async def _events(self):
-        async for event in self._stream:
-            params = event.get("params") or {}
-            data = params.get("data")
-            if event.get("method") == "messages" and isinstance(data, tuple):
-                event = {**event, "params": {**params, "data": data[0]}}
-            yield event
-
-
-async def test_server_transport_shape_still_discards_the_failed_attempt(
-    tmp_path, monkeypatch
-):
-    """The boundary events alone tell the decoder what to drop: no run_id, no node name."""
-    import inspect
-
-    model = _Flaky(messages=iter([AIMessage("Complete.")]))
-    agent = _agent(tmp_path, model, model_retry_wait_seconds=60)
-    original = agent.astream_events
-
-    async def _stripped(*args, **kwargs):
-        stream = original(*args, **kwargs)
-        if inspect.isawaitable(stream):
-            stream = await stream
-        return _MetadataStripped(stream)
-
-    monkeypatch.setattr(agent, "astream_events", _stripped)
-    events = [event async for event in stream_agent_events(agent, "hi", "t3")]
-    retry = next(e for e in events if e["type"] == "model_retry")
-    assert retry["discarded"]["text_chars"] == len("Half a sen")
-    assert next(e for e in events if e["type"] == "done")["response"] == "Complete."
-    assert not [e for e in events if e["type"] == "model_call"]
 
 
 class _Whole(FakeMessagesListChatModel):
@@ -182,10 +137,12 @@ class _Whole(FakeMessagesListChatModel):
         return self
 
 
-async def test_error_finished_whole_message_is_retried_and_discarded(tmp_path):
+@pytest.mark.parametrize("reason", ["error", "errorerror"])
+async def test_error_finished_whole_message_is_retried_and_discarded(tmp_path, reason):
+    """Merged chunks join a reason that the server sent twice."""
     model = _Whole(
         responses=[
-            AIMessage("Half", response_metadata={"finish_reason": "error"}),
+            AIMessage("Half", response_metadata={"finish_reason": reason}),
             AIMessage("Whole."),
         ]
     )
@@ -299,6 +256,9 @@ async def test_a_sub_agent_that_used_the_budget_leaves_the_main_agent_one_try(
     assert {e["subagent"] for e in retries} == {"general-purpose"}
     # The task failed, the main agent carried on, and its failed call was not retried.
     assert (model.main_calls, model.sub_calls) == (2, 9)
+    # The failed run is closed at once, not when the next turn starts.
+    state = await agent.aget_state({"configurable": {"thread_id": "t8"}})
+    assert not state.next
 
 
 async def test_the_next_turn_gets_a_budget_of_its_own(tmp_path, waits):

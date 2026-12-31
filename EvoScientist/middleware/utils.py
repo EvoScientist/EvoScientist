@@ -1,6 +1,6 @@
 """Shared utilities for EvoScientist middleware.
 
-Functions here are used by multiple middleware modules (memory, tool_selector)
+Functions here are used by multiple middleware modules (memory, scheduler)
 and should not depend on any specific middleware class.
 """
 
@@ -90,31 +90,6 @@ def structured_output_for(
     return model, schema
 
 
-def disable_streaming(model: BaseChatModel) -> BaseChatModel:
-    """Return a copy of the model with ``disable_streaming=True``.
-
-    ``BaseChatModel._streaming_disabled()`` (langchain_core
-    ``chat_models.py:513``) reads only the instance's Pydantic
-    ``disable_streaming`` field — the single gate before langchain routes
-    to ``_stream`` / ``_astream`` when a streaming-aware callback handler
-    is attached (which langgraph's ``astream_events(v3)`` always does).
-
-    Alternatives that don't work:
-
-    - ``model.bind(disable_streaming=True)``: puts kwargs on a
-      ``RunnableBinding``, which ``_streaming_disabled()`` doesn't read.
-      Silent no-op.
-    - ``model.streaming = False``: only honored when ``streaming`` is
-      explicitly in ``model_fields_set``. Provider defaults defeat it
-      (``ChatOpenAI.streaming=False`` is already-False and not
-      explicit-set; ``ChatGoogleGenerativeAI.streaming=None`` is falsy
-      but not ``False``).
-
-    Uses ``model_copy`` to leave the caller's reference untouched.
-    """
-    return model.model_copy(update={"disable_streaming": True})
-
-
 def append_to_system_message(
     system_message: SystemMessage | None, text: str
 ) -> SystemMessage:
@@ -178,6 +153,10 @@ def request_with_only_tool(request: Any, name: str) -> Any:
     if not tools:
         return request
     return request.override(tools=tools)
+
+
+def is_mcp_tool(tool: Any) -> bool:
+    return "mcp" in (getattr(tool, "metadata", None) or {})
 
 
 def _tool_name(candidate: Any) -> Any:

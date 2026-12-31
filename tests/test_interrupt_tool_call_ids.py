@@ -5,7 +5,8 @@ from __future__ import annotations
 import pytest
 
 from EvoScientist.stream.emitter import StreamEventEmitter
-from EvoScientist.stream.events import _SubagentRegistry, _V3EventProcessor
+from EvoScientist.stream.events import _StreamEventProcessor, _SubagentRegistry
+from tests.fakes.stream import stream_part
 
 _PAYLOAD = {
     "action_requests": [
@@ -18,29 +19,24 @@ _PAYLOAD = {
 def _input_requested(
     namespace: list[str], interrupt_id: str = "i-1", payload: dict = _PAYLOAD
 ) -> dict:
-    return {
-        "method": "input.requested",
-        "params": {
-            "namespace": namespace,
-            "data": {"interrupt_id": interrupt_id, "payload": payload},
-        },
-    }
+    data = {"interrupt_id": interrupt_id, "payload": payload}
+    return stream_part("input.requested", data, namespace)
 
 
-def _processor() -> _V3EventProcessor:
+def _processor() -> _StreamEventProcessor:
     registry = _SubagentRegistry()
     registry.register(("tools:task-a",), "researcher")
-    return _V3EventProcessor(StreamEventEmitter(), registry, None)
+    return _StreamEventProcessor(StreamEventEmitter(), registry, None)
 
 
-async def test_interrupt_seen_again_without_its_namespace_is_shown_once():
+def test_interrupt_seen_again_without_its_namespace_is_shown_once():
     """The live event names the sub-agent; a read-back of thread state can
     give the same interrupt with no namespace."""
     processor = _processor()
 
-    first = await processor.process(_input_requested(["tools:task-a"]))
-    again = await processor.process(_input_requested([]))
-    other = await processor.process(_input_requested([], interrupt_id="i-2"))
+    first = processor.process(_input_requested(["tools:task-a"]))
+    again = processor.process(_input_requested([]))
+    other = processor.process(_input_requested([], interrupt_id="i-2"))
 
     assert [e["instance_id"] for e in first] == ["tools:task-a"]
     assert again == []
@@ -87,10 +83,8 @@ _QUESTION = {
     ],
     ids=["sub-agent", "main agent"],
 )
-async def test_a_question_names_the_subagent_that_asks(namespace, asker):
-    (event,) = await _processor().process(
-        _input_requested(namespace, payload=_QUESTION)
-    )
+def test_a_question_names_the_subagent_that_asks(namespace, asker):
+    (event,) = _processor().process(_input_requested(namespace, payload=_QUESTION))
 
     assert event == {
         "type": "ask_user",

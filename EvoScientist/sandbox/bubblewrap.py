@@ -19,14 +19,13 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from ._linux import (
-    EVO_ROLES,
     failed_start,
     gpu_nodes,
-    make_missing_folders,
+    missing_extra,
     read_report,
 )
-from .launcher import SandboxRefused, Wrapped
-from .scope import Entry, WriteScope, resolved
+from .launcher import SandboxRefused, Wrapped, make_missing_folders
+from .scope import EVO_ROLES, Entry, Role, WriteScope, resolved
 from .state import RESTART, Code, Reason
 
 logger = logging.getLogger(__name__)
@@ -55,6 +54,9 @@ _SHM = Path("/dev/shm")
 # Both are needed: --unshare-user lets a root without CAP_SYS_ADMIN start
 # bubblewrap, and --cap-drop ALL keeps root from remounting a read-only path.
 _PRIVILEGE = ("--unshare-user", "--cap-drop", "ALL")
+# A link to these does not turn the sandbox off: everyone on uv's Python would
+# lose it, and so would anyone who links the workspace's skills/.
+_LINK_MAY_CHANGE = (Role.EVO_PYTHON, Role.WS_SKILLS)
 _PROBE_TIMEOUT = 10.0
 _PID_TIMEOUT = 10.0
 
@@ -90,11 +92,14 @@ class Bubblewrap:
             f"Commands run without the sandbox: {link} Then {RESTART}.",
         )
 
+    def refusal(self, scope: WriteScope) -> str | None:
+        return missing_extra(scope) or _replaceable_link(scope)
+
     def wrap(self, argv: list[str], scope: WriteScope, cwd: Path) -> Wrapped:
         # A link made after the session's check.
-        link = _replaceable_link(scope)
-        if link is not None:
-            raise SandboxRefused(f"The command did not run: {link}")
+        refused = self.refusal(scope)
+        if refused is not None:
+            raise SandboxRefused(f"The command did not run: {refused}")
         make_missing_folders((*scope.writable, *scope.reopened))
         scope = _without_missing(scope)
         read, write = os.pipe()
@@ -149,12 +154,23 @@ def arguments(
         # refuse removing or renaming it (EBUSY).
         if writable.isdisjoint(entry.path.parents):
             args += _bind("--bind-try", entry)
-    args += _protect(scope.protected, mounts)
+    # One inside an extra path is writable for that command; a mount of its
+    # own would stay under the extra bind, and a program that replaces the
+    # file (`git config --global`, `ssh-keygen -R`) would fail with EBUSY.
+    extras = [e.path for e in scope.extra]
+    kept = tuple(e for e in scope.protected if not _inside(e.path, extras))
+    args += _protect(kept, mounts)
     for entry in scope.reopened:
-        args += _bind("--bind-try", entry)
+        if not _inside(entry.path.parent, extras):
+            args += _bind("--bind-try", entry)
     if scope.extra:
+        before = dataclasses.replace(scope, protected=kept, extra=())
         for entry in scope.extra:
-            args += _bind("--bind", entry)
+            # As above: no mount of its own where it is writable already.
+            if not (
+                _inside(entry.path.parent, extras) or _writable(entry.path, before)
+            ):
+                args += _bind("--bind", entry)
         evo = [e for e in scope.protected if e.role in EVO_ROLES]
         args += _protect(evo, mounts)
         for entry in scope.reopened:
@@ -246,14 +262,23 @@ def _replaceable_link(scope: WriteScope) -> str | None:
     """Why and how to fix it, when a link on the way to a not-writable path
     lies in a folder commands may write: bubblewrap cannot mount on a link,
     so a command could replace it and the path would lead to a file of its
-    own."""
+    own. A link in a folder an extra path grants is writable for that
+    command, unless it leads to one of EvoScientist's folders."""
+    extras = [e.path for e in scope.extra]
     for entry in scope.protected:
-        if entry.link is None:
+        if entry.link is None or entry.role in _LINK_MAY_CHANGE:
             continue
         parts = entry.link.parts
         for i in range(2, len(parts) + 1):
             part = Path(*parts[:i])
-            if os.path.islink(part) and _writable(resolved(part.parent), scope):
+            if not os.path.islink(part):
+                continue
+            # Resolved, as the extra paths are: the home folder may be
+            # reached through a link too.
+            folder = resolved(part.parent)
+            if entry.role not in EVO_ROLES and _inside(folder, extras):
+                continue
+            if _writable(folder, scope):
                 return (
                     f"{part} is a link in a folder commands may write, so a "
                     f"command could replace it and change {entry.link}, which "

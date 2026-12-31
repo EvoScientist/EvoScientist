@@ -19,9 +19,9 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from rich.console import Console
-from rich.table import Table
 
 from ..commands.base import CommandUI
+from ..stream.console import PlainTable
 
 if TYPE_CHECKING:
     from ..paths import SessionDirs
@@ -67,7 +67,7 @@ class RichCLICommandUI(CommandUI):
         return True
 
     def append_system(self, text: str, style: str = "dim") -> None:
-        self.console.print(text, style=style)
+        self.console.print(text, style=style, markup=False)
 
     def mount_renderable(self, renderable: Any) -> None:
         self.console.print(renderable)
@@ -86,7 +86,7 @@ class RichCLICommandUI(CommandUI):
     ) -> tuple[str, str] | None:
         """Print the model table and return ``None``; user re-runs with
         ``/model <name>`` since the CLI has no interactive picker."""
-        table = Table(
+        table = PlainTable(
             title="Available Models",
             show_header=True,
             header_style="bold cyan",
@@ -97,9 +97,9 @@ class RichCLICommandUI(CommandUI):
             marker = " *" if name == current_model and prov == current_provider else ""
             table.add_row(f"{name}{marker}", prov)
         self.console.print(table)
-        self.console.print(
-            "[dim]Usage: /model <name> [provider] [--save]  — "
-            "provider is optional, auto-detected from model name[/dim]"
+        self.append_system(
+            "Usage: /model <name> [provider] [--save]  — "
+            "provider is optional, auto-detected from model name"
         )
         return None
 

@@ -51,6 +51,19 @@ LOGO_LINES = (
 LOGO_GRADIENT = ["#1a237e", "#1565c0", "#1e88e5", "#42a5f5", "#64b5f6", "#90caf9"]
 
 
+def is_key_error(exc: Exception) -> bool:
+    """Whether an error is about an API key, missing or refused."""
+    from ..llm.errors import ProviderStreamError
+
+    # Ollama's 401 stays a raw error: it asks for a sign-in, not for a key.
+    if isinstance(exc, ProviderStreamError) and exc.status_code == 401:
+        return True
+    # The background server passes on only the text.
+    text = str(exc).lower()
+    signs = ("authentication", "api_key", "error code: 401")
+    return any(sign in text for sign in signs)
+
+
 def build_metadata(dirs: SessionDirs, model: str | None) -> dict:
     """Build metadata dict for LangGraph checkpoint persistence.
 

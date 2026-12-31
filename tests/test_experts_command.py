@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import io
 from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import patch
 
 import pytest
-from rich.console import Console
 
 from EvoScientist.commands.base import ChannelRuntime, CommandContext
 from EvoScientist.commands.implementation.experts import (
@@ -17,7 +15,7 @@ from EvoScientist.commands.implementation.experts import (
     invalidate_experts_cache,
 )
 from EvoScientist.paths import SessionDirs, Workspace
-from tests.fakes.common import TEST_WORKSPACE
+from tests.fakes.common import TEST_WORKSPACE, printed
 
 
 @pytest.fixture(autouse=True)
@@ -86,18 +84,16 @@ class TestExpertsList:
             return_value=[
                 _FakeSkillInfo(
                     name="idea-brainstorm",
-                    description="Research idea brainstormer",
+                    description="Research idea brainstormer [beta]",
                 ),
             ],
         ):
             await ExpertsCommand().execute(ctx, args=[])
         # A Rich Table was mounted, and the no-experts-invited hint appeared.
         assert len(ui.mounted) == 1
-        console = Console(file=io.StringIO(), width=120, record=True)
-        console.print(ui.mounted[0])
-        rendered = console.export_text()
+        rendered = printed(ui.mounted[0])
         assert "Description" in rendered
-        assert "Research idea brainstormer" in rendered
+        assert "Research idea brainstormer [beta]" in rendered
         assert any("No experts invited" in text for text, _ in ui.lines)
 
     async def test_empty_list_prints_help_hint(self, workspace):

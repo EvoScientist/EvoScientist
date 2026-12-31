@@ -34,9 +34,9 @@ class SignalChannel(Channel):
     capabilities = SIGNAL_CAPS
     _non_retryable_patterns = (
         *Channel._non_retryable_patterns,
+        "signal channel stopped",
         "unregistered",
         "auth",
-        "channel stopped",
     )
 
     def __init__(self, config: SignalConfig):
@@ -51,6 +51,7 @@ class SignalChannel(Channel):
         self._msg_senders: dict[str, str] = {}
         self._msg_senders_order: deque = deque(maxlen=200)
         self._listen_task: asyncio.Task | None = None
+        self._background_tasks: set[asyncio.Task] = set()
 
     async def start(self) -> None:
         if not self.config.phone_number:
@@ -78,9 +79,14 @@ class SignalChannel(Channel):
         if self._listen_task:
             self._listen_task.cancel()
             self._listen_task = None
-        # End any pending RPC futures with an error rather than cancelling them:
-        # a CancelledError would pass through send() and stop the outbound
-        # dispatcher, which serves every channel.
+        # Background RPCs write to the writer, so stop them before closing it.
+        background = list(self._background_tasks)
+        for task in background:
+            task.cancel()
+        if background:
+            await asyncio.gather(*background, return_exceptions=True)
+        self._background_tasks.clear()
+        # A stopped connection fails the send without cancelling the dispatcher.
         for fut in self._pending_rpcs.values():
             if not fut.done():
                 fut.set_exception(ChannelError("Signal channel stopped"))
@@ -365,7 +371,13 @@ class SignalChannel(Channel):
     async def _send_ack_reaction(
         self, chat_id: str, message_id: str, emoji: str = "👀"
     ) -> None:
-        """Send an acknowledgment reaction via signal-cli sendReaction."""
+        """Send an acknowledgment reaction via signal-cli sendReaction.
+
+        The RPC reply is read by ``_listen_loop``, which is the task awaiting
+        this call, so awaiting the reply here would stall the receive loop
+        until the RPC timeout and delay every later message. Send the call in
+        the background instead and let the message be queued at once.
+        """
         target_author = self._msg_senders.get(message_id, "")
         if not target_author:
             return  # cannot send reaction without knowing the original sender
@@ -376,13 +388,23 @@ class SignalChannel(Channel):
                 "targetAuthor": target_author,
                 "targetTimestamp": int(message_id),
             }
-            if self._is_group_id(chat_id):
-                params["groupId"] = chat_id
-            else:
-                params["recipient"] = [chat_id]
-            await self._rpc_call("sendReaction", params)
-        except Exception as e:
+        except (TypeError, ValueError) as e:
             logger.debug(f"Signal ack reaction failed: {e}")
+            return
+        if self._is_group_id(chat_id):
+            params["groupId"] = chat_id
+        else:
+            params["recipient"] = [chat_id]
+
+        async def _call() -> None:
+            try:
+                await self._rpc_call("sendReaction", params)
+            except Exception as e:
+                logger.debug(f"Signal ack reaction failed: {e}")
+
+        task = asyncio.create_task(_call())
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
 
     async def _remove_ack_reaction(
         self, chat_id: str, message_id: str, emoji: str = "👀"
@@ -426,7 +448,8 @@ class SignalChannel(Channel):
         self, method: str, params: dict, timeout: float = 10.0
     ) -> dict | None:
         """Send a JSON RPC call to signal-cli and wait for the response."""
-        if not self._writer:
+        writer = self._writer
+        if not writer:
             return None
 
         self._rpc_id += 1
@@ -443,21 +466,21 @@ class SignalChannel(Channel):
         fut: asyncio.Future = loop.create_future()
         self._pending_rpcs[rpc_id] = fut
 
+        line = json.dumps(request) + "\n"
+
         try:
-            line = json.dumps(request) + "\n"
-            self._writer.write(line.encode())
-            await self._writer.drain()
-            return await asyncio.wait_for(fut, timeout=timeout)
+            # Keep the write and response in the caller's cancellation scope.
+            async with asyncio.timeout(timeout):
+                writer.write(line.encode())
+                await writer.drain()
+                return await fut
         except TimeoutError:
             logger.warning(f"Signal RPC '{method}' timed out after {timeout}s")
             return None
         finally:
+            # Drop the future after a timeout, a failed write, or a cancelled
+            # caller too. The listen loop may already have removed it.
             self._pending_rpcs.pop(rpc_id, None)
-            if fut.done() and not fut.cancelled():
-                # Stop can end the future, or the response can arrive, before
-                # this call reaches the wait (write or drain raised): retrieve
-                # the error so asyncio does not log it as never retrieved.
-                fut.exception()
 
     async def _send_chunk(
         self,
