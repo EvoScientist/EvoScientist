@@ -3511,23 +3511,26 @@ class TestListedFilesInWorkspace:
         assert dotfile.read_text() == "old"
 
     @pytest.mark.parametrize(
-        ("case", "extra"),
+        ("case", "linux", "macos"),
         [
-            ("exists", True),
-            ("missing", False),
-            # The folder is protected; a missing one is not mounted.
-            ("missing in a listed folder", True),
-            ("missing in a missing listed folder", False),
+            ("exists", "it", "it"),
+            # bubblewrap does not mount a missing file; Seatbelt's rule holds.
+            ("missing", None, "it"),
+            # The folder is protected, and an extra path must exist on Linux.
+            ("missing in a listed folder", "its folder", "it"),
+            ("missing in a missing listed folder", None, "it"),
         ],
     )
+    @pytest.mark.parametrize("launcher", ["bubblewrap", "seatbelt"])
     def test_a_sandboxed_run_names_the_command_for_the_case(
-        self, sandboxed, home, case, extra
+        self, sandboxed, home, case, linux, macos, launcher
     ):
         from EvoScientist.sandbox.scope import Kind, listed_files
 
+        sandboxed.name = launcher
         listed = [f.entry for f in listed_files()]
+        folder = next(e.path for e in listed if e.kind is Kind.DIR)
         if case.startswith("missing in"):
-            folder = next(e.path for e in listed if e.kind is Kind.DIR)
             target = folder / "x"
             if case == "missing in a listed folder":
                 folder.mkdir(parents=True)
@@ -3540,10 +3543,13 @@ class TestListedFilesInWorkspace:
 
         error = backend.write(target.as_posix(), "new").error
 
-        # A missing file a command may create needs no extra path, which
-        # cannot name a missing file on Linux.
-        assert ("`extra_write_paths` naming it" in error) is extra
-        assert ("run a shell command" in error) is not extra
+        what = linux if launcher == "bubblewrap" else macos
+        if what is None:
+            assert "run a shell command" in error
+        else:
+            if what == "its folder":
+                what = f"its folder {folder}"
+            assert f"`extra_write_paths` naming {what};" in error
 
 
 class TestResolvePathDangerous:

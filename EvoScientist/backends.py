@@ -4213,27 +4213,38 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
             f"Blocked: {file_path} is read by a later shell, login or git run, "
             "so file tools do not change it."
         )
-        if self.sandboxed and not (
-            not os.path.lexists(target) and self._commands_may_write(target.parent)
+        if not self.sandboxed or (
+            not os.path.lexists(target) and self._commands_may_create(target)
         ):
-            return (
-                f"{blocked} To change it, run a command with `extra_write_paths` "
-                "naming it; the user approves it."
-            )
-        return f"{blocked} To change it, run a shell command."
+            return f"{blocked} To change it, run a shell command."
+        what = "it"
+        if not (os.path.lexists(target) or self._rules_by_path):
+            # bubblewrap and Landlock refuse an extra path that does not exist.
+            folder = next(p for p in target.parents if os.path.isdir(p))
+            what = f"its folder {folder}"
+        return (
+            f"{blocked} To change it, run a command with `extra_write_paths` "
+            f"naming {what}; the user approves it."
+        )
 
-    def _commands_may_write(self, folder: Path) -> bool:
-        """Whether the session's commands may create a file in ``folder``, which
-        lies in the workspace as everything file tools write does: no
-        not-writable entry that exists holds it. A missing one is not mounted
-        (bubblewrap), so a command can make it."""
+    @property
+    def _rules_by_path(self) -> bool:
+        """Seatbelt confines a path whether it exists or not; bubblewrap
+        mounts only what exists, and an extra path must exist."""
+        return self._sandbox.state.launcher == "seatbelt"
+
+    def _commands_may_create(self, path: Path) -> bool:
+        """Whether the session's commands may create ``path``, which lies in
+        the workspace as everything file tools write does: no not-writable
+        entry is it or holds it. bubblewrap does not mount a missing one, so a
+        command can make it there."""
         scope = self._sandbox.state.scope
         assert scope is not None
         return not any(
             _same_path(p, e.path)
             for e in scope.protected
-            if os.path.lexists(e.path)
-            for p in (folder, *folder.parents)
+            if self._rules_by_path or os.path.lexists(e.path)
+            for p in (path, *path.parents)
         )
 
     def _tool_paths(self, items: list | None) -> list | None:
