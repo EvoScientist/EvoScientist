@@ -257,6 +257,8 @@ def test_missing_paths_are_made_before_the_launch(tmp_path, home, workspace_is_h
         evo_folders(tmp_path),
         SessionFolders(ws, ws / "skills", ws / "media"),
         "~/data/new",
+        git_dir=tmp_path / "repo" / ".git",
+        agent_env=tmp_path / "repo" / ".venv",
     )
 
     wrapped = bw.Bubblewrap().wrap(["true"], scope, ws)
@@ -269,6 +271,9 @@ def test_missing_paths_are_made_before_the_launch(tmp_path, home, workspace_is_h
     # also when the workspace holds it.
     for missing in (
         ws / "skills",
+        # An empty one would be in the way of a clone or a new environment.
+        tmp_path / "repo" / ".git",
+        tmp_path / "repo" / ".venv",
         home / ".netrc",
         home / ".ssh",
         home / ".config/git",

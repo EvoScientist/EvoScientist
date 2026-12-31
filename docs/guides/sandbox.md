@@ -33,7 +33,7 @@ By default, sandboxed commands may write:
 
 `EvoSci config get sandbox_writable_paths` prints the list for your machine, with your changes applied. Everything else is read-only for commands, including the rest of your home folder, EvoScientist's config, data and memories folders, and the files listed in [SECURITY.md](../../SECURITY.md) (shell start-up files, programs started at login, git and credential files). So by default commands cannot, for example, run `git config --global`, `pip install --user`, `uv tool install`, or `conda create` into your home folder. The agent's prompt names the folders its commands may write.
 
-A folder from this list that does not exist yet is made before a sandboxed command runs, so the first command after a fresh install may leave new empty folders such as `~/.npm`. Under bubblewrap, a read-only path that does not exist yet (such as the workspace's `skills/`) can be created by a command; it is protected from the next command on.
+A folder from this list that does not exist yet is made before a sandboxed command runs, so the first command after a fresh install may leave new empty folders such as `~/.npm`. The repository's git folder and the agent's Python environment are not made, so that `git clone <url> .` still finds an empty place; when one of them lies outside the workspace and a command removes it, a command cannot make it again in that session. Under bubblewrap, a read-only path that does not exist yet (such as the workspace's `skills/`) can be created by a command; it is protected from the next command on.
 
 ## Writing more
 

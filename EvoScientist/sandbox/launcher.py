@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Protocol
 
 from .. import uv_tool
-from .scope import Entry, Kind, WriteScope
+from .scope import Entry, Kind, Role, WriteScope
 from .state import Code, Note, Reason
 
 logger = logging.getLogger(__name__)
@@ -94,6 +94,11 @@ class Launcher(Protocol):
         :class:`SandboxRefused` when the command cannot be confined."""
 
 
+# A command may remove these and make them again (a clone, a new venv). They are
+# looked up once per session, so a link in their place opens nothing.
+MAY_BE_REMADE = (Role.GIT, Role.AGENT_ENV)
+
+
 def make_missing_folders(entries: Iterable[Entry]) -> None:
     """Create the missing folders among ``entries`` before the launch, or
     leave one out when it cannot be (logged at debug level); nothing is
@@ -101,10 +106,13 @@ def make_missing_folders(entries: Iterable[Entry]) -> None:
 
     A missing ``sandbox_writable_paths`` entry cannot be told from a file, so
     it is created as a folder too. A missing writable file (``known_hosts``)
-    is not created.
+    is not created, nor a ``MAY_BE_REMADE`` folder: an empty one would be in
+    the way of a clone (`git clone <url> .`, `[ -d .git ] || git init`).
     """
     for entry in entries:
-        if entry.kind is Kind.DIR and not os.path.lexists(entry.path):
+        if entry.kind is not Kind.DIR or entry.role in MAY_BE_REMADE:
+            continue
+        if not os.path.lexists(entry.path):
             try:
                 os.makedirs(entry.path, exist_ok=True)
             except OSError as exc:
