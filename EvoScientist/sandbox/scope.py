@@ -482,7 +482,24 @@ def check_writable_paths(value: str) -> tuple[str, str | None]:
                 f"(~/...): {path}"
             )
     notes = []
-    missing = [p for p in adds if not os.path.exists(os.path.expanduser(p))]
+    listed = [
+        p
+        for p in adds
+        if any(
+            resolved(p) == f.entry.path or f.entry.path in resolved(p).parents
+            for f in listed_files()
+        )
+    ]
+    if listed:
+        notes.append(
+            f"{', '.join(listed)} is a file a later shell, login or git run reads, "
+            "or lies in a folder of them, so it stays read-only for commands "
+            "whatever this setting says; for one command, approve it in "
+            "`extra_write_paths`"
+        )
+    missing = [
+        p for p in adds if p not in listed and not os.path.exists(os.path.expanduser(p))
+    ]
     if missing:
         notes.append(
             f"{', '.join(missing)} does not exist yet; a sandboxed command "

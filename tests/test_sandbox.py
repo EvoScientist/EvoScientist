@@ -974,6 +974,9 @@ def test_native_windows_has_no_built_in_folders():
         ),
         ("/missing\0/x", "NUL byte", None),
         ("~/not-there-yet", None, "does not exist yet"),
+        # On the list or in a listed folder: never "counts once created".
+        ("~/.ssh/sockets", None, "stays read-only"),
+        ("~/.bashrc", None, "stays read-only"),
         ("-/somewhere/else", None, "has no effect"),
         ("-~/.npm", None, None),
     ],
@@ -996,6 +999,8 @@ def test_the_setting_is_validated(monkeypatch, value, error, warning):
         value = value.replace("-/", "-C:/")
     _, got = validate_setting("sandbox_writable_paths", value)
     assert (got is None) if warning is None else (warning in got)
+    if warning == "stays read-only":
+        assert "does not exist yet" not in got
 
 
 _NOT_ROOT = pytest.mark.skipif(
