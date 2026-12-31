@@ -26,7 +26,6 @@ from ..gateway import (
     GraphGateway,
     GraphRunInput,
     GraphTarget,
-    PauseNotClosedError,
     RunRequest,
     ThreadBusyError,
 )
@@ -70,10 +69,6 @@ BUSY_THREAD_GAVE_UP_NOTICE = (
     "The earlier task is still running. Please send your message again later."
 )
 REFEED_NOT_SENT_NOTICE = "Your last message was not sent; please send it again."
-PAUSE_NOT_CLOSED_NOTICE = (
-    "The open approval or question in this conversation could not be closed, "
-    "so your message was not sent. Send it again to start a new conversation."
-)
 
 T = TypeVar("T")
 
@@ -560,7 +555,6 @@ class InboundConsumer:
         # An earlier turn may have claimed all of a bare mention's history.
         if not msg.content and not msg.media and not msg.agent_content:
             return
-        # Resolve the thread only now: the previous turn may have dropped it.
         # An unrecognized approval reply becomes a new turn in this same chat.
         turn: InboundMessage | None = msg
         while turn is not None:
@@ -597,8 +591,8 @@ class InboundConsumer:
                         "Cannot confirm thread %s is busy", thread_id, exc_info=True
                     )
                     now_idle = True
-                # One missed status read can look idle. Check again after
-                # a full interval, also giving a finished run time to replay.
+                # One missed status read can look idle. Check again after a full
+                # interval, also giving a finished run's events time to arrive.
                 if idle and now_idle:
                     timer.reschedule(loop.time())
                     return
@@ -1166,13 +1160,6 @@ class InboundConsumer:
                         msg, channel, thread_id, session_key, retry_if_busy=False
                     )
             await self._reply(msg, BUSY_THREAD_GAVE_UP_NOTICE)
-
-        except PauseNotClosedError:
-            # A chat has no /new: the chat's next message starts a new
-            # conversation instead of meeting the same pause.
-            if self._sessions.get(session_key) == thread_id:
-                del self._sessions[session_key]
-            await self._reply(msg, PAUSE_NOT_CLOSED_NOTICE)
 
         except Exception as e:
             self._metrics.total_failures += 1

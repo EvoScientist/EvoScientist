@@ -5,7 +5,7 @@ from collections.abc import Mapping
 
 from langchain_core.messages import BaseMessage
 
-from .v3_payloads import RawMap, _as_raw_map
+from .payloads import RawMap, _as_raw_map
 
 _SUMMARY_TAG_RE = re.compile(
     r"<summary>\s*(.*?)\s*</summary>", re.DOTALL | re.IGNORECASE

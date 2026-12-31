@@ -1,5 +1,5 @@
 """Explicit refusals must fail the turn or become task notices, also in the messages that
-the server gateway's v3 events are assembled into."""
+v3 event streaming assembles, which an SDK client of the server can ask for."""
 
 from __future__ import annotations
 

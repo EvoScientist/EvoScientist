@@ -942,7 +942,7 @@ class TestConsumerClosesAtADecline:
             ("approval", True, "idle"),
             ("approval", True, "idle before first event"),
             ("question", True, None),
-            ("question", True, "read-back"),
+            ("question", True, "events late"),
             ("cancelled question", True, None),
         ],
         ids=[
@@ -952,7 +952,7 @@ class TestConsumerClosesAtADecline:
             "busy, then idle at the next answer",
             "idle without a first event",
             "busy at a question's answer",
-            "idle before the recovered answer",
+            "idle before the answer's events",
             "busy at a cancelled question",
         ],
     )
@@ -960,7 +960,7 @@ class TestConsumerClosesAtADecline:
         self, tmp_path, pause, busy, then, monkeypatch
     ):
         """An answer sent while the step's other tasks run gets no event until
-        they end. Once idle, allow one interval to replay a finished run.
+        they end. Once idle, allow one interval for a finished run's events.
         A person who answered is told once. A session grant's answer and a
         cancelled question get no notice, and an answer sent to an idle thread
         keeps the idle timeout."""
@@ -973,9 +973,9 @@ class TestConsumerClosesAtADecline:
 
         async def _fake_stream(_request):
             call = len(gateway.requests)
-            if call > 1 and then == "read-back":
+            if call > 1 and then == "events late":
                 await idle_seen.wait()
-                await asyncio.sleep(0)  # The gateway replays the finished run later.
+                await asyncio.sleep(0)  # A finished run's events come later.
             elif call > 1:
                 if then == "idle before first event":
                     gateway.busy_until_waited = False
@@ -1003,7 +1003,7 @@ class TestConsumerClosesAtADecline:
             _fake_stream, tmp_path, agent, inference_timeout=idle_timeout
         )
         gateway.busy_until_waited = busy
-        if then == "read-back":
+        if then == "events late":
 
             async def check_status(*args, **kwargs):
                 if len(gateway.requests) == 1:
@@ -1017,7 +1017,7 @@ class TestConsumerClosesAtADecline:
         sent = [(await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)).content]
         cancelled = pause == "cancelled question"
         await self._send(bus, content="cancel" if cancelled else "auto")
-        delivered = busy and then in (None, "read-back")
+        delivered = busy and then in (None, "events late")
         last = "finished" if delivered else "Sorry, the response timed out"
         async with asyncio.timeout(10.0):
             while not sent[-1].startswith(

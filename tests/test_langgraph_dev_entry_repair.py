@@ -142,16 +142,14 @@ def _message(text: str) -> dict:
 
 
 async def _run(agent: Any, input: Any, config: dict) -> None:
-    """One run through the v3 event stream, as langgraph-api starts it: the
-    served graphs are factories, so the run's config is also the ambient one."""
+    """One run, as langgraph-api starts it: the served graphs are factories, so
+    the run's config is also the ambient one."""
     from langgraph_api.utils.config import ensure_config
 
     token = var_child_runnable_config.set(ensure_config(config))
     try:
-        stream = await agent.astream_events(input, config, version="v3")
-        async with stream:
-            async for _ in stream:
-                pass
+        async for _ in agent.astream(input, config):
+            pass
     finally:
         var_child_runnable_config.reset(token)
 
@@ -473,6 +471,34 @@ async def test_a_finished_sub_agent_leaves_the_chat_recorded_as_waiting(saver):
         {"question": "go on?"}
     ]
     assert record["values"]["messages"][0].content == "delegate"
+
+
+@pytest.mark.parametrize("ours", [True, False], ids=["our-gateway", "other-client"])
+async def test_only_our_gateways_run_streams_what_our_gateway_reads(saver, ours):
+    """langgraph-api never asks the graph for tool events. The rest is weight: a
+    step's input, which is the whole conversation, and the run's metadata at
+    each piece of a message."""
+    from EvoScientist.backends import GATEWAY_STREAM_KEY
+
+    _GATE["held"] = asyncio.Event()
+    _GATE["held"].set()
+    config = _run_config("t1", **({GATEWAY_STREAM_KEY: True} if ours else {}))
+    parts = [
+        (mode, data)
+        async for _, mode, data in _agent(saver).astream(
+            _message("apply"),
+            config,
+            stream_mode=["tasks", "messages"],
+            subgraphs=True,
+        )
+    ]
+
+    tools = {data["event"] for mode, data in parts if mode == "tools"}
+    assert tools == ({"tool-started", "tool-finished"} if ours else set())
+    inputs = [d["input"] for mode, d in parts if mode == "tasks" and "input" in d]
+    assert {step is None for step in inputs} == {ours}
+    metadata = [data[1] for mode, data in parts if mode == "messages"]
+    assert {fields.keys() == {"lc_source"} for fields in metadata} == {ours}
 
 
 # -- a run that closes the pause (``CLOSE_PAUSE_KEY``) ---------------------------

@@ -6,7 +6,7 @@ import json
 import mimetypes
 import ntpath
 import os
-from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Iterable, Iterator, Mapping
 from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeAlias
@@ -15,7 +15,6 @@ from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
     BaseMessage,
-    HumanMessage,
     ToolMessage,
     convert_to_messages,
     messages_from_dict,
@@ -24,10 +23,8 @@ from langchain_core.messages.ai import add_ai_message_chunks
 from langchain_core.messages.tool import ToolCall, ToolCallChunk
 from langgraph.graph import END
 from langgraph.types import Command, Interrupt
-from pydantic import ValidationError
 
 from ..memory.worker_activity import clear_completed_memory_activity_counts
-from ..message_meta import message_source
 from ..middleware.message_timestamp import created_at_now, with_created_at
 from ..middleware.tool_history_repair import (
     _INTERRUPTED_RESULT as _INTERRUPTED_TOOL_RESULT,
@@ -41,6 +38,7 @@ from .summarization import (
     _summarization_event_signature,
 )
 from .tool_results import (
+    _as_tool_message,
     _command_tool_message,
     _extract_tool_content,
     is_file_change,
@@ -50,31 +48,21 @@ from .utils import tool_result_succeeded
 if TYPE_CHECKING:
     from ..backends import ParkedCloseReason
     from ..middleware.events import MiddlewareEventSink
-from .v3_payloads import (
-    GOAL_DRAFT_LINEAGE,
-    RUBRIC_GRADER_LINEAGE,
+from .payloads import (
     RawMap,
     _as_raw_map,
     _strip_legacy_thinking_tags,
     _text_from_content,
     _thinking_and_text,
-    _under,
     _usage_counts,
 )
 
 UserMessageContent: TypeAlias = str | list[dict[str, object]]
 GraphRunInput: TypeAlias = str | Command
 LangGraphStreamInput: TypeAlias = dict[str, object] | Command
-_ValueMessageKey: TypeAlias = tuple[str, ...]
-_STREAM_MODES = ["messages", "tools", "tasks", "updates", "custom", "values"]
+_STREAM_MODES = ["messages", "tools", "tasks", "updates", "custom"]
 _INTERRUPT_CHECKPOINT_WAIT_SECONDS = 5.0
 _INTERRUPT_CHECKPOINT_POLL_SECONDS = 0.05
-
-
-@dataclass(frozen=True, slots=True)
-class _AssistantValueMessage:
-    key: _ValueMessageKey
-    content: object
 
 
 def _snapshot_has_pending_interrupt(snapshot: Any) -> bool:
@@ -442,12 +430,9 @@ async def _recover_interrupted_graph_state(
 
 @dataclass(frozen=True)
 class _SubagentInfo:
-    path: tuple[str, ...]
     name: str
-
-    @property
-    def instance_id(self) -> str:
-        return ":".join(self.path)
+    instance_id: str
+    tool_call_id: str  # the call that started it
 
 
 @dataclass
@@ -481,65 +466,86 @@ class _CallRecord:
         return not (self.text_chars or self.thinking_chars or self.tool_call_ids)
 
 
-class _SubagentRegistry:
-    """A run's sub-agents by the namespace they run in."""
-
-    def __init__(self) -> None:
-        self._by_path: dict[tuple[str, ...], _SubagentInfo] = {}
-
-    def register(self, path: tuple[str, ...], name: str) -> None:
-        self._by_path[path] = _SubagentInfo(path, name)
-
-    def resolve(self, namespace: tuple[str, ...]) -> _SubagentInfo | None:
-        """The sub-agent that works in *namespace*, or above it."""
-        for depth in range(len(namespace), 0, -1):
-            info = self._by_path.get(namespace[:depth])
-            if info is not None:
-                return info
-        return None
-
-
 @dataclass(slots=True)
 class _SubagentTracker:
-    """Announces a local run's sub-agents as its tasks start and end."""
+    """Announces a run's sub-agents as its tasks start and end.
+
+    A sub-agent is known by the main agent's task that it runs in, the first
+    part of its namespace. What runs further down is that sub-agent's work.
+    """
 
     emitter: StreamEventEmitter
-    registry: _SubagentRegistry
-    # Running sub-agents: name and the tool call that started them.
-    _active: dict[tuple[str, ...], tuple[str, str]] = field(default_factory=dict)
+    _known: dict[str, _SubagentInfo] = field(default_factory=dict)
+    _running: dict[str, _SubagentInfo] = field(default_factory=dict)
+    # What each ``task`` call asks for, by call id.
+    _descriptions: dict[str, str] = field(default_factory=dict)
+
+    def resolve(self, namespace: tuple[str, ...]) -> _SubagentInfo | None:
+        """The sub-agent that works in *namespace*."""
+        return self._known.get(namespace[0]) if namespace else None
 
     def process(self, part: Mapping[str, Any]) -> list[dict[str, Any]]:
-        task, path = part["data"], part["ns"]
-        if "result" in task:
-            # The task a sub-agent ran in is over: done, failed or paused.
-            path = (*path, f"{task['name']}:{task['id']}")
-            if path not in self._active:
-                return []
-            name, call_id = self._active.pop(path)
-            return [
-                self.emitter.subagent_end(
-                    name,
-                    instance_id=":".join(path),
-                    tool_call_id=call_id,
-                    paused=bool(task["interrupts"]),
-                ).data
-            ]
-        metadata = task.get("metadata") or {}
-        name = metadata.get("lc_agent_name")
-        # A run below a sub-agent's is that sub-agent's work.
-        if len(path) != 1 or not name or self.registry.resolve(path):
+        kind, namespace, data = part["type"], part["ns"], part["data"]
+        if kind == "tools" and data.get("tool_name") == "task":
+            args = data.get("input") or {}
+            self._descriptions[data["tool_call_id"]] = args.get("description") or ""
+        if kind != "tasks":
             return []
-        self.registry.register(path, name)
-        if _under(path, RUBRIC_GRADER_LINEAGE):
+        if "result" in data:
+            # The task a sub-agent ran in is over: done, failed or paused.
+            task = f"{data['name']}:{data['id']}"
+            return self._end(task, paused=bool(data["interrupts"]))
+        metadata = data.get("metadata") or {}
+        name = metadata.get("lc_agent_name")
+        if len(namespace) != 1 or not name or self.resolve(namespace):
+            return []
+        (task,) = namespace
+        call_id = metadata.get("lc_tool_call_id") or ""
+        self._known[task] = subagent = _SubagentInfo(name, task, call_id)
+        if _is_grader(namespace):
             # Shown through the rubric lines; known here for its retry notices.
             return []
-        call_id = metadata.get("lc_tool_call_id") or ""
-        self._active[path] = (name, call_id)
+        self._running[task] = subagent
         return [
             self.emitter.subagent_start(
-                name, "", instance_id=":".join(path), tool_call_id=call_id
+                name,
+                self._descriptions.get(call_id, ""),
+                instance_id=task,
+                tool_call_id=call_id,
             ).data
         ]
+
+    def finish(self, *, detached: bool = False) -> list[dict[str, Any]]:
+        """End the sub-agents still running; *detached* ones go on without us."""
+        return [
+            event
+            for task in list(self._running)
+            for event in self._end(task, detached=detached)
+        ]
+
+    def _end(
+        self, task: str, *, paused: bool = False, detached: bool = False
+    ) -> list[dict[str, Any]]:
+        subagent = self._running.pop(task, None)
+        if subagent is None:
+            return []
+        return [
+            self.emitter.subagent_end(
+                subagent.name,
+                instance_id=task,
+                tool_call_id=subagent.tool_call_id,
+                paused=paused,
+                detached=detached,
+            ).data
+        ]
+
+
+def _is_grader(namespace: tuple[str, ...]) -> bool:
+    """Whether the grader works there, which the rubric middleware runs in its
+    end hook: the harness's own check, never shown as a sub-agent."""
+    return bool(namespace) and namespace[0].startswith(
+        "EvoRubricMiddleware.after_agent:"
+    )
 
 
 def _count(value: Any) -> int:
@@ -547,22 +553,6 @@ def _count(value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         return 0
     return max(value, 0)
-
-
-def _message_id(message: object) -> str | None:
-    message_map = _as_raw_map(message)
-    raw_id = (
-        message_map.get("id")
-        if message_map is not None
-        else getattr(message, "id", None)
-    )
-    return str(raw_id) if raw_id else None
-
-
-def _message_ids(messages: object) -> set[str]:
-    if not isinstance(messages, list):
-        return set()
-    return {mid for message in messages if (mid := _message_id(message))}
 
 
 def _as_message(message: object) -> BaseMessage:
@@ -590,8 +580,17 @@ def _whole_calls(chunks: Iterable[ToolCallChunk]) -> list[ToolCall]:
     for chunk in chunks:
         with suppress(ValueError):
             args = json.loads(chunk["args"] or "{}", strict=False)
-            calls.append(ToolCall(name=chunk["name"], args=args, id=chunk["id"]))
+            if isinstance(args, dict):
+                calls.append(ToolCall(name=chunk["name"], args=args, id=chunk["id"]))
     return calls
+
+
+def _written_messages(update: RawMap) -> Iterator[object]:
+    """The messages a step wrote: one write, a list of them or None by node."""
+    for written in update.values():
+        for write in written if isinstance(written, list) else [written]:
+            messages = (_as_raw_map(write) or {}).get("messages")
+            yield from messages if isinstance(messages, list) else ()
 
 
 class _StreamEventProcessor:
@@ -600,49 +599,31 @@ class _StreamEventProcessor:
     def __init__(
         self,
         emitter: StreamEventEmitter,
-        subagents: _SubagentRegistry,
-        existing_summarization_event: Mapping[str, object] | None,
-        existing_messages: object = None,
-        process_value_messages: bool = False,
+        existing_summarization_event: Mapping[str, object] | None = None,
+        running_calls: Iterable[str] = (),
     ) -> None:
+        """*running_calls*: the main agent's tool calls that a pause left
+        running; this run brings their results."""
         self.emitter = emitter
-        self.subagents = subagents
+        self.subagents = _SubagentTracker(emitter)
         self._suppressed_summarization_signature = _summarization_event_signature(
             existing_summarization_event
         )
-        self._seen_value_message_keys = self._message_keys(existing_messages)
-        # Snapshot recovery delivers messages the transport did not stream. It
-        # is suspended once root text streams and resumed when that text is
-        # discarded, since the answer that replaces it may not stream.
-        self._value_recovery = process_value_messages
-        self._process_value_message_snapshots = process_value_messages
         self.full_response = ""
         self._main_message_has_text = False
         # Where the pass a graded run's last verdict applies to starts in
         # ``full_response``; ``None`` until a verdict arrives.
         self._last_pass_start: int | None = None
         self._summarization_in_progress = False
-        self._tool_inputs: dict[
-            tuple[tuple[str, ...], str], tuple[str, dict[str, Any]]
-        ] = {}
+        # Tool calls by namespace and id: two sub-agents' calls can share an id,
+        # and so can those of the helpers below one, which share its row.
+        self._running_tools: dict[tuple[tuple[str, ...], str], str] = {
+            ((), call_id): "unknown" for call_id in running_calls
+        }
         self._emitted_tool_calls: set[tuple[tuple[str, ...], str]] = set()
-        self._emitted_interrupts: set[str] = set()
-        # Root tool results emitted, and whether root thinking has streamed
-        # for a message whose text or end has not: a completion from final
-        # state repeats neither.
-        self._shown_tool_results: set[str] = set()
-        # Where each finished ``task`` call's sub-agent stored its checkpoints,
-        # by call id: deepagents names it in the result's artifact.
-        self._task_checkpoint_ns: dict[str, str] = {}
         self._shown_file_changes: set[tuple[tuple[str, ...], str]] = set()
-        self._root_thinking_open = False
-        # Root messages by the id their ``message-start`` gives: the one
-        # streaming, the one the open thinking belongs to, and those whose
-        # end (with its usage) arrived. Without ids, a completion from final
-        # state matches messages by their text alone.
-        self._root_message_id: str | None = None
-        self._root_thinking_message_id: str | None = None
-        self._root_finished_message_ids: set[str] = set()
+        self._shown_tool_results: set[str] = set()  # the main agent's
+        self._emitted_interrupts: set[str] = set()
         # Whitespace each message holds back until its next text (key: sub-agent
         # instance, None for the main agent); no key yet = the message has no text.
         self._held_space: dict[str | None, str] = {}
@@ -651,17 +632,11 @@ class _StreamEventProcessor:
         self._records: dict[tuple[str, ...], _CallRecord] = {}
         self._namespace: tuple[str, ...] = ()
 
-    @staticmethod
-    def _tool_scope(
-        namespace: tuple[str, ...], subagent: _SubagentInfo | None
-    ) -> tuple[str, ...]:
-        return subagent.path if subagent is not None else namespace
-
     # -- provider calls: what a retry or a fallback may discard -------------
-    # The boundary is the ``model_call`` custom event pair, never message
-    # metadata: the server transport strips run_id and node before SSE.
-    # Output is attributed by timing, so a stream that bypasses the boundary
-    # yet overlaps an open call in the same namespace is counted with it.
+    # The boundary is the ``model_call`` custom event pair: a message does not
+    # say which attempt it belongs to. Output is attributed by timing, so a
+    # stream that bypasses the boundary yet overlaps an open call in the same
+    # namespace is counted with it.
 
     def _current_record(self) -> _CallRecord | None:
         record = self._records.get(self._namespace)
@@ -677,9 +652,7 @@ class _StreamEventProcessor:
         if record is not None:
             record.thinking_chars += chars
 
-    def _discard(
-        self, record: _CallRecord, subagent: _SubagentInfo | None
-    ) -> dict[str, Any] | None:
+    def _discard(self, record: _CallRecord) -> dict[str, Any] | None:
         """Roll back to the call's start; the payload the clients apply, or None if nothing was emitted."""
         if not self._namespace:
             # The root answer loses everything it gained since the call began;
@@ -689,11 +662,8 @@ class _StreamEventProcessor:
             )
             self.full_response = self.full_response[: record.full_response_len]
             self._main_message_has_text = False
-            self._process_value_message_snapshots = self._value_recovery
-        scope = self._tool_scope(self._namespace, subagent)
         for tool_call_id in record.tool_call_ids:
-            self._emitted_tool_calls.discard((scope, tool_call_id))
-            self._tool_inputs.pop((scope, tool_call_id), None)
+            self._emitted_tool_calls.discard((self._namespace[:1], tool_call_id))
         self._records.pop(self._namespace, None)
         return None if record.empty else record.discard_payload()
 
@@ -718,7 +688,7 @@ class _StreamEventProcessor:
             return []
         events: list[dict[str, Any]] = []
         if record is not None and record.ended_badly:
-            discarded = self._discard(record, subagent)
+            discarded = self._discard(record)
             if discarded is not None:
                 events.append(
                     self.emitter.model_output_discarded(
@@ -739,11 +709,10 @@ class _StreamEventProcessor:
         record = self._records.get(self._namespace)
         discarded = None
         if record is not None and record.discardable:
-            discarded = self._discard(record, subagent)
+            discarded = self._discard(record)
         name = ""
         if subagent is not None:
-            # The event names its own agent; a namespace registered by the
-            # server tracker is only named after its graph node.
+            # The event names its own agent: helpers share their sub-agent's row.
             agent = payload.get("agent")
             name = agent if isinstance(agent, str) and agent else subagent.name
         return [
@@ -763,47 +732,25 @@ class _StreamEventProcessor:
     def process(self, part: Mapping[str, Any]) -> list[dict[str, Any]]:
         kind, namespace, data = part["type"], part["ns"], part["data"]
         self._namespace = namespace
-        if kind == "updates":
-            return self._process_update_event(data)
-        if kind == "values":
-            events: list[dict[str, Any]] = []
-            if not namespace:
-                if self._process_value_message_snapshots:
-                    events.extend(self._process_value_messages(data))
-                elif self._value_recovery:
-                    # Streamed messages are already delivered: remember them
-                    # so a later resume does not deliver them again.
-                    self._mark_value_messages_seen(data)
-                # Results that came without a tool run, as for a call cut off.
-                state = _as_raw_map(data) or {}
-                events.extend(
-                    self.late_tool_results(
-                        state.get("messages"), self.open_tool_calls()
-                    )
-                )
+        events = self.subagents.process(part)
+        if kind == "tasks":
             return events
-        if kind == "input.requested":
-            return self._process_input_requested(data, namespace)
-        if kind not in ("messages", "tools", "custom"):
-            return []
-
         payload = _as_raw_map(data) if kind == "custom" else None
         if payload is not None and payload.get("type") == "goal_state":
             # About the thread, whichever run wrote it.
             return self._process_goal_event(payload)
         subagent = self.subagents.resolve(namespace)
-        if namespace and (subagent is None or _under(namespace, GOAL_DRAFT_LINEAGE)):
+        if kind == "updates":
+            return self._process_update_event(data, subagent)
+        if namespace and subagent is None:
             return []
         if kind == "custom":
             return self._process_custom_event(data, subagent)
-        if _under(namespace, RUBRIC_GRADER_LINEAGE):
+        if _is_grader(namespace):
             return []
         if kind == "tools":
             return self._process_tool_event(namespace, data, subagent)
-        events = self._process_message_event(data, subagent, namespace)
-        if not namespace and any(item.get("type") == "text" for item in events):
-            self._process_value_message_snapshots = False
-        return events
+        return self._process_message_event(data, subagent, namespace)
 
     def _process_rubric_event(self, kind: str, payload: Any) -> list[dict[str, Any]]:
         if kind == "rubric_evaluation_deferred":
@@ -882,8 +829,7 @@ class _StreamEventProcessor:
         change = payload.get("file_change")
         if not isinstance(call_id, str) or not is_file_change(change):
             return []
-        # Scoped like the tool calls: two sub-agents' calls can share an id.
-        key = (self._tool_scope(namespace, subagent), call_id)
+        key = (namespace[:1], call_id)
         if key in self._shown_file_changes:
             return []
         self._shown_file_changes.add(key)
@@ -971,412 +917,46 @@ class _StreamEventProcessor:
             ]
         return []
 
-    @classmethod
-    def _message_keys(cls, messages: object) -> set[_ValueMessageKey]:
-        if not isinstance(messages, list):
-            return set()
-        keys: set[_ValueMessageKey] = set()
-        for message in messages:
-            if parsed := cls._assistant_value_message(message):
-                keys.add(parsed.key)
-        return keys
+    @property
+    def running_calls(self) -> set[str]:
+        """The main agent's tool calls that started and have no result yet."""
+        return {call_id for namespace, call_id in self._running_tools if not namespace}
 
-    @staticmethod
-    def _assistant_value_message(message: object) -> _AssistantValueMessage | None:
-        message_map = _as_raw_map(message)
-        if message_map is not None:
-            raw_id = message_map.get("id")
-            raw_role = message_map.get("type") or message_map.get("role")
-            content = message_map.get("content")
-        elif isinstance(message, BaseMessage):
-            raw_id = message.id
-            raw_role = message.type
-            content = message.content
-        else:
-            return None
-
-        if raw_role not in ("ai", "assistant"):
-            return None
-        if raw_id:
-            key = ("id", str(raw_id))
-        else:
-            key = ("body", str(raw_role), repr(content))
-        return _AssistantValueMessage(key=key, content=content)
-
-    def _mark_value_messages_seen(self, data: object) -> None:
-        data_map = _as_raw_map(data)
-        messages = data_map.get("messages") if data_map is not None else None
-        self._seen_value_message_keys |= self._message_keys(messages)
-
-    def _process_value_messages(self, data: object) -> list[dict[str, Any]]:
-        data_map = _as_raw_map(data)
-        if data_map is None:
-            return []
-        messages = data_map.get("messages")
-        if not isinstance(messages, list):
-            return []
-
-        events: list[dict[str, Any]] = []
-        for message in messages:
-            parsed = self._assistant_value_message(message)
-            if parsed is None:
-                continue
-            if parsed.key in self._seen_value_message_keys:
-                continue
-            text = _text_from_content(parsed.content)
-            if text:
-                self._seen_value_message_keys.add(parsed.key)
-                events.extend(self._emit_text(text, subagent=None))
-                self._end_text_message(None)
-        return events
-
-    def stop_value_messages(self) -> None:
-        """Turn off value snapshots for the rest of the turn."""
-        self._value_recovery = False
-        self._process_value_message_snapshots = False
-
-    def mark_messages_seen(self, messages: object) -> None:
-        """Count ``messages`` as shown: value snapshots do not emit them."""
-        self._seen_value_message_keys |= self._message_keys(messages)
-
-    def open_tool_calls(self, *, started_only: bool = False) -> set[str]:
-        """The main agent's calls shown without a result: those that started,
-        or with *started_only* False also those only announced."""
-        calls = {call_id for scope, call_id in self._tool_inputs if not scope}
-        if not started_only:
-            calls |= {
-                call_id for scope, call_id in self._emitted_tool_calls if not scope
-            }
-        return self.unshown(calls)
-
-    def open_subagent_calls(self) -> dict[tuple[str, ...], set[str]]:
-        """Sub-agents' calls that started and have no result, by sub-agent."""
-        calls: dict[tuple[str, ...], set[str]] = {}
-        for scope, call_id in self._tool_inputs:
-            if scope:
-                calls.setdefault(scope, set()).add(call_id)
-        return calls
-
-    def task_checkpoint_ns(self, tool_call_id: str) -> str | None:
-        """Where the sub-agent of a ``task`` call whose result was shown stored
-        its checkpoints."""
-        return self._task_checkpoint_ns.get(tool_call_id)
-
-    def unshown(self, call_ids: set[str]) -> set[str]:
-        """The main agent's *call_ids* whose result this turn has not shown."""
-        return call_ids - self._shown_tool_results
-
-    def late_tool_results(
-        self,
-        messages: object,
-        call_ids: set[str],
-        subagent_path: tuple[str, ...] = (),
+    def _process_unreported_results(
+        self, update: RawMap, subagent: _SubagentInfo | None
     ) -> list[dict[str, Any]]:
-        """The results of *call_ids* in *messages* that did not stream: the
-        main agent's, or with *subagent_path* that sub-agent's.
-
-        A result counts when it follows the last call with its id and the
-        last user message: some providers use the same call ids again in
-        every turn, and a run can fail before its own call is stored. Messages
-        the harness adds mid-run (a rubric revision) do not start a turn.
-        """
-        if not call_ids or not isinstance(messages, list):
-            return []
-        subagent = self.subagents.resolve(subagent_path) if subagent_path else None
-        if subagent_path and subagent is None:
-            return []
-        if subagent is None:
-            call_ids = self.unshown(call_ids)
-        found: dict[str, ToolMessage] = {}
-        for raw in messages:
-            try:
-                message = _as_message(raw)
-            except Exception:
-                continue
-            if isinstance(message, HumanMessage) and message_source(message) is None:
-                found.clear()
-            elif isinstance(message, AIMessage):
-                for call in message.tool_calls:
-                    found.pop(str(call.get("id")), None)
-            elif isinstance(message, ToolMessage) and message.tool_call_id in call_ids:
-                found[message.tool_call_id] = message
+        """The results in a step's *update* that no ``tools`` event brought."""
+        namespace = self._namespace
+        calls = {call_id for ns, call_id in self._running_tools if ns == namespace}
+        if not namespace:
+            # Also a call that was refused before it ran. A sub-agent's helpers
+            # can use the same ids, so there only a start tells whose it is.
+            announced = {call_id for ns, call_id in self._emitted_tool_calls if not ns}
+            calls |= announced - self._shown_tool_results
         events: list[dict[str, Any]] = []
-        for message in found.values():
-            events.extend(self._stored_tool_result(message, subagent))
-        return events
-
-    def _stored_tool_result(
-        self, message: ToolMessage, subagent: _SubagentInfo | None = None
-    ) -> list[dict[str, Any]]:
-        """A stored result as the live events: its result unless shown, and
-        what it changed in a file."""
-        namespace = subagent.path if subagent is not None else ()
-        events: list[dict[str, Any]] = []
-        if subagent is not None or message.tool_call_id not in self._shown_tool_results:
-            events.extend(
-                self._process_tool_event(
-                    namespace,
-                    {
-                        "event": "tool-finished",
-                        "tool_call_id": message.tool_call_id,
-                        "tool_name": message.name,
-                        "output": message,
-                    },
-                    subagent,
-                )
-            )
-        events.extend(
-            self._process_file_change(
-                namespace,
-                {"tool_call_id": message.tool_call_id, "file_change": message.artifact},
-                subagent,
-            )
-        )
-        return events
-
-    def complete_turn_from_messages(
-        self, messages: object, start_messages: object
-    ) -> list[dict[str, Any]] | None:
-        """Emit what the turn has not shown, from the run's final messages.
-
-        ``start_messages`` are the thread's messages when the run started
-        (its input checkpoint); the turn's messages follow them. Their text
-        is matched against the text shown so far, message by message. The
-        message the shown text stops in gets its tail; every later one is
-        emitted whole (thinking, text, tool calls, usage), except the thinking
-        of a message the live stream had begun. Each tool result not shown
-        yet is emitted in its place, and a message whose end did not arrive
-        live gets its usage. Sub-agent activity is not in these messages and
-        stays unshown.
-
-        Returns ``None`` when the shown text is not the start of theirs.
-        """
-        if not isinstance(messages, list) or not isinstance(start_messages, list):
-            return None
-        # The turn starts after the last message the thread had when the run
-        # started. Without one (state rewritten by a summary), at the first
-        # assistant message the start did not have.
-        start_ids = _message_ids(start_messages)
-        start_keys = self._message_keys(start_messages)
-        ids = [_message_id(message) for message in messages]
-        known = [i for i, mid in enumerate(ids) if mid in start_ids]
-        if known:
-            first = known[-1] + 1
-        else:
-            first = next(
-                (
-                    index
-                    for index, message in enumerate(messages)
-                    if (parsed := self._assistant_value_message(message)) is not None
-                    and parsed.key not in start_keys
-                ),
-                len(messages),
-            )
-        try:
-            turn = [_as_message(message) for message in messages[first:]]
-        except Exception:
-            # The caller reports the turn as lost.
-            return None
-
-        def message_field(message: object, name: str) -> Any:
-            message_map = _as_raw_map(message)
-            if message_map is not None:
-                return message_map.get(name)
-            return getattr(message, name, None)
-
-        # A call the start left without a result (a stopped turn, a malformed
-        # call): the result the next run's middleware writes is not this turn's.
-        dangling_call_ids = {
-            str(call.get("id"))
-            for message in start_messages
-            for key in ("tool_calls", "invalid_tool_calls")
-            for call in message_field(message, key) or ()
-            if isinstance(call, Mapping) and call.get("id")
-        } - {
-            str(call_id)
-            for message in start_messages
-            if (call_id := message_field(message, "tool_call_id"))
-        }
-
-        def answer_text(message: AIMessage) -> str:
-            return _strip_legacy_thinking_tags(
-                _text_from_content(message.content)
-            ).strip()
-
-        # Where the shown text stops: the message, and how much of it is shown.
-        shown = self.full_response
-        position = 0
-        cut: int | None = None
-        cut_shown = 0
-        last_shown: int | None = None
-        for index, message in enumerate(turn):
-            if not isinstance(message, AIMessage):
+        for message in _written_messages(update) if calls else ():
+            result = _as_tool_message(message)
+            if result is None or result.tool_call_id not in calls:
                 continue
-            text = answer_text(message)
-            while position < len(shown) and shown[position].isspace():
-                position += 1
-            rest = shown[position:]
-            if text and rest.startswith(text):
-                position += len(text)
-                last_shown = index
-                continue
-            if not text and rest:
-                continue
-            if not text.startswith(rest):
-                return None
-            cut, cut_shown = index, len(rest)
-            break
-        if cut is None and shown[position:].strip():
-            return None
-        # The last message whose text is all shown did not get its end, which
-        # carries the usage: live text is still open and none of the cut's
-        # message is shown, also when a later message holds the cut.
-        unfinished = (
-            last_shown if self._main_message_has_text and not cut_shown else None
-        )
-        # Thinking that streamed with no text or end after it, and its message
-        # when the stream named it.
-        thinking_open = self._root_thinking_open
-        thinking_owner = self._root_thinking_message_id
-
-        events: list[dict[str, Any]] = []
-        for index, message in enumerate(turn):
-            if isinstance(message, ToolMessage):
-                if message.tool_call_id not in dangling_call_ids:
-                    events.extend(self._stored_tool_result(message))
-                continue
-            if not isinstance(message, AIMessage):
-                continue
-            # From here a call with an earlier id is this turn's own.
-            dangling_call_ids -= {
-                str(call.get("id"))
-                for call in (*message.tool_calls, *message.invalid_tool_calls)
-            }
-            if cut is None or index < cut or cut_shown:
-                # Its text is shown, in full or up to the cut.
-                if index == cut:
-                    # The tail brings its own whitespace: drop what the live
-                    # stream was holding back for the next word.
-                    if None in self._held_space:
-                        self._held_space[None] = ""
-                    events.extend(
-                        self._emit_text(answer_text(message)[cut_shown:], None)
-                    )
-                    cut_shown = 0
-                events.extend(self._emit_tool_calls(message.tool_calls, None, ()))
-                if index in (cut, unfinished):
-                    # Its end, which carries the usage, was not shown.
-                    events.extend(self._usage_event(message))
-                continue
-            # Not started in the shown text. Thinking that streamed before the
-            # cut, or a tool call already shown, means the live stream had
-            # begun this message: its thinking is not repeated. Thinking the
-            # stream did not tie to a message belongs to the first one here.
-            owns_thinking = thinking_open and thinking_owner in (None, message.id)
-            if owns_thinking:
-                thinking_open = False
-            # A message whose end arrived live has begun too, also without
-            # text or a tool call (thinking only).
-            begun = (
-                owns_thinking
-                or message.id in self._root_finished_message_ids
-                or any(
-                    ((), str(call.get("id") or "")) in self._emitted_tool_calls
-                    for call in message.tool_calls
-                )
-            )
-            self._root_thinking_open = False
-            self._end_text_message(None)
-            if begun:
-                events.extend(self._emit_text(answer_text(message), None))
-                events.extend(self._emit_tool_calls(message.tool_calls, None, ()))
-                if message.id not in self._root_finished_message_ids:
-                    # Its end, which carries the usage, was not shown.
-                    events.extend(self._usage_event(message))
-            else:
-                events.extend(self._process_message(message, None, ()))
-        self._end_text_message(None)
+            call = {"tool_call_id": result.tool_call_id}
+            finished = {**call, "event": "tool-finished", "output": result}
+            changed = {**call, "file_change": result.artifact}
+            events += self._process_tool_event(namespace, finished, subagent)
+            events += self._process_file_change(namespace, changed, subagent)
         return events
 
     def _process_message_event(
         self,
-        data: object,
+        data: tuple[BaseMessage, Mapping[str, object]],
         subagent: _SubagentInfo | None,
         namespace: tuple[str, ...],
     ) -> list[dict[str, Any]]:
-        payload, metadata = data if isinstance(data, tuple) else (data, {})
-        if isinstance(payload, AIMessage):
-            if metadata.get("lc_source") == "summarization":
-                return self._emit_summarization_text(
-                    _text_from_content(payload.content)
-                )
-            return self._process_message(payload, subagent, namespace, live=True)
-        payload_map = _as_raw_map(payload)
-        if payload_map is not None and "event" in payload_map:
-            return self._process_protocol_message_payload(
-                payload_map, subagent, namespace
-            )
-        return []
-
-    def _process_protocol_message_payload(
-        self,
-        payload: RawMap,
-        subagent: _SubagentInfo | None,
-        namespace: tuple[str, ...],
-    ) -> list[dict[str, Any]]:
-        event_type = payload.get("event")
-        if event_type == "content-block-delta":
-            delta = _as_raw_map(payload.get("delta"))
-            if delta is None:
-                return []
-            delta_type = delta.get("type")
-            if delta_type == "text-delta":
-                text = delta.get("text")
-                return self._emit_text(text if isinstance(text, str) else "", subagent)
-            if delta_type == "reasoning-delta":
-                reasoning = delta.get("reasoning")
-                return self._emit_thinking(
-                    reasoning if isinstance(reasoning, str) else "", subagent
-                )
+        message, metadata = data
+        if not isinstance(message, AIMessage):
             return []
-
-        if event_type == "content-block-finish":
-            block = _as_raw_map(payload.get("content")) or {}
-            if block.get("type") not in ("tool_call", "server_tool_call"):
-                return []
-            return self._emit_tool_calls([block], subagent, namespace, live=True)
-
-        if event_type == "message-start":
-            self._end_text_message(subagent)
-            if subagent is None and payload.get("role", "ai") == "ai":
-                self._root_message_id = str(payload.get("id") or "") or None
-            return []
-
-        if event_type == "message-finish":
-            self._end_text_message(subagent)
-            if subagent is None:
-                if self._root_message_id is not None:
-                    self._root_finished_message_ids.add(self._root_message_id)
-                usage = _as_raw_map(payload.get("usage"))
-                inp, out = _usage_counts(usage) if usage is not None else (0, 0)
-                if inp or out:
-                    return [self.emitter.usage_stats(inp, out).data]
-            return []
-        return []
-
-    @staticmethod
-    def _tool_call_from_message_block(
-        block: RawMap,
-    ) -> tuple[str, dict[str, Any], str] | None:
-        tool_call_id = str(block.get("id") or block.get("tool_call_id") or "")
-        name = str(block.get("name") or block.get("tool_name") or "")
-        if not tool_call_id or not name:
-            return None
-        raw_args = block.get("args") if "args" in block else block.get("input")
-        args = _as_raw_map(raw_args)
-        if args is None:
-            return None
-        return name, dict(args), tool_call_id
+        if metadata.get("lc_source") == "summarization":
+            return self._emit_summarization_text(_text_from_content(message.content))
+        return self._process_message(message, subagent, namespace)
 
     def _emit_tool_call_once(
         self,
@@ -1387,7 +967,7 @@ class _StreamEventProcessor:
         args: dict[str, Any],
         tool_call_id: str,
     ) -> list[dict[str, Any]]:
-        key = (self._tool_scope(namespace, subagent), tool_call_id)
+        key = (namespace[:1], tool_call_id)
         if key in self._emitted_tool_calls:
             return []
         self._emitted_tool_calls.add(key)
@@ -1411,8 +991,6 @@ class _StreamEventProcessor:
         msg: AIMessage,
         subagent: _SubagentInfo | None,
         namespace: tuple[str, ...],
-        *,
-        live: bool = False,
     ) -> list[dict[str, Any]]:
         """A reply, or a chunk of one: the last gives its calls and usage."""
         events: list[dict[str, Any]] = []
@@ -1429,39 +1007,32 @@ class _StreamEventProcessor:
             calls = _whole_calls(msg.tool_call_chunks)
 
         self._end_text_message(subagent)
-        events.extend(self._emit_tool_calls(calls, subagent, namespace, live=live))
+        events.extend(self._emit_tool_calls(calls, subagent, namespace))
         if subagent is None:
-            events.extend(self._usage_event(msg))
+            inp, out = _usage_counts(msg.usage_metadata)
+            if inp or out:
+                events.append(self.emitter.usage_stats(inp, out).data)
         return events
-
-    def _usage_event(self, msg: AIMessage) -> list[dict[str, Any]]:
-        inp, out = _usage_counts(msg.usage_metadata)
-        return [self.emitter.usage_stats(inp, out).data] if inp or out else []
 
     def _emit_tool_calls(
         self,
-        calls: Sequence[RawMap],
+        calls: Iterable[ToolCall],
         subagent: _SubagentInfo | None,
         namespace: tuple[str, ...],
-        *,
-        live: bool = False,
     ) -> list[dict[str, Any]]:
         """The calls of a message that were not emitted yet."""
         events: list[dict[str, Any]] = []
         for call in calls:
-            tool_call = self._tool_call_from_message_block(call)
-            if tool_call is None:
-                continue
-            name, args, tool_call_id = tool_call
-            if live and name == "call_tool":
-                # Tool search: the tool that this call runs is shown when it starts.
+            name, tool_call_id = call["name"], call["id"]
+            # Tool search: the tool that ``call_tool`` runs is shown when it starts.
+            if not name or not tool_call_id or name == "call_tool":
                 continue
             events.extend(
                 self._emit_tool_call_once(
                     namespace=namespace,
                     subagent=subagent,
                     name=name,
-                    args=args,
+                    args=dict(call["args"]),
                     tool_call_id=tool_call_id,
                 )
             )
@@ -1484,10 +1055,7 @@ class _StreamEventProcessor:
                 return []
             input_args = _as_raw_map(data_map.get("input"))
             args = dict(input_args) if input_args is not None else {}
-            self._tool_inputs[(self._tool_scope(namespace, subagent), tool_call_id)] = (
-                name,
-                args,
-            )
+            self._running_tools[(namespace, tool_call_id)] = name
             return self._emit_tool_call_once(
                 namespace=namespace,
                 subagent=subagent,
@@ -1499,10 +1067,7 @@ class _StreamEventProcessor:
         if event_type in ("tool-finished", "tool-error"):
             if not tool_call_id:
                 return []
-            name, _args = self._tool_inputs.pop(
-                (self._tool_scope(namespace, subagent), tool_call_id),
-                (str(data_map.get("tool_name") or "unknown"), {}),
-            )
+            name = self._running_tools.pop((namespace, tool_call_id), "unknown")
             # Events carry the whole result; renderers shorten it.
             artifact: object = None
             if event_type == "tool-error":
@@ -1510,13 +1075,7 @@ class _StreamEventProcessor:
                 success = False
             else:
                 output = data_map.get("output")
-                # The server gateway hands the message over in its serialized form.
-                output_map = _as_raw_map(output)
-                if output_map is not None and output_map.get("type") == "tool":
-                    try:
-                        output = ToolMessage.model_validate(output_map)
-                    except ValidationError:
-                        pass
+                output = _as_tool_message(output) or output
                 # A tool that returns a ``Command`` carries its message in it,
                 # under the name of the tool that ran.
                 command_message = _command_tool_message(output, tool_call_id)
@@ -1547,10 +1106,6 @@ class _StreamEventProcessor:
                     ).data
                 ]
             self._shown_tool_results.add(tool_call_id)
-            stored = _as_raw_map(artifact)
-            checkpoint_ns = stored.get("checkpoint_ns") if stored is not None else None
-            if isinstance(checkpoint_ns, str) and checkpoint_ns:
-                self._task_checkpoint_ns[tool_call_id] = checkpoint_ns
             return [
                 self.emitter.tool_result(
                     name, content, success, tool_call_id=tool_call_id
@@ -1559,11 +1114,15 @@ class _StreamEventProcessor:
 
         return []
 
-    def _process_update_event(self, data: object) -> list[dict[str, Any]]:
-        events: list[dict[str, Any]] = []
-        data_map = _as_raw_map(data)
-        if data_map is not None and "__interrupt__" in data_map:
-            events.extend(self._process_interrupts(data_map["__interrupt__"]))
+    def _process_update_event(
+        self, data: RawMap, subagent: _SubagentInfo | None
+    ) -> list[dict[str, Any]]:
+        events = [
+            event
+            for interrupt in data.get("__interrupt__") or ()
+            for event in self._process_interrupt(interrupt, subagent)
+        ]
+        events += self._process_unreported_results(data, subagent)
 
         summarization_event = _find_summarization_event_payload(data)
         if summarization_event and not self._summarization_in_progress:
@@ -1580,97 +1139,44 @@ class _StreamEventProcessor:
             events.extend(self._emit_summarization_text(summary_text))
         return events
 
-    def _process_interrupts(self, interrupts: object) -> list[dict[str, Any]]:
-        events: list[dict[str, Any]] = []
-        if not isinstance(interrupts, list | tuple):
-            return events
-
-        for interrupt_obj in interrupts:
-            if not isinstance(interrupt_obj, Interrupt):
-                continue
-
-            interrupt_value = interrupt_obj.value
-            interrupt_id = interrupt_obj.id or "default"
-            events.extend(self._process_interrupt_value(interrupt_id, interrupt_value))
-        return events
-
-    def _process_input_requested(
-        self, data: object, namespace: tuple[str, ...]
+    def _process_interrupt(
+        self, interrupt: Interrupt, subagent: _SubagentInfo | None
     ) -> list[dict[str, Any]]:
-        data_map = _as_raw_map(data)
-        if data_map is None:
-            return []
-        interrupt_id = str(data_map.get("interrupt_id") or "default")
-        # The namespace that raised it: a sub-agent's ``tools:<task id>``.
-        subagent = self.subagents.resolve(namespace)
-        # ``langchain_protocol.InputRequestedData`` carries the interrupt
-        # value as ``payload``.
-        return self._process_interrupt_value(
-            interrupt_id, data_map.get("payload"), subagent
-        )
-
-    def _process_interrupt_value(
-        self,
-        interrupt_id: str,
-        interrupt_value: object,
-        subagent: _SubagentInfo | None = None,
-    ) -> list[dict[str, Any]]:
-        interrupt_map = _as_raw_map(interrupt_value)
-        if interrupt_map is None:
+        value = _as_raw_map(interrupt.value) or {}
+        # A nested interrupt comes in its own namespace, then again at the root.
+        if interrupt.id in self._emitted_interrupts:
             return []
 
         asker = {
             "subagent": subagent.name if subagent else "",
             "instance_id": subagent.instance_id if subagent else "",
         }
-        iv_type = interrupt_map.get("type")
-        if iv_type == "ask_user":
-            raw_questions = interrupt_map.get("questions")
-            questions = raw_questions if isinstance(raw_questions, list) else []
-            tc_id = str(interrupt_map.get("tool_call_id", ""))
-            return self._dedupe_interrupt_event(
-                self.emitter.ask_user_interrupt(
-                    interrupt_id,
-                    questions,
-                    tc_id,
-                    **asker,
-                ).data
+        requests = value.get("action_requests")
+        if value.get("type") == "ask_user":
+            questions = value.get("questions")
+            event = self.emitter.ask_user_interrupt(
+                interrupt.id,
+                questions if isinstance(questions, list) else [],
+                str(value.get("tool_call_id", "")),
+                **asker,
             )
-
-        raw_action_reqs = interrupt_map.get("action_requests")
-        action_reqs = raw_action_reqs if isinstance(raw_action_reqs, list) else []
-        raw_review_cfgs = interrupt_map.get("review_configs")
-        review_cfgs = raw_review_cfgs if isinstance(raw_review_cfgs, list) else None
-        if action_reqs:
-            return self._dedupe_interrupt_event(
-                self.emitter.interrupt(
-                    interrupt_id,
-                    action_reqs,
-                    review_cfgs,
-                    **asker,
-                ).data
+        elif isinstance(requests, list):
+            reviews = value.get("review_configs")
+            event = self.emitter.interrupt(
+                interrupt.id,
+                requests,
+                reviews if isinstance(reviews, list) else None,
+                **asker,
             )
-        return []
-
-    def _dedupe_interrupt_event(self, event: dict[str, Any]) -> list[dict[str, Any]]:
-        # Keyed on the id: the same interrupt can come with its namespace (the
-        # live event) and without it (read back from state).
-        interrupt_id = event.get("interrupt_id")
-        signature = (
-            f"{event.get('type')}:{interrupt_id}"
-            if interrupt_id and interrupt_id != "default"
-            else repr(event)
-        )
-        if signature in self._emitted_interrupts:
+        else:
             return []
-        self._emitted_interrupts.add(signature)
-        return [event]
+        self._emitted_interrupts.add(interrupt.id)
+        return [event.data]
 
     def _end_text_message(self, subagent: _SubagentInfo | None) -> None:
         self._held_space.pop(subagent.instance_id if subagent else None, None)
         if subagent is None:
             self._main_message_has_text = False
-            self._root_thinking_open = False
 
     def _append_main_text(self, text: str) -> str:
         # Put the separator in the emitted delta too: stateful frontends and
@@ -1678,7 +1184,6 @@ class _StreamEventProcessor:
         if not self._main_message_has_text:
             text = paragraph_break(self.full_response, text) + text
         self._main_message_has_text = True
-        self._root_thinking_open = False
         self.full_response += text
         return text
 
@@ -1716,8 +1221,6 @@ class _StreamEventProcessor:
         if not text or subagent is not None:
             return []
         self._count_thinking(len(text))
-        self._root_thinking_open = True
-        self._root_thinking_message_id = self._root_message_id
         return [self.emitter.thinking(text).data]
 
     def _emit_summarization_text(self, text: str) -> list[dict[str, Any]]:
@@ -1927,13 +1430,7 @@ async def stream_agent_events(
 
         event_sink_token = bind_run_event_sink(events)
 
-        subagents = _SubagentRegistry()
-        tracker = _SubagentTracker(emitter, subagents)
-        processor = _StreamEventProcessor(
-            emitter,
-            subagents,
-            existing_summarization_event,
-        )
+        processor = _StreamEventProcessor(emitter, existing_summarization_event)
         queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
         async def read() -> None:
@@ -1946,8 +1443,7 @@ async def stream_agent_events(
             )
             async with aclosing(parts):
                 async for part in parts:
-                    handler = tracker if part["type"] == "tasks" else processor
-                    for event in handler.process(part):
+                    for event in processor.process(part):
                         queue.put_nowait(event)
 
         # Read ahead, so the run does not wait while the client shows an event.

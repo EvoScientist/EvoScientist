@@ -21,12 +21,10 @@ from .types import (
     GraphRunInput,
     GraphStateValues,
     GraphTarget,
-    PauseNotClosedError,
     RunRequest,
     ThreadBusyError,
     ThreadResolution,
     ThreadStore,
-    TurnPause,
 )
 
 if TYPE_CHECKING:
@@ -80,14 +78,12 @@ __all__ = [
     "LangGraphServerThreadStore",
     "LocalGraphGateway",
     "LocalThreadStore",
-    "PauseNotClosedError",
     "RunRequest",
     "RuntimeGatewayBackend",
     "RuntimeGateways",
     "ThreadBusyError",
     "ThreadResolution",
     "ThreadStore",
-    "TurnPause",
     "background_runs",
     "create_runtime_gateways",
     "create_runtime_gateways_for_config",

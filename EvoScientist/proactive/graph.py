@@ -188,7 +188,7 @@ async def _check_thread(
     ``backoff`` while its *failure* record has ticks left to skip. A shadow
     turn that raises raises :class:`_ShadowTurnFailed`.
     """
-    from ..gateway.server import _messages_from_state, _state_interrupts
+    from ..gateway.server import _messages_from_state
 
     thread = await client.threads.get(thread_id)
     metadata = thread.get("metadata") or {}
@@ -204,7 +204,7 @@ async def _check_thread(
 
     state = await client.threads.get_state(thread_id)
     status = thread.get("status")
-    in_flight = status in ("busy", "interrupted") or bool(_state_interrupts(state))
+    in_flight = status in ("busy", "interrupted") or bool(state.get("interrupts"))
 
     source_messages = _messages_from_state(state)
     last_message_id = last_non_proactive_message_id(source_messages)

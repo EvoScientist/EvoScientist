@@ -1,10 +1,12 @@
 """Tool result extraction helpers for stream events."""
 
+from contextlib import suppress
+
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 from pydantic import ValidationError
 
-from .v3_payloads import _as_raw_map
+from .payloads import _as_raw_map
 
 
 def _extract_tool_content(msg: ToolMessage) -> tuple[str, bool]:
@@ -45,6 +47,17 @@ def _extract_tool_content(msg: ToolMessage) -> tuple[str, bool]:
     return str(content), False
 
 
+def _as_tool_message(message: object) -> ToolMessage | None:
+    """*message* if it is a tool's, also in the form that a server sends."""
+    if isinstance(message, ToolMessage):
+        return message
+    message_map = _as_raw_map(message)
+    if message_map is not None and message_map.get("type") == "tool":
+        with suppress(ValidationError):
+            return ToolMessage.model_validate(message_map)
+    return None
+
+
 def _command_tool_message(output: object, tool_call_id: str) -> ToolMessage | None:
     """The result of call *tool_call_id* in a tool's ``Command`` output.
 
@@ -67,17 +80,9 @@ def _command_tool_message(output: object, tool_call_id: str) -> ToolMessage | No
     messages = update.get("messages")
     if not isinstance(messages, list):
         return None
-    for msg in messages:
-        if not isinstance(msg, ToolMessage):
-            msg_map = _as_raw_map(msg)
-            if msg_map is None or msg_map.get("type") != "tool":
-                continue
-            try:
-                msg = ToolMessage.model_validate(msg_map)
-            except ValidationError:
-                continue
-        if msg.tool_call_id == tool_call_id:
-            return msg
+    for message in map(_as_tool_message, messages):
+        if message is not None and message.tool_call_id == tool_call_id:
+            return message
     return None
 
 

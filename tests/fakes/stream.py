@@ -139,6 +139,13 @@ def tool_finished(
     )
 
 
+def approval_prompt(interrupt_id: str, namespace: Iterable[str] = ()) -> dict[str, Any]:
+    """The update of a task that pauses for an approval."""
+    call = {"name": "execute", "args": {"command": "ls"}}
+    asked = Interrupt({"action_requests": [call]}, id=interrupt_id)
+    return stream_part("updates", {"__interrupt__": (asked,)}, namespace)
+
+
 @dataclass
 class FakeStateSnapshot:
     values: dict[str, Any] = field(default_factory=dict)
@@ -170,11 +177,12 @@ class FakeSubagent:
         task = {"id": "first", "name": "model", "input": {}, "triggers": []}
         return stream_part("tasks", {**task, "metadata": metadata}, self.path)
 
-    def ended(self) -> dict[str, Any]:
+    def ended(self, *, paused: bool = False) -> dict[str, Any]:
         """The result of the task it runs in."""
         node, task_id = self.path[-1].split(":")
         task = {"id": task_id, "name": node, "error": None, "result": {}}
-        return stream_part("tasks", {**task, "interrupts": []})
+        interrupts = [{"id": "asked"}] if paused else []
+        return stream_part("tasks", {**task, "interrupts": interrupts})
 
 
 class FakeStreamAgent:

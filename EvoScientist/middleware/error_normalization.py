@@ -244,7 +244,8 @@ def _check_truncated_output(
 
 
 def _check_refusal_output(response: ModelResponse) -> ModelResponse:
-    """Catch response-level refusals missing from v3's assembled content blocks."""
+    """Catch response-level refusals missing from the content blocks that v3 event
+    streaming assembles, which an SDK client of the server can ask for."""
     from langchain_core.exceptions import ModelRefusalError
 
     for message in getattr(response, "result", None) or []:

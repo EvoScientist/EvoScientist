@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
+from langgraph_sdk.errors import ConflictError
 
 from EvoScientist.backends import (
     _ASKED_RESULT,
@@ -22,18 +23,16 @@ from EvoScientist.backends import (
     close_stopped_pause,
     queue_pause_close,
 )
-from EvoScientist.gateway import GraphTarget, RunRequest
-from EvoScientist.gateway.server import (
-    LangGraphServerGateway,
-    LangGraphServerThreadStore,
-)
+from EvoScientist.gateway import GraphTarget, LangGraphServerGateway, ThreadBusyError
 from tests.fakes.common import (
+    THREAD_ID,
     FakeCheckpointAgent,
     FakeGraphGateway,
-    FakeLangGraphClient,
     FakeLangGraphThreadsClient,
-    FakeLangGraphThreadStream,
     close_result,
+    fake_server,
+    sdk_error,
+    server_turn,
 )
 
 BEFORE_TOOLS = ("HumanInTheLoopMiddleware.after_model",)
@@ -335,9 +334,8 @@ def _parked_server_state() -> dict:
 
 
 def _server_gateway(threads) -> LangGraphServerGateway:
-    return LangGraphServerGateway(
-        LangGraphServerThreadStore(client=FakeLangGraphClient(threads))
-    )
+    gateway, _ = fake_server(threads=threads)
+    return gateway
 
 
 async def test_the_close_through_the_server_gateway_classifies_like_the_local_one():
@@ -382,17 +380,11 @@ async def test_a_server_that_refuses_the_write_fails_the_close_with_one_short_li
     caplog,
 ):
     """A run still in flight on the server: ``update_state`` answers 409."""
-    import httpx
-    from langgraph_sdk.errors import ConflictError
 
     class _Busy(_ParkedServerThreads):
         async def update_state(self, thread_id, values, *, as_node=None):
-            raise ConflictError(
-                "Thread has in-flight runs\n" + "x" * 5000,
-                response=httpx.Response(
-                    409, request=httpx.Request("POST", "http://server/threads/t/state")
-                ),
-                body=None,
+            raise sdk_error(
+                ConflictError, 409, "Thread has in-flight runs\n" + "x" * 5000
             )
 
     threads = _Busy(
@@ -413,28 +405,14 @@ async def test_a_server_that_refuses_the_write_fails_the_close_with_one_short_li
     assert threads.states["t-busy"]["next"] == list(BEFORE_TOOLS)
 
 
-def _message_on_a_paused_thread(threads_cls):
-    """A server gateway whose thread is paused at an approval, and its stream."""
-    threads = threads_cls(
-        threads=[{"thread_id": "t-msg", "metadata": {"graph_id": "EvoScientist"}}],
-        states={"t-msg": _parked_server_state()},
-        streams={"t-msg": FakeLangGraphThreadStream("t-msg")},
-    )
-    return _server_gateway(threads), threads
-
-
-async def _send(gateway, message: str) -> list[dict]:
-    async with asyncio.timeout(10):
-        return [
-            event
-            async for event in gateway.stream_events(
-                RunRequest(message=message, thread_id="t-msg")
-            )
-        ]
+def _message_on_a_paused_thread(threads_cls, *scripts):
+    """A server whose thread is paused at an approval."""
+    threads = threads_cls(states={THREAD_ID: _parked_server_state()})
+    return fake_server(*scripts, threads=threads)
 
 
 async def test_a_new_message_on_a_paused_server_thread_closes_the_pause_first():
-    """The server would hand the message to the paused approval as its answer."""
+    """So its calls get results that say why, and keep those they had."""
     order: list[str] = []
 
     class _Recording(_ParkedServerThreads):
@@ -442,52 +420,26 @@ async def test_a_new_message_on_a_paused_server_thread_closes_the_pause_first():
             order.append(f"update {as_node}")
             return await super().update_state(thread_id, values, as_node=as_node)
 
-    gateway, threads = _message_on_a_paused_thread(_Recording)
-    run = threads.streams["t-msg"].run
-    start = run.start
+    gateway, client = _message_on_a_paused_thread(
+        _Recording, [lambda: order.append("start")]
+    )
 
-    async def recording_start(**kwargs):
-        order.append("start")
-        return await start(**kwargs)
-
-    run.start = recording_start
-
-    events = await _send(gateway, "never mind, say hi")
+    events = await server_turn(gateway, "never mind, say hi")
 
     assert order[-1:] == ["start"]
     assert order.count("start") == 1
     (closing,) = [
         values
-        for _, values, _ in threads.state_updates
+        for _, values, _ in client.threads.state_updates
         if values and "messages" in values
     ]
     assert _results(_texts(closing["messages"])) == {
         "c1": ("asked", "unanswered", True),
         "w1": ("not executed", "unanswered", False),
     }
-    (start,) = threads.streams["t-msg"].run.starts
+    (start,) = client.runs.starts
     assert "never mind, say hi" in repr(start["input"])
     assert events[-1]["type"] == "done"
-
-
-def _refusing_threads(status: str):
-    import httpx
-    from langgraph_sdk.errors import ConflictError
-
-    class _Refusing(_ParkedServerThreads):
-        async def update_state(self, thread_id, values, *, as_node=None):
-            raise ConflictError(
-                "Thread has in-flight runs",
-                response=httpx.Response(
-                    409, request=httpx.Request("POST", "http://server/threads/t/state")
-                ),
-                body=None,
-            )
-
-        async def get(self, thread_id):
-            return {**await super().get(thread_id), "status": status}
-
-    return _Refusing
 
 
 @pytest.fixture
@@ -556,8 +508,6 @@ async def test_the_close_waits_for_the_paused_run_to_stop(instant_idle_polls):
 
 
 async def test_the_close_gives_up_while_the_run_stays_in_flight(short_idle_wait):
-    from EvoScientist.gateway import ThreadBusyError
-
     threads = _busy_for(10**6)(
         threads=[{"thread_id": "t-srv"}], states={"t-srv": _parked_server_state()}
     )
@@ -704,12 +654,10 @@ async def test_the_server_queues_the_close_behind_the_paused_run_and_joins_it():
             "configurable": {
                 "workspace_dir": "/w",
                 "run_dir": "/w/run",
-                "__event_streaming_v2": True,
                 CLOSE_PAUSE_KEY: {"reason": "rejected", "interrupt_ids": ["i-1"]},
             }
         },
         "multitask_strategy": "enqueue",
-        "stream_resumable": True,
     }
     # Nothing is written from here: the run closes on the server.
     assert threads.state_updates == []
@@ -773,16 +721,14 @@ async def test_a_stop_whose_cancel_fails_is_logged_not_raised(caplog):
     assert agent.updates == []
 
 
-def _running_threads(threads_cls, state: dict):
-    """Server threads with one run in flight on ``t-srv``."""
-    stream = FakeLangGraphThreadStream("t-srv")
-    stream.run.status = "running"
-    stream.run._add_run(None)
-    return threads_cls(
-        threads=[{"thread_id": "t-srv", "status": "idle"}],
-        states={"t-srv": state},
-        streams={"t-srv": stream},
+def _running_server(threads_cls, state: dict):
+    """A server with one run in flight on ``t-srv``."""
+    threads = threads_cls(
+        threads=[{"thread_id": "t-srv", "status": "idle"}], states={"t-srv": state}
     )
+    gateway, client = fake_server(threads=threads)
+    client.runs.rows.append({"run_id": "run-1", "status": "running"})
+    return gateway, threads
 
 
 # ``cancel``'s deadline when a test shortens it.
@@ -812,8 +758,9 @@ async def test_cancel_stops_the_runs_waits_and_closes_the_pause(
         monkeypatch.setattr(
             "EvoScientist.gateway.server._CANCEL_SECONDS", _SHORT_CANCEL_SECONDS
         )
-    threads = _running_threads(_busy_for(2, base=writes), _parked_server_state())
-    gateway = _server_gateway(threads)
+    gateway, threads = _running_server(
+        _busy_for(2, base=writes), _parked_server_state()
+    )
 
     assert await gateway.cancel(GraphTarget(), "t-srv") is True
 
@@ -843,8 +790,7 @@ async def test_cancel_closes_a_call_a_run_left_without_a_result():
             ]
         },
     }
-    threads = _running_threads(_ParkedServerThreads, state)
-    gateway = _server_gateway(threads)
+    gateway, threads = _running_server(_ParkedServerThreads, state)
 
     await gateway.cancel(GraphTarget(), "t-srv")
 
@@ -878,10 +824,10 @@ async def test_cancel_leaves_the_pause_when_the_run_does_not_stop_in_time(
 ):
     """The Rich CLI gives a stop 5 s; the next message closes what is left."""
     monkeypatch.setattr("EvoScientist.gateway.server._CANCEL_SECONDS", 0.05)
-    threads = _running_threads(_busy_for(10**6), _parked_server_state())
+    gateway, threads = _running_server(_busy_for(10**6), _parked_server_state())
 
     with caplog.at_level(logging.WARNING, logger="EvoScientist"):
-        assert await _server_gateway(threads).cancel(GraphTarget(), "t-srv") is False
+        assert await gateway.cancel(GraphTarget(), "t-srv") is False
 
     assert "update" not in threads.order
     assert any(r.levelno == logging.WARNING for r in caplog.records)
@@ -894,8 +840,8 @@ async def test_failed_status_read_does_not_confirm_a_stop():
         async def get(self, thread_id):
             raise OSError("connection lost")
 
-    threads = _running_threads(_Offline, _parked_server_state())
-    assert not await stop_thread_runs(_server_gateway(threads), GraphTarget(), "t-srv")
+    gateway, threads = _running_server(_Offline, _parked_server_state())
+    assert not await stop_thread_runs(gateway, GraphTarget(), "t-srv")
     assert threads.state_updates == []
 
 
@@ -903,55 +849,58 @@ async def test_a_new_message_waits_for_a_busy_run_before_looking_for_a_pause(
     instant_idle_polls,
 ):
     """A sub-agent's pause is listed only once its siblings have finished."""
-    gateway, threads = _message_on_a_paused_thread(_busy_for(2))
+    gateway, client = _message_on_a_paused_thread(_busy_for(2))
 
-    await _send(gateway, "never mind")
+    await server_turn(gateway, "never mind")
 
-    assert threads.order[:3] == ["busy", "busy", "idle"]
-    assert "update" in threads.order
-    (start,) = threads.streams["t-msg"].run.starts
+    assert client.threads.order[:3] == ["busy", "busy", "idle"]
+    assert "update" in client.threads.order
+    (start,) = client.runs.starts
     assert "never mind" in repr(start["input"])
 
 
-async def test_a_new_message_is_refused_while_the_paused_run_stays_busy(
-    short_idle_wait,
+class _BusyOnceSeenIdle(_ParkedServerThreads):
+    """Another client's run starts after the first look at the thread."""
+
+    seen = False
+
+    async def get(self, thread_id):
+        status = "busy" if self.seen else "interrupted"
+        self.seen = True
+        return {**await super().get(thread_id), "status": status}
+
+
+@pytest.mark.parametrize(
+    "threads_cls",
+    [_busy_for(10**6), _BusyOnceSeenIdle],
+    ids=["all along", "before its pause is closed"],
+)
+async def test_a_new_message_is_refused_while_a_run_stays_busy(
+    short_idle_wait, threads_cls
 ):
-    gateway, threads = _message_on_a_paused_thread(_refusing_threads("busy"))
+    gateway, client = _message_on_a_paused_thread(threads_cls)
     events: list[dict] = []
-
-    async def collect() -> None:
-        async for event in gateway.stream_events(
-            RunRequest(message="never mind", thread_id="t-msg")
-        ):
-            events.append(event)
-
-    from EvoScientist.gateway import ThreadBusyError
 
     with pytest.raises(ThreadBusyError):
-        await collect()
+        await server_turn(gateway, "never mind", shown=events)
 
     assert [event["type"] for event in events] == ["error"]
-    assert threads.streams["t-msg"].run.starts == []
+    assert client.runs.starts == []
 
 
-async def test_a_new_message_is_refused_when_an_idle_pause_cannot_be_closed():
-    """Sent anyway, the message would become the pause's answer."""
-    from EvoScientist.gateway import PauseNotClosedError
+async def test_a_new_message_is_sent_although_its_pause_cannot_be_closed(caplog):
+    class _Refusing(_ParkedServerThreads):
+        async def update_state(self, thread_id, values, *, as_node=None):
+            raise sdk_error(ConflictError, 409, "Thread has in-flight runs")
 
-    gateway, threads = _message_on_a_paused_thread(_refusing_threads("interrupted"))
-    events: list[dict] = []
+    gateway, client = _message_on_a_paused_thread(_Refusing)
 
-    async def collect() -> None:
-        async for event in gateway.stream_events(
-            RunRequest(message="never mind", thread_id="t-msg")
-        ):
-            events.append(event)
+    events = await server_turn(gateway, "never mind")
 
-    with pytest.raises(PauseNotClosedError):
-        await collect()
-
-    assert [event["type"] for event in events] == ["error"]
-    assert threads.streams["t-msg"].run.starts == []
+    assert [event["type"] for event in events] == ["done"]
+    (start,) = client.runs.starts
+    assert "never mind" in repr(start["input"])
+    assert any("Could not close the pause" in r.getMessage() for r in caplog.records)
 
 
 # -- completeness ----------------------------------------------------------------
@@ -1133,40 +1082,18 @@ async def test_a_cancelled_crash_recovery_logs_nothing(caplog):
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
-@pytest.mark.parametrize(
-    "detail",
-    ["Thread is already running a task.", "409: Conflict"],
-    ids=["known wording", "other wording"],
-)
-async def test_a_new_message_never_queues_behind_a_busy_run(detail):
-    """The run starts with the ``reject`` strategy: the server refuses a busy
-    thread instead of queueing the message behind a run that may pause. Any
-    409 is that refusal, whatever its wording."""
-    from EvoScientist.gateway import ThreadBusyError
-
-    threads = FakeLangGraphThreadsClient(
-        threads=[{"thread_id": "t-msg"}],
-        states={"t-msg": {"values": {}}},
-        streams={"t-msg": FakeLangGraphThreadStream("t-msg")},
-    )
-    run = threads.streams["t-msg"].run
-    run.start_reply = {
-        "type": "error",
-        "id": 1,
-        "error": "conflict",
-        "message": detail,
-    }
+async def test_a_new_message_never_queues_behind_a_busy_run():
+    """Another client's run can start once the thread was seen idle: the server
+    refuses the message, and what that run left on the thread is not ours."""
+    busy = sdk_error(ConflictError, 409, "Thread is already running a task.")
+    gateway, client = fake_server(busy, state={"next": ("model",)})
     events: list[dict] = []
 
-    async def collect() -> None:
-        async for event in _server_gateway(threads).stream_events(
-            RunRequest(message="hi", thread_id="t-msg")
-        ):
-            events.append(event)
-
     with pytest.raises(ThreadBusyError):
-        await collect()
+        await server_turn(gateway, shown=events)
 
-    assert run.start_strategies == ["reject"]
-    assert run.starts == []
     assert [event["type"] for event in events] == ["error"]
+    (start,) = client.runs.starts
+    assert start["multitask_strategy"] == "reject"
+    assert client.runs.cancelled == []
+    assert client.threads.state_updates == []

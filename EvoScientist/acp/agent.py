@@ -961,7 +961,7 @@ class EvoScientistAgent:
     async def _turn(self, session: _Session, message: str) -> str:
         from ..backends import HITL_SUPPRESSED_KEY, build_combined_resume
         from ..cli._constants import build_metadata
-        from ..gateway.types import PauseNotClosedError, RunRequest, ThreadBusyError
+        from ..gateway.types import RunRequest, ThreadBusyError
 
         # A model picked from here on is the next prompt's.
         model, provider = session.model
@@ -1022,7 +1022,7 @@ class EvoScientistAgent:
                         pauses[str(event.get("interrupt_id"))] = event
                         continue
                     await self._show(session, translator, event)
-            except (ThreadBusyError, PauseNotClosedError) as exc:
+            except ThreadBusyError as exc:
                 raise RequestError(_INTERNAL, str(exc)) from exc
             except (RequestError, ConnectionError):
                 raise

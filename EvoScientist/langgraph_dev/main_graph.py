@@ -37,7 +37,11 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, PregelTask, StateSnapshot
 
-from EvoScientist.backends import CLOSE_PAUSE_KEY, QUEUED_CLOSE_REASONS
+from EvoScientist.backends import (
+    CLOSE_PAUSE_KEY,
+    GATEWAY_STREAM_KEY,
+    QUEUED_CLOSE_REASONS,
+)
 from EvoScientist.sessions import AGENT_NAME
 from EvoScientist.stream.events import (
     _recover_interrupted_graph_state,
@@ -46,11 +50,6 @@ from EvoScientist.stream.events import (
 )
 
 from .factories import served_graph
-
-# Re-exported so langgraph-api finds the ``stream_transformers`` symbol on this
-# graph's source module and opts the served graph into the ``custom`` stream
-# mode; the logic lives in the sibling module so it stays unit-testable.
-from .stream_transformers import stream_transformers
 
 logger = logging.getLogger(__name__)
 
@@ -395,13 +394,26 @@ class _EvoFilteredGraph(CompiledStateGraph):
             config = _without_checkpoint(
                 {**(config or {}), "configurable": ensured["configurable"]}
             )
+        for_gateway = GATEWAY_STREAM_KEY in ensured["configurable"]
+        if for_gateway:
+            # langgraph-api drops this mode from what it asks the graph for.
+            kw["stream_mode"] = [*kw["stream_mode"], "tools"]
         async with aclosing(super().astream(input, config, **kw)) as stream:
             async for chunk in stream:
-                # langgraph-api < 0.19 reads a chat's status from the last checkpoint,
-                # even a finished sub-agent's, so a waiting chat would read idle.
                 match chunk:
+                    # langgraph-api < 0.19 reads a chat's status from the last
+                    # checkpoint, even a finished sub-agent's, so a waiting chat
+                    # would read idle.
                     case ((_, *_), "debug", {"type": "checkpoint"}):
                         continue
+                    # The server keeps all that a run streams. A step's input is
+                    # the whole conversation, and each piece of a message comes
+                    # with all of the run's metadata.
+                    case (namespace, "tasks", {"input": _} as task) if for_gateway:
+                        chunk = (namespace, "tasks", {**task, "input": None})
+                    case (namespace, "messages", (message, metadata)) if for_gateway:
+                        metadata = {"lc_source": metadata.get("lc_source")}
+                        chunk = (namespace, "messages", (message, metadata))
                 yield chunk
 
 
@@ -410,4 +422,4 @@ class _EvoFilteredGraph(CompiledStateGraph):
 EvoScientist_agent = served_graph(AGENT_NAME)
 
 
-__all__ = ["EvoScientist_agent", "stream_transformers"]
+__all__ = ["EvoScientist_agent"]
