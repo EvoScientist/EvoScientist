@@ -3012,36 +3012,48 @@ async def test_two_sessions_opened_at_once_in_one_folder_are_both_told(
 async def test_a_server_started_again_tells_open_sessions_its_new_sandbox(
     monkeypatch, tmp_path, config
 ):
-    """The server stopped, and the one started again answers "off"."""
+    """The server stopped, and the one started again answers "off". The
+    prompt that finds it stopped is in one folder; a session open in another
+    hears it too."""
     from EvoScientist.langgraph_dev import manager
     from EvoScientist.langgraph_dev.registration import ServerExposure
 
-    gateway = FakeGraphGateway(stream=scripted_stream([[DONE]] * 2))
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[DONE]] * 4),
+        generated_thread_ids=["s-1", "s-2", "s-3"],
+    )
     editor = FakeEditor()
     agent = await _agent(monkeypatch, config, gateway, editor)
-    answers = [
-        {"launcher": "bubblewrap", "line": "Sandbox: on.", "notice": None},
-        {"launcher": None, "line": "Sandbox: off now.", "notice": "The notice."},
-    ]
+    on = {"launcher": "bubblewrap", "line": "Sandbox: on.", "notice": None}
+    off = {"launcher": None, "line": "Sandbox: off now.", "notice": "The notice."}
+    restarted: list[bool] = []
 
     def serve(_config, folder):
         if folder is not None:  # a registration, not the start alone
-            answer = answers.pop(0)
+            answer = off if restarted else on
             manager.SERVER_EXPOSURE = ServerExposure.of("127.0.0.1", False, answer)
         return ServerResult(served=True)
 
     monkeypatch.setattr(manager, "SERVER_EXPOSURE", None)
     monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
-    sid = (await agent.new_session(cwd=str(tmp_path))).session_id
-    await agent.prompt(session_id=sid, prompt=_text("hi"))
+    folders = [tmp_path / "a", tmp_path / "b"]
+    sids = []
+    for folder in folders:
+        folder.mkdir()
+        sids.append((await agent.new_session(cwd=str(folder))).session_id)
+        await agent.prompt(session_id=sids[-1], prompt=_text("hi"))
     assert "Sandbox:" not in editor.messages()
 
+    restarted.append(True)
+    refusals = iter(["refused"])  # only the first prompt finds it stopped
     monkeypatch.setattr(
-        "EvoScientist.langgraph_dev.manager.ask", lambda _url: "refused"
+        "EvoScientist.langgraph_dev.manager.ask",
+        lambda _url: next(refusals, "answered"),
     )
-    await agent.prompt(session_id=sid, prompt=_text("again"))
+    for sid in sids:
+        await agent.prompt(session_id=sid, prompt=_text("again"))
 
-    assert editor.messages().count("Sandbox: off now.\nThe notice.") == 1
+    assert editor.messages().count("Sandbox: off now.\nThe notice.") == 2
 
 
 @pytest.mark.parametrize("editor_mcp", [False, True])

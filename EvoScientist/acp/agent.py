@@ -791,11 +791,28 @@ class EvoScientistAgent:
         """Start the server again when it stopped since the session opened."""
         from ..langgraph_dev.manager import ask
         from ..langgraph_dev.sdk import configured_langgraph_dev_url
+        from ..paths import Workspace
 
         # A busy server answers late; only a stopped one refuses.
         if await asyncio.to_thread(ask, configured_langgraph_dev_url()) == "refused":
             await self._take_config()
             await self._register(folder)
+            # The sessions open in other folders hear its answer for theirs
+            # too: it may say another sandbox than the server they opened on.
+            others = {
+                s.dirs.workspace.key: s.dirs.workspace.root
+                for s in self._sessions.values()
+            }
+            others.pop(Workspace(folder).key, None)
+            for other in others.values():
+                try:
+                    await self._register(other)
+                except RequestError:
+                    logger.warning(
+                        "Could not register %s with the server started again.",
+                        other,
+                        exc_info=True,
+                    )
 
     async def _register(self, folder: Path) -> None:
         """Register *folder* with the server, which makes its assistant."""
