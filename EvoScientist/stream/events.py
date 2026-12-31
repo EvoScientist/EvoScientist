@@ -477,6 +477,7 @@ class _SubagentTracker:
     emitter: StreamEventEmitter
     _known: dict[str, _SubagentInfo] = field(default_factory=dict)
     _running: dict[str, _SubagentInfo] = field(default_factory=dict)
+    _asking: set[str] = field(default_factory=set)
     # What each ``task`` call asks for, by call id.
     _descriptions: dict[str, str] = field(default_factory=dict)
 
@@ -489,6 +490,8 @@ class _SubagentTracker:
         if kind == "tools" and data.get("tool_name") == "task":
             args = data.get("input") or {}
             self._descriptions[data["tool_call_id"]] = args.get("description") or ""
+        if kind == "updates" and namespace and "__interrupt__" in data:
+            self._asking.add(namespace[0])
         if kind != "tasks":
             return []
         if "result" in data:
@@ -516,12 +519,13 @@ class _SubagentTracker:
         ]
 
     def finish(self, *, detached: bool = False) -> list[dict[str, Any]]:
-        """End the sub-agents still running; *detached* ones go on without us."""
-        return [
-            event
-            for task in list(self._running)
-            for event in self._end(task, detached=detached)
-        ]
+        """End the sub-agents still running. *detached* ones go on without us,
+        but those that ask wait for the answer."""
+        events: list[dict[str, Any]] = []
+        for task in list(self._running):
+            asks = detached and task in self._asking
+            events += self._end(task, paused=asks, detached=detached and not asks)
+        return events
 
     def _end(
         self, task: str, *, paused: bool = False, detached: bool = False

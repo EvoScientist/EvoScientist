@@ -248,6 +248,8 @@ async def test_a_slow_reader_gets_every_prompt_that_came(short_settle):
 
 
 _PROMPT = approval_prompt("interrupt-1")
+_ITS_PROMPT = approval_prompt("interrupt-1", _RESEARCHER.path)
+_ITS_STEP = stream_part("updates", {"model": None}, _RESEARCHER.path)
 _LOST = ConnectionError("connection lost")
 
 
@@ -259,10 +261,13 @@ _LOST = ConnectionError("connection lost")
         pytest.param([_failed("ValueError")], "ended", "boom", id="run failed"),
         pytest.param([_LOST], "ended", "connection lost", id="connection lost"),
         # The main agent asks, so no sub-agent waits for the answer.
-        pytest.param([_PROMPT, asyncio.Event()], "detached", None, id="prompt"),
-        pytest.param([_PROMPT, _LOST], "detached", "lost", id="lost after a prompt"),
         pytest.param(
-            [_PROMPT, _failed("ValueError")], "ended", "boom", id="failed after it"
+            [_ITS_STEP, _PROMPT, asyncio.Event()], "detached", None, id="prompt"
+        ),
+        pytest.param([_PROMPT, _LOST], "detached", "lost", id="lost after a prompt"),
+        pytest.param([_ITS_PROMPT, asyncio.Event()], "paused", None, id="it asks"),
+        pytest.param(
+            [_ITS_PROMPT, _failed("ValueError")], "ended", "boom", id="failed after it"
         ),
     ],
 )
@@ -275,7 +280,8 @@ async def test_an_open_subagent_ends_with_the_turn(short_settle, ending, end, er
 
     assert ("error" in [event["type"] for event in shown]) == bool(error)
     (ended,) = (event for event in shown if event["type"] == "subagent_end")
-    assert ("detached" if ended.get("detached") else "ended") == end
+    labels = [label for label in ("paused", "detached") if ended.get(label)]
+    assert (labels or ["ended"]) == [end]
 
 
 async def test_a_stream_lost_after_a_prompt_keeps_the_pause():
