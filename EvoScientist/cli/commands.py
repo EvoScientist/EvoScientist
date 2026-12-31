@@ -9,7 +9,7 @@ import queue
 import re
 import sys
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
@@ -1501,6 +1501,9 @@ class ServeRuntimeState:
     async_runtime: AsyncRuntime
     resume_warning_thread_id: str | None = None
     gateway_backend: str | None = None
+    # The sandbox messages said so far: a /resume into other folders says a
+    # new one (a workspace Landlock cannot confine), not the same one again.
+    sandbox_said: set[str] = field(default_factory=set)
 
     def set_agent(
         self,
@@ -1683,6 +1686,17 @@ async def _apply_serve_resume_state(
         runtime_state.dirs = updated_dirs
         _set_channels_media_dir(updated_dirs.workspace.media_dir)
         runtime_state.set_agent(updated_agent, channel_runtime)
+        from .sandbox_notice import session_view, show_once
+
+        show_once(
+            session_view(
+                updated_dirs,
+                dangerous=getattr(effective_config, "dangerous_mode", False),
+                gateway=runtime_state.runtime_gateways.graph_gateway,
+            ),
+            runtime_state.sandbox_said,
+            print_sandbox,
+        )
 
     # Tell the proactive cron which threads serve can now deliver to. Last, so
     # the thread, folders and agent are already the new ones. Idempotent:
@@ -2423,13 +2437,12 @@ def serve(
     )
     from .sandbox_notice import session_view
 
-    print_sandbox(
-        session_view(
-            dirs,
-            dangerous=getattr(config, "dangerous_mode", False),
-            gateway=runtime_gateways.graph_gateway,
-        )
+    started = session_view(
+        dirs,
+        dangerous=getattr(config, "dangerous_mode", False),
+        gateway=runtime_gateways.graph_gateway,
     )
+    print_sandbox(started)
     tid = async_runtime.run_sync(
         lambda: runtime_gateways.graph_gateway.create_thread(
             GraphTarget(**dirs.metadata())
@@ -2447,6 +2460,7 @@ def serve(
         runtime_gateways=runtime_gateways,
         async_runtime=async_runtime,
         gateway_backend=gateway_backend,
+        sandbox_said=set() if started is None else {started.key},
     )
 
     channel_runtime = ChannelRuntime(agent=agent, thread_id=tid)
