@@ -17,9 +17,11 @@ from EvoScientist.cli.commands import config_app
 from EvoScientist.config import EvoScientistConfig
 from EvoScientist.config.store import read_config_mapping
 from EvoScientist.langgraph_dev import factories
+from EvoScientist.langgraph_dev.registration import ServerExposure
 from EvoScientist.middleware.background import _make_run_in_background
 from EvoScientist.paths import SessionDirs
 from EvoScientist.sandbox.consent import Consent
+from EvoScientist.sandbox.message import View
 from tests.fakes.sandbox import (
     STUB_RUNTIME,
     StandIn,
@@ -266,3 +268,111 @@ def test_only_the_main_agent_has_the_background_process_tools(
     tools = graph.nodes.get("tools")
     names = set(tools.bound.tools_by_name) if tools is not None else set()
     assert ("run_in_background" in names) is (graph_id == "EvoScientist")
+
+
+# ── The question at the first start ───────────────────────────────
+
+ASKING = View(None, "no_launcher", "Sandbox: off. Why.", None, "not_answered")
+
+
+def _start(monkeypatch, *, view, interactive=True, reply=True):
+    """Run a bare ``EvoSci`` start up to the UI, with the server's answer
+    for the workspace *view*; what happened, in order."""
+    import questionary
+
+    import EvoScientist.cli.commands as cmds
+    import EvoScientist.cli.interactive as interactive_mod
+    import EvoScientist.config as cfg_mod
+    from EvoScientist.cli._app import app
+    from EvoScientist.langgraph_dev import manager
+
+    events: list[str] = []
+
+    def server(*_a, **_k):
+        exposure = None if view is None else ServerExposure(sandbox=view)
+        monkeypatch.setattr(manager, "SERVER_EXPOSURE", exposure)
+
+    class Confirm:
+        def __init__(self, message, **_k):
+            events.append("asked")
+
+        def ask(self):
+            return reply
+
+    monkeypatch.setattr(
+        cfg_mod, "get_effective_config", lambda _o=None: EvoScientistConfig()
+    )
+    monkeypatch.setattr(cfg_mod, "apply_config_to_env", lambda _c: None)
+    monkeypatch.setattr(cmds, "ensure_dirs", lambda: None)
+    monkeypatch.setattr(cmds, "_ensure_async_subagent_server", server)
+    monkeypatch.setattr(cmds, "_interactive_start", lambda _p: interactive)
+    monkeypatch.setattr(questionary, "confirm", Confirm)
+    monkeypatch.setattr(
+        interactive_mod, "cmd_interactive", lambda **_k: events.append("ui")
+    )
+    with patch("EvoScientist.cli.commands.console.print") as printed:
+        result = CliRunner().invoke(app, [], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    text = " ".join(str(a) for c in printed.call_args_list for a in c.args)
+    return events, text
+
+
+@pytest.mark.parametrize(
+    ("view", "interactive", "launcher", "reply", "asked", "stored"),
+    [
+        (ASKING, True, False, True, True, True),
+        (ASKING, True, False, False, True, False),
+        # Ctrl+C at the question stores nothing.
+        (ASKING, True, False, None, True, None),
+        (ASKING, False, False, True, False, None),
+        (
+            View(None, "no_launcher", "Sandbox: off.", None, "no"),
+            True,
+            False,
+            True,
+            False,
+            None,
+        ),
+        (View("landlock", None, "Sandbox: Landlock."), True, False, True, False, None),
+        # No answer from a server: only a platform without any sandbox asks.
+        (None, True, False, True, True, True),
+        (None, True, True, True, False, None),
+    ],
+)
+def test_the_first_start_at_a_terminal_asks_before_the_ui(
+    monkeypatch,
+    unattended_consent,
+    config_file,
+    view,
+    interactive,
+    launcher,
+    reply,
+    asked,
+    stored,
+):
+    unattended_consent("file")
+    if launcher:
+        use_launcher(monkeypatch, StandIn())
+
+    events, text = _start(monkeypatch, view=view, interactive=interactive, reply=reply)
+
+    assert events == (["asked", "ui"] if asked else ["ui"])
+    if asked:
+        assert "top-level command only" in text
+    assert read_config_mapping().get(KEY) is stored
+
+
+def test_a_failed_save_says_how_to_save_and_the_start_goes_on(monkeypatch, config_file):
+    from EvoScientist.config import settings
+    from EvoScientist.config.store import ConfigLockedError
+
+    def locked(_changes):
+        raise ConfigLockedError()
+
+    monkeypatch.setattr(settings, "set_config_values", locked)
+
+    events, text = _start(monkeypatch, view=ASKING, reply=True)
+
+    assert events == ["asked", "ui"]
+    assert "Could not save the answer" in text
+    assert f"EvoSci config set {KEY} true" in text

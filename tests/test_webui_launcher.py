@@ -453,18 +453,47 @@ def test_public_bind_warning_when_backend_exposed(monkeypatch):
     assert any("PUBLIC BIND" in line for line in captured["printed"])
 
 
-def test_the_webui_launcher_shows_the_workspaces_sandbox(monkeypatch):
+@pytest.mark.parametrize("terminal", [True, False])
+def test_the_webui_launcher_shows_the_workspaces_sandbox(monkeypatch, terminal):
+    """At a terminal it asks for consent to unattended runs once the backend
+    has answered, before the browser opens."""
+    import questionary
+
+    from EvoScientist.cli import commands
     from EvoScientist.langgraph_dev import registration
 
-    answer = {"launcher": None, "code": "no_launcher", "line": "Sandbox: off. Why."}
+    answer = {
+        "launcher": None,
+        "code": "no_launcher",
+        "line": "Sandbox: off. Why.",
+        "consent": "not_answered",
+    }
     monkeypatch.setattr(
         registration,
         "register_folder",
         lambda *_a, **_k: registration.ServerExposure.of("127.0.0.1", False, answer),
     )
+    monkeypatch.setattr(commands, "_interactive_start", lambda _p: terminal)
+    asked: list[str] = []
+
+    class Confirm:
+        def __init__(self, message, **_k):
+            asked.append(message)
+
+        def ask(self):
+            return None  # Ctrl+C: nothing is stored
+
+    monkeypatch.setattr(questionary, "confirm", Confirm)
     captured = _run_webui_once(monkeypatch, _make_config())
 
-    assert any("Sandbox: off. Why." in line for line in captured["printed"])
+    printed = captured["printed"]
+    assert any("Sandbox: off. Why." in line for line in printed)
+    assert len(asked) == int(terminal)
+    if terminal:
+        lines = [i for i, line in enumerate(printed) if "top-level command" in line]
+        banner = [i for i, line in enumerate(printed) if "EvoScientist WebUI" in line]
+        # The banner follows the browser's opening.
+        assert lines[0] < banner[0]
 
 
 def test_no_public_bind_warning_when_backend_on_loopback(monkeypatch):

@@ -3602,6 +3602,18 @@ def _main_callback(
     prespawn = not (prompt and thread_id) or gateway_backend == "langgraph_server"
     if prespawn:
         _ensure_async_subagent_server(config, dirs=dirs, backend=gateway_backend)
+    if _interactive_start(prompt):
+        # Before the UI, while this is still a plain terminal; the server has
+        # answered for the workspace by now.
+        from ..langgraph_dev import manager as _lg_manager
+        from .sandbox_notice import ask_unattended_consent
+
+        exposure = _lg_manager.SERVER_EXPOSURE
+        ask_unattended_consent(
+            None if exposure is None else exposure.sandbox,
+            dangerous=bool(getattr(config, "dangerous_mode", False)),
+            out=console,
+        )
 
     if prompt:
         # Single-shot mode: wrap in persistent checkpointer

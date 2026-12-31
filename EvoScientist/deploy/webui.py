@@ -176,6 +176,18 @@ def run_webui(config: Any, workspace_dir: str | None = None) -> None:
             for warning in result.warnings:
                 # Warnings can carry paths; a segment like "[lab]" is not markup.
                 console.print(f"[yellow]⚠ {escape(warning)}[/yellow]")
+            from ..cli.commands import _interactive_start
+
+            if _interactive_start(None):
+                # The backend has answered for the workspace; the browser has
+                # not opened yet.
+                from ..cli.sandbox_notice import ask_unattended_consent
+
+                ask_unattended_consent(
+                    None if result.exposure is None else result.exposure.sandbox,
+                    dangerous=bool(getattr(config, "dangerous_mode", False)),
+                    out=console,
+                )
 
             # The launcher opens the browser once the WebUI answers.
             try:

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import Any
 
 from ..sandbox import message
@@ -64,6 +65,70 @@ def server_line(*, dangerous: bool) -> View | None:
         "The background server (async sub-agents, scheduled tasks, the "
         f"WebUI's turns): {words.line}",
     )
+
+
+QUESTION = (
+    "Runs that no person approves (auto_approve, auto_mode, async sub-agents, "
+    "scheduled tasks, AutoSkills) need your consent to run shell commands "
+    "without a sandbox. If you allow it, their commands run on this machine "
+    "with no sandbox and no approval, guarded only by the always-refused list "
+    "and the dangerous-command check (a pipe into an interpreter or a network "
+    "tool is refused). That check looks at the top-level command only, not "
+    "inside a quoted payload such as `bash -c '...'` or `ssh host '...'`. The "
+    "answer covers every run on this machine without a sandbox, whatever the "
+    "reason. Change it any time with `EvoSci config set "
+    "allow_unattended_without_sandbox true` (or false)."
+)
+
+
+def ask_unattended_consent(view: View | None, *, dangerous: bool, out: Any) -> None:
+    """At a start with a person at the terminal, ask once whether runs nobody
+    approves may run commands without a sandbox, and store the answer.
+
+    Asked when the server's answer for the workspace (*view*) says so; with
+    no answer (no server needed, or an older one), when no sandbox can run
+    on this platform at all, outside ``dangerous_mode``, and the setting is
+    not answered. Ctrl+C stores nothing; a save that fails says so and how
+    to save it, and the start goes on."""
+    from ..sandbox import consent, launcher
+
+    if view is not None:
+        if not view.asks:
+            return
+        why = view.line
+    else:
+        no_launcher = not launcher.LAUNCHERS.get(sys.platform)
+        if (
+            dangerous
+            or not no_launcher
+            or consent.read() is not consent.Consent.NOT_ANSWERED
+        ):
+            return
+        why = f"Sandbox: off. No sandbox can run on this platform ({sys.platform})."
+    import questionary
+    from rich.markup import escape
+
+    from ..config.settings import set_config_values
+    from ..config.store import ConfigError
+
+    out.print(f"[yellow]⚠ {escape(why)}[/yellow]")
+    out.print(escape(QUESTION))
+    answer = questionary.confirm(
+        "Allow runs nobody approves to run commands without a sandbox?",
+        default=False,
+    ).ask()
+    if answer is None:
+        out.print("[dim]Not answered; the next start asks again.[/dim]")
+        return
+    try:
+        set_config_values({consent.KEY: answer})
+    except (ConfigError, OSError) as exc:
+        out.print(f"[red]Could not save the answer: {escape(str(exc))}[/red]")
+        out.print(
+            f"To save it, run `EvoSci config set {consent.KEY} {str(answer).lower()}`."
+        )
+        return
+    out.print(f"[dim]Saved {consent.KEY}: {str(answer).lower()}.[/dim]")
 
 
 def _fact(state: SandboxState) -> tuple[str | None, str | None]:
