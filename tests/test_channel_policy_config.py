@@ -1,5 +1,7 @@
 """Top-level ``require_mention`` / ``dm_policy`` reach every channel."""
 
+import asyncio
+
 import pytest
 
 from EvoScientist.channels.base import RawIncoming
@@ -102,6 +104,47 @@ def test_personal_wechat_keeps_its_own_dm_policy():
     ch = create_channel("wechat", cfg)
 
     assert ch.dm_policy == "open"
+
+
+@pytest.mark.parametrize("policy", ["open", "open ", "allowlist"])
+async def test_personal_wechat_applies_its_allowed_senders(policy, caplog, monkeypatch):
+    from EvoScientist.channels.wechat import personal
+
+    messages = [
+        {
+            "from_user_id": sender,
+            "item_list": [{"type": 1, "text_item": {"text": f"from {sender}"}}],
+        }
+        for sender in ("mallory@im.wechat", "alice@im.wechat")
+    ]
+
+    async def api_post(_session, *, endpoint, **_kwargs):
+        if endpoint != personal.EP_GET_UPDATES:
+            return {}
+        if not messages:
+            await asyncio.Event().wait()  # a long poll with nothing new
+        return {"msgs": [messages.pop(0)]}
+
+    monkeypatch.setattr(personal, "_api_post", api_post)
+    cfg = EvoScientistConfig(
+        wechat_backend="personal",
+        wechat_personal_dm_policy=policy,
+        wechat_allowed_senders="alice@im.wechat",
+        wechat_personal_account_id="bot@im.bot",
+        wechat_personal_token="token",
+    )
+    ch = create_channel("wechat", cfg)
+
+    await ch.start()
+    try:
+        first = await asyncio.wait_for(anext(ch.receive()), 10)
+    finally:
+        await ch.stop()
+
+    # The unlisted sender wrote first.
+    assert first.sender_id == "alice@im.wechat"
+    # The only place a user who listed a wrong ID can find the right one.
+    assert "mallory@im.wechat" in caplog.text
 
 
 async def test_require_mention_off_does_not_replay_group_messages():

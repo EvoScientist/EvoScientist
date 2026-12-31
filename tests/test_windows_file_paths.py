@@ -510,16 +510,14 @@ async def test_dangerous_query_preserves_empty_results(monkeypatch, tool, items)
 @pytest.mark.parametrize("dangerous", [False, True])
 @pytest.mark.parametrize("path", ["/project/paper.txt", "/C:/project/paper.txt"])
 async def test_query_preserves_posix_and_virtual_paths(
-    monkeypatch, tool, dangerous, path
+    monkeypatch, tmp_path, tool, dangerous, path
 ):
     result = _query_result(tool, [{"path": path}])
     expected = asdict(result)
     monkeypatch.setattr(
         backends.LocalShellBackend, tool, lambda _self, *args, **kwargs: result
     )
-    backend = object.__new__(backends.CustomSandboxBackend)
-    backend._dangerous = dangerous
-    backend._media_dir = None
+    backend = backends.CustomSandboxBackend(str(tmp_path), dangerous=dangerous)
 
     assert await _query(backend, tool, False, "/project") is result
     assert asdict(result) == expected
@@ -826,15 +824,11 @@ def test_agent_file_tool_takes_a_drive_path(tmp_path):
         assert [p.name for p in workspace.iterdir()] == []
 
 
-@patch(
-    "EvoScientist.middleware.create_tool_selector_middleware",
-    return_value=[MagicMock(), MagicMock()],
-)
 @patch("EvoScientist.EvoScientist._ensure_chat_model")
 @patch("EvoScientist.EvoScientist._ensure_config")
 @pytest.mark.parametrize("for_async_subagent", [False, True])
 def test_main_agent_stack_mounts_the_middleware(
-    mock_config, mock_model, mock_ts, for_async_subagent, workspace
+    mock_config, mock_model, for_async_subagent, workspace
 ):
     from EvoScientist.EvoScientist import _get_default_middleware
 

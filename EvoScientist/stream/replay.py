@@ -20,14 +20,14 @@ from ..message_meta import (
 )
 from ..middleware.tool_history_repair import _INTERRUPTED_RESULT
 from .emitter import StreamEventEmitter
-from .events import _as_message, _V3EventProcessor
+from .events import _as_message, _StreamEventProcessor
 from .state import paragraph_break
 from .summarization import _extract_summary_message_text
 from .tool_results import _extract_tool_content, is_file_change
 from .utils import tool_result_succeeded
 from .v3_payloads import (
     _as_raw_map,
-    _reasoning_from_content,
+    _reasoning_from_message,
     _strip_legacy_thinking_tags,
     _text_from_content,
 )
@@ -120,10 +120,7 @@ def _ai_events(
     message: AIMessage, turn_text: str, call_names: dict[str, str]
 ) -> tuple[list[dict[str, Any]], str]:
     events: list[dict[str, Any]] = []
-    reasoning = message.additional_kwargs.get("reasoning_content")
-    if not isinstance(reasoning, str) or not reasoning:
-        reasoning = _reasoning_from_content(message.content)
-    if reasoning:
+    if reasoning := _reasoning_from_message(message):
         events.append(_emit.thinking(reasoning).data)
     text = _strip_legacy_thinking_tags(_text_from_content(message.content)).strip()
     if text:
@@ -132,7 +129,7 @@ def _ai_events(
     for raw_call in message.tool_calls:
         call_map = _as_raw_map(raw_call)
         call = (
-            _V3EventProcessor._tool_call_from_message_block(call_map)
+            _StreamEventProcessor._tool_call_from_message_block(call_map)
             if call_map is not None
             else None
         )

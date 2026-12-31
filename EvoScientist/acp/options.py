@@ -19,12 +19,14 @@ _MODES = (
     SessionMode(
         id=MODE_ASK,
         name="Ask",
-        description="Ask before running commands, deleting files or scheduling tasks.",
+        description="Ask before running commands, deleting files, or starting "
+        "background agents or scheduled tasks.",
     ),
     SessionMode(
         id=MODE_AUTO,
         name="Auto-approve",
-        description="Run commands, deletions and scheduled tasks without asking.",
+        description="Run commands, deletions, background agents and scheduled tasks "
+        "without asking.",
     ),
 )
 MODE_IDS = frozenset(mode.id for mode in _MODES)
@@ -52,8 +54,7 @@ def provider_ready(config: Any, provider: str) -> bool:
         return False
     if spec.needs_base_url and not configured_base_url(spec, config):
         return False
-    if spec.needs_base_url or spec.key_field is None:
-        # A custom endpoint may need no key; Ollama has none.
+    if not spec.needs_key:
         return True
     return bool(
         getattr(config, spec.key_field, None) or os.environ.get(spec.key_env or "")

@@ -6,9 +6,9 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from rich.console import Group
-from rich.table import Table
 from rich.text import Text
 
+from ...stream.console import PlainTable
 from ..base import Command, CommandContext, SubCommand
 from ..manager import manager
 
@@ -261,7 +261,7 @@ class AutoSkillsCommand(Command):
             title = (
                 f"EvoMemory AutoSkill Proposals {self._status_label(status).title()}"
             )
-        table = Table(title=title, show_header=True)
+        table = PlainTable(title=title, show_header=True)
         table.add_column("ID", style="cyan")
         table.add_column("Action", style="magenta")
         table.add_column("AutoSkill", style="green")
@@ -527,7 +527,7 @@ class AutoSkillsCommand(Command):
             ),
             style="bold",
         )
-        table = Table(title="AutoSkills Commands", show_header=True)
+        table = PlainTable(title="AutoSkills Commands", show_header=True)
         table.add_column("Command", style="cyan")
         table.add_column("Use when", style="dim")
         rows = [

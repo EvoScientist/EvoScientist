@@ -13,26 +13,32 @@ from langgraph.types import Command, Interrupt
 
 from EvoScientist.backends import CustomSandboxBackend
 from EvoScientist.middleware.ask_user import AskUserMiddleware
-from EvoScientist.stream.events import stream_agent_events
+from EvoScientist.stream.emitter import StreamEventEmitter
+from EvoScientist.stream.events import (
+    _StreamEventProcessor,
+    _SubagentRegistry,
+    stream_agent_events,
+)
 from EvoScientist.stream.summarization import (
     _extract_summary_message_text,
     _find_summarization_event_payload,
 )
 from EvoScientist.stream.tool_results import _extract_tool_content
-from tests.fakes.stream_v3 import (
-    ErroringV3Agent,
+from tests.fakes.stream import (
+    ErroringStreamAgent,
+    FakeStreamAgent,
     FakeSubagent,
-    FakeV3Agent,
-    FakeV3Run,
-    HangingV3Agent,
-    SubscriptionSensitiveV3Agent,
-    async_iter,
+    HangingStreamAgent,
     collect_events,
     custom_subagent_event,
+    message_chunk,
     message_delta,
     message_finish,
-    message_tool_call_block,
-    protocol_event,
+    message_tool_call,
+    model_call_end,
+    model_call_start,
+    retry_event,
+    stream_part,
     tool_finished,
     tool_started,
     whole_message,
@@ -45,10 +51,10 @@ async def test_process_marks_are_added_to_message_input_not_to_a_resume():
     marks = {"p1": {"status": "success"}}
     run_input = await build_agent_stream_input("done", bg_processes=marks)
     assert run_input["bg_processes"] == marks
-    agent = FakeV3Agent([])
+    agent = FakeStreamAgent([])
     async for _event in stream_agent_events(agent, "done", "t1", bg_processes=marks):
         pass
-    assert agent.astream_events.call_args.args[0]["bg_processes"] == marks
+    assert agent.astream.call_args.args[0]["bg_processes"] == marks
     assert "bg_processes" not in await build_agent_stream_input("hello")
     resume = Command(resume={"ok": True})
     assert await build_agent_stream_input(resume, bg_processes=marks) is resume
@@ -57,25 +63,6 @@ async def test_process_marks_are_added_to_message_input_not_to_a_resume():
 class _ToolCallingFakeModel(FakeMessagesListChatModel):
     def bind_tools(self, tools, *, tool_choice=None, **kwargs):
         return self
-
-
-def _select(sink, tools: list[str], total: int) -> None:
-    """One finished selector call, as the middleware reports it to the sink."""
-    sink.on_tool_selection_started(total)
-    sink.on_tool_selection(tools, total)
-    sink.on_tool_selection_ended()
-
-
-def _selecting_at_start(agent: FakeV3Agent, sink, tools: list[str], total: int):
-    """Have the run select once it starts, before the model's first output."""
-    run = agent.astream_events.return_value
-
-    def start_run(*_args, **_kwargs):
-        _select(sink, tools, total)
-        return run
-
-    agent.astream_events.side_effect = start_run
-    return agent
 
 
 class TestExtractToolContent:
@@ -141,34 +128,29 @@ class TestExtractToolContent:
 
 
 # =============================================================================
-# v3 protocol streaming
+# Streaming a run
 # =============================================================================
 
 
-class TestV3ProtocolStreaming:
-    """Test stream_agent_events against v3 protocol events."""
+class TestStreamAgentEvents:
+    """The parts of a run become UI events."""
 
     async def test_message_delta_emits_text(self):
-        """v3 content-block text deltas are processed."""
-        agent = FakeV3Agent([message_delta("hello world")])
+        agent = FakeStreamAgent([message_delta("hello world")])
         events = await collect_events(agent)
         text_events = [e for e in events if e.get("type") == "text"]
         assert len(text_events) == 1
         assert text_events[0]["content"] == "hello world"
-        _, kwargs = agent.astream_events.call_args
-        assert kwargs["version"] == "v3"
-        assert "stream_mode" not in kwargs
-        assert "subgraphs" not in kwargs
 
     async def test_configurable_extra_merged_into_config(self):
         """``configurable_extra`` from RunRequest lands next to thread_id."""
-        agent = FakeV3Agent([message_delta("hi")])
+        agent = FakeStreamAgent([message_delta("hi")])
         await collect_events(
             agent,
             thread_id="t1",
             configurable_extra={"active_teams": ["idea-brainstorm"]},
         )
-        _, kwargs = agent.astream_events.call_args
+        _, kwargs = agent.astream.call_args
         configurable = kwargs["config"]["configurable"]
         assert configurable["thread_id"] == "t1"
         assert configurable["active_teams"] == ["idea-brainstorm"]
@@ -176,9 +158,9 @@ class TestV3ProtocolStreaming:
     async def test_configurable_extra_none_leaves_thread_id_only(self):
         """When no extras are passed, configurable carries the always-written
         suppression key, the retry tier this run carries, and ``thread_id``."""
-        agent = FakeV3Agent([message_delta("hi")])
+        agent = FakeStreamAgent([message_delta("hi")])
         await collect_events(agent, thread_id="t1")
-        _, kwargs = agent.astream_events.call_args
+        _, kwargs = agent.astream.call_args
         configurable = dict(kwargs["config"]["configurable"])
         retry = configurable.pop("model_retry")
         assert set(retry) == {"unattended", "wait_budget_seconds"}
@@ -187,53 +169,9 @@ class TestV3ProtocolStreaming:
             "thread_id": "t1",
         }
 
-    async def test_streamed_non_selector_json_is_replayed(self):
-        """Normal JSON answers are not swallowed by selector JSON buffering."""
-        agent = FakeV3Agent(
-            [
-                message_delta("{"),
-                message_delta('"answer"'),
-                message_delta(": 1}"),
-            ]
-        )
-        events = await collect_events(agent)
-        text_events = [e for e in events if e.get("type") == "text"]
-        assert "".join(e["content"] for e in text_events) == '{"answer": 1}'
-        assert events[-1]["type"] == "done"
-        assert events[-1]["response"] == '{"answer": 1}'
-
-    async def test_incomplete_non_selector_json_flushes_on_message_finish(self):
-        """Buffered non-selector text is not lost if the message ends mid-object."""
-        agent = FakeV3Agent(
-            [
-                message_delta("{"),
-                message_delta('"answer":'),
-                message_finish(),
-            ]
-        )
-        events = await collect_events(agent)
-        text_events = [e for e in events if e.get("type") == "text"]
-        assert "".join(e["content"] for e in text_events) == '{"answer":'
-        assert events[-1]["response"] == '{"answer":'
-
-    async def test_json_answer_with_tools_key_is_replayed_without_selector_context(
-        self,
-    ):
-        """Normal answers may legitimately contain a top-level tools key."""
-        agent = FakeV3Agent(
-            [
-                message_delta('{"tools":["hammer"],"answer":"use safely"}'),
-            ]
-        )
-        events = await collect_events(agent)
-        text_events = [e for e in events if e.get("type") == "text"]
-        assert len(text_events) == 1
-        assert text_events[0]["content"] == '{"tools":["hammer"],"answer":"use safely"}'
-        assert events[-1]["response"] == '{"tools":["hammer"],"answer":"use safely"}'
-
     async def test_text_delta_strips_legacy_thinking_tags(self):
-        """Legacy <thinking> tags are still removed on the v3 text path."""
-        agent = FakeV3Agent(
+        """Legacy <thinking> tags are removed from the text."""
+        agent = FakeStreamAgent(
             [message_delta("<thinking>some reasoning</thinking>The answer is 42.")]
         )
         events = await collect_events(agent)
@@ -242,15 +180,15 @@ class TestV3ProtocolStreaming:
         assert text_events[0]["content"] == "The answer is 42."
 
     async def test_text_delta_with_only_legacy_thinking_tags_is_skipped(self):
-        agent = FakeV3Agent([message_delta("<thinking>just reasoning</thinking>")])
+        agent = FakeStreamAgent([message_delta("<thinking>just reasoning</thinking>")])
         events = await collect_events(agent)
         assert [e for e in events if e.get("type") == "text"] == []
 
     async def test_updates_event_without_summary_is_skipped(self):
         """Non-summary updates are skipped without error."""
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
-                protocol_event("updates", {"some": "state"}),
+                stream_part("updates", {"some": "state"}),
                 message_delta("should appear"),
             ]
         )
@@ -267,17 +205,17 @@ class TestV3ProtocolStreaming:
             "EvoScientist.stream.events.clear_completed_memory_activity_counts",
             lambda: calls.append(True),
         )
-        agent = FakeV3Agent([])
+        agent = FakeStreamAgent([])
         resume_command = Command(resume={"decisions": [{"type": "approve"}]})
 
         await collect_events(agent, message=resume_command)
 
         assert calls == [True]
-        assert agent.astream_events.call_args.args[0] is resume_command
+        assert agent.astream.call_args.args[0] is resume_command
 
     async def test_summarization_filtered(self):
-        """v3 messages with lc_source=summarization emit summarization events."""
-        agent = FakeV3Agent(
+        """Messages with lc_source=summarization emit summarization events."""
+        agent = FakeStreamAgent(
             [
                 message_delta("synthetic summary", {"lc_source": "summarization"}),
                 message_delta("real content"),
@@ -300,9 +238,9 @@ class TestV3ProtocolStreaming:
         summary_message = HumanMessage(
             content="Here is a summary of the conversation to date:\n\nKey facts",
         )
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
-                protocol_event(
+                stream_part(
                     "updates",
                     {
                         "agent": {
@@ -331,10 +269,10 @@ class TestV3ProtocolStreaming:
         summary_message = HumanMessage(
             content="Here is a summary of the conversation to date:\n\nKey facts"
         )
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 message_delta("synthetic summary", {"lc_source": "summarization"}),
-                protocol_event(
+                stream_part(
                     "updates",
                     {
                         "_summarization_event": {
@@ -368,9 +306,9 @@ class TestV3ProtocolStreaming:
                 "file_path": None,
             }
         }
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
-                protocol_event("updates", summary_event),
+                stream_part("updates", summary_event),
                 message_delta("real content"),
             ],
             state_values=summary_event,
@@ -383,104 +321,50 @@ class TestV3ProtocolStreaming:
         summary_events = [e for e in events if e.get("type") == "summarization"]
         assert summary_events == []
 
-    async def test_whole_message_reasoning_is_not_duplicated(self):
+    @pytest.mark.parametrize("extra", ["Think once.", {"text": "Think once."}, None])
+    async def test_a_whole_message_shows_its_reasoning_and_its_text_once(self, extra):
         """Providers can expose the same reasoning in kwargs and content blocks."""
         message = AIMessage(
-            additional_kwargs={"reasoning_content": "Think once."},
-            content=[{"type": "reasoning", "reasoning": "Think once."}],
+            additional_kwargs={"reasoning_content": extra},
+            content=[
+                {"type": "reasoning", "reasoning": "Think once."},
+                {"type": "reasoning", "reasoning": None},
+                {"type": "text", "text": "<thinking>Think "},
+                {"type": "output_text", "text": "once.</thinking>The answer."},
+            ],
         )
-        agent = FakeV3Agent([protocol_event("messages", (message, {}))])
+        agent = FakeStreamAgent([whole_message(message)])
         events = await collect_events(agent)
-        thinking_events = [e for e in events if e.get("type") == "thinking"]
-        assert len(thinking_events) == 1
-        assert thinking_events[0]["content"] == "Think once."
+        shown = [(e["type"], e.get("content")) for e in events[:-1]]
+        assert shown == [("thinking", "Think once."), ("text", "The answer.")]
 
-    async def test_tool_selector_reasoning_delta_is_suppressed(self):
-        """Selector reasoning must not appear as main-agent thinking."""
-        from EvoScientist.stream.sink import SessionEventSink
+    @pytest.mark.parametrize("api", ["responses", "chat completions", "deepseek"])
+    async def test_thinking_is_shown_once_as_it_streams(self, api):
+        item = {"type": "reasoning", "id": "rs_1", "index": 0}
+        text = {"type": "summary_text", "index": 0, "text": "Plan."}
+        # Every reasoning item of the Responses API starts without text.
+        items = [{"content": [{**item, "summary": s}]} for s in ([], [text])]
+        kwargs = [{"additional_kwargs": {"reasoning_content": "Plan."}}]
+        writer, chunks = {
+            "responses": ("openai", items),
+            # OpenAI's own server sends none here, compatible ones do.
+            "chat completions": ("openai", kwargs),
+            # LangChain makes a block of these.
+            "deepseek": ("deepseek", kwargs),
+        }[api]
+        metadata = {"response_metadata": {"model_provider": writer}}
+        parts = [message_chunk(**chunk, **metadata) for chunk in chunks]
+        stream = stream_agent_events(HangingStreamAgent(parts), "hi", "t1")
+        async with asyncio.timeout(5):
+            first = await anext(stream)
+        await stream.aclose()
 
-        sink = SessionEventSink()
-        sink.on_tool_selection_started(30)  # selector call in flight
-        agent = FakeV3Agent(
-            [
-                protocol_event(
-                    "messages",
-                    (
-                        {
-                            "event": "content-block-delta",
-                            "index": 0,
-                            "delta": {
-                                "type": "reasoning-delta",
-                                "reasoning": "selector-only thought",
-                            },
-                        },
-                        {},
-                    ),
-                )
-            ]
-        )
-        events = await collect_events(agent, events=sink)
+        assert (first["type"], first["content"]) == ("thinking", "Plan.")
+        odd = {"reasoning_content": {"text": "Not a string."}}
+        reply = message_chunk("Hi.", id="next", additional_kwargs=odd)
+        whole = await collect_events(FakeStreamAgent([*parts, message_finish(), reply]))
+        assert [event["type"] for event in whole] == ["thinking", "text", "done"]
 
-        assert not any(
-            e.get("type") == "thinking" and e.get("content") == "selector-only thought"
-            for e in events
-        )
-
-    async def test_default_run_scoped_sink_suppresses_selector_reasoning(self):
-        """Default main-agent middleware reports into the current stream sink."""
-        from EvoScientist.middleware.events import RunScopedEventSink
-
-        middleware_events = RunScopedEventSink()
-
-        class Run:
-            def __init__(self):
-                self.subagents = async_iter([])
-                self.aborted = False
-
-            def __aiter__(self):
-                return self._iter_events()
-
-            async def _iter_events(self):
-                middleware_events.on_tool_selection_started(30)
-                try:
-                    yield protocol_event(
-                        "messages",
-                        (
-                            {
-                                "event": "content-block-delta",
-                                "index": 0,
-                                "delta": {
-                                    "type": "reasoning-delta",
-                                    "reasoning": "default selector thought",
-                                },
-                            },
-                            {},
-                        ),
-                    )
-                finally:
-                    middleware_events.on_tool_selection_ended()
-
-            async def abort(self):
-                self.aborted = True
-
-        class Agent:
-            async def aget_state(self, _config):
-                return SimpleNamespace(values={})
-
-            def astream_events(self, *_args, **_kwargs):
-                return Run()
-
-        events = await collect_events(Agent())
-
-        assert not any(
-            e.get("type") == "thinking"
-            and e.get("content") == "default selector thought"
-            for e in events
-        )
-
-    @pytest.mark.filterwarnings(
-        "ignore:The v3 streaming protocol on Pregel is experimental"
-    )
     async def test_sync_middleware_event_reaches_bound_stream_sink_via_executor(self):
         """LangChain executor context carries the active stream binding."""
         from langchain.agents.middleware.types import AgentMiddleware
@@ -489,62 +373,31 @@ class TestV3ProtocolStreaming:
         from EvoScientist.middleware.events import RunScopedEventSink
         from EvoScientist.stream.sink import SessionEventSink
 
-        class SyncSelectionProbeMiddleware(AgentMiddleware):
-            name = "sync_selection_probe"
-
-            def __init__(self):
-                super().__init__()
-                self.called = False
-                self.events = RunScopedEventSink()
+        class SyncNoticeProbeMiddleware(AgentMiddleware):
+            name = "sync_notice_probe"
 
             def wrap_model_call(self, request, handler):
-                self.called = True
-                self.events.on_tool_selection_started(2)
-                self.events.on_tool_selection(["probe_tool"], 2)
-                try:
-                    return handler(request)
-                finally:
-                    self.events.on_tool_selection_ended()
+                RunScopedEventSink().emit_fallback_notice("probe notice")
+                return handler(request)
 
-        middleware = SyncSelectionProbeMiddleware()
-        sink = SessionEventSink()
+        shown = []
+        sink = SessionEventSink(fallback_display=lambda text, style: shown.append(text))
         inner_agent = create_deep_agent(
             model=_ToolCallingFakeModel(responses=[AIMessage(content="inner answer")]),
             tools=[],
             system_prompt="Answer directly.",
-            middleware=[middleware],
+            middleware=[SyncNoticeProbeMiddleware()],
         )
 
         class ExecutorBackedAgent:
             async def aget_state(self, _config):
                 return SimpleNamespace(values={})
 
-            def astream_events(self, astream_input, config, **_kwargs):
-                return ExecutorBackedRun(astream_input, config)
-
-        class ExecutorBackedRun:
-            def __init__(self, astream_input, config):
-                self._astream_input = astream_input
-                self._config = config
-                self.subagents = async_iter([])
-
-            def __aiter__(self):
-                return self._iter_events()
-
-            async def _iter_events(self):
+            async def astream(self, astream_input, config, **_kwargs):
                 await run_in_executor(
-                    None,
-                    lambda: inner_agent.invoke(
-                        self._astream_input,
-                        config=self._config,
-                    ),
+                    None, lambda: inner_agent.invoke(astream_input, config=config)
                 )
-                yield protocol_event(
-                    "messages", (AIMessage(content="final answer"), {})
-                )
-
-            async def abort(self):
-                pass
+                yield whole_message(AIMessage(content="final answer"))
 
         agent = ExecutorBackedAgent()
 
@@ -558,43 +411,21 @@ class TestV3ProtocolStreaming:
             )
         ]
 
-        assert middleware.called is True
         assert any(
             event.get("type") == "done" and event.get("content") == "final answer"
             for event in events
         )
-        assert sink.tool_selection_active is False
-        # Reported from the executor thread, shown by this stream.
-        selection = next(e for e in events if e.get("type") == "tool_selection")
-        assert selection["tools"] == ["probe_tool"]
-        assert sink.consume_tool_selection() == (False, None)
-
-    async def test_tool_selector_whole_message_reasoning_is_suppressed(self):
-        """Selector reasoning in whole-message payloads is also hidden."""
-        from EvoScientist.stream.sink import SessionEventSink
-
-        sink = SessionEventSink()
-        sink.on_tool_selection_started(30)
-        message = AIMessage(
-            additional_kwargs={"reasoning_content": "selector whole thought"},
-            content="",
-        )
-        agent = FakeV3Agent([protocol_event("messages", (message, {}))])
-        events = await collect_events(agent, events=sink)
-
-        assert not any(
-            e.get("type") == "thinking" and e.get("content") == "selector whole thought"
-            for e in events
-        )
+        # Reported from the executor thread, shown by this stream's sink.
+        assert shown == ["probe notice"]
 
     async def test_tool_events_emit_call_and_result(self):
-        """v3 tool projection events become UI tool call/result events."""
+        """A tool's start and end become UI tool call/result events."""
         output = ToolMessage(
             name="read_file",
             content="File content",
             tool_call_id="tc1",
         )
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 tool_started("read_file", {"path": "notes.txt"}),
                 tool_finished(output),
@@ -650,7 +481,7 @@ class TestV3ProtocolStreaming:
             # A field a later langgraph may add.
             "later_field": None,
         }
-        agent = FakeV3Agent([tool_started("ask_user", {}), tool_finished(output)])
+        agent = FakeStreamAgent([tool_started("ask_user", {}), tool_finished(output)])
 
         events = await collect_events(agent)
 
@@ -668,7 +499,7 @@ class TestV3ProtocolStreaming:
                 ]
             }
         )
-        agent = FakeV3Agent([tool_started("wrapper", {}), tool_finished(output)])
+        agent = FakeStreamAgent([tool_started("wrapper", {}), tool_finished(output)])
 
         events = await collect_events(agent)
 
@@ -678,7 +509,7 @@ class TestV3ProtocolStreaming:
 
     async def test_a_dict_result_that_is_not_a_command_is_shown_as_is(self):
         output = {"update": "nightly", "status": "ok"}
-        agent = FakeV3Agent([tool_started("lookup", {}), tool_finished(output)])
+        agent = FakeStreamAgent([tool_started("lookup", {}), tool_finished(output)])
 
         events = await collect_events(agent)
 
@@ -694,7 +525,7 @@ class TestV3ProtocolStreaming:
             tool_call_id="tc1",
             status="error",
         )
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 tool_started("lookup_dataset", {"name": "iris"}),
                 tool_finished(output),
@@ -720,7 +551,7 @@ class TestV3ProtocolStreaming:
             "tool_call_id": "tc2",
             "status": "success",
         }
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 tool_started("lookup_dataset", {"name": "iris"}),
                 tool_finished(failed),
@@ -753,7 +584,7 @@ class TestV3ProtocolStreaming:
             "status": "success",
             "artifact": {"exit_code": 0, "truncated": False},
         }
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 tool_started("execute", {"command": "build"}),
                 tool_finished(failed),
@@ -767,7 +598,7 @@ class TestV3ProtocolStreaming:
 
     @pytest.mark.parametrize(
         ("namespace", "result_type"),
-        [((), "tool_result"), (("task", "abc"), "subagent_tool_result")],
+        [((), "tool_result"), (("tools:abc",), "subagent_tool_result")],
         ids=["main agent", "sub-agent"],
     )
     async def test_a_long_result_is_sent_whole(self, namespace, result_type):
@@ -782,7 +613,7 @@ class TestV3ProtocolStreaming:
             tool_call_id="tc1",
             artifact={"exit_code": 1, "truncated": False},
         )
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 tool_started("execute", {"command": "pytest"}, namespace=namespace),
                 tool_finished(output, namespace=namespace),
@@ -795,10 +626,10 @@ class TestV3ProtocolStreaming:
 
     async def test_a_long_tool_error_is_sent_whole(self):
         message = "boom " * 1000 + "the last words"
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 tool_started("lookup", {}),
-                protocol_event(
+                stream_part(
                     "tools",
                     {
                         "event": "tool-error",
@@ -831,7 +662,7 @@ class TestV3ProtocolStreaming:
             tool_call_id="tc2",
             status="error",
         )
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 tool_started("write_todos", {}),
                 tool_finished(updated),
@@ -851,7 +682,7 @@ class TestV3ProtocolStreaming:
             tool_call_id="tc1",
             status=status,
         )
-        agent = FakeV3Agent([tool_started("task", {}), tool_finished(answer)])
+        agent = FakeStreamAgent([tool_started("task", {}), tool_finished(answer)])
         events = await collect_events(agent)
         results = [e for e in events if e.get("type") == "tool_result"]
         assert [r["success"] for r in results] == [status == "success"]
@@ -870,7 +701,7 @@ class TestV3ProtocolStreaming:
             '<result kind="number">1</result>',
             tool_call_id="tc2",
         )
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 tool_started("code_interpreter", {"code": "x()"}),
                 tool_finished(failed),
@@ -882,11 +713,8 @@ class TestV3ProtocolStreaming:
         results = [e for e in events if e.get("type") == "tool_result"]
         assert [r["success"] for r in results] == [False, True]
 
-    @pytest.mark.filterwarnings(
-        "ignore:The v3 streaming protocol on Pregel is experimental"
-    )
-    async def test_live_deepagents_v3_tool_result_preserves_tool_call_id(self):
-        """DeepAgents v3 emits tool_call_id on started and finished tool events."""
+    async def test_live_tool_result_preserves_tool_call_id(self):
+        """A real run names the call on its started and finished tool events."""
 
         @tool
         def probe(value: str) -> str:
@@ -941,9 +769,6 @@ class TestV3ProtocolStreaming:
         }
         assert done["content"] == "final answer"
 
-    @pytest.mark.filterwarnings(
-        "ignore:The v3 streaming protocol on Pregel is experimental"
-    )
     async def test_a_result_deepagents_evicts_is_sent_whole(self):
         """deepagents moves a result over its token limit out of the model's
         context after the tool returns; the event still carries all of it."""
@@ -983,9 +808,6 @@ class TestV3ProtocolStreaming:
         (stored,) = [m for m in state.values["messages"] if m.type == "tool"]
         assert stored.content != whole  # the model got the eviction notice
 
-    @pytest.mark.filterwarnings(
-        "ignore:The v3 streaming protocol on Pregel is experimental"
-    )
     async def test_a_read_audio_file_is_named_not_sent_as_base64(self, tmp_path):
         """read_file on a binary file that is not an image sends a short line."""
         (tmp_path / "note.wav").write_bytes(b"RIFF" + bytes(300_000))
@@ -1018,9 +840,6 @@ class TestV3ProtocolStreaming:
         assert result["content"].startswith("[OK] File read: /note.wav (audio/")
         assert len(result["content"]) < 100
 
-    @pytest.mark.filterwarnings(
-        "ignore:The v3 streaming protocol on Pregel is experimental"
-    )
     async def test_live_execute_exit_code_reaches_the_tool_result(self, tmp_path):
         """A real ``execute`` that exits non-zero is a failed tool result."""
         model = _ToolCallingFakeModel(
@@ -1059,10 +878,7 @@ class TestV3ProtocolStreaming:
         results = {e["id"]: e["success"] for e in events if e["type"] == "tool_result"}
         assert results == {"call_fail": False, "call_ok": True}
 
-    @pytest.mark.filterwarnings(
-        "ignore:The v3 streaming protocol on Pregel is experimental"
-    )
-    async def test_live_deepagents_v3_hitl_emits_tool_call_and_single_interrupt(self):
+    async def test_live_hitl_emits_tool_call_and_single_interrupt(self):
         """Live HITL streams the model tool call once before one interrupt."""
 
         @tool
@@ -1116,10 +932,7 @@ class TestV3ProtocolStreaming:
         assert interrupts[0]["action_requests"][0]["name"] == "echo_tool"
         assert interrupts[0]["action_requests"][0]["args"] == {"value": "ok"}
 
-    @pytest.mark.filterwarnings(
-        "ignore:The v3 streaming protocol on Pregel is experimental"
-    )
-    async def test_live_deepagents_v3_ask_user_suppresses_interrupt_tool_result(self):
+    async def test_live_ask_user_suppresses_interrupt_tool_result(self):
         """ask_user pause markers are not displayed as failed tool results."""
 
         model = _ToolCallingFakeModel(
@@ -1183,10 +996,7 @@ class TestV3ProtocolStreaming:
         done = next(e for e in resumed_events if e.get("type") == "done")
         assert done["content"] == "final after ask"
 
-    @pytest.mark.filterwarnings(
-        "ignore:The v3 streaming protocol on Pregel is experimental"
-    )
-    async def test_live_deepagents_v3_task_result_uses_subagent_tool_message_content(
+    async def test_live_task_result_uses_subagent_tool_message_content(
         self,
     ):
         """Live task results should display the subagent ToolMessage content."""
@@ -1236,8 +1046,10 @@ class TestV3ProtocolStreaming:
             )
         ]
 
-        subagent_start = next(e for e in events if e.get("type") == "subagent_start")
-        subagent_end = next(e for e in events if e.get("type") == "subagent_end")
+        # One of each, though the sub-agent's run has several tasks.
+        subagent_start, subagent_end = (
+            e for e in events if e.get("type") in ("subagent_start", "subagent_end")
+        )
         task_result = next(
             e
             for e in events
@@ -1255,14 +1067,14 @@ class TestV3ProtocolStreaming:
 
     async def test_message_tool_call_block_emits_pre_execution_tool_call(self):
         """Model-declared tool calls remain visible before execution starts."""
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
-                message_tool_call_block(
+                message_tool_call(
                     "execute",
                     {"command": "ls"},
                     tool_call_id="tc-msg",
                 ),
-                protocol_event(
+                stream_part(
                     "updates",
                     {
                         "__interrupt__": [
@@ -1292,152 +1104,104 @@ class TestV3ProtocolStreaming:
         assert tool_call["args"] == {"command": "ls"}
 
     @pytest.mark.parametrize(
-        "first", ["text", "thinking", "tool_block", "tool_started", "whole_message"]
+        ("replies", "announced"),
+        [
+            ([["", '{"path": "a', '\n"}']], [{"path": "a\n"}]),
+            ([[""]], [{}]),
+            ([['{"path": "a']], []),
+            ([['{"path": "b"}'], ['{"path": "a"}']], [{"path": "a"}]),
+        ],
+        ids=["raw line break", "no arguments", "cut off", "reply sent again"],
     )
-    async def test_tool_selection_is_shown_without_selector_output(self, first):
-        """The selector's model call is kept out of the stream; the selection
-        the sink recorded is still shown, ahead of the model's own output."""
-        from EvoScientist.stream.sink import SessionEventSink
+    async def test_a_streamed_call_is_announced_once_it_is_whole(
+        self, replies, announced
+    ):
+        """Its arguments come in pieces. A reply that breaks off has no last chunk."""
+        parts = [
+            message_chunk(
+                id=f"reply-{number}",
+                tool_call_chunks=[
+                    {"name": name, "args": args, "id": call_id, "index": 0}
+                ],
+            )
+            for number, pieces in enumerate(replies)
+            for args, name, call_id in zip(
+                pieces, ("ls", None, None), ("tc1", None, None), strict=False
+            )
+        ]
+        parts.append(
+            message_chunk(id=f"reply-{len(replies) - 1}", chunk_position="last")
+        )
+        events = await collect_events(FakeStreamAgent(parts))
+        calls = [e for e in events if e["type"] == "tool_call"]
+        assert [e["args"] for e in calls] == announced
+        assert {(e["name"], e["id"]) for e in calls} <= {("ls", "tc1")}
 
-        sink = SessionEventSink()
-        reasoning = {"type": "reasoning-delta", "reasoning": "Let me look."}
-        args = {"path": "notes.txt"}
-        output = ToolMessage(content="File content", name="read_file", tool_call_id="1")
-        step = {
-            "text": [message_delta("Answer.")],
-            "thinking": [
-                protocol_event(
-                    "messages",
-                    (
-                        {
-                            "event": "content-block-delta",
-                            "index": 0,
-                            "delta": reasoning,
-                        },
-                        {},
-                    ),
-                )
-            ],
-            # A streamed step that only calls a tool.
-            "tool_block": [message_tool_call_block("read_file", args)],
-            "tool_started": [tool_started("read_file", args), tool_finished(output)],
-            # The same step from a model that does not stream.
-            "whole_message": [
-                whole_message(
-                    AIMessage(
-                        content="",
-                        tool_calls=[{"name": "read_file", "args": args, "id": "1"}],
-                    )
-                )
-            ],
-        }[first]
-        agent = _selecting_at_start(FakeV3Agent(step), sink, ["read_file"], 3)
-
-        events = await collect_events(agent, events=sink)
-
-        event_types = [e["type"] for e in events]
-        shown = first if first in ("text", "thinking") else "tool_call"
-        assert event_types.index("tool_selection") < event_types.index(shown)
-        selection = next(e for e in events if e.get("type") == "tool_selection")
-        assert selection["tools"] == ["read_file"]
-
-    async def test_selector_output_is_hidden_while_its_call_is_active(self):
-        """Should the selector's own output reach the stream after all, neither
-        its JSON text nor its structured-output call is shown as the agent's."""
-        from EvoScientist.stream.sink import SessionEventSink
-
-        sink = SessionEventSink()
-        sink.on_tool_selection_started(30)  # selector call in flight
-        picked = {"tools": ["read_file"]}
-        agent = FakeV3Agent(
+    @pytest.mark.parametrize(
+        ("ran", "args", "status"),
+        [
+            ("find", {"q": "x"}, "success"),
+            # A name the search does not know: ``call_tool`` runs and refuses it.
+            ("call_tool", {"name": "find", "arguments": {"q": "x"}}, "error"),
+        ],
+    )
+    @pytest.mark.parametrize("reply", ["streamed", "whole", "from the server"])
+    async def test_a_call_through_tool_search_shows_what_runs(
+        self, ran, args, status, reply
+    ):
+        """The model writes ``call_tool``; the agent then runs the tool it names."""
+        written = {"name": "find", "arguments": {"q": "x"}}
+        call = {"name": "call_tool", "args": written, "id": "tc1", "type": "tool_call"}
+        block = {"event": "content-block-finish", "content": call}
+        output = ToolMessage("said", tool_call_id="tc1", name=ran, status=status)
+        agent = FakeStreamAgent(
             [
-                message_delta('{"tools": ["read_file"]}'),
-                message_tool_call_block("ToolSelectionResponse", picked),
+                {
+                    "streamed": message_tool_call("call_tool", written),
+                    "whole": whole_message(AIMessage("", tool_calls=[call])),
+                    "from the server": stream_part("messages", block),
+                }[reply],
+                tool_started(ran, args),
+                tool_finished(output),
             ]
         )
+        events = await collect_events(agent)
+        call, result = [e for e in events if e["type"].startswith("tool_")]
+        assert (call["name"], call["args"]) == (ran, args)
+        shown = (result["name"], result["content"], result["success"])
+        assert shown == (ran, "said", status == "success")
 
-        events = await collect_events(agent, events=sink)
+    def test_a_refused_call_is_shown_when_a_turn_is_read_back(self):
+        """Saved messages report no start of a tool, which shows the call live."""
+        call = {"name": "call_tool", "args": {"name": "find"}, "id": "tc1"}
+        output = ToolMessage("no", tool_call_id="tc1", name="call_tool", status="error")
+        processor = _StreamEventProcessor(
+            StreamEventEmitter(), _SubagentRegistry(), None
+        )
 
-        assert not [e for e in events if e["type"] in ("text", "tool_call")]
+        events = processor.complete_turn_from_messages(
+            [AIMessage("", tool_calls=[call]), output], []
+        )
 
-    async def test_tool_selection_is_shown_before_its_own_step(self):
-        """The selector runs before every model call: each step's selection
-        lands after the earlier step's result and before its own output."""
-        from EvoScientist.stream.sink import SessionEventSink
-
-        sink = SessionEventSink()
-        output = ToolMessage(content="File content", name="read_file", tool_call_id="1")
-
-        async def steps():
-            _select(sink, ["read_file"], 3)
-            yield tool_started("read_file", {"path": "notes.txt"})
-            yield tool_finished(output)
-            _select(sink, ["ls"], 3)
-            yield message_delta("Answer.")
-
-        class TwoStepRun(FakeV3Run):
-            def __aiter__(self):
-                return steps()
-
-        agent = FakeV3Agent([])
-        agent.astream_events.return_value = TwoStepRun([])
-
-        events = await collect_events(agent, events=sink)
-
-        order = [e["type"] for e in events if e["type"] != "done"]
-        assert order == [
-            "tool_selection",
-            "tool_call",
-            "tool_result",
-            "tool_selection",
-            "text",
+        shown = [(e["type"], e["name"], e["id"]) for e in events]
+        assert shown == [
+            ("tool_call", "call_tool", "tc1"),
+            ("tool_result", "call_tool", "tc1"),
         ]
-        shown = [e["tools"] for e in events if e["type"] == "tool_selection"]
-        assert shown == [["read_file"], ["ls"]]
 
-    async def test_json_answer_with_tools_key_is_shown_after_a_selection(self):
-        """Once the selector call has ended, JSON with a ``tools`` key is the
-        agent's own answer, not the selector's."""
-        from EvoScientist.stream.sink import SessionEventSink
-
-        sink = SessionEventSink()
-        answer = '{"tools": ["hammer"], "note": "from the agent"}'
-        agent = _selecting_at_start(
-            FakeV3Agent([message_delta(answer)]), sink, ["read_file"], 3
-        )
-
-        events = await collect_events(agent, events=sink)
-
-        shown = [e["tools"] for e in events if e["type"] == "tool_selection"]
-        assert shown == [["read_file"]]
-        assert "".join(e["content"] for e in events if e["type"] == "text") == answer
-
-    async def test_selection_left_by_an_earlier_run_is_not_shown(self):
-        """A run that ended before its first output leaves its selection in the
-        session's sink; the next run did not make it."""
-        from EvoScientist.stream.sink import SessionEventSink
-
-        sink = SessionEventSink()
-        sink.on_tool_selection(["old_tool"], 3)
-
-        events = await collect_events(
-            FakeV3Agent([message_delta("Answer.")]), events=sink
-        )
-
-        assert "tool_selection" not in [e["type"] for e in events]
-        assert sink.consume_tool_selection() == (False, None)
-
-    async def test_subagent_projection_routes_namespaced_events(self):
-        """DeepAgents subagent projection supplies identity for namespaced events."""
-        namespace = ("task", "abc")
+    async def test_a_subagents_events_name_it(self):
+        """What happens in a sub-agent's run, between its start and its end, names it."""
+        namespace = ("tools:abc",)
+        usage = {"input_tokens": 100, "output_tokens": 50, "total_tokens": 150}
         output = ToolMessage(
             content="Found result",
             name="search",
             tool_call_id="sa-tc",
         )
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 message_delta("Sub-agent finding.", namespace=namespace),
+                message_finish(usage, namespace=namespace),
                 tool_started(
                     "search",
                     {"query": "papers"},
@@ -1446,11 +1210,9 @@ class TestV3ProtocolStreaming:
                 ),
                 tool_finished(output, tool_call_id="sa-tc", namespace=namespace),
             ],
-            subagents=[FakeSubagent(namespace, "research-agent")],
+            subagents=[FakeSubagent(namespace, "research-agent", "call_abc")],
         )
         events = await collect_events(agent)
-        assert any(e.get("type") == "subagent_start" for e in events)
-        assert any(e.get("type") == "subagent_end" for e in events)
 
         text = next(e for e in events if e.get("type") == "subagent_text")
         tool_call = next(e for e in events if e.get("type") == "subagent_tool_call")
@@ -1458,69 +1220,36 @@ class TestV3ProtocolStreaming:
 
         assert text["subagent"] == "research-agent"
         assert text["content"] == "Sub-agent finding."
-        assert text["instance_id"] == "task:abc"
+        assert text["instance_id"] == "tools:abc"
         start = next(e for e in events if e.get("type") == "subagent_start")
-        assert start["tool_call_id"] == "call_task_abc"
-        assert tool_call["instance_id"] == "task:abc"
+        assert start["tool_call_id"] == "call_abc"
+        assert tool_call["instance_id"] == "tools:abc"
         assert tool_call["subagent"] == "research-agent"
         assert tool_call["name"] == "search"
         assert tool_call["args"] == {"query": "papers"}
-        assert tool_result["instance_id"] == "task:abc"
+        assert tool_result["instance_id"] == "tools:abc"
         assert tool_result["subagent"] == "research-agent"
         assert tool_result["content"] == "Found result"
         event_types = [e["type"] for e in events]
+        assert "usage_stats" not in event_types  # the main agent's only
         assert event_types.index("subagent_start") < event_types.index("subagent_text")
         assert event_types.index("subagent_tool_result") < event_types.index(
             "subagent_end"
         )
         assert event_types.index("subagent_end") < event_types.index("done")
 
-    async def test_namespaced_events_wait_for_delayed_subagent_registration(self):
-        """Subagent events are not dropped if protocol events arrive first."""
-        namespace = ("task", "late")
-
-        class DelayedSubagentRun:
-            def __init__(self):
-                self.subagents = self._subagent_iter()
-
-            async def _subagent_iter(self):
-                await asyncio.sleep(0)
-                yield FakeSubagent(namespace, "research-agent")
-
-            def __aiter__(self):
-                return self._events()
-
-            async def _events(self):
-                yield message_delta("Sub-agent finding.", namespace=namespace)
-
-            async def abort(self):
-                pass
-
-        class Agent:
-            def __init__(self):
-                self._run = DelayedSubagentRun()
-
-            def astream_events(self, *_args, **_kwargs):
-                return self._run
-
-            async def aget_state(self, _config):
-                class Snapshot:
-                    def __init__(self):
-                        self.values = {}
-
-                return Snapshot()
-
-        events = await collect_events(Agent())
-        event_types = [e["type"] for e in events]
-        text = next(e for e in events if e.get("type") == "subagent_text")
-
-        assert text["content"] == "Sub-agent finding."
-        assert text["instance_id"] == "task:late"
-        assert event_types.index("subagent_start") < event_types.index("subagent_text")
+    async def test_a_run_without_an_agent_name_stays_hidden(self):
+        """Only a named agent is a sub-agent."""
+        namespace = ("tools:abc",)
+        agent = FakeStreamAgent(
+            [message_delta("inner", namespace=namespace)],
+            subagents=[FakeSubagent(namespace, name="")],
+        )
+        assert [e["type"] for e in await collect_events(agent)] == ["done"]
 
     async def test_subagent_tool_dedupe_uses_resolved_path(self):
         """Tool call/result events can arrive on namespace suffixes for one subagent."""
-        subagent_path = ("task", "abc")
+        subagent_path = ("tools:abc",)
         call_namespace = (*subagent_path, "agent")
         tool_namespace = (*subagent_path, "tools")
         output = ToolMessage(
@@ -1528,9 +1257,9 @@ class TestV3ProtocolStreaming:
             name="search",
             tool_call_id="sa-tc",
         )
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
-                message_tool_call_block(
+                message_tool_call(
                     "search",
                     {"query": "papers"},
                     tool_call_id="sa-tc",
@@ -1552,86 +1281,51 @@ class TestV3ProtocolStreaming:
         results = [e for e in events if e.get("type") == "subagent_tool_result"]
 
         assert len(calls) == 1
-        assert calls[0]["instance_id"] == "task:abc"
+        assert calls[0]["instance_id"] == "tools:abc"
         assert calls[0]["id"] == "sa-tc"
         assert len(results) == 1
-        assert results[0]["instance_id"] == "task:abc"
+        assert results[0]["instance_id"] == "tools:abc"
         assert results[0]["id"] == "sa-tc"
+
+    async def test_a_call_that_ends_without_an_event_shows_its_stored_result(self):
+        """As when LangChain can't turn a tool's output into text."""
+        stored = ToolMessage("Error", name="count", tool_call_id="c1", status="error")
+        state = stream_part("values", {"messages": [stored]})
+        # A sub-agent's call can have the same id.
+        path = ("tools:abc",)
+        other = ToolMessage("Other", name="count", tool_call_id="c1")
+        agent = FakeStreamAgent(
+            [
+                tool_started("count", tool_call_id="c1"),
+                tool_finished(other, tool_call_id="c1", namespace=path),
+                stream_part("values", {"messages": [other]}, path),
+                state,
+                state,
+            ],
+            subagents=[FakeSubagent(path)],
+        )
+        events = await collect_events(agent)
+
+        assert [
+            (event["id"], event["success"], event["content"])
+            for event in events
+            if event["type"] == "tool_result"
+        ] == [("c1", False, "Error")]
 
     async def test_subagent_end_is_emitted_before_later_root_text(self):
         """Finished subagents stop showing as active while root streaming continues."""
-        output_returned = asyncio.Event()
-
-        class CompletingSubagent:
-            path = ("task", "done-first")
-            name = "research-agent"
-
-            @property
-            def cause(self) -> dict[str, str]:
-                return {"type": "toolCall", "tool_call_id": "call_done_first"}
-
-            async def output(self):
-                output_returned.set()
-                return {"messages": []}
-
-        class RootTextAfterSubagentDoneRun:
-            def __init__(self):
-                self.subagents = self._subagent_iter()
-
-            async def _subagent_iter(self):
-                yield CompletingSubagent()
-
-            def __aiter__(self):
-                return self._events()
-
-            async def _events(self):
-                await output_returned.wait()
-                await asyncio.sleep(0)
-                yield message_delta("root answer")
-
-            async def abort(self):
-                pass
-
-        class Agent:
-            def __init__(self):
-                self._run = RootTextAfterSubagentDoneRun()
-
-            def astream_events(self, *_args, **_kwargs):
-                return self._run
-
-            async def aget_state(self, _config):
-                class Snapshot:
-                    def __init__(self):
-                        self.values = {}
-
-                return Snapshot()
-
-        events = await collect_events(Agent())
-        event_types = [e["type"] for e in events]
+        subagent = FakeSubagent(("tools:abc",))
+        agent = FakeStreamAgent(
+            [subagent.started(), subagent.ended(), message_delta("root answer")]
+        )
+        event_types = [e["type"] for e in await collect_events(agent)]
 
         assert event_types.index("subagent_end") < event_types.index("text")
-
-    async def test_subagent_projection_is_subscribed_before_protocol_pump(self):
-        """Subagent handles are not dropped by lazy projection subscription."""
-        namespace = ("task", "early")
-        agent = SubscriptionSensitiveV3Agent(
-            [message_delta("Sub-agent finding.", namespace=namespace)],
-            [FakeSubagent(namespace, "research-agent")],
-        )
-        events = await collect_events(agent)
-        assert any(e.get("type") == "subagent_start" for e in events)
-        assert any(e.get("type") == "subagent_end" for e in events)
-        assert [e for e in events if e.get("type") == "text"] == []
-
-        text = next(e for e in events if e.get("type") == "subagent_text")
-        assert text["subagent"] == "research-agent"
-        assert text["content"] == "Sub-agent finding."
-        assert text["instance_id"] == "task:early"
 
     async def test_whitespace_deltas_between_text_are_kept(self):
         """Spaces and blank lines that arrive as their own deltas stay in the answer."""
         chunks = ["F", " ", "10.6667", "\n\n", "Next", " ", "para", "."]
-        agent = FakeV3Agent([*(message_delta(c) for c in chunks), message_finish()])
+        agent = FakeStreamAgent([*(message_delta(c) for c in chunks), message_finish()])
         events = await collect_events(agent)
 
         texts = [e["content"] for e in events if e.get("type") == "text"]
@@ -1640,47 +1334,45 @@ class TestV3ProtocolStreaming:
         done = next(e for e in events if e.get("type") == "done")
         assert done["content"] == "F 10.6667\n\nNext para."
 
-    async def test_whitespace_at_a_message_edge_is_dropped(self):
+    @pytest.mark.parametrize("chunks", [5, 1])  # Gemini can send all blocks at once
+    async def test_whitespace_at_a_message_edge_is_dropped(self, chunks):
         """A message that opens with whitespace before its reasoning (OpenRouter)
         shows no text until the answer, and trailing whitespace is dropped."""
-        reasoning = protocol_event(
-            "messages",
-            (
-                {
-                    "event": "content-block-delta",
-                    "index": 0,
-                    "delta": {"type": "reasoning-delta", "reasoning": "thinking"},
-                },
-                {},
-            ),
-        )
-        agent = FakeV3Agent(
+        blocks = [
+            {"type": "text", "text": "\n\n"},
+            {"type": "reasoning", "reasoning": "thinking"},
+            {"type": "text", "text": "Answer"},
+            {"type": "reasoning", "reasoning": "more"},
+            {"type": "text", "text": "\n"},
+        ]
+        size = len(blocks) // chunks
+        agent = FakeStreamAgent(
             [
-                message_delta("\n\n"),
-                reasoning,
-                message_delta("Answer"),
-                message_delta("\n"),
+                *(message_chunk(blocks[i : i + size]) for i in range(0, 5, size)),
                 message_finish(),
                 message_delta("\n"),
                 message_delta("Next"),
                 message_delta(" "),
-                protocol_event("messages", ({"event": "message-start"}, {})),
+                message_finish(),
                 message_delta("Last"),
                 message_finish(),
             ]
         )
         events = await collect_events(agent)
 
-        kinds = [e["type"] for e in events if e["type"] in ("thinking", "text")]
-        assert kinds == ["thinking", "text", "text", "text"]
-        texts = [e["content"] for e in events if e.get("type") == "text"]
-        assert texts == ["Answer", "\n\nNext", "\n\nLast"]
+        assert [(e["type"], e["content"]) for e in events[:-1]] == [
+            ("thinking", "thinking"),
+            ("text", "Answer"),
+            ("thinking", "more"),
+            ("text", "\n\nNext"),
+            ("text", "\n\nLast"),
+        ]
 
     async def test_each_subagent_holds_its_own_whitespace(self):
         """A held space belongs to the stream it arrived in."""
-        ns1 = ("task", "one")
-        ns2 = ("task", "two")
-        agent = FakeV3Agent(
+        ns1 = ("tools:one",)
+        ns2 = ("tools:two",)
+        agent = FakeStreamAgent(
             [
                 message_delta("One", namespace=ns1),
                 message_delta("Two", namespace=ns2),
@@ -1702,15 +1394,16 @@ class TestV3ProtocolStreaming:
             if e.get("type") == "subagent_text":
                 by_instance.setdefault(e["instance_id"], []).append(e["content"])
         assert by_instance == {
-            "task:one": ["One", " more"],
-            "task:two": ["Two", "\n\nmore"],
+            "tools:one": ["One", " more"],
+            "tools:two": ["Two", "\n\nmore"],
         }
         assert [e["content"] for e in events if e.get("type") == "text"] == ["Root"]
 
     async def test_parallel_same_name_subagent_events_carry_instance_ids(self):
-        """Lifecycle and tool events distinguish same-name parallel subagents."""
-        ns1 = ("task", "one")
-        ns2 = ("task", "two")
+        """Events tell same-name parallel subagents apart, also when a server
+        gives their replies the same id."""
+        ns1 = ("tools:one",)
+        ns2 = ("tools:two",)
         output1 = ToolMessage(
             content="Found one",
             name="search",
@@ -1721,15 +1414,16 @@ class TestV3ProtocolStreaming:
             name="search",
             tool_call_id="tc2",
         )
-        agent = FakeV3Agent(
+        call = {"name": "search", "args": "{}", "index": 0}
+        agent = FakeStreamAgent(
             [
-                tool_started(
-                    "search", {"query": "a"}, tool_call_id="tc1", namespace=ns1
-                ),
-                tool_started(
-                    "search", {"query": "b"}, tool_call_id="tc2", namespace=ns2
-                ),
+                message_chunk(tool_call_chunks=[{**call, "id": "tc1"}], namespace=ns1),
+                message_chunk(tool_call_chunks=[{**call, "id": "tc2"}], namespace=ns2),
+                message_finish(namespace=ns1),
+                message_finish(namespace=ns2),
+                tool_started("search", tool_call_id="tc2", namespace=ns2),
                 tool_finished(output2, tool_call_id="tc2", namespace=ns2),
+                tool_started("search", tool_call_id="tc1", namespace=ns1),
                 tool_finished(output1, tool_call_id="tc1", namespace=ns1),
             ],
             subagents=[
@@ -1740,22 +1434,25 @@ class TestV3ProtocolStreaming:
         events = await collect_events(agent)
 
         starts = [e for e in events if e.get("type") == "subagent_start"]
-        calls = [e for e in events if e.get("type") == "subagent_tool_call"]
-        results = [e for e in events if e.get("type") == "subagent_tool_result"]
+        shown = [e for e in events if e["type"].startswith("subagent_tool")]
         ends = [e for e in events if e.get("type") == "subagent_end"]
 
-        assert {e["instance_id"] for e in starts} == {"task:one", "task:two"}
-        assert {e["instance_id"] for e in calls} == {"task:one", "task:two"}
-        assert {e["instance_id"] for e in results} == {"task:one", "task:two"}
-        assert {e["instance_id"] for e in ends} == {"task:one", "task:two"}
+        assert {e["instance_id"] for e in starts} == {"tools:one", "tools:two"}
+        assert [(e["type"], e["instance_id"], e["id"]) for e in shown] == [
+            ("subagent_tool_call", "tools:one", "tc1"),
+            ("subagent_tool_call", "tools:two", "tc2"),
+            ("subagent_tool_result", "tools:two", "tc2"),
+            ("subagent_tool_result", "tools:one", "tc1"),
+        ]
+        assert {e["instance_id"] for e in ends} == {"tools:one", "tools:two"}
 
     async def test_stream_construction_error_emits_error_before_reraising(self):
-        """astream_events construction failures preserve the UI error event contract."""
+        """A run that fails to start preserves the UI error event contract."""
         events = []
 
         async def collect():
             async for ev in stream_agent_events(
-                ErroringV3Agent(RuntimeError("boom")),
+                ErroringStreamAgent(RuntimeError("boom")),
                 "hi",
                 "t1",
             ):
@@ -1765,41 +1462,37 @@ class TestV3ProtocolStreaming:
             await collect()
         assert events == [{"type": "error", "message": "boom"}]
 
-    async def test_generator_close_aborts_underlying_v3_stream(self):
-        """Early consumer exit should abort the caller-driven v3 run."""
+    async def test_the_run_goes_on_until_the_client_leaves(self):
+        agent = HangingStreamAgent(
+            [message_delta(text) for text in ("hi", " you", "!")]
+        )
+        stream = stream_agent_events(agent, "hi", "t1")
+        first = await anext(stream)
+        async with asyncio.timeout(5):
+            await agent.parts_read.wait()
+        await stream.aclose()
 
-        async def consume_one_and_close():
-            agent = HangingV3Agent([message_delta("hi")])
-            stream = stream_agent_events(
-                agent,
-                "hi",
-                "t1",
-            )
-            first = await stream.__anext__()
-            await stream.aclose()
-            return first, agent.aborted
-
-        first, aborted = await consume_one_and_close()
-        assert first["type"] == "text"
-        assert first["content"] == "hi"
-        assert aborted is True
+        assert (first["type"], first["content"]) == ("text", "hi")
+        assert agent.stopped
 
 
 class TestUsageStatsExtraction:
-    """Test token usage extraction from v3 message-finish events."""
+    """Test token usage extraction from the end of a message."""
 
     async def test_usage_metadata_emitted(self):
-        """v3 message-finish usage emits usage_stats event."""
-        agent = FakeV3Agent(
+        """A message's usage emits a usage_stats event, also when it comes in parts."""
+
+        def usage(inp, out):
+            return {
+                "input_tokens": inp,
+                "output_tokens": out,
+                "total_tokens": inp + out,
+            }
+
+        agent = FakeStreamAgent(
             [
-                message_delta("hi"),
-                message_finish(
-                    {
-                        "input_tokens": 100,
-                        "output_tokens": 50,
-                        "total_tokens": 150,
-                    }
-                ),
+                message_chunk("hi", usage_metadata=usage(100, 0)),
+                message_finish(usage(0, 50)),
             ]
         )
         events = await collect_events(agent)
@@ -1809,8 +1502,8 @@ class TestUsageStatsExtraction:
         assert usage_events[0]["output_tokens"] == 50
 
     async def test_no_usage_metadata_no_event(self):
-        """message-finish without usage does not emit usage_stats."""
-        agent = FakeV3Agent([message_delta("hi"), message_finish()])
+        """A message without usage does not emit usage_stats."""
+        agent = FakeStreamAgent([message_delta("hi"), message_finish()])
         events = await collect_events(agent)
         usage_events = [e for e in events if e.get("type") == "usage_stats"]
         assert len(usage_events) == 0
@@ -1820,7 +1513,7 @@ class TestPanelDispatchEvents:
     """Custom-stream subagent lifecycle from in-eval task() fan-out."""
 
     async def test_start_event_becomes_panel_dispatch_start(self):
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 custom_subagent_event(
                     {
@@ -1846,7 +1539,7 @@ class TestPanelDispatchEvents:
         assert start["description"] == "generate one bold candidate"
 
     async def test_complete_event_becomes_panel_dispatch_complete(self):
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 custom_subagent_event(
                     {
@@ -1866,7 +1559,7 @@ class TestPanelDispatchEvents:
         assert completes[0]["duration_ms"] == 1234
 
     async def test_complete_event_with_null_duration_normalizes_to_zero(self):
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 custom_subagent_event(
                     {
@@ -1885,7 +1578,7 @@ class TestPanelDispatchEvents:
         assert completes[0]["duration_ms"] == 0
 
     async def test_error_event_becomes_panel_dispatch_error(self):
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 custom_subagent_event(
                     {
@@ -1907,7 +1600,7 @@ class TestPanelDispatchEvents:
 
     async def test_unknown_custom_type_ignored(self):
         """Custom payloads whose ``type`` is not ``subagent`` don't emit events."""
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 custom_subagent_event({"type": "something-else", "value": 1}),
             ]
@@ -1917,7 +1610,7 @@ class TestPanelDispatchEvents:
 
     async def test_missing_id_dropped(self):
         """A malformed subagent event without ``id`` is silently dropped."""
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 custom_subagent_event(
                     {
@@ -1934,7 +1627,7 @@ class TestPanelDispatchEvents:
 
     async def test_grouped_fanout_shares_eval_id(self):
         """Parallel dispatches from one eval share the same ``eval_id``."""
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 custom_subagent_event(
                     {
@@ -2019,7 +1712,7 @@ class TestSummarizationHelpers:
 
     async def test_zero_tokens_not_emitted(self):
         """Zero input and output tokens should not emit usage_stats."""
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 message_delta("hi"),
                 message_finish(
@@ -2065,7 +1758,7 @@ class TestRunInputRubric:
 
 class TestRubricEvents:
     async def test_grader_events_become_rubric_ui_events(self):
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 custom_subagent_event(
                     {
@@ -2102,7 +1795,7 @@ class TestRubricEvents:
         ]
 
     async def test_deferred_grading_becomes_a_ui_event(self):
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 custom_subagent_event(
                     {"type": "rubric_evaluation_deferred", "tasks": 1, "processes": 2}
@@ -2118,7 +1811,7 @@ class TestRubricEvents:
         ]
 
     async def test_malformed_grader_payload_degrades_instead_of_raising(self):
-        agent = FakeV3Agent(
+        agent = FakeStreamAgent(
             [
                 custom_subagent_event(
                     {
@@ -2157,7 +1850,7 @@ class TestRubricEvents:
         )
 
     async def _done(self, *events):
-        collected = await collect_events(FakeV3Agent(list(events)))
+        collected = await collect_events(FakeStreamAgent(list(events)))
         return [e for e in collected if e.get("type") == "done"][-1]
 
     async def test_an_ungraded_run_has_no_last_pass_field(self):
@@ -2196,7 +1889,9 @@ class TestRubricEvents:
         assert done["last_pass_response"] == ""
 
     async def test_a_failed_pass_with_no_answer_yet_adds_nothing(self):
-        collected = await collect_events(FakeV3Agent([self._verdict("needs_revision")]))
+        collected = await collect_events(
+            FakeStreamAgent([self._verdict("needs_revision")])
+        )
         assert [e for e in collected if e.get("type") == "text"] == []
         assert [e for e in collected if e.get("type") == "done"][-1]["response"] == ""
 
@@ -2205,10 +1900,8 @@ class TestModelRetryRollback:
     """The decoder discards a failed call's output between its model_call start and end events."""
 
     @staticmethod
-    async def _run(events, *, subagents=None):
-        from tests.fakes.stream_v3 import FakeV3Agent, collect_events
-
-        return await collect_events(FakeV3Agent(events, subagents=subagents), "hi")
+    async def _run(events, *, subagents=()):
+        return await collect_events(FakeStreamAgent(events, subagents=subagents), "hi")
 
     @staticmethod
     def _done(events):
@@ -2227,22 +1920,14 @@ class TestModelRetryRollback:
         return {"text_chars": 0, "thinking_chars": 0, "tool_call_ids": []}
 
     async def test_retry_after_partial_text_discards_it_and_reports_counts(self):
-        from tests.fakes.stream_v3 import (
-            local_text_delta,
-            message_finish,
-            model_call_end,
-            model_call_start,
-            retry_event,
-        )
-
         out = await self._run(
             [
                 model_call_start("1"),
-                local_text_delta("Half a sen"),
+                message_delta("Half a sen"),
                 model_call_end("1", "failed"),
                 retry_event(),
                 model_call_start("2"),
-                local_text_delta("Full answer."),
+                message_delta("Full answer."),
                 message_finish(),
                 model_call_end("2"),
             ]
@@ -2262,23 +1947,15 @@ class TestModelRetryRollback:
 
     async def test_a_new_call_does_not_inherit_held_whitespace(self):
         """Whitespace a failed call held back is not put in front of the retry's answer."""
-        from tests.fakes.stream_v3 import (
-            local_text_delta,
-            message_finish,
-            model_call_end,
-            model_call_start,
-            retry_event,
-        )
-
         out = await self._run(
             [
                 model_call_start("1"),
-                local_text_delta("Half a sen"),
-                local_text_delta("\n\n"),
+                message_delta("Half a sen"),
+                message_delta("\n\n"),
                 model_call_end("1", "failed"),
                 retry_event(),
                 model_call_start("2"),
-                local_text_delta("Full answer."),
+                message_delta("Full answer."),
                 message_finish(),
                 model_call_end("2"),
             ]
@@ -2288,14 +1965,6 @@ class TestModelRetryRollback:
     async def test_a_rolled_back_call_never_reaches_into_an_earlier_pass(self):
         """A graded run's last pass starts after the verdict; a failed call of
         the revision pass is cut back to its own start, not past that point."""
-        from tests.fakes.stream_v3 import (
-            custom_subagent_event,
-            local_text_delta,
-            message_finish,
-            model_call_end,
-            model_call_start,
-            retry_event,
-        )
 
         def verdict(result, iteration):
             return custom_subagent_event(
@@ -2311,16 +1980,16 @@ class TestModelRetryRollback:
         out = await self._run(
             [
                 model_call_start("1"),
-                local_text_delta("Draft."),
+                message_delta("Draft."),
                 message_finish(),
                 model_call_end("1"),
                 verdict("needs_revision", 0),
                 model_call_start("2"),
-                local_text_delta("Half a rev"),
+                message_delta("Half a rev"),
                 model_call_end("2", "failed"),
                 retry_event(),
                 model_call_start("3"),
-                local_text_delta("Revised."),
+                message_delta("Revised."),
                 message_finish(),
                 model_call_end("3"),
                 verdict("satisfied", 1),
@@ -2330,48 +1999,12 @@ class TestModelRetryRollback:
         assert done["response"] == "Draft.\n\nRevised."
         assert done["last_pass_response"] == "Revised."
 
-    async def test_server_transport_shape_without_message_metadata(self):
-        """langgraph-api strips run metadata before SSE: the boundary events alone must do."""
-        from tests.fakes.stream_v3 import (
-            message_finish,
-            model_call_end,
-            model_call_start,
-            retry_event,
-            text_delta,
-        )
-
-        out = await self._run(
-            [
-                model_call_start("1"),
-                text_delta("Half a sen"),
-                model_call_end("1", "failed"),
-                retry_event(),
-                model_call_start("2"),
-                text_delta("Full answer."),
-                message_finish(),
-                model_call_end("2"),
-            ]
-        )
-        assert self._retries(out)[0]["discarded"]["text_chars"] == len("Half a sen")
-        assert self._done(out)["response"] == "Full answer."
-
     async def test_connect_time_failure_after_tool_step_discards_nothing(self):
-        from tests.fakes.stream_v3 import (
-            message_finish,
-            message_tool_call_block,
-            model_call_end,
-            model_call_start,
-            retry_event,
-            text_delta,
-            tool_finished,
-            tool_started,
-        )
-
         out = await self._run(
             [
                 model_call_start("1"),
-                text_delta("Let me check."),
-                message_tool_call_block("ls", tool_call_id="t1"),
+                message_delta("Let me check."),
+                message_tool_call("ls", tool_call_id="t1"),
                 message_finish(),
                 model_call_end("1"),
                 tool_started("ls", tool_call_id="t1"),
@@ -2380,7 +2013,7 @@ class TestModelRetryRollback:
                 model_call_end("2", "failed"),  # died at connect: no output
                 retry_event(),
                 model_call_start("3"),
-                text_delta("Done."),
+                message_delta("Done."),
                 message_finish(),
                 model_call_end("3"),
             ]
@@ -2393,23 +2026,15 @@ class TestModelRetryRollback:
         ] == ["tool_call", "tool_result"]
 
     async def test_error_finished_call_is_discarded_on_retry(self):
-        from tests.fakes.stream_v3 import (
-            message_finish,
-            model_call_end,
-            model_call_start,
-            retry_event,
-            text_delta,
-        )
-
         out = await self._run(
             [
                 model_call_start("1"),
-                text_delta("Half"),
+                message_delta("Half"),
                 message_finish(),
                 model_call_end("1", "error"),
                 retry_event(cause="finish_reason"),
                 model_call_start("2"),
-                text_delta("Whole."),
+                message_delta("Whole."),
                 message_finish(),
                 model_call_end("2"),
             ]
@@ -2418,21 +2043,14 @@ class TestModelRetryRollback:
         assert self._done(out)["response"] == "Whole."
 
     async def test_error_finished_primary_then_fallback_discards_the_primary(self):
-        from tests.fakes.stream_v3 import (
-            message_finish,
-            model_call_end,
-            model_call_start,
-            text_delta,
-        )
-
         out = await self._run(
             [
                 model_call_start("1"),
-                text_delta("Half"),
+                message_delta("Half"),
                 message_finish(),
                 model_call_end("1", "error"),
                 model_call_start("2"),
-                text_delta("Fallback answer."),
+                message_delta("Fallback answer."),
                 message_finish(),
                 model_call_end("2"),
             ]
@@ -2444,20 +2062,13 @@ class TestModelRetryRollback:
         assert self._done(out)["response"] == "Fallback answer."
 
     async def test_open_primary_then_fallback_discards_the_primary(self):
-        from tests.fakes.stream_v3 import (
-            message_finish,
-            model_call_end,
-            model_call_start,
-            text_delta,
-        )
-
         out = await self._run(
             [
                 model_call_start("1"),
-                text_delta("partial "),
+                message_delta("partial "),
                 model_call_end("1", "failed"),
                 model_call_start("2"),
-                text_delta("complete"),
+                message_delta("complete"),
                 message_finish(),
                 model_call_end("2"),
             ]
@@ -2468,25 +2079,17 @@ class TestModelRetryRollback:
     async def test_error_finished_primary_then_fallback_dying_at_connect_then_retry(
         self,
     ):
-        from tests.fakes.stream_v3 import (
-            message_finish,
-            model_call_end,
-            model_call_start,
-            retry_event,
-            text_delta,
-        )
-
         out = await self._run(
             [
                 model_call_start("1"),
-                text_delta("Half"),
+                message_delta("Half"),
                 message_finish(),
                 model_call_end("1", "error"),
                 model_call_start("2"),
                 model_call_end("2", "failed"),
                 retry_event(cause="exception"),
                 model_call_start("3"),
-                text_delta("Whole."),
+                message_delta("Whole."),
                 message_finish(),
                 model_call_end("3"),
             ]
@@ -2496,23 +2099,15 @@ class TestModelRetryRollback:
         assert self._done(out)["response"] == "Whole."
 
     async def test_clean_call_is_never_discarded(self):
-        from tests.fakes.stream_v3 import (
-            message_finish,
-            model_call_end,
-            model_call_start,
-            retry_event,
-            text_delta,
-        )
-
         out = await self._run(
             [
                 model_call_start("1"),
-                text_delta("First."),
+                message_delta("First."),
                 message_finish(),
                 model_call_end("1"),
                 retry_event(),
                 model_call_start("2"),
-                text_delta("Second."),
+                message_delta("Second."),
                 message_finish(),
                 model_call_end("2"),
             ]
@@ -2524,17 +2119,10 @@ class TestModelRetryRollback:
     async def test_whole_message_fallback_after_partial_primary(self):
         from langchain_core.messages import AIMessage
 
-        from tests.fakes.stream_v3 import (
-            model_call_end,
-            model_call_start,
-            text_delta,
-            whole_message,
-        )
-
         out = await self._run(
             [
                 model_call_start("1"),
-                text_delta("partial "),
+                message_delta("partial "),
                 model_call_end("1", "failed"),
                 model_call_start("2"),
                 whole_message(AIMessage("complete", id="lc_run--b-0")),
@@ -2545,51 +2133,44 @@ class TestModelRetryRollback:
         assert len(self._discards(out)) == 1
 
     async def test_tool_calls_of_the_failed_attempt_are_discarded(self):
-        from tests.fakes.stream_v3 import (
-            message_finish,
-            message_tool_call_block,
-            model_call_end,
-            model_call_start,
-            retry_event,
-            text_delta,
-        )
-
         out = await self._run(
             [
                 model_call_start("1"),
-                text_delta("Doing "),
-                message_tool_call_block("ls", tool_call_id="dead"),
+                message_delta("Doing "),
+                message_tool_call("ls", tool_call_id="dead"),
                 model_call_end("1", "failed"),
                 retry_event(),
                 model_call_start("2"),
-                text_delta("Done."),
-                message_finish(),
-                model_call_end("2"),
+                message_chunk(
+                    tool_call_chunks=[
+                        {"name": "ls", "args": "{}", "id": "broke off", "index": 0}
+                    ]
+                ),
+                model_call_end("2", "failed"),
+                retry_event(),
+                model_call_start("3"),
+                message_delta("Done."),
+                # Some servers number the calls of each reply from the start.
+                message_tool_call("ls", tool_call_id="dead"),
+                model_call_end("3"),
             ]
         )
         assert self._retries(out)[0]["discarded"]["tool_call_ids"] == ["dead"]
+        assert [e["id"] for e in out if e["type"] == "tool_call"] == ["dead"] * 2
         assert self._done(out)["response"] == "Done."
 
     async def test_text_outside_a_call_is_not_tracked(self):
         """Model streams that bypass the boundary (a tool's own model) are never discarded."""
-        from tests.fakes.stream_v3 import (
-            message_finish,
-            model_call_end,
-            model_call_start,
-            retry_event,
-            text_delta,
-        )
-
         out = await self._run(
             [
-                text_delta("A"),
-                text_delta("B"),
+                message_delta("A"),
+                message_delta("B"),
                 model_call_start("1"),
-                text_delta("x"),
+                message_delta("x"),
                 model_call_end("1", "failed"),
                 retry_event(),
                 model_call_start("2"),
-                text_delta("Y"),
+                message_delta("Y"),
                 message_finish(),
                 model_call_end("2"),
             ]
@@ -2598,20 +2179,12 @@ class TestModelRetryRollback:
         assert self._done(out)["response"] == "AB\n\nY"
 
     async def test_summarization_messages_are_skipped(self):
-        from tests.fakes.stream_v3 import (
-            message_delta,
-            message_finish,
-            model_call_end,
-            model_call_start,
-            text_delta,
-        )
-
         meta = {"lc_source": "summarization"}
         out = await self._run(
             [
                 message_delta("sum", meta),
                 model_call_start("1"),
-                text_delta("Answer."),
+                message_delta("Answer."),
                 message_finish(),
                 model_call_end("1"),
             ]
@@ -2620,28 +2193,19 @@ class TestModelRetryRollback:
         assert self._done(out)["response"] == "Answer."
 
     async def test_grader_namespace_retry_leaves_the_main_answer_alone(self):
-        from tests.fakes.stream_v3 import (
-            FakeSubagent,
-            message_finish,
-            model_call_end,
-            model_call_start,
-            retry_event,
-            text_delta,
-        )
-
         grader_ns = ("EvoRubricMiddleware.after_agent:1",)
         out = await self._run(
             [
                 model_call_start("1"),
-                text_delta("Main answer."),
+                message_delta("Main answer."),
                 message_finish(),
                 model_call_end("1"),
                 model_call_start("g", namespace=grader_ns),
-                text_delta("grading", namespace=grader_ns),
+                message_delta("grading", namespace=grader_ns),
                 model_call_end("g", "failed", namespace=grader_ns),
                 retry_event(namespace=grader_ns),
                 model_call_start("g2", namespace=grader_ns),
-                text_delta("verdict", namespace=grader_ns),
+                message_delta("verdict", namespace=grader_ns),
                 message_finish(namespace=grader_ns),
                 model_call_end("g2", namespace=grader_ns),
             ],
@@ -2656,43 +2220,35 @@ class TestModelRetryRollback:
         assert self._done(out)["response"] == "Main answer."
 
     async def test_subagent_retry_is_keyed_by_raw_namespace(self):
-        from tests.fakes.stream_v3 import (
-            FakeSubagent,
-            message_finish,
-            model_call_end,
-            model_call_start,
-            retry_event,
-            text_delta,
-        )
-
         ns1, ns2 = ("tools:t1",), ("tools:t1", "1")
+        call = {"name": "ls", "args": "{}", "id": "tc1", "index": 0}
         out = await self._run(
             [
                 model_call_start("r", namespace=ns1),
-                text_delta("one ", namespace=ns1),
+                message_chunk("one ", tool_call_chunks=[call], namespace=ns1),
                 model_call_start("c", namespace=ns2),
-                text_delta("two ", namespace=ns2),
+                message_delta("two ", namespace=ns2),
                 model_call_end("c", "failed", namespace=ns2),
-                retry_event(namespace=ns2),
+                retry_event(namespace=ns2, agent="code"),
                 model_call_start("c2", namespace=ns2),
-                text_delta("two again", namespace=ns2),
+                message_delta("two again", namespace=ns2),
                 message_finish(namespace=ns2),
                 model_call_end("c2", namespace=ns2),
-                text_delta("more", namespace=ns1),
+                message_delta("more", namespace=ns1),
                 message_finish(namespace=ns1),
                 model_call_end("r", namespace=ns1),
             ],
-            subagents=[FakeSubagent(ns1, "research"), FakeSubagent(ns2, "code")],
+            subagents=[FakeSubagent(ns1, "research")],
         )
         retries = self._retries(out)
         assert len(retries) == 1
         assert retries[0]["subagent"] == "code"
         assert retries[0]["discarded"]["text_chars"] == len("two ")
-        assert self._discards(out) == []  # the sibling's open call survived
+        # The sibling's open call survived, and so did the reply it was writing.
+        assert self._discards(out) == []
+        assert [e["id"] for e in out if e["type"] == "subagent_tool_call"] == ["tc1"]
 
     async def test_empty_discards_emit_no_event(self):
-        from tests.fakes.stream_v3 import model_call_end, model_call_start
-
         out = await self._run(
             [
                 model_call_start("1"),
@@ -2704,17 +2260,10 @@ class TestModelRetryRollback:
         assert self._discards(out) == []
 
     async def test_end_of_another_call_leaves_the_open_record_alone(self):
-        from tests.fakes.stream_v3 import (
-            model_call_end,
-            model_call_start,
-            retry_event,
-            text_delta,
-        )
-
         out = await self._run(
             [
                 model_call_start("1"),
-                text_delta("x"),
+                message_delta("x"),
                 model_call_end("other"),
                 retry_event(),
             ]
@@ -2723,20 +2272,13 @@ class TestModelRetryRollback:
 
     async def test_call_without_an_end_mark_is_left_alone_by_the_next_start(self):
         """A lost end mark must not cost a good answer: only a call known to have ended badly is dropped."""
-        from tests.fakes.stream_v3 import (
-            message_finish,
-            model_call_end,
-            model_call_start,
-            text_delta,
-        )
-
         out = await self._run(
             [
                 model_call_start("1"),
-                text_delta("First."),
+                message_delta("First."),
                 message_finish(),
                 model_call_start("2"),
-                text_delta("Second."),
+                message_delta("Second."),
                 message_finish(),
                 model_call_end("2"),
             ]
@@ -2746,13 +2288,6 @@ class TestModelRetryRollback:
 
     async def test_retry_names_the_agent_from_the_event_not_the_namespace(self):
         """The server tracker names a namespace after its graph node; the event knows the agent."""
-        from tests.fakes.stream_v3 import (
-            FakeSubagent,
-            model_call_end,
-            model_call_start,
-            retry_event,
-        )
-
         ns = ("tools:t1",)
         out = await self._run(
             [
@@ -2765,8 +2300,6 @@ class TestModelRetryRollback:
         assert self._retries(out)[0]["subagent"] == "research-agent"
 
     async def test_retry_without_an_agent_name_falls_back_to_the_namespace_name(self):
-        from tests.fakes.stream_v3 import FakeSubagent, retry_event
-
         ns = ("tools:t1",)
         out = await self._run(
             [retry_event(namespace=ns)], subagents=[FakeSubagent(ns, "research")]
@@ -2774,8 +2307,6 @@ class TestModelRetryRollback:
         assert self._retries(out)[0]["subagent"] == "research"
 
     async def test_main_agent_retry_carries_no_name(self):
-        from tests.fakes.stream_v3 import retry_event
-
         out = await self._run([retry_event(agent="EvoScientist")])
         assert self._retries(out)[0]["subagent"] == ""
 
@@ -2791,20 +2322,13 @@ class TestModelRetryRollback:
 
     async def test_root_text_after_a_failed_call_is_trimmed_on_both_sides(self):
         """What the decoder cuts from the answer is exactly what it tells clients to trim."""
-        from tests.fakes.stream_v3 import (
-            message_finish,
-            model_call_end,
-            model_call_start,
-            text_delta,
-        )
-
         out = await self._run(
             [
                 model_call_start("1"),
                 model_call_end("1", "failed"),
-                text_delta("SUMMARY "),  # root text that bypassed the boundary
+                message_delta("SUMMARY "),  # root text that bypassed the boundary
                 model_call_start("2"),
-                text_delta("Answer."),
+                message_delta("Answer."),
                 message_finish(),
                 model_call_end("2"),
             ]
@@ -2814,23 +2338,15 @@ class TestModelRetryRollback:
         assert self._screen(out) == "Answer."
 
     async def test_stray_root_text_before_a_retry_is_trimmed_on_both_sides(self):
-        from tests.fakes.stream_v3 import (
-            message_finish,
-            model_call_end,
-            model_call_start,
-            retry_event,
-            text_delta,
-        )
-
         out = await self._run(
             [
                 model_call_start("1"),
-                text_delta("Half"),
+                message_delta("Half"),
                 model_call_end("1", "failed"),
-                text_delta("ST"),
+                message_delta("ST"),
                 retry_event(),
                 model_call_start("2"),
-                text_delta("Answer."),
+                message_delta("Answer."),
                 message_finish(),
                 model_call_end("2"),
             ]

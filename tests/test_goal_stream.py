@@ -14,6 +14,7 @@ from EvoScientist.middleware.goal import new_goal_request
 from EvoScientist.stream.display import create_streaming_display, goal_event_lines
 from EvoScientist.stream.state import StreamState
 from tests.fakes.goal import ACCEPT, CANCEL
+from tests.fakes.stream import stream_part
 
 pytestmark = pytest.mark.usefixtures("no_mcp")
 
@@ -455,18 +456,11 @@ class TestOnlyTheDraftersRunIsHidden:
     @staticmethod
     def _processor(registry):
         from EvoScientist.stream.emitter import StreamEventEmitter
-        from EvoScientist.stream.events import _V3EventProcessor
+        from EvoScientist.stream.events import _StreamEventProcessor
 
-        return _V3EventProcessor(StreamEventEmitter(), registry, None)
+        return _StreamEventProcessor(StreamEventEmitter(), registry, None)
 
-    @staticmethod
-    def _custom(namespace, payload):
-        return {
-            "method": "custom",
-            "params": {"namespace": list(namespace), "data": payload},
-        }
-
-    async def test_a_sub_agents_task_of_the_same_name_is_shown(self):
+    def test_a_sub_agents_task_of_the_same_name_is_shown(self):
         from EvoScientist.stream.events import _SubagentRegistry
 
         registry = _SubagentRegistry()
@@ -479,8 +473,8 @@ class TestOnlyTheDraftersRunIsHidden:
             "reason": "503",
             "call": "c1",
         }
-        events = await processor.process(
-            self._custom(("tools:1", "draft_goal:9"), retry)
+        events = processor.process(
+            stream_part("custom", retry, ("tools:1", "draft_goal:9"))
         )
         assert [e["type"] for e in events] == ["model_retry"]
         assert events[0]["subagent"] == "research-agent"
@@ -492,15 +486,15 @@ class TestOnlyTheDraftersRunIsHidden:
             ("GoalMiddleware.before_agent:1", "draft_goal:2", "model:3"),
         ],
     )
-    async def test_the_drafters_own_run_is_dropped_without_waiting(self, namespace):
+    def test_the_drafters_own_run_is_dropped(self, namespace):
         from EvoScientist.stream.events import _SubagentRegistry
 
-        processor = self._processor(_SubagentRegistry())
+        registry = _SubagentRegistry()
+        # As the server gateway does for every namespace it sees.
+        registry.register(namespace[:1], "GoalMiddleware.before_agent")
+        processor = self._processor(registry)
         retry = {"type": "model_retry", "attempt": 1, "wait_seconds": 1.0, "call": "c1"}
-        events = await asyncio.wait_for(
-            processor.process(self._custom(namespace, retry)), timeout=2
-        )
-        assert events == []
+        assert processor.process(stream_part("custom", retry, namespace)) == []
 
     @pytest.mark.parametrize(
         "namespace",
@@ -510,12 +504,12 @@ class TestOnlyTheDraftersRunIsHidden:
             ("draft_goal:2",),
         ],
     )
-    async def test_a_namespace_that_only_looks_like_it_is_not_dropped(self, namespace):
+    def test_a_namespace_that_only_looks_like_it_is_not_dropped(self, namespace):
         from EvoScientist.stream.events import _SubagentRegistry
 
         registry = _SubagentRegistry()
         registry.register(namespace[:1], "some-agent")
         processor = self._processor(registry)
         retry = {"type": "model_retry", "attempt": 1, "wait_seconds": 1.0, "call": "c1"}
-        events = await processor.process(self._custom(namespace, retry))
+        events = processor.process(stream_part("custom", retry, namespace))
         assert [e["type"] for e in events] == ["model_retry"]
