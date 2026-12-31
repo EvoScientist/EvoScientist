@@ -187,6 +187,28 @@ def test_the_prompt_names_each_folder_commands_may_write_once(
     # The package caches, as one item.
     (caches,) = [n for n in named if n.startswith("the package caches")]
     assert f"`{resolved(home / '.cache')}`" in caches
+    # Jupyter's, matplotlib's and uv's Python folders, as one item; not
+    # known_hosts, which can only be appended to.
+    (tools,) = [n for n in named if n.startswith("Jupyter's")]
+    assert "uv" in tools
+    assert "known_hosts" not in " ".join(named)
+
+
+@pytest.mark.parametrize(
+    ("added", "read_only"),
+    [("nothing", True), ("the repository", False), ("it, left out", True)],
+)
+def test_the_repository_is_read_only_unless_added_whole(tmp_path, added, read_only):
+    repo = resolved(tmp_path) / "repo"
+    work = repo / "sub"
+    work.mkdir(parents=True)
+    setting = "" if added == "nothing" else str(repo)
+    scope = scope_of(evo_folders(tmp_path), SessionFolders(work, None, None), setting)
+    # Landlock leaves out an added folder that holds a read-only path.
+    notes = (Note(NoteKind.LEFT_OUT, "x", repo, True),) if "left out" in added else ()
+    state = SandboxState("landlock", None, scope, None, "", notes, repository=repo)
+
+    assert message.read_only_repository(state) == (repo if read_only else None)
 
 
 @POSIX

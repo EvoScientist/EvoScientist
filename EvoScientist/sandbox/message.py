@@ -15,7 +15,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from .scope import Role, resolved
+from .scope import Kind, Role, resolved
 from .state import Code, Note, NoteKind, Reason, SandboxState
 
 DOCS_URL = (
@@ -251,8 +251,33 @@ def write_folders(state: SandboxState) -> list[str]:
     caches = [*paths(Role.CACHE), *paths(Role.PRIVATE_NODE)]
     if caches:
         named.append(f"the package caches ({', '.join(f'`{p}`' for p in caches)})")
+    # Not `~/.ssh/known_hosts`, a file of the same role that can only be
+    # appended to.
+    tools = [e.path for e in entries if e.role is Role.HOME_FILE and e.kind is Kind.DIR]
+    tools = [p for p in dict.fromkeys(tools) if not named_already(p)]
+    if tools:
+        listed = ", ".join(f"`{p}`" for p in tools)
+        named.append(f"Jupyter's, matplotlib's and uv's Python folders ({listed})")
     named.extend(f"the system's temporary folder `{p}`" for p in paths(Role.USER_TEMP))
     return named
+
+
+def read_only_repository(state: SandboxState) -> Path | None:
+    """The repository the work folder is a subfolder of, for the prompt's
+    line that its other files are read-only; None when a folder commands may
+    write on this run holds it (the user added it to
+    ``sandbox_writable_paths``)."""
+    repository, scope = state.repository, state.scope
+    if repository is None or scope is None:
+        return repository
+    left_out = {n.subject for n in state.notes if n.kind is NoteKind.LEFT_OUT}
+    if any(
+        e.path == repository or e.path in repository.parents
+        for e in scope.writable
+        if e.path not in left_out
+    ):
+        return None
+    return repository
 
 
 def facts_state(facts: object) -> SandboxState | None:

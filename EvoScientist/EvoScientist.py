@@ -309,20 +309,19 @@ def _configured_system_prompt(cfg, work_dir: str | Path, backend=None) -> str:
     shell = sandboxed_shell(backend)
     sandboxed = None
     if shell is not None:
-        from .sandbox.message import write_folders
+        from .sandbox.message import read_only_repository, write_folders
 
         # The state's, decided once: the prompt stays the same when the
         # server rebuilds it mid-session.
         state = shell.command_sandbox.state
+        repository = read_only_repository(state)
         sandboxed = SandboxedRun(
             work_dir=shell.cwd.as_posix(),
             skills_dirs=shell.skills_dirs,
             memories_dir=Path(_paths_mod.MEMORIES_DIR).as_posix(),
             launcher=str(state.launcher),
             write_folders=tuple(write_folders(state)),
-            repository=None
-            if state.repository is None
-            else state.repository.as_posix(),
+            repository=None if repository is None else repository.as_posix(),
         )
     return get_system_prompt(
         dangerous=cfg.dangerous_mode,
