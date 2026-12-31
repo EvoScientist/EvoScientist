@@ -19,15 +19,13 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from ._linux import (
-    EVO_ROLES,
     failed_start,
     gpu_nodes,
-    make_missing_folders,
     missing_extra,
     read_report,
 )
-from .launcher import SandboxRefused, Wrapped
-from .scope import Entry, WriteScope, resolved
+from .launcher import SandboxRefused, Wrapped, make_missing_folders
+from .scope import EVO_ROLES, Entry, Role, WriteScope, resolved
 from .state import RESTART, Code, Reason
 
 logger = logging.getLogger(__name__)
@@ -56,6 +54,9 @@ _SHM = Path("/dev/shm")
 # Both are needed: --unshare-user lets a root without CAP_SYS_ADMIN start
 # bubblewrap, and --cap-drop ALL keeps root from remounting a read-only path.
 _PRIVILEGE = ("--unshare-user", "--cap-drop", "ALL")
+# A link to these does not turn the sandbox off: everyone on uv's Python would
+# lose it, and so would anyone who links the workspace's skills/.
+_LINK_MAY_CHANGE = (Role.EVO_PYTHON, Role.WS_SKILLS)
 _PROBE_TIMEOUT = 10.0
 _PID_TIMEOUT = 10.0
 
@@ -265,7 +266,7 @@ def _replaceable_link(scope: WriteScope) -> str | None:
     command, unless it leads to one of EvoScientist's folders."""
     extras = [e.path for e in scope.extra]
     for entry in scope.protected:
-        if entry.link is None:
+        if entry.link is None or entry.role in _LINK_MAY_CHANGE:
             continue
         parts = entry.link.parts
         for i in range(2, len(parts) + 1):

@@ -25,10 +25,6 @@ from langchain_core.runnables.config import var_child_runnable_config
 from langgraph.pregel import Pregel
 from langgraph.types import Command
 
-pytestmark = pytest.mark.filterwarnings(
-    "ignore:The v3 streaming protocol on Pregel is experimental"
-)
-
 _REQUESTS: list[list[Any]] = []
 _GATE: dict[str, asyncio.Event] = {}
 

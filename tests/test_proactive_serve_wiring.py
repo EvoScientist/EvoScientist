@@ -78,7 +78,8 @@ def test_controller_is_available_on_the_server_gateway(workspace):
     assert build.call_args.kwargs["timeout"] == 10.0
 
 
-def test_the_controller_can_put_back_an_origin_it_forgot(workspace):
+@pytest.mark.parametrize("received_files", [None, {(1, 2): (3, 4)}])
+def test_the_controller_can_put_back_an_origin_it_forgot(workspace, received_files):
     from EvoScientist.cli.channel import forget_channel_origin, restore_channel_origin
 
     composite = MagicMock(spec=CompositeGraphGateway)
@@ -93,10 +94,16 @@ def test_the_controller_can_put_back_an_origin_it_forgot(workspace):
             workspace=workspace,
         )
     restore_channel_origin(
-        "t-origin", channel_type="slack", chat_id="C1", sender="", metadata=None
+        "t-origin",
+        channel_type="slack",
+        chat_id="C1",
+        sender="",
+        metadata=None,
+        received_files=received_files,
     )
     try:
         origin = controller.origin_of("t-origin")
+        assert origin.received_files == received_files
         controller.forget_origin("t-origin")
 
         controller.remember_origin("t-origin", origin)

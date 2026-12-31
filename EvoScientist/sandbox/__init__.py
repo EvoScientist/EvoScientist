@@ -244,6 +244,17 @@ def git_common_dir(work_dir: str | Path) -> Path | None:
     return resolved(Path(work_dir) / out)
 
 
+def _git_name(work_dir: Path, found: Path) -> Path:
+    """The ``.git`` in ``work_dir`` or a folder above it that leads to
+    ``found``, git's answer, or ``found`` itself (a worktree's or a
+    submodule's): from a subfolder, git names the target of a link that
+    stands in that ``.git``'s place."""
+    for folder in (work_dir, *work_dir.parents):
+        if resolved(folder / ".git") == found:
+            return folder / ".git"
+    return found
+
+
 def _python_prefix(python: str, cwd: Path) -> str | None:
     """The ``sys.prefix`` ``python`` reports, run in ``cwd``, or None.
 
@@ -333,6 +344,13 @@ class _Session:
     git_dir: Path | None
     agent_env: Path | None
     writable_paths: str
+    # The writable entries as resolved when the state was decided: a command
+    # that replaces one of their paths with a link must not move what the next
+    # command may write. The reopened entries are built for each command: all
+    # but known_hosts (which build_scope checks) lie in EvoScientist's data
+    # folder, which no command may write, and a Node installed mid-session
+    # joins them.
+    writable: tuple[Entry, ...] = ()
 
 
 class Sandbox:
@@ -392,15 +410,25 @@ class Sandbox:
         agent_env, note = agent_environment(
             python, prefix, (sys.prefix, sys.base_prefix)
         )
-        self._session = _Session(
+        git_dir = git_common_dir(self.folders.work_dir)
+        session = _Session(
             launcher=launcher,
             tmpdir=tmpdir,
-            git_dir=git_common_dir(self.folders.work_dir),
-            agent_env=agent_env,
+            # As named, so that a link a command left in their place is seen.
+            git_dir=None
+            if git_dir is None
+            else _git_name(self.folders.work_dir, git_dir),
+            agent_env=None if agent_env is None else Path(prefix).absolute(),
             # config.yaml only; a change applies after a restart.
             writable_paths=load_config().sandbox_writable_paths,
         )
-        scope = self._scope()
+        scope = self._build(session)
+        pinned = _pinned(scope.writable)
+        if pinned != scope.writable:
+            scope = self._build(session, fixed_writable=pinned)
+        session.writable = scope.writable
+        # Only now: a command's scope reads the writable entries.
+        self._session = session
         checked = launcher.check(scope)
         if isinstance(checked, Reason):
             return self._off(checked.code, checked.text)
@@ -414,11 +442,22 @@ class Sandbox:
         )
 
     def _scope(self, extra: Sequence[str] = ()) -> WriteScope:
+        """One command's scope: the writable entries as when the state was
+        decided, less those whose path now leads elsewhere; the rest, decided
+        from those, and ``extra`` as the filesystem is now."""
+        session = self._session
+        assert session is not None
+        return self._build(session, extra, fixed_writable=_unmoved(session.writable))
+
+    def _build(
+        self,
+        session: _Session,
+        extra: Sequence[str] = (),
+        fixed_writable: Sequence[Entry] | None = None,
+    ) -> WriteScope:
         from .. import paths
         from ..setup.research_env import env_dir
 
-        session = self._session
-        assert session is not None
         return build_scope(
             self.folders,
             session.writable_paths,
@@ -430,6 +469,7 @@ class Sandbox:
             memories_dir=paths.MEMORIES_DIR,
             research_env=env_dir(),
             extra=extra,
+            fixed_writable=fixed_writable,
         )
 
     def refusal(self, extra_write_paths: Sequence[str]) -> str | None:
@@ -470,6 +510,8 @@ class Sandbox:
             raise _launcher_failed(name, exc) from exc
         env = dict(os.environ if launch.env is None else launch.env)
         env["TMPDIR"] = str(session.tmpdir)
+        # zsh writes a here-document to $TMPPREFIX*, by default in /tmp.
+        env["TMPPREFIX"] = str(session.tmpdir / "zsh")
         return dataclasses.replace(
             launch,
             args=list(wrapped.argv),
@@ -478,6 +520,90 @@ class Sandbox:
             shell_pid=_tracked_pid(name, wrapped.shell_pid),
             release=wrapped.release,
         )
+
+
+# Where each writable entry led when a session of this process first
+# resolved it, by the path as named: a link that a command re-pointed in one
+# session must not widen a session opened later (another workspace, a
+# --mode=run folder).
+_first_place: dict[Path, Path] = {}
+_first_place_lock = threading.Lock()
+
+
+def _pinned(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:
+    """``entries`` less those that a link now leads elsewhere than when this
+    process first resolved them. An entry with no link is a real folder at
+    the name given, so nothing redirected it, though an earlier link may have
+    had that name."""
+    kept, left_out = [], []
+    for entry in entries:
+        named = entry.link or entry.path
+        with _first_place_lock:
+            first = _first_place.setdefault(named, entry.path)
+            # The destination leads to itself: replaced by a link later, it is
+            # no first sighting for a session that names it directly.
+            _first_place.setdefault(entry.path, entry.path)
+        if first == entry.path or entry.link is None:
+            kept.append(entry)
+        else:
+            left_out.append((named, first))
+    for named, first in left_out:
+        if not _within_kept(named, kept):
+            _warn_repointed(named, first)
+    return tuple(kept)
+
+
+def _within_kept(path: Path, kept: list[Entry]) -> bool:
+    """Whether ``path`` now leads into a kept entry, so commands may write
+    there anyway (``mv .venv .venv-old && ln -s .venv-old .venv``)."""
+    now = resolved(path)
+    return any(e.path == now or e.path in now.parents for e in kept)
+
+
+@functools.cache
+def _warn_repointed(named: Path, first: Path) -> None:
+    logger.warning(
+        f"Commands may not write {named}: it now leads to {resolved(named)}, not "
+        f"to {first} as when this EvoScientist process first used it. If that "
+        f"change is wanted, {RESTART}."
+    )
+
+
+def _unmoved(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:
+    """``entries`` less those whose path no longer resolves to itself: a
+    launcher would follow the new link to wherever it leads. One whose link,
+    as named, now leads elsewhere stays: only the link moved."""
+    kept, moved = [], []
+    for entry in entries:
+        if resolved(entry.path) != entry.path:
+            moved.append(entry.path)
+            continue
+        kept.append(entry)
+    for entry in kept:
+        if entry.link is not None and not _within_kept(entry.link, kept):
+            _warn_relinked(entry.link, entry.path)
+    for path in moved:
+        if not _within_kept(path, kept):
+            _warn_moved(path)
+    return tuple(kept)
+
+
+@functools.cache
+def _warn_relinked(link: Path, path: Path) -> None:
+    logger.warning(
+        f"{link} no longer leads to {path}, as it did when the session started. "
+        f"Commands may still write {path}; a write through {link} counts where "
+        f"it leads now, like any other path. If that change is wanted, {RESTART}."
+    )
+
+
+@functools.cache
+def _warn_moved(path: Path) -> None:
+    logger.warning(
+        f"Commands may no longer write {path}: it now leads to {resolved(path)}, "
+        f"through a link made since the session started. If that change is "
+        f"wanted, {RESTART}."
+    )
 
 
 def _launcher_failed(name: str, exc: Exception) -> SandboxRefused:
@@ -546,5 +672,8 @@ def for_session(
         media = None
     else:
         media = resolved(media_dir) if media_dir is not None else work / "media"
-    skills = resolved(skills_dir) if skills_dir is not None else None
+    skills = None
+    if skills_dir is not None:
+        # The folder's own name is kept: when it is a link, the scope says so.
+        skills = resolved(Path(skills_dir).parent) / Path(skills_dir).name
     return _session_sandbox(work, skills, media, dangerous, autoskill)

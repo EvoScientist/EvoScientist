@@ -1718,11 +1718,21 @@ class TestStepChannels:
         assert result["telegram_bot_token"] == "test-token"
 
     @pytest.mark.parametrize(
-        ("channel", "choice", "config", "passwords", "saved"),
+        (
+            "channel",
+            "choice",
+            "region",
+            "region_default",
+            "config",
+            "passwords",
+            "saved",
+        ),
         [
             (
                 "wechat",
                 "wecom",
+                None,
+                None,
                 {},
                 ["secret", "", "tok", "", "short", "k" * 43],
                 {
@@ -1733,6 +1743,8 @@ class TestStepChannels:
             (
                 "wechat",
                 "wechatmp",
+                None,
+                None,
                 {},
                 ["secret", "", "tok", "", "k" * 43],
                 {"wechat_mp_token": "tok", "wechat_mp_encoding_aes_key": "k" * 43},
@@ -1740,6 +1752,8 @@ class TestStepChannels:
             (
                 "wechat",
                 "wecom",
+                None,
+                None,
                 {"channel_enabled": "wechat"},
                 ["", "", ""],
                 {"channel_enabled": "wechat"},
@@ -1747,9 +1761,12 @@ class TestStepChannels:
             (
                 "feishu",
                 "webhook",
-                {},
+                "lark",
+                "lark",
+                {"feishu_domain": "https://open.larksuite.com"},
                 ["secret", "tok", ""],
                 {
+                    "feishu_domain": "https://open.larksuite.com",
                     "feishu_subscription_mode": "webhook",
                     "feishu_verification_token": "tok",
                 },
@@ -1757,23 +1774,53 @@ class TestStepChannels:
             (
                 "feishu",
                 "webhook",
+                "feishu",
+                "feishu",
                 {},
                 ["secret", "", "key"],
-                {"feishu_subscription_mode": "webhook", "feishu_encrypt_key": "key"},
+                {
+                    "feishu_domain": "https://open.feishu.cn",
+                    "feishu_subscription_mode": "webhook",
+                    "feishu_encrypt_key": "key",
+                },
             ),
             (
                 "feishu",
                 "webhook",
+                "feishu",
+                "feishu",
                 {"feishu_encrypt_key": "old"},
                 ["secret", "", ""],
-                {"feishu_subscription_mode": "webhook", "feishu_encrypt_key": "old"},
+                {
+                    "feishu_domain": "https://open.feishu.cn",
+                    "feishu_subscription_mode": "webhook",
+                    "feishu_encrypt_key": "old",
+                },
             ),
             (
                 "feishu",
                 "webhook",
+                "feishu",
+                "feishu",
                 {},
                 ["secret", "", ""],
-                {"feishu_subscription_mode": "websocket"},
+                {
+                    "feishu_domain": "https://open.feishu.cn",
+                    "feishu_subscription_mode": "websocket",
+                },
+            ),
+            (
+                "feishu",
+                "webhook",
+                "lark",
+                "feishu",
+                {},
+                ["secret", "tok", ""],
+                {
+                    "feishu_domain": "https://open.larksuite.com",
+                    "feishu_subscription_mode": "webhook",
+                    "feishu_verification_token": "tok",
+                },
             ),
         ],
         ids=[
@@ -1784,9 +1831,12 @@ class TestStepChannels:
             "feishu encrypt key",
             "feishu keeps its key",
             "feishu without key",
+            "feishu switches to lark",
         ],
     )
-    def test_webhook_channel_keys(self, channel, choice, config, passwords, saved):
+    def test_webhook_channel_keys(
+        self, channel, choice, region, region_default, config, passwords, saved
+    ):
         """These channels refuse to start without the keys. WeChat asks again
         for a blank one when it is being turned on, and for an EncodingAESKey
         of the wrong length; Feishu falls back to WebSocket mode."""
@@ -1802,15 +1852,68 @@ class TestStepChannels:
             ),
         ):
             mock_q.checkbox.return_value.ask.return_value = [channel]
-            # Feishu first asks how to sign in; WeChat only for the backend.
+            # Feishu asks how to sign in and its region; WeChat only backend.
             mock_q.select.return_value.ask.side_effect = (
-                ["manual", choice] if channel == "feishu" else [choice]
+                ["manual", region, choice] if channel == "feishu" else [choice]
             ) + [True]  # then whether to forward the model's thinking
             mock_q.password.return_value.ask.side_effect = passwords
             mock_q.text.return_value.ask.return_value = "id"
             result = _step_channels(EvoScientistConfig(**config))
 
         assert saved.items() <= result.items()
+        if channel == "feishu":
+            region_call = mock_q.select.call_args_list[1]
+            assert region_call.args[0] == "Region:"
+            assert region_call.kwargs["default"] == region_default
+
+    def test_feishu_failed_scan_keeps_its_region_answer(self):
+        """Falling back to manual entry must not ask the region again."""
+        from EvoScientist.config.onboard.channels import _step_channels
+
+        with (
+            patch("EvoScientist.config.onboard.channels.questionary") as mock_q,
+            patch("EvoScientist.config.onboard.channels._probe_channel"),
+            patch(
+                "EvoScientist.channels.feishu.onboard.qr_register",
+                return_value=None,
+            ) as mock_register,
+            patch.dict(
+                "sys.modules",
+                dict.fromkeys(("aiohttp", "qrcode"), MagicMock()),
+            ),
+        ):
+            mock_q.checkbox.return_value.ask.return_value = ["feishu"]
+            mock_q.select.return_value.ask.side_effect = [
+                "scan",
+                "lark",
+                "webhook",
+                True,
+            ]
+            # Blank manual answers keep the existing credentials.
+            mock_q.password.return_value.ask.side_effect = ["", "", ""]
+            mock_q.text.return_value.ask.return_value = ""
+            result = _step_channels(
+                EvoScientistConfig(
+                    feishu_domain="https://open.larksuite.com",
+                    feishu_app_id="existing-id",
+                    feishu_app_secret="existing-secret",
+                    feishu_verification_token="existing-token",
+                )
+            )
+
+        mock_register.assert_called_once_with(initial_domain="lark")
+        region_call = mock_q.select.call_args_list[1]
+        assert region_call.args[0] == "Region:"
+        assert region_call.kwargs["default"] == "lark"
+        assert result["feishu_domain"] == "https://open.larksuite.com"
+        # Existing credentials are preserved: the failed scan and blank
+        # manual answers must not overwrite the saved App ID or Secret,
+        # and the verification token is carried through unchanged.
+        assert "feishu_app_id" not in result
+        assert "feishu_app_secret" not in result
+        assert result["feishu_verification_token"] == "existing-token"
+        prompts = [call.args[0] for call in mock_q.select.call_args_list]
+        assert prompts.count("Region:") == 1
 
     def test_discord_channel_selected(self):
         """Test channels step handles Discord selection."""

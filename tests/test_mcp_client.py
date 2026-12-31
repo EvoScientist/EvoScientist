@@ -964,18 +964,28 @@ class TestOwnedRuntimeLoading:
         ]
         assert executions[0][1] is executions[1][1]
 
-    def test_direct_caller_gets_a_scoped_runtime(self, monkeypatch):
+    @pytest.mark.parametrize("close_times_out", [False, True])
+    def test_direct_caller_gets_a_scoped_runtime(self, monkeypatch, close_times_out):
+        """Its close times out while a name lookup hangs; the tools are kept."""
         execution: dict[str, object] = {}
+        tool = _make_tool("search")
+        close = AsyncRuntime.close
 
         async def fake_load(_config, *, on_progress=None, timeout=None):
             execution["thread"] = threading.current_thread().name
             execution["loop"] = asyncio.get_running_loop()
-            return {"server": []}
+            return {"server": [tool]}
+
+        def close_late(runtime):
+            close(runtime)
+            raise TimeoutError
 
         monkeypatch.setattr("EvoScientist.mcp.client._load_tools", fake_load)
+        if close_times_out:
+            monkeypatch.setattr(AsyncRuntime, "close", close_late)
         config = {"server": {"transport": "http", "url": "http://example.test"}}
 
-        assert load_mcp_tools(config) == {"main": []}
+        assert load_mcp_tools(config) == {"main": [tool]}
         assert execution["thread"] == "evosci-mcp-runtime"
         assert isinstance(execution["loop"], asyncio.AbstractEventLoop)
         assert not any(

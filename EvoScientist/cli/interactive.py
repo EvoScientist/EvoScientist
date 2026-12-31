@@ -1057,7 +1057,9 @@ def cmd_interactive(
                 if not _ch_mod._claim_or_complete_channel_request(msg):
                     return
 
-                _ch_mod.remember_channel_origin(state["thread_id"], msg)
+                received_files = _ch_mod.remember_channel_origin(
+                    state["thread_id"], msg
+                )
 
                 try:
                     # Clear the waiting ❯ prompt line
@@ -1129,10 +1131,6 @@ def cmd_interactive(
                             msg,
                             human_budget_exhausted=human_budget_exhausted,
                         )
-
-                    from ..stream.display import received_media_state
-
-                    received_files = received_media_state(msg.media)
 
                     def _channel_ask_user(ask_user_data: dict) -> dict:
                         """Send ask_user questions to channel user and wait for reply."""
@@ -1335,8 +1333,11 @@ def cmd_interactive(
                 meta = build_metadata(state["dirs"], model)
                 await _refresh_status_snapshot(text, reset_streaming_text=True)
                 ready_agent = await _await_agent_ready()
+                reply = _ch_mod.NotificationReply(_notif_tid)
                 try:
-                    with _ch_mod.origin_prompt_options(_notif_tid) as chat_options:
+                    with _ch_mod.origin_prompt_options(
+                        _notif_tid, received_files=reply.received_files
+                    ) as chat_options:
                         response = await run_streaming_async(
                             ui_backend=state["ui_backend"],
                             agent=ready_agent,
@@ -1356,6 +1357,9 @@ def cmd_interactive(
                                 "followup", target_thread_id or state["thread_id"]
                             ),
                             **chat_options,
+                            **reply.rich_media_options(
+                                state["dirs"], runtime_gateways.graph_gateway, config
+                            ),
                             on_stream_event=_handle_stream_status_event,
                             status_footer_builder=_stream_status_footer,
                             gateway=runtime_gateways.graph_gateway,
@@ -1365,11 +1369,11 @@ def cmd_interactive(
                     # The thread turned busy after the check.
                     _requeue()
                     return
-                if _ch_mod.publish_to_channel_origin(_notif_tid, response):
+                if reply.publish(response or ""):
                     # Forwarded to a channel — print the same closing
                     # "Replied to" line a normal channel turn shows, so the
                     # forwarded block reads as terminated on screen.
-                    _origin = _ch_mod.get_channel_origin(_notif_tid)
+                    _origin = reply.origin
                     if _origin is not None:
                         tx = Text()
                         tx.append(f"[{_origin.channel_type}: Replied to ", style="dim")

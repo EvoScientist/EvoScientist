@@ -10,6 +10,7 @@ bubblewrap can start; the ``sandbox-linux`` CI job sets
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -26,12 +27,15 @@ from EvoScientist.sandbox import launcher as launcher_mod
 from EvoScientist.sandbox.scope import SessionFolders, resolved
 from EvoScientist.sandbox.state import Code
 from tests.fakes.sandbox import (
+    LINKED_ENTRIES,
     POSIX,
     children_running,
     evo_folders,
     fresh_sandbox,
     gone,
+    linked_entry,
     make_backend,
+    run_wrapped,
     running_anywhere,
     scope_of,
     sleeping,
@@ -298,6 +302,9 @@ def test_a_writable_folder_that_cannot_be_made_is_left_out(tmp_path, home):
         # research environment inside it is writable again.
         ("a linked memories folder in the data folder", None),
         ("a linked memories folder in the research environment", "memories"),
+        # Common, so they are left as they are.
+        ("a linked skills folder in the workspace", None),
+        ("a link to uv's Python", None),
     ],
 )
 def test_a_replaceable_link_to_a_protected_path_turns_the_sandbox_off(
@@ -321,12 +328,18 @@ def test_a_replaceable_link_to_a_protected_path_turns_the_sandbox_off(
         holder.mkdir(parents=True)
         evo["memories_dir"] = holder / "memories"
         evo["memories_dir"].symlink_to(dotfiles)
+    elif layout.startswith("a linked skills"):
+        (home / "skills").symlink_to(dotfiles)
+    elif layout.startswith("a link to uv"):
+        monkeypatch.setenv("UV_PYTHON_INSTALL_DIR", str(tmp_path))
+        (tmp_path / "cpython-3.13").symlink_to(dotfiles)
+        monkeypatch.setattr(sys, "base_prefix", str(tmp_path / "cpython-3.13"))
     else:
         link = tmp_path / "home-link"
         link.symlink_to(home)
         monkeypatch.setenv("HOME", str(link))
         ws = link
-    scope = scope_of(evo, SessionFolders(ws, None, None))
+    scope = scope_of(evo, SessionFolders(ws, ws / "skills", None))
 
     checked = bw.Bubblewrap().check(scope)
 
@@ -660,6 +673,55 @@ def test_a_sandboxed_run_passes_commands_as_written(tmp_path, work, command, wri
     assert not (work / "tmp").exists()
 
 
+@pytest.mark.parametrize("entry", LINKED_ENTRIES)
+def test_a_writable_folder_replaced_by_a_link_does_not_move_the_scope(
+    monkeypatch, tmp_path, work, entry
+):
+    if entry == "git folder" and shutil.which("git") is None:
+        pytest.skip("needs git")
+    target = linked_entry(monkeypatch, tmp_path, work, entry)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    backend = make_backend(work)
+    assert backend._sandbox.state.on, backend._sandbox.state.reason
+    t, o = shlex.quote(str(target)), shlex.quote(str(outside))
+
+    swapped = backend.execute(f"rm -rf {t} && ln -s {o} {t}")
+    result = backend.execute(f"touch {o}/direct; touch {t}/through; echo RAN")
+
+    assert swapped.exit_code == 0, swapped.output
+    assert "RAN" in result.output, result.output
+    assert result.output.count("Read-only file system") == 2, result.output
+    assert list(outside.iterdir()) == []
+
+
+def test_evoscientists_python_in_a_fixed_folder_stays_read_only(
+    monkeypatch, tmp_path, work
+):
+    target = linked_entry(monkeypatch, tmp_path, work, "added link")
+    big = resolved(target)
+    evo = big / "miniconda3"
+    evo.mkdir()
+    # Named through the link, as some Pythons keep it.
+    monkeypatch.setattr(sys, "base_prefix", str(target / "miniconda3"))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    backend = make_backend(work)
+    assert backend._sandbox.state.on, backend._sandbox.state.reason
+    t, o = shlex.quote(str(target)), shlex.quote(str(outside))
+
+    # The link no longer leads to the folder that holds EvoScientist's Python,
+    # which stays writable for commands.
+    swapped = backend.execute(f"rm {t} && ln -s {o} {t}")
+    result = backend.execute(f"touch {big}/kept; touch {evo}/changed; echo RAN")
+
+    assert swapped.exit_code == 0, swapped.output
+    assert "RAN" in result.output, result.output
+    assert (big / "kept").exists()
+    assert not (evo / "changed").exists()
+    assert "Read-only file system" in result.output
+
+
 @pytest.mark.skipif(
     shutil.which("git") is None or shutil.which("ssh-keygen") is None,
     reason="needs git and ssh-keygen",
@@ -708,18 +770,7 @@ def test_programs_replace_protected_files_inside_an_extra_path(
     )
     if "~" in named:
         command += "git config --global user.probe x && echo GIT"
-    launch = box.wrap(
-        agent_shell.prepare(command, None),
-        extra_write_paths=[os.path.expanduser(path) for path in named],
-    )
-    proc = subprocess.Popen(
-        launch.args, env=launch.env, cwd=work, pass_fds=launch.pass_fds,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-    )  # fmt: skip
-    launch.close_pass_fds()
-    launch.pid(proc)
-    out = proc.communicate(timeout=60)[0]
-    launch.cleanup()
+    out = run_wrapped(box, command, [os.path.expanduser(path) for path in named])
 
     assert "SSH" in out.split(), out
     assert "example.com" not in known.read_text()

@@ -10,7 +10,6 @@ compatible endpoints) and convenient short names for common models.
 
 from __future__ import annotations
 
-import functools
 import os
 import re
 import warnings
@@ -18,7 +17,6 @@ from typing import Any
 from urllib.parse import urlparse
 
 from langchain.chat_models import init_chat_model
-from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage
 from langchain_core.prompt_values import ChatPromptValue
 
@@ -30,6 +28,7 @@ from ..config.settings import (
 from ..message_meta import encodable
 from .context_window import apply_known_context_window
 from .deepseek import EvoChatDeepSeek
+from .openai_compat import StreamedCallsMixin, mix_in
 from .patches import (
     _from_anthropic_compatible,
     _patch_anthropic_strip_foreign_reasoning,
@@ -409,12 +408,6 @@ def _readable_by(model: Any, message: BaseMessage) -> BaseMessage:
             update={"content": message.text.rstrip(), "response_metadata": {}}
         )
     return message
-
-
-@functools.cache
-def _sendable_class(cls: type) -> type:
-    """The mixin applied to *cls*, keeping the identity that libraries and traces read."""
-    return type(cls.__name__, (_SendableMixin, cls), {"__module__": cls.__module__})
 
 
 def _apply_auto_config(
@@ -823,6 +816,8 @@ def get_chat_model(
         # Anthropic-routed providers accept media in tool results natively;
         # only OpenAI-compatible providers need tool-media hoisting.
         _patch_openai_compat_content(chat_model)
+    elif provider in ("nvidia", "openai"):
+        mix_in(StreamedCallsMixin, chat_model)
 
     if provider == "anthropic":
         _patch_anthropic_strip_foreign_reasoning()
@@ -832,6 +827,5 @@ def get_chat_model(
 
     apply_known_context_window(chat_model)
 
-    if isinstance(chat_model, BaseChatModel):
-        chat_model.__class__ = _sendable_class(type(chat_model))
+    mix_in(_SendableMixin, chat_model)
     return chat_model

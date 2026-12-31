@@ -1,8 +1,10 @@
-"""Small helpers for raw LangGraph v3 stream payloads."""
+"""Small helpers for raw LangGraph stream payloads."""
 
 import re
 from collections.abc import Mapping
-from typing import cast
+from typing import Any, cast
+
+from langchain_core.messages import AIMessage, AIMessageChunk
 
 RawMap = Mapping[str, object]
 
@@ -49,16 +51,14 @@ def _under(namespace: tuple[str, ...], lineage: tuple[str, ...]) -> bool:
     )
 
 
-def _event_data(event: Mapping[str, object]) -> object:
+def _as_stream_part(event: Mapping[str, object]) -> dict[str, Any]:
+    """A server event in the shape of a local run's stream parts."""
     params = _as_raw_map(event.get("params")) or {}
-    return params.get("data")
-
-
-def _split_message_event_data(data: object) -> tuple[object, RawMap]:
-    if isinstance(data, tuple) and len(data) >= 2:
-        metadata = _as_raw_map(data[1]) or {}
-        return data[0], metadata
-    return data, {}
+    return {
+        "type": event.get("method"),
+        "ns": _event_namespace(event),
+        "data": params.get("data"),
+    }
 
 
 def _usage_counts(usage: Mapping[str, object] | None) -> tuple[int, int]:
@@ -90,14 +90,27 @@ def _text_from_content(content: object) -> str:
     return ""
 
 
-def _reasoning_from_content(content: object) -> str:
-    if not isinstance(content, list):
-        return ""
-    parts: list[str] = []
-    for block in content:
-        block_map = _as_raw_map(block)
-        if block_map is not None:
-            reasoning = block_map.get("reasoning") or block_map.get("thinking")
-            if isinstance(reasoning, str):
-                parts.append(reasoning)
-    return "".join(parts)
+def _reasoning_content(message: AIMessage) -> str:
+    reasoning = message.additional_kwargs.get("reasoning_content")
+    return reasoning if isinstance(reasoning, str) else ""
+
+
+def _reasoning_from_message(message: AIMessage) -> str:
+    return _reasoning_content(message) or "".join(
+        block.get("reasoning") or "" for block in message.content_blocks
+    )
+
+
+def _thinking_and_text(message: AIMessage) -> list[tuple[str, str]]:
+    """What *message* shows, in turn: a whole one's thinking and text, a chunk's
+    block by block."""
+    if not isinstance(message, AIMessageChunk):
+        return [(_reasoning_from_message(message), _text_from_content(message.content))]
+    pairs = [
+        (block.get("reasoning") or "", block.get("text") or "")
+        for block in message.content_blocks
+    ]
+    if any(thinking for thinking, _ in pairs):
+        return pairs
+    # What an OpenAI-compatible server sends as thinking is in no block.
+    return [(_reasoning_content(message), ""), *pairs]

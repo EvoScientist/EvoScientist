@@ -60,6 +60,7 @@ from .agent import (
 )
 from .channel import (
     ChannelMessage,
+    NotificationReply,
     _channel_message_cancel_scope,
     _channels_stop,
     _claim_or_complete_channel_request,
@@ -99,15 +100,15 @@ _ASYNC_RUNTIME_META_KEY = "evoscientist.async_runtime"
 
 
 def _close_cli_async_runtime(runtime: AsyncRuntime) -> None:
-    """Close the owned runtime or surface a controlled CLI shutdown failure."""
+    """Close the owned runtime. A timeout, as while a name lookup hangs, is only a
+    warning: the command keeps its exit code."""
     try:
         runtime.close()
     except TimeoutError as exc:
         typer.echo(
-            f"Error: Async runtime shutdown did not complete: {exc}",
+            f"Warning: Async runtime shutdown did not complete: {exc}",
             err=True,
         )
-        raise typer.Exit(1) from None
 
 
 def _get_cli_async_runtime(ctx: typer.Context) -> AsyncRuntime:
@@ -1934,7 +1935,7 @@ def _serve_process_message(
     if not _claim_or_complete_channel_request(msg):
         return
 
-    remember_channel_origin(runtime_state.thread_id, msg)
+    received_files = remember_channel_origin(runtime_state.thread_id, msg)
 
     dirs = runtime_state.dirs
 
@@ -1988,10 +1989,6 @@ def _serve_process_message(
         return channel_hitl_prompt(
             action_requests, msg, human_budget_exhausted=human_budget_exhausted
         )
-
-    from ..stream.display import received_media_state
-
-    received_files = received_media_state(msg.media)
 
     def _ask_user_prompt(ask_user_data: dict) -> dict:
         return channel_ask_user_prompt(
@@ -2170,9 +2167,12 @@ def _serve_drain_notifications(
         for line_text, line_style in format_notification_lines(notifs):
             console.print(line_text, style=line_style, markup=False)
         meta = _serve_turn_metadata(runtime_state.dirs, model, tid, channel_runtime)
+        reply = NotificationReply(tid)
         try:
             # Nobody may be at serve's terminal to answer.
-            with origin_prompt_options(tid) as chat_options:
+            with origin_prompt_options(
+                tid, received_files=reply.received_files
+            ) as chat_options:
                 response = run_streaming(
                     ui_backend="cli",
                     agent=runtime_state.agent,
@@ -2187,6 +2187,9 @@ def _serve_drain_notifications(
                     gateway=gateway,
                     runtime=runtime_state.async_runtime,
                     **chat_options,
+                    **reply.rich_media_options(
+                        runtime_state.dirs, gateway, runtime_state.config
+                    ),
                     # No chat is served meanwhile.
                     queue_close_only=True,
                 )
@@ -2194,10 +2197,10 @@ def _serve_drain_notifications(
             # The thread turned busy after the check.
             requeue()
             return
-        if publish_to_channel_origin(tid, response or ""):
+        if reply.publish(response or ""):
             # Mirror a normal channel turn's closing "Replied to" line so the
             # forwarded notification reads as terminated in the serve log.
-            origin = get_channel_origin(tid)
+            origin = reply.origin
             if origin is not None:
                 _serve_print(
                     origin.channel_type,
