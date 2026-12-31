@@ -341,4 +341,4 @@ def _shown(note: Note, work: Path | None) -> str:
     home = resolved(Path("~"))
     if home in path.parents:
         return f"~/{path.relative_to(home).as_posix()}{suffix}"
-    return f"{path}{suffix}"
+    return f"{path.as_posix()}{suffix}"

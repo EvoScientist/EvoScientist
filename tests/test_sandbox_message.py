@@ -108,6 +108,7 @@ def test_each_caveat_is_named_in_a_word(
     monkeypatch, tmp_path, kind, subject, folder, word
 ):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))  # ~ on Windows
     work = tmp_path / "ws"
     if subject is not None:
         subject = Path(subject) if subject.startswith("/") else tmp_path / subject
@@ -133,6 +134,9 @@ def test_the_agents_python_is_named_only_when_left_out(left_out):
     assert not line.endswith(" ")
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="no cache folders on native Windows"
+)
 @pytest.mark.parametrize("agent", ["the research environment", "a venv", None])
 def test_the_prompt_names_each_folder_commands_may_write_once(
     monkeypatch, tmp_path, agent
