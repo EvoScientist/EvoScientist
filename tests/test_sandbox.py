@@ -364,6 +364,41 @@ def test_two_first_reads_decide_the_state_once(monkeypatch, tmp_path):
     assert states[0] is states[1]
 
 
+def test_two_first_picks_probe_the_launcher_once(monkeypatch):
+    """A TUI start reads the server's line while it builds the agent: both
+    ask which launcher runs, and it is probed once."""
+    import threading
+
+    entered = threading.Event()
+    second = threading.Event()
+    probes = []
+
+    class Slow(InPlace):
+        def probe(self):
+            probes.append(self)
+            if entered.is_set():
+                second.set()
+            entered.set()
+            # As above: without the lock the second caller probes too.
+            second.wait(1)
+            return None
+
+    monkeypatch.setattr(launcher_mod, "LAUNCHERS", {sys.platform: [Slow]})
+    picks = []
+    callers = [
+        threading.Thread(target=lambda: picks.append(launcher_mod.pick())) for _ in "ab"
+    ]
+
+    callers[0].start()
+    assert entered.wait(5)
+    callers[1].start()
+    for caller in callers:
+        caller.join(5)
+
+    assert len(probes) == 1
+    assert picks[0] is picks[1]
+
+
 def test_a_project_env_file_cannot_turn_the_sandbox_off(monkeypatch, tmp_path):
     from EvoScientist.config.settings import get_effective_config
 

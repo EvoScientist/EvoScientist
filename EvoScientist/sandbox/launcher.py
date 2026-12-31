@@ -13,6 +13,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -146,8 +147,19 @@ class Picked:
     skipped: tuple[Reason, ...] = ()
 
 
-@functools.cache
+_pick_lock = threading.Lock()
+
+
 def pick() -> Picked:
+    """The launcher this process uses, or why there is none: decided once,
+    also when two threads ask first (a TUI reads the server's line while it
+    builds the agent), so each launcher is probed once."""
+    with _pick_lock:
+        return _picked()
+
+
+@functools.cache
+def _picked() -> Picked:
     """The launcher this process uses, or why there is none.
 
     When no launcher can run, the reason is the last one's, and the earlier
