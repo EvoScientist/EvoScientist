@@ -478,6 +478,28 @@ def test_deploy_shows_the_workspaces_sandbox_both_ways(monkeypatch, tmp_path, on
     assert ("⚠ Sandbox" in printed) is not on
 
 
+@pytest.mark.parametrize("on", [False, True])
+def test_a_sandbox_line_keeps_its_link_whole_at_80_columns(on):
+    """The terminal breaks the line; Rich would break it inside the link."""
+    import io
+
+    from rich.console import Console
+
+    from EvoScientist.cli.commands import print_sandbox
+    from EvoScientist.sandbox.message import View, docs_link
+
+    link = docs_link("landlock-limits")
+    line = f"Sandbox: {'some words ' * 5}See {link}"
+    out = io.StringIO()
+
+    print_sandbox(
+        View("landlock" if on else None, None, line, None if on else line),
+        to=Console(file=out, width=80),
+    )
+
+    assert out.getvalue().count(link) == (1 if on else 2)
+
+
 @pytest.mark.parametrize("loopback_host", ["127.0.0.1", "::1", "localhost"])
 def test_deploy_no_warning_on_loopback_bind(monkeypatch, tmp_path, loopback_host):
     config = _make_config(default_workdir=str(tmp_path))

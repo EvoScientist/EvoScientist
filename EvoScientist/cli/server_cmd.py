@@ -199,7 +199,10 @@ def _print_sandbox(record) -> None:
     style = "green" if state.on else "yellow"
     # The label already says it: "sandbox: off. <reason>".
     words = message.describe(state).removeprefix("Sandbox: ")
-    console.print(f"  sandbox:          [{style}]{escape(words)}[/{style}]")
+    # The terminal breaks it, not Rich: Rich would break inside the link.
+    console.print(
+        f"  sandbox:          [{style}]{escape(words)}[/{style}]", soft_wrap=True
+    )
     if state.on:
         console.print(
             "                    [dim]A workspace the sandbox cannot confine still "

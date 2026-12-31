@@ -684,6 +684,10 @@ def test_server_status_says_to_restart_older_releases_server(monkeypatch):
     ids=["on", "dangerous", "unknown reason", "not reported"],
 )
 def test_server_status_shows_the_servers_sandbox(monkeypatch, facts, shown):
+    from EvoScientist.stream.console import console
+
+    # A common terminal's width, where Rich would break a long line.
+    monkeypatch.setattr(console, "width", 80)
     fields = {} if facts is None else {server_record.SANDBOX_KEY: facts}
     _status_server(monkeypatch, projects=[], record=_record(fields=fields))
 
@@ -695,6 +699,9 @@ def test_server_status_shows_the_servers_sandbox(monkeypatch, facts, shown):
     assert ("its session says so" in output) is (shown.endswith("bubblewrap."))
     if facts is not None and facts.get("code") == "new":
         assert "docs/guides" not in output
+    if "dangerous_mode" in shown:
+        # Whole at 80 columns: the terminal breaks the line, not inside it.
+        assert "docs/guides/sandbox.md#dangerous-mode" in output
 
 
 def test_server_status_names_lock_held_without_record(monkeypatch):

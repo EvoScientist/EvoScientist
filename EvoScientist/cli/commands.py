@@ -890,12 +890,13 @@ def print_sandbox(view: Any, *, to: Any = None) -> None:
     if view is None:
         return
     out = to or console
+    # The terminal breaks the lines, not Rich: Rich would break inside a link.
     if view.on:
-        out.print(f"[dim]{escape(view.line)}[/dim]")
+        out.print(f"[dim]{escape(view.line)}[/dim]", soft_wrap=True)
         return
-    out.print(f"[yellow]⚠ {escape(view.line)}[/yellow]")
+    out.print(f"[yellow]⚠ {escape(view.line)}[/yellow]", soft_wrap=True)
     if view.notice is not None:
-        out.print(f"[yellow]{escape(view.notice)}[/yellow]")
+        out.print(f"[yellow]{escape(view.notice)}[/yellow]", soft_wrap=True)
 
 
 def _print_server_notices(*, sandbox: bool = False) -> None:
