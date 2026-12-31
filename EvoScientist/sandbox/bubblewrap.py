@@ -175,6 +175,7 @@ def arguments(
     kept = tuple(
         e for e in scope.protected if not _inside(e.path, extras) and is_kept(e, scope)
     )
+    args += _in_place(kept, mounts)
     args += _protect(kept, mounts)
     for entry in scope.reopened:
         if not _inside(entry.path.parent, extras):
@@ -192,6 +193,7 @@ def arguments(
             ):
                 args += _bind("--bind", entry)
         evo = [e for e in scope.protected if e.role in EVO_ROLES and is_kept(e, scope)]
+        args += _in_place(evo, mounts)
         args += _protect(evo, mounts)
         for entry in scope.reopened:
             if _inside(entry.path, [e.path for e in evo]):
@@ -202,6 +204,26 @@ def arguments(
             if _inside(entry.path, [e.path for e in again]):
                 args += _bind("--bind", entry)
     return [*args, *_PRIVILEGE, "--", *argv]
+
+
+def _in_place(entries: Sequence[Entry], mounts: list[Path]) -> list[str]:
+    """Each folder on the way from a writable mount to one of EvoScientist's
+    own folders among ``entries``, mounted on itself so that a command cannot
+    rename it (EBUSY): renamed, ``~/.config`` would take the config folder
+    with it, and a command could make another in its place for the next
+    start. Seatbelt's last rule does the same. A bare ``rename()`` between
+    that folder and the one above then fails with EXDEV; ``mv`` copies. A
+    folder that is an entry itself (the data folder above memories) gets a
+    mount of its own anyway."""
+    own = {entry.path for entry in entries}
+    way = {
+        folder
+        for entry in entries
+        if entry.role in EVO_ROLES
+        for folder in entry.path.parents
+        if _inside(folder, mounts) and folder not in mounts and folder not in own
+    }
+    return [arg for folder in sorted(way) for arg in ("--bind-try", *[str(folder)] * 2)]
 
 
 def _protect(entries: Sequence[Entry], mounts: list[Path]) -> list[str]:

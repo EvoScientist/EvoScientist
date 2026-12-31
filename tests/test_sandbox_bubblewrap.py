@@ -743,6 +743,38 @@ def work(monkeypatch, tmp_path, home):
     return path
 
 
+@pytest.mark.parametrize("named", [[], ["~"]], ids=["plain", "extra ~"])
+def test_the_folder_above_evoscientists_config_stays_in_place(
+    monkeypatch, home, work, named
+):
+    """Renamed, it would take the config folder with it, and the next start
+    would read one a command made in its place."""
+    from EvoScientist import paths
+
+    config = home / ".config" / "evoscientist"
+    config.mkdir(parents=True)
+    (config / "config.yaml").write_text("mine: true\n")
+    monkeypatch.setattr(paths, "CONFIG_DIR", config)
+    box = sandbox.for_session(home, None, None, dangerous=False)
+    command = "mv ~/.config ~/.config.moved; touch ~/.config/other && echo TOUCHED"
+    launch = box.wrap(
+        agent_shell.prepare(command, None),
+        extra_write_paths=[os.path.expanduser(p) for p in named],
+    )
+    proc = subprocess.Popen(
+        launch.args, env=launch.env, cwd=home, pass_fds=launch.pass_fds,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )  # fmt: skip
+    launch.close_pass_fds()
+    launch.pid(proc)
+    out = proc.communicate(timeout=60)[0]
+    launch.cleanup()
+
+    assert "TOUCHED" in out.split(), out
+    assert (config / "config.yaml").read_text() == "mine: true\n"
+    assert not (home / ".config.moved").exists()
+
+
 def _run(work: Path, body: str, **kwargs):
     # As a script the agent wrote and runs.
     (work / "probe.sh").write_text(body)
