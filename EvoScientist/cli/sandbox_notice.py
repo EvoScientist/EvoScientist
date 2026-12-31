@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import sys
 from typing import Any
 
 from ..sandbox import message
@@ -92,42 +91,44 @@ def ask_unattended_consent(exposure: Any, *, dangerous: bool, out: Any) -> Any:
     Asked when the server's answer for the workspace (*exposure*, a
     :class:`~EvoScientist.langgraph_dev.registration.ServerExposure`) says
     so; with no answer from it (the server was not started or could not be
-    used, or predates the answer), when no sandbox can run on this platform
-    at all, outside ``dangerous_mode``, and the setting is not answered.
-    Ctrl+C or Ctrl+D stores nothing; a stop signal (SIGTERM, SIGHUP) still stops the
-    command; a save that fails says so and how to save it, and the start
-    goes on.
+    used, or predates the answer), when this process's own facts say no
+    sandbox can run on this machine, outside ``dangerous_mode``, and the
+    setting is not answered. What was typed while the server started is no
+    answer: it is taken away, and the question opens once typing stops.
+    Ctrl+C or Ctrl+D stores nothing; a stop signal (SIGTERM,
+    SIGHUP) still stops the command; a save that fails says so and how to
+    save it, and the start goes on.
 
     Returns *exposure* as it stands after the answer, for what the start
     shows next: a stored answer no longer asks for one."""
+    import asyncio
     import dataclasses
 
+    from .. import sandbox
     from ..deploy.stop_signals import stop_signalled
-    from ..sandbox import consent, launcher
+    from ..sandbox import consent
 
-    view = None if exposure is None else exposure.sandbox
-    if view is not None:
-        if not view.asks:
-            return exposure
-        why = view.line
-    else:
-        has_launcher = bool(launcher.LAUNCHERS.get(sys.platform))
-        if (
-            dangerous
-            or has_launcher
-            or consent.read() is not consent.Consent.NOT_ANSWERED
-        ):
-            return exposure
-        why = f"Sandbox: off. No sandbox can run on this platform ({sys.platform})."
+    answered = None if exposure is None else exposure.sandbox
+    view = answered or message.view(
+        message.facts_state(sandbox.process_facts(dangerous=dangerous))
+    )
+    if not view.asks:
+        return exposure
     import questionary
+    from prompt_toolkit.application import get_app_session
     from rich.markup import escape
 
     from ..config.settings import set_config_values
     from ..config.store import ConfigError
+    from ..stream.display import _typing_stopped
 
-    out.print(f"[yellow]⚠ {escape(why)}[/yellow]")
+    out.print(f"[yellow]⚠ {escape(view.line)}[/yellow]", soft_wrap=True)
     out.print(escape(QUESTION))
     try:
+        # What was typed while the server started is taken away, not an
+        # answer; Ctrl+C there cancels as at the question.
+        if not asyncio.run(_typing_stopped(get_app_session().input, [])):
+            raise KeyboardInterrupt
         # Not .ask(): it reads every KeyboardInterrupt as a cancel, also the
         # one a stop signal raises (deploy/stop_signals.py).
         answer = questionary.confirm(
@@ -150,7 +151,7 @@ def ask_unattended_consent(exposure: Any, *, dangerous: bool, out: Any) -> Any:
         )
         return exposure
     out.print(f"[dim]Saved {consent.KEY}: {str(answer).lower()}.[/dim]")
-    if view is None:
+    if answered is None:
         return exposure
     stored = consent.Consent.YES if answer else consent.Consent.NO
     return dataclasses.replace(

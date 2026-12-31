@@ -10,6 +10,9 @@ from unittest.mock import patch
 
 import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from prompt_toolkit.application import create_app_session
+from prompt_toolkit.input import DummyInput, create_pipe_input
+from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 from typer.testing import CliRunner
 
@@ -23,6 +26,8 @@ from EvoScientist.middleware.background import _make_run_in_background
 from EvoScientist.paths import SessionDirs
 from EvoScientist.sandbox.consent import Consent
 from EvoScientist.sandbox.message import View
+from EvoScientist.sandbox.state import Code, Reason
+from EvoScientist.stream import display
 from tests.fakes.sandbox import (
     STUB_RUNTIME,
     StandIn,
@@ -337,7 +342,10 @@ def _start(monkeypatch, *, view, interactive=True, reply=True, dangerous=False):
             else f"ui {manager.SERVER_EXPOSURE.sandbox.consent}"
         ),
     )
-    with patch("EvoScientist.cli.commands.console.print") as printed:
+    with (
+        create_app_session(input=DummyInput(), output=DummyOutput()),
+        patch("EvoScientist.cli.commands.console.print") as printed,
+    ):
         result = CliRunner().invoke(app, [], catch_exceptions=False)
     assert result.exit_code == 0, result.output
     text = " ".join(str(a) for c in printed.call_args_list for a in c.args)
@@ -365,8 +373,13 @@ START_ROWS = {
         "asked": False,
         "stored": None,
     },
-    # No answer from a server: only a platform without any sandbox asks.
+    # No answer from a server: only a machine where no sandbox runs asks.
     "no server answer, no launcher": {"view": None},
+    "no server answer, a launcher that cannot run": {
+        "view": None,
+        "launcher": True,
+        "probe": Reason(Code.BWRAP_MISSING, "No bwrap."),
+    },
     "no server answer, a launcher": {
         "view": None,
         "launcher": True,
@@ -403,6 +416,7 @@ def test_the_first_start_at_a_terminal_asks_before_the_ui(
         "view": ASKING,
         "interactive": True,
         "launcher": False,
+        "probe": None,
         "dangerous": False,
         "file": None,
         "reply": True,
@@ -414,7 +428,8 @@ def test_the_first_start_at_a_terminal_asks_before_the_ui(
     view, stored = case["view"], case["stored"]
     unattended_consent("file")
     if case["launcher"]:
-        use_launcher(monkeypatch, StandIn())
+        launcher = use_launcher(monkeypatch, StandIn())
+        monkeypatch.setattr(launcher, "probe", lambda: case["probe"])
     if case["file"] is not None:
         config_file.write_text(case["file"], encoding="utf-8")
     if case["save_fails"]:
@@ -450,6 +465,44 @@ def test_the_first_start_at_a_terminal_asks_before_the_ui(
         assert f"EvoSci config set {KEY} true" in text
     if stored != "unreadable":
         assert read_config_mapping().get(KEY) is stored
+
+
+@pytest.mark.parametrize(
+    ("typed_ahead", "answer", "stored"),
+    [
+        ("why is the sky blue\r", "n", False),
+        ("\r", "y", True),
+        ("why\x03", "", None),  # Ctrl+C
+    ],
+    ids=["a message", "Enter", "Ctrl+C"],
+)
+def test_what_is_typed_while_the_server_starts_is_no_answer(
+    monkeypatch, config_file, typed_ahead, answer, stored
+):
+    import questionary
+
+    from EvoScientist.cli.sandbox_notice import ask_unattended_consent
+
+    monkeypatch.setattr(display, "TYPING_PAUSE", 0.0)
+    confirm = questionary.confirm
+
+    def opened(*args, **kwargs):
+        keys.send_text(answer)
+        return confirm(*args, **kwargs)
+
+    monkeypatch.setattr(questionary, "confirm", opened)
+    with (
+        create_pipe_input() as keys,
+        create_app_session(input=keys, output=DummyOutput()),
+    ):
+        keys.send_text(typed_ahead)
+        ask_unattended_consent(
+            ServerExposure(sandbox=ASKING),
+            dangerous=False,
+            out=Console(file=io.StringIO()),
+        )
+
+    assert read_config_mapping().get(KEY) is stored
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="raises a POSIX stop signal")

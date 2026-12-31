@@ -27,8 +27,8 @@ Events:
   a sandbox: the backend runs this workspace's commands without one, not for
   ``dangerous_mode`` or the official Docker image, and
   ``allow_unattended_without_sandbox`` is not answered. False for a backend
-  that does not report its sandbox (a start at a terminal then asks only on
-  a platform with no sandbox at all). An app that asks
+  that does not report its sandbox (a start at a terminal then asks where no
+  sandbox can run). An app that asks
   stores the answer with ``EvoSci config set allow_unattended_without_sandbox
   true`` (or ``false``).
   ``url`` is where the backend answers: this data folder's backend is
