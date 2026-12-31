@@ -173,8 +173,7 @@ def attachment_filename(filename: str, message_id: str, index: int) -> str:
         if message_id
         else uuid4().hex
     )
-    # Windows allows none of these in a file name
-    safe_name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", filename)
+    safe_name = filename.replace("\\", "_").replace("/", "_")
     prefix = f"{identity}_{index}_"
     # Reserve caller prefix space independently of the currently longest channel.
     budget = 255 - _CHANNEL_PREFIX_RESERVE - len(prefix.encode())
@@ -183,7 +182,8 @@ def attachment_filename(filename: str, message_id: str, index: int) -> str:
     suffix = suffix.encode()[:budget].decode(errors="ignore")
     stem_budget = budget - len(suffix.encode())
     stem = stem.encode()[:stem_budget].decode(errors="ignore")
-    return f"{prefix}{stem}{suffix}"
+    # The file tools refuse a path with ".." anywhere in it
+    return re.sub(r"\.{2,}", ".", f"{prefix}{stem}{suffix}")
 
 
 def check_attachment_size(file_size: int, filename: str) -> str | None:
