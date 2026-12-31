@@ -459,17 +459,19 @@ async def _create_task(how: str, workspace) -> str:
 @pytest.mark.parametrize(
     ("server", "noted"),
     [
-        (View(None, "no_launcher", "Sandbox: off.", None, "not_answered"), True),
+        (View(None, "no_launcher", "Sandbox: off.", None, "not_answered"), "refused"),
         # No start-up line then: this is the only heads-up.
-        (View(None, "no_launcher", "Sandbox: off.", None, "no"), True),
-        (View(None, "no_launcher", "Sandbox: off.", None, "yes"), False),
-        (View("landlock", None, "Sandbox: Landlock."), False),
-        (View(None, "dangerous_mode", "Sandbox: off."), False),
+        (View(None, "no_launcher", "Sandbox: off.", None, "no"), "refused"),
+        # `config set` fails until the file parses: that comes first.
+        (View(None, "no_launcher", "Sandbox: off.", None, "unreadable"), "unreadable"),
+        (View(None, "no_launcher", "Sandbox: off.", None, "yes"), None),
+        (View("landlock", None, "Sandbox: Landlock."), None),
+        (View(None, "dangerous_mode", "Sandbox: off."), None),
         # An older server says nothing about its sandbox.
-        (None, False),
+        (None, None),
         # The task exists by now: a failed question says nothing.
-        ("registration fails", False),
-        ("the secret cannot be read", False),
+        ("registration fails", None),
+        ("the secret cannot be read", None),
     ],
 )
 async def test_creating_a_task_says_when_the_server_will_refuse_its_commands(
@@ -478,7 +480,7 @@ async def test_creating_a_task_says_when_the_server_will_refuse_its_commands(
     """The server runs the task, so its answer for the workspace counts, not
     this session's state (``--dangerous`` makes them differ). A busy server is
     not waited for as long as a registration is."""
-    from EvoScientist.cron.schedule import REFUSED_NOTE
+    from EvoScientist.cron.schedule import REFUSED_NOTE, UNREADABLE_NOTE
     from EvoScientist.langgraph_dev import registration
 
     asked = []
@@ -496,7 +498,8 @@ async def test_creating_a_task_says_when_the_server_will_refuse_its_commands(
     told = await _create_task(how, workspace)
 
     assert "c-1" in told
-    assert (REFUSED_NOTE in told) is noted
+    assert (REFUSED_NOTE in told) is (noted == "refused")
+    assert (UNREADABLE_NOTE in told) is (noted == "unreadable")
     assert asked
     assert asked[0] < registration.REGISTRATION_TIMEOUT
 
