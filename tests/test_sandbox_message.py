@@ -13,6 +13,7 @@ from EvoScientist import sandbox
 from EvoScientist.sandbox import landlock as ll
 from EvoScientist.sandbox import launcher as launcher_mod
 from EvoScientist.sandbox import message
+from EvoScientist.sandbox.consent import Consent
 from EvoScientist.sandbox.scope import SessionFolders, resolved
 from EvoScientist.sandbox.state import Code, Note, NoteKind, Reason, SandboxState
 from tests.fakes.sandbox import POSIX, evo_folders, fresh_sandbox, scope_of
@@ -68,23 +69,72 @@ def test_an_off_line_gives_the_reason_once_with_its_section(code):
 @pytest.mark.parametrize(
     ("state", "notice"),
     [
-        (_on(), None),
-        (_off(Code.DANGEROUS_MODE), None),
-        (_off(Code.OFFICIAL_IMAGE), "without consent"),
-        (_off(Code.NO_LAUNCHER), "with consent"),
-        (_off(Code.WORKSPACE_HOLDS_HOME), "with consent"),
+        (_on(), False),
+        (_off(Code.DANGEROUS_MODE), False),
+        (_off(Code.OFFICIAL_IMAGE), True),
+        (_off(Code.NO_LAUNCHER), True),
+        (_off(Code.WORKSPACE_HOLDS_HOME), True),
     ],
 )
 def test_the_upgrade_notice_is_for_runs_without_a_sandbox(state, notice):
     text = message.upgrade_notice(state)
 
-    if notice is None:
+    if not notice:
         assert text is None
         return
     assert "v0.5.0" in text
     assert message.docs_link(message.UPGRADE_ANCHOR) in text
-    # The official image consents to unattended runs by default.
-    assert ("consented" in text) is (notice == "with consent")
+    # Consent has a sentence of its own.
+    assert "consent" not in text
+
+
+@pytest.mark.parametrize(
+    ("state", "answer", "consent", "sentence"),
+    [
+        (_on(), Consent.NOT_ANSWERED, None, False),
+        (_off(Code.DANGEROUS_MODE), Consent.NOT_ANSWERED, None, False),
+        (_off(Code.OFFICIAL_IMAGE), Consent.NOT_ANSWERED, Consent.YES, False),
+        (_off(Code.OFFICIAL_IMAGE), Consent.NO, Consent.NO, False),
+        (_off(Code.NO_LAUNCHER), Consent.NOT_ANSWERED, Consent.NOT_ANSWERED, True),
+        (_off(Code.NO_LAUNCHER), Consent.YES, Consent.YES, False),
+        # A stored answer is the record: nothing more at start.
+        (_off(Code.NO_LAUNCHER), Consent.NO, Consent.NO, False),
+        (_off(Code.NO_LAUNCHER), Consent.UNREADABLE, Consent.UNREADABLE, False),
+    ],
+)
+def test_an_off_message_says_how_to_allow_unattended_runs_until_answered(
+    unattended_consent, state, answer, consent, sentence
+):
+    unattended_consent(answer)
+
+    shown = message.view(state)
+
+    assert shown.consent == consent
+    assert shown.asks is sentence
+    lines = shown.message.split("\n")
+    assert (message.ALLOW_SENTENCE in lines) is sentence
+    if sentence:
+        # Between the line, which can end in a link, and the notice.
+        assert lines == [shown.line, message.ALLOW_SENTENCE, shown.notice]
+    # The server's answer carries it to the client.
+    assert message.answered(message.answer(state)) == shown
+
+
+def test_the_consent_sentence_makes_the_message_new(unattended_consent):
+    """An app that shows a message once per key shows it again with it."""
+    state = _off(Code.NO_LAUNCHER)
+    unattended_consent(Consent.YES)
+    without = message.view(state)
+    unattended_consent(Consent.NOT_ANSWERED)
+
+    assert message.view(state).key != without.key
+
+
+def test_an_older_or_newer_answer_has_no_consent_to_act_on():
+    line = {"launcher": None, "code": "no_launcher", "line": "Sandbox: off."}
+
+    assert message.answered(line).consent is None
+    assert message.answered({**line, "consent": "later"}).consent is None
 
 
 @pytest.mark.parametrize(

@@ -26,6 +26,7 @@ from EvoScientist.deploy import server as deploy_server
 from EvoScientist.langgraph_dev import registration
 from EvoScientist.langgraph_dev.assistants import workspace_assistant_id
 from EvoScientist.paths import Workspace
+from EvoScientist.sandbox.consent import Consent
 from EvoScientist.setup import protocol
 from tests.fakes.langgraph_dev import LockHolder
 
@@ -431,18 +432,33 @@ def test_dangerous_mode_and_tunnel_warn_in_ready(h, capsys):
     assert set(registration.exposure_messages(tunnel)) <= set(warnings)
 
 
-@pytest.mark.parametrize("sandbox", ["on", "off", "dangerous", "dangerous attached"])
-def test_the_workspaces_sandbox_is_said_once_per_reason(h, capsys, sandbox):
+@pytest.mark.parametrize(
+    ("sandbox", "answer"),
+    [
+        ("on", Consent.NOT_ANSWERED),
+        ("off", Consent.YES),
+        ("off", Consent.NOT_ANSWERED),
+        ("off", Consent.NO),
+        ("dangerous", Consent.NOT_ANSWERED),
+        ("dangerous attached", Consent.NOT_ANSWERED),
+        ("older server", Consent.NOT_ANSWERED),
+    ],
+)
+def test_the_workspaces_sandbox_is_said_once_per_reason(
+    h, capsys, unattended_consent, sandbox, answer
+):
     """The app shows ``warnings`` at every start, and the sandbox notice
-    once per id."""
+    once per id; it asks for consent when ``ask_unattended_consent`` says."""
     from EvoScientist.sandbox import message
     from EvoScientist.sandbox.state import Code, Reason, SandboxState
 
+    unattended_consent(answer)
     reason = {
         "on": None,
         "off": Reason(Code.NO_LAUNCHER, "No sandbox here."),
         "dangerous": Reason(Code.DANGEROUS_MODE, "dangerous_mode is on."),
         "dangerous attached": Reason(Code.DANGEROUS_MODE, "dangerous_mode is on."),
+        "older server": Reason(Code.NO_LAUNCHER, "No sandbox here."),
     }[sandbox]
     state = SandboxState(
         "bubblewrap" if reason is None else None, reason, None, Path("/env"), ""
@@ -454,16 +470,23 @@ def test_the_workspaces_sandbox_is_said_once_per_reason(h, capsys, sandbox):
             "127.0.0.1", False, message.answer(state)
         )
     h.config.dangerous_mode = sandbox == "dangerous"
-    h.sandbox = message.answer(state)
+    h.sandbox = None if sandbox == "older server" else message.answer(state)
 
     _, lines = h.run(capsys)
 
     ready = _by_event(lines, "ready")
     view = message.view(state)
+    asks = sandbox == "off" and answer is Consent.NOT_ANSWERED
+    assert ready["ask_unattended_consent"] is asks
     if sandbox == "off":
         assert ready["sandbox_notice"] == {"id": view.key, "text": view.message}
-        # The line ends in its link: the notice starts a line of its own.
-        assert ready["sandbox_notice"]["text"] == f"{view.line}\n{view.notice}"
+        # The line ends in its link: the rest start lines of their own.
+        sentence = [message.ALLOW_SENTENCE] if asks else []
+        assert ready["sandbox_notice"]["text"].split("\n") == [
+            view.line,
+            *sentence,
+            view.notice,
+        ]
         assert "v0.5.0" in ready["sandbox_notice"]["text"]
     else:
         assert "sandbox_notice" not in ready

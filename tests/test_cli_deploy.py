@@ -461,13 +461,20 @@ def test_deploy_warns_on_public_bind(monkeypatch, tmp_path, exposed_host):
     )
 
 
-@pytest.mark.parametrize("on", [True, False])
-def test_deploy_shows_the_workspaces_sandbox_both_ways(monkeypatch, tmp_path, on):
+@pytest.mark.parametrize(
+    ("on", "consent"), [(True, None), (False, "yes"), (False, "not_answered")]
+)
+def test_deploy_shows_the_workspaces_sandbox_both_ways(
+    monkeypatch, tmp_path, on, consent
+):
+    from EvoScientist.sandbox.message import ALLOW_SENTENCE
+
     answer = {
         "launcher": "landlock" if on else None,
         "code": None if on else "no_launcher",
         "line": "Sandbox: the line.",
         "notice": None if on else "From v0.5.0, the notice.",
+        "consent": consent,
     }
     config = _make_config(default_workdir=str(tmp_path))
     captured = _run_deploy_once(monkeypatch, config, sandbox=answer)
@@ -476,6 +483,7 @@ def test_deploy_shows_the_workspaces_sandbox_both_ways(monkeypatch, tmp_path, on
     assert "Sandbox: the line." in printed
     assert ("From v0.5.0" in printed) is not on
     assert ("⚠ Sandbox" in printed) is not on
+    assert (ALLOW_SENTENCE in printed) is (consent == "not_answered")
 
 
 @pytest.mark.parametrize("on", [False, True])

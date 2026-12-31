@@ -890,8 +890,8 @@ def print_exposure_warnings(
 
 def print_sandbox(view: Any, *, to: Any = None) -> None:
     """Print a sandbox :class:`~EvoScientist.sandbox.message.View` (None:
-    nothing to say) on a terminal: the line when on; the line and the v0.5.0
-    notice as a warning when off."""
+    nothing to say) on a terminal: the line when on; its whole message
+    (line, consent sentence, v0.5.0 notice) as a warning when off."""
     if view is None:
         return
     out = to or console
@@ -899,9 +899,10 @@ def print_sandbox(view: Any, *, to: Any = None) -> None:
     if view.on:
         out.print(f"[dim]{escape(view.line)}[/dim]", soft_wrap=True)
         return
-    out.print(f"[yellow]⚠ {escape(view.line)}[/yellow]", soft_wrap=True)
-    if view.notice is not None:
-        out.print(f"[yellow]{escape(view.notice)}[/yellow]", soft_wrap=True)
+    first, *rest = view.message.split("\n")
+    out.print(f"[yellow]⚠ {escape(first)}[/yellow]", soft_wrap=True)
+    for line in rest:
+        out.print(f"[yellow]{escape(line)}[/yellow]", soft_wrap=True)
 
 
 def _print_server_notices(*, sandbox: bool = False) -> None:

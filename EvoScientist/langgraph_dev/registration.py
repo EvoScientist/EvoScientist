@@ -406,6 +406,15 @@ def sandbox_off(exposure: ServerExposure | None) -> View | None:
     return exposure.sandbox
 
 
+def asks_unattended_consent(exposure: ServerExposure | None) -> bool:
+    """Whether a start with a person at the terminal asks for consent to
+    unattended runs without a sandbox, by the server's answer for the
+    registered project; False for an older server's answer."""
+    return (
+        exposure is not None and exposure.sandbox is not None and exposure.sandbox.asks
+    )
+
+
 def apply_autoskills_settings(config: object) -> str | None:
     """Ask the running server (the one its record names, else the one
     *config* names) to reconcile every project's AutoSkills cron with the
