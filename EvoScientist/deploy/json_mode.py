@@ -492,19 +492,23 @@ def _sandbox_notice(
 ) -> dict[str, str] | None:
     """``ready.sandbox_notice`` when the workspace's sessions in the backend
     run without a sandbox, else None. Under ``dangerous_mode`` the line joins
-    the DANGEROUS MODE warning, which the app shows at every start anyway."""
-    from ..cli._constants import DANGEROUS_BANNER_LABEL
+    the DANGEROUS MODE warning, which the app shows at every start anyway; a
+    reused backend in ``dangerous_mode`` gets that warning here, since only a
+    started one has it already."""
+    from ..cli._constants import DANGEROUS_BANNER_LABEL, DANGEROUS_BANNER_MESSAGE
     from ..sandbox.state import Code
 
     off = sandbox_off(exposure)
     if off is None:
         return None
-    if off.code == Code.DANGEROUS_MODE:
-        for i, warning in enumerate(warnings):
-            if warning.startswith(f"{DANGEROUS_BANNER_LABEL}:"):
-                warnings[i] = f"{warning} {off.line}"
-                return None
-    return {"id": off.key, "text": off.message}
+    if off.code != Code.DANGEROUS_MODE:
+        return {"id": off.key, "text": off.message}
+    for i, warning in enumerate(warnings):
+        if warning.startswith(f"{DANGEROUS_BANNER_LABEL}:"):
+            warnings[i] = f"{warning} {off.line}"
+            return None
+    warnings.append(f"{DANGEROUS_BANNER_LABEL}: {DANGEROUS_BANNER_MESSAGE} {off.line}")
+    return None
 
 
 def _check_sign_in(config: Any) -> None:

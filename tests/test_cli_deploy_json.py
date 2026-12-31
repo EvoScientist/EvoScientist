@@ -431,7 +431,7 @@ def test_dangerous_mode_and_tunnel_warn_in_ready(h, capsys):
     assert set(registration.exposure_messages(tunnel)) <= set(warnings)
 
 
-@pytest.mark.parametrize("sandbox", ["on", "off", "dangerous"])
+@pytest.mark.parametrize("sandbox", ["on", "off", "dangerous", "dangerous attached"])
 def test_the_workspaces_sandbox_is_said_once_per_reason(h, capsys, sandbox):
     """The app shows ``warnings`` at every start, and the sandbox notice
     once per id."""
@@ -442,10 +442,17 @@ def test_the_workspaces_sandbox_is_said_once_per_reason(h, capsys, sandbox):
         "on": None,
         "off": Reason(Code.NO_LAUNCHER, "No sandbox here."),
         "dangerous": Reason(Code.DANGEROUS_MODE, "dangerous_mode is on."),
+        "dangerous attached": Reason(Code.DANGEROUS_MODE, "dangerous_mode is on."),
     }[sandbox]
     state = SandboxState(
         "bubblewrap" if reason is None else None, reason, None, Path("/env"), ""
     )
+    if sandbox == "dangerous attached":
+        # A running backend in dangerous_mode; this command's config is not.
+        _attach(h)
+        h.exposure = registration.ServerExposure.of(
+            "127.0.0.1", False, message.answer(state)
+        )
     h.config.dangerous_mode = sandbox == "dangerous"
     h.sandbox = message.answer(state)
 
@@ -462,7 +469,9 @@ def test_the_workspaces_sandbox_is_said_once_per_reason(h, capsys, sandbox):
         assert "sandbox_notice" not in ready
     # Folded into the warning the app already shows for dangerous_mode.
     dangerous = [w for w in ready["warnings"] if w.startswith("DANGEROUS MODE")]
-    assert [view.line in w for w in dangerous] == [True] * (sandbox == "dangerous")
+    assert [view.line in w for w in dangerous] == [True] * sandbox.startswith(
+        "dangerous"
+    )
     assert not any(view.line == w for w in ready["warnings"])
 
 
