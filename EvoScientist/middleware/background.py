@@ -176,7 +176,7 @@ def _make_run_in_background(
             guard_dangerous=is_hitl_suppressed(),
             skills_dir=skills_dir,
             media_dir=media_dir,
-            sandbox_launcher=launcher,
+            session_sandbox=session_sandbox,
         )
         if error:
             return error

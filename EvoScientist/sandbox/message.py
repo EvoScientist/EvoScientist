@@ -103,14 +103,9 @@ def note_anchor(kind: NoteKind) -> str:
 def describe(state: SandboxState, *, platform: str | None = None) -> str:
     """The state in one line: the sandbox and what it leaves out, or the
     reason there is none with the guide's section for it."""
-    skipped = " ".join(_skipped(r, platform) for r in state.skipped)
     if not state.on:
-        assert state.reason is not None
-        parts = ["Sandbox: off.", skipped, state.reason.text]
-        anchor = reason_anchor(state.reason.code, platform)
-        if anchor is not None:
-            parts.append(f"See {docs_link(anchor)}")
-        return " ".join(p for p in parts if p)
+        return f"Sandbox: off. {off_reason(state, platform=platform)}"
+    skipped = " ".join(_skipped(r, platform) for r in state.skipped)
     assert state.launcher is not None
     parts = [_on_line(state.launcher), skipped]
     if state.agent_python is None and state.agent_python_note:
@@ -125,6 +120,17 @@ def describe(state: SandboxState, *, platform: str | None = None) -> str:
 def _on_line(launcher: str) -> str:
     name = _LAUNCHER_NAMES.get(launcher, launcher.capitalize())
     return f"Sandbox: commands run under {name}."
+
+
+def off_reason(state: SandboxState, *, platform: str | None = None) -> str:
+    """Why a run has no sandbox: the launchers skipped, the reason with its
+    fix, and the guide's section for it."""
+    assert state.reason is not None
+    parts = [" ".join(_skipped(r, platform) for r in state.skipped), state.reason.text]
+    anchor = reason_anchor(state.reason.code, platform)
+    if anchor is not None:
+        parts.append(f"See {docs_link(anchor)}")
+    return " ".join(p for p in parts if p)
 
 
 @dataclass(frozen=True)

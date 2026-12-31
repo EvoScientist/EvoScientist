@@ -1500,6 +1500,8 @@ LIVE_FIELDS: frozenset[str] = frozenset(
         "memory_skill_synthesis_mode",
         "memory_skill_synthesis_cadence",
         "memory_skill_synthesis_time",
+        # Read from config.yaml at each command it decides.
+        "allow_unattended_without_sandbox",
     }
 )
 

@@ -302,6 +302,34 @@ def _sandbox_off(monkeypatch):
     clear()
 
 
+_read_consent = None
+
+
+@pytest.fixture(autouse=True)
+def _consented(monkeypatch):
+    """Every test runs with the user's consent to unattended runs without a
+    sandbox (every test runs without one), so runs that never pause run
+    their commands. The ``unattended_consent`` fixture sets another answer."""
+    global _read_consent
+    from EvoScientist.sandbox import consent
+
+    _read_consent = consent.read
+    monkeypatch.setattr(consent, "read", lambda: consent.Consent.YES)
+
+
+@pytest.fixture
+def unattended_consent(monkeypatch):
+    """Set the consent: a :class:`~EvoScientist.sandbox.consent.Consent`, or
+    ``"file"`` to read it from config.yaml as EvoScientist does."""
+    from EvoScientist.sandbox import consent
+
+    def answer(value):
+        read = _read_consent if value == "file" else (lambda: value)
+        monkeypatch.setattr(consent, "read", read)
+
+    return answer
+
+
 @pytest.fixture
 def sandboxed(monkeypatch, tmp_path):
     """A sandboxed run: the sandbox is on with a stand-in launcher that

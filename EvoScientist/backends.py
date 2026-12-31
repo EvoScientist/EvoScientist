@@ -3652,7 +3652,7 @@ def prepare_sandbox_command(
     guard_dangerous: bool = False,
     skills_dir: str | Path | None = None,
     media_dir: str | Path | None = None,
-    sandbox_launcher: str | None = None,
+    session_sandbox: sandbox.Sandbox | None = None,
 ) -> tuple[str, str | None]:
     """Normalize workspace paths in ``command`` and validate it for the sandbox.
 
@@ -3664,10 +3664,12 @@ def prepare_sandbox_command(
     is rejected (the caller must NOT run it), otherwise ``None``. An accepted command
     that uses ``/tmp`` gets the workspace's ``tmp/`` created, where the file tools put it.
 
-    ``sandbox_launcher`` names the launcher of a sandboxed run (the session's
-    ``Sandbox.state.launcher``). Its commands use real paths: they are not
-    rewritten and only :func:`always_refused` and the dangerous-command check
-    apply, so the command comes back as given.
+    ``session_sandbox`` is the session's sandbox. First, on a run that never
+    pauses for a person (``guard_dangerous``) where it is off, the command is
+    refused unless the user consented (:meth:`Sandbox.unattended_refusal`),
+    before any text check. On a sandboxed run commands use real paths: they
+    are not rewritten and only :func:`always_refused` and the
+    dangerous-command check apply, so the command comes back as given.
 
     ``guard_dangerous`` (see :func:`check_dangerous_command`) does not see inside an SSH
     remote payload: a dangerous pipe *inside* a quoted ``ssh host '...'`` argument is not
@@ -3676,7 +3678,14 @@ def prepare_sandbox_command(
     unmasked command so the SSH-masking done below (which also replaces the literal ``ssh``
     token) does not blind it.
     """
+    if session_sandbox is not None and (
+        refusal := session_sandbox.unattended_refusal(never_pauses=guard_dangerous)
+    ):
+        return command, refusal
     original_command = command
+    sandbox_launcher = (
+        None if session_sandbox is None else session_sandbox.state.launcher
+    )
     if sandbox_launcher is not None:
         error = always_refused(
             command,
@@ -4429,7 +4438,7 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
             guard_dangerous=self.run_never_pauses(),
             skills_dir=self._skills_dir,
             media_dir=self._media_dir,
-            sandbox_launcher=self._sandbox.state.launcher,
+            session_sandbox=self._sandbox,
         )
         if error:
             return ExecuteResponse(output=error, exit_code=1, truncated=False)
