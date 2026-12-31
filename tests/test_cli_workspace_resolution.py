@@ -407,16 +407,40 @@ def test_one_shot_resume_without_stored_dirs_keeps_launch_dirs(monkeypatch, tmp_
     assert got["run_dirs"] == SessionDirs(Workspace(tmp_path))
 
 
-def test_one_shot_new_thread_keeps_launch_dirs(monkeypatch, tmp_path, caplog):
+def test_one_shot_new_thread_keeps_launch_dirs(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
-    with caplog.at_level("WARNING", logger="EvoScientist.cli.commands"):
-        got = _run_prompt(monkeypatch, _config(), thread_id=None, stored=None)
+    got = _run_prompt(monkeypatch, _config(), thread_id=None, stored=None)
     assert got["thread_id"] == "new-thread"
     assert got["run_dirs"] == SessionDirs(Workspace(tmp_path))
     assert got["prespawned"] == [SessionDirs(Workspace(tmp_path))]
     assert got["synced"] == []
-    # The tests' sandbox is off: said in the log, never next to the answer.
-    assert any(m.startswith("Sandbox: off.") for m in caplog.messages)
+
+
+@pytest.mark.parametrize(
+    ("backend", "off"), [("local", True), ("langgraph_server", False)]
+)
+def test_one_shot_says_the_sandbox_of_the_process_running_its_turns(
+    monkeypatch, tmp_path, caplog, backend, off
+):
+    """This process's sandbox is off (the tests' default); the server, whose
+    registration answered "on", runs the turns on the server backend."""
+    from EvoScientist.langgraph_dev import manager
+    from EvoScientist.langgraph_dev.registration import ServerExposure
+    from EvoScientist.sandbox import message
+    from EvoScientist.sandbox.state import SandboxState
+
+    monkeypatch.chdir(tmp_path)
+    on = message.answer(SandboxState("bubblewrap", None, None, None, ""))
+    monkeypatch.setattr(
+        manager, "SERVER_EXPOSURE", ServerExposure.of("127.0.0.1", False, on)
+    )
+    with caplog.at_level("WARNING", logger="EvoScientist.cli.commands"):
+        _run_prompt(
+            monkeypatch, _config(), thread_id=None, stored=None, backend=backend
+        )
+
+    # Logged when off, never printed next to the answer.
+    assert any(m.startswith("Sandbox: off.") for m in caplog.messages) is off
 
 
 def test_webui_mode_run_works_in_root(monkeypatch, tmp_path):

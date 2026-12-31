@@ -685,6 +685,33 @@ def test_dangerous_flag_note_for_webui():
     assert "has no effect here" in note
 
 
+@pytest.mark.parametrize(
+    ("backend", "named"), [("local", True), ("langgraph_server", False)]
+)
+def test_tui_notices_name_a_server_sandboxed_otherwise(monkeypatch, backend, named):
+    """The server runs in dangerous_mode, this session does not. On the server
+    backend the session's turns run there too, and its own line says so."""
+    from EvoScientist import sandbox
+    from EvoScientist.cli.tui_interactive import _agent_shell_notices
+    from EvoScientist.langgraph_dev import manager, server_record
+
+    facts = sandbox.process_facts(dangerous=True)
+    monkeypatch.setattr(
+        manager,
+        "read_record",
+        lambda **_k: manager.ServerRecord(
+            pid=1,
+            port=6174,
+            host="127.0.0.1",
+            fields={server_record.SANDBOX_KEY: facts},
+        ),
+    )
+
+    notices = _agent_shell_notices(backend, dangerous=False)
+
+    assert any(n.startswith("The background server") for n in notices) is named
+
+
 def test_tui_notices_name_config_drift(monkeypatch):
     """The terminal, where the CLI prints it, is hidden while the TUI runs."""
     from EvoScientist.cli.tui_interactive import _agent_shell_notices

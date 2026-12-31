@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 from langchain_core.messages import SystemMessage
 
 from EvoScientist.middleware.runtime_context import (
@@ -75,19 +76,36 @@ def test_default_middleware_includes_runtime_context(
     assert any(isinstance(m, RuntimeContextMiddleware) for m in middleware)
 
 
+@pytest.mark.parametrize("for_async_subagent", [True, False])
+@patch("EvoScientist.backends.sandboxed_write_folders", return_value=["`/env`"])
+@patch("EvoScientist.backends.sandboxed_work_dir", return_value="/ws")
 @patch("EvoScientist.EvoScientist._ensure_chat_model")
 @patch("EvoScientist.EvoScientist._ensure_config")
-def test_async_subagent_middleware_includes_runtime_context(
-    mock_config, mock_model, workspace
+def test_on_a_sandboxed_run_only_an_async_subagent_is_told_where_commands_write(
+    mock_config,
+    mock_model,
+    mock_work_dir,
+    mock_write_folders,
+    workspace,
+    for_async_subagent,
 ):
+    """An async sub-agent gets no shell guidance, so its turn names the
+    folders; the main agent's prompt already does."""
     mock_config.return_value = _mock_config()
     mock_model.return_value = MagicMock(profile={"max_input_tokens": 200_000})
 
     from EvoScientist.EvoScientist import _get_default_middleware
 
-    middleware = _get_default_middleware(workspace=workspace, for_async_subagent=True)
+    middleware = _get_default_middleware(
+        workspace=workspace, for_async_subagent=for_async_subagent
+    )
 
-    assert any(isinstance(m, RuntimeContextMiddleware) for m in middleware)
+    (runtime,) = [m for m in middleware if isinstance(m, RuntimeContextMiddleware)]
+    system_text = _system_text(runtime.modify_request(_request()))
+    assert "/ws" in system_text
+    assert (
+        "Commands write only in the work folder, `$TMPDIR`, `/env`." in system_text
+    ) is for_async_subagent
 
 
 @patch("EvoScientist.EvoScientist._ensure_chat_model")
