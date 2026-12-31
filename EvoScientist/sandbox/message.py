@@ -138,6 +138,14 @@ def off_reason(state: SandboxState, *, platform: str | None = None) -> str:
 ALLOW_SENTENCE = (
     f"Unattended commands are refused until you allow them: `{consent.ALLOW_COMMAND}`."
 )
+UNREADABLE_SENTENCE = (
+    "Unattended commands are refused: config.yaml cannot be read to see whether "
+    "you allow them. Fix the file."
+)
+_CONSENT_SENTENCES = {
+    consent.Consent.NOT_ANSWERED: ALLOW_SENTENCE,
+    consent.Consent.UNREADABLE: UNREADABLE_SENTENCE,
+}
 
 
 @dataclass(frozen=True)
@@ -171,10 +179,10 @@ class View:
 
     @property
     def message(self) -> str:
-        """The line, how to allow unattended runs while that is not answered,
-        and the notice, for a surface that shows one string; one line each,
-        as the line can end in a link."""
-        parts = [self.line, ALLOW_SENTENCE if self.asks else None, self.notice]
+        """The line, how to allow unattended runs while that is not answered
+        (or cannot be read), and the notice, for a surface that shows one
+        string; one line each, as the line can end in a link."""
+        parts = [self.line, _CONSENT_SENTENCES.get(self.consent), self.notice]
         return "\n".join(p for p in parts if p is not None)
 
     @property
