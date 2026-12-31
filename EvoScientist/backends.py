@@ -41,7 +41,7 @@ from deepagents.backends.protocol import (
 from . import paths, sandbox, shell_syntax
 from .cancellation import bind_cancel_event, current_cancel_event
 from .sandbox import SandboxRefused
-from .sandbox.scope import Kind, listed_files
+from .sandbox.scope import Kind, is_kept, is_link, listed_files
 
 if TYPE_CHECKING:
     from langgraph.types import Command
@@ -4205,7 +4205,7 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
             # link above it (a linked home folder) is not the entry's own.
             if (
                 entry.link is not None
-                and os.path.islink(entry.link)
+                and is_link(entry.link)
                 and any(
                     _same_path(entry.path, p) for p in (self.cwd, *self.cwd.parents)
                 )
@@ -4223,18 +4223,21 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
             f"Blocked: {file_path} is read by a later shell, login or git run, "
             "so file tools do not change it."
         )
-        if not self.sandboxed or (
-            not os.path.lexists(target) and self._commands_may_create(target)
-        ):
+        missing = not os.path.lexists(target)
+        if not self.sandboxed or (missing and self._commands_may_create(target)):
             return f"{blocked} To change it, run a shell command."
-        what = "it"
-        if not (os.path.lexists(target) or self._rules_by_path):
-            # bubblewrap and Landlock refuse an extra path that does not exist.
-            folder = next(p for p in target.parents if os.path.isdir(p))
-            what = f"its folder {folder}"
+        place = target
+        if missing:
+            # The path an approved command can be given: Seatbelt takes the
+            # first missing folder; bubblewrap and Landlock only one that
+            # exists.
+            while not os.path.lexists(place.parent):
+                place = place.parent
+            if not self._rules_by_path:
+                place = place.parent
         return (
             f"{blocked} To change it, run a command with `extra_write_paths` "
-            f"naming {what}; the user approves it."
+            f"naming {'it' if place == target else place}; the user approves it."
         )
 
     @property
@@ -4246,14 +4249,15 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
     def _commands_may_create(self, path: Path) -> bool:
         """Whether the session's commands may create ``path``, which lies in
         the workspace as everything file tools write does: no not-writable
-        entry is it or holds it. bubblewrap does not mount a missing one, so a
-        command can make it there."""
+        entry the launcher keeps is it or holds it. bubblewrap does not mount
+        a missing one, so a command can make it there; Seatbelt goes by the
+        path."""
         scope = self._sandbox.state.scope
         assert scope is not None
         return not any(
             _same_path(p, e.path)
             for e in scope.protected
-            if self._rules_by_path or os.path.lexists(e.path)
+            if is_kept(e, scope) and (self._rules_by_path or os.path.lexists(e.path))
             for p in (path, *path.parents)
         )
 

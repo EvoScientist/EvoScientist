@@ -1,6 +1,7 @@
 """Tests for EvoScientist/backends.py — validate_command, path conversion, resolve_path."""
 
 import asyncio
+import contextlib
 import json
 import locale
 import re
@@ -3529,46 +3530,52 @@ class TestListedFilesInWorkspace:
             assert backend.edit(path, "old", "new").error
         assert dotfile.read_text() == "old"
 
+    # What the refusal names, from the listed folder ("" is the folder, "it"
+    # the file); None is a plain command.
     @pytest.mark.parametrize(
-        ("case", "linux", "macos"),
+        ("path", "exists", "linux", "macos"),
         [
-            ("exists", "it", "it"),
-            # bubblewrap does not mount a missing file; Seatbelt's rule holds.
-            ("missing", None, "it"),
-            # The folder is protected, and an extra path must exist on Linux.
-            ("missing in a listed folder", "its folder", "it"),
-            ("missing in a missing listed folder", None, "it"),
+            ("x", "x", "it", "it"),
+            # bubblewrap mounts nothing over a missing folder.
+            ("x", None, None, ""),
+            # Linux takes no extra path that does not exist yet.
+            ("x", ".", "", "it"),
+            ("sub/x", ".", "", "sub"),
+            # A listed file, not one in a listed folder.
+            (None, None, None, "it"),
         ],
     )
     @pytest.mark.parametrize("launcher", ["bubblewrap", "seatbelt"])
     def test_a_sandboxed_run_names_the_command_for_the_case(
-        self, sandboxed, home, case, linux, macos, launcher
+        self, sandboxed, home, launcher, path, exists, linux, macos
     ):
         from EvoScientist.sandbox.scope import Kind, listed_files
 
-        sandboxed.name = launcher
         listed = [f.entry for f in listed_files()]
-        folder = next(e.path for e in listed if e.kind is Kind.DIR)
-        if case.startswith("missing in"):
-            target = folder / "x"
-            if case == "missing in a listed folder":
-                folder.mkdir(parents=True)
-        else:
-            target = next(e.path for e in listed if e.kind is Kind.FILE)
-        if case == "exists":
-            target.write_text("old")
+        kind = Kind.FILE if path is None else Kind.DIR
+        folder = next(e.path for e in listed if e.kind is kind)
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        if exists is not None:
+            folder.mkdir()
+        if exists == "x":
+            (folder / "x").write_text("old")
+        if path is None:
+            # A listed link to the workspace changes nothing for the others.
+            other = [e.path for e in listed if e.kind is kind][1]
+            with contextlib.suppress(OSError):
+                other.symlink_to(home)
+        sandboxed.name = launcher
         backend = CustomSandboxBackend(root_dir=str(home), virtual_mode=True)
         assert backend.sandboxed
 
-        error = backend.write(target.as_posix(), "new").error
+        error = backend.write((folder / (path or "")).as_posix(), "new").error
 
-        what = linux if launcher == "bubblewrap" else macos
-        if what is None:
+        named = macos if launcher == "seatbelt" else linux
+        if named is None:
             assert "run a shell command" in error
         else:
-            if what == "its folder":
-                what = f"its folder {folder}"
-            assert f"`extra_write_paths` naming {what};" in error
+            place = "it" if named == "it" else folder / named
+            assert f"`extra_write_paths` naming {place};" in error
 
 
 class TestResolvePathDangerous:
