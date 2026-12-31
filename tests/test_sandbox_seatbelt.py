@@ -207,10 +207,13 @@ def test_the_rules_follow_the_scope(tmp_path, home, case, writable, refused, kep
             try:
                 link.symlink_to(target)
             except OSError:
-                pytest.skip("this system does not allow symlinks")
+                pytest.skip("this account may not create symlinks")
     if case.startswith("memories"):
         evo["data_dir"].mkdir(parents=True)
-        evo["memories_dir"].symlink_to(tmp_path)
+        try:
+            evo["memories_dir"].symlink_to(tmp_path)
+        except OSError:
+            pytest.skip("this account may not create symlinks")
     if case == "run folder":
         folders = SessionFolders(ws / "runs" / "r1", ws / "skills", ws / "media")
     elif case == "autoskills":
