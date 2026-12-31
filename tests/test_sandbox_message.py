@@ -172,9 +172,10 @@ def test_the_prompt_names_each_folder_commands_may_write_once(
         research
         + (" (the agent's Python)" if agent == "the research environment" else ""),
         f"the repository's git folder `{resolved(tmp_path / 'repo' / '.git')}`",
-        # Only what is writable on this run: not the missing one, nor the one
+        # The missing one too (made before the first command), but not the one
         # Landlock left out.
-        f"the folders added in `sandbox_writable_paths` (`{resolved(added)}`)",
+        "the folders added in `sandbox_writable_paths` "
+        f"(`{resolved(added)}`, `{resolved(missing)}`)",
     ]
     if agent == "a venv":
         # Inside the work folder: covered by it already, so not named.

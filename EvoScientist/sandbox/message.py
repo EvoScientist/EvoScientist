@@ -187,8 +187,8 @@ def write_folders(state: SandboxState) -> list[str]:
     """The folders besides the work folder and ``$TMPDIR`` that commands may
     write on this run, named for the agent's prompt, from the scope the state
     was decided with (so the text stays the same for the session). A folder
-    from ``sandbox_writable_paths`` is named only while it is writable here:
-    not when missing, nor when Landlock left it out."""
+    from ``sandbox_writable_paths`` is named unless Landlock left it out; a
+    missing one is made before the first command, so it is named too."""
     if state.scope is None:
         return []
     scope = state.scope
@@ -218,7 +218,7 @@ def write_folders(state: SandboxState) -> list[str]:
         f"the agent's Python environment `{p}`" for p in agent if p not in research
     )
     named.extend(f"the repository's git folder `{p}`" for p in paths(Role.GIT))
-    added = [p for p in paths(Role.USER_ADDED) if p.is_dir()]
+    added = paths(Role.USER_ADDED)
     if added:
         listed = ", ".join(f"`{p}`" for p in added)
         named.append(f"the folders added in `sandbox_writable_paths` ({listed})")
