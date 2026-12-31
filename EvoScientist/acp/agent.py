@@ -812,9 +812,10 @@ class EvoScientistAgent:
                 f"The EvoScientist server cannot serve {folder}: {result.error}"
             )
         # The server just answered this folder's registration; the turns run
-        # there, so its sandbox is theirs.
+        # there, so its sandbox is theirs. Kept, not taken: another
+        # registration of the folder may have answered before this read.
         key = Workspace(folder).key
-        off = sandbox_off(self._answers.pop(key, None))
+        off = sandbox_off(self._answers.get(key))
         notice = None if off is None else off.message
         said = self._sandbox_notices.get(key)
         self._sandbox_notices[key] = notice

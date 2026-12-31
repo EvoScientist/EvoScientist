@@ -2962,6 +2962,53 @@ async def test_a_session_whose_commands_run_without_a_sandbox_is_told(
     assert "Another folder's." not in said
 
 
+async def test_two_sessions_opened_at_once_in_one_folder_are_both_told(
+    monkeypatch, tmp_path, config
+):
+    """The second registration can answer before the first one reads its
+    answer: both read the folder's answer, and neither clears the notice."""
+    from EvoScientist.langgraph_dev import manager
+    from EvoScientist.langgraph_dev.registration import ServerExposure
+
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[DONE]] * 2), generated_thread_ids=["s-1", "s-2"]
+    )
+    editor = FakeEditor()
+    agent = await _agent(monkeypatch, config, gateway, editor)
+    off = {"launcher": None, "line": "Sandbox: off.", "notice": "The notice."}
+
+    def serve(_config, _folder):
+        manager.SERVER_EXPOSURE = ServerExposure.of("127.0.0.1", False, off)
+        return ServerResult(served=True)
+
+    registered, second_done = [], asyncio.Event()
+    register = agent._serve
+
+    async def first_reads_last(folder):
+        result = await register(folder)
+        if folder is not None:
+            registered.append(folder)
+            if len(registered) == 1:
+                await second_done.wait()
+            else:
+                second_done.set()
+        return result
+
+    monkeypatch.setattr(manager, "SERVER_EXPOSURE", None)
+    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
+    monkeypatch.setattr(agent, "_serve", first_reads_last)
+    first, second = await asyncio.wait_for(
+        asyncio.gather(
+            agent.new_session(cwd=str(tmp_path)), agent.new_session(cwd=str(tmp_path))
+        ),
+        10,
+    )
+    for session in (first, second):
+        await agent.prompt(session_id=session.session_id, prompt=_text("hi"))
+
+    assert editor.messages().count("Sandbox: off.\nThe notice.") == 2
+
+
 async def test_a_server_started_again_tells_open_sessions_its_new_sandbox(
     monkeypatch, tmp_path, config
 ):
