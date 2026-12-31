@@ -2421,7 +2421,7 @@ def serve(
         session_view(
             dirs,
             dangerous=getattr(config, "dangerous_mode", False),
-            backend=gateway_backend,
+            gateway=runtime_gateways.graph_gateway,
         )
     )
     tid = async_runtime.run_sync(
@@ -3656,7 +3656,7 @@ def _main_callback(
                 view = session_view(
                     session_dirs,
                     dangerous=getattr(config, "dangerous_mode", False),
-                    backend=gateway_backend,
+                    gateway=graph_gateway,
                 )
                 if view is not None and not view.on:
                     logging.getLogger(__name__).warning(view.message)

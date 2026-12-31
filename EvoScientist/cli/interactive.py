@@ -575,7 +575,7 @@ def cmd_interactive(
         from .sandbox_notice import session_view, show_off_once
 
         view = session_view(
-            state["dirs"], dangerous=config.dangerous_mode, backend=gateway_backend
+            state["dirs"], dangerous=config.dangerous_mode, gateway=graph_gateway
         )
         state["sandbox_badge"] = None if view is None else view.badge
         show_off_once(view, state["sandbox_said"], print_sandbox)

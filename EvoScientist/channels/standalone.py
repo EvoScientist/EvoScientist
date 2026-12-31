@@ -46,15 +46,21 @@ async def _create_standalone_agent(
     from ..cli.agent import _load_agent
 
     if config is None or backend == "langgraph_server":
-        return await asyncio.to_thread(
+        agent = await asyncio.to_thread(
             _load_agent, workspace=workspace, graph_gateway=graph_gateway
         )
-    config = copy.copy(config)
-    config.enable_async_subagents = False
-    agent = await asyncio.to_thread(
-        _load_agent, workspace=workspace, config=config, graph_gateway=graph_gateway
-    )
-    # The turns run here: this runner's own sandbox, logged only when off.
+    else:
+        config = copy.copy(config)
+        config.enable_async_subagents = False
+        agent = await asyncio.to_thread(
+            _load_agent, workspace=workspace, config=config, graph_gateway=graph_gateway
+        )
+    from ..gateway.types import runs_in_process
+
+    if config is None or not runs_in_process(graph_gateway):
+        return agent
+    # The turns run here (also when the server backend fell back to this
+    # process): this runner's own sandbox, logged only when off.
     from ..backends import session_sandbox_state
     from ..paths import SessionDirs
     from ..sandbox.message import view

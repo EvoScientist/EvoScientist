@@ -10,12 +10,15 @@ from ..sandbox.message import View
 from ..sandbox.state import SandboxState
 
 
-def session_view(dirs: Any, *, dangerous: bool, backend: str | None) -> View | None:
-    """The sandbox of the process that runs this session's turns: this
-    process's for an in-process agent (reading it decides it, as the agent
-    build does), the server's registration answer when the turns run there
+def session_view(dirs: Any, *, dangerous: bool, gateway: Any) -> View | None:
+    """The sandbox of the process that runs this session's turns, as
+    *gateway* runs them: this process's for an in-process agent (reading it
+    decides it, as the agent build does; also when the server backend fell
+    back to it), the server's registration answer when the turns run there
     (None from an older server)."""
-    if backend == "langgraph_server":
+    from ..gateway.types import runs_in_process
+
+    if not runs_in_process(gateway):
         from ..langgraph_dev import manager
 
         exposure = manager.SERVER_EXPOSURE

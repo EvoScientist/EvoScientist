@@ -417,13 +417,20 @@ def test_one_shot_new_thread_keeps_launch_dirs(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("backend", "off"), [("local", True), ("langgraph_server", False)]
+    ("backend", "on_server", "off"),
+    [
+        ("local", False, True),
+        ("langgraph_server", True, False),
+        # The server did not come up: the turns run in this process.
+        ("langgraph_server", False, True),
+    ],
+    ids=["local", "server", "server fell back"],
 )
 def test_one_shot_says_the_sandbox_of_the_process_running_its_turns(
-    monkeypatch, tmp_path, caplog, backend, off
+    monkeypatch, tmp_path, caplog, backend, on_server, off
 ):
-    """This process's sandbox is off (the tests' default); the server, whose
-    registration answered "on", runs the turns on the server backend."""
+    """This process's sandbox is off (the tests' default); the server's
+    registration answered "on"."""
     from EvoScientist.langgraph_dev import manager
     from EvoScientist.langgraph_dev.registration import ServerExposure
     from EvoScientist.sandbox import message
@@ -436,7 +443,12 @@ def test_one_shot_says_the_sandbox_of_the_process_running_its_turns(
     )
     with caplog.at_level("WARNING", logger="EvoScientist.cli.commands"):
         _run_prompt(
-            monkeypatch, _config(), thread_id=None, stored=None, backend=backend
+            monkeypatch,
+            _config(),
+            thread_id=None,
+            stored=None,
+            backend=backend,
+            executes_on_server=on_server,
         )
 
     # Logged when off, never printed next to the answer.

@@ -833,7 +833,9 @@ def run_textual_interactive(
             from .sandbox_notice import session_view, show_off_once
 
             view = session_view(
-                self._dirs, dangerous=config.dangerous_mode, backend=gateway_backend
+                self._dirs,
+                dangerous=config.dangerous_mode,
+                gateway=self._graph_gateway(),
             )
             self._sandbox_badge = None if view is None else view.badge
 
