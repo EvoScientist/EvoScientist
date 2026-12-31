@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import re
 from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import Any
 
@@ -10,13 +11,78 @@ from langchain_core.callbacks import (
     AsyncCallbackManagerForLLMRun,
     CallbackManagerForLLMRun,
 )
-from langchain_core.messages import BaseMessage
+from langchain_core.messages import BaseMessage, ToolCallChunk
 from langchain_core.outputs import ChatGenerationChunk, ChatResult
 
 from .patches import _OpenAICompatContent
 
+# A reply's calls so far by index and id, the latest last: the name, and the
+# arguments without the text of their strings.
+_Begun = dict[Any, dict[str, tuple[str, str]]]
 
-class OpenAICompatContentMixin:
+# A JSON string, also one that has not ended yet.
+_STRING = re.compile(r'"(?:[^"\\]|\\.)*+("?)')
+
+
+def _begins_call(fragment: ToolCallChunk, latest: tuple[str, str] | None) -> bool:
+    """Whether a fragment with an unknown id begins a call, or goes on with the
+    latest one at its index."""
+    if latest is None:
+        return bool(fragment["id"])
+    if not fragment["id"] or not fragment["name"]:
+        return False
+    name, args = latest
+    if fragment["name"] != name:
+        return True
+    if not args.strip():
+        return not fragment["args"]
+    # The server may repeat the name too: a call has ended when its brackets closed.
+    return args.count("{") <= args.count("}")
+
+
+def _join_call_fragments(
+    chunk: ChatGenerationChunk, begun: _Begun
+) -> ChatGenerationChunk:
+    """Give every fragment of a streamed call the call's id, and its name only once.
+
+    LangChain joins fragments by index and id, and adds up their names.
+    """
+    for call in getattr(chunk.message, "tool_call_chunks", ()):
+        # Without an index it is a whole call.
+        calls = {} if call["index"] is None else begun.setdefault(call["index"], {})
+        if call["id"] and "" in calls:
+            calls[call["id"]] = calls.pop("")  # the call began without its id
+        latest = next(reversed(calls), "")
+        if call["id"] not in calls and not _begins_call(call, calls.get(latest)):
+            call["id"] = latest
+        name, args = calls.pop(call["id"], ("", ""))
+        if call["name"] in ("", name):
+            call["name"] = None
+        args = _STRING.sub(lambda s: "" if s[1] else '"', args + (call["args"] or ""))
+        calls[call["id"]] = name + (call["name"] or ""), args
+    return chunk
+
+
+class StreamedCallsMixin:
+    """Keep the fragments of a streamed tool call together.
+
+    Some servers send a new id (LM Studio), the name again or both with every one.
+    """
+
+    def _stream(self, *args: Any, **kwargs: Any) -> Iterator[ChatGenerationChunk]:
+        begun: _Begun = {}
+        for chunk in super()._stream(*args, **kwargs):  # type: ignore[attr-defined]
+            yield _join_call_fragments(chunk, begun)
+
+    async def _astream(
+        self, *args: Any, **kwargs: Any
+    ) -> AsyncIterator[ChatGenerationChunk]:
+        begun: _Begun = {}
+        async for chunk in super()._astream(*args, **kwargs):  # type: ignore[attr-defined]
+            yield _join_call_fragments(chunk, begun)
+
+
+class OpenAICompatContentMixin(StreamedCallsMixin):
     """Normalize message content before calling an OpenAI-compatible model."""
 
     def _content_compat(self) -> _OpenAICompatContent:
@@ -96,9 +162,21 @@ class OpenAICompatContentMixin:
 
 
 @functools.cache
-def _content_compat_class(cls: type) -> type:
-    """The mixin applied to *cls*, built once per base class."""
-    return type(f"Evo{cls.__name__}", (OpenAICompatContentMixin, cls), {})
+def _mixed_class(mixin: type, cls: type) -> type:
+    """*mixin* applied to *cls*, keeping the identity that libraries and traces read."""
+    return type(cls.__name__, (mixin, cls), {"__module__": cls.__module__})
+
+
+def mix_in(mixin: type, model: Any) -> bool:
+    """Give *model* the methods of *mixin*, if it can take them."""
+    cls = type(model)
+    if getattr(cls, "_generate", None) is None:
+        # Not a chat model, or one whose methods live on the instance: a
+        # mixin cannot take those over.
+        return False
+    if not issubclass(cls, mixin):
+        model.__class__ = _mixed_class(mixin, cls)
+    return True
 
 
 def as_content_compat_model(model: Any, *, hoist_tool_media: bool = True) -> Any:
@@ -111,13 +189,8 @@ def as_content_compat_model(model: Any, *, hoist_tool_media: bool = True) -> Any
     the model's ``__dict__``, so a copy shares what the model it was
     copied from learned about the media its endpoint refuses.
     """
-    cls = type(model)
-    if getattr(cls, "_generate", None) is None:
-        # Not a chat model, or one whose methods live on the instance: a
-        # mixin cannot take those over.
+    if not mix_in(OpenAICompatContentMixin, model):
         return model
-    if not issubclass(cls, OpenAICompatContentMixin):
-        model.__class__ = _content_compat_class(cls)
     profile = getattr(model, "profile", None)
     model.__dict__["_evosci_content_compat"] = _OpenAICompatContent(
         profile if isinstance(profile, Mapping) else None,

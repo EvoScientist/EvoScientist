@@ -318,12 +318,12 @@ class SubAgentWidget(Vertical):
     def asks(self, action_requests: list[dict]) -> bool:
         """Whether an approval's *action_requests* name a call of this box that has no result."""
         asked = [
-            (request.get("name"), request.get("args") or {})
+            request.get("tool_call_id")
             for request in action_requests
             if isinstance(request, dict)
         ]
         return any(
-            tw._status == "running" and (tw._tool_name, tw._tool_args) in asked
+            tw._status == "running" and tw._tool_id in asked
             for tw in self._tool_widgets.values()
         )
 

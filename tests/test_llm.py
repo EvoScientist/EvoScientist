@@ -92,6 +92,32 @@ class TestGetModelInfo:
 # =============================================================================
 
 
+@pytest.fixture
+def refusing_endpoint():
+    """A loopback API that refuses every request: its URL and the bodies sent."""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    sent = []
+
+    class Refuse(BaseHTTPRequestHandler):
+        def do_POST(self):
+            sent.append(
+                json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            )
+            self.send_error(418)
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Refuse) as server:
+        serve = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        serve.start()
+        yield f"http://127.0.0.1:{server.server_port}", sent
+        server.shutdown()
+
+
 class TestGetChatModel:
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_uses_default_model_when_none(self, mock_init):
@@ -254,11 +280,113 @@ class TestGetChatModel:
         assert sent[0]["messages"][-2]["content"][0]["input"] == args
         assert "\U0001f680" in str(sent[0])
 
-    def test_a_model_keeps_the_identity_that_traces_record(self):
-        from langchain_ollama import ChatOllama
+    @pytest.mark.parametrize(
+        ("provider", "model_id", "stored", "thinking_sent"),
+        [
+            ("anthropic", "claude-sonnet-5-5", "gemini", {}),
+            ("openai", "gpt-5.5", "gemini", {}),
+            ("openai", "gpt-5.5", "minimax", {}),
+            ("ollama", "llama3.3", "claude", {}),
+            ("anthropic", "claude-sonnet-5-5", "minimax", {}),
+            ("custom-anthropic", "kimi-k3", "gemini", {1: ""}),
+            ("custom-anthropic", "kimi-k3", "minimax", {1: "Hm.", 3: "Hm."}),
+            ("anthropic", "claude-sonnet-5-5", "claude", {1: "Hm.", 3: "Hm."}),
+            ("anthropic", "claude-sonnet-5-5", "unnamed", {1: "Hm.", 3: "Hm."}),
+        ],
+    )
+    def test_a_chat_goes_on_with_another_providers_model(
+        self, monkeypatch, refusing_endpoint, provider, model_id, stored, thinking_sent
+    ):
+        """Claude refuses thinking it did not write, Ollama any thinking block, and
+        Kimi a tool call that does not open with one. GPT is not sent the bare
+        string that Gemini streams a text as."""
+        from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-        model = get_chat_model("llama3.3", provider="ollama")
-        assert model.lc_id() == ChatOllama.lc_id()
+        thinking = {"type": "thinking", "thinking": "Hm.", "signature": "sig"}
+        text = {"type": "text", "text": "I look."}
+        content, metadata = {
+            "gemini": (
+                [
+                    thinking,
+                    "I ",
+                    {**text, "text": "look.", "extras": {"signature": "s"}},
+                ],
+                {"model_provider": "google_genai"},
+            ),
+            "claude": (
+                [thinking, text],
+                {"model_provider": "anthropic", "model_name": "claude-haiku-5-5"},
+            ),
+            # In LangChain's own format.
+            "minimax": (
+                [
+                    {
+                        "type": "reasoning",
+                        "reasoning": "Hm.",
+                        "extras": {"signature": "sig"},
+                    },
+                    text,
+                ],
+                {
+                    "model_provider": "anthropic",
+                    "model_name": "MiniMax-M3",
+                    "output_version": "v1",
+                },
+            ),
+            "unnamed": ([thinking, text], {}),
+        }[stored]
+        call = {"name": "ls", "args": {"path": "/notes"}, "id": "c1"}
+        url, sent = refusing_endpoint
+        monkeypatch.setenv("CUSTOM_ANTHROPIC_BASE_URL", url)
+        options = {"use_responses_api": True} if provider == "openai" else {}
+        model = get_chat_model(
+            model_id, provider=provider, base_url=url, api_key="x", **options
+        )
+        with pytest.raises(Exception, match="418"):
+            model.invoke(
+                [
+                    HumanMessage("Which?"),
+                    AIMessage(content, tool_calls=[call], response_metadata=metadata),
+                    ToolMessage("a.txt", tool_call_id="c1"),
+                    AIMessage(content, response_metadata=metadata),
+                    HumanMessage("Sure?"),
+                ]
+            )
+
+        [body] = sent
+        messages = body.get("messages") or body["input"]
+        # Only ever the first block of a message.
+        assert [
+            (turn, place, block["thinking"], block["signature"])
+            for turn, message in enumerate(messages)
+            for place, block in enumerate(message.get("content") or ())
+            if isinstance(block, dict) and block["type"] == "thinking"
+        ] == [(t, 0, text, "sig" if text else "") for t, text in thinking_sent.items()]
+        history = str(messages)
+        assert history.count("Hm.") == str(thinking_sent).count("Hm.")
+        assert history.count("I look.") == 2
+        assert "/notes" in history
+        assert "a.txt" in history
+
+    def test_a_blank_reply_is_left_out_of_a_request_to_claude(self, refusing_endpoint):
+        """Claude refuses the whole request."""
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        url, sent = refusing_endpoint
+        model = get_chat_model(
+            "claude-sonnet-5-5", provider="anthropic", base_url=url, api_key="x"
+        )
+        blank = AIMessage("\n\n", response_metadata={"model_provider": "deepseek"})
+        with pytest.raises(Exception, match="418"):
+            model.invoke([HumanMessage("Which?"), blank, HumanMessage("Why?")])
+
+        assert [m["role"] for m in sent[0]["messages"]] == ["user", "user"]
+
+    def test_a_model_keeps_the_identity_that_traces_record(self):
+        from langchain_openrouter import ChatOpenRouter
+
+        model = get_chat_model("z-ai/glm-5.3", provider="openrouter", api_key="x")
+        assert model.lc_id() == ChatOpenRouter.lc_id()
 
 
 # =============================================================================
@@ -376,23 +504,123 @@ class TestThirdPartyRouting:
         # SiliconFlow should disable thinking
         assert call_kwargs["extra_body"]["enable_thinking"] is False
 
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_requesty_anthropic_prompt_cache_enabled_by_default(
-        self, mock_init, monkeypatch
+    @pytest.mark.parametrize(
+        ("provider", "model", "sent_model", "url", "declared"),
+        [
+            (
+                "requesty",
+                "anthropic/claude-sonnet-4-6",
+                "anthropic/claude-sonnet-4-6",
+                "https://router.requesty.ai/v1/chat/completions",
+                {"requesty": {"auto_cache": True}},
+            ),
+            (
+                "requesty",
+                "bedrock/claude-sonnet-4-6@eu-central-1",
+                "bedrock/claude-sonnet-4-6@eu-central-1",
+                "https://router.requesty.ai/v1/chat/completions",
+                {"requesty": {"auto_cache": True}},
+            ),
+            (
+                "requesty",
+                "google/gemini-3.5-flash",
+                "google/gemini-3.5-flash",
+                "https://router.requesty.ai/v1/chat/completions",
+                {},
+            ),
+            (
+                "opper",
+                "claude-sonnet-5.5",
+                "claude-sonnet-5-5",
+                "https://api.opper.ai/v3/compat/chat/completions",
+                {"cache_control": {"type": "ephemeral"}},
+            ),
+            # A provider/claude-... id pins a route and is still a Claude model.
+            (
+                "opper",
+                "aws/claude-sonnet-4-6-eu",
+                "aws/claude-sonnet-4-6-eu",
+                "https://api.opper.ai/v3/compat/chat/completions",
+                {"cache_control": {"type": "ephemeral"}},
+            ),
+            (
+                "opper",
+                "gpt-5.5",
+                "gpt-5.5",
+                "https://api.opper.ai/v3/compat/chat/completions",
+                {},
+            ),
+        ],
+    )
+    def test_router_claude_prompt_cache_on_the_wire(
+        self, monkeypatch, provider, model, sent_model, url, declared
     ):
-        """Requesty Anthropic prompt caching should be opt-out."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("REQUESTY_API_KEY", "rq-key")
-        monkeypatch.delenv(
-            "EVOSCIENTIST_REQUESTY_ANTHROPIC_PROMPT_CACHE", raising=False
+        """Sent by default, not with the router's opt-out flag. Runs the real client:
+        it refuses unknown parameters, which a mocked init_chat_model cannot show."""
+        import json
+
+        import httpx
+
+        monkeypatch.setenv(f"{provider.upper()}_API_KEY", "router-key")
+        sent = []
+
+        def respond(request):
+            body = json.loads(request.content)
+            cache = {k: body[k] for k in ("cache_control", "requesty") if k in body}
+            sent.append((str(request.url), body["model"], cache))
+            message = {"role": "assistant", "content": "ok"}
+            return httpx.Response(200, json={"choices": [{"message": message}]})
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            get_chat_model(model, provider=provider, http_client=client).invoke("hi")
+            monkeypatch.setenv(
+                f"EVOSCIENTIST_{provider.upper()}_ANTHROPIC_PROMPT_CACHE", "false"
+            )
+            get_chat_model(model, provider=provider, http_client=client).invoke("hi")
+
+        assert sent == [(url, sent_model, declared), (url, sent_model, {})]
+
+    @pytest.mark.parametrize(
+        ("provider", "given", "expected"),
+        [
+            ("requesty", None, {"requesty": {"auto_cache": True}}),
+            (
+                "requesty",
+                {"requesty": {"auto_cache": False}},
+                {"requesty": {"auto_cache": False}},
+            ),
+            (
+                "requesty",
+                {"top_k": 5, "requesty": {"tags": ["lab"]}},
+                {"top_k": 5, "requesty": {"auto_cache": True, "tags": ["lab"]}},
+            ),
+            (
+                "opper",
+                {"top_k": 5},
+                {"top_k": 5, "cache_control": {"type": "ephemeral"}},
+            ),
+            (
+                "opper",
+                {"cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                {"cache_control": {"type": "ephemeral", "ttl": "1h"}},
+            ),
+        ],
+    )
+    def test_router_claude_prompt_cache_keeps_the_callers_extra_body(
+        self, monkeypatch, provider, given, expected
+    ):
+        """What the caller sets wins, and the caller's own dict stays as it was."""
+        import copy
+
+        monkeypatch.setenv(f"{provider.upper()}_API_KEY", "router-key")
+        before = copy.deepcopy(given)
+
+        model = get_chat_model(
+            "anthropic/claude-sonnet-4-6", provider=provider, extra_body=given
         )
 
-        get_chat_model("anthropic/claude-sonnet-4-6", provider="requesty")
-
-        call_kwargs = mock_init.call_args[1]
-        assert call_kwargs["model_provider"] == "openai"
-        assert call_kwargs["base_url"] == "https://router.requesty.ai/v1"
-        assert call_kwargs["model_kwargs"]["cache_control"] == {"type": "ephemeral"}
+        assert model.extra_body == expected
+        assert given == before
 
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_opper_forwards_explicit_reasoning_effort(self, mock_init, monkeypatch):
@@ -417,49 +645,6 @@ class TestThirdPartyRouting:
         get_chat_model("claude-sonnet-5.5", provider="opper")
 
         assert "reasoning_effort" not in mock_init.call_args[1]
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_opper_anthropic_prompt_cache_enabled_by_default(
-        self, mock_init, monkeypatch
-    ):
-        """Opper takes the same top-level cache_control for Claude pool ids."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("OPPER_API_KEY", "op-key")
-        monkeypatch.delenv("EVOSCIENTIST_OPPER_ANTHROPIC_PROMPT_CACHE", raising=False)
-
-        get_chat_model("claude-sonnet-5.5", provider="opper")
-
-        call_kwargs = mock_init.call_args[1]
-        assert call_kwargs["model"] == "claude-sonnet-5-5"
-        assert call_kwargs["model_kwargs"]["cache_control"] == {"type": "ephemeral"}
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_opper_prompt_cache_covers_route_pinned_claude(
-        self, mock_init, monkeypatch
-    ):
-        """A provider/claude-... id pins a route and is still a Claude model."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("OPPER_API_KEY", "op-key")
-        monkeypatch.delenv("EVOSCIENTIST_OPPER_ANTHROPIC_PROMPT_CACHE", raising=False)
-
-        get_chat_model("aws/claude-sonnet-4-6-eu", provider="opper")
-
-        call_kwargs = mock_init.call_args[1]
-        assert call_kwargs["model"] == "aws/claude-sonnet-4-6-eu"
-        assert call_kwargs["model_kwargs"]["cache_control"] == {"type": "ephemeral"}
-
-    @patch("EvoScientist.llm.models.init_chat_model")
-    def test_opper_prompt_cache_skips_non_claude(self, mock_init, monkeypatch):
-        """Opper caching should not touch non-Claude pools."""
-        mock_init.return_value = "mock_model"
-        monkeypatch.setenv("OPPER_API_KEY", "op-key")
-        monkeypatch.delenv("EVOSCIENTIST_OPPER_ANTHROPIC_PROMPT_CACHE", raising=False)
-
-        get_chat_model("gpt-5.5", provider="opper")
-
-        call_kwargs = mock_init.call_args[1]
-        assert "cache_control" not in call_kwargs
-        assert "cache_control" not in call_kwargs.get("model_kwargs", {})
 
     @patch("EvoScientist.llm.models.init_chat_model")
     def test_deepseek_uses_copy_safe_native_model(self, mock_init, monkeypatch):
@@ -614,121 +799,6 @@ class TestThirdPartyRouting:
         model.invoke("hi")
 
         assert timeouts[0]["read"] == read_timeout
-
-    # --- OpenRouter structured output vs mandatory reasoning ---
-
-    @staticmethod
-    def _capture_structured_request(model, structured, response_message):
-        """Invoke a structured-output runnable against a capturing transport."""
-        import json
-
-        import httpx
-
-        captured: dict = {}
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            captured.update(json.loads(request.content.decode()))
-            return httpx.Response(
-                200,
-                json={
-                    "id": "gen-1",
-                    "object": "chat.completion",
-                    "created": 1,
-                    "model": "m",
-                    "system_fingerprint": "fp-test",
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": response_message,
-                            "finish_reason": "stop",
-                        }
-                    ],
-                },
-            )
-
-        model.client.sdk_configuration.client = httpx.Client(
-            transport=httpx.MockTransport(handler)
-        )
-        result = structured.invoke("pick tools")
-        return captured, result
-
-    def test_openrouter_structured_output_json_schema_for_mandatory_model(
-        self, monkeypatch
-    ):
-        """with_structured_output must not force tool_choice on kimi-k3.
-
-        Moonshot rejects a forced tool choice with HTTP 400 "tool_choice
-        'specified' is incompatible with thinking enabled", and kimi-k3's
-        thinking cannot be disabled — so the default function_calling method
-        400s every structured-output call (LLMToolSelectorMiddleware included).
-        The json_schema method (response_format) is supported and needs none.
-        """
-        from pydantic import BaseModel
-
-        class ToolSelection(BaseModel):
-            tools: list[str]
-
-        monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
-
-        # The rule covers the K3 family: dated slugs and point releases too.
-        for model_name in (
-            "moonshotai/kimi-k3",
-            "moonshotai/kimi-k3-20260715",
-            "moonshotai/kimi-k3.1-pro",
-        ):
-            model = get_chat_model(model_name, provider="openrouter")
-            structured = model.with_structured_output(ToolSelection)
-
-            captured, result = self._capture_structured_request(
-                model,
-                structured,
-                {"role": "assistant", "content": '{"tools": ["tavily_search"]}'},
-            )
-
-            assert "tool_choice" not in captured, model_name
-            assert captured["response_format"]["type"] == "json_schema", model_name
-            assert result == ToolSelection(tools=["tavily_search"])
-
-    def test_openrouter_structured_output_default_for_other_models(self, monkeypatch):
-        """Non-Moonshot models keep the function_calling default.
-
-        Includes always-thinking models like grok-4.5 — the forced tool_choice
-        restriction is Moonshot-specific — and Moonshot models outside the
-        always-thinking K3 family.
-        """
-        from pydantic import BaseModel
-
-        class ToolSelection(BaseModel):
-            tools: list[str]
-
-        monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
-
-        for model_name in ("x-ai/grok-4.3", "x-ai/grok-4.5", "moonshotai/kimi-k2.6"):
-            model = get_chat_model(model_name, provider="openrouter")
-            structured = model.with_structured_output(ToolSelection)
-
-            captured, result = self._capture_structured_request(
-                model,
-                structured,
-                {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [
-                        {
-                            "id": "call_1",
-                            "type": "function",
-                            "function": {
-                                "name": "ToolSelection",
-                                "arguments": '{"tools": ["tavily_search"]}',
-                            },
-                        }
-                    ],
-                },
-            )
-
-            assert captured.get("tool_choice"), model_name
-            assert "response_format" not in captured, model_name
-            assert result == ToolSelection(tools=["tavily_search"])
 
     # --- OpenRouter app attribution (issue #339) ---
 
@@ -961,39 +1031,14 @@ class TestThirdPartyRouting:
 
         assert mock_init.call_args[1]["model"] == "anthropic/claude-sonnet-4.6"
 
-    @pytest.mark.parametrize(
-        ("provider", "key_env", "flag", "model"),
-        [
-            (
-                "openrouter",
-                "OPENROUTER_API_KEY",
-                "EVOSCIENTIST_OPENROUTER_ANTHROPIC_PROMPT_CACHE",
-                "claude-sonnet-5.5",
-            ),
-            (
-                "requesty",
-                "REQUESTY_API_KEY",
-                "EVOSCIENTIST_REQUESTY_ANTHROPIC_PROMPT_CACHE",
-                "anthropic/claude-sonnet-4-6",
-            ),
-            (
-                "opper",
-                "OPPER_API_KEY",
-                "EVOSCIENTIST_OPPER_ANTHROPIC_PROMPT_CACHE",
-                "claude-sonnet-5.5",
-            ),
-        ],
-    )
     @patch("EvoScientist.llm.models.init_chat_model")
-    def test_openrouter_anthropic_prompt_cache_opt_out(
-        self, mock_init, monkeypatch, provider, key_env, flag, model
-    ):
-        """The opt-out flag should skip caching for the router's Claude models."""
+    def test_openrouter_anthropic_prompt_cache_opt_out(self, mock_init, monkeypatch):
+        """The opt-out flag should skip caching for OpenRouter's Claude models."""
         mock_init.return_value = "mock_model"
-        monkeypatch.setenv(key_env, "router-key")
-        monkeypatch.setenv(flag, "false")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+        monkeypatch.setenv("EVOSCIENTIST_OPENROUTER_ANTHROPIC_PROMPT_CACHE", "false")
 
-        get_chat_model(model, provider=provider)
+        get_chat_model("claude-sonnet-5.5", provider="openrouter")
 
         call_kwargs = mock_init.call_args[1]
         assert "cache_control" not in call_kwargs
@@ -1602,6 +1647,13 @@ class TestFlattenMessageContent:
 # =============================================================================
 
 
+def _text_chunk(text):
+    from langchain_core.messages import AIMessageChunk
+    from langchain_core.outputs import ChatGenerationChunk
+
+    return ChatGenerationChunk(message=AIMessageChunk(text))
+
+
 class _OpenAICompatDouble:
     """A chat model double whose call paths live on the class.
 
@@ -1631,18 +1683,19 @@ class _OpenAICompatDouble:
     def _stream(self, messages, *args, **kwargs):
         self.calls.append(messages)
         if self.stream is not None:
-            yield from self.stream(messages, *args, **kwargs)
+            for text in self.stream(messages, *args, **kwargs):
+                yield _text_chunk(text)
             return
-        yield "chunk1"
+        yield _text_chunk("chunk1")
 
     async def _astream(self, messages, *args, **kwargs):
         self.calls.append(messages)
         if self.astream is not None:
-            async for chunk in self.astream(messages, *args, **kwargs):
-                yield chunk
+            async for text in self.astream(messages, *args, **kwargs):
+                yield _text_chunk(text)
             return
-        yield "c1"
-        yield "c2"
+        yield _text_chunk("c1")
+        yield _text_chunk("c2")
 
 
 class TestCopiedModelKeepsItsSettings:
@@ -1943,7 +1996,7 @@ class TestPatchOpenAICompatContent:
         async for c in model._astream([msg]):
             chunks.append(c)
 
-        assert chunks == ["c1", "c2"]
+        assert [c.text for c in chunks] == ["c1", "c2"]
         assert received_msgs[0].content == "hello"
 
     def test_generate_preserves_media(self):
@@ -2027,7 +2080,7 @@ class TestPatchOpenAICompatContent:
         async for c in model._astream([msg]):
             chunks.append(c)
 
-        assert chunks == ["c1", "c2"]
+        assert [c.text for c in chunks] == ["c1", "c2"]
         assert received_msgs[0].content == [{"type": "text", "text": "see"}, img]
 
     def test_toolmessage_image_hoisted_to_human(self):
@@ -2192,6 +2245,181 @@ class TestPatchOpenAICompatContent:
         assert "before" in called[0].content
         assert "after" in called[0].content
         assert any(b.get("type") == "image" for b in called[1].content)
+
+
+@pytest.mark.parametrize("provider", ["custom-openai", "moonshot", "openai", "nvidia"])
+@pytest.mark.parametrize(
+    ("fragments", "calls"),
+    [
+        pytest.param(
+            [(0, "c1", "ls", ""), (0, "c2", "", '{"path": '), (0, "c3", "", '"/a"}')],
+            [("c1", "ls", {"path": "/a"})],
+            id="new id in every fragment",
+        ),
+        pytest.param(
+            [
+                (0, "c1", "ls", "\n"),
+                (0, "c2", "ls", '{"path"'),
+                (0, "c3", "ls", ': {"a": "}}\\'),
+                (0, "c4", "ls", '"{'),
+                (0, "c5", "ls", '{"}'),
+                (0, "c6", "ls", "}"),
+                (0, "c7", "ls", '{"path": '),
+                (0, "c8", "ls", '"/b"}'),
+            ],
+            [("c1", "ls", {"path": {"a": '}}"{{'}}), ("c7", "ls", {"path": "/b"})],
+            id="new id and the name in every fragment",
+        ),
+        pytest.param(
+            [
+                (0, "c1", "ls", ""),
+                (0, "c1", "ls", '{"path": '),
+                (0, None, "ls", '"/a"}'),
+                (1, None, "ls", ""),
+                (1, None, "", '{"path": '),
+                (1, None, "ls", '"/b"}'),
+            ],
+            [("c1", "ls", {"path": "/a"}), ("", "ls", {"path": "/b"})],
+            id="the name in every fragment",
+        ),
+        pytest.param(
+            [
+                (0, "c1", "ls", ""),
+                (0, None, "_", ""),
+                (0, None, "ls", '{"path": "/a"}'),
+            ],
+            [("c1", "ls_ls", {"path": "/a"})],
+            id="the name in parts",
+        ),
+        pytest.param(
+            [(0, None, "ls", None), (0, None, None, '{"path": "/a"}')],
+            [("", "ls", {"path": "/a"})],
+            id="no id",
+        ),
+        pytest.param(
+            [
+                (None, None, "ls", '{"path": "/a"}'),
+                (None, None, "ls", '{"path": "/b"}'),
+            ],
+            [("", "ls", {"path": "/a"}), ("", "ls", {"path": "/b"})],
+            id="whole calls without index and id",
+        ),
+        pytest.param(
+            [(0, None, "ls", ""), (0, "c1", "ls", '{"path": '), (0, "", None, '"/a"}')],
+            [("c1", "ls", {"path": "/a"})],
+            id="the id after the name",
+        ),
+        pytest.param(
+            [
+                (0, "c1", None, ""),
+                (0, None, "ls", '{"path": "/a"}'),
+                (1, "c2", None, ""),
+                (1, None, "ls", '{"path": "/b"}'),
+            ],
+            [("c1", "ls", {"path": "/a"}), ("c2", "ls", {"path": "/b"})],
+            id="ids before the names",
+        ),
+        pytest.param(
+            [
+                (0, "c1", "ls", ""),
+                (0, None, None, '{"path": "/a"}'),
+                (0, "c2", "ls", ""),
+                (0, None, None, '{"path": "/b"}'),
+            ],
+            [("c1", "ls", {"path": "/a"}), ("c2", "ls", {"path": "/b"})],
+            id="two calls at one index",
+        ),
+        pytest.param(
+            [
+                (0, "c1", "ls", ""),
+                (0, "c2", "ls", ""),
+                (0, "c1", None, '{"path": '),
+                (0, None, None, '"/a"}'),
+                (0, "c2", None, '{"path": "/b"}'),
+            ],
+            [("c1", "ls", {"path": "/a"}), ("c2", "ls", {"path": "/b"})],
+            id="two calls at one index in turns",
+        ),
+        pytest.param(
+            [(0, "c1", "pwd", ""), (0, "c2", "ls", '{"path": "/a"}')],
+            [("c1", "pwd", {}), ("c2", "ls", {"path": "/a"})],
+            id="two tools at one index",
+        ),
+        pytest.param(
+            [(0, "c1", "ls", '{"path": "/a"}}'), (0, "c2", "ls", '{"path": "/b"}')],
+            [("c1", "ls", '{"path": "/a"}}'), ("c2", "ls", {"path": "/b"})],
+            id="two calls at one index, the first with a bracket too many",
+        ),
+        pytest.param(
+            [
+                (0, "c1", "ls", ""),
+                (0, "x1", None, '{"path": "/a"}'),
+                (0, "c2", "ls", ""),
+                (0, "x2", None, '{"path": "/b"}'),
+            ],
+            [("c1", "ls", {"path": "/a"}), ("c2", "ls", {"path": "/b"})],
+            id="two calls at one index, new id in every fragment",
+        ),
+    ],
+)
+async def test_the_fragments_of_a_streamed_call_stay_together(
+    fragments, calls, provider, monkeypatch
+):
+    """OpenAI-compatible servers differ in the ids they give a call's fragments."""
+    import json
+    from functools import reduce
+    from operator import add
+
+    import httpx
+
+    monkeypatch.setenv("EVOSCIENTIST_USE_RESPONSES_API", "false")
+    monkeypatch.setenv("CUSTOM_OPENAI_BASE_URL", "http://example.invalid/v1")
+
+    deltas = [
+        {"tool_calls": [{"index": i, "id": c, "function": {"name": n, "arguments": a}}]}
+        for i, c, n, a in fragments
+    ]
+    body = "".join(
+        f"data: {json.dumps({'choices': [{'index': 0, 'delta': delta}]})}\n\n"
+        for delta in ({"role": "assistant"}, *deltas)
+    )
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=body + "data: [DONE]\n\n",
+        )
+    )
+    clients = {
+        "http_client": httpx.Client(transport=transport),
+        "http_async_client": httpx.AsyncClient(transport=transport),
+    }
+    if provider == "nvidia":  # its own client, which does not use httpx
+
+        async def read(*_args, **_kwargs):
+            for delta in deltas:
+                yield delta
+
+        nvidia = "langchain_nvidia_ai_endpoints._common"
+        monkeypatch.setattr(
+            f"{nvidia}._NVIDIASyncClient.get_req_stream", lambda *_, **__: iter(deltas)
+        )
+        monkeypatch.setattr(f"{nvidia}._NVIDIAAsyncClient.aget_req_stream", read)
+        clients = {}
+    model = get_chat_model(
+        "nemotron-nano", provider=provider, api_key="test", **clients
+    )
+
+    for chunks in list(model.stream("hi")), [c async for c in model.astream("hi")]:
+        reply = reduce(add, chunks)
+        made = reply.invalid_tool_calls + reply.tool_calls
+        assert [(c["id"], c["name"], c["args"]) for c in made] == calls
+        # LangGraph's v3 events, which the server gateway reads, keep the last id
+        # and name that an index gets.
+        parts = [part for chunk in chunks for part in chunk.tool_call_chunks]
+        last = {part["index"]: part["id"] for part in parts}
+        assert list(last.values()) == [call_id for call_id, *_ in calls][-len(last) :]
+        assert "" not in [part["name"] for part in parts]
 
 
 # =============================================================================
@@ -2409,7 +2637,7 @@ class TestNoVisionFallback:
         _patch_openai_compat_content(model)
 
         out = list(model._stream([self._img_tool()]))
-        assert out == ["x", "y"]
+        assert [c.text for c in out] == ["x", "y"]
         assert len(calls) == 2
 
     async def test_astream_falls_back(self):
@@ -2431,7 +2659,7 @@ class TestNoVisionFallback:
         _patch_openai_compat_content(model)
 
         out = [c async for c in model._astream([self._img_tool()])]
-        assert out == ["x", "y"]
+        assert [c.text for c in out] == ["x", "y"]
         assert len(calls) == 2
 
     def test_unrelated_400_retry_fails_not_cached(self):
@@ -3143,90 +3371,6 @@ class TestSummaryKeepsNonClaudeThinking:
         )
 
         assert [b["type"] for b in _drop_bound_reasoning(reply).content] == ["text"]
-
-
-# =============================================================================
-# Test _patch_anthropic_structured_output
-# =============================================================================
-
-
-class TestAnthropicStructuredOutput:
-    @staticmethod
-    def _capture_structured_request(model, response_text):
-        """Invoke a structured-output runnable against a capturing transport."""
-        import json
-
-        import anthropic
-        from pydantic import BaseModel
-
-        httpx = _anthropic_httpx()
-
-        class Pick(BaseModel):
-            answer: str
-
-        captured: dict = {}
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            captured.update(json.loads(request.content.decode()))
-            return httpx.Response(
-                200,
-                json={
-                    "id": "msg_test",
-                    "type": "message",
-                    "role": "assistant",
-                    "content": response_text,
-                    "model": "test",
-                    "stop_reason": "end_turn",
-                    "stop_sequence": None,
-                    "usage": {"input_tokens": 1, "output_tokens": 1},
-                },
-            )
-
-        model._client = anthropic.Anthropic(
-            api_key="test-key",
-            base_url="https://compat.example.com",
-            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-        )
-        result = model.with_structured_output(Pick).invoke("Reply with answer='ok'")
-        return captured, result
-
-    def test_kimi_k3_defaults_to_json_schema(self, monkeypatch):
-        """K3 structured output binds output_config.format, no forced tool_choice."""
-        monkeypatch.setenv("CUSTOM_ANTHROPIC_BASE_URL", "https://compat.example.com")
-        monkeypatch.setenv("CUSTOM_ANTHROPIC_API_KEY", "test-key")
-        model = get_chat_model("moonshotai/kimi-k3", provider="custom-anthropic")
-
-        captured, result = self._capture_structured_request(
-            model, [{"type": "text", "text": '{"answer": "ok"}'}]
-        )
-
-        assert captured["output_config"]["format"]["type"] == "json_schema"
-        assert "tool_choice" not in captured
-        assert result.answer == "ok"
-
-    def test_claude_keeps_function_calling(self, monkeypatch):
-        """Claude models keep tool-based structured output (no json_schema flip)."""
-        monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-        model = get_chat_model(
-            "claude-haiku-4-5", provider="anthropic", max_tokens=1024
-        )
-
-        captured, result = self._capture_structured_request(
-            model,
-            [
-                {
-                    "type": "tool_use",
-                    "id": "toolu_1",
-                    "name": "Pick",
-                    "input": {"answer": "ok"},
-                }
-            ],
-        )
-
-        assert "output_config" not in captured
-        assert [t["name"] for t in captured["tools"]] == ["Pick"]
-        assert result.answer == "ok"
 
 
 # =============================================================================

@@ -3,8 +3,8 @@
 Shows one question at a time with a progress indicator.  Keyboard-driven
 like ApprovalWidget: all bindings on the top-level widget, compact layout.
 
-The widget is self-contained: the main ``#prompt`` Input should be
-**disabled** while this widget is mounted so it cannot steal focus.
+The main ``#prompt`` Input should be **disabled** while this widget is open,
+so that it cannot steal the focus.
 """
 
 from __future__ import annotations
@@ -13,11 +13,12 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from rich.markup import escape as escape_markup
+from rich.text import Text
 from textual.binding import Binding, BindingType
 from textual.message import Message
-from textual.widget import Widget
 from textual.widgets import Input, Static
+
+from .answer_list import AnswerList
 
 if TYPE_CHECKING:
     from textual import events
@@ -29,22 +30,20 @@ OTHER_CHOICE_LABEL = "Other (type your answer)"
 _CURSOR = "▸"
 
 
-class AskUserWidget(Widget):
+class AskUserWidget(AnswerList):
     """Interactive widget for asking the user questions one at a time.
 
     Extends Widget (not Container) to avoid built-in scroll behavior
     that captures arrow keys.  Same pattern as ApprovalWidget.
     """
 
-    can_focus = True
     can_focus_children = True  # needed for text Input
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("up", "move_up", "Up", show=False),
-        Binding("k", "move_up", "Up", show=False),
         Binding("down", "move_down", "Down", show=False),
-        Binding("j", "move_down", "Down", show=False),
-        Binding("enter", "confirm", "Confirm", show=False),
+        # The app's arrow keys have priority, and would overtake this without it.
+        Binding("enter", "confirm", "Confirm", show=False, priority=True),
         Binding("escape", "cancel", "Cancel", show=False),
     ]
 
@@ -79,12 +78,6 @@ class AskUserWidget(Widget):
         height: auto;
         margin: 0 2;
     }
-    AskUserWidget .ask-help {
-        height: 1;
-        color: $text-muted;
-        text-style: italic;
-        margin: 0;
-    }
     """
 
     class Answered(Message):
@@ -117,7 +110,6 @@ class AskUserWidget(Widget):
         self._q_type: Literal["text", "multiple_choice"] = "text"
         self._choices: list[dict] = []
         self._required: bool = True
-        self._selected_choice: int = 0
         self._is_other: bool = False
 
         # Widgets (composed once, updated per question)
@@ -126,7 +118,6 @@ class AskUserWidget(Widget):
         self._choice_widgets: list[Static] = []
         self._text_input: Input | None = None
         self._other_input: Input | None = None
-        self._help_w: Static | None = None
 
     def set_future(self, future: asyncio.Future) -> None:
         """Set the future to resolve when user answers."""
@@ -149,7 +140,7 @@ class AskUserWidget(Widget):
         # Unused slots stay hidden.
         self._choice_widgets = []
         for _ in range(12):
-            cw = Static("", classes="ask-choice")
+            cw = Static("", classes="ask-choice", markup=False)
             cw.display = False
             self._choice_widgets.append(cw)
             yield cw
@@ -168,22 +159,18 @@ class AskUserWidget(Widget):
         self._other_input.display = False
         yield self._other_input
 
-        self._help_w = Static("", classes="ask-help")
-        yield self._help_w
+        yield self._help
 
     async def on_mount(self) -> None:
         self._show_question(0)
+        self.wait()
 
-    def focus_active(self) -> None:
-        """Focus the appropriate element for the current question."""
-        if self._q_type == "text":
-            if self._text_input:
-                self._text_input.focus()
-        elif self._is_other:
-            if self._other_input:
-                self._other_input.focus()
-        else:
-            self.focus()
+    def open(self, *, draft: bool) -> None:
+        """Take the keyboard. With a *draft* in the input, letters still go there
+        from a list of choices, and so does Enter until an arrow key has picked one."""
+        self._draft = draft
+        self.disabled = False
+        self._show_question(self._current_index)
 
     # ------------------------------------------------------------------
     # Show a question
@@ -197,7 +184,6 @@ class AskUserWidget(Widget):
         self._choices = q.get("choices", [])
         self._required = q.get("required", True)
         self._q_type = "multiple_choice" if q_type == "multiple_choice" else "text"
-        self._selected_choice = 0
         self._is_other = False
 
         # Title
@@ -212,12 +198,10 @@ class AskUserWidget(Widget):
                 )
 
         # Question text
-        suffix = (
-            " [dim](required)[/dim]" if self._required else " [dim](optional)[/dim]"
-        )
+        suffix = " (required)" if self._required else " (optional)"
         if self._question_w:
             self._question_w.update(
-                f"[bold]{index + 1}. {escape_markup(q_text)}[/bold]{suffix}"
+                Text.assemble((f"{index + 1}. {q_text}", "bold"), (suffix, "dim"))
             )
 
         # Reset all choice slots
@@ -234,35 +218,34 @@ class AskUserWidget(Widget):
 
         if self._q_type == "multiple_choice" and self._choices:
             # Show choice options + Other
-            for i, choice in enumerate(self._choices):
-                if i < len(self._choice_widgets):
-                    label = escape_markup(choice.get("value", str(choice)))
-                    cursor = f"{_CURSOR} " if i == 0 else "  "
-                    self._choice_widgets[i].update(f"{cursor}{label}")
-                    self._choice_widgets[i].display = True
-                    if i == 0:
-                        self._choice_widgets[i].add_class("ask-choice-selected")
-
-            other_idx = len(self._choices)
-            if other_idx < len(self._choice_widgets):
-                self._choice_widgets[other_idx].update(f"  {OTHER_CHOICE_LABEL}")
-                self._choice_widgets[other_idx].display = True
+            total_opts = len(self._choices) + 1
+            for cw in self._choice_widgets[:total_opts]:
+                cw.display = True
+            self._selected = -1 if self._draft else 0
+            self._update_choices()
 
             # Help text
-            if self._help_w:
-                self._help_w.update("↑/↓ select · Enter confirm · Esc cancel")
-            self.focus()
-        else:
-            # Text input
-            if self._text_input:
-                self._text_input.display = True
-                self._text_input.focus()
-            if self._help_w:
-                self._help_w.update("Enter confirm · Esc cancel")
+            self._help.update(
+                "↑/↓ then Enter to answer · Esc cancel · other keys go to your message"
+                if self._draft
+                else "↑/↓ select · Enter confirm · Esc cancel"
+            )
+            self._take_keyboard()
+        elif self._text_input:
+            self._open_field(self._text_input)
+
+    def _open_field(self, field: Input) -> None:
+        field.display = True
+        self._take_keyboard(field)
+        self._help.update("Enter confirm · Esc cancel")
 
     # ------------------------------------------------------------------
     # Key bindings
     # ------------------------------------------------------------------
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        # A text field has its own. Its Enter waits for the letters before it.
+        return self.screen.focused is self or action not in ("confirm", "paste")
 
     def action_move_up(self) -> None:
         if self._q_type != "multiple_choice":
@@ -272,30 +255,27 @@ class AskUserWidget(Widget):
             self._is_other = False
             if self._other_input:
                 self._other_input.display = False
-            self._selected_choice = len(self._choices)  # stay on Other option
+            self._selected = len(self._choices)  # stay on Other option
             self._update_choices()
             self.focus()
             return
-        total_opts = len(self._choices) + 1  # choices + Other
-        self._selected_choice = (self._selected_choice - 1) % total_opts
+        self._move(-1, len(self._choices) + 1)  # choices + Other
         self._update_choices()
 
     def action_move_down(self) -> None:
         if self._q_type != "multiple_choice":
             return
-        total_opts = len(self._choices) + 1
-        self._selected_choice = (self._selected_choice + 1) % total_opts
+        self._move(1, len(self._choices) + 1)
         self._update_choices()
 
     def action_confirm(self) -> None:
         if self._q_type == "multiple_choice":
-            is_other = self._selected_choice == len(self._choices)
+            is_other = self._selected == len(self._choices)
             if is_other and not self._is_other:
                 # Show Other text input
                 self._is_other = True
                 if self._other_input:
-                    self._other_input.display = True
-                    self._other_input.focus()
+                    self._open_field(self._other_input)
                 return
             if is_other and self._is_other:
                 # Submit Other answer
@@ -304,8 +284,8 @@ class AskUserWidget(Widget):
                     self._advance(answer)
                 return
             # Regular choice
-            if self._selected_choice < len(self._choices):
-                answer = self._choices[self._selected_choice].get("value", "")
+            if 0 <= self._selected < len(self._choices):
+                answer = self._choices[self._selected].get("value", "")
                 self._advance(answer)
         else:
             # Text question — Enter on widget (not Input) acts as confirm
@@ -344,13 +324,13 @@ class AskUserWidget(Widget):
             if i >= len(self._choice_widgets):
                 break
             if i < len(self._choices):
-                label = escape_markup(self._choices[i].get("value", ""))
+                label = self._choices[i].get("value", "")
             else:
                 label = OTHER_CHOICE_LABEL
-            cursor = f"{_CURSOR} " if i == self._selected_choice else "  "
+            cursor = f"{_CURSOR} " if i == self._selected else "  "
             self._choice_widgets[i].update(f"{cursor}{label}")
             self._choice_widgets[i].remove_class("ask-choice-selected")
-            if i == self._selected_choice:
+            if i == self._selected:
                 self._choice_widgets[i].add_class("ask-choice-selected")
 
     def _advance(self, answer: str) -> None:
@@ -371,6 +351,15 @@ class AskUserWidget(Widget):
         if self._future and not self._future.done():
             self._future.set_result({"type": "answered", "answers": self._answers})
         self.post_message(self.Answered(self._answers))
+
+    # Neither a click nor Shift+Tab takes the keyboard from an open text field: what
+    # is typed next is for the answer, not for the input.
+    def focus_on_click(self) -> bool:
+        return self._q_type == "multiple_choice" and not self._is_other
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key == "shift+tab" and self.screen.focused is not self:
+            event.stop()
 
     def on_blur(self, event: events.Blur) -> None:
         """Prevent blur from propagating and dismissing the widget."""

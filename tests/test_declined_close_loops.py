@@ -347,6 +347,7 @@ class TestRichLoopClosesAtADecline:
 
         agent = _with_detached_writer(success=None)
         gateway = _Held(stream=_approval_beside_a_detached_writer(), checkpoint=agent)
+        gateway.stop_confirmed = False
         if not closed:
             gateway.hold_close = asyncio.Event()
         with ThreadPoolExecutor(max_workers=1) as executor, AsyncRuntime() as runtime:
@@ -362,6 +363,9 @@ class TestRichLoopClosesAtADecline:
             assert worker.result(timeout=2) == "partial\n[Stopped.]"
         display_mod.discard_stream_cancel(cancel_scope)
         assert gateway.cancelled == ["t1"] * stops_the_thread
+        assert (
+            any("may still be running" in line for line in printed) == stops_the_thread
+        )
         assert gateway.joined_runs == ["close-1"]
         if stops_the_thread:
             # The stop cut the sub-agent left running: it no longer reads as
@@ -426,12 +430,13 @@ class TestRichLoopClosesAtADecline:
         assert gateway.queued_closes == [("t1", "unanswered", None)]
         assert _closed(agent) == [UNANSWERED]
 
-    def _stopped_run(self, agent, stream=None, *, idle=True, **kwargs):
+    def _stopped_run(self, agent, stream=None, *, idle=True, confirmed=True, **kwargs):
         """A turn on its own cancel scope; the callbacks may request the stop."""
         gateway = FakeGraphGateway(
             stream=stream or _one_approval_then_done(), checkpoint=agent
         )
         gateway.idle = idle
+        gateway.stop_confirmed = confirmed
         try:
             self._run(gateway, cancel_scope="scope-stop", **kwargs)
         finally:
@@ -443,8 +448,14 @@ class TestRichLoopClosesAtADecline:
         assert _closed(agent) == [REJECTED]
         assert agent.next == ()
 
-    @pytest.mark.parametrize("idle", [True, False], ids=["idle", "busy"])
-    def test_a_stop_at_the_prompt_cancels_only_a_busy_thread(self, caplog, idle):
+    @pytest.mark.parametrize(
+        ("idle", "confirmed"),
+        [(True, True), (False, True), (False, False)],
+        ids=["idle", "busy", "unconfirmed"],
+    )
+    def test_a_stop_at_the_prompt_cancels_only_a_busy_thread(
+        self, printed, caplog, idle, confirmed
+    ):
         """A stop does not wait for a paused run: an idle thread is closed as
         rejected, a busy one has its runs cancelled (which closes the pause)."""
         agent = _parked_agent()
@@ -455,10 +466,15 @@ class TestRichLoopClosesAtADecline:
 
         with caplog.at_level(logging.WARNING):
             gateway = self._stopped_run(
-                agent, idle=idle, hitl_prompt_fn=_stop_then_decline
+                agent,
+                idle=idle,
+                confirmed=confirmed,
+                hitl_prompt_fn=_stop_then_decline,
             )
         assert [timeout for _tid, timeout in gateway.idle_waits] == [0]
         assert caplog.records == []
+        notices = [line for line in printed if "may still be running" in line]
+        assert len(notices) == (not confirmed)
         if idle:
             self._assert_closed_as_rejected(agent, gateway)
             assert gateway.cancelled == []
@@ -472,6 +488,10 @@ class TestRichLoopClosesAtADecline:
     def test_stop_interrupts_a_stalled_checkpoint_close(
         self, monkeypatch, stop_at_prompt
     ):
+        printed = []
+        monkeypatch.setattr(
+            display_mod.console, "print", lambda text, **kw: printed.append(str(text))
+        )
         cancel_scope = "scope:stalled-close"
         close_started = threading.Event()
         close_cancelled = threading.Event()
@@ -505,6 +525,9 @@ class TestRichLoopClosesAtADecline:
             assert worker.result(timeout=2) == "partial\n[Stopped.]"
             assert close_cancelled.is_set()
         assert cancel_scope not in display_mod._stream_cancel_handles
+        assert sum("may still be running" in line for line in printed) == int(
+            stop_at_prompt
+        )
 
     @pytest.mark.parametrize(
         "outcome",
@@ -761,7 +784,15 @@ class TestConsumerClosesAtADecline:
         no_config_rule(monkeypatch)
 
     async def _decline(
-        self, tmp_path, agent, reply, *, stream=None, busy=False, idle=True
+        self,
+        tmp_path,
+        agent,
+        reply,
+        *,
+        stream=None,
+        busy=False,
+        idle=True,
+        confirmed=True,
     ):
         """Park one approval, send ``reply`` (``None`` = say nothing), return what was sent back."""
         import asyncio
@@ -771,6 +802,7 @@ class TestConsumerClosesAtADecline:
         )
         gateway.busy_until_waited = busy
         gateway.idle = idle
+        gateway.stop_confirmed = confirmed
         await self._send(bus)
         task = asyncio.create_task(consumer.run())
         sent = [(await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)).content]
@@ -855,10 +887,19 @@ class TestConsumerClosesAtADecline:
         assert len(gateway.requests) == 1
         assert _closed(agent) == [UNANSWERED]
 
-    @pytest.mark.parametrize("busy", [False, True], ids=["idle", "busy"])
-    async def test_a_stop_reply_cancels_only_a_busy_thread(self, tmp_path, busy):
+    @pytest.mark.parametrize(
+        ("busy", "confirmed"), [(False, True), (True, True), (True, False)]
+    )
+    async def test_a_stop_reply_cancels_only_a_busy_thread(
+        self, tmp_path, busy, confirmed
+    ):
         agent = _parked_agent()
-        _sent, gateway = await self._decline(tmp_path, agent, "/stop", busy=busy)
+        sent, gateway = await self._decline(
+            tmp_path, agent, "/stop", busy=busy, confirmed=confirmed
+        )
+        assert sum("may still be running" in line for line in sent) == int(
+            not confirmed
+        )
         assert len(gateway.requests) == 1
         # A stop is not a decline: it does not wait for the other tasks.
         assert gateway.queued_closes == []
@@ -899,7 +940,9 @@ class TestConsumerClosesAtADecline:
             ("approval", True, None),
             ("approval", True, "stalls"),
             ("approval", True, "idle"),
+            ("approval", True, "idle before first event"),
             ("question", True, None),
+            ("question", True, "read-back"),
             ("cancelled question", True, None),
         ],
         ids=[
@@ -907,16 +950,18 @@ class TestConsumerClosesAtADecline:
             "busy",
             "busy, then stalls after its first event",
             "busy, then idle at the next answer",
+            "idle without a first event",
             "busy at a question's answer",
+            "idle before the recovered answer",
             "busy at a cancelled question",
         ],
     )
     async def test_an_answer_queued_behind_the_steps_other_tasks_is_not_timed_out(
-        self, tmp_path, pause, busy, then
+        self, tmp_path, pause, busy, then, monkeypatch
     ):
         """An answer sent while the step's other tasks run gets no event until
-        they end: its first event is given longer than the idle timeout, and a
-        person who answered is told once. A session grant's answer and a
+        they end. Once idle, allow one interval to replay a finished run.
+        A person who answered is told once. A session grant's answer and a
         cancelled question get no notice, and an answer sent to an idle thread
         keeps the idle timeout."""
         agent = _parked_agent()
@@ -924,14 +969,21 @@ class TestConsumerClosesAtADecline:
         # An approval's reply grants the session, so the run's second approval
         # is answered without a prompt; a question's answer ends the run.
         last_call = 3 if pause == "approval" else 2
+        idle_seen = asyncio.Event()
 
         async def _fake_stream(_request):
             call = len(gateway.requests)
-            if call > 1:
-                if then == "idle":
+            if call > 1 and then == "read-back":
+                await idle_seen.wait()
+                await asyncio.sleep(0)  # The gateway replays the finished run later.
+            elif call > 1:
+                if then == "idle before first event":
                     gateway.busy_until_waited = False
+                    await asyncio.Event().wait()
                 # The resume's run starts after the idle timeout has passed.
                 await asyncio.sleep(idle_timeout * 3)
+                if then == "idle":
+                    gateway.busy_until_waited = False
             if call < last_call:
                 if pause != "approval":
                     yield {
@@ -951,21 +1003,77 @@ class TestConsumerClosesAtADecline:
             _fake_stream, tmp_path, agent, inference_timeout=idle_timeout
         )
         gateway.busy_until_waited = busy
+        if then == "read-back":
+
+            async def check_status(*args, **kwargs):
+                if len(gateway.requests) == 1:
+                    return False
+                idle_seen.set()
+                return True
+
+            monkeypatch.setattr(gateway, "wait_until_idle", check_status)
         await self._send(bus)
         task = asyncio.create_task(consumer.run())
         sent = [(await asyncio.wait_for(bus.consume_outbound(), timeout=10.0)).content]
         cancelled = pause == "cancelled question"
         await self._send(bus, content="cancel" if cancelled else "auto")
-        delivered = busy and then is None
+        delivered = busy and then in (None, "read-back")
         last = "finished" if delivered else "Sorry, the response timed out"
         async with asyncio.timeout(10.0):
-            while not sent[-1].startswith(last):
+            while not sent[-1].startswith(
+                ("finished", "Sorry, the response timed out")
+            ):
                 sent.append((await bus.consume_outbound()).content)
         await self._stop(consumer, task)
 
+        assert sent[-1].startswith(last)
         told = busy and not cancelled
         assert sent.count(RESUME_WAIT_NOTICE) == (1 if told else 0)
-        assert len(gateway.requests) == (last_call if busy else 2)
+        reached_next = busy and then != "idle before first event"
+        assert len(gateway.requests) == (last_call if reached_next else 2)
+
+    async def test_one_failed_status_read_does_not_end_a_queued_answer(self, tmp_path):
+        from EvoScientist.gateway import (
+            LangGraphServerGateway,
+            LangGraphServerThreadStore,
+        )
+
+        rechecked = asyncio.Event()
+        statuses = ["busy", None, "busy", "idle", "busy"]
+
+        async def get(thread_id):
+            status = statuses.pop(0)
+            if status is None:
+                raise ConnectionError("one missed read")
+            if not statuses:
+                rechecked.set()
+            return {"status": status}
+
+        async def stream(request):
+            if isinstance(request.message, str):
+                yield interrupt_event(1)
+            else:
+                await rechecked.wait()
+                yield {"type": "done", "content": "resumed"}
+
+        consumer, bus, gateway = self._consumer(
+            stream, tmp_path, _parked_agent(), inference_timeout=0.05
+        )
+        client = SimpleNamespace(threads=SimpleNamespace(get=get))
+        gateway.wait_until_idle = LangGraphServerGateway(
+            LangGraphServerThreadStore(client=client)
+        ).wait_until_idle
+        task = asyncio.create_task(consumer.run())
+        try:
+            async with asyncio.timeout(5):
+                await self._send(bus)
+                assert "Approval Required" in (await bus.consume_outbound()).content
+                await self._send(bus, content="1")
+                await bus.consume_outbound()
+                assert (await bus.consume_outbound()).content == RESUME_WAIT_NOTICE
+                assert (await bus.consume_outbound()).content == "resumed"
+        finally:
+            await self._stop(consumer, task)
 
     async def test_an_unrecognized_reply_resumes_the_approved_sibling_first(
         self, tmp_path
@@ -1066,8 +1174,9 @@ class TestConsumerClosesAtADecline:
         [
             ("error", "Sorry, something went wrong"),
             ("timeout", "Sorry, the response timed out"),
+            ("stop", "Stop requested."),
         ],
-        ids=["error", "timeout"],
+        ids=["error", "timeout", "stop"],
     )
     async def test_a_reply_kept_for_a_new_turn_is_reported_when_the_resume_fails(
         self, tmp_path, failure, notice
@@ -1096,6 +1205,8 @@ class TestConsumerClosesAtADecline:
         consumer, bus, gateway = self._consumer(_fake_stream, tmp_path, agent)
         if failure == "timeout":
             consumer._inference_timeout = 0.2
+        if failure == "stop":
+            gateway.idle = False
         await self._send(bus)
         task = asyncio.create_task(consumer.run())
         replies = iter(["1", "do something else instead"])
@@ -1105,6 +1216,8 @@ class TestConsumerClosesAtADecline:
             sent.append(out.content)
             if "Approval Required" in out.content:
                 await self._send(bus, content=next(replies))
+            elif out.content == RESUME_WAIT_NOTICE:
+                await self._send(bus, content="/stop")
         await self._stop(consumer, task)
 
         assert notice in sent[-2]

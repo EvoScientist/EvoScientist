@@ -34,7 +34,7 @@ import secrets
 import struct
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -42,7 +42,8 @@ from urllib.parse import quote, urlparse
 
 from ..base import Channel, ChannelError, RawIncoming, media_path
 from ..capabilities import WECHAT as WECHAT_CAPS
-from ..config import BaseChannelConfig
+from ..config import BaseChannelConfig, secret_field
+from ..logging_caps import register_secret
 
 logger = logging.getLogger(__name__)
 
@@ -715,7 +716,7 @@ class WeixinPersonalConfig(BaseChannelConfig):
     """Personal WeChat (iLink Bot) configuration."""
 
     account_id: str = ""
-    token: str = ""
+    token: str = secret_field()
     base_url: str = ILINK_BASE_URL
     cdn_base_url: str = WEIXIN_CDN_BASE_URL
     send_chunk_delay_seconds: float = 1.5
@@ -748,6 +749,10 @@ class WeixinPersonalChannel(Channel):
     _rate_limit_delay = 2.0
 
     def __init__(self, config: WeixinPersonalConfig) -> None:
+        # Setup asks for the allowed senders but not for the policy, and saves
+        # the default ``open``: the list applies whenever there is one.
+        if config.allowed_senders and (config.dm_policy or "open").lower() == "open":
+            config = replace(config, dm_policy="allowlist")
         super().__init__(config)
         self._account_id = config.account_id
         self._token = config.token
@@ -781,6 +786,7 @@ class WeixinPersonalChannel(Channel):
                 self._token = str(persisted.get("token") or "")
                 if persisted.get("base_url"):
                     self._base_url = str(persisted["base_url"]).rstrip("/")
+        register_secret(self._token)
 
     # ── Lifecycle ──────────────────────────────────────────────────
 
@@ -973,10 +979,16 @@ class WeixinPersonalChannel(Channel):
         else:
             if self._dm_policy == "disabled":
                 return
-            if self._dm_policy == "allowlist":
-                allowed = getattr(self.config, "allowed_senders", None)
-                if allowed and sender_id not in allowed:
-                    return
+            allowed = self.config.allowed_senders
+            if allowed and sender_id not in allowed:
+                logger.warning(
+                    "WeChat message from %s ignored: this sender is not in "
+                    "wechat_allowed_senders. To let them in, run `EvoSci config "
+                    "set wechat_allowed_senders <id1,id2>` with this ID added, "
+                    "then restart.",
+                    sender_id,
+                )
+                return
 
         context_token = str(message.get("context_token") or "").strip()
         if context_token and self._token_store is not None:

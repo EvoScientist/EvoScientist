@@ -110,6 +110,41 @@ class TestApprovalPolicyAutoDecision:
             {"type": "approve"}
         ]
 
+    @pytest.mark.parametrize(
+        "answer", ["dangerous_mode", "auto_approve", "allow list", "session grant"]
+    )
+    def test_extra_write_paths_are_left_to_a_person(self, monkeypatch, answer):
+        monkeypatch.setattr(
+            "EvoScientist.EvoScientist._ensure_config",
+            lambda: self._cfg(
+                dangerous_mode=answer == "dangerous_mode",
+                auto_approve=answer == "auto_approve",
+                allow="git" if answer == "allow list" else "",
+            ),
+        )
+        policy = self._policy()
+        if answer == "session grant":
+            policy.grant_session("tg:c1")
+        field = {"command": "git config --global user.x y", "extra_write_paths": ["~"]}
+        requests = [*self._reqs("git status"), {"name": "execute", "args": field}]
+
+        assert policy.decision_snapshot("tg:c1", requests) == (None, {})
+
+    @pytest.mark.parametrize("answer", ["dangerous_mode", "session grant"])
+    def test_the_key_on_another_tool_is_not_the_field(self, monkeypatch, answer):
+        monkeypatch.setattr(
+            "EvoScientist.EvoScientist._ensure_config",
+            lambda: self._cfg(dangerous_mode=answer == "dangerous_mode"),
+        )
+        policy = self._policy()
+        if answer == "session grant":
+            policy.grant_session("tg:c1")
+        stray = {"file_path": "/f.txt", "extra_write_paths": ["~"]}
+
+        assert policy.auto_decision("tg:c1", [{"name": "delete", "args": stray}]) == [
+            {"type": "approve"}
+        ]
+
     def test_non_shell_tool_cleared(self, monkeypatch):
         monkeypatch.setattr(
             "EvoScientist.EvoScientist._ensure_config",
@@ -208,16 +243,18 @@ class TestResolveConfigDecisions:
         # HumanInTheLoopMiddleware (it requires the counts to match).
         assert interaction.resolve_config_decisions([]) == []
 
-    def test_always_prompt_tool_needs_prompt(self, monkeypatch):
-        from EvoScientist.config.settings import HITL_ALWAYS_PROMPT_TOOLS
+    def test_every_armed_tool_needs_prompt(self, monkeypatch):
+        # A tool armed on the graph but unknown here would be approved unseen.
+        from EvoScientist.EvoScientist import HITL_INTERRUPT_ON
 
         monkeypatch.setattr(
             "EvoScientist.EvoScientist._ensure_config", lambda: self._cfg()
         )
-        name = next(iter(HITL_ALWAYS_PROMPT_TOOLS))
-        assert (
-            interaction.resolve_config_decisions([{"name": name, "args": {}}]) is None
-        )
+        for name in HITL_INTERRUPT_ON:
+            assert (
+                interaction.resolve_config_decisions([{"name": name, "args": {}}])
+                is None
+            ), name
 
     def test_malformed_shell_request_needs_prompt_under_auto_approve(self, monkeypatch):
         # A shell request whose args lack a usable command (non-dict args,

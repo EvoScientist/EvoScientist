@@ -59,6 +59,7 @@ from ._constants import (
     LOGO_LINES,
     WELCOME_SLOGANS,
     build_metadata,
+    is_key_error,
 )
 from .agent import (
     _create_run_dir,
@@ -388,20 +389,17 @@ def _new_session_dirs(
 
 
 def _print_turn_error(exc: Exception) -> None:
-    """Report a failed turn; the session stays open for the next prompt.
+    """Report a failed turn, with the onboarding hint when it is about a key.
 
-    An authentication or missing-key error gets the onboarding hint. The turn
-    fails, as in the TUI, so ``/model`` can still switch to a model that has
-    a key (#782).
+    It returns, so an interactive session stays open and ``/model`` can still
+    switch to a model that has a key (#782).
     """
-    error_msg = str(exc).lower()
-    if "authentication" in error_msg or "api_key" in error_msg:
-        console.print("[red]Error: API key not configured.[/red]")
+    if not getattr(exc, "already_shown", False):
+        console.print(f"[red]Error: {escape(str(exc))}[/red]")
+    if is_key_error(exc):
         console.print(
             "[dim]Run [bold]EvoSci onboard[/bold] to set up your API key.[/dim]"
         )
-    else:
-        console.print(f"[red]Error: {escape(str(exc))}[/red]")
 
 
 async def _run_rich_cli_streaming_turn(**kwargs: Any) -> str:
@@ -561,12 +559,12 @@ def cmd_interactive(
         new_state = progress_tracker.record(event, server, detail)
         if new_state == "ok":
             console.print(
-                f"[green]\u2713[/green] [dim]MCP[/dim] [bold]{server}[/bold] "
-                f"[dim]({detail} tools)[/dim]"
+                f"[green]\u2713[/green] [dim]MCP[/dim] "
+                f"[bold]{escape(str(server))}[/bold] [dim]({detail} tools)[/dim]"
             )
         elif new_state == "error":
             console.print(
-                f"[red]\u2717[/red] [dim]MCP[/dim] [bold]{server}[/bold] "
+                f"[red]\u2717[/red] [dim]MCP[/dim] [bold]{escape(str(server))}[/bold] "
                 f"[red]failed:[/red] {escape(detail)}"
             )
 
@@ -595,9 +593,7 @@ def cmd_interactive(
     # reload) because the session, not the agent, holds it.
     from ..stream.sink import SessionEventSink
 
-    event_sink = SessionEventSink(
-        fallback_display=lambda text, style: console.print(text, style=style)
-    )
+    event_sink = SessionEventSink()
 
     runtime_gateways = create_runtime_gateways_for_config(
         config,
@@ -852,26 +848,18 @@ def cmd_interactive(
 
             elif msg_type == "ai":
                 thinking_text = ""
-                text_content = ""
+                text_content = msg.text.strip()
 
                 if isinstance(content, list):
                     for block in content:
-                        if not isinstance(block, dict):
-                            continue
-                        if block.get("type") == "thinking":
+                        if isinstance(block, dict) and block.get("type") == "thinking":
                             thinking_text += block.get("thinking", "")
-                        elif block.get("type") == "text":
-                            text_content += block.get("text", "")
-                else:
-                    text_content = content or ""
-
-                text_content = text_content.strip()
 
                 # Thinking panel (only when show_thinking is enabled)
                 if thinking_text.strip() and show_thinking:
                     console.print(
                         Panel(
-                            thinking_text.strip(),
+                            Text(thinking_text.strip()),
                             title="[bold blue]\U0001f4ad Thinking[/bold blue]",
                             border_style="blue",
                             expand=False,
@@ -938,7 +926,7 @@ def cmd_interactive(
                 )
                 console.print(
                     f"[dim]Workspace:[/dim] [cyan]"
-                    f"{_shorten_path(str(state['dirs'].work_dir))}[/cyan]\n"
+                    f"{escape(_shorten_path(str(state['dirs'].work_dir)))}[/cyan]\n"
                 )
                 _print_pending_skill_proposals_notice()
 
@@ -989,7 +977,7 @@ def cmd_interactive(
                 )
                 console.print(
                     f"[dim]Workspace:[/dim] [cyan]"
-                    f"{_shorten_path(str(state['dirs'].work_dir))}[/cyan]"
+                    f"{escape(_shorten_path(str(state['dirs'].work_dir)))}[/cyan]"
                 )
                 console.print()
                 await _render_history(thread_id)
@@ -1069,7 +1057,9 @@ def cmd_interactive(
                 if not _ch_mod._claim_or_complete_channel_request(msg):
                     return
 
-                _ch_mod.remember_channel_origin(state["thread_id"], msg)
+                received_files = _ch_mod.remember_channel_origin(
+                    state["thread_id"], msg
+                )
 
                 try:
                     # Clear the waiting ❯ prompt line
@@ -1142,10 +1132,6 @@ def cmd_interactive(
                             human_budget_exhausted=human_budget_exhausted,
                         )
 
-                    from ..stream.display import received_media_state
-
-                    received_files = received_media_state(msg.media)
-
                     def _channel_ask_user(ask_user_data: dict) -> dict:
                         """Send ask_user questions to channel user and wait for reply."""
                         return _ch_mod.channel_ask_user_prompt(
@@ -1210,7 +1196,7 @@ def cmd_interactive(
                         thread_id=state["thread_id"],
                         dirs=state["dirs"],
                         checkpointer=checkpointer,
-                        append_system=lambda t, s="dim": console.print(t, style=s),
+                        append_system=rich_ui.append_system,
                         start_new_session_cb=_on_start_new_session,
                         handle_session_resume_cb=_on_handle_session_resume,
                         await_agent_ready=_await_agent_ready,
@@ -1289,12 +1275,11 @@ def cmd_interactive(
                         )
                         await _acknowledge_rubric(ready_agent, state["thread_id"])
                     except (ThreadBusyError, PauseNotClosedError) as e:
-                        # An expected refusal: the chat gets its wording
-                        # (the live view already shows the error event).
+                        # An expected refusal: the chat gets its wording.
                         response = str(e)
                     except Exception as e:
                         response = f"Error: {e}"
-                        console.print(f"[red]Channel error: {e}[/red]")
+                        _print_turn_error(e)
 
                     await pending_channel_sends.settle_async()
                     _set_channel_response(msg.msg_id, response)
@@ -1348,39 +1333,47 @@ def cmd_interactive(
                 meta = build_metadata(state["dirs"], model)
                 await _refresh_status_snapshot(text, reset_streaming_text=True)
                 ready_agent = await _await_agent_ready()
+                reply = _ch_mod.NotificationReply(_notif_tid)
                 try:
-                    response = await run_streaming_async(
-                        ui_backend=state["ui_backend"],
-                        agent=ready_agent,
-                        message=text,
-                        bg_processes=bg_processes,
-                        notified_async_runs=notified_async_runs,
-                        # Falls back to live state["thread_id"] if no override is
-                        # passed (legacy / direct-call paths). Dedup reader has no
-                        # fallback and returns {} for a falsey id; the asymmetry
-                        # is intentional — we'd rather inject into the live thread
-                        # than drop the notification entirely.
-                        thread_id=target_thread_id or state["thread_id"],
-                        show_thinking=show_thinking,
-                        interactive=True,
-                        metadata=meta,
-                        configurable_extra=_run_configurable_extra(
-                            "followup", target_thread_id or state["thread_id"]
-                        ),
-                        on_stream_event=_handle_stream_status_event,
-                        status_footer_builder=_stream_status_footer,
-                        gateway=runtime_gateways.graph_gateway,
-                        runtime=async_runtime,
-                    )
+                    with _ch_mod.origin_prompt_options(
+                        _notif_tid, received_files=reply.received_files
+                    ) as chat_options:
+                        response = await run_streaming_async(
+                            ui_backend=state["ui_backend"],
+                            agent=ready_agent,
+                            message=text,
+                            bg_processes=bg_processes,
+                            notified_async_runs=notified_async_runs,
+                            # Falls back to live state["thread_id"] if no override is
+                            # passed (legacy / direct-call paths). Dedup reader has no
+                            # fallback and returns {} for a falsey id; the asymmetry
+                            # is intentional: we'd rather inject into the live thread
+                            # than drop the notification entirely.
+                            thread_id=target_thread_id or state["thread_id"],
+                            show_thinking=show_thinking,
+                            interactive=True,
+                            metadata=meta,
+                            configurable_extra=_run_configurable_extra(
+                                "followup", target_thread_id or state["thread_id"]
+                            ),
+                            **chat_options,
+                            **reply.rich_media_options(
+                                state["dirs"], runtime_gateways.graph_gateway, config
+                            ),
+                            on_stream_event=_handle_stream_status_event,
+                            status_footer_builder=_stream_status_footer,
+                            gateway=runtime_gateways.graph_gateway,
+                            runtime=async_runtime,
+                        )
                 except ThreadBusyError:
                     # The thread turned busy after the check.
                     _requeue()
                     return
-                if _ch_mod.publish_to_channel_origin(_notif_tid, response):
+                if reply.publish(response or ""):
                     # Forwarded to a channel — print the same closing
                     # "Replied to" line a normal channel turn shows, so the
                     # forwarded block reads as terminated on screen.
-                    _origin = _ch_mod.get_channel_origin(_notif_tid)
+                    _origin = reply.origin
                     if _origin is not None:
                         tx = Text()
                         tx.append(f"[{_origin.channel_type}: Replied to ", style="dim")
@@ -1455,7 +1448,7 @@ def cmd_interactive(
 
             async def _check_channel_queue() -> None:
                 """Poll the channel + notification queues and dispatch."""
-                while True:
+                while state["running"]:
                     try:
                         msg = _message_queue.get_nowait()
                     except queue.Empty:
@@ -1621,6 +1614,7 @@ def cmd_interactive(
                 # that lands meanwhile must not move this turn, nor lend
                 # it the new thread's checklist operations.
                 turn_thread_id = state["thread_id"]
+                _ch_mod.ask_at_terminal(turn_thread_id)
                 turn_extra = _run_configurable_extra("thread", turn_thread_id)
                 try:
                     await _run_serialized_turn(
@@ -1838,6 +1832,11 @@ def cmd_interactive(
                     except Exception as e:
                         _print_turn_error(e)
             finally:
+                state["running"] = False
+                # First: a turn that waits for a chat's answer cannot be cancelled,
+                # and it would go on with the answer that the channels' end gives.
+                _ch_mod.stop_channel_turns()
+                await asyncio.to_thread(_ch_mod._channels_stop, runtime=channel_runtime)
                 queue_task.cancel()
                 try:
                     await queue_task
@@ -1915,7 +1914,9 @@ def cmd_run(
     console.print(Text(f"> {_prompt_echo(prompt)}"))
     console.print(sep)
     console.print(f"[dim]Thread: {short_thread_id(thread_id)}[/dim]")
-    console.print(f"[dim]Workspace: {_shorten_path(str(dirs.work_dir))}[/dim]")
+    console.print(
+        f"Workspace: {_shorten_path(str(dirs.work_dir))}", style="dim", markup=False
+    )
     console.print()
 
     verdict: dict[str, str | None] = {"result": None}
@@ -1943,19 +1944,11 @@ def cmd_run(
         _wait_for_memory_workers()
         return verdict["result"]
     except Exception as e:
-        error_msg = str(e)
-        if "authentication" in error_msg.lower() or "api_key" in error_msg.lower():
-            console.print("[red]Error: API key not configured.[/red]")
-            console.print(
-                "[dim]Run [bold]EvoSci onboard[/bold] to set up your API key.[/dim]"
-            )
-            raise typer.Exit(1) from e
-        else:
-            console.print(f"[red]Error: {e}[/red]")
-            # This is the process boundary for single-shot text mode.  Letting
-            # provider exceptions escape makes Typer/Rich render the complete
-            # async exception chain after we already printed a concise error;
-            # large OpenAI/httpx chains can keep the CLI busy well after the
-            # resume hint is shown.  Convert the failure to Click's controlled
-            # exit signal while preserving the cause for programmatic callers.
-            raise typer.Exit(1) from e
+        _print_turn_error(e)
+        # This is the process boundary for single-shot text mode.  Letting
+        # provider exceptions escape makes Typer/Rich render the complete
+        # async exception chain after we already printed a concise error;
+        # large OpenAI/httpx chains can keep the CLI busy well after the
+        # resume hint is shown.  Convert the failure to Click's controlled
+        # exit signal while preserving the cause for programmatic callers.
+        raise typer.Exit(1) from e
