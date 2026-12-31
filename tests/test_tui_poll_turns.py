@@ -40,7 +40,14 @@ from EvoScientist.gateway import GraphTarget
 from EvoScientist.paths import SessionDirs
 from EvoScientist.stream import display as display_mod
 from tests.fakes.common import BusLoopThread, FakeGraphGateway, FakeThreadStore
-from tests.fakes.tui import NoHistory, capture_app, prepare_app, submit
+from tests.fakes.tui import (
+    NoHistory,
+    capture_app,
+    finish_turns,
+    prepare_app,
+    submit,
+    system_lines,
+)
 
 NOTICE = "notice"
 
@@ -751,7 +758,14 @@ async def test_a_channel_turn_waits_for_a_notifier_turn_that_took_the_app_first(
 async def test_ctrl_c_before_notifier_request_requeues_the_batch(
     monkeypatch, workspace
 ):
-    """Post Ctrl+C through the pump during batching, before the notifier sends."""
+    """Post Ctrl+C through the pump during batching, before the notifier sends.
+    The turn runs again later, so its chat is not told that it ended."""
+    from EvoScientist.cli import channel as channel_mod
+
+    told = []
+    monkeypatch.setattr(
+        channel_mod, "publish_to_channel_origin", lambda _tid, text: told.append(text)
+    )
     monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0.3)
     ready = asyncio.Event()
     entered = asyncio.Event()
@@ -777,6 +791,7 @@ async def test_ctrl_c_before_notifier_request_requeues_the_batch(
             await _until(lambda: not app._busy and app._run_task is None)
             assert runs.started == []
             await _until(lambda: has_pending_notifications(tid))
+            assert not any(told)
 
             # A reader racing the requeued batch must not add the same run twice.
             await async_notifier.enqueue_completions_from_state(
@@ -1267,15 +1282,16 @@ async def test_input_typed_during_the_notifier_idle_check_keeps_its_turn(
 async def test_a_refused_turn_returns_the_refusal_as_is(
     refusal_type, monkeypatch, workspace
 ):
-    """A channel turn hosted by the TUI replies with the refusal's own wording."""
+    """A channel turn hosted by the TUI replies with the refusal's own wording,
+    and the screen shows it once."""
     from EvoScientist import gateway as gateway_mod
     from EvoScientist.gateway import RuntimeGateways
 
     refusal = "The message was not sent."
 
     async def refuse(_request):
+        yield {"type": "error", "message": refusal}  # as the gateways do
         raise getattr(gateway_mod, refusal_type)(refusal)
-        yield
 
     app = await capture_app(monkeypatch, workspace)
     gateway = FakeGraphGateway(stream=refuse)
@@ -1289,4 +1305,126 @@ async def test_a_refused_turn_returns_the_refusal_as_is(
         )
         response = await app._stream_with_widgets("hello")
 
-    assert response == refusal
+        assert response == refusal
+        assert system_lines(app).count(f"Error: {refusal}") == 1
+
+
+@pytest.mark.parametrize(
+    ("message", "event_first", "hint"),
+    [
+        (
+            "Error code: 401 - {'error': {'code': 'invalid_api_key'}}",
+            True,
+            ["Run EvoSci onboard to set up your API key."],
+        ),
+        ("Connection error.", False, []),
+    ],
+)
+async def test_a_failed_turn_shows_its_message_once_and_for_a_key_the_hint(
+    monkeypatch, workspace, message, event_first, hint
+):
+    async def fail(_request):
+        if event_first:  # as the gateways do
+            yield {"type": "error", "message": message}
+        raise RuntimeError(message)
+
+    app = await capture_app(monkeypatch, workspace)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        prepare_app(app, workspace, FakeGraphGateway(stream=fail))
+        await submit(app, "hello")
+        await finish_turns(app, pilot)
+
+        lines = system_lines(app)
+        assert lines[lines.index(f"Error: {message}") + 1 :] == hint
+
+
+async def test_queued_channel_during_notification_keeps_original_recipient(
+    monkeypatch, workspace
+):
+    from pathlib import Path
+
+    from EvoScientist.stream.display import received_media_state
+
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    runs = _Runs()
+    app = await _app(monkeypatch, workspace)
+    entered, release = asyncio.Event(), asyncio.Event()
+    delivered = []
+
+    def publish(tid, content, *, media=None, origin=None):
+        delivered.append((origin, content, [Path(p).read_bytes() for p in media or []]))
+        for p in media or []:
+            p.delete()
+        return True
+
+    def reads(*paths):
+        return [
+            {**event, "name": "read_file", "id": path}
+            for path in paths
+            for event in (
+                {"type": "tool_call", "args": {"file_path": path}},
+                {"type": "tool_result", "success": True},
+            )
+        ]
+
+    async def read_child(*args):
+        entered.set()
+        await release.wait()
+        return reads("/chart.png", "/upload.png")
+
+    stream = runs.gateway.stream_events
+
+    async def parent(request):
+        async for event in stream(request):
+            if event["type"] == "done" and _label(request.message) == NOTICE:
+                for read in reads("/retained.svg", "/upload.png"):
+                    yield read
+            yield event
+
+    (workspace.root / "retained.svg").write_bytes(b"retained")
+    (workspace.root / "chart.png").write_bytes(b"chart")
+    upload = workspace.root / "upload.png"
+    upload.write_bytes(b"from the user")
+    monkeypatch.setattr(runs.gateway, "stream_events", parent)
+    monkeypatch.setattr(runs.gateway, "get_run_events", read_child)
+    monkeypatch.setattr(channel_mod, "publish_to_channel_origin", publish)
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.pause()
+        _wire(app, workspace, runs)
+        tid = app._conversation_tid
+        channel_mod.restore_channel_origin(
+            tid,
+            channel_type="imessage",
+            chat_id="original",
+            sender="alice",
+            metadata={"id": "1"},
+            received_files=received_media_state([str(upload)]),
+        )
+        expected = channel_mod.get_channel_origin(tid)
+        try:
+            await _discover_completed_run(app, runs.gateway)
+            app._poll_channel_queue()
+            await _until(lambda: runs.started == [NOTICE])
+            _channel_message("next")
+            runs.finish(NOTICE)
+            await _until(lambda: entered.is_set() or delivered)
+            # A second sender can rebind the same thread during history replay.
+            channel_mod.restore_channel_origin(
+                tid,
+                channel_type="imessage",
+                chat_id="other",
+                sender="bob",
+                metadata=None,
+            )
+            app._poll_channel_queue()
+            release.set()
+            runs.finish_all()
+            await _until(lambda: bool(delivered))
+            assert delivered == [(expected, "ok", [b"retained", b"chart"])]
+            await _poll_until(app, lambda: _idle(app, runs))
+            assert channel_mod.get_channel_origin(tid).chat_id == "chat-a"
+        finally:
+            release.set()
+            runs.finish_all()
+            channel_mod.forget_channel_origin(tid)

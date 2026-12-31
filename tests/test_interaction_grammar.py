@@ -228,27 +228,64 @@ class TestApprovalPromptFormat:
         got = I.format_approval_prompt(
             [
                 {"name": "execute", "args": {"command": "ls"}},
-                {"name": "write_file", "args": {"path": "/out.txt"}},
+                {"name": "delete", "args": {"file_path": "/out.txt"}},
             ]
         )
         assert "execute: ls" in got
-        assert "write_file: /out.txt" in got
+        assert "delete: /out.txt" in got
         # The offered options must match what parse_approval_reply accepts.
         for option in ("1=Approve", "2=Reject", "3=Approve all"):
             assert option in got
 
-    def test_no_command_falls_back_to_name(self):
-        got = I.format_approval_prompt([{"name": "ask_user", "args": {}}])
-        assert "ask_user" in got
+    @pytest.mark.parametrize(
+        ("name", "args"),
+        [
+            ("ask_user", {}),
+            ("ask_user", None),
+            ("start_async_task", {}),
+            ("update_async_task", {}),
+            ("schedule_task", {}),
+        ],
+    )
+    def test_no_command_falls_back_to_name(self, name, args):
+        got = I.format_approval_prompt([{"name": name, "args": args}])
+        assert f"1. {name}\n" in got
 
-    def test_delete_shows_file_path(self):
-        # deepagents 0.7.0's `delete` tool uses `file_path`, not `command`/
-        # `path` — the prompt must still show the target, not just the name.
-        got = I.format_approval_prompt(
-            [{"name": "delete", "args": {"file_path": "/results/run-3"}}]
-        )
-        assert "delete" in got
-        assert "/results/run-3" in got
+    @pytest.mark.parametrize(
+        ("name", "args", "shown"),
+        [
+            # The tools ignore the extra ``path``; the prompt must too.
+            ("delete", {"file_path": "/results/run-3", "path": "/x"}, "/results/run-3"),
+            (
+                "start_async_task",
+                {"description": "Draft it", "subagent_type": "a", "path": "/x"},
+                "a: Draft it",
+            ),
+            (
+                "update_async_task",
+                {"task_id": "t-1", "message": "Run the tests"},
+                "Run the tests (task t-1)",
+            ),
+            (
+                "schedule_task",
+                {"name": "nightly", "cron": "0 3 * * *", "prompt": "Retrain"},
+                "nightly [0 3 * * *]: Retrain",
+            ),
+            (
+                "schedule_task",
+                {"name": "n", "cron": "0 3 * * *", "timezone": "UTC", "prompt": "Go"},
+                "n [0 3 * * * UTC]: Go",
+            ),
+            (
+                "schedule_task",
+                {"name": "n", "cron": "0 3 * * *", "prompt": "Go", "rubric": "- Done"},
+                "n [0 3 * * *]: Go\nChecked against:\n- Done",
+            ),
+        ],
+    )
+    def test_shows_what_the_call_does(self, name, args, shown):
+        got = I.format_approval_prompt([{"name": name, "args": args}])
+        assert f"{name}: {shown}" in got
 
     def test_metadata_no_buttons(self):
         assert I.approval_prompt_metadata({"k": "v"}, with_buttons=False) == {"k": "v"}

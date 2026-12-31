@@ -25,12 +25,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import logging
 import queue
 import re
 import threading
-from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -39,9 +39,9 @@ from typing import TYPE_CHECKING, Any, ClassVar
 if TYPE_CHECKING:
     from aiohttp import web
 
-from ..base import Channel, ChannelError, InboundMessage, RawIncoming
+from ..base import Channel, ChannelError, RawIncoming, attachment_filename
 from ..capabilities import FEISHU as FEISHU_CAPS
-from ..config import BaseChannelConfig
+from ..config import BaseChannelConfig, secret_field
 from ..formatter import MARKDOWN_LINK
 from ..mixins import TokenMixin, WebhookMixin
 
@@ -63,7 +63,8 @@ def _parse_inline_text(text: str) -> list[dict]:
         r"|\*\*(.+?)\*\*"  # bold
         r"|~~(.+?)~~"  # strikethrough
         rf"|{MARKDOWN_LINK}"  # link
-        r"|_(.+?)_"  # italic
+        # italic: not inside a word, and not across a link, which can't be nested
+        r"|(?<!\w)_((?:(?!\]\()[^_])+?)_(?!\w)"
     )
     pos = 0
     for m in pattern.finditer(text):
@@ -243,9 +244,9 @@ def _markdown_to_feishu_post(text: str) -> dict | None:
 @dataclass
 class FeishuConfig(BaseChannelConfig):
     app_id: str = ""
-    app_secret: str = ""
-    verification_token: str = ""
-    encrypt_key: str = ""
+    app_secret: str = secret_field()
+    verification_token: str = secret_field()
+    encrypt_key: str = secret_field()
     webhook_port: int = 9000
     text_chunk_limit: int = 4096
     feishu_domain: str = "https://open.feishu.cn"
@@ -263,11 +264,19 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         "app_access_token is empty",  # invalid credentials
         "10003",  # invalid app_id
         "10014",  # invalid app_secret
+        "230002",  # bot is not in the group
+        "230006",  # bot capability disabled
+        "230013",  # user outside the bot's availability
+        "230018",  # group settings forbid sending
+        "230027",  # missing permission
+        "230035",  # not allowed to send in this chat
+        "230053",  # user stopped the bot
+        "232009",  # group dissolved
         "99991401",  # permission denied
-        "99991663",  # no permission
         "99991672",  # feature not enabled
     )
-    _rate_limit_patterns = ("99991400", "rate limit", "频率限制")
+    _rate_limit_patterns = ("99991400", "230020", "rate limit", "频率限制")
+    _REJECTED_TOKEN_CODE = 99991663  # access token invalid or expired
     _rate_limit_delay = 2.0
 
     def __init__(self, config: FeishuConfig):
@@ -276,15 +285,9 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         self._bot_open_id = ""  # tells the bot's mentions from other people's
         self._main_loop: asyncio.AbstractEventLoop | None = None
         self._lark_ws_thread: threading.Thread | None = None
-        # Holds events from the WebSocket SDK thread and the webhook
-        # handler, drained in order by _consume_ws_events. None until the
-        # channel is ready to accept events and again once stop() begins.
+        self._lark_ws_stop: threading.Event | None = None
         self._ws_event_queue: queue.Queue | None = None
         self._ws_consumer_task: asyncio.Task | None = None
-        # Set while receive() is active, so stop() can wait for it to finish
-        # draining accepted events before the final debounce flush.
-        self._receive_exited = asyncio.Event()
-        self._receive_exited.set()
 
     # ── WebhookMixin overrides ────────────────────────────────────
 
@@ -356,45 +359,22 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         else:
             await self._start_webhook_mode()
 
-    async def drain_inbound(self) -> None:
-        self._stop_unfinished = True
-        self._running = False
-        self._ws_event_queue = None
-        await self._stop_consumer()
-        await self._receive_exited.wait()
-        await self._flush_debounce_buffers()
-
-    async def stop(self) -> None:
-        await self.drain_inbound()
-        await super().stop()
-
-    async def receive(self) -> AsyncIterator[InboundMessage]:
-        """Yield inbound messages while running or while accepted events drain.
-
-        Channel.stop() clears _running before the consumer has handled the
-        events it accepted. Those messages still reach the inbound queue, so
-        keep reading until the consumer is done and the queue is empty;
-        otherwise the queue fills and the consumer waits for a reader that
-        has stopped.
-        """
-        self._receive_exited.clear()
-        try:
-            while (
-                self._running or self._ws_consumer_active() or not self._queue.empty()
-            ):
-                try:
-                    msg = await asyncio.wait_for(self._queue.get(), timeout=0.1)
-                    yield msg
-                except TimeoutError:
-                    continue
-        finally:
-            self._receive_exited.set()
-
-    def _ws_consumer_active(self) -> bool:
-        task = self._ws_consumer_task
-        return task is not None and not task.done()
+    def _can_verify_events(self) -> bool:
+        return bool(self.config.encrypt_key or self.config.verification_token)
 
     async def _start_webhook_mode(self) -> None:
+        if not self._can_verify_events():
+            raise ChannelError(
+                "Feishu webhook mode needs a Verification Token or an Encrypt Key, "
+                "or anyone who finds the webhook URL could send the agent messages. "
+                "Copy the token from the app's Encryption Strategy page (under Events "
+                "& Callbacks), then run `EvoSci config set feishu_verification_token "
+                "<token>`. If the app has an Encrypt Key, also run `EvoSci config set "
+                "feishu_encrypt_key <key>`. Or use the long connection, which needs "
+                "neither: run `EvoSci config set feishu_subscription_mode websocket`, "
+                "restart, then select it for the app's events in the Feishu console."
+            )
+
         try:
             import httpx  # noqa: F401
             from aiohttp import web  # noqa: F401
@@ -407,18 +387,13 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         # Start webhook server (sets up self._http_client)
         await self._start_webhook_server()
 
-        # Verify credentials first. Until the consumer exists, events get a
-        # retryable 503 and Feishu resends them, so nothing is lost when
-        # startup fails.
+        # Verify credentials by fetching initial token
         await self._refresh_token()
         await self._ensure_bot_open_id()
 
+        self._ws_event_queue = queue.Queue()
         self._running = True
-        event_queue = queue.Queue()
-        self._ws_event_queue = event_queue
-        self._ws_consumer_task = asyncio.create_task(
-            self._consume_ws_events(event_queue)
-        )
+        self._ws_consumer_task = asyncio.create_task(self._consume_ws_events())
         logger.info(
             f"Feishu channel started (webhook on port {self.config.webhook_port})"
         )
@@ -442,14 +417,13 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
         self._main_loop = asyncio.get_running_loop()
 
-        # Thread-safe queue: SDK thread hands events to the main loop, which
-        # enqueues them and the consumer drains them in order.
+        # Thread-safe queue: SDK thread puts events, main loop consumes
+        self._ws_event_queue = queue.Queue()
+
+        # Set _running BEFORE creating consumer task — the task checks
+        # `while self._running` and would exit immediately otherwise.
         self._running = True
-        event_queue = queue.Queue()
-        self._ws_event_queue = event_queue
-        self._ws_consumer_task = asyncio.create_task(
-            self._consume_ws_events(event_queue)
-        )
+        self._ws_consumer_task = asyncio.create_task(self._consume_ws_events())
 
         # Build SDK event handler
         handler = (
@@ -488,7 +462,10 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             self.config.app_secret,
             event_handler=handler,
             log_level=lark.LogLevel.WARNING,
+            domain=self.config.feishu_domain,
         )
+
+        stop = threading.Event()
 
         def _run_ws():
             # Root cause: lark_oapi.ws.client stores the event loop in a
@@ -509,19 +486,59 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             asyncio.set_event_loop(fresh_loop)
             _ws_mod.loop = fresh_loop
 
+            sdk_running = True
+
+            def _cancel_on_stop():
+                # The SDK has no stop call. ``start()`` runs the loop several
+                # times in a row, and a cancel between two runs is lost, so
+                # keep cancelling until ``start()`` has ended.
+                if not sdk_running:
+                    return
+                if stop.is_set():
+                    for task in asyncio.all_tasks(fresh_loop):
+                        task.cancel()
+                    fresh_loop.call_soon(_cancel_on_stop)
+                else:
+                    fresh_loop.call_later(0.1, _cancel_on_stop)
+
+            fresh_loop.call_soon(_cancel_on_stop)
+
             try:
                 ws_client.start()
+            except asyncio.CancelledError:
+                pass
             except Exception:
-                logger.exception(
-                    "Feishu WebSocket SDK thread exited unexpectedly. "
-                    "The channel will no longer receive messages. "
-                    "Check app_id/app_secret and connection limits."
-                )
+                if not stop.is_set():
+                    logger.exception(
+                        "Feishu WebSocket SDK thread exited unexpectedly. "
+                        "The channel will no longer receive messages. "
+                        "Check app_id/app_secret, "
+                        f"feishu_domain ({self.config.feishu_domain}), "
+                        "and connection limits."
+                    )
+            finally:
+                sdk_running = False
+                self._close_ws_client(ws_client, fresh_loop)
 
+        self._lark_ws_stop = stop
         self._lark_ws_thread = threading.Thread(target=_run_ws, daemon=True)
         self._lark_ws_thread.start()
 
         logger.info("Feishu channel started (WebSocket long connection mode)")
+
+    @staticmethod
+    def _close_ws_client(ws_client, loop: asyncio.AbstractEventLoop) -> None:
+        """Close the SDK client's connection and its loop, in the SDK thread."""
+        try:
+            tasks = asyncio.all_tasks(loop)
+            for task in tasks:
+                task.cancel()
+            loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
+            loop.run_until_complete(ws_client._disconnect())
+        except (Exception, asyncio.CancelledError):
+            logger.warning("Could not close the Feishu connection", exc_info=True)
+        finally:
+            loop.close()
 
     def _on_lark_sdk_message(self, data) -> None:
         """Sync callback invoked in lark-oapi SDK thread.
@@ -569,73 +586,43 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
                 },
             }
 
-            # Check acceptance and enqueue in one callback on the event
-            # loop, so they cannot interleave with stop() refusing events.
-            loop = self._main_loop
-            if loop is None or loop.is_closed():
-                return
-            loop.call_soon_threadsafe(self._enqueue_sdk_event, event_dict)
+            self._ws_event_queue.put(event_dict)
         except Exception:
             logger.exception("Feishu SDK message handler error")
 
-    def _enqueue_sdk_event(self, event_dict: dict) -> None:
-        """Queue an SDK event on the event loop that owns the queue."""
-        event_queue = self._ws_event_queue
-        if event_queue is None:
-            return
-        event_queue.put(event_dict)
-
-    async def _consume_ws_events(self, event_queue: queue.Queue) -> None:
-        """Main-loop task that drains *event_queue*.
-
-        Both modes feed it: the WebSocket SDK callback from its own thread,
-        and the webhook handler before it answers Feishu with 200. Handling
-        events one at a time keeps them in arrival order. Shutdown refuses
-        new events by clearing the channel attribute; events already on
-        *event_queue* are finished before the task exits.
-        """
-        while True:
+    async def _consume_ws_events(self) -> None:
+        """Main-loop task that drains the thread-safe event queue."""
+        while self._running:
             try:
-                event_dict = event_queue.get_nowait()
+                event_dict = self._ws_event_queue.get_nowait()
+                try:
+                    await self._on_message(event_dict)
+                except Exception:
+                    logger.exception("Feishu event processing error")
             except queue.Empty:
-                if self._ws_event_queue is not event_queue:
-                    break
                 await asyncio.sleep(0.05)
-                continue
-            try:
-                await self._on_message(event_dict)
-            except Exception:
-                logger.exception("Feishu event processing error")
-
-    async def _stop_consumer(self) -> None:
-        """Wait for the consumer to handle every event it already accepted."""
-        task = self._ws_consumer_task
-        if not task:
-            return
-        try:
-            await task
-        except asyncio.CancelledError:
-            task.cancel()
-            raise
-        finally:
-            self._ws_consumer_task = None
 
     async def _cleanup(self) -> None:
-        # Refuse new events first. The consumer keeps its own reference to
-        # the queue, so events that were already accepted still get handled.
-        self._running = False
-        self._ws_event_queue = None
+        # Tell the SDK thread first: it confirms every message it still
+        # receives, and Feishu does not send a confirmed one again.
+        if self._lark_ws_stop:
+            self._lark_ws_stop.set()
+            self._lark_ws_stop = None
+        if self._ws_consumer_task:
+            self._ws_consumer_task.cancel()
+            await asyncio.gather(self._ws_consumer_task, return_exceptions=True)
+            self._ws_consumer_task = None
         if self.config.subscription_mode == "websocket":
-            await self._stop_consumer()
             if self._http_client:
                 await self._http_client.aclose()
                 self._http_client = None
-            # Daemon thread exits with the process; no explicit stop needed
-            self._lark_ws_thread = None
+            if self._lark_ws_thread:
+                await asyncio.to_thread(self._lark_ws_thread.join, 5)
+                self._lark_ws_thread = None
             self._main_loop = None
+            self._ws_event_queue = None
         else:
-            # Finish accepted events while the HTTP client is still open.
-            await self._stop_consumer()
+            self._ws_event_queue = None
             await self._stop_webhook_server()
         self._access_token = None
         logger.info("Feishu channel stopped")
@@ -645,6 +632,17 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
     async def _ensure_token(self) -> str:
         """Return a valid access token, refreshing if needed."""
         return await TokenMixin._ensure_token(self)
+
+    def _expire_rejected_token(self, code: int | None, headers: dict) -> None:
+        """Make the next ``_ensure_token`` fetch a new token if Feishu rejected this one.
+
+        A late rejection of an older token leaves a renewed one alone.
+        """
+        if (
+            code == self._REJECTED_TOKEN_CODE
+            and headers["Authorization"] == f"Bearer {self._access_token}"
+        ):
+            self._token_expires = 0
 
     # ── Send (template method overrides) ──────────────────────────
 
@@ -659,10 +657,16 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         data = resp.json()
         code = data.get("code")
         if code != 0:
+            self._expire_rejected_token(code, headers)
             raise RuntimeError(f"Feishu send failed ({code}): {data.get('msg', '')}")
 
     def _fallback_may_help(self, exc: RuntimeError) -> bool:
-        """False for a non-retryable or rate-limit error; a fallback would fail too."""
+        """False for a non-retryable, rate-limit or rejected-token error.
+
+        A fallback would fail too.
+        """
+        if str(self._REJECTED_TOKEN_CODE) in str(exc):
+            return False
         return self._extract_retry_after(exc) not in (None, self._rate_limit_delay)
 
     async def _send_chunk(
@@ -742,20 +746,24 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         message_id: str,
         file_key: str,
         msg_type: str,
+        file_name: str | None = None,
     ) -> str | None:
         """Download an image or file attachment from Feishu.
 
+        The saved file keeps *file_name*, when the message has one, so the agent
+        sees the name and can open the file by its extension.
+
         Returns the local file path on success, or None on failure.
         """
-        token = await self._ensure_token()
         resource_type = "image" if msg_type == "image" else "file"
         url = (
             f"{self.config.feishu_domain}"
             f"/open-apis/im/v1/messages/{message_id}"
             f"/resources/{file_key}?type={resource_type}"
         )
-        headers = {"Authorization": f"Bearer {token}"}
         try:
+            token = await self._ensure_token()
+            headers = {"Authorization": f"Bearer {token}"}
             resp = await self._http_client.get(url, headers=headers, timeout=30)
             if resp.status_code != 200:
                 logger.warning(f"Feishu media download failed: HTTP {resp.status_code}")
@@ -777,17 +785,21 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
                 logger.warning(f"Feishu media too large: {len(resp.content)} bytes")
                 return None
 
-            # Determine extension from Content-Type or default
-            content_type = resp.headers.get("content-type", "")
-            ext_map = {
-                "image/jpeg": ".jpg",
-                "image/png": ".png",
-                "image/gif": ".gif",
-                "image/webp": ".webp",
-                "image/bmp": ".bmp",
-            }
-            ext = ext_map.get(content_type, ".bin")
-            local_path = self._media_path(f"feishu_{message_id}_{file_key}{ext}")
+            if file_name:
+                saved_name = attachment_filename(file_name, message_id, 0)
+            else:
+                # Determine extension from Content-Type or default
+                content_type = resp.headers.get("content-type", "")
+                ext_map = {
+                    "image/jpeg": ".jpg",
+                    "image/png": ".png",
+                    "image/gif": ".gif",
+                    "image/webp": ".webp",
+                    "image/bmp": ".bmp",
+                }
+                ext = ext_map.get(content_type, ".bin")
+                saved_name = f"{message_id}_{file_key}{ext}"
+            local_path = self._media_path(f"feishu_{saved_name}")
             local_path.write_bytes(resp.content)
             return str(local_path)
         except Exception as e:
@@ -812,6 +824,7 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             )
         data = resp.json()
         if data.get("code") != 0:
+            self._expire_rejected_token(data.get("code"), headers)
             logger.error(f"Feishu upload failed: {data.get('msg')}")
             return None
         return data["data"]
@@ -925,9 +938,9 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         result = text
         for key in self._mention_names:
             # "@_user_1" also starts "@_user_10", which is someone else
-            result = re.sub(rf"{re.escape(key)}(?!\d)", "", result)
-        # Clean up extra whitespace left behind
-        return re.sub(r"  +", " ", result).strip()
+            result = re.sub(rf" ?{re.escape(key)}(?!\d) ?", " ", result)
+        # Drop what the mention left at the start, but not the indentation of code
+        return re.sub(r"\A(?:\s*\n| (?! ))", "", result).rstrip()
 
     # ── Event decryption ─────────────────────────────────────────
 
@@ -955,28 +968,16 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
     # ── Webhook event handler ─────────────────────────────────────
 
-    def _queue_webhook_event(self, event: dict) -> bool:
-        """Queue a webhook event for the consumer task.
-
-        Feishu waits 3 seconds for the 200 reply and pushes the event again
-        when it is late. Downloading media before replying made each message
-        reach the agent up to three times, and a later message could overtake
-        an earlier one. The consumer handles queued events in order.
-
-        Returns False when the channel is not accepting events, so the
-        handler can answer with a retryable status instead of a 200 that
-        makes Feishu drop the event.
-        """
-        event_queue = self._ws_event_queue
-        if event_queue is None:
-            logger.warning("Feishu webhook event refused: the channel is not running")
-            return False
-        event_queue.put(event)
-        return True
-
     async def _handle_event(self, request) -> web.Response:
         """Handle POST /webhook/event from Feishu."""
         from aiohttp import web
+
+        # On a shared webhook server the route stays up when start() refuses.
+        if not self._can_verify_events():
+            logger.warning(
+                "Feishu event rejected: no Encrypt Key or Verification Token is set"
+            )
+            return web.Response(status=403)
 
         try:
             body = await request.json()
@@ -1001,37 +1002,54 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
                 logger.exception("Feishu event decryption failed")
                 return web.Response(status=400)
 
+        # A v2 event has the token in its header, a URL check or v1 event in the body.
+        expected = self.config.verification_token
+        token = (body.get("header") or body).get("token")
+        if expected and not (
+            isinstance(token, str)
+            and hmac.compare_digest(token.encode(), expected.encode())
+        ):
+            logger.warning(
+                "Feishu event rejected: its token does not match, or it is encrypted "
+                "and feishu_encrypt_key is not set"
+            )
+            return web.Response(status=403)
+
         # ── URL verification challenge ──
         if body.get("type") == "url_verification":
             challenge = body.get("challenge", "")
             return web.json_response({"challenge": challenge})
+
+        # With an Encrypt Key set, Feishu signs all other requests.
+        if self.config.encrypt_key:
+            headers = request.headers
+            signed = (
+                headers.get("X-Lark-Request-Timestamp", "")
+                + headers.get("X-Lark-Request-Nonce", "")
+                + self.config.encrypt_key
+            )
+            digest = hashlib.sha256(signed.encode() + await request.read()).hexdigest()
+            sent = headers.get("X-Lark-Signature", "")
+            if not hmac.compare_digest(digest.encode(), sent.encode()):
+                logger.warning("Feishu event signature mismatch")
+                return web.Response(status=403)
 
         # ── v2 event schema ──
         schema = body.get("schema")
         if schema == "2.0":
             header = body.get("header", {})
 
-            # Verify token if configured
-            if self.config.verification_token:
-                token = header.get("token", "")
-                if token != self.config.verification_token:
-                    logger.warning("Feishu event token mismatch")
-                    return web.Response(status=403)
-
             event_type = header.get("event_type", "")
             logger.info(f"Feishu v2 event received: {event_type}")
             if event_type == "im.message.receive_v1":
-                if not self._queue_webhook_event(body.get("event", {})):
-                    return web.Response(status=503)
+                if self._ws_event_queue is None:
+                    return web.Response(status=503)  # Feishu pushes it again
+                # Without a 200 within 3 seconds Feishu pushes the event again,
+                # so media is downloaded after the answer.
+                self._ws_event_queue.put(body.get("event", {}))
 
         # ── v1 event schema (legacy) ──
         elif "event" in body:
-            if self.config.verification_token:
-                token = body.get("token", "")
-                if token != self.config.verification_token:
-                    logger.warning("Feishu event token mismatch (v1)")
-                    return web.Response(status=403)
-
             event = body["event"]
             msg_type = event.get("type", "")
             logger.info(f"Feishu v1 event received: type={msg_type}")
@@ -1077,8 +1095,6 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             # Without the bot's open_id, any mention counts, so the bot still answers
             was_mentioned = bool(bot_mentions if bot_open_id else mentions)
             bot_keys = [m["key"] for m in bot_mentions if m.get("key")]
-        # Placeholders are numbered per message, so never keep the last message's
-        self._mention_names = bot_keys
 
         # Parse content JSON
         content_str = message.get("content", "{}")
@@ -1095,6 +1111,23 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             text = content_data.get("text", "")
         elif msg_type == "post":
             text = self._extract_post_text(content_data)
+            for paragraph in content_data.get("content", []):
+                for element in paragraph:
+                    if element.get("tag") == "media":
+                        annotations.append("[media message]")
+                    if element.get("tag") != "img":
+                        continue
+                    if not self.config.include_attachments:
+                        annotations.append("[image message]")
+                        continue
+                    local = await self._download_media(
+                        message_id, element.get("image_key", ""), "image"
+                    )
+                    if local:
+                        media_paths.append(local)
+                        annotations.append(f"[attachment: {local}]")
+                    else:
+                        annotations.append("[image message - download failed]")
         elif msg_type == "image" and self.config.include_attachments:
             image_key = content_data.get("image_key", "")
             if image_key:
@@ -1108,22 +1141,28 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
                 annotations.append("[image message]")
         elif msg_type == "file" and self.config.include_attachments:
             file_key = content_data.get("file_key", "")
-            file_name = content_data.get("file_name", "unknown")
+            file_name = content_data.get("file_name")
             if file_key:
-                local = await self._download_media(message_id, file_key, "file")
+                local = await self._download_media(
+                    message_id, file_key, "file", file_name
+                )
                 if local:
                     media_paths.append(local)
                     annotations.append(f"[attachment: {local}]")
                 else:
-                    annotations.append(f"[file: {file_name} - download failed]")
+                    annotations.append(
+                        f"[file: {file_name or 'unknown'} - download failed]"
+                    )
             else:
-                annotations.append(f"[file message: {file_name}]")
+                annotations.append(f"[file message: {file_name or 'unknown'}]")
         elif msg_type in ("audio", "media") and self.config.include_attachments:
             # Feishu audio messages are voice recordings
             media_label = "voice" if msg_type == "audio" else msg_type
             file_key = content_data.get("file_key", "")
             if file_key:
-                local = await self._download_media(message_id, file_key, "file")
+                local = await self._download_media(
+                    message_id, file_key, "file", content_data.get("file_name")
+                )
                 if local:
                     media_paths.append(local)
                     annotations.append(f"[{media_label}: {local}]")
@@ -1159,6 +1198,8 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         except (ValueError, TypeError, OSError):
             timestamp = datetime.now()
 
+        # Placeholders are numbered per message, so never keep the last message's.
+        self._mention_names = bot_keys
         await self._enqueue_raw(
             RawIncoming(
                 sender_id=sender_id,
@@ -1216,28 +1257,21 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
 
     @staticmethod
     def _extract_post_text(content: dict) -> str:
-        """Extract plain text from Feishu post (rich text) content."""
+        """Extract plain text from a received Feishu post (rich text).
+
+        Only a post being sent is wrapped in a locale key such as "zh_cn".
+        """
         parts: list[str] = []
-        # Post content has locale keys like "zh_cn", "en_us"
-        for locale_key in ("zh_cn", "en_us", "ja_jp"):
-            locale_content = content.get(locale_key)
-            if locale_content:
-                title = locale_content.get("title", "")
-                if title:
-                    parts.append(title)
-                for paragraph in locale_content.get("content", []):
-                    line_parts: list[str] = []
-                    for element in paragraph:
-                        tag = element.get("tag", "")
-                        if tag == "text":
-                            line_parts.append(element.get("text", ""))
-                        elif tag == "a":
-                            line_parts.append(element.get("text", ""))
-                        elif tag == "at":
-                            # Skip @mentions of the bot
-                            pass
-                    line = "".join(line_parts).strip()
-                    if line:
-                        parts.append(line)
-                break  # Use first available locale
+        title = content.get("title", "")
+        if title:
+            parts.append(title)
+        for paragraph in content.get("content", []):
+            line = "".join(
+                # A mention's user_id is the same placeholder as in a text message
+                element.get("user_id" if element.get("tag") == "at" else "text", "")
+                for element in paragraph
+                if element.get("tag") in ("text", "a", "at", "code_block")
+            )
+            if line.strip():
+                parts.append(line)
         return "\n".join(parts)

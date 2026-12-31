@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import re
 import threading
@@ -14,6 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 from langgraph_sdk.client import LangGraphClient
+from rich.console import Console
 
 from EvoScientist.backends import REJECT_WAIT_NOTICE_GRACE_SECONDS
 from EvoScientist.channels.base import Channel
@@ -34,6 +36,18 @@ from EvoScientist.paths import Workspace
 TEST_WORKSPACE = Workspace("/nonexistent/evosci-test-workspace")
 
 _DEFAULT_COPY_RESPONSE = object()
+
+
+def printed(renderable: object) -> str:
+    """What a terminal shows for *renderable*."""
+    out = io.StringIO()
+    Console(file=out, width=200, color_system=None).print(renderable)
+    return out.getvalue()
+
+
+def plain(output: str) -> str:
+    """Printed *output* without its colors and line breaks."""
+    return " ".join(re.sub(r"\x1b\[[0-9;]*m", "", output).split())
 
 
 class BusLoopThread:
@@ -382,6 +396,7 @@ class FakeGraphGateway(GraphGateway):
         self.idle_waits: list[tuple[str, float]] = []
         # The threads ``cancel`` was called for.
         self.cancelled: list[str] = []
+        self.stop_confirmed = True
         # ``queue_close`` calls as (thread_id, reason, interrupt_ids), and the
         # runs ``join_run`` waited for. A queued close closes the checkpoint
         # at once, as the server does on an idle thread; with ``hold_close``
@@ -546,8 +561,9 @@ class FakeGraphGateway(GraphGateway):
             return timeout > REJECT_WAIT_NOTICE_GRACE_SECONDS
         return self.idle
 
-    async def cancel(self, target: GraphTarget, thread_id: str) -> None:
+    async def cancel(self, target: GraphTarget, thread_id: str) -> bool:
         self.cancelled.append(thread_id)
+        return self.stop_confirmed
 
     async def queue_close(
         self,
@@ -1172,7 +1188,15 @@ class _FakeLangGraphRunsClient:
         raise NotFoundError("not found", response=_not_found_response(), body=None)
 
     async def cancel_many(self, *, thread_id: str, run_ids: list[str]) -> None:
+        from langgraph_sdk.errors import NotFoundError
+
         self.cancelled.append((thread_id, list(run_ids)))
+        active = [
+            *await self.list(thread_id, status="pending"),
+            *await self.list(thread_id, status="running"),
+        ]
+        if not any(run["run_id"] in run_ids for run in active):
+            raise NotFoundError("not found", response=_not_found_response(), body=None)
 
     async def list(
         self,
@@ -1312,10 +1336,6 @@ def build_default_middleware(workspace, *, for_async_subagent: bool):
     from EvoScientist.EvoScientist import _get_default_middleware
 
     with (
-        patch(
-            "EvoScientist.middleware.create_tool_selector_middleware",
-            return_value=[MagicMock()],
-        ),
         patch(
             "EvoScientist.EvoScientist._ensure_chat_model",
             return_value=MagicMock(profile={"max_input_tokens": 200_000}),

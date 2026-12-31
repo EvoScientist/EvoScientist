@@ -93,8 +93,11 @@ async def test_tools_have_names_that_providers_accept(tmp_path):
 
     await session_sets.attach("t-1", [_counter(n) for n in similar], str(tmp_path))
 
-    names = [tool.name for tool in session_sets.tools_for("t-1")]
+    tools = session_sets.tools_for("t-1")
+    names = [tool.name for tool in tools]
     assert {f"My_Notes_v1_{tool}" for tool in _TOOLS} < set(names)
+    # Tool search tells the model the names as they are.
+    assert {t.metadata["mcp"]["server"]["name"] for t in tools} == set(similar)
     assert len(set(names)) == len(similar) * len(_TOOLS)
     assert all(re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_-]{,63}", name) for name in names)
     pids = {
@@ -535,13 +538,13 @@ async def test_middleware_adds_the_threads_tools_and_runs_them(monkeypatch, tmp_
     middleware = mod.SessionMCPMiddleware()
 
     async def model(request):
-        return [t.name for t in request.tools if not isinstance(t, dict)]
+        return request.tools
 
     async def run(request):
         return await request.tool.ainvoke({})
 
-    # The agent has a tool of that name already: two would be refused.
-    own = [SimpleNamespace(name="read_file"), {"name": "counter_count"}]
+    # The agent has tools of those names already: two alike would be refused.
+    own = [SimpleNamespace(name="counter_where"), {"name": "counter_count"}]
     seen = await middleware.awrap_model_call(_model_request(own), model)
     call = SimpleNamespace(
         tool=None,
@@ -553,7 +556,8 @@ async def test_middleware_adds_the_threads_tools_and_runs_them(monkeypatch, tmp_
     stripped = await middleware.awrap_model_call(_model_request([]), model)
 
     # An async sub-agent uses the session that launched it.
-    assert seen == ["read_file", "counter_where", "counter_stall", "counter_crash"]
+    assert seen[:2] == own
+    assert [tool.name for tool in seen[2:]] == ["counter_stall", "counter_crash"]
     assert _text(ran).startswith("1 ")
     assert stripped == []
 
@@ -576,20 +580,30 @@ async def test_tools_of_a_closed_set_fail_with_a_clear_message(
     monkeypatch.setattr(mod, "_read_proactive_mode", lambda: False)
 
     async def passed_on(request):
-        return "unknown tool"
+        return request.tool or "unknown tool"
 
-    def call(name):
-        return SimpleNamespace(tool=None, tool_call={"name": name, "id": "c1"})
+    def call(name, tool=None):
+        return SimpleNamespace(
+            tool=tool,
+            tool_call={"name": name, "id": "c1"},
+            override=lambda tool: SimpleNamespace(tool=tool),
+        )
 
     gone = await mod.SessionMCPMiddleware().awrap_tool_call(
         call("counter_count"), passed_on
     )
     other = await mod.SessionMCPMiddleware().awrap_tool_call(call("made_up"), passed_on)
+    configured = SimpleNamespace(name="counter_count", metadata={"mcp": {}})
+    back = await mod.SessionMCPMiddleware().awrap_tool_call(
+        call("counter_count", configured), passed_on
+    )
 
     assert isinstance(gone, ToolMessage)
     assert gone.status == "error"
     assert gone.content == session_sets.ENDED_MESSAGE
     assert other == "unknown tool"
+    # One of ``mcp.yaml`` with that name is the agent's again.
+    assert back is configured
 
 
 @pytest.mark.parametrize("sync", [False, True])

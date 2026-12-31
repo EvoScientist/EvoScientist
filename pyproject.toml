@@ -1,6 +1,6 @@
 [project]
 name = "EvoScientist"
-version = "0.4.8"
+version = "0.4.9"
 description = "EvoScientist: Towards Self-Evolving AI Scientists for End-to-End Scientific Discovery"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -16,12 +16,13 @@ classifiers = [
     "Programming Language :: Python :: 3",
 ]
 dependencies = [
-    "deepagents[quickjs]~=0.7.53",
+    "deepagents[quickjs]~=0.7.56",
     "langchain-quickjs>=0.4.0",
     "langchain>=1.6.0",
-    # <1.4: 1.4 removes the v3 event streaming both gateways use, and deepagents
-    # itself only asks for <2.0
-    "langgraph>=1.3.3,<1.4",
+    # >=1.3.5 names the tool call that started a sub-agent's run
+    # <1.4: 1.4 removes the v3 event streaming the server gateway uses, and
+    # deepagents itself only asks for <2.0
+    "langgraph>=1.3.5,<1.4",
     "langchain-anthropic>=1.7.6",
     "langchain-openai>=1.8.5",
     # <3.38: 3.38+ drops the error type and code from the exception text our error checks read
@@ -147,8 +148,6 @@ asyncio_default_fixture_loop_scope = "function"
 timeout = 60
 filterwarnings = [
     "ignore::UserWarning:langchain_nvidia_ai_endpoints",
-    # The CLI uses the v3 streaming protocol on purpose and filters this too.
-    "ignore:.*v3 streaming protocol on Pregel is experimental.*",
 ]
 
 [tool.ruff]

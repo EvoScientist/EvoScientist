@@ -1,23 +1,52 @@
-"""Tests for /install-skill and /uninstall-skill commands."""
+"""Tests for /skills, /install-skill and /uninstall-skill commands."""
 
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from EvoScientist.paths import SessionDirs
+from tests.fakes.common import printed
 
 
 def _ctx(workspace):
     from EvoScientist.commands.base import CommandContext
 
     ui = MagicMock()
+    ui.flush = AsyncMock()
     ui.supports_interactive = True
     return CommandContext(
         agent=None, thread_id="tid", ui=ui, dirs=SessionDirs(workspace)
     ), ui
 
 
+async def test_skills_table_shows_square_brackets(workspace):
+    from EvoScientist.commands.implementation.skills import SkillsCommand
+    from EvoScientist.tools.skills_manager import SkillInfo
+
+    skill = SkillInfo("demo", "Sort [a-z] files", Path("demo"), "workspace")
+    ctx, ui = _ctx(workspace)
+    with patch("EvoScientist.tools.skills_manager.list_skills", return_value=[skill]):
+        await SkillsCommand().execute(ctx, [])
+    assert "Sort [a-z] files" in printed(ui.mount_renderable.call_args.args[0])
+
+
 class TestInstallSkill:
+    async def test_local_inside_folder_name_is_not_a_flag(self, workspace, monkeypatch):
+        from EvoScientist.commands import manager
+
+        monkeypatch.chdir(workspace.root)
+        destination = workspace.root / "global-skills"
+        monkeypatch.setattr("EvoScientist.paths.GLOBAL_SKILLS_DIR", destination)
+        source = workspace.root / "samples--local" / "demo"
+        source.mkdir(parents=True)
+        text = "---\nname: demo\ndescription: Example\n---\nLocal skill.\n"
+        (source / "SKILL.md").write_text(text, encoding="utf-8")
+        ctx, _ = _ctx(workspace)
+        await manager.execute("/install-skill ./samples--local/demo", ctx)
+        installed = destination / "demo" / "SKILL.md"
+        assert installed.read_text(encoding="utf-8") == text
+
     async def test_usage_message_when_no_args(self, workspace):
         from EvoScientist.commands.implementation.skills import InstallSkill
 

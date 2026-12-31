@@ -36,7 +36,7 @@ Usage in config:
     # to obtain an account_id + token via QR-code scan.
     wechat_personal_account_id = "..."
     wechat_personal_token = "..."           # optional if persisted on disk
-    wechat_personal_dm_policy = "open"      # open | allowlist
+    wechat_personal_dm_policy = "open"      # open | allowlist; wechat_allowed_senders applies to both
     wechat_personal_group_policy = "disabled"
 """
 

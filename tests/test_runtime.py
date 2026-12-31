@@ -10,6 +10,7 @@ import threading
 import time
 from typing import Any
 
+import anyio
 import pytest
 
 from EvoScientist.runtime import (
@@ -491,6 +492,43 @@ def test_close_cancels_and_settles_pending_work(runtime):
     assert thread is not None
     assert not thread.is_alive()
     assert not runtime.is_running
+
+
+async def _start_in_group() -> None:
+    async def child(*, task_status) -> None:
+        task_status.started()
+
+    async with anyio.create_task_group() as group:
+        await group.start(child)
+
+
+async def _start_more_and_more() -> None:
+    children = []
+    try:
+        while True:
+            children.append(asyncio.create_task(asyncio.sleep(3600)))
+            await asyncio.sleep(0)
+    finally:
+        await asyncio.wait(children)
+
+
+@pytest.mark.parametrize("start", [_start_in_group, _start_more_and_more])
+def test_close_ends_a_task_that_is_starting_another(runtime, start):
+    """The new task must not be cancelled before its first step, which hangs
+    ``TaskGroup.start``, nor be overlooked."""
+    closing = []
+
+    async def parent() -> None:
+        closing.append(pool.submit(runtime.close))
+        _wait_until(lambda: not runtime.is_running)
+        await asyncio.sleep(0)  # then ``close`` looks at the tasks
+        await start()
+
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        handle = runtime.spawn(parent, name="parent")
+        assert handle.wait_settled(3)
+        closing[0].result(3)
+    assert handle.cancelled()
 
 
 def test_close_waits_for_default_executor_work():

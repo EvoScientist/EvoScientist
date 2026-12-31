@@ -119,7 +119,7 @@ def _configure_provider_base_url(
             setattr(
                 config,
                 attr_name,
-                _step_base_url(config, current_value=current_base_url),
+                _step_base_url(provider, current_value=current_base_url),
             )
     elif provider == "minimax":
         if strict:
@@ -221,11 +221,12 @@ def _configure_provider_api_key(
     config: EvoScientistConfig,
     provider: str,
     *,
+    strict: bool,
     skip_validation: bool,
     preset_api_key: str | None = None,
     require_api_key=None,
 ) -> None:
-    """Configure provider API key unless the provider does not need one."""
+    """Configure the provider's API key; Ollama and a sign-in take none."""
     if provider == "ollama" or _provider_uses_oauth(config, provider):
         return
 
@@ -239,12 +240,15 @@ def _configure_provider_api_key(
         )
         return
 
-    if require_api_key is not None:
+    if require_api_key is not None and PROVIDERS[provider].needs_key:
         require_api_key()
-    new_key = _step_provider_api_key(config, provider, skip_validation)
+    # A strict run asks nothing; it gets here only when no key is needed.
+    new_key = (
+        None if strict else _step_provider_api_key(config, provider, skip_validation)
+    )
     if new_key is not None:
         setattr(config, key_attr, new_key)
-    elif not getattr(config, key_attr):
+    elif not (getattr(config, key_attr) or os.environ.get(PROVIDERS[provider].key_env)):
         _print_step_skipped("API Key", "not set")
 
 
@@ -260,7 +264,7 @@ def _provider_connection_configured(config: EvoScientistConfig, provider: str) -
         return False
     if provider == "xiaomi-token-plan" and not config.mimo_token_plan_base_url:
         return False
-    if _provider_uses_oauth(config, provider):
+    if _provider_uses_oauth(config, provider) or not PROVIDERS[provider].needs_key:
         return True
     key_attr = _PROVIDER_KEY_ATTR.get(provider, "openai_api_key")
     return bool(getattr(config, key_attr))
@@ -289,6 +293,7 @@ def _configure_provider_connection(
     _configure_provider_api_key(
         config,
         provider,
+        strict=strict,
         skip_validation=skip_validation,
         preset_api_key=preset_api_key,
         require_api_key=require_api_key,

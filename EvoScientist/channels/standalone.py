@@ -108,8 +108,6 @@ async def standalone_outbound_dispatcher(
                 error=str(e),
             )
             logger.error(f"Error sending outbound: {e}")
-        finally:
-            bus.outbound.task_done()
 
 
 async def _async_main(
@@ -198,27 +196,16 @@ async def _async_main(
     workers: list[asyncio.Task] = [asyncio.create_task(coro) for coro in tasks]
 
     async def _graceful_shutdown() -> None:
-        """Graceful shutdown: drain channel, stop consumer, flush outbound."""
+        """Graceful shutdown: drain consumer, flush outbound, stop channel."""
         logger.info("Graceful shutdown initiated...")
+        turn_cancel.set()
         try:
             if consumer is not None:
                 from ..backends import cancel_active_shell_processes
 
-                turn_cancel.set()
                 cancel_active_shell_processes(turn_cancel)
-            channel._running = False
-            drain = getattr(type(channel), "drain_inbound", None)
-            if drain is not None and consumer is not None:
-                await drain(channel)
-                await bus.inbound.join()
                 await consumer.stop()
-                await bus.outbound.join()
-                await channel.stop()
-            else:
-                await channel.stop()
-                if consumer is not None:
-                    await consumer.stop()
-            # Drain outbound queue before stopping the runner
+            # Drain outbound queue before stopping the channel
             drained = 0
             while True:
                 try:
@@ -233,6 +220,8 @@ async def _async_main(
                     pass
             if drained:
                 logger.info(f"Outbound drain: {drained} sent")
+            channel._running = False
+            await channel.stop()
             await manager.stop_health()
         except Exception:
             # A failing stop step must never skip worker cancellation — that

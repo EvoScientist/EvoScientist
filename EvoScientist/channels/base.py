@@ -24,10 +24,11 @@ from ..paths import file_tool_path
 from ..runtime import AsyncRuntime
 from .bus.events import InboundMessage, OutboundMessage
 from .capabilities import ChannelCapabilities
+from .config import register_config_secrets
 from .debug import TraceMixin, debug_trace_enabled
 from .formatter import UnifiedFormatter
 from .interaction import is_slash_command
-from .logging_caps import scrub_url_secrets
+from .logging_caps import redact_secrets
 from .plugin import ChannelMeta, ChannelPlugin
 
 _logger = logging.getLogger(__name__)
@@ -157,7 +158,8 @@ def classify_media(ext: str) -> str | None:
 def media_path(media_dir: Path, filename: str) -> Path:
     """Ensure *media_dir* exists and return a path inside it."""
     media_dir.mkdir(parents=True, exist_ok=True)
-    return media_dir / filename
+    # All that Windows refuses in a name, the separators included.
+    return media_dir / re.sub(r'[\x00-\x1f\\/:*?"<>|]', "_", filename)
 
 
 # Fixed allowance for prefixes added by current and future channel callers.
@@ -180,7 +182,8 @@ def attachment_filename(filename: str, message_id: str, index: int) -> str:
     suffix = suffix.encode()[:budget].decode(errors="ignore")
     stem_budget = budget - len(suffix.encode())
     stem = stem.encode()[:stem_budget].decode(errors="ignore")
-    return f"{prefix}{stem}{suffix}"
+    # The file tools refuse a path with ".." anywhere in it
+    return re.sub(r"\.{2,}", ".", f"{prefix}{stem}{suffix}")
 
 
 def check_attachment_size(file_size: int, filename: str) -> str | None:
@@ -220,9 +223,8 @@ async def download_attachment(
     try:
         import httpx
 
-        safe_name = filename.replace("/", "_")
         prefix = f"{channel_name}_" if channel_name else ""
-        local_path = media_path(media_dir, f"{prefix}{safe_name}")
+        local_path = media_path(media_dir, f"{prefix}{filename}")
 
         async with httpx.AsyncClient(proxy=proxy) as client:
             async with client.stream(
@@ -309,6 +311,7 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         self.meta = ChannelMeta(id=self.name, label=self.name.title())
 
         self.config = config
+        register_config_secrets(config)
 
         # Cache STT config at startup to avoid loading it on every message
         from ..config.settings import load_config as _load_cfg
@@ -367,7 +370,6 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         # Message buffers for debouncing, keyed by (chat_id, sender_id)
         self._message_buffers: dict[tuple[str, str], list[InboundMessage]] = {}
         self._debounce_tasks: dict[tuple[str, str], asyncio.Task] = {}
-        self._debounce_publications: set[asyncio.Task] = set()
 
         # Mention gating: "always" | "group" | "off"
         self.require_mention: str = getattr(config, "require_mention", "group")
@@ -479,17 +481,9 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         self._running = False
         self._stop_unfinished = True
 
-        await self._typing_manager.stop_all()
-        await self._cleanup()
-        # Flush after cleanup so messages received while accepted work
-        # drained (e.g. from a transport reader) are not left buffered.
-        await self._flush_debounce_buffers()
-        self._stop_unfinished = False
-
-    async def _flush_debounce_buffers(self) -> None:
-        """Cancel pending debounce timers and flush all buffered messages."""
+        # Cancel pending debounce timers, then flush buffered messages so they
+        # are not lost when stopping within the debounce window.
         pending_tasks = list(self._debounce_tasks.values())
-        self._debounce_tasks.clear()
         for task in pending_tasks:
             task.cancel()
         for task in pending_tasks:
@@ -499,8 +493,7 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
                 pass
             except Exception as e:
                 _logger.debug(f"{self.name} debounce task shutdown error: {e}")
-        if self._debounce_publications:
-            await asyncio.gather(*self._debounce_publications)
+        self._debounce_tasks.clear()
 
         for key in list(self._message_buffers.keys()):
             try:
@@ -509,6 +502,10 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
                 _logger.error(
                     f"{self.name} failed to flush buffered messages for {key}: {e}"
                 )
+
+        await self._typing_manager.stop_all()
+        await self._cleanup()
+        self._stop_unfinished = False
 
     async def _cleanup(self) -> None:
         """Channel-specific teardown. Override in subclasses."""
@@ -727,13 +724,18 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         Returns:
             True if sent successfully, False otherwise.
         """
+        from ..stream.display import MediaSnapshot
+
         if not self._is_ready():
             return False
         try:
-            return await self._send_media_impl(recipient, file_path, caption, metadata)
+            sent = await self._send_media_impl(recipient, file_path, caption, metadata)
         except Exception as e:
             _logger.error(f"{self.name} send_media error: {e}")
             return False
+        if isinstance(file_path, MediaSnapshot):
+            file_path.delete()
+        return sent
 
     async def _send_media_impl(
         self,
@@ -1226,17 +1228,12 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
 
         async def debounce_callback(_k=key, _w=wait):
             await asyncio.sleep(_w)
-            task = asyncio.current_task()
-            assert task is not None
-            self._debounce_publications.add(task)
             try:
                 await self._process_buffered_messages(_k)
             except Exception:
                 _logger.error(
                     f"{self.name} debounce flush error for {_k}", exc_info=True
                 )
-            finally:
-                self._debounce_publications.discard(task)
 
         self._debounce_tasks[key] = asyncio.create_task(debounce_callback())
 
@@ -1322,7 +1319,7 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
                 break
             except ChannelError as e:
                 # Shown in the CLI's channel panel, which bypasses logging.
-                self._startup_error = scrub_url_secrets(str(e))
+                self._startup_error = redact_secrets(str(e))
                 self._startup_event.set()
                 self._trace_event(
                     "channel_fatal_error",

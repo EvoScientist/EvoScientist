@@ -79,6 +79,11 @@ def parse_args():
         help="Allowed sender (email address). Can be used multiple times.",
     )
     parser.add_argument(
+        "--auth-server",
+        default="",
+        help="Mail server trusted to verify allowed senders ('off': no check)",
+    )
+    parser.add_argument(
         "--poll-interval",
         type=int,
         default=30,
@@ -110,6 +115,7 @@ def main():
         smtp_password=args.smtp_password,
         from_address=args.from_address,
         allowed_senders=set(args.allowed_senders) if args.allowed_senders else None,
+        auth_server=args.auth_server,
         poll_interval=args.poll_interval,
     )
 
