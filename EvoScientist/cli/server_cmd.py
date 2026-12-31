@@ -189,9 +189,11 @@ def _print_sandbox(record) -> None:
 
     state = message.facts_state(record.fields.get(server_record.SANDBOX_KEY))
     if state is None:
+        # The record says neither: a release before the sandbox facts, or a
+        # read that failed at start (logged in the server's log).
         console.print(
             "  sandbox:          [dim]not reported (a server from an older "
-            "release)[/dim]"
+            "release, or one that could not read it: see its log)[/dim]"
         )
         return
     style = "green" if state.on else "yellow"

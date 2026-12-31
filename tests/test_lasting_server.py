@@ -678,9 +678,10 @@ def test_server_status_says_to_restart_older_releases_server(monkeypatch):
             {"launcher": None, "code": "new", "text": "Why.", "skipped": []},
             "sandbox: off. Why.",
         ),
-        (None, "sandbox: not reported (a server from an older release)"),
+        # An older server, or one whose read failed at start.
+        (None, "or one that could not read it: see its log"),
     ],
-    ids=["on", "dangerous", "unknown reason", "older server"],
+    ids=["on", "dangerous", "unknown reason", "not reported"],
 )
 def test_server_status_shows_the_servers_sandbox(monkeypatch, facts, shown):
     fields = {} if facts is None else {server_record.SANDBOX_KEY: facts}
