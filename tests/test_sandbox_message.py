@@ -157,7 +157,8 @@ def test_the_prompt_names_each_folder_commands_may_write_once(
     scope = scope_of(
         evo,
         SessionFolders(work, None, None),
-        f"{added}, {missing}, {big}",
+        # EvoScientist's config folder stays read-only all the same.
+        f"{added}, {missing}, {big}, {evo['config_dir']}",
         git_dir=tmp_path / "repo" / ".git",
         agent_env=agent_env,
     )

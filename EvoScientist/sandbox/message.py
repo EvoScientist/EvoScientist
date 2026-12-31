@@ -194,7 +194,23 @@ def write_folders(state: SandboxState) -> list[str]:
     scope = state.scope
     work = next((e.path for e in scope.writable if e.role is Role.WORKSPACE), None)
     left_out = {n.subject for n in state.notes if n.kind is NoteKind.LEFT_OUT}
-    entries = [*scope.writable, *scope.reopened]
+
+    def under(path: Path, tops: list[Path]) -> bool:
+        return any(top == path or top in path.parents for top in tops)
+
+    # Launchers apply protected over writable, and reopened over both: a
+    # writable folder EvoScientist keeps read-only (its config folder named
+    # in sandbox_writable_paths) is not named.
+    protected = [e.path for e in scope.protected]
+    reopened = [e.path for e in scope.reopened]
+    entries = [
+        *(
+            e
+            for e in scope.writable
+            if not under(e.path, protected) or under(e.path, reopened)
+        ),
+        *scope.reopened,
+    ]
 
     def named_already(path: Path) -> bool:
         # The work folder covers what lies in it.
