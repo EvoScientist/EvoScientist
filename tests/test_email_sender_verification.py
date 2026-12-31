@@ -46,6 +46,16 @@ class FakeImap:
     def store(self, *_args):
         return "OK", []
 
+    def uid(self, command: str, *args):
+        cmd = command.upper()
+        if cmd == "SEARCH":
+            return self.search(*args)
+        if cmd == "FETCH":
+            return self.fetch(*args)
+        if cmd == "STORE":
+            return self.store(*args)
+        raise AssertionError(f"Unexpected UID command: {command}")
+
 
 async def _run(channel: EmailChannel, message: str, *, polls: int = 1) -> str | None:
     """Start *channel* on a mailbox holding *message*: the sender it delivers
