@@ -316,7 +316,15 @@ def _start(monkeypatch, *, view, interactive=True, reply=True):
     monkeypatch.setattr(cmds, "_interactive_start", lambda _p: interactive)
     monkeypatch.setattr(questionary, "confirm", Confirm)
     monkeypatch.setattr(
-        interactive_mod, "cmd_interactive", lambda **_k: events.append("ui")
+        interactive_mod,
+        "cmd_interactive",
+        # What a session on the server gateway shows from then on.
+        lambda **_k: events.append(
+            "ui"
+            if manager.SERVER_EXPOSURE is None
+            or manager.SERVER_EXPOSURE.sandbox is None
+            else f"ui {manager.SERVER_EXPOSURE.sandbox.consent}"
+        ),
     )
     with patch("EvoScientist.cli.commands.console.print") as printed:
         result = CliRunner().invoke(app, [], catch_exceptions=False)
@@ -364,7 +372,15 @@ def test_the_first_start_at_a_terminal_asks_before_the_ui(
 
     events, text = _start(monkeypatch, view=view, interactive=interactive, reply=reply)
 
-    assert events == (["asked", "ui"] if asked else ["ui"])
+    # A session on the server gateway shows the stored answer, not the
+    # server's answer from before the question.
+    if view is None:
+        shown = "ui"
+    elif stored is None:
+        shown = f"ui {view.consent}"
+    else:
+        shown = f"ui {'yes' if stored else 'no'}"
+    assert events == (["asked", shown] if asked else [shown])
     if asked:
         assert "top-level command only" in text
     assert read_config_mapping().get(KEY) is stored
@@ -399,10 +415,14 @@ def test_a_stop_signal_at_the_question_still_stops_the_command(
 
     with interrupt_on_stop_signals():
         if stop == "Ctrl+C":
-            ask_unattended_consent(ASKING, dangerous=False, out=out)
+            ask_unattended_consent(
+                ServerExposure(sandbox=ASKING), dangerous=False, out=out
+            )
         else:
             with pytest.raises(KeyboardInterrupt):
-                ask_unattended_consent(ASKING, dangerous=False, out=out)
+                ask_unattended_consent(
+                    ServerExposure(sandbox=ASKING), dangerous=False, out=out
+                )
 
     assert KEY not in read_config_mapping()
 
@@ -418,7 +438,8 @@ def test_a_failed_save_says_how_to_save_and_the_start_goes_on(monkeypatch, confi
 
     events, text = _start(monkeypatch, view=ASKING, reply=True)
 
-    assert events == ["asked", "ui"]
+    # Nothing stored: the session still says how to allow it.
+    assert events == ["asked", "ui not_answered"]
     assert "Could not save the answer" in text
     assert f"EvoSci config set {KEY} true" in text
 

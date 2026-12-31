@@ -82,31 +82,39 @@ QUESTION = (
 )
 
 
-def ask_unattended_consent(view: View | None, *, dangerous: bool, out: Any) -> None:
+def ask_unattended_consent(exposure: Any, *, dangerous: bool, out: Any) -> Any:
     """At a start with a person at the terminal, ask once whether runs nobody
     approves may run commands without a sandbox, and store the answer.
 
-    Asked when the server's answer for the workspace (*view*) says so; with
-    no answer (no server needed, or an older one), when no sandbox can run
-    on this platform at all, outside ``dangerous_mode``, and the setting is
-    not answered. Ctrl+C stores nothing; a stop signal (SIGTERM, SIGHUP)
-    still stops the command; a save that fails says so and how to save it,
-    and the start goes on."""
+    Asked when the server's answer for the workspace (*exposure*, a
+    :class:`~EvoScientist.langgraph_dev.registration.ServerExposure`) says
+    so; with no answer from it (the server was not started or could not be
+    used, or predates the answer), when no sandbox can run on this platform
+    at all, outside ``dangerous_mode``, and the setting is not answered.
+    Ctrl+C stores nothing; a stop signal (SIGTERM, SIGHUP) still stops the
+    command; a save that fails says so and how to save it, and the start
+    goes on.
+
+    Returns *exposure* as it stands after the answer, for what the start
+    shows next: a stored answer no longer asks for one."""
+    import dataclasses
+
     from ..deploy.stop_signals import stop_signalled
     from ..sandbox import consent, launcher
 
+    view = None if exposure is None else exposure.sandbox
     if view is not None:
         if not view.asks:
-            return
+            return exposure
         why = view.line
     else:
-        no_launcher = not launcher.LAUNCHERS.get(sys.platform)
+        has_launcher = bool(launcher.LAUNCHERS.get(sys.platform))
         if (
             dangerous
-            or not no_launcher
+            or has_launcher
             or consent.read() is not consent.Consent.NOT_ANSWERED
         ):
-            return
+            return exposure
         why = f"Sandbox: off. No sandbox can run on this platform ({sys.platform})."
     import questionary
     from rich.markup import escape
@@ -129,7 +137,7 @@ def ask_unattended_consent(view: View | None, *, dangerous: bool, out: Any) -> N
         answer = None
     if answer is None:
         out.print("[dim]Not answered; the next start asks again.[/dim]")
-        return
+        return exposure
     try:
         set_config_values({consent.KEY: answer})
     except (ConfigError, OSError) as exc:
@@ -137,8 +145,14 @@ def ask_unattended_consent(view: View | None, *, dangerous: bool, out: Any) -> N
         out.print(
             f"To save it, run `EvoSci config set {consent.KEY} {str(answer).lower()}`."
         )
-        return
+        return exposure
     out.print(f"[dim]Saved {consent.KEY}: {str(answer).lower()}.[/dim]")
+    if view is None:
+        return exposure
+    stored = consent.Consent.YES if answer else consent.Consent.NO
+    return dataclasses.replace(
+        exposure, sandbox=dataclasses.replace(view, consent=stored.value)
+    )
 
 
 def _fact(state: SandboxState) -> tuple[str | None, str | None]:
