@@ -107,6 +107,7 @@ def _run_webui_once(
     signal_on: tuple[str, int] | None = None,
     ignored_hangup: bool = False,
     closed_terminal: bool = False,
+    interactive: bool = False,
 ):
     """Run ``run_webui`` with every external dependency mocked.
 
@@ -285,10 +286,14 @@ def _run_webui_once(
     try:
         if interrupt_on or (signal_on and signal_on[0] != "wait"):
             with pytest.raises(KeyboardInterrupt):
-                webui_mod.run_webui(config, workspace_dir="/tmp/ws")
+                webui_mod.run_webui(
+                    config, workspace_dir="/tmp/ws", interactive=interactive
+                )
         else:
             try:
-                webui_mod.run_webui(config, workspace_dir="/tmp/ws")
+                webui_mod.run_webui(
+                    config, workspace_dir="/tmp/ws", interactive=interactive
+                )
             except KeyboardInterrupt:
                 pytest.fail("a normal WebUI stop must return without an interrupt")
     finally:
@@ -459,7 +464,6 @@ def test_the_webui_launcher_shows_the_workspaces_sandbox(monkeypatch, terminal):
     has answered, before the browser opens."""
     import questionary
 
-    from EvoScientist.cli import commands
     from EvoScientist.langgraph_dev import registration
 
     answer = {
@@ -473,7 +477,6 @@ def test_the_webui_launcher_shows_the_workspaces_sandbox(monkeypatch, terminal):
         "register_folder",
         lambda *_a, **_k: registration.ServerExposure.of("127.0.0.1", False, answer),
     )
-    monkeypatch.setattr(commands, "_interactive_start", lambda _p: terminal)
     asked: list[str] = []
 
     class Confirm:
@@ -484,7 +487,7 @@ def test_the_webui_launcher_shows_the_workspaces_sandbox(monkeypatch, terminal):
             raise KeyboardInterrupt  # Ctrl+C: nothing is stored
 
     monkeypatch.setattr(questionary, "confirm", Confirm)
-    captured = _run_webui_once(monkeypatch, _make_config())
+    captured = _run_webui_once(monkeypatch, _make_config(), interactive=terminal)
 
     printed = captured["printed"]
     assert any("Sandbox: off. Why." in line for line in printed)

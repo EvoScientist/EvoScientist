@@ -3571,7 +3571,11 @@ def _main_callback(
                 )
             # The WebUI's turns run in the background server.
             _print_dangerous_flag_note("langgraph_server", webui=True)
-            run_webui(config, workspace_dir=str(workspace.root))
+            run_webui(
+                config,
+                workspace_dir=str(workspace.root),
+                interactive=_interactive_start(prompt),
+            )
             return
         config.ui_backend = "cli"
 

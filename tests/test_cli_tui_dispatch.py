@@ -52,9 +52,10 @@ def _invoke_main(monkeypatch, argv):
         cfg.ui_backend = overrides.get("ui_backend") or "webui"
         return cfg
 
-    def _fake_run_webui(config, **_kw):
+    def _fake_run_webui(config, **kw):
         calls["dispatch"] = "webui"
         calls["webui_config"] = config
+        calls["webui_interactive"] = kw.get("interactive", False)
 
     monkeypatch.setattr(cfg_mod, "get_effective_config", _fake_config)
     monkeypatch.setattr(cfg_mod, "apply_config_to_env", lambda cfg: None)
@@ -78,6 +79,18 @@ def test_main_callback_launches_webui_for_fresh_session(monkeypatch):
     assert calls.get("dispatch") == "webui"
     assert "webui_host" not in calls["overrides"]
     assert calls["webui_config"].webui_host == "127.0.0.1"
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+def test_the_webui_launcher_asks_only_at_a_terminal(monkeypatch, terminal):
+    import EvoScientist.cli.commands as cmds
+
+    monkeypatch.setattr(cmds, "_interactive_start", lambda _p: terminal)
+
+    calls, result = _invoke_main(monkeypatch, [])
+
+    assert result.exit_code == 0
+    assert calls["webui_interactive"] is terminal
 
 
 def test_main_callback_resume_falls_back_to_cli(monkeypatch):
