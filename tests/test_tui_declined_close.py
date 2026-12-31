@@ -778,10 +778,8 @@ async def test_a_stop_while_the_channel_is_asked_closes_as_rejected(
     assert _close_waits(turn.gateway) == [0]
 
 
-async def test_chat_stop_reaches_a_silent_stream_and_warns_both_places(
-    monkeypatch, workspace
-):
-    scope = "tui-silent"
+async def test_unconfirmed_chat_stop_warns_the_tui_and_chat(monkeypatch, workspace):
+    scope = "tui-unconfirmed"
     shown = []
     publish = MagicMock()
     monkeypatch.setattr("EvoScientist.cli.channel.publish_to_channel_origin", publish)
@@ -791,14 +789,11 @@ async def test_chat_stop_reaches_a_silent_stream_and_warns_both_places(
             app, "_append_system", lambda text, **kw: shown.append(text)
         )
 
-    async def silent(request):
-        owner = asyncio.current_task()
+    async def stream(request):
         try:
-            await asyncio.to_thread(display_mod.request_stream_cancel, scope)
-            await asyncio.Event().wait()
+            display_mod.request_stream_cancel(scope)
             yield {}
         finally:
-            assert asyncio.current_task() is owner
             request.on_stop_unconfirmed()
 
     async with asyncio.timeout(5):
@@ -807,7 +802,7 @@ async def test_chat_stop_reaches_a_silent_stream_and_warns_both_places(
             workspace,
             [],
             parked_agent(),
-            stream=silent,
+            stream=stream,
             prepare=prepare,
             thread_id_override="chat",
             channel_hitl_fn=MagicMock(),

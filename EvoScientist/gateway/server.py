@@ -40,12 +40,12 @@ from ..stream.events import (
     _GatewayCheckpointOps,
     _recover_interrupted_graph_state,
     _snapshot_has_pending_interrupt,
+    _StreamEventProcessor,
     _SubagentRegistry,
-    _V3EventProcessor,
     build_agent_stream_input,
 )
 from ..stream.summarization import _find_summarization_event_payload
-from ..stream.v3_payloads import _as_raw_map, _event_namespace
+from ..stream.v3_payloads import _as_raw_map, _as_stream_part, _event_namespace
 from .background_runs import _acancel_thread_runs
 from .types import (
     DEFAULT_GRAPH_ID,
@@ -415,6 +415,12 @@ def _run_failure_message(event: Mapping[str, Any]) -> str:
     return f"Run failed: {error}"
 
 
+async def _wait_for(aw: Awaitable[Any], timeout: float) -> Any:
+    """Keep cancellation when a read completes in the same tick on Python 3.11."""
+    async with asyncio.timeout(timeout):
+        return await aw
+
+
 class _ThreadEvents:
     """``stream.events`` read ahead into a queue, so the history replay can be skipped.
 
@@ -432,7 +438,7 @@ class _ThreadEvents:
         first_event_seconds: float | None = None,
         max_seconds: float | None = None,
         clock: Callable[[], float] | None = None,
-        wait_for: Callable[..., Any] = asyncio.wait_for,
+        wait_for: Callable[..., Any] = _wait_for,
     ) -> None:
         self._queue: asyncio.Queue[Any] = asyncio.Queue()
         # None means "read the module constants when skip_replay runs" so
@@ -587,15 +593,10 @@ class _ThreadEvents:
 
     async def next_within(self, seconds: float) -> Any:
         """The next envelope, ``_QUIET`` when none arrives in time, ``None`` at the end."""
-        # ``wait_for`` with no time left times out before ``get`` runs, even
-        # with an envelope queued: take a queued one first.
         try:
-            event = self._queue.get_nowait()
-        except asyncio.QueueEmpty:
-            try:
-                event = await self._wait_for(self._queue.get(), seconds)
-            except TimeoutError:
-                return _QUIET
+            event = await self._wait_for(self._queue.get(), seconds)
+        except TimeoutError:
+            return _QUIET
         if event is None:
             self._queue.put_nowait(None)
             return None
@@ -613,6 +614,34 @@ class _ThreadEvents:
         if isinstance(event, Exception):
             raise event
         return event
+
+
+async def async_run_events(
+    client: LangGraphClient, thread_id: str, run_id: str
+) -> list[GraphEvent]:
+    """A revision uses the same thread. Neither earlier nor later writes belong to it."""
+    start = await client.threads.get_history(
+        thread_id, limit=1, metadata={"run_id": run_id, "source": "input"}
+    )
+    if not start:
+        logger.warning(
+            "No input checkpoint for async run %s on thread %s", run_id, thread_id
+        )
+        return []
+    end = await client.threads.get_history(
+        thread_id, limit=1, metadata={"run_id": run_id}
+    )
+    if not end or end[0].get("next"):
+        logger.info("Async run %s on thread %s did not finish", run_id, thread_id)
+        return []
+    processor = _StreamEventProcessor(StreamEventEmitter(), _SubagentRegistry(), None)
+    return (
+        processor.complete_turn_from_messages(
+            _state_values(end[0]).get("messages"),
+            _state_values(start[0]).get("messages"),
+        )
+        or []
+    )
 
 
 def _messages_from_state(state: ThreadState) -> list[BaseMessage]:
@@ -1004,7 +1033,6 @@ class _ServerSubagentTracker:
         self._task_calls.clear()
         self._task_descriptions.clear()
         self._asking.clear()
-        self.registry.close()
         return events
 
     def task_call(self, path: tuple[str, ...]) -> str:
@@ -1695,6 +1723,8 @@ class LangGraphServerGateway:
                 thread_id=thread_id,
                 run_ids=[resolved_run_id],
             )
+        except NotFoundError:
+            return None  # The run has already ended.
         except Exception:
             logger.warning(
                 "Failed to cancel incomplete run %s on thread %s",
@@ -1791,7 +1821,8 @@ class LangGraphServerGateway:
             warn()
             raise
         except Exception:
-            logger.warning(
+            # A warning would show in the terminal as a second notice.
+            logger.debug(
                 "Could not confirm the stop on thread %s",
                 request.thread_id,
                 exc_info=True,
@@ -1992,6 +2023,9 @@ class LangGraphServerGateway:
         """
         self._notify(_RECOVERED_TURN_NOTICE)
 
+    async def get_run_events(self, thread_id: str, run_id: str) -> list[GraphEvent]:
+        return await async_run_events(self.thread_store.client, thread_id, run_id)
+
     async def get_process_status(
         self,
         target: GraphTarget,
@@ -2009,7 +2043,7 @@ class LangGraphServerGateway:
     def _remember_running_at_pause(
         self,
         thread_id: str,
-        processor: _V3EventProcessor,
+        processor: _StreamEventProcessor,
         carried: set[str],
         *,
         at_pause: bool,
@@ -2027,7 +2061,7 @@ class LangGraphServerGateway:
         self,
         thread_id: str,
         run_id: str,
-        processor: _V3EventProcessor,
+        processor: _StreamEventProcessor,
         call_ids: set[str],
         *,
         subagent_path: tuple[str, ...] = (),
@@ -2064,7 +2098,7 @@ class LangGraphServerGateway:
         self,
         thread_id: str,
         run_id: str,
-        processor: _V3EventProcessor,
+        processor: _StreamEventProcessor,
         tracker: _ServerSubagentTracker,
     ) -> list[GraphEvent]:
         """Stored results of sub-agents' calls whose results did not stream,
@@ -2089,7 +2123,7 @@ class LangGraphServerGateway:
     async def _paused_interrupt_events(
         self,
         thread_id: str,
-        processor: _V3EventProcessor,
+        processor: _StreamEventProcessor,
         tracker: _ServerSubagentTracker,
         *,
         paused: bool,
@@ -2136,7 +2170,7 @@ class LangGraphServerGateway:
         for interrupt in _state_interrupts(state):
             envelope = _input_requested_event_from_interrupt(interrupt)
             events.extend(tracker.process_recovered(envelope))
-            events.extend(await processor.process(envelope))
+            events.extend(processor.process(_as_stream_part(envelope)))
         return events
 
     def _deliver_custom_middleware_events(self, raw_event: Mapping[str, Any]) -> None:
@@ -2262,7 +2296,7 @@ class LangGraphServerGateway:
             )
 
         subagents = _SubagentRegistry()
-        processor = _V3EventProcessor(
+        processor = _StreamEventProcessor(
             emitter,
             subagents,
             existing_summarization_event,
@@ -2300,7 +2334,7 @@ class LangGraphServerGateway:
             nonlocal run_attempted
             run_attempted = True
 
-        async def feed(
+        def feed(
             event: object, *, read_back: bool = False
         ) -> tuple[list[GraphEvent], dict[str, Any]] | None:
             """One envelope through the turn's processing.
@@ -2329,7 +2363,7 @@ class LangGraphServerGateway:
                 self._deliver_custom_middleware_events(raw_event)
             event_map: dict[str, Any] = dict(raw_event)
             out: list[GraphEvent] = list(tracker.process(event_map))
-            for normalized in await processor.process(event_map):
+            for normalized in processor.process(_as_stream_part(event_map)):
                 emitted_interrupt = emitted_interrupt or _is_interrupt_event(normalized)
                 out.append(normalized)
             return out, event_map
@@ -2545,7 +2579,7 @@ class LangGraphServerGateway:
                             else _QUIET_POLL_SECONDS
                         )
                         continue
-                    fed = await feed(event)
+                    fed = feed(event)
                     if fed is None:
                         # Another run's envelope does not end the quiet.
                         continue
@@ -2602,7 +2636,7 @@ class LangGraphServerGateway:
                     )
                 ) as envelopes:
                     async for event in envelopes:
-                        fed = await feed(event, read_back=True)
+                        fed = feed(event, read_back=True)
                         if fed is None:
                             continue
                         turn_events, event_map = fed
@@ -2680,7 +2714,7 @@ class LangGraphServerGateway:
                 for interrupt in _state_interrupts(state):
                     envelope = _input_requested_event_from_interrupt(interrupt)
                     state_events.extend(tracker.process_recovered(envelope))
-                    state_events.extend(await processor.process(envelope))
+                    state_events.extend(processor.process(_as_stream_part(envelope)))
                 # A prompt the read-back already holds is a result too: the
                 # state's copy of it is not emitted twice.
                 if (

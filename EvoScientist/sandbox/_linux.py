@@ -1,6 +1,6 @@
 """What the two Linux launchers (bubblewrap and Landlock) share: the GPU
-nodes, the folders made before a launch, EvoScientist's own folders, and the
-reading of a launcher's start report."""
+nodes, the refusal of a missing extra path, and the reading of a launcher's
+start report."""
 
 from __future__ import annotations
 
@@ -10,18 +10,15 @@ import os
 import select
 import subprocess
 import time
-from collections.abc import Iterable
 
 from .launcher import SandboxRefused
-from .scope import Entry, Kind, Role, WriteScope
+from .scope import WriteScope
 
 logger = logging.getLogger(__name__)
 
 # NVIDIA (with /dev/nvidia-caps/), AMD's ROCm and WSL2's GPU nodes. A missing
 # /dev/nvidiaN would hide that GPU and renumber the rest.
 GPU_NODES = ("/dev/nvidia*", "/dev/kfd", "/dev/dri/renderD*", "/dev/dxg")
-# Read-only again after an extra path (see Launcher.wrap).
-EVO_ROLES = (Role.EVO_CONFIG, Role.EVO_DATA, Role.MEMORIES)
 
 
 def gpu_nodes() -> list[str]:
@@ -44,23 +41,6 @@ def missing_extra(scope: WriteScope) -> str | None:
                 "replaces a file there, name its folder."
             )
     return None
-
-
-def make_missing_folders(entries: Iterable[Entry]) -> None:
-    """Create the missing folders among ``entries`` before the launch, or
-    leave one out when it cannot be (logged at debug level); nothing is
-    removed after.
-
-    A missing ``sandbox_writable_paths`` entry cannot be told from a file, so
-    it is created as a folder too. A missing writable file (``known_hosts``)
-    is not created.
-    """
-    for entry in entries:
-        if entry.kind is Kind.DIR and not os.path.lexists(entry.path):
-            try:
-                os.makedirs(entry.path, exist_ok=True)
-            except OSError as exc:
-                logger.debug(f"Left out {entry.path}: {exc}")
 
 
 def read_report(fd: int, timeout: float, launcher: str, *, line: bool) -> bytes:

@@ -118,15 +118,13 @@ def _has_answer_content(content: object) -> bool:
 
 def _error_finished_message(response: ModelResponse):
     """Return the last AI message when the provider ended it with ``finish_reason == "error"``."""
+    from ..llm.errors import is_error_finish
+
     messages = getattr(response, "result", None) or []
     message = next(
         (item for item in reversed(messages) if isinstance(item, AIMessage)), None
     )
-    if message is None:
-        return None
-    metadata = message.response_metadata or {}
-    reason = str(metadata.get("finish_reason", "")).strip().lower()
-    return message if reason == "error" else None
+    return message if is_error_finish(message) else None
 
 
 def _ends_in_half_call(message: AIMessage) -> bool:
@@ -252,7 +250,9 @@ def _check_refusal_output(response: ModelResponse) -> ModelResponse:
     for message in getattr(response, "result", None) or []:
         if not isinstance(message, AIMessage):
             continue
-        if message.response_metadata.get("stop_reason") != "refusal":
+        # Merged chunks join a reason that the server sent twice.
+        reason = str(message.response_metadata.get("stop_reason"))
+        if not re.fullmatch("(refusal)+", reason):
             continue
         # v3 marks the assembled list as v1, bypassing the Anthropic
         # translator that normally derives this block from stop_details.

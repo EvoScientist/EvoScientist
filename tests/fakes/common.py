@@ -1188,7 +1188,15 @@ class _FakeLangGraphRunsClient:
         raise NotFoundError("not found", response=_not_found_response(), body=None)
 
     async def cancel_many(self, *, thread_id: str, run_ids: list[str]) -> None:
+        from langgraph_sdk.errors import NotFoundError
+
         self.cancelled.append((thread_id, list(run_ids)))
+        active = [
+            *await self.list(thread_id, status="pending"),
+            *await self.list(thread_id, status="running"),
+        ]
+        if not any(run["run_id"] in run_ids for run in active):
+            raise NotFoundError("not found", response=_not_found_response(), body=None)
 
     async def list(
         self,

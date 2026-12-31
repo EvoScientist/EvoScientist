@@ -1780,24 +1780,20 @@ def _value_snapshot(
     }
 
 
-def _root_text_delta(text: str) -> dict[str, object]:
+def _root_message_event(event: str, **data) -> dict[str, object]:
     return {
         "method": "messages",
-        "params": {
-            "namespace": [],
-            "data": {
-                "event": "content-block-delta",
-                "delta": {"type": "text-delta", "text": text},
-            },
-        },
+        "params": {"namespace": [], "data": {"event": event, **data}},
     }
+
+
+def _root_text_delta(text: str) -> dict[str, object]:
+    delta = {"type": "text-delta", "text": text}
+    return _root_message_event("content-block-delta", delta=delta)
 
 
 def _root_message_finish() -> dict[str, object]:
-    return {
-        "method": "messages",
-        "params": {"namespace": [], "data": {"event": "message-finish"}},
-    }
+    return _root_message_event("message-finish")
 
 
 async def _collect_server_gateway_stream(
@@ -1924,6 +1920,24 @@ async def test_langgraph_server_gateway_values_do_not_duplicate_message_stream()
         {"type": "text", "content": "new"},
         {"type": "done", "content": "new", "response": "new"},
     ]
+
+
+async def test_langgraph_server_gateway_keeps_messages_apart():
+    """Also when only the start of the next message marks the end of one."""
+    events = await _collect_server_gateway_stream(
+        [
+            _root_text_delta("Checking."),
+            _root_text_delta("\n"),
+            _root_message_event(
+                "content-block-finish", content={"type": "text", "text": "Checking.\n"}
+            ),
+            _root_message_event("message-start", role="ai", id="ai-2"),
+            _root_text_delta("Done."),
+            _root_message_finish(),
+        ]
+    )
+
+    assert events[-1]["response"] == "Checking.\n\nDone."
 
 
 async def test_langgraph_server_gateway_ignores_non_root_value_messages():
@@ -3225,11 +3239,13 @@ async def test_langgraph_server_gateway_repair_swallows_update_state_failure(
         ("interrupted", None),
         ("running", None),
         ("success", "gone"),
+        (None, "gone"),
+        ("running", "gone"),
         ("running", "offline"),
     ],
 )
 async def test_langgraph_server_gateway_cancels_only_its_run_on_consumer_abort(
-    monkeypatch, status, cancel_error
+    monkeypatch, caplog, status, cancel_error
 ):
     monkeypatch.setattr("EvoScientist.gateway.server._CANCEL_SECONDS", 0.05)
     stream = FakeLangGraphThreadStream(
@@ -3273,6 +3289,8 @@ async def test_langgraph_server_gateway_cancels_only_its_run_on_consumer_abort(
                 raise ConnectionError("cancel failed")
 
         async def get(self, thread_id, run_id):
+            if status is None:
+                raise _cancel_not_found()
             return {"status": status if run_id == "run-1" else "running"}
 
     client.runs = _FakeRunsClient()
@@ -3290,6 +3308,8 @@ async def test_langgraph_server_gateway_cancels_only_its_run_on_consumer_abort(
 
     assert cancel_calls == [("abc12345", ["run-1"])]
     assert warned.is_set() == (status == "running")
+    if cancel_error == "gone":
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 _PAUSE_VALUE = {
@@ -3458,7 +3478,7 @@ async def test_interrupting_stop_confirmation_warns_and_propagates():
 @pytest.mark.parametrize("resume_status", [None, "pending", "running"])
 @pytest.mark.parametrize("confirmed", [True, False])
 async def test_terminal_stop_before_resume_events_only_stops_this_turn(
-    monkeypatch, resume_status, confirmed
+    monkeypatch, caplog, resume_status, confirmed
 ):
     from langgraph.types import Command
 
@@ -3518,6 +3538,8 @@ async def test_terminal_stop_before_resume_events_only_stops_this_turn(
     assert cancelled == (["run-1", "paused"] if resume_status else ["paused"])
     assert other["status"] == "pending"
     assert warned.is_set() is not confirmed
+    # A warning in the log reaches the terminal too.
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 @pytest.mark.parametrize("own_pause", [True, False])
@@ -4277,6 +4299,8 @@ async def test_langgraph_server_gateway_streamed_retry_after_a_discard_is_not_du
 
     texts = [event["content"] for event in events if event["type"] == "text"]
     assert texts == ["WRO", "new"]
+    retry = next(event for event in events if event["type"] == "model_retry")
+    assert retry["discarded"]["text_chars"] == len("WRO")
     assert events[-1]["response"] == "new"
 
 

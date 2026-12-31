@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import os
+import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
@@ -46,15 +47,23 @@ if TYPE_CHECKING:
     from langchain_core.tools import BaseTool
 
 _FIELD_DESCRIPTION = "Absolute, ~, or relative to the working folder."
+# Seatbelt goes by the path; the Linux launchers mount or open it, so there it
+# has to exist.
+_WHICH_PATHS = (
+    "Name every file it writes, also one that does not exist yet (git config "
+    "--global writes ~/.gitconfig.lock too), or their folder. "
+    if sys.platform == "darwin"
+    else "A path must exist: when a program creates or replaces a file (git "
+    "config --global writes ~/.gitconfig.lock), name its folder. "
+)
 _LINE = (
     "\n\nextra_write_paths: when a command must write outside the workspace, "
     "list the files or folders it writes there; a person approves each such "
     "call, and the paths apply to that command and the processes it starts, "
     "not to later commands. A folder covers "
-    "everything below it. A path must exist: when a program creates or "
-    "replaces a file (git config --global writes ~/.gitconfig.lock), name its "
-    "folder. Prefer writing in the workspace; a folder the user writes to "
-    "often can be added to sandbox_writable_paths in their config instead."
+    f"everything below it. {_WHICH_PATHS}Prefer writing in the workspace; a "
+    "folder the user writes to often can be added to sandbox_writable_paths in "
+    "their config instead."
 )
 _BACKGROUND_REFUSAL = (
     "The job did not start: run_in_background does not take extra_write_paths. "

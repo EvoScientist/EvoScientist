@@ -63,9 +63,24 @@ from EvoScientist.config.settings import (
 
 logger = logging.getLogger(__name__)
 
-# Fields that decide what the agent may run and who can reach the server.
-# The WebUI may be reachable from other machines, so they change only with
-# ``EvoSci config set``.
+
+def _config_fields() -> list[str]:
+    return [f.name for f in fields(EvoScientistConfig)]
+
+
+# Each channel's settings share the prefix of its ``<channel>_allowed_senders``.
+_CHANNEL_PREFIXES = (
+    "channel_",
+    *(
+        name.removesuffix("allowed_senders")
+        for name in _config_fields()
+        if name.endswith("_allowed_senders")
+    ),
+)
+
+# Fields that decide what the agent may run and who can reach it: the approval
+# and bind settings, and all channel settings. The WebUI may be reachable from
+# other machines, so they change only with ``EvoSci config set``.
 READ_ONLY_FIELDS: frozenset[str] = frozenset(
     {
         "dangerous_mode",
@@ -77,27 +92,14 @@ READ_ONLY_FIELDS: frozenset[str] = frozenset(
         "langgraph_dev_host",
         "webui_host",
         "backend_allowed_origins",
-        # Run by the Signal channel (``subprocess.Popen``).
-        "signal_cli_path",
-        # Who reaches the agent through a channel.
+        # Shared by all channels.
         "dm_policy",
         "require_mention",
-        "discord_allowed_channels",
-        "slack_allowed_channels",
-        "wechat_personal_dm_policy",
-        "wechat_personal_group_policy",
-        "wechat_personal_group_allowed",
-        "email_auth_server",
+        "shared_webhook_port",
     }
-) | frozenset(
-    f.name for f in fields(EvoScientistConfig) if f.name.endswith("_allowed_senders")
-)
+) | frozenset(name for name in _config_fields() if name.startswith(_CHANNEL_PREFIXES))
 
 _READ_ONLY_MESSAGE = "read-only over this API; use EvoSci config set"
-
-
-def _config_fields() -> list[str]:
-    return [f.name for f in fields(EvoScientistConfig)]
 
 
 # =============================================================================
@@ -493,7 +495,7 @@ def _json_type_error(name: str, value: Any) -> str | None:
 def patch_settings(body: Any) -> tuple[int, dict[str, Any]]:
     """Apply a ``PATCH /api/settings`` body; return ``(status, payload)``.
 
-    ``""`` or GET's ``{"set": ...}`` for a secret keeps the stored one, and a
+    ``""`` or GET's ``{"set": ...}`` for an API key keeps the stored one, and a
     URL sent back with ``***@`` keeps the stored user and password when its
     host is the stored one (another host gets ``400``). A JSON
     value other than text must fit the field's type; text is coerced as

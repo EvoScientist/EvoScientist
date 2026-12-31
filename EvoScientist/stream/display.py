@@ -20,6 +20,7 @@ import weakref
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar
 
@@ -253,7 +254,7 @@ def forward_media_result(
     ):
         return
     path = tool_result_file_path(state, event)
-    if not path or path in media_sent:
+    if not path:
         return
     if os.path.splitext(path)[1].lower() not in _MEDIA_EXTENSIONS:
         return
@@ -265,7 +266,7 @@ def forward_media_result(
         routes=routes,
         tool_name=event.get("name"),
     )
-    if not real_path:
+    if not real_path or real_path in media_sent:
         return
     if event.get("name") == "read_file" and received_files:
         state_now = _file_state(real_path)
@@ -276,8 +277,59 @@ def forward_media_result(
         state.failed_media_copies.add(real_path)
         return
     state.failed_media_copies.discard(real_path)
-    media_sent.add(path)
+    media_sent.add(real_path)
     send_fn(snapshot)
+
+
+async def forward_async_writes(
+    gateway: GraphGateway,
+    target: GraphTarget,
+    thread_id: str,
+    media_sent: set[str],
+    send_fn: Callable[[str], Any],
+    work_dir: str | Path | None,
+    *,
+    since: str,
+    announced: dict[str, str] | None,
+    media_dir: str | Path | None,
+    routes: dict[str, Any] | None,
+    received_files: ReceivedFiles | None,
+    failed_media_copies: set[str],
+) -> None:
+    """Forward media opened or written by the sub-agent runs this turn reports.
+
+    See :func:`~EvoScientist.cli.async_notifier.runs_reported_by_turn` for
+    *since* and *announced*. The runs used the server's sandbox.
+    """
+    from ..cli.async_notifier import runs_reported_by_turn
+
+    runs = await runs_reported_by_turn(
+        gateway, target, thread_id, since=since, announced=announced
+    )
+    for task_id, run_id in runs.items():
+        try:
+            events = await gateway.get_run_events(task_id, run_id)
+        except Exception:
+            _logger.warning(
+                "Could not read async run %s for media", run_id, exc_info=True
+            )
+            continue
+        child = StreamState()
+        child.failed_media_copies = failed_media_copies
+        for event in events:
+            if event.get("name") not in _MEDIA_TOOLS:
+                continue
+            child.handle_event(event)
+            forward_media_result(
+                child,
+                event,
+                media_sent,
+                send_fn,
+                work_dir,
+                media_dir=media_dir,
+                routes=routes,
+                received_files=received_files,
+            )
 
 
 class _ApprovalUnanswered(Exception):
@@ -382,38 +434,11 @@ _stream_cancel_lock = threading.RLock()
 _stream_cancel_events: dict[str, _StreamCancelEvent] = {
     _DEFAULT_STREAM_CANCEL_SCOPE: _StreamCancelEvent()
 }
-
-
-class _StreamWait:
-    """Wake a silent TUI stream without moving its iterator to another task."""
-
-    def __init__(self) -> None:
-        self.loop = asyncio.get_running_loop()
-        self.task = asyncio.current_task()
-        self.timeout = asyncio.timeout(None)
-        self.active = True
-
-    def cancel(self) -> None:
-        try:
-            self.loop.call_soon_threadsafe(self._wake)
-        except RuntimeError:
-            # The loop may close after the caller snapshots the handles.
-            if not self.loop.is_closed():
-                raise
-            self.active = False
-
-    def _wake(self) -> None:
-        # The event may have arrived meanwhile. Ctrl+C also cancels the
-        # task directly: don't cut short its in-progress stop confirmation.
-        if self.active and self.task is not None and not self.task.cancelling():
-            self.active = False
-            self.timeout.reschedule(self.loop.time())
-
-
-# The flag covers pre-start stops and synchronous prompts. Active streams
-# register a handle as well so a stop can interrupt a blocked __anext__.
-_CancelHandle: TypeAlias = RuntimeHandle[Any] | _StreamWait
-_stream_cancel_handles: dict[str, set[_CancelHandle]] = {}
+# The flag remains useful for cancellation requested before a stream starts and
+# at synchronous HITL boundaries.  Active Rich streams additionally register
+# their owned-runtime handle so a request can interrupt a blocked ``__anext__``
+# immediately instead of waiting for the model to emit another event.
+_stream_cancel_handles: dict[str, set[RuntimeHandle[Any]]] = {}
 
 
 def _stream_cancel_scope_key(cancel_scope: str | None) -> str:
@@ -461,7 +486,7 @@ def request_stream_cancel(cancel_scope: str | None = None) -> bool:
 
 def _register_stream_cancel_handle(
     cancel_scope: str | None,
-    handle: _CancelHandle,
+    handle: RuntimeHandle[Any],
     *,
     ignored_request: int | None = None,
 ) -> None:
@@ -486,7 +511,7 @@ def _register_stream_cancel_handle(
 
 def _unregister_stream_cancel_handle(
     cancel_scope: str | None,
-    handle: _CancelHandle,
+    handle: RuntimeHandle[Any],
 ) -> None:
     scope_key = _stream_cancel_scope_key(cancel_scope)
     with _stream_cancel_lock:
@@ -786,26 +811,16 @@ async def iter_with_stream_cancel(
     """Iterate graph events with the matching blocking-tool cancel context."""
     iterator = aiter(events)
     try:
-        while not is_stream_cancel_requested(cancel_scope):
-            wait = _StreamWait()
+        while True:
             try:
                 # ContextVar tokens cannot safely straddle ``yield``: async
                 # generator finalization may run in a different task/context.
                 # The cancellation binding is only needed while requesting the
                 # next graph event, which includes any nested tool execution.
                 with bind_stream_cancel(cancel_scope):
-                    async with wait.timeout:
-                        _register_stream_cancel_handle(cancel_scope, wait)
-                        event = await anext(iterator)
-            except TimeoutError:
-                if not wait.timeout.expired():
-                    raise
-                return
+                    event = await anext(iterator)
             except StopAsyncIteration:
                 return
-            finally:
-                wait.active = False
-                _unregister_stream_cancel_handle(cancel_scope, wait)
             yield event
     finally:
         aclose = getattr(iterator, "aclose", None)
@@ -2334,6 +2349,7 @@ def _run_streaming(
     state = _state if _state is not None else StreamState()
     if _media_sent is None:
         _media_sent = set()
+    turn_started = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     _MIN_THINKING_LEN = 200
     typed: list[Any] = []  # Keys for the next input prompt, unless the turn is stopped.
 
@@ -2352,6 +2368,23 @@ def _run_streaming(
     # each answer is built, never from the flag at a round's top.
     turn_granted = approve_all_at_start
     approve_all_carry = turn_granted or _session_auto_approve
+
+    async def _send_child_media() -> None:
+        if on_file_write:
+            await forward_async_writes(
+                gateway,
+                _graph_target_for_local_agent(agent, metadata),
+                thread_id,
+                _media_sent,
+                on_file_write,
+                work_dir,
+                since=turn_started,
+                announced=notified_async_runs,
+                media_dir=media_dir,
+                routes=routes,
+                received_files=received_files,
+                failed_media_copies=state.failed_media_copies,
+            )
 
     async def _consume() -> None:
         nonlocal _sent_thinking_text, _todo_sent
@@ -2427,6 +2460,14 @@ def _run_streaming(
                         dangerous=dangerous,
                         received_files=received_files,
                     )
+
+                # A resumed run may still revise a child's file.
+                if (
+                    event_type == "done"
+                    and state.pending_ask_user is None
+                    and state.pending_interrupt is None
+                ):
+                    await _send_child_media()
 
                 if on_stream_event is not None:
                     callback_result = on_stream_event(event_type, state)
@@ -2604,6 +2645,8 @@ def _run_streaming(
 
         try:
             runtime.run_sync(_run_close, on_submitted=_register_close)
+            if not stopped and not is_stream_cancel_requested(cancel_scope):
+                runtime.run_sync(_send_child_media)
             if joined:
                 _show_detached_ends(cut=False)
         except concurrent.futures.CancelledError:

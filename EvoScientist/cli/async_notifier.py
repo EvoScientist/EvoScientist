@@ -210,6 +210,38 @@ async def read_async_tasks_from_gateway(
     }
 
 
+async def runs_reported_by_turn(
+    gateway: GraphGateway,
+    target: GraphTarget,
+    thread_id: str,
+    *,
+    since: str,
+    announced: dict[str, str] | None,
+) -> dict[str, str]:
+    """Task ID to run ID of the sub-agent runs whose result this turn reports.
+
+    They are the runs its notice announced (``announced``, run ID to task ID)
+    and those a check in this turn, started at ``since``, first saw finished.
+    """
+    tasks = await read_async_tasks_from_gateway(gateway, target, thread_id)
+    if tasks is None:
+        logger.warning("Could not read the sub-agent tasks of thread %s", thread_id)
+        return {task_id: run_id for run_id, task_id in (announced or {}).items()}
+    return {
+        task_id: run_id
+        for task_id, task in tasks.items()
+        if (run_id := task.get("run_id"))
+        and (
+            run_id in (announced or {})
+            or (
+                task.get("status") == "success"
+                and not task.get("completion_notified")
+                and task.get("last_updated_at", "") >= since
+            )
+        )
+    }
+
+
 # (task_id, run_id) pairs the reader has already enqueued a completion for.
 # The persisted ``async_tasks[*].status`` lags the live run (it only advances
 # when the agent calls ``check_async_task``), so without this a fast reader

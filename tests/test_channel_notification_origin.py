@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -126,6 +127,114 @@ def test_remember_and_publish_roundtrip(monkeypatch):
         _stop_loop(loop, thread)
 
 
+def _file_events(tool, path):
+    return [
+        {"type": "tool_call", "name": tool, "id": path, "args": {"file_path": path}},
+        {"type": "tool_result", "name": tool, "id": path, "success": True},
+    ]
+
+
+@pytest.mark.parametrize(
+    "response", ["Plot ready", ""], ids=["with-text", "media-only"]
+)
+def test_serve_attaches_async_plot_to_the_parent_reply(
+    monkeypatch, workspace, response
+):
+    from EvoScientist.cli import async_notifier
+    from EvoScientist.cli.commands import _serve_drain_notifications
+    from EvoScientist.paths import SessionDirs
+    from EvoScientist.runtime import AsyncRuntime
+    from tests.fakes.serve import runtime_state
+
+    plot = workspace.root / "plot.png"
+    plot.write_bytes(b"plot")
+    report = workspace.root / "report.pdf"
+    report.write_bytes(b"report")
+    chart = workspace.root / "retained.svg"
+    chart.write_bytes(b"retained")
+    note = workspace.root / "parent.pdf"
+    note.write_bytes(b"parent")
+    original = workspace.root / "input.png"
+    original.write_bytes(b"input")
+
+    async def parent(request):
+        # The parent also lists a sibling, suppressing its later notification.
+        gateway.state_values["async_tasks"]["writer"] = {
+            "run_id": "second",
+            "status": "success",
+            "last_updated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        for event in (
+            _file_events("read_file", "/retained.svg")
+            + _file_events("write_file", "/parent.pdf")
+            + _file_events("read_file", "/input.png")
+        ):
+            yield event
+        # A later child read must not replace either pending snapshot.
+        chart.write_bytes(b"changed")
+        note.write_bytes(b"changed")
+        yield {"type": "done", "response": response}
+
+    async def writes(task_id, run_id):
+        path = {("child", "run"): "/plot.png", ("writer", "second"): "/report.pdf"}
+        return (
+            _file_events("read_file", "parent.pdf")
+            + _file_events("read_file", "/input.png")
+            + _file_events("write_file", path[task_id, run_id])
+        )
+
+    monkeypatch.setattr(async_notifier, "NOTIFICATION_BATCH_GRACE_SECONDS", 0)
+    loop, publish, thread = _install_fake_bus(monkeypatch)
+    try:
+        with AsyncRuntime(thread_name="test-plot") as runtime:
+            state = runtime_state(dirs=SessionDirs(workspace), async_runtime=runtime)
+            gateway = state.runtime_gateways.graph_gateway
+            gateway.stream = parent
+            gateway.state_values = {"async_tasks": {"child": {"run_id": "run"}}}
+            monkeypatch.setattr(gateway, "get_run_events", writes)
+            msg = _make_msg(metadata={"thread_root": "root-1"})
+            msg.media = [str(original)]
+            channel_cli.remember_channel_origin(state.thread_id, msg)
+            async_notifier.enqueue_task_notification(
+                async_notifier.AsyncTaskNotification(
+                    "child",
+                    "data-analysis-agent",
+                    "success",
+                    "",
+                    origin_cli_thread_id=state.thread_id,
+                    run_id="run",
+                )
+            )
+            _serve_drain_notifications(
+                runtime_state=state, model=None, show_thinking=False
+            )
+        _wait_for_publish(publish)
+        publish.assert_called_once()
+        sent = publish.call_args.args[0]
+        assert (sent.channel, sent.chat_id) == (msg.channel_type, msg.chat_id)
+        assert sent.metadata == msg.metadata
+        assert sent.content == response
+
+        try:
+            assert [p.source for p in sent.media] == [
+                str(chart.resolve()),
+                str(note.resolve()),
+                str(plot.resolve()),
+                str(report.resolve()),
+            ]
+            assert [type(plot)(p).read_bytes() for p in sent.media] == [
+                b"retained",
+                b"parent",
+                b"plot",
+                b"report",
+            ]
+        finally:
+            for p in sent.media:
+                p.delete()
+    finally:
+        _stop_loop(loop, thread)
+
+
 def test_origin_remembers_sender_distinct_from_chat_id():
     """The origin stores the human-readable sender separately from chat_id, so
     the notifier closer can show the same handle a normal turn shows.
@@ -178,13 +287,29 @@ def test_publish_returns_false_when_bus_down(monkeypatch):
     assert channel_cli.publish_to_channel_origin("tid-2", "hi") is False
 
 
-def test_publish_returns_false_for_empty_content(monkeypatch):
+def test_publish_returns_false_for_empty_content_without_media(monkeypatch):
     loop, publish_outbound, thread = _install_fake_bus(monkeypatch)
     try:
         channel_cli.remember_channel_origin("tid-3", _make_msg())
         assert channel_cli.publish_to_channel_origin("tid-3", "") is False
         assert channel_cli.publish_to_channel_origin("tid-3", "   \n  ") is False
         publish_outbound.assert_not_called()
+    finally:
+        _stop_loop(loop, thread)
+
+
+def test_whitespace_with_media_sends_no_text(monkeypatch):
+    loop, publish, thread = _install_fake_bus(monkeypatch)
+    try:
+        channel_cli.remember_channel_origin("tid-3", _make_msg())
+        assert channel_cli.publish_to_channel_origin(
+            "tid-3", " \n ", media=["plot.png"]
+        )
+        _wait_for_publish(publish)
+        publish.assert_called_once()
+        sent = publish.call_args.args[0]
+        assert sent.content == ""
+        assert sent.media == ["plot.png"]
     finally:
         _stop_loop(loop, thread)
 
@@ -270,3 +395,186 @@ def test_remember_with_falsy_thread_id_noop(monkeypatch):
     channel_cli.remember_channel_origin("", msg)
     with channel_cli._thread_channel_origins_lock:
         assert channel_cli._thread_channel_origins == {}
+
+
+@pytest.mark.parametrize("published", [True, False])
+def test_unsent_reply_releases_its_copy(monkeypatch, workspace, published):
+    from pathlib import Path
+
+    from EvoScientist.stream import display
+
+    original = workspace.root / "figure.png"
+    original.write_bytes(b"original")
+    channel_cli.remember_channel_origin("pin", _make_msg())
+    reply = channel_cli.NotificationReply("pin")
+    monkeypatch.setattr(channel_cli, "_bus_loop", None)
+    copy = display._snapshot_media_file(str(original))
+    path = Path(str(copy))
+    reply.on_media(copy)
+    del copy
+    if published:
+        assert not reply.publish("report")
+    assert path.exists()
+    del reply
+    assert not path.exists()
+    assert original.read_bytes() == b"original"
+
+
+def test_a_late_file_does_not_join_a_sent_reply(monkeypatch):
+    sent = []
+    monkeypatch.setattr(
+        channel_cli,
+        "publish_to_channel_origin",
+        lambda *_args, media, **_kwargs: sent.append(media) or True,
+    )
+    channel_cli.remember_channel_origin("pin", _make_msg())
+    reply = channel_cli.NotificationReply("pin")
+    reply.on_media("figure.png")
+    assert reply.publish("report")
+    reply.on_media("late.png")
+    assert sent == [["figure.png"]]
+
+
+@pytest.mark.parametrize("warns", [True, False], ids=["missing", "unfinished"])
+async def test_only_a_missing_child_history_warns(caplog, warns):
+    from unittest.mock import AsyncMock
+
+    from EvoScientist.gateway.server import async_run_events
+
+    draft = {"messages": [{"type": "ai", "content": "draft", "id": "a"}]}
+    history = [[{"values": {"messages": []}}], [{"next": ["model"], "values": draft}]]
+    client = MagicMock()
+    client.threads.get_history = AsyncMock(side_effect=[[]] if warns else history)
+    assert await async_run_events(client, "child-thread", "child-run") == []
+    assert ("child-run on thread child-thread" in caplog.text) is warns
+
+
+@pytest.mark.parametrize("copy_failed", [False, True])
+async def test_rich_notification_sends_child_plot(monkeypatch, workspace, copy_failed):
+    import queue
+    from contextlib import asynccontextmanager, nullcontext
+    from pathlib import Path
+    from unittest.mock import AsyncMock
+
+    from EvoScientist.cli import async_notifier
+    from EvoScientist.cli import interactive as interactive_mod
+    from EvoScientist.config import EvoScientistConfig
+    from EvoScientist.gateway import RuntimeGateways
+    from EvoScientist.paths import SessionDirs
+    from tests.fakes.common import FakeGraphGateway
+
+    done = asyncio.Event()
+    received = []
+    agent = object()
+    loader = MagicMock(agent=agent, await_ready=AsyncMock(return_value=agent))
+
+    async def parent(_request):
+        for event in _file_events("read_file", "/retained.svg"):
+            yield event
+        yield {"type": "text", "content": "complete"}
+        yield {"type": "done", "response": "complete"}
+
+    tasks = {"async_tasks": {"child": {"run_id": "run", "status": "running"}}}
+    gateway = FakeGraphGateway(stream=parent, state_values=tasks)
+    (workspace.root / "retained.svg").write_bytes(b"retained")
+    (workspace.root / "figure.png").write_bytes(b"original")
+
+    async def history(*_args):
+        if copy_failed:
+            # The parent's attachment is already queued. Only the child's copy fails.
+            monkeypatch.setattr(
+                "EvoScientist.stream.display._snapshot_media_file", lambda _: None
+            )
+        return _file_events("read_file", "/figure.png")
+
+    def publish(tid, content, *, media=None, origin=None):
+        origin = origin or channel_cli.get_channel_origin(tid)
+        try:
+            received.append(
+                (
+                    origin.chat_id,
+                    content,
+                    [Path(path).read_bytes() for path in media or []],
+                )
+            )
+        finally:
+            for path in media or []:
+                path.delete()
+        return True
+
+    async def consume(*, run_message, current_thread_id, **_kwargs):
+        tid = current_thread_id or "rich-case"
+        announced = {"notified_async_runs": {"run": "child"}}
+        channel_cli.remember_channel_origin(tid, _make_msg(chat_id="recipient"))
+        notice = async_notifier.AsyncTaskNotification(
+            "child", "worker", "success", "", origin_cli_thread_id=tid, run_id="run"
+        )
+        try:
+            if current_thread_id is None:
+                await run_message("report", [notice], _tid=tid, **announced)
+            else:
+                await run_message("report", [notice], **announced)
+        finally:
+            done.set()
+
+    monkeypatch.setattr(gateway, "get_run_events", history)
+    monkeypatch.setattr(
+        async_notifier, "has_pending_notifications", lambda *_: not done.is_set()
+    )
+    monkeypatch.setattr(async_notifier, "consume_notifications", consume)
+    monkeypatch.setattr(channel_cli, "publish_to_channel_origin", publish)
+
+    @asynccontextmanager
+    async def checkpointer():
+        yield None
+
+    async def prompt(*_args, **_kwargs):
+        await asyncio.wait_for(done.wait(), timeout=10)
+        raise EOFError
+
+    monkeypatch.setattr(interactive_mod, "_message_queue", queue.Queue())
+    monkeypatch.setattr(interactive_mod, "get_checkpointer", checkpointer)
+    monkeypatch.setattr(
+        interactive_mod,
+        "PromptSession",
+        MagicMock(return_value=MagicMock(prompt_async=prompt)),
+    )
+    monkeypatch.setattr(interactive_mod, "patch_stdout", lambda **_kw: nullcontext())
+    monkeypatch.setattr(
+        interactive_mod, "BackgroundAgentLoader", MagicMock(return_value=loader)
+    )
+    monkeypatch.setattr(
+        interactive_mod,
+        "create_runtime_gateways_for_config",
+        lambda *_args, **_kwargs: RuntimeGateways(
+            thread_store=gateway.thread_store, graph_gateway=gateway
+        ),
+    )
+    monkeypatch.setattr(
+        interactive_mod,
+        "build_session_status_snapshot",
+        AsyncMock(
+            return_value=interactive_mod.make_empty_status_snapshot("test-model")
+        ),
+    )
+    monkeypatch.setattr("EvoScientist.config.load_config", lambda: None)
+    monkeypatch.setattr(
+        "EvoScientist.cli.commands._pending_skill_proposals_message", lambda _root: None
+    )
+    await asyncio.to_thread(
+        interactive_mod.cmd_interactive,
+        dirs=SessionDirs(workspace),
+        config=EvoScientistConfig(),
+        show_thinking=False,
+        channel_send_thinking=False,
+    )
+    if copy_failed:
+        assert received == [
+            (
+                "recipient",
+                "complete\n\nAn attachment was not sent because it could not be copied.",
+                [b"retained"],
+            )
+        ]
+    else:
+        assert received == [("recipient", "complete", [b"retained", b"original"])]

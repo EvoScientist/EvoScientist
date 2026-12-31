@@ -18,9 +18,8 @@ def stream_transformers() -> list[type[CustomTransformer]]:
 
     Without this the middleware event mirror's ``get_stream_writer()`` writes on
     the ``custom`` channel (``middleware/events.py``) hit a no-op writer and
-    never reach the client. The local path opts in explicitly by passing
-    ``transformers=[..., CustomTransformer]`` to the v3 stream framework; the
-    server path has no equivalent call site, so declare it here. Returns a fresh
-    list per call, as langgraph-api's contract requires.
+    never reach the client. The local path asks for the mode itself; the server
+    path has no equivalent call site, so declare it here. Returns a fresh list
+    per call, as langgraph-api's contract requires.
     """
     return [CustomTransformer]

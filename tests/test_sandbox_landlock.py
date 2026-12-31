@@ -31,7 +31,9 @@ from tests.fakes.sandbox import (
     evo_folders,
     fresh_sandbox,
     gone,
+    linked_entry,
     make_backend,
+    run_wrapped,
     running_anywhere,
     scope_of,
     sleeping,
@@ -742,6 +744,46 @@ def test_a_sandboxed_run_passes_commands_as_written(tmp_path, work, command, out
         assert outcome in result.output
     assert outside.exists()
     assert not (work / "tmp").exists()
+
+
+def test_a_workspace_moved_away_under_an_extra_path_is_left_out(tmp_path, work):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    box = sandbox.for_session(work, None, None, dangerous=False)
+    assert box.state.on, box.state.reason
+    w, o = shlex.quote(str(work)), shlex.quote(str(outside))
+
+    # Approved for the folder above the workspace, so it may move the workspace
+    # (under bubblewrap the workspace is a mount, which cannot be moved).
+    moved = run_wrapped(
+        box, f"mv {w} {w}-moved && ln -s {o} {w} && echo MOVED", [str(tmp_path)]
+    )
+    out = run_wrapped(box, f"touch {w}/through; touch {o}/direct; echo RAN")
+
+    assert "MOVED" in moved, moved
+    assert "RAN" in out, out
+    assert list(outside.iterdir()) == []
+
+
+def test_a_writable_folder_replaced_by_a_link_does_not_move_the_scope(
+    monkeypatch, tmp_path, work
+):
+    # The other cases of the bubblewrap test need no own Landlock row: here a
+    # folder inside another added one has a rule of its own, opened by path.
+    target = linked_entry(monkeypatch, tmp_path, work, "nested added")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    backend = make_backend(work)
+    assert backend._sandbox.state.on, backend._sandbox.state.reason
+    t, o = shlex.quote(str(target)), shlex.quote(str(outside))
+
+    swapped = backend.execute(f"rm -rf {t} && ln -s {o} {t}")
+    result = backend.execute(f"touch {o}/direct; touch {t}/through; echo RAN")
+
+    assert swapped.exit_code == 0, swapped.output
+    assert "RAN" in result.output, result.output
+    assert result.output.count("Permission denied") == 2, result.output
+    assert list(outside.iterdir()) == []
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
