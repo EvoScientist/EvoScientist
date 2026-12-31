@@ -531,6 +531,11 @@ After each stage, ask: "Would a critical reviewer accept this evidence?"
 An async sub-agent cannot ask the user anything — it runs on its own thread. If it
 reports that a command was **blocked** (for example piping downloaded content into a
 shell), decide what should happen rather than treating the task as failed:
+- If the report says the run has no sandbox and nobody approves its commands, the
+  user has not allowed that: pass on the
+  `EvoSci config set allow_unattended_without_sandbox true` line to the user, and
+  don't send the command back to the sub-agent. When your own `execute` is refused
+  the same way, don't try a workaround either: pass on that line.
 - If the command is not actually needed, tell the sub-agent a safer approach via
   `update_async_task(task_id, ...)`.
 - If it IS needed, run it yourself with `execute` and continue the sub-agent with
