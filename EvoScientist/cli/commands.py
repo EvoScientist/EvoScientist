@@ -2665,8 +2665,9 @@ def _print_sandbox_writable_paths(value: str) -> None:
     if not builtin_writable():
         console.print(
             "No sandbox on this platform, so no folders apply. File tools do not "
-            "change these files, which a later shell, login or git run reads "
-            "(except in dangerous_mode):"
+            "write or edit these files, which a later shell, login or git run "
+            "reads (except in dangerous_mode; deleting one follows the "
+            "approvals):"
         )
         _print_listed_files()
         return
@@ -2689,8 +2690,8 @@ def _print_sandbox_writable_paths(value: str) -> None:
         "proposal folder, for AutoSkills only), the workspace's skills/ "
         "and media/, the Python installation EvoScientist runs on, and these "
         "files, which a later shell, login or git run reads (file tools do not "
-        "change them either, except in dangerous_mode; commands may write "
-        "~/.ssh/known_hosts):"
+        "write or edit them either, except in dangerous_mode, and deleting one "
+        "follows the approvals; commands may write ~/.ssh/known_hosts):"
     )
     _print_listed_files()
 
