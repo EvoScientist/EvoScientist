@@ -4173,14 +4173,18 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
                 return True
         return False
 
-    def _listed_file_error(self, file_path: str) -> str | None:
+    def _listed_file_error(
+        self, file_path: str, named: Path | None = None
+    ) -> str | None:
         """The refusal for a path on the list of home folder files a later
         shell, login or git run reads (``sandbox.scope.listed_files``), also
         through a link and when it does not exist yet; None for any other.
 
         Every step from the path as named to the file it resolves to is
         checked: a link inside a listed folder (``~/.config/fish/conf.d``)
-        leads out of it, yet the shell reads the file through it."""
+        leads out of it, yet the shell reads the file through it. *named* is
+        the host path as the agent named it, when *file_path* is resolved
+        already (a sandboxed run's file tools)."""
         if self._dangerous:
             return None
         try:
@@ -4188,9 +4192,10 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         except (OSError, RuntimeError, ValueError):
             # The write or edit reports the path itself.
             return None
-        named = Path(
-            os.path.abspath(self.cwd / self._workspace_key(file_path).lstrip("/"))
-        )
+        if named is None:
+            named = Path(
+                os.path.abspath(self.cwd / self._workspace_key(file_path).lstrip("/"))
+            )
         route = dict.fromkeys(_link_steps(named))
         route.setdefault(target)
         for listed in listed_files():

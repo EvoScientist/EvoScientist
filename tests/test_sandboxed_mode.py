@@ -709,6 +709,50 @@ def test_a_folder_named_by_a_link_is_the_folder_it_leads_to(tmp_path, layout, wo
 
 
 @pytest.mark.usefixtures("no_mcp", "sandboxed")
+@pytest.mark.parametrize("workspace", ["home", "dotfiles"])
+def test_a_file_a_listed_folder_links_to_is_not_changed(
+    monkeypatch, tmp_path, workspace
+):
+    """The middleware resolves the path's folders before the backend sees it,
+    so it checks the list while the link still shows."""
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    dotfiles = home / "dotfiles"
+    dotfiles.mkdir(parents=True)
+    work = home if workspace == "home" else dotfiles
+    (dotfiles / "a.fish").write_text("old")
+    fish = home / ".config" / "fish"
+    fish.mkdir(parents=True)
+    try:
+        (fish / "conf.d").symlink_to(dotfiles, target_is_directory=True)
+    except OSError:
+        pytest.skip("this account may not create symlinks")
+    (fish / "functions").mkdir()
+    (work / "link").symlink_to(fish / "functions", target_is_directory=True)
+    named = f"{home}/.config/fish/conf.d"
+    calls = [
+        _call(
+            "edit_file", "c1", file_path=f"{named}/a.fish", old_string="old",
+            new_string="new",
+        ),
+        _call("write_file", "c2", file_path=f"{named}/b.fish", content="new"),
+        # `..` after a link is the folder of its target.
+        _call("write_file", "c3", file_path="link/../conf.d/c.fish", content="new"),
+        _call("read_file", "c4", file_path=f"{named}/a.fish"),
+        _call("write_file", "c5", file_path="notes.md", content="new"),
+    ]  # fmt: skip
+
+    texts = _tool_texts(_run(work, AIMessage("", tool_calls=calls)))
+
+    assert all("Blocked" in texts[c] for c in ("c1", "c2", "c3")), texts
+    assert (dotfiles / "a.fish").read_text() == "old"
+    assert [f.name for f in dotfiles.glob("*.fish")] == ["a.fish"]
+    assert "old" in texts["c4"]
+    assert (work / "notes.md").read_text() == "new"
+
+
+@pytest.mark.usefixtures("no_mcp", "sandboxed")
 def test_a_refusal_names_only_a_path_that_holds(tmp_path, layout, work):
     ws = layout["ws"]
     elsewhere = f"{tmp_path.resolve().as_posix()}/elsewhere/x.md"
