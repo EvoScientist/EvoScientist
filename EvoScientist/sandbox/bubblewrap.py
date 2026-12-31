@@ -196,6 +196,10 @@ def arguments(
             if _inside(entry.path, [e.path for e in evo]):
                 args += _bind("--bind-try", entry)
         args += _protect(again, mounts)
+        # An extra path inside one of those stays writable for this command.
+        for entry in scope.extra:
+            if _inside(entry.path, [e.path for e in again]):
+                args += _bind("--bind", entry)
     return [*args, *_PRIVILEGE, "--", *argv]
 
 

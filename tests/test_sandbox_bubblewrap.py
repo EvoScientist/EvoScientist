@@ -461,6 +461,40 @@ def test_a_start_up_file_linked_into_the_research_environment_stays_read_only(
 
 @POSIX
 @pytest.mark.parametrize("extra", [False, True])
+def test_an_extra_path_in_a_start_up_folder_linked_into_the_research_environment(
+    tmp_path, home, extra
+):
+    evo = evo_folders(tmp_path)
+    linked = evo["research_env"] / "conf"
+    linked.mkdir(parents=True)
+    rc = linked / "rc"
+    rc.write_text("")
+    folder = next(
+        f.entry
+        for f in listed_files()
+        if f.entry.role is Role.STARTUP and f.entry.kind is Kind.DIR
+    )
+    folder.path.parent.mkdir(parents=True, exist_ok=True)
+    folder.path.symlink_to(linked)
+    named = [str(rc)] if extra else []
+    scope = scope_of(evo, SessionFolders(tmp_path / "ws", None, None), extra=named)
+
+    args = bw.arguments(["true"], scope, [])
+
+    target = resolved(rc)
+    over = [
+        args[i]
+        for i in range(len(args) - 2)
+        if "bind" in args[i]
+        and args[i + 1] == args[i + 2]
+        and (Path(args[i + 1]) == target or Path(args[i + 1]) in target.parents)
+    ]
+    # The last mount over the file decides: the approved one stays writable.
+    assert over[-1] == ("--bind" if extra else "--ro-bind-try")
+
+
+@POSIX
+@pytest.mark.parametrize("extra", [False, True])
 def test_a_linked_evoscientist_folder_that_holds_the_workspace_is_not_bound(
     tmp_path, home, extra
 ):
