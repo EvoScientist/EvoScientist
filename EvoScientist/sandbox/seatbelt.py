@@ -8,13 +8,12 @@ the sandbox, and there is no start to confirm.
 
 from __future__ import annotations
 
-import os
 import subprocess
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from pathlib import Path
 
 from .launcher import Wrapped, make_missing_folders
-from .scope import EVO_ROLES, Entry, Role, WriteScope
+from .scope import EVO_ROLES, Entry, Role, WriteScope, way
 from .state import Code, Reason
 
 # By its full path: a command could put another one on PATH.
@@ -25,8 +24,6 @@ _CANNOT_APPLY = 71
 # A command may remove these and make them again (a clone, a new venv). They are
 # looked up once per session, so a link in their place opens nothing.
 _MAY_BE_REMADE = (Role.GIT, Role.AGENT_ENV)
-# How many links macOS follows in one path (MAXSYMLINKS).
-_MAX_LINKS = 32
 
 # The last rule that matches decides. PyTorch's OpenMP library registers itself
 # in a file in /tmp and warns on every run when it cannot. ps is setuid, and
@@ -104,10 +101,10 @@ def arguments(scope: WriteScope) -> list[str]:
     """``sandbox-exec``'s options that confine a command to ``scope``.
 
     The paths are parameters, so no name is read as part of a rule. A rule goes
-    by the path, not the file, and the next command's scope follows the links it
-    finds. So the last rule keeps in place all that the scope was built from:
-    otherwise a command could rename the folder of a not-writable file and
-    change it there, or leave a link where a writable folder was.
+    by the path, not the file. So the last rule keeps in place all that the scope
+    was built from: otherwise a command could rename the folder of a not-writable
+    file and change it there, or leave a link where a writable folder was, which
+    the next start would follow.
     """
     rules, names = [_BASE], {}
 
@@ -135,26 +132,11 @@ def arguments(scope: WriteScope) -> list[str]:
         for entry in (*scope.writable, *scope.protected, *scope.reopened)
         if entry.role not in _MAY_BE_REMADE
         and (_inside(entry.path, evo) or not _inside(entry.path, extras))
-        for part in _way(entry.link or entry.path)
+        for part in way(entry.link or entry.path)
     ]
     rule("deny file-write-create file-write-unlink", "literal", fixed)
     params = [f"-D{name}={path}" for path, name in names.items()]
     return ["-p", "".join(rules), *params]
-
-
-def _way(path: Path) -> Iterator[Path]:
-    """Where each folder and link that ``path`` leads through really lies,
-    itself included."""
-    here, rest, links = path, list(path.parts), 0
-    while rest:
-        # macOS reads a leading "//" as "/", a rule does not.
-        part = rest.pop(0).replace("//", "/")
-        here = here.parent if part == ".." else here / part
-        yield here
-        if links < _MAX_LINKS and os.path.islink(here):
-            links += 1
-            rest[:0] = Path(os.readlink(here)).parts
-            here = here.parent
 
 
 def _paths(entries: Iterable[Entry]) -> list[Path]:

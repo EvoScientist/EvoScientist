@@ -15,7 +15,7 @@ import logging
 import os
 import re
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -246,15 +246,11 @@ def _darwin_user_dirs() -> list[Entry]:
 
 
 def _unique(entries: Iterable[Entry]) -> tuple[Entry, ...]:
-    seen: set[Path] = set()
-    out = []
+    out: dict[Path, Entry] = {}
     for entry in entries:
         # A second link to a folder counts: it has to stay in place too.
-        names = {entry.path, entry.link or entry.path}
-        if not names <= seen:
-            seen |= names
-            out.append(entry)
-    return tuple(out)
+        out.setdefault(entry.link or entry.path, entry)
+    return tuple(out.values())
 
 
 # --------------------------------------------------------------------------- #
@@ -281,8 +277,8 @@ def check_writable_paths(value: str) -> tuple[str, str | None]:
 
     Raises ``ValueError`` for a path that is not absolute once ``~`` is
     expanded: it would move with the folder a process runs in. Warns, and
-    still stores, for an added path that does not exist yet and for a drop
-    that is not a built-in folder.
+    still stores, for an added path that does not exist yet or goes through
+    a link, and for a drop that is not a built-in folder.
     """
     adds, drops = parse_writable_paths(value)
     for path in adds + drops:
@@ -297,9 +293,17 @@ def check_writable_paths(value: str) -> tuple[str, str | None]:
     missing = [p for p in adds if not os.path.exists(os.path.expanduser(p))]
     if missing:
         notes.append(
-            f"{', '.join(missing)} does not exist yet; it counts from the first "
-            "command after it is created"
+            f"{', '.join(missing)} does not exist yet; a sandboxed command "
+            "creates it as a folder where it can, and a link made there instead "
+            "counts after a restart"
         )
+    notes.extend(
+        f"{p} goes through a link, so each start of EvoScientist uses the folder "
+        f"it leads to then ({resolved(p)} now); to keep that folder whatever "
+        "the link becomes, add the folder itself"
+        for p in adds
+        if _through_link(p)
+    )
     builtins = {entry.path for entry in builtin_writable()}
     no_effect = [p for p in drops if resolved(p) not in builtins]
     if no_effect:
@@ -310,6 +314,37 @@ def check_writable_paths(value: str) -> tuple[str, str | None]:
         )
     stored = ", ".join([*adds, *(f"-{p}" for p in drops)])
     return stored, "; ".join(notes) or None
+
+
+def _through_link(path: str) -> bool:
+    """Whether ``path``, as named, goes through a link a command could
+    replace: one in a folder this user may write. A link in a folder the user
+    cannot write stays put (``/var/run`` on Linux, ``/tmp`` on macOS, often
+    the home folder itself). Each link's target is walked too."""
+    # `..` stays: after a link it leads elsewhere than the text says.
+    named = Path(os.path.expanduser(path)).absolute()
+    return any(
+        os.path.islink(part) and os.access(part.parent, os.W_OK) for part in way(named)
+    )
+
+
+# How many links macOS follows in one path (MAXSYMLINKS).
+_MAX_LINKS = 32
+
+
+def way(path: Path) -> Iterator[Path]:
+    """Where each folder and link that ``path`` leads through really lies,
+    itself included."""
+    here, rest, links = path, list(path.parts), 0
+    while rest:
+        # macOS reads a leading "//" as "/", a rule does not.
+        part = rest.pop(0).replace("//", "/")
+        here = here.parent if part == ".." else here / part
+        yield here
+        if links < _MAX_LINKS and os.path.islink(here):
+            links += 1
+            rest[:0] = Path(os.readlink(here)).parts
+            here = here.parent
 
 
 def effective_writable(
@@ -356,6 +391,14 @@ def _entry(path: str | Path, kind: Kind, role: Role) -> Entry:
     return Entry(target, kind, role, link=named if named != target else None)
 
 
+@functools.cache
+def _own_python(prefix: str) -> Entry:
+    """The Python EvoScientist runs on, resolved once: ``sys.base_prefix``
+    does not change, and resolved per command it would follow a link that a
+    command replaced. As named too: uv's link to it (cpython-3.13-...)."""
+    return _entry(prefix, Kind.DIR, Role.EVO_PYTHON)
+
+
 def _kind(path: Path) -> Kind:
     # os.path.isfile, not Path.is_file: under a folder the user cannot enter
     # the latter raises PermissionError (Python 3.11 to 3.13); such a path is
@@ -378,29 +421,36 @@ def build_scope(
     memories_dir: Path,
     research_env: Path,
     extra: Sequence[str] = (),
+    fixed_writable: Sequence[Entry] | None = None,
 ) -> WriteScope:
     """The write scope of one command. Reads nothing but the filesystem's
     symlinks and which paths are files.
 
     An AutoSkills session works in its proposal folder, inside memories, so
     that folder is reopened in layer 3 instead of being the workspace.
+    ``fixed_writable`` are the writable entries to use instead of resolving
+    them now: the session's, as when its state was decided. ``writable_paths``,
+    ``tmpdir``, ``git_dir`` and ``agent_env`` are then not read.
     """
     home = Path(os.path.expanduser("~"))
     work = resolved(folders.work_dir)
 
-    writable = []
-    if not folders.autoskill:
-        writable.append(Entry(work, Kind.DIR, Role.WORKSPACE))
-    writable.append(Entry(resolved(tmpdir), Kind.DIR, Role.TMPDIR))
-    # Before the next two, for a folder that is one of them too: _unique keeps
-    # the first.
-    writable.extend(effective_writable(writable_paths))
-    # The session resolved these. A link that a command left in their place since
-    # would open the folder it leads to.
-    if agent_env is not None and resolved(agent_env) == agent_env:
-        writable.append(Entry(agent_env, Kind.DIR, Role.AGENT_ENV))
-    if git_dir is not None and resolved(git_dir) == git_dir:
-        writable.append(Entry(git_dir, Kind.DIR, Role.GIT))
+    if fixed_writable is not None:
+        writable = list(fixed_writable)
+    else:
+        writable = []
+        if not folders.autoskill:
+            writable.append(Entry(work, Kind.DIR, Role.WORKSPACE))
+        writable.append(Entry(resolved(tmpdir), Kind.DIR, Role.TMPDIR))
+        # Before the next two, for a folder that is one of them too: _unique
+        # keeps the first.
+        writable.extend(effective_writable(writable_paths))
+        # The session looked these up; as named, so that a link in their
+        # place shows.
+        if agent_env is not None:
+            writable.append(_entry(agent_env, Kind.DIR, Role.AGENT_ENV))
+        if git_dir is not None:
+            writable.append(_entry(git_dir, Kind.DIR, Role.GIT))
 
     xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip() or home / ".config"
     protected = [
@@ -424,10 +474,11 @@ def build_scope(
     # runs on: removing or reinstalling it breaks EvoScientist. A writable
     # folder inside it (conda's pkgs/ and envs/ when EvoScientist runs on
     # conda's base) leaves it writable: protecting it would refuse those.
-    evo_python = resolved(sys.base_prefix)
-    if any(e.path == evo_python or e.path in evo_python.parents for e in writable):
-        # As named: uv's link to it (cpython-3.13-...) leads there too.
-        protected.append(_entry(sys.base_prefix, Kind.DIR, Role.EVO_PYTHON))
+    evo_python = _own_python(sys.base_prefix)
+    if any(
+        e.path == evo_python.path or e.path in evo_python.path.parents for e in writable
+    ):
+        protected.append(evo_python)
 
     reopened = [_entry(research_env, Kind.DIR, Role.RESEARCH_ENV)]
     # Not when it is a link: this layer wins over the not-writable paths, so a

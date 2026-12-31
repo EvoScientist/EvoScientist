@@ -31,6 +31,7 @@ from tests.fakes.sandbox import (
     fresh_sandbox,
     gone,
     make_backend,
+    run_wrapped,
     scope_of,
     use_launcher,
     wait_for,
@@ -426,6 +427,24 @@ def test_an_extra_path_opens_all_but_evoscientists_folders(home, work):
     # One that does not exist yet, which bubblewrap could not mount.
     assert _run(work, "echo x > ~/new.txt", (home / "new.txt",)) == (0, "")
     assert _run(work, "echo x > ~/other.txt", (home / "new.txt",))[0] != 0
+
+
+def test_a_workspace_moved_away_under_an_extra_path_opens_nothing(home, work):
+    """A command approved for the folder above the workspace moves it and
+    leaves a link to the home folder in its place: the next command's
+    workspace is still the folder the session started with."""
+    box = sandbox.for_session(work, None, None, dangerous=False)
+    assert box.state.launcher == "seatbelt", box.state.reason
+    moved = run_wrapped(
+        box,
+        f"mv '{work}' '{work}-moved' && ln -s ~ '{work}' && echo MOVED",
+        [str(work.parent)],
+    )
+    out = run_wrapped(box, "echo x > ~/f")
+
+    assert "MOVED" in moved, moved
+    assert REFUSED in out
+    assert not (home / "f").exists()
 
 
 # --------------------------------------------------------------------------- #
