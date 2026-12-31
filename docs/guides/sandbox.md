@@ -22,7 +22,7 @@ Programs that mount or rely on setuid (Apptainer, Singularity, FUSE tools) do no
 
 By default, sandboxed commands may write:
 
-- the workspace (in `--mode=run`, the run folder), apart from its `skills/` and `media/` folders;
+- the workspace (in `--mode=run`, the run folder), apart from its `skills/` and `media/` folders. Where git tracks files in those two, a branch switch, pull, reset or stash cannot change them: `git checkout` prints `unable to unlink` yet exits 0, and a later `git commit -a` takes the old files back. Run such git commands outside EvoScientist;
 - their own `$TMPDIR`, a private folder EvoScientist makes for each process (use it instead of `/tmp`);
 - the research environment and the package caches (`~/.cache`, `~/.npm`, conda's `pkgs`, Triton's kernel cache on Linux, `~/Library/Caches` on macOS, and the folders their variables name, such as `PIP_CACHE_DIR` or `HF_HOME`);
 - Jupyter's data folder, matplotlib's config folder and uv's Python downloads (on Linux `~/.local/share/jupyter`, `~/.config/matplotlib`, `~/.local/share/uv/python`; on macOS `~/Library/Jupyter`, `~/.matplotlib` and the same uv folder), so that `python -m ipykernel install --user` and `uv python install` work;

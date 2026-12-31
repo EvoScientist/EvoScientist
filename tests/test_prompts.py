@@ -216,6 +216,8 @@ class TestSandboxedShellGuidelines:
         assert ("kill <PID>" in result) is kill
         # Landlock grants the whole work folder, skills/ and media/ included.
         assert ("`media/` folders are read-only for commands" in result) is protected
+        # A branch switch cannot change git-tracked files there.
+        assert ("do not switch branches, pull, reset" in result) is protected
         assert ("not protected from commands here" in result) is not protected
 
     @pytest.mark.parametrize(

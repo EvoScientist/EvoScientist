@@ -329,7 +329,8 @@ _SHELL_GUIDELINES_LAUNCHER = {
 
 # Landlock grants the whole work folder, so it cannot keep these two read-only.
 _SHELL_GUIDELINES_PROTECTED = (
-    " The workspace's `skills/` and `media/` folders are read-only for commands."
+    " The workspace's `skills/` and `media/` folders are read-only for commands: "
+    "where git tracks files in them, do not switch branches, pull, reset or stash."
 )
 _SHELL_GUIDELINES_UNPROTECTED = (
     " The workspace's `skills/` and `media/` folders are not protected from "
