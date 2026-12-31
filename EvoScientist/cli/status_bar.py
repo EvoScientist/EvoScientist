@@ -326,15 +326,16 @@ def build_status_fragments(
                 ("class:status-bar", " "),
             ]
         )
+    badge: list[tuple[str, str]] = []
+    start = len(frags)
     if sandbox_badge and width >= 76:
-        style = "warn" if sandbox_badge.endswith(": off") else "dim"
-        frags.extend(
-            [
-                ("class:status-bar-dim", "│ "),
-                (f"class:status-bar-{style}", sandbox_badge),
-                ("class:status-bar", " "),
-            ]
-        )
+        off = sandbox_badge.endswith(": off")
+        badge = [
+            ("class:status-bar-dim", "│ "),
+            (f"class:status-bar-{'warn' if off else 'dim'}", sandbox_badge),
+            ("class:status-bar", " "),
+        ]
+        frags.extend(badge)
 
     _append_memory_indicator(
         frags,
@@ -344,6 +345,10 @@ def build_status_fragments(
     )
 
     total_width = sum(_display_width(text) for _, text in frags)
+    if total_width > width and badge and not off:
+        # A sandbox that runs gives way first: cut, the bar loses its colours.
+        del frags[start : start + len(badge)]
+        total_width = sum(_display_width(text) for _, text in frags)
     if total_width > width:
         plain_text = "".join(text for _, text in frags)
         return [("class:status-bar", trim_status_text(plain_text, width))]
