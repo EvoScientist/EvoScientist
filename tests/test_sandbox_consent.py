@@ -467,26 +467,38 @@ async def _create_task(how: str, workspace) -> str:
         (View(None, "dangerous_mode", "Sandbox: off."), False),
         # An older server says nothing about its sandbox.
         (None, False),
+        # The task exists by now: a failed question says nothing.
+        ("registration fails", False),
+        ("the secret cannot be read", False),
     ],
 )
 async def test_creating_a_task_says_when_the_server_will_refuse_its_commands(
     monkeypatch, workspace, how, server, noted
 ):
     """The server runs the task, so its answer for the workspace counts, not
-    this session's state (``--dangerous`` makes them differ)."""
+    this session's state (``--dangerous`` makes them differ). A busy server is
+    not waited for as long as a registration is."""
     from EvoScientist.cron.schedule import REFUSED_NOTE
     from EvoScientist.langgraph_dev import registration
 
-    monkeypatch.setattr(
-        registration,
-        "register_folder",
-        lambda *_a, **_k: ServerExposure(sandbox=server),
-    )
+    asked = []
+
+    def register(*_a, timeout=registration.REGISTRATION_TIMEOUT, **_k):
+        asked.append(timeout)
+        if server == "registration fails":
+            raise registration.RegistrationError("the server did not answer")
+        if server == "the secret cannot be read":
+            raise PermissionError("local secret")
+        return ServerExposure(sandbox=server)
+
+    monkeypatch.setattr(registration, "register_folder", register)
 
     told = await _create_task(how, workspace)
 
     assert "c-1" in told
     assert (REFUSED_NOTE in told) is noted
+    assert asked
+    assert asked[0] < registration.REGISTRATION_TIMEOUT
 
 
 @pytest.mark.parametrize(("dangerous", "noted"), [(False, True), (True, False)])

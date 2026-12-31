@@ -506,10 +506,13 @@ def move_folder(old: Workspace, new: Workspace, *, url: str) -> dict[str, Any]:
     )
 
 
-def register_folder(workspace: Workspace, *, url: str) -> ServerExposure:
+def register_folder(
+    workspace: Workspace, *, url: str, timeout: float = REGISTRATION_TIMEOUT
+) -> ServerExposure:
     """Register *workspace* (a project root, never a run folder) with the
     langgraph dev server at *url*; how that server, which now serves it, can
-    be reached from other machines.
+    be reached from other machines. *timeout* bounds the wait for the
+    server's answer.
 
     The local secret goes only to a server that answers with the same
     ``instance``, so a different server on the port does not get it (see
@@ -526,6 +529,7 @@ def register_folder(workspace: Workspace, *, url: str) -> ServerExposure:
         "/api/workspaces",
         {"workspace_dir": workspace.key},
         what=f"register {workspace.root} with",
+        timeout=timeout,
     )
     try:
         body = response.json()
