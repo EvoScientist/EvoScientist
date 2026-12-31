@@ -94,10 +94,12 @@ def make_scheduling_tools(workspace: Workspace) -> list:
             )
         except Exception as e:
             return f"Error: {e}"
-        return (
+        text = (
             f"Scheduled '{name}' [{cron}] — id {rec.get('cron_id')}. It runs unattended in the "
             "background; output goes wherever the task's prompt specifies. Use list_scheduled_tasks to review."
         )
+        note = crons.unattended_note(workspace=workspace)
+        return text if note is None else f"{text} {note}"
 
     @tool
     def list_scheduled_tasks() -> str:

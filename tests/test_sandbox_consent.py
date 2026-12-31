@@ -376,3 +376,87 @@ def test_a_failed_save_says_how_to_save_and_the_start_goes_on(monkeypatch, confi
     assert events == ["asked", "ui"]
     assert "Could not save the answer" in text
     assert f"EvoSci config set {KEY} true" in text
+
+
+# ── Creating a scheduled task ─────────────────────────────────────
+
+
+async def _create_task(how: str, workspace) -> str:
+    """Create a task with the ``schedule_task`` tool or ``/schedule add``;
+    what the creator is told."""
+    from unittest.mock import MagicMock
+
+    from EvoScientist.commands.base import CommandContext
+    from EvoScientist.commands.implementation.schedule import ScheduleCommand
+    from EvoScientist.middleware.scheduler import make_scheduling_tools
+
+    with (
+        patch("EvoScientist.cron.schedule.is_available", return_value=True),
+        patch(
+            "EvoScientist.cron.schedule.create_schedule",
+            return_value={"cron_id": "c-1"},
+        ),
+    ):
+        if how == "tool":
+            tools = {t.name: t for t in make_scheduling_tools(workspace)}
+            return tools["schedule_task"].invoke(
+                {"name": "x", "cron": "0 7 * * *", "prompt": "do x"}
+            )
+        ui = MagicMock()
+        ctx = CommandContext(
+            dirs=SessionDirs(workspace), agent=None, thread_id="t", ui=ui
+        )
+        await ScheduleCommand().execute(ctx, ["add", "0 7 * * *", "do x"])
+        return " ".join(c.args[0] for c in ui.append_system.call_args_list)
+
+
+@pytest.mark.parametrize("how", ["tool", "/schedule add"])
+@pytest.mark.parametrize(
+    ("server", "noted"),
+    [
+        (View(None, "no_launcher", "Sandbox: off.", None, "not_answered"), True),
+        # No start-up line then: this is the only heads-up.
+        (View(None, "no_launcher", "Sandbox: off.", None, "no"), True),
+        (View(None, "no_launcher", "Sandbox: off.", None, "yes"), False),
+        (View("landlock", None, "Sandbox: Landlock."), False),
+        (View(None, "dangerous_mode", "Sandbox: off."), False),
+        # An older server says nothing about its sandbox.
+        (None, False),
+    ],
+)
+async def test_creating_a_task_says_when_the_server_will_refuse_its_commands(
+    monkeypatch, workspace, how, server, noted
+):
+    """The server runs the task, so its answer for the workspace counts, not
+    this session's state (``--dangerous`` makes them differ)."""
+    from EvoScientist.cron.schedule import REFUSED_NOTE
+    from EvoScientist.langgraph_dev import registration
+
+    monkeypatch.setattr(
+        registration,
+        "register_folder",
+        lambda *_a, **_k: ServerExposure(sandbox=server),
+    )
+
+    told = await _create_task(how, workspace)
+
+    assert "c-1" in told
+    assert (REFUSED_NOTE in told) is noted
+
+
+@pytest.mark.parametrize(("dangerous", "noted"), [(False, True), (True, False)])
+async def test_inside_the_server_a_task_follows_its_own_state(
+    monkeypatch, unattended_consent, workspace, dangerous, noted
+):
+    from EvoScientist.cron.schedule import REFUSED_NOTE
+
+    unattended_consent(Consent.NO)
+    monkeypatch.setattr("EvoScientist.paths.SERVER_PROCESS", True)
+    monkeypatch.setattr(
+        "EvoScientist.EvoScientist._config",
+        EvoScientistConfig(dangerous_mode=dangerous),
+    )
+
+    told = await _create_task("tool", workspace)
+
+    assert (REFUSED_NOTE in told) is noted

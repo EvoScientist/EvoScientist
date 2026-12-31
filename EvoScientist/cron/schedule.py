@@ -265,6 +265,57 @@ def create_schedule(
     )
 
 
+REFUSED_NOTE = (
+    "Its commands will be refused: the background server runs this workspace "
+    "without a sandbox, and runs nobody approves may not run commands there "
+    "until you allow it with `EvoSci config set allow_unattended_without_sandbox "
+    "true`."
+)
+
+
+def unattended_note(*, workspace: Workspace) -> str | None:
+    """:data:`REFUSED_NOTE` when the server, which runs *workspace*'s
+    scheduled tasks, will refuse their commands: no sandbox there, and the
+    user has not allowed it (a stored no too, which says nothing at start).
+    None otherwise, also when the server cannot say.
+
+    Inside the server, its own state for the workspace; elsewhere the
+    server's answer to registering it (registered already, so nothing
+    changes), since this process's state can differ (``--dangerous``)."""
+    import logging
+
+    from .. import paths
+
+    if paths.SERVER_PROCESS:
+        from ..backends import session_sandbox_state
+        from ..EvoScientist import _ensure_config
+        from ..sandbox.message import view
+
+        state = session_sandbox_state(
+            SessionDirs(workspace), dangerous=_ensure_config().dangerous_mode
+        )
+        shown = view(state)
+    else:
+        from ..langgraph_dev.registration import (
+            RegistrationError,
+            ServerUnusableError,
+            register_folder,
+        )
+
+        try:
+            shown = register_folder(workspace, url=_scheduler_url()).sandbox
+        except (RegistrationError, ServerUnusableError) as exc:
+            logging.getLogger(__name__).warning(
+                "Could not ask the server about the sandbox of %s: %s",
+                workspace.root,
+                exc,
+            )
+            return None
+    if shown is None or not shown.refuses_unattended:
+        return None
+    return REFUSED_NOTE
+
+
 def list_schedules(*, workspace: Workspace) -> list[Cron]:
     """Return *workspace*'s EvoScientist scheduled tasks.
 

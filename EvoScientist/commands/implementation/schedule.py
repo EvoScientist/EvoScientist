@@ -122,6 +122,9 @@ class ScheduleCommand(Command):
             "Runs unattended in the background.",
             style="green",
         )
+        note = await asyncio.to_thread(crons.unattended_note, workspace=ctx.workspace)
+        if note is not None:
+            ctx.ui.append_system(note, style="yellow")
 
     async def _list(self, ctx: CommandContext, crons) -> None:
         # B1: guard SDK call — backend may die after the is_available() check.
