@@ -102,14 +102,12 @@ def test_unchanged_library_keeps_the_system_prompt_identical(tmp_path):
     assert _system_text(_SEEN[0]) == _system_text(_SEEN[1])
 
 
-def test_main_agent_stack_reloads_skills(workspace):
-    stack = build_default_middleware(workspace, for_async_subagent=False)
+@pytest.mark.parametrize("for_async_subagent", [False, True])
+def test_main_and_async_subagent_stacks_reload_skills(workspace, for_async_subagent):
+    """An async thread continued with update_async_task must list the folders
+    read_file serves now, not those of its first run (#884)."""
+    stack = build_default_middleware(workspace, for_async_subagent=for_async_subagent)
     assert sum(isinstance(m, SkillsReloadMiddleware) for m in stack) == 1
-
-
-def test_async_subagent_stack_does_not_reload_skills(workspace):
-    stack = build_default_middleware(workspace, for_async_subagent=True)
-    assert not any(isinstance(m, SkillsReloadMiddleware) for m in stack)
 
 
 async def _failed_turn(agent, cfg):

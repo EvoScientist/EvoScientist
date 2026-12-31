@@ -105,12 +105,12 @@ class TestGet:
 
     def test_url_with_leading_whitespace_is_hidden(self, server, secret, config_file):
         # PATCH keeps a string as sent, so the space reaches the file.
-        value = "  http://me:hunter2@proxy.test:3128"
-        server.patch("/api/settings", json={"telegram_proxy": value}, headers=secret)
+        value = "  http://me:hunter2@llm.test:3128"
+        server.patch("/api/settings", json={"ollama_base_url": value}, headers=secret)
         response = server.get("/api/settings")
         assert "hunter2" not in response.text
-        assert response.json()["settings"]["telegram_proxy"] == (
-            "  http://***@proxy.test:3128"
+        assert response.json()["settings"]["ollama_base_url"] == (
+            "  http://***@llm.test:3128"
         )
 
     def test_secrets_never_leave_the_server(self, server, config_file):
@@ -286,11 +286,25 @@ class TestSetupNeeded:
         )
         assert server.get("/api/settings").json()["setup_needed"] is False
 
-    def test_custom_endpoint_needs_a_base_url(self, server, config_file):
+    @pytest.mark.parametrize("base_url", ["''", "' '"])
+    def test_custom_endpoint_needs_a_base_url(self, server, config_file, base_url):
         config_file.write_text(
-            "provider: custom-openai\ncustom_openai_api_key: k\n", encoding="utf-8"
+            "provider: custom-openai\ncustom_openai_api_key: k\n"
+            f"custom_openai_base_url: {base_url}\n",
+            encoding="utf-8",
         )
         assert server.get("/api/settings").json()["setup_needed"] is True
+
+    @pytest.mark.parametrize("provider", ["custom-openai", "custom-anthropic"])
+    def test_custom_endpoint_may_have_no_key(self, server, config_file, provider):
+        field = f"{provider.replace('-', '_')}_base_url"
+        config_file.write_text(
+            f"provider: {provider}\n{field}: https://llm.test\n", encoding="utf-8"
+        )
+        body = server.get("/api/settings").json()
+        assert body["setup_needed"] is False
+        # The WebUI's setup asks for a key only where this is true.
+        assert body["providers"][provider]["needs_key"] is False
 
     def test_minimax_has_a_default_address(self, server, config_file):
         config_file.write_text(
@@ -345,15 +359,16 @@ class TestPatch:
         assert response.json() == {"errors": {"provider": "unknown provider"}}
         assert config_file.read_bytes() == before
 
-    def test_approval_bind_and_channel_access_fields_are_read_only(self):
+    def test_approval_bind_and_channel_fields_are_read_only(self):
         from dataclasses import fields
 
+        from EvoScientist.channels.channel_manager import available_channels
         from EvoScientist.config.settings import EvoScientistConfig
 
         names = {f.name for f in fields(EvoScientistConfig)}
-        senders = {n for n in names if n.endswith("_allowed_senders")}
-        assert senders  # one per channel
-        expected = senders | {
+        channels = set(available_channels())
+        assert channels
+        expected = {n for n in names if n.split("_", 1)[0] in channels} | {
             "dangerous_mode",
             "auto_approve",
             "auto_mode",
@@ -362,14 +377,10 @@ class TestPatch:
             "langgraph_dev_host",
             "webui_host",
             "backend_allowed_origins",
-            "signal_cli_path",
             "dm_policy",
             "require_mention",
-            "discord_allowed_channels",
-            "slack_allowed_channels",
-            "wechat_personal_dm_policy",
-            "wechat_personal_group_policy",
-            "wechat_personal_group_allowed",
+            "shared_webhook_port",
+            "channel_enabled",
         }
         assert expected <= settings_api.READ_ONLY_FIELDS
         assert settings_api.READ_ONLY_FIELDS <= names
@@ -661,18 +672,18 @@ class TestPatch:
 
     def test_echoed_hidden_url_keeps_the_stored_one(self, server, secret, config_file):
         config_file.write_text(
-            "telegram_proxy: http://me:hunter2@proxy.test:3128\n", encoding="utf-8"
+            "ollama_base_url: http://me:hunter2@llm.test:3128\n", encoding="utf-8"
         )
-        shown = server.get("/api/settings").json()["settings"]["telegram_proxy"]
+        shown = server.get("/api/settings").json()["settings"]["ollama_base_url"]
         response = server.patch(
             "/api/settings",
-            json={"telegram_proxy": shown, "show_thinking": False},
+            json={"ollama_base_url": shown, "show_thinking": False},
             headers=secret,
         )
         assert response.status_code == 200
         assert response.json()["changed"] == ["show_thinking"]
-        assert _mapping(config_file)["telegram_proxy"] == (
-            "http://me:hunter2@proxy.test:3128"
+        assert _mapping(config_file)["ollama_base_url"] == (
+            "http://me:hunter2@llm.test:3128"
         )
 
     def test_nothing_to_change_still_refuses_a_stale_revision(
@@ -844,14 +855,12 @@ class TestPatchValues:
         self, server, secret, config_file
     ):
         config_file.write_text(
-            "telegram_bot_token: 123456:TELEGRAMSECRET\n"
-            "email_smtp_password: hunter2-long-password\n"
-            "custom_openai_api_key: sk-custom-1234567890\n",
+            "tavily_api_key: short\ncustom_openai_api_key: sk-custom-1234567890\n",
             encoding="utf-8",
         )
         before = config_file.read_bytes()
         shown = server.get("/api/settings").json()["settings"]
-        names = ("telegram_bot_token", "email_smtp_password", "custom_openai_api_key")
+        names = ("tavily_api_key", "custom_openai_api_key")
         response = server.patch(
             "/api/settings", json={name: shown[name] for name in names}, headers=secret
         )
@@ -889,16 +898,16 @@ class TestPatchValues:
         self, server, secret, config_file
     ):
         config_file.write_text(
-            "telegram_proxy: http://me:hunter2@proxy.test:3128\n", encoding="utf-8"
+            "ollama_base_url: http://me:hunter2@llm.test:3128\n", encoding="utf-8"
         )
         response = server.patch(
             "/api/settings",
-            json={"telegram_proxy": "http://***@proxy.test:3129"},
+            json={"ollama_base_url": "http://***@llm.test:3129"},
             headers=secret,
         )
         assert response.status_code == 200
-        assert _mapping(config_file)["telegram_proxy"] == (
-            "http://me:hunter2@proxy.test:3129"
+        assert _mapping(config_file)["ollama_base_url"] == (
+            "http://me:hunter2@llm.test:3129"
         )
 
     @pytest.mark.parametrize(
@@ -908,23 +917,23 @@ class TestPatchValues:
         self, server, secret, config_file, sent
     ):
         config_file.write_text(
-            "telegram_proxy: http://me:hunter2@proxy.test:3128\n", encoding="utf-8"
+            "ollama_base_url: http://me:hunter2@llm.test:3128\n", encoding="utf-8"
         )
         before = config_file.read_bytes()
         response = server.patch(
-            "/api/settings", json={"telegram_proxy": sent}, headers=secret
+            "/api/settings", json={"ollama_base_url": sent}, headers=secret
         )
         assert response.status_code == 400
-        assert list(response.json()["errors"]) == ["telegram_proxy"]
+        assert list(response.json()["errors"]) == ["ollama_base_url"]
         assert config_file.read_bytes() == before
 
     @pytest.mark.parametrize(
         ("stored", "sent", "saved"),
         [
             (
-                "http://me:hunter2@Proxy.Test:3128",
-                "http://***@proxy.test:3128/",
-                "http://me:hunter2@proxy.test:3128/",
+                "http://me:hunter2@Llm.Test:3128",
+                "http://***@llm.test:3128/",
+                "http://me:hunter2@llm.test:3128/",
             ),
             (
                 "http://me:hunter2@[::1]:3128",
@@ -941,12 +950,12 @@ class TestPatchValues:
     def test_hidden_url_with_the_same_host_keeps_the_credentials(
         self, server, secret, config_file, stored, sent, saved
     ):
-        config_file.write_text(f"telegram_proxy: '{stored}'\n", encoding="utf-8")
+        config_file.write_text(f"ollama_base_url: '{stored}'\n", encoding="utf-8")
         response = server.patch(
-            "/api/settings", json={"telegram_proxy": sent}, headers=secret
+            "/api/settings", json={"ollama_base_url": sent}, headers=secret
         )
         assert response.status_code == 200
-        assert _mapping(config_file)["telegram_proxy"] == saved
+        assert _mapping(config_file)["ollama_base_url"] == saved
 
 
 class TestServerCheckpointer:
@@ -966,6 +975,7 @@ class TestServerCheckpointer:
         monkeypatch.setattr(
             checkpointer, "create_checkpointer_for_langgraph_api", saver
         )
+        monkeypatch.setattr(checkpointer, "pause_crons_without_next_date", lambda: None)
         monkeypatch.setattr(
             checkpointer,
             "capture_restart_baseline",
@@ -1004,6 +1014,7 @@ class TestServerCheckpointer:
         monkeypatch.setattr(
             checkpointer, "create_checkpointer_for_langgraph_api", saver
         )
+        monkeypatch.setattr(checkpointer, "pause_crons_without_next_date", lambda: None)
         # As the server reads it (the CLI passes it in LANGGRAPH_CHECKPOINTER).
         monkeypatch.setattr(
             config, "CHECKPOINTER_CONFIG", _parse.parse_checkpointer(json.dumps(served))
@@ -1085,17 +1096,50 @@ class TestRestartRules:
 
 
 class TestTestKeyStoredValues:
+    @pytest.mark.parametrize("typed", [{}, {"base_url": "https://llm.test"}])
     @pytest.mark.parametrize("provider", ["custom-openai", "custom-anthropic"])
-    def test_custom_endpoint_without_a_key_is_empty(
-        self, server, secret, config_file, provider
+    def test_custom_endpoint_without_a_key_is_checked_as_it_runs(
+        self, server, secret, config_file, provider, typed
     ):
-        field = KEY_SPECS[provider].base_url_field
-        config_file.write_text(f"{field}: https://llm.test/v1\n", encoding="utf-8")
-        body = server.post(
-            "/api/settings/test-key", json={"provider": provider}, headers=secret
-        ).json()
-        assert body["status"] == "empty"
-        assert body["ok"] is None
+        spec = KEY_SPECS[provider]
+        if not typed:
+            config_file.write_text(
+                f"{spec.base_url_field}: https://llm.test\n", encoding="utf-8"
+            )
+        with patch.object(
+            provider_keys, spec.check, return_value=KeyCheck("valid", "ok", ("m1",))
+        ) as check:
+            body = server.post(
+                "/api/settings/test-key",
+                json={"provider": provider, **typed},
+                headers=secret,
+            ).json()
+        check.assert_called_once_with("not-needed", base_url="https://llm.test")
+        assert body["models"] == ["m1"]
+
+    @pytest.mark.parametrize(
+        ("key", "answer"),
+        [
+            ({}, (None, "empty", "The endpoint asks for an API key")),
+            ({"key": "sk-wrong"}, (False, "invalid", "Invalid API key")),
+        ],
+    )
+    def test_custom_endpoint_that_wants_a_key(self, server, secret, key, answer):
+        with patch.object(
+            provider_keys,
+            "check_custom_openai",
+            return_value=KeyCheck("invalid", "Invalid API key"),
+        ):
+            body = server.post(
+                "/api/settings/test-key",
+                json={
+                    "provider": "custom-openai",
+                    "base_url": "https://llm.test",
+                    **key,
+                },
+                headers=secret,
+            ).json()
+        assert (body["ok"], body["status"], body["message"]) == answer
 
     def test_base_url_that_does_not_parse(self, server, secret):
         response = server.post(

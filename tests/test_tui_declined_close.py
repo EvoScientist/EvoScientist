@@ -14,13 +14,14 @@ import pytest
 pytest.importorskip("textual")
 
 from langchain_core.messages import AIMessage
-from textual.events import Paste
+from textual.events import Key, Paste
 
 import EvoScientist.cli.tui_interactive as tui_mod
 from EvoScientist.backends import (
     QUEUED_CLOSE_NOTICE,
     REJECT_WAIT_NOTICE,
     REJECT_WAIT_NOTICE_GRACE_SECONDS,
+    STOP_UNCONFIRMED,
 )
 from EvoScientist.channels.hitl_budget import HITL_BUDGET_STOP_NOTICE
 from EvoScientist.channels.interaction import ApprovalOutcome
@@ -49,6 +50,7 @@ from tests.fakes.tui import (
     approval_interrupt,
     assistant_texts,
     capture_app,
+    choices_interrupt,
     ctrl_c_turn,
     parked_agent,
     scripted_stream,
@@ -776,8 +778,76 @@ async def test_a_stop_while_the_channel_is_asked_closes_as_rejected(
     assert _close_waits(turn.gateway) == [0]
 
 
+async def test_unconfirmed_chat_stop_warns_the_tui_and_chat(monkeypatch, workspace):
+    scope = "tui-unconfirmed"
+    shown = []
+    publish = MagicMock()
+    monkeypatch.setattr("EvoScientist.cli.channel.publish_to_channel_origin", publish)
+
+    def prepare(app):
+        monkeypatch.setattr(
+            app, "_append_system", lambda text, **kw: shown.append(text)
+        )
+
+    async def stream(request):
+        try:
+            display_mod.request_stream_cancel(scope)
+            yield {}
+        finally:
+            request.on_stop_unconfirmed()
+
+    async with asyncio.timeout(5):
+        turn = await _turn(
+            monkeypatch,
+            workspace,
+            [],
+            parked_agent(),
+            stream=stream,
+            prepare=prepare,
+            thread_id_override="chat",
+            channel_hitl_fn=MagicMock(),
+            cancel_scope=scope,
+        )
+    assert "[Stopped.]" in turn.response
+    assert shown.count(STOP_UNCONFIRMED) == 1
+    publish.assert_called_once_with("chat", STOP_UNCONFIRMED)
+
+
+@pytest.mark.parametrize("stage", ["wait_until_idle", "cancel"])
+async def test_interrupting_a_stopped_close_warns_once(monkeypatch, workspace, stage):
+    no_config_rule(monkeypatch)
+    shown = []
+
+    def prepare(app):
+        gateway = app._runtime_gateways.graph_gateway
+        gateway.idle = False
+        monkeypatch.setattr(
+            gateway, stage, AsyncMock(side_effect=asyncio.CancelledError)
+        )
+        monkeypatch.setattr(
+            app, "_append_system", lambda text, **kw: shown.append(text)
+        )
+
+    def stop(*args, **kwargs):
+        display_mod.request_stream_cancel("interrupted-close")
+        return ApprovalOutcome(prompted=True, rejected=True)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _turn(
+            monkeypatch,
+            workspace,
+            [[approval_interrupt(1), DONE]],
+            parked_agent(),
+            channel_hitl_fn=stop,
+            cancel_scope="interrupted-close",
+            prepare=prepare,
+        )
+    assert shown.count(STOP_UNCONFIRMED) == 1
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
 async def test_a_stop_while_the_channel_is_asked_cancels_a_busy_thread(
-    monkeypatch, workspace
+    monkeypatch, workspace, confirmed
 ):
     """The chat's /stop lands while the approval is asked: it cancels the
     runs rather than leaving the pause behind."""
@@ -795,6 +865,7 @@ async def test_a_stop_while_the_channel_is_asked_cancels_a_busy_thread(
     shown: list[str] = []
 
     def _record(app):
+        app._runtime_gateways.graph_gateway.stop_confirmed = confirmed
         monkeypatch.setattr(
             app, "_append_system", lambda text, **_k: shown.append(text)
         )
@@ -812,6 +883,7 @@ async def test_a_stop_while_the_channel_is_asked_cancels_a_busy_thread(
         )
     finally:
         display_mod.discard_stream_cancel("tui-stop-busy")
+    assert any("may still be running" in line for line in shown) is not confirmed
     assert _written(agent) == []
     assert len(turn.gateway.cancelled) == 1
 
@@ -918,6 +990,13 @@ async def test_ctrl_c_on_the_open_widget_does_not_cancel_the_turn(
         cancelling.append(asyncio.current_task().cancelling())
         return await close(*args, **kwargs)
 
+    def _press(app):
+        if app._approval_future is None:
+            return False
+        app.post_message(Key("ctrl+c", None))
+        app.post_message(Key("x", "x"))  # typed before the turn has run again
+        return True
+
     monkeypatch.setattr(backends_mod, "close_parked_checkpoint", _watched)
     turn = await ctrl_c_turn(
         monkeypatch,
@@ -925,7 +1004,9 @@ async def test_ctrl_c_on_the_open_widget_does_not_cancel_the_turn(
         [[approval_interrupt(1)], FINISHED],
         agent,
         hold=asyncio.Event(),  # never set: Ctrl+C alone has to end the turn
-        when=lambda app: app._approval_future is not None,
+        when=_press,
+        prepare=lambda app: app.query_one("#prompt").insert("a draft"),
+        press=False,
     )
     assert cancelling == [0]
     assert turn.cancelled is False
@@ -1033,7 +1114,7 @@ async def test_approve_all_then_ctrl_c_at_once_grants_nothing(monkeypatch, works
 # The pause, the call it is parked at, and how a Ctrl+C closes it.
 _APPROVAL = (approval_interrupt(1), {}, REJECTED)
 _QUESTION = (
-    ASK,
+    choices_interrupt(["yes"]),
     {"name": "ask_user", "next": ("tools",)},
     ("did not finish", "stopped", False),
 )
@@ -1052,14 +1133,14 @@ async def test_ctrl_c_while_a_dialog_mounts_leaves_no_widget_behind(
     no_config_rule(monkeypatch)
     agent = parked_agent(**call)
     pressed: list[int] = []
-    on_mount = widget.on_mount
+    compose = widget.compose
 
     def _pressed_at_mount(self):
         pressed.append(1)
         self.app.action_request_quit()
-        return on_mount(self)
+        return compose(self)
 
-    monkeypatch.setattr(widget, "on_mount", _pressed_at_mount)
+    monkeypatch.setattr(widget, "compose", _pressed_at_mount)
     turn = await ctrl_c_turn(
         monkeypatch,
         workspace,
@@ -1075,18 +1156,29 @@ async def test_ctrl_c_while_a_dialog_mounts_leaves_no_widget_behind(
     assert turn.input_off is False
 
 
+@pytest.mark.parametrize("was_open", [False, True], ids=["new", "was open"])
 @pytest.mark.parametrize(
     ("pause", "call", "expected"), [_APPROVAL, _QUESTION], ids=["approval", "question"]
 )
 async def test_ctrl_c_while_a_dialog_waits_for_the_typing_to_stop(
-    monkeypatch, workspace, pause, call, expected
+    monkeypatch, workspace, pause, call, expected, was_open
 ):
     no_config_rule(monkeypatch)
     agent = parked_agent(**call)
 
     def _paste(app):
-        monkeypatch.setattr(tui_mod, "_TYPING_PAUSE", 60)
+        monkeypatch.setattr(tui_mod, "TYPING_PAUSE", 60)
         app.post_message(Paste("next"))
+
+    def _waits(app):
+        return app.query_one("#input-row").border_title
+
+    def _paste_and_press(app):
+        if not (app._approval_future or app._ask_user_future):
+            return False
+        _paste(app)
+        app.post_message(Key("ctrl+c", None))  # before the turn has run again
+        return True
 
     turn = await ctrl_c_turn(
         monkeypatch,
@@ -1094,12 +1186,15 @@ async def test_ctrl_c_while_a_dialog_waits_for_the_typing_to_stop(
         [[pause, DONE], FINISHED],
         agent,
         hold=None,
-        when=lambda app: app.query_one("#input-row").border_title,
-        prepare=_paste,
+        when=_paste_and_press if was_open else _waits,
+        prepare=None if was_open else _paste,
+        press=not was_open,
     )
+    assert turn.cancel_requests == 1
     assert len(turn.gateway.requests) == 1
     assert _closed(agent) == [expected]
     assert not turn.input_title
+    assert turn.dialogs_left == 0
 
 
 async def test_a_second_ctrl_c_while_the_stream_shuts_down_still_closes(
@@ -1621,9 +1716,15 @@ async def test_ctrl_c_during_the_close_after_the_stream_still_marks_the_declined
     assert "cancelled" in cut[0].getMessage()
 
 
-async def _open_wait(app):
+async def _mounted_approval(app) -> ApprovalWidget:
+    widget = ApprovalWidget([{"name": "execute", "args": {}}])
+    await app.query_one("#chat").mount(widget)
+    return widget
+
+
+async def _open_wait(app, widget):
     """A wait for an approval, started as the app's turn task."""
-    wait = asyncio.ensure_future(app._wait_for_approval(object()))
+    wait = asyncio.ensure_future(app._wait_for_approval(widget))
     for _ in range(200):
         await asyncio.sleep(0.01)
         if app._approval_future is not None:
@@ -1631,6 +1732,15 @@ async def _open_wait(app):
     app._run_task = wait
     app._busy = True
     return wait
+
+
+async def test_an_approval_takes_no_focus_before_it_opens(monkeypatch, workspace):
+    app = await capture_app(monkeypatch, workspace)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        widget = await _mounted_approval(app)
+        await pilot.press("shift+tab")
+        assert not widget.has_focus
 
 
 async def test_the_timeout_mark_does_not_leak_into_the_next_wait(
@@ -1641,12 +1751,13 @@ async def test_the_timeout_mark_does_not_leak_into_the_next_wait(
     try:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
+            widget = await _mounted_approval(app)
             monkeypatch.setattr(tui_mod, "_APPROVAL_WIDGET_TIMEOUT", 0.05)
-            assert await app._wait_for_approval(object()) is None
+            assert await app._wait_for_approval(widget) is None
             assert app._approval_timed_out is True
 
             monkeypatch.setattr(tui_mod, "_APPROVAL_WIDGET_TIMEOUT", 30.0)
-            wait = await _open_wait(app)
+            wait = await _open_wait(app, widget)
             app.action_request_quit()
             assert await wait is None
             assert app._approval_timed_out is False
@@ -1660,7 +1771,7 @@ async def test_a_cancelled_wait_is_a_cancellation_not_an_answer(monkeypatch, wor
     app = await capture_app(monkeypatch, workspace)
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
-        wait = await _open_wait(app)
+        wait = await _open_wait(app, await _mounted_approval(app))
         wait.cancel()
         with pytest.raises(asyncio.CancelledError):
             await wait
@@ -1751,6 +1862,9 @@ async def test_a_spent_budget_still_resumes_the_answers_it_holds(
     )
     assert len(turn.gateway.requests) == 2
     assert turn.gateway.requests[1].message.resume == {"1" * 32: {"decisions": APPROVE}}
+    pause = turn.gateway.requests[0].turn_pause
+    assert pause is not None
+    assert turn.gateway.requests[1].turn_pause is pause
     assert _closed(agent) == [ROUND_LIMIT]
     assert HITL_BUDGET_STOP_NOTICE in turn.response
 
@@ -1831,3 +1945,66 @@ async def test_after_a_spent_budget_a_config_rule_approval_is_not_held(
     )
     assert len(turn.gateway.requests) == 1
     assert _closed(agent) == [ROUND_LIMIT]
+
+
+@pytest.mark.parametrize("before", ["", "A line.\n\n" * 40], ids=["short", "full"])
+@pytest.mark.parametrize("question", [False, True], ids=["approval", "question"])
+async def test_a_long_dialog_keeps_its_options_on_screen(
+    monkeypatch, tmp_path, question, before
+):
+    """The dialog, or text of the same turn, is what makes the chat scroll.
+    A smaller terminal must not hide the options either."""
+    from textual.events import Resize
+    from textual.geometry import Size
+
+    no_config_rule(monkeypatch)
+    brief = "\n".join(f"Step {n}" for n in range(45))
+    args = {"subagent_type": "writing-agent", "description": brief}
+    call = {"id": "call-1", "name": "start_async_task", "args": args}
+    pause = {
+        "type": "interrupt",
+        "interrupt_id": "approval-1",
+        "action_requests": [{"name": call["name"], "args": args}],
+    }
+    if question:
+        pause = choices_interrupt(["PDF"])
+        pause["questions"][0]["question"] = brief
+
+    chats = []
+
+    async def stream(_request):
+        if before:
+            yield {"type": "text", "content": before}
+            while not chats[0].max_scroll_y:
+                await asyncio.sleep(0.01)
+        for event in ({"type": "tool_call", **call}, pause, DONE):
+            yield event
+
+    def options_shown(app):
+        chat = app.query_one("#chat").region
+        options = [o for o in app.query(".approval-option, .ask-choice") if o.display]
+        return bool(options) and all(
+            option.region.height and chat.contains_region(option.region)
+            for option in options
+        )
+
+    def shown_at_both_sizes(app):
+        if not options_shown(app):
+            return False
+        if app.size.height == 30:
+            return app.query_one("#chat").region.height < 30
+        app._driver._size = smaller = Size(120, 30)
+        app.post_message(Resize(smaller, smaller))
+        return False
+
+    await ctrl_c_turn(
+        monkeypatch,
+        tmp_path,
+        None,
+        None,
+        hold=None,
+        when=shown_at_both_sizes,
+        prepare=lambda app: chats.append(app.query_one("#chat")),
+        stream=stream,
+        size=(120, 45),
+    )

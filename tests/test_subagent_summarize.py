@@ -19,9 +19,9 @@ from EvoScientist.paths import Workspace
 from EvoScientist.stream.emitter import StreamEventEmitter
 from tests.fakes.common import FakeGraphGateway
 from tests.fakes.common import StubChannel as _StubChannel
-from tests.fakes.stream_v3 import (
+from tests.fakes.stream import (
+    FakeStreamAgent,
     FakeSubagent,
-    FakeV3Agent,
     collect_events,
     message_delta,
 )
@@ -52,7 +52,7 @@ class TestStreamAgentEventsSubagentText:
 
     async def test_subagent_text_not_emitted_for_main_agent(self):
         """Main agent text should produce 'text' events, not 'subagent_text'."""
-        agent = FakeV3Agent([message_delta("Main agent reply.")])
+        agent = FakeStreamAgent([message_delta("Main agent reply.")])
         events = await collect_events(agent)
         sa_text = [e for e in events if e.get("type") == "subagent_text"]
         text_events = [e for e in events if e.get("type") == "text"]
@@ -67,10 +67,9 @@ class TestStreamAgentEventsSubagentText:
         the two instances apart even though their 'subagent' field is
         identical.
         """
-        # Two different v3 namespaces, same projected subagent display name.
-        ns1 = ("ns", "task", "id1", "agent")
-        ns2 = ("ns", "task", "id2", "agent")
-        agent = FakeV3Agent(
+        ns1 = ("tools:1",)
+        ns2 = ("tools:2",)
+        agent = FakeStreamAgent(
             [
                 message_delta("Instance-1 text.", namespace=ns1),
                 message_delta("Instance-2 text.", namespace=ns2),

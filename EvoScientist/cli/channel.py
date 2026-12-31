@@ -18,7 +18,8 @@ import queue
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -97,7 +98,7 @@ _RESPONSE_TIMEOUT = 600.0
 _LATE_RESPONSE_TIMEOUT = 86400.0
 _LATE_RESPONSE_NOTICE = "Still working on it. I'll send the result when it's ready."
 _channel_request_lock = threading.Lock()
-_channel_requests: dict[str, dict[str, str]] = {}
+_channel_requests: dict[str, dict[str, Any]] = {}
 _session_requests: dict[str, list[str]] = {}
 _cancelled_channel_messages: set[str] = set()
 
@@ -172,6 +173,33 @@ def _register_channel_request(msg: ChannelMessage) -> None:
         _session_requests.setdefault(session_key, []).append(msg.msg_id)
 
 
+@contextmanager
+def chat_can_stop_turn(chat: ChannelMessage) -> Iterator[None]:
+    """Let *chat*'s ``/stop`` end a turn that no chat message started. Such a
+    turn runs in the default stream scope, so the terminal can stop it too."""
+    _register_channel_request(chat)
+    with _channel_request_lock:
+        _channel_requests[chat.msg_id].update(cancel_scope=None, state="active")
+    try:
+        yield
+    finally:
+        _complete_channel_request(chat.msg_id, discard_cancel_scope=False)
+
+
+def stop_channel_turns() -> None:
+    """Stop every running turn that a chat or a finished task started."""
+    from ..stream.display import request_stream_cancel
+
+    with _channel_request_lock:
+        scopes = [
+            slot["cancel_scope"]
+            for slot in _channel_requests.values()
+            if slot["state"] == "active"
+        ]
+    for scope in {None, *scopes}:
+        request_stream_cancel(scope)
+
+
 def _claim_channel_request(msg: ChannelMessage) -> bool:
     """Mark a queued request active. Returns False if it was cancelled first."""
     with _channel_request_lock:
@@ -227,7 +255,7 @@ def _cancel_channel_session(channel_type: str, chat_id: str) -> tuple[int, int]:
     with _channel_request_lock:
         request_ids: list[str] = []
         cancelled_ids: list[str] = []
-        active_scopes: list[str] = []
+        active_scopes: list[str | None] = []
         with _response_lock:
             for msg_id in tuple(_session_requests.get(session_key, ())):
                 request_slot = _channel_requests.get(msg_id)
@@ -630,8 +658,8 @@ def _hitl_result_timeout() -> float:
 # Later, when an async sub-agent notification fires a synthetic agent turn
 # for that same thread_id, the notifier path pushes the synthesized final
 # response back to the same chat — otherwise the follow-up would only render
-# locally and the channel user would never see it. v1 forwards only the
-# final response (no mid-turn thinking/todo/media).
+# locally and the channel user would never see it. It carries the final
+# response and the turn's media files (no mid-turn thinking/todo).
 
 
 @dataclass(frozen=True)
@@ -642,29 +670,42 @@ class _ChannelOrigin:
     chat_id: str
     sender: str
     metadata: dict | None = None
+    received_files: ReceivedFiles | None = None
 
 
 _thread_channel_origins: dict[str, _ChannelOrigin] = {}
+# Threads the user typed on at the terminal since their chat's last message.
+_terminal_asks: set[str] = set()
 _thread_channel_origins_lock = threading.Lock()
 
 
-def remember_channel_origin(thread_id: str | None, msg: ChannelMessage) -> None:
+def remember_channel_origin(
+    thread_id: str | None, msg: ChannelMessage
+) -> ReceivedFiles:
     """Record that ``thread_id`` is currently bound to ``msg``'s channel chat.
 
     Called on entry to each channel-triggered agent turn (Rich CLI / TUI /
     serve). The latest channel turn for a given thread wins — re-registering
     is intentional, since the user can keep talking on the same thread from
-    the same channel and we always want the most recent metadata.
+    the same channel and we always want the most recent metadata. Share the
+    return value with ask_user so later notifications also recognise files
+    the user supplied while answering a question.
     """
+    from ..stream.display import received_media_state
+
+    received = received_media_state(msg.media)
     if not thread_id:
-        return
+        return received
     with _thread_channel_origins_lock:
         _thread_channel_origins[thread_id] = _ChannelOrigin(
+            received_files=received,
             channel_type=msg.channel_type,
             chat_id=msg.chat_id,
             sender=msg.sender,
             metadata=dict(msg.metadata) if msg.metadata else None,
         )
+        _terminal_asks.discard(thread_id)
+    return received
 
 
 def restore_channel_origin(
@@ -674,19 +715,30 @@ def restore_channel_origin(
     chat_id: str,
     sender: str,
     metadata: dict | None,
+    received_files: ReceivedFiles | None = None,
 ) -> None:
-    """Record a channel origin read back after a restart (no inbound message).
+    """Restore a channel origin after a restart or an in-memory rollback.
 
     Serve uses it for a conversation armed for proactive pushes, whose origin
-    it stored in checkpoint metadata. A later channel turn overwrites it.
+    it stored in checkpoint metadata. Only an in-memory rollback carries
+    received file identities. A later channel turn overwrites the origin.
     """
     with _thread_channel_origins_lock:
         _thread_channel_origins[thread_id] = _ChannelOrigin(
             channel_type=channel_type,
+            received_files=received_files,
             chat_id=chat_id,
             sender=sender,
             metadata=dict(metadata) if metadata else None,
         )
+
+
+def ask_at_terminal(thread_id: str) -> None:
+    """Have the terminal ask for approvals and answers in ``thread_id``'s
+    follow-up turns, until its chat's next message. The chat still gets their
+    final text."""
+    with _thread_channel_origins_lock:
+        _terminal_asks.add(thread_id)
 
 
 def get_channel_origin(thread_id: str | None) -> _ChannelOrigin | None:
@@ -697,20 +749,119 @@ def get_channel_origin(thread_id: str | None) -> _ChannelOrigin | None:
         return _thread_channel_origins.get(thread_id)
 
 
+def channel_origin_message(thread_id: str | None) -> ChannelMessage | None:
+    """A message standing for the chat remembered for ``thread_id``, to ask it
+    for approvals and answers in a turn no chat message started. ``None``
+    without one, once its channel stopped or failed, or while the terminal asks
+    (:func:`ask_at_terminal`)."""
+    origin = get_channel_origin(thread_id)
+    bus = getattr(_manager, "bus", None)
+    if origin is None or thread_id in _terminal_asks or bus is None:
+        return None
+    if not _channels_is_running(origin.channel_type):
+        return None
+    return ChannelMessage(
+        msg_id=str(uuid.uuid4()),
+        content="",
+        sender=origin.sender,
+        channel_type=origin.channel_type,
+        metadata=origin.metadata,
+        bus_ref=bus,
+        chat_id=origin.chat_id,
+    )
+
+
+@contextmanager
+def origin_prompt_options(
+    thread_id: str | None, *, received_files: ReceivedFiles | None = None
+) -> Iterator[dict[str, Any]]:
+    """``run_streaming`` options that send a turn's approvals and questions to
+    the chat remembered for ``thread_id``, which can also stop the turn.
+    Empty without one: the terminal asks."""
+    chat = channel_origin_message(thread_id)
+    if chat is None:
+        yield {}
+        return
+
+    def hitl_outcome(action_requests: list, human_budget_exhausted: bool):
+        console.print("[dim italic]Waiting for channel user approval...[/]")
+        return channel_hitl_prompt(
+            action_requests, chat, human_budget_exhausted=human_budget_exhausted
+        )
+
+    def ask_user(ask_user_data: dict) -> dict:
+        console.print("[dim italic]Waiting for channel user input...[/]")
+        return channel_ask_user_prompt(
+            ask_user_data, chat, received_files=received_files
+        )
+
+    with chat_can_stop_turn(chat):
+        yield {
+            "approve_all_at_start": channel_session_granted(chat),
+            "hitl_outcome_fn": hitl_outcome,
+            "ask_user_prompt_fn": ask_user,
+        }
+
+
 def forget_channel_origin(thread_id: str | None) -> None:
     """Drop the registry entry for ``thread_id`` (e.g. on ``/new`` rotation)."""
     if not thread_id:
         return
     with _thread_channel_origins_lock:
         _thread_channel_origins.pop(thread_id, None)
+        _terminal_asks.discard(thread_id)
 
 
-def publish_to_channel_origin(thread_id: str | None, content: str) -> bool:
+class NotificationReply:
+    """The chat a notification turn answers, and the media files it will get."""
+
+    def __init__(self, thread_id: str | None) -> None:
+        self.thread_id = thread_id
+        # Fixed here: another chat can write on the thread before the reply goes.
+        self.origin = get_channel_origin(thread_id)
+        self.received_files = self.origin.received_files if self.origin else None
+        if self.origin and self.received_files is None:
+            self.received_files = {}
+        self.media: list[str] = []
+        self.on_media = self.media.append if self.origin else None
+
+    def rich_media_options(
+        self, dirs: SessionDirs, gateway: GraphGateway, config: Any
+    ) -> dict[str, Any]:
+        """The ``run_streaming`` options that collect the turn's media files."""
+        if self.origin is None:
+            return {}
+        from ..EvoScientist import file_tool_routes
+        from ..gateway.runtime import sandbox_dangerous_mode
+
+        return {
+            "on_file_write": self.on_media,
+            "received_files": self.received_files,
+            "work_dir": str(dirs.work_dir),
+            "media_dir": dirs.sandbox_media_dir,
+            "routes": file_tool_routes(dirs.workspace),
+            "dangerous": sandbox_dangerous_mode(gateway, config),
+        }
+
+    def publish(self, content: str) -> bool:
+        # A copy: a stopped worker may still add a file.
+        return self.origin is not None and publish_to_channel_origin(
+            self.thread_id, content, media=[*self.media], origin=self.origin
+        )
+
+
+def publish_to_channel_origin(
+    thread_id: str | None,
+    content: str,
+    *,
+    media: list[str] | None = None,
+    origin: _ChannelOrigin | None = None,
+) -> bool:
     """Schedule pushing ``content`` to the channel remembered for ``thread_id``.
 
     Fire-and-forget: returns ``True`` iff a publish coroutine was scheduled
     on the bus loop; returns ``False`` if no origin is registered, the bus
-    isn't running, ``content`` is empty/whitespace, or scheduling itself
+    isn't running, the reply has neither text nor media, or scheduling itself
     fails. The publish runs asynchronously — failures inside the coroutine
     are logged via a done-callback so callers (which are often on event
     loops that must not block) don't pay any latency.
@@ -718,8 +869,12 @@ def publish_to_channel_origin(thread_id: str | None, content: str) -> bool:
     from ..channels.bus.events import OutboundMessage
 
     if not content or not content.strip():
-        return False
-    origin = get_channel_origin(thread_id)
+        if not media:
+            return False
+        # The dispatcher skips the text send for an empty string.
+        content = ""
+    if origin is None:
+        origin = get_channel_origin(thread_id)
     if origin is None:
         return False
     loop = _bus_loop
@@ -736,6 +891,7 @@ def publish_to_channel_origin(thread_id: str | None, content: str) -> bool:
                 channel=origin.channel_type,
                 chat_id=origin.chat_id,
                 content=content,
+                media=media or [],
                 metadata=origin.metadata or {},
             )
         )
@@ -1075,6 +1231,11 @@ def _start_channels_bus_mode(
                     await consumer
                 except asyncio.CancelledError:
                     pass
+                # A turn's thread may still wait for a chat's answer here.
+                while waiting := asyncio.all_tasks() - {asyncio.current_task()}:
+                    for task in waiting:
+                        task.cancel()
+                    await asyncio.wait(waiting, timeout=1)
 
         try:
             loop.run_until_complete(_run())
@@ -1205,7 +1366,7 @@ async def _handle_bus_message(bus, manager, msg) -> None:
                 OutboundMessage(
                     channel=msg.channel,
                     chat_id=msg.chat_id,
-                    content="Stopped.",
+                    content="Stop requested." if active_count else "Stopped.",
                     reply_to=msg.message_id or None,
                     metadata=msg.metadata,
                 )

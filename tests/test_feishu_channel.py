@@ -1,8 +1,12 @@
 """Tests for Feishu channel implementation."""
 
 import asyncio
+import base64
+import hashlib
 import json
 import sys
+import threading
+from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -32,6 +36,21 @@ class TestFeishuChannel:
         with pytest.raises(ChannelError, match="app_secret"):
             await channel.start()
 
+    async def test_start_refuses_webhook_without_verification(self):
+        channel = FeishuChannel(FeishuConfig(app_id="id", app_secret="secret"))
+        with pytest.raises(ChannelError, match="config set feishu_encrypt_key"):
+            await channel.start()
+
+    @pytest.mark.parametrize("key", ["encrypt_key", "verification_token"])
+    async def test_start_accepts_webhook_with_either_key(self, key):
+        channel = FeishuChannel(
+            FeishuConfig(app_id="id", app_secret="secret", **{key: "k"})
+        )
+        channel._start_webhook_server = AsyncMock()  # type: ignore[method-assign]
+        channel._refresh_token = AsyncMock()  # type: ignore[method-assign]
+        await channel.start()
+        assert channel._running is True
+
     async def test_stop_when_not_running(self):
         config = FeishuConfig(app_id="test-id", app_secret="test-secret")
         channel = FeishuChannel(config)
@@ -51,32 +70,32 @@ class TestFeishuChannel:
 
     def test_extract_post_text(self):
         content = {
-            "zh_cn": {
-                "title": "Test Title",
-                "content": [
-                    [
-                        {"tag": "text", "text": "Hello "},
-                        {"tag": "a", "text": "world", "href": "http://example.com"},
-                    ],
-                    [{"tag": "text", "text": "Second line"}],
+            "title": "Test Title",
+            "content": [
+                [
+                    {"tag": "text", "text": "Hello "},
+                    {"tag": "a", "text": "world", "href": "http://example.com"},
                 ],
-            }
+                [{"tag": "code_block", "language": "PYTHON", "text": "print(1)"}],
+            ],
         }
         result = FeishuChannel._extract_post_text(content)
-        assert "Test Title" in result
-        assert "Hello world" in result
-        assert "Second line" in result
+        assert result == "Test Title\nHello world\nprint(1)"
 
-    def test_extract_post_text_skips_at_mentions(self):
+    def test_extract_post_text_keeps_mentions(self):
         content = {
-            "zh_cn": {
-                "content": [
-                    [{"tag": "text", "text": "Hi "}, {"tag": "at", "user_id": "bot"}],
+            "title": "",
+            "content": [
+                [
+                    {"tag": "text", "text": "ask "},
+                    {"tag": "at", "user_id": "@_user_2", "user_name": "Alice"},
+                    {"tag": "text", "text": " about it"},
                 ],
-            }
+                [{"tag": "text", "text": " "}],
+            ],
         }
         result = FeishuChannel._extract_post_text(content)
-        assert result == "Hi"
+        assert result == "ask @_user_2 about it"
         assert FeishuChannel._extract_post_text({}) == ""
 
     def test_strip_mention_multiple(self):
@@ -116,6 +135,12 @@ class TestFeishuErrorPatterns:
         channel = FeishuChannel(FeishuConfig())
         delay = channel._extract_retry_after(Exception(message))
         assert delay == channel._rate_limit_delay
+
+
+_BOT = {"tag": "at", "user_id": "@_user_1"}
+_ALICE = {"tag": "at", "user_id": "@_user_2"}
+_CODE = "    if x:\n        return 1"
+_CODE_BLOCK = {"tag": "code_block", "text": _CODE}
 
 
 class TestFeishuWebhookEvent:
@@ -225,6 +250,61 @@ class TestFeishuWebhookEvent:
             received.append(channel._queue.get_nowait().content)
         assert received == delivered
 
+    def _post_event(self, chat_type: str, *paragraphs: list) -> dict:
+        mentions = [
+            {"key": "@_user_1", "id": {"open_id": "ou_bot"}},
+            {"key": "@_user_2", "id": {"open_id": "ou_alice"}},
+        ]
+        event = self._group_event("", mentions)
+        event["message"] |= {
+            "chat_type": chat_type,
+            "message_type": "post",
+            "message_id": "msg_post",
+            "content": json.dumps({"title": "", "content": paragraphs}),
+        }
+        return event
+
+    @pytest.mark.parametrize(
+        ("chat_type", "paragraphs", "expected"),
+        [
+            (
+                "group",
+                [[_BOT, {"tag": "text", "text": " ask "}, _ALICE], [_CODE_BLOCK]],
+                f"ask @_user_2\n{_CODE}",
+            ),
+            ("group", [[_BOT], [_CODE_BLOCK]], _CODE),
+            ("group", [[_CODE_BLOCK], [_BOT]], _CODE),
+            (
+                "group",
+                [[{"tag": "text", "text": "a"}, _BOT, {"tag": "text", "text": " b"}]],
+                "a b",
+            ),
+            ("p2p", [[_CODE_BLOCK]], _CODE),
+        ],
+        ids=["mention-and-text", "mention-first", "mention-last", "inline", "direct"],
+    )
+    async def test_post_keeps_its_spacing(self, chat_type, paragraphs, expected):
+        channel = self._make_channel()
+        del channel._enqueue_raw  # run the real inbound pipeline
+        channel._http_client.post = AsyncMock()
+        await channel._on_message(self._post_event(chat_type, *paragraphs))
+        assert channel._queue.get_nowait().content == expected
+
+    async def test_message_during_a_download_keeps_the_mention_keys_apart(self):
+        channel = self._make_channel()
+        del channel._enqueue_raw  # run the real inbound pipeline
+        channel._http_client.post = AsyncMock()
+
+        async def download(*args):
+            await channel._on_message(self._group_event("no mention", []))
+
+        channel._download_media = download
+        text = {"tag": "text", "text": " what is this?"}
+        await channel._on_message(
+            self._post_event("group", [_BOT, text], [{"tag": "img"}])
+        )
+        assert channel._queue.get_nowait().content.startswith("what is this?")
+
     async def test_group_placeholder_is_not_kept_for_the_next_message(self):
         channel = self._make_channel()
         bot = {"key": "@_user_1", "id": {"open_id": "ou_bot"}}
@@ -297,13 +377,44 @@ class TestFeishuWebhookEvent:
         await channel._on_message(event)
         channel._enqueue_raw.assert_not_called()
 
-    async def test_post_message(self):
+    @pytest.mark.parametrize(
+        ("include_attachments", "status", "token_error", "annotation"),
+        [
+            (True, 200, None, "[attachment: {path}]"),
+            (True, 404, None, "[image message - download failed]"),
+            (
+                True,
+                200,
+                ChannelError("no token"),
+                "[image message - download failed]",
+            ),
+            (False, 200, None, "[image message]"),
+        ],
+        ids=["downloaded", "download-failed", "no-token", "attachments-off"],
+    )
+    async def test_post_message(
+        self,
+        tmp_path,
+        monkeypatch,
+        include_attachments,
+        status,
+        token_error,
+        annotation,
+    ):
         channel = self._make_channel()
+        channel.config.include_attachments = include_attachments
+        path = tmp_path / "plot.png"
+        monkeypatch.setattr(channel, "_media_path", lambda name: path)
+        channel._http_client.get = AsyncMock(
+            return_value=MagicMock(status_code=status, headers={}, content=b"png")
+        )
+        channel._ensure_token = AsyncMock(side_effect=token_error)
         post_content = {
-            "zh_cn": {
-                "title": "Test",
-                "content": [[{"tag": "text", "text": "Post body"}]],
-            }
+            "title": "Test",
+            "content": [
+                [{"tag": "text", "text": "Post body"}],
+                [{"tag": "img", "image_key": "img_1"}],
+            ],
         }
         event = {
             "sender": {
@@ -321,8 +432,26 @@ class TestFeishuWebhookEvent:
         }
         await channel._on_message(event)
         raw = channel._enqueue_raw.call_args[0][0]
-        assert "Test" in raw.text
-        assert "Post body" in raw.text
+        assert raw.text == "Test\nPost body"
+        assert raw.content_annotations == [annotation.format(path=path)]
+        downloaded = annotation.startswith("[attachment")
+        assert raw.media_files == ([str(path)] if downloaded else [])
+        assert path.exists() == downloaded
+
+    async def test_post_with_only_a_video_is_annotated(self):
+        channel = self._make_channel()
+        event = self._group_event("", [])
+        event["message"] |= {
+            "chat_type": "p2p",
+            "message_type": "post",
+            "content": json.dumps(
+                {"title": "", "content": [[{"tag": "media", "file_key": "file_1"}]]}
+            ),
+        }
+        await channel._on_message(event)
+        raw = channel._enqueue_raw.call_args[0][0]
+        assert raw.content_annotations == ["[media message]"]
+        channel._http_client.get.assert_not_called()
 
     async def test_unsupported_msg_type_annotation(self):
         channel = self._make_channel()
@@ -409,12 +538,22 @@ class TestFeishuSendErrorCodes:
         [
             # IP not allowed: plain text would fail too, so no fallback, no retry.
             ([99991401], None, False, []),
+            # A different message format or a new message cannot restore access.
+            ([230002], "om_1", False, []),
+            ([230006], None, False, []),
+            ([230013], None, False, []),
+            ([230018], "om_1", False, []),
+            ([230027], None, False, []),
+            ([230035], "om_1", False, []),
+            ([230053], None, False, []),
+            ([232009], "om_1", False, []),
             # Rate limited: one post per attempt, retried after the rate-limit delay.
             ([99991400, 99991400], None, False, [FeishuChannel._rate_limit_delay]),
             # A rejected rich-text body: plain text goes through.
             ([230001, 0], None, True, []),
             # A rate-limited reply is retried as a reply, not posted outside the thread.
             ([99991400, 0], "om_1", True, [FeishuChannel._rate_limit_delay]),
+            ([230020, 0], "om_1", True, [FeishuChannel._rate_limit_delay]),
         ],
     )
     async def test_error_code_decides_the_fallback_and_the_retry(
@@ -436,6 +575,64 @@ class TestFeishuSendErrorCodes:
         assert [c.args[0] for c in sleep.await_args_list] == delays
         if reply_to:
             assert all(c.args[0].endswith(f"/{reply_to}/reply") for c in posts)
+
+    @pytest.mark.parametrize("reply_to", [None, "om_1"])
+    async def test_a_rejected_token_is_renewed_for_the_retry(
+        self, monkeypatch, reply_to
+    ):
+        channel = self._channel([99991663, 0])
+        channel._fetch_token = AsyncMock(return_value=("new-token", 7200))
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+        result = await channel.send(
+            OutboundMessage(
+                channel="feishu", chat_id="oc_1", content="hi", reply_to=reply_to
+            )
+        )
+
+        assert result is True
+        posts = channel._http_client.post.await_args_list
+        assert [c.kwargs["headers"]["Authorization"] for c in posts] == [
+            "Bearer fake-token",
+            "Bearer new-token",
+        ]
+        # The retry sends the same form; no fallback goes out with the old token.
+        assert posts[0].args == posts[1].args
+        assert posts[0].kwargs["json"] == posts[1].kwargs["json"]
+
+    async def test_a_token_rejected_every_time_stops_after_the_retries(
+        self, monkeypatch
+    ):
+        channel = self._channel([99991663, 99991663])
+        channel._fetch_token = AsyncMock(return_value=("new-token", 7200))
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+        result = await channel.send(
+            OutboundMessage(channel="feishu", chat_id="oc_1", content="hi")
+        )
+
+        assert result is False
+        assert channel._http_client.post.await_count == 2
+        channel._fetch_token.assert_awaited_once()
+
+    async def test_a_late_rejection_of_an_old_token_keeps_the_new_one(self):
+        channel = self._channel([99991663])
+
+        with pytest.raises(RuntimeError, match="99991663"):
+            await channel._feishu_send("url", {}, {"Authorization": "Bearer old-token"})
+
+        channel._fetch_token = AsyncMock()
+        assert await channel._ensure_token() == "fake-token"
+        channel._fetch_token.assert_not_awaited()
+
+    async def test_an_upload_with_a_rejected_token_renews_it(self, tmp_path):
+        channel = self._channel([99991663])
+        channel._fetch_token = AsyncMock(return_value=("new-token", 7200))
+        file = tmp_path / "report.pdf"
+        file.write_bytes(b"report")
+
+        assert await channel.send_media("oc_1", str(file)) is False
+        assert await channel._ensure_token() == "new-token"
 
     @pytest.mark.parametrize(
         ("codes", "sent"),
@@ -525,6 +722,21 @@ class TestFeishuMarkdownConversion:
             for e in elements
         )
 
+    def test_underscores_inside_words_are_not_italic(self):
+        text = "Saved results_v2.csv, coef_ and _run_id, code in "
+        url = "https://x.example/my_repo"
+        assert _parse_inline_text(f"{text}[repo]({url}).") == [
+            {"tag": "text", "text": text},
+            {"tag": "a", "text": "repo", "href": url},
+            {"tag": "text", "text": "."},
+        ]
+
+    def test_italic_does_not_swallow_a_link(self):
+        url = "https://x.example/Python_(language)"
+        assert {"tag": "a", "text": "Python", "href": url} in _parse_inline_text(
+            f"_Source: [Python]({url})_"
+        )
+
     def test_heading(self):
         elements = _parse_inline_elements("## My Heading")
         assert any(
@@ -592,6 +804,39 @@ class TestFeishuWebSocketMode:
         with patch.dict(sys.modules, {"lark_oapi": None}):
             with pytest.raises(ChannelError, match="lark-oapi"):
                 await channel.start()
+
+    async def test_websocket_connection_is_requested_from_feishu_domain(self, caplog):
+        pytest.importorskip("lark_oapi")
+        from lark_oapi.ws.exception import ClientException
+
+        channel = FeishuChannel(
+            FeishuConfig(
+                app_id="test-id",
+                app_secret="test-secret",
+                subscription_mode="websocket",
+                feishu_domain="https://open.larksuite.com",
+            )
+        )
+        channel._bot_open_id = "ou_bot"
+        asked: list[str] = []
+
+        def refuse(url, **_kwargs):
+            asked.append(url)
+            # The SDK gives up on a ClientException instead of reconnecting.
+            raise ClientException(1, "offline test")
+
+        with (
+            patch.object(channel, "_refresh_token", AsyncMock()),
+            patch("lark_oapi.ws.client.requests.post", side_effect=refuse),
+            caplog.at_level("ERROR"),
+        ):
+            await channel.start()
+            await asyncio.to_thread(channel._lark_ws_thread.join, 5)
+        await channel.stop()
+
+        assert len(asked) == 1
+        assert asked[0].startswith("https://open.larksuite.com/")
+        assert "feishu_domain (https://open.larksuite.com)" in caplog.text
 
     async def test_invalid_subscription_mode_raises(self):
         config = FeishuConfig(
@@ -686,6 +931,78 @@ class TestFeishuWebSocketMode:
         assert channel._ws_event_queue is None
         assert channel._access_token is None
 
+    @pytest.fixture
+    async def sdk(self, monkeypatch):
+        """The real SDK client, connecting to a local server that lists its connections."""
+        client = pytest.importorskip("lark_oapi.ws.client")
+        from websockets import serve
+
+        connections: list = []
+
+        async def handler(connection):
+            connections.append(connection)
+            await connection.wait_closed()
+
+        async with serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            url = f"ws://127.0.0.1:{port}/?device_id=1&service_id=1"
+            get_url = MagicMock(return_value=url)
+            monkeypatch.setattr(client.Client, "_get_conn_url", lambda _self: get_url())
+            yield SimpleNamespace(get_url=get_url, connections=connections)
+
+    @staticmethod
+    async def _start_websocket_channel() -> FeishuChannel:
+        channel = FeishuChannel(
+            FeishuConfig(
+                app_id="test-id",
+                app_secret="test-secret",
+                subscription_mode="websocket",
+            )
+        )
+        with (
+            patch.object(channel, "_refresh_token", AsyncMock()),
+            patch.object(channel, "_ensure_bot_open_id", AsyncMock()),
+        ):
+            await channel.start()
+        return channel
+
+    async def test_stop_closes_the_websocket_connection(self, sdk):
+        channel = await self._start_websocket_channel()
+        thread = channel._lark_ws_thread
+        try:
+            async with asyncio.timeout(10):
+                while not sdk.connections:
+                    await asyncio.sleep(0.01)
+        finally:
+            await channel.stop()
+
+        assert not thread.is_alive()
+        async with asyncio.timeout(5):
+            await sdk.connections[0].wait_closed()
+        assert sdk.connections[0].close_code == 1000
+        assert sdk.get_url.call_count == 1
+
+    async def test_stop_during_a_failing_connect_does_not_reconnect(self, sdk):
+        asked, answer = threading.Event(), threading.Event()
+
+        def fail(*_args):
+            asked.set()
+            answer.wait(10)
+            raise RuntimeError("offline test")
+
+        sdk.get_url.side_effect = fail
+        channel = await self._start_websocket_channel()
+        thread = channel._lark_ws_thread
+        connecting = await asyncio.to_thread(asked.wait, 10)
+
+        # The request fails while the channel is stopping.
+        asyncio.get_running_loop().call_later(0.1, answer.set)
+        await channel.stop()
+
+        assert connecting
+        assert not thread.is_alive()
+        assert sdk.get_url.call_count == 1
+
 
 # ── Webhook signature bypass regression (issue #392) ──────────────
 
@@ -693,11 +1010,34 @@ class TestFeishuWebSocketMode:
 class _FakeFeishuRequest:
     """Minimal stand-in for aiohttp.web.Request for _handle_event tests."""
 
-    def __init__(self, json_body):
-        self._json = json_body
+    def __init__(self, json_body, encrypt_key=None):
+        self._body = json.dumps(json_body, indent=1).encode()
+        self.headers = {}
+        if encrypt_key:
+            signed = f"1n{encrypt_key}".encode() + self._body
+            self.headers = {
+                "X-Lark-Request-Timestamp": "1",
+                "X-Lark-Request-Nonce": "n",
+                "X-Lark-Signature": hashlib.sha256(signed).hexdigest(),
+            }
+
+    async def read(self):
+        return self._body
 
     async def json(self):
-        return self._json
+        return json.loads(self._body)
+
+
+def _encrypted(event: dict, encrypt_key: str) -> dict:
+    """The body Feishu sends for *event* when the app has an Encrypt Key."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    data = json.dumps(event).encode()
+    pad = 16 - len(data) % 16
+    key, iv = hashlib.sha256(encrypt_key.encode()).digest(), b"i" * 16
+    aes = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+    blob = iv + aes.update(data + bytes([pad]) * pad) + aes.finalize()
+    return {"encrypt": base64.b64encode(blob).decode()}
 
 
 class TestFeishuWebhookSignatureBypass:
@@ -706,7 +1046,7 @@ class TestFeishuWebhookSignatureBypass:
 
     FORGED_V2_EVENT: ClassVar[dict] = {
         "schema": "2.0",
-        "header": {"event_type": "im.message.receive_v1", "token": ""},
+        "header": {"event_type": "im.message.receive_v1", "token": "any"},
         "event": {
             "sender": {"sender_id": {"open_id": "attacker"}, "sender_type": "user"},
             "message": {
@@ -718,11 +1058,14 @@ class TestFeishuWebhookSignatureBypass:
         },
     }
 
-    def _make_channel_with_encrypt_key(self) -> FeishuChannel:
+    def _make_channel_with_encrypt_key(
+        self, verification_token: str = ""
+    ) -> FeishuChannel:
         config = FeishuConfig(
             app_id="id",
             app_secret="secret",
             encrypt_key="my-encrypt-key",
+            verification_token=verification_token,
         )
         channel = FeishuChannel(config)
         channel._running = True
@@ -732,8 +1075,12 @@ class TestFeishuWebhookSignatureBypass:
         channel._on_message = AsyncMock()  # type: ignore[assignment]
         return channel
 
-    def _make_channel_without_encrypt_key(self) -> FeishuChannel:
-        config = FeishuConfig(app_id="id", app_secret="secret")
+    def _make_channel_without_encrypt_key(
+        self, verification_token: str = ""
+    ) -> FeishuChannel:
+        config = FeishuConfig(
+            app_id="id", app_secret="secret", verification_token=verification_token
+        )
         channel = FeishuChannel(config)
         channel._running = True
         channel._http_client = MagicMock()
@@ -757,22 +1104,51 @@ class TestFeishuWebhookSignatureBypass:
             assert resp.status == 403, f"body={junk!r} should be rejected"
         channel._on_message.assert_not_called()
 
-    async def test_encrypted_body_decrypts_and_processes(self):
-        """A valid encrypted body → 200, agent reached (no behavior change)."""
-        channel = self._make_channel_with_encrypt_key()
-        decrypted_event = self.FORGED_V2_EVENT
-        with patch.object(
-            FeishuChannel, "_decrypt_event", return_value=decrypted_event
-        ):
-            resp = await channel._handle_event(
-                _FakeFeishuRequest({"encrypt": "encrypted-blob"})
-            )
-        assert resp.status == 200
-        channel._on_message.assert_called_once()
+    @pytest.mark.parametrize(
+        ("event", "token", "signed_with", "status"),
+        [
+            (FORGED_V2_EVENT, "", "my-encrypt-key", 200),
+            (FORGED_V2_EVENT, "any", "my-encrypt-key", 200),
+            (FORGED_V2_EVENT, "other", "my-encrypt-key", 403),
+            (FORGED_V2_EVENT, "", "other-key", 403),
+            (FORGED_V2_EVENT, "", None, 403),
+            # Feishu does not sign the URL check.
+            ({"type": "url_verification", "challenge": "c"}, "", None, 200),
+        ],
+    )
+    async def test_encrypted_body_needs_a_matching_signature_and_token(
+        self, event, token, signed_with, status
+    ):
+        channel = self._make_channel_with_encrypt_key(token)
+        body = _encrypted(event, "my-encrypt-key")
+        resp = await channel._handle_event(_FakeFeishuRequest(body, signed_with))
+        assert resp.status == status
+        if "challenge" in event:
+            assert resp.text == '{"challenge": "c"}'
+        elif status == 200:
+            channel._on_message.assert_awaited_once_with(event["event"])
+        if status != 200 or "challenge" in event:
+            channel._on_message.assert_not_called()
 
-    async def test_plaintext_accepted_when_encrypt_key_not_configured(self):
-        """No-regression: plaintext mode keeps working when no encrypt_key."""
-        channel = self._make_channel_without_encrypt_key()
-        resp = await channel._handle_event(_FakeFeishuRequest(self.FORGED_V2_EVENT))
-        assert resp.status == 200
-        channel._on_message.assert_called_once()
+    @pytest.mark.parametrize(
+        ("configured", "sent", "status"),
+        [("tok", "tok", 200), ("tok", "other", 403), ("", "", 403)],
+        ids=["matching token", "wrong token", "nothing to check against"],
+    )
+    async def test_plaintext_needs_a_matching_verification_token(
+        self, configured, sent, status
+    ):
+        """A shared webhook server serves the route even if start() refused
+        the config, so the handler refuses too."""
+        channel = self._make_channel_without_encrypt_key(configured)
+        event = {
+            **self.FORGED_V2_EVENT,
+            "header": {**self.FORGED_V2_EVENT["header"], "token": sent},
+        }
+        resp = await channel._handle_event(_FakeFeishuRequest(event))
+        assert resp.status == status
+        assert channel._on_message.await_count == (status == 200)
+        challenge = {"type": "url_verification", "challenge": "c", "token": sent}
+        resp = await channel._handle_event(_FakeFeishuRequest(challenge))
+        assert resp.status == status
+        assert (resp.text == '{"challenge": "c"}') == (status == 200)

@@ -664,6 +664,9 @@ class TestRichCliSessionGrantReachesTheGraph:
             ask_user_prompt_fn=lambda _p: ANSWER,
         )
         assert self._extras(gateway) == [None, None, None]
+        pause = gateway.requests[0].turn_pause
+        assert pause is not None
+        assert all(r.turn_pause is pause for r in gateway.requests)
 
     @pytest.mark.parametrize("prompted", [True, False])
     def test_a_question_after_an_ungranted_bridge_answer_is_answered_unkeyed(

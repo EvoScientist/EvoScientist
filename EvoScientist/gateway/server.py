@@ -33,19 +33,19 @@ from langgraph_sdk.schema import Thread, ThreadState
 from ..langgraph_dev.assistants import launch_assistant_id
 from ..langgraph_dev.manager import RUNTIME
 from ..message_meta import is_pinned_skill, is_rubric_feedback
-from ..middleware.events import MIDDLEWARE_EVENT_TAG, MiddlewareEvent
+from ..middleware.events import MIDDLEWARE_EVENT_TAG, FallbackNotice
 from ..sessions import _apply_summarization_event
 from ..stream.emitter import StreamEventEmitter
 from ..stream.events import (
     _GatewayCheckpointOps,
     _recover_interrupted_graph_state,
     _snapshot_has_pending_interrupt,
+    _StreamEventProcessor,
     _SubagentRegistry,
-    _V3EventProcessor,
     build_agent_stream_input,
 )
 from ..stream.summarization import _find_summarization_event_payload
-from ..stream.v3_payloads import _as_raw_map, _event_namespace
+from ..stream.v3_payloads import _as_raw_map, _as_stream_part, _event_namespace
 from .background_runs import _acancel_thread_runs
 from .types import (
     DEFAULT_GRAPH_ID,
@@ -415,6 +415,12 @@ def _run_failure_message(event: Mapping[str, Any]) -> str:
     return f"Run failed: {error}"
 
 
+async def _wait_for(aw: Awaitable[Any], timeout: float) -> Any:
+    """Keep cancellation when a read completes in the same tick on Python 3.11."""
+    async with asyncio.timeout(timeout):
+        return await aw
+
+
 class _ThreadEvents:
     """``stream.events`` read ahead into a queue, so the history replay can be skipped.
 
@@ -432,7 +438,7 @@ class _ThreadEvents:
         first_event_seconds: float | None = None,
         max_seconds: float | None = None,
         clock: Callable[[], float] | None = None,
-        wait_for: Callable[..., Any] = asyncio.wait_for,
+        wait_for: Callable[..., Any] = _wait_for,
     ) -> None:
         self._queue: asyncio.Queue[Any] = asyncio.Queue()
         # None means "read the module constants when skip_replay runs" so
@@ -587,15 +593,10 @@ class _ThreadEvents:
 
     async def next_within(self, seconds: float) -> Any:
         """The next envelope, ``_QUIET`` when none arrives in time, ``None`` at the end."""
-        # ``wait_for`` with no time left times out before ``get`` runs, even
-        # with an envelope queued: take a queued one first.
         try:
-            event = self._queue.get_nowait()
-        except asyncio.QueueEmpty:
-            try:
-                event = await self._wait_for(self._queue.get(), seconds)
-            except TimeoutError:
-                return _QUIET
+            event = await self._wait_for(self._queue.get(), seconds)
+        except TimeoutError:
+            return _QUIET
         if event is None:
             self._queue.put_nowait(None)
             return None
@@ -613,6 +614,34 @@ class _ThreadEvents:
         if isinstance(event, Exception):
             raise event
         return event
+
+
+async def async_run_events(
+    client: LangGraphClient, thread_id: str, run_id: str
+) -> list[GraphEvent]:
+    """A revision uses the same thread. Neither earlier nor later writes belong to it."""
+    start = await client.threads.get_history(
+        thread_id, limit=1, metadata={"run_id": run_id, "source": "input"}
+    )
+    if not start:
+        logger.warning(
+            "No input checkpoint for async run %s on thread %s", run_id, thread_id
+        )
+        return []
+    end = await client.threads.get_history(
+        thread_id, limit=1, metadata={"run_id": run_id}
+    )
+    if not end or end[0].get("next"):
+        logger.info("Async run %s on thread %s did not finish", run_id, thread_id)
+        return []
+    processor = _StreamEventProcessor(StreamEventEmitter(), _SubagentRegistry(), None)
+    return (
+        processor.complete_turn_from_messages(
+            _state_values(end[0]).get("messages"),
+            _state_values(start[0]).get("messages"),
+        )
+        or []
+    )
 
 
 def _messages_from_state(state: ThreadState) -> list[BaseMessage]:
@@ -1004,7 +1033,6 @@ class _ServerSubagentTracker:
         self._task_calls.clear()
         self._task_descriptions.clear()
         self._asking.clear()
-        self.registry.close()
         return events
 
     def task_call(self, path: tuple[str, ...]) -> str:
@@ -1109,8 +1137,8 @@ class LangGraphServerGateway:
     Consumers read ``gateway.events`` via the ``GraphGateway`` protocol
     (``tui_interactive.py``, ``commands/implementation/model.py``). On the
     server backend this sink additionally receives middleware events
-    (tool-selection lifecycle, fallback narration) mirrored by the server
-    process onto the run's ``custom`` stream channel
+    (fallback narration) mirrored by the server process onto the run's
+    ``custom`` stream channel
     (``StreamBroadcastSink``): each tagged payload consumed from the stream
     is dispatched onto this sink during ``stream_events`` iteration.
     ``None`` (headless single-shot runs) drops those events.
@@ -1538,7 +1566,7 @@ class LangGraphServerGateway:
             await asyncio.sleep(_IDLE_POLL_SECONDS)
         return True
 
-    async def cancel(self, target: GraphTarget, thread_id: str) -> None:
+    async def cancel(self, target: GraphTarget, thread_id: str) -> bool:
         from ..backends import close_parked_checkpoint
 
         try:
@@ -1550,10 +1578,12 @@ class LangGraphServerGateway:
                 except NotFoundError:
                     # The listed runs have ended, or the thread is gone.
                     pass
-                if not await self.wait_until_idle(
-                    target, thread_id, timeout=_CANCEL_SECONDS
-                ):
-                    raise TimeoutError
+                # A failed status read is not evidence that the run stopped.
+                threads = self.thread_store.client.threads
+                while (await threads.get(thread_id))["status"] == "busy":
+                    await asyncio.sleep(_IDLE_POLL_SECONDS)
+        except NotFoundError:
+            return True  # The thread is gone.
         except TimeoutError:
             logger.warning(
                 "Stopping thread %s took more than %g s; its runs may still be "
@@ -1562,7 +1592,7 @@ class LangGraphServerGateway:
                 thread_id,
                 _CANCEL_SECONDS,
             )
-            return
+            return False
         # Outside the deadline: on an idle thread the close is a few state
         # writes, and a close cut part way leaves calls with no result. It
         # also closes calls a run cut mid-step left; a clean thread gets no
@@ -1570,6 +1600,7 @@ class LangGraphServerGateway:
         await close_parked_checkpoint(
             self, target, thread_id, reason="stopped", wait_seconds=0
         )
+        return True
 
     async def queue_close(
         self,
@@ -1692,6 +1723,8 @@ class LangGraphServerGateway:
                 thread_id=thread_id,
                 run_ids=[resolved_run_id],
             )
+        except NotFoundError:
+            return None  # The run has already ended.
         except Exception:
             logger.warning(
                 "Failed to cancel incomplete run %s on thread %s",
@@ -1701,6 +1734,100 @@ class LangGraphServerGateway:
             )
             return None
         return resolved_run_id
+
+    async def _wait_for_run_stop(self, thread_id: str, run_id: str) -> None:
+        """A finished or missing run confirms a stop, even after a cancel 404."""
+        while True:
+            try:
+                run = await self.thread_store.client.runs.get(thread_id, run_id)
+            except NotFoundError:
+                return
+            if run["status"] not in _ACTIVE_RUN_STATUSES:
+                return
+            await asyncio.sleep(_IDLE_POLL_SECONDS)
+
+    async def _close_turn_pause(self, request: RunRequest) -> None:
+        """Leave a newer prompt or another client's active turn alone."""
+        from ..backends import close_parked_checkpoint, is_interrupt_id
+
+        if not isinstance(request.message, Command):
+            return
+        answer = request.message.resume
+        if (
+            not isinstance(answer, Mapping)
+            or not answer
+            or not all(map(is_interrupt_id, answer))
+        ):
+            return
+        try:
+            await close_parked_checkpoint(
+                self,
+                request.target,
+                request.thread_id,
+                reason="stopped",
+                wait_seconds=0,
+                interrupt_ids=tuple(answer),
+            )
+        except ThreadBusyError:
+            # A new run started after we confirmed our own stopped.
+            return
+
+    async def _stop_stream_run(
+        self,
+        request: RunRequest,
+        run_id: str | None = None,
+        request_id: str | None = None,
+    ) -> None:
+        """Stop only the runs owned by this turn, even before its first event."""
+        warn = request.on_stop_unconfirmed
+        if warn is None:
+            await self._cancel_incomplete_run(request.thread_id, run_id, request_id)
+            return
+        paused_id = (
+            request.turn_pause.run_id
+            if request.turn_pause is not None and isinstance(request.message, Command)
+            else None
+        )
+        try:
+            async with asyncio.timeout(_CANCEL_SECONDS):
+                # Cancel the queued answer before releasing the paused run.
+                # A lost response can still be checked by its known run id.
+                stopped_id = (
+                    await self._cancel_incomplete_run(
+                        request.thread_id, run_id, request_id
+                    )
+                    or run_id
+                )
+                if paused_id and paused_id != stopped_id:
+                    await self._cancel_incomplete_run(
+                        request.thread_id, paused_id, None
+                    )
+                if stopped_id:
+                    await self._wait_for_run_stop(request.thread_id, stopped_id)
+                if paused_id:
+                    await self._wait_for_run_stop(request.thread_id, paused_id)
+                # A missing id after submission leaves the answer unaccounted for.
+                if not stopped_id and (request_id is not None or not paused_id):
+                    raise RuntimeError("Could not identify the stopped run")
+                if not paused_id:
+                    return
+                remaining = await self._list_active_runs(request.thread_id)
+                if remaining is None or remaining:
+                    return
+            # Do not interrupt checkpoint writes at the cancellation deadline.
+            await self._close_turn_pause(request)
+            return
+        except asyncio.CancelledError:
+            warn()
+            raise
+        except Exception:
+            # A warning would show in the terminal as a second notice.
+            logger.debug(
+                "Could not confirm the stop on thread %s",
+                request.thread_id,
+                exc_info=True,
+            )
+        warn()
 
     async def _has_other_active_runs(self, thread_id: str, run_id: str) -> bool:
         """Conservatively protect another request before repairing thread state."""
@@ -1896,6 +2023,9 @@ class LangGraphServerGateway:
         """
         self._notify(_RECOVERED_TURN_NOTICE)
 
+    async def get_run_events(self, thread_id: str, run_id: str) -> list[GraphEvent]:
+        return await async_run_events(self.thread_store.client, thread_id, run_id)
+
     async def get_process_status(
         self,
         target: GraphTarget,
@@ -1913,7 +2043,7 @@ class LangGraphServerGateway:
     def _remember_running_at_pause(
         self,
         thread_id: str,
-        processor: _V3EventProcessor,
+        processor: _StreamEventProcessor,
         carried: set[str],
         *,
         at_pause: bool,
@@ -1931,7 +2061,7 @@ class LangGraphServerGateway:
         self,
         thread_id: str,
         run_id: str,
-        processor: _V3EventProcessor,
+        processor: _StreamEventProcessor,
         call_ids: set[str],
         *,
         subagent_path: tuple[str, ...] = (),
@@ -1968,7 +2098,7 @@ class LangGraphServerGateway:
         self,
         thread_id: str,
         run_id: str,
-        processor: _V3EventProcessor,
+        processor: _StreamEventProcessor,
         tracker: _ServerSubagentTracker,
     ) -> list[GraphEvent]:
         """Stored results of sub-agents' calls whose results did not stream,
@@ -1993,7 +2123,7 @@ class LangGraphServerGateway:
     async def _paused_interrupt_events(
         self,
         thread_id: str,
-        processor: _V3EventProcessor,
+        processor: _StreamEventProcessor,
         tracker: _ServerSubagentTracker,
         *,
         paused: bool,
@@ -2040,73 +2170,32 @@ class LangGraphServerGateway:
         for interrupt in _state_interrupts(state):
             envelope = _input_requested_event_from_interrupt(interrupt)
             events.extend(tracker.process_recovered(envelope))
-            events.extend(await processor.process(envelope))
+            events.extend(processor.process(_as_stream_part(envelope)))
         return events
 
-    def _deliver_custom_middleware_events(
-        self, raw_event: Mapping[str, Any]
-    ) -> list[GraphEvent]:
-        """Dispatch tagged middleware payloads from the ``custom`` channel.
+    def _deliver_custom_middleware_events(self, raw_event: Mapping[str, Any]) -> None:
+        """Hand tagged middleware payloads from the ``custom`` channel to the sink.
 
         Wire shape (v3 protocol): ``{"method": "custom", "params": {"data":
         {MIDDLEWARE_EVENT_TAG: {"kind": ..., ...}}}}``, written server-side by
         ``StreamBroadcastSink``. Payloads without the tag — any other
-        custom-channel traffic — are ignored, as are malformed ones: this is
-        display narration, so a bad payload must degrade to silence rather
-        than fail the run. Headless runs (``events is None``) drop everything.
-
-        Fallback notices render directly through the sink's display callback,
-        but tool-selection state is only *recorded* by the sink — its read
-        side (``consume_tool_selection``, the dedup + render decision) is
-        polled by the local stream suppressor, which does not exist on this
-        path. So after dispatching writes, this method polls the read side
-        and returns ``tool_selection`` events (same shape the local path
-        yields) for the caller to emit — frontends render both identically.
-        The poll runs only on custom events: pending is set only by the
-        dispatched ``tool_selection`` write above, and consume-once in the
-        sink guarantees it is drained by the poll on this very event.
+        custom-channel traffic — are ignored: this is display narration, so a
+        payload it cannot show must degrade to silence rather than fail the
+        run. Headless runs (``events is None``) drop everything.
         """
-        if self.events is None:
-            return []
-        if raw_event.get("method") != "custom":
-            return []
+        if self.events is None or raw_event.get("method") != "custom":
+            return
         params = _as_raw_map(raw_event.get("params"))
         payload = _as_raw_map(params.get("data")) if params is not None else None
         if payload is not None:
             payload = _as_raw_map(payload.get(MIDDLEWARE_EVENT_TAG))
-        if payload is not None:
-            # Kind dispatch lives on the event dataclasses (middleware.events):
-            # unknown kinds are None (silence), malformed payloads raise and
-            # degrade to the DEBUG log below rather than fail the run.
-            try:
-                event = MiddlewareEvent.from_wire(payload)
-                if event is not None:
-                    event.dispatch(self.events)
-            except Exception:
-                logger.debug(
-                    "malformed middleware custom event %r", dict(payload), exc_info=True
-                )
-        return self._poll_tool_selection()
-
-    def _poll_tool_selection(self) -> list[GraphEvent]:
-        """Consume any pending selection and shape it as a stream event.
-
-        Consume-once/dedup semantics live in the sink; polling returns at
-        most one event per pending selection. Outside the stream loop, the
-        ``GraphGateway`` protocol's sink is a ``SessionEvents`` (write+read
-        sides); guard with getattr for sinks missing the read side.
-        """
-        consume = getattr(self.events, "consume_tool_selection", None)
-        if consume is None:
-            return []
+        notice = FallbackNotice.from_wire(payload) if payload is not None else None
+        if notice is None:
+            return
         try:
-            had_pending, render = consume()
+            self.events.emit_fallback_notice(notice.text, notice.style)
         except Exception:
-            logger.debug("tool-selection poll failed", exc_info=True)
-            return []
-        if had_pending and render is not None:
-            return [StreamEventEmitter.tool_selection(render).data]
-        return []
+            logger.debug("fallback notice not shown: %r", notice, exc_info=True)
 
     async def _stream_events(self, request: RunRequest) -> AsyncIterator[GraphEvent]:
         emitter = StreamEventEmitter()
@@ -2185,6 +2274,10 @@ class LangGraphServerGateway:
             existing_summarization_event = _find_summarization_event_payload(
                 state_values
             )
+        except asyncio.CancelledError:
+            if not new_message:
+                await self._stop_stream_run(request)
+            raise
         except (ThreadBusyError, PauseNotClosedError) as exc:
             yield emitter.error(str(exc)).data
             raise
@@ -2203,7 +2296,7 @@ class LangGraphServerGateway:
             )
 
         subagents = _SubagentRegistry()
-        processor = _V3EventProcessor(
+        processor = _StreamEventProcessor(
             emitter,
             subagents,
             existing_summarization_event,
@@ -2241,7 +2334,7 @@ class LangGraphServerGateway:
             nonlocal run_attempted
             run_attempted = True
 
-        async def feed(
+        def feed(
             event: object, *, read_back: bool = False
         ) -> tuple[list[GraphEvent], dict[str, Any]] | None:
             """One envelope through the turn's processing.
@@ -2266,12 +2359,11 @@ class LangGraphServerGateway:
                     return None
                 if not read_back:
                     live_event_ids.add(event_id)
-            out: list[GraphEvent] = (
-                [] if read_back else self._deliver_custom_middleware_events(raw_event)
-            )
+            if not read_back:
+                self._deliver_custom_middleware_events(raw_event)
             event_map: dict[str, Any] = dict(raw_event)
-            out.extend(tracker.process(event_map))
-            for normalized in await processor.process(event_map):
+            out: list[GraphEvent] = list(tracker.process(event_map))
+            for normalized in processor.process(_as_stream_part(event_map)):
                 emitted_interrupt = emitted_interrupt or _is_interrupt_event(normalized)
                 out.append(normalized)
             return out, event_map
@@ -2281,7 +2373,7 @@ class LangGraphServerGateway:
         ) -> Iterator[GraphEvent]:
             """Held read-back events, each envelope's middleware events first."""
             for event_map, turn_events in held:
-                yield from self._deliver_custom_middleware_events(event_map)
+                self._deliver_custom_middleware_events(event_map)
                 yield from turn_events
 
         try:
@@ -2487,7 +2579,7 @@ class LangGraphServerGateway:
                             else _QUIET_POLL_SECONDS
                         )
                         continue
-                    fed = await feed(event)
+                    fed = feed(event)
                     if fed is None:
                         # Another run's envelope does not end the quiet.
                         continue
@@ -2544,7 +2636,7 @@ class LangGraphServerGateway:
                     )
                 ) as envelopes:
                     async for event in envelopes:
-                        fed = await feed(event, read_back=True)
+                        fed = feed(event, read_back=True)
                         if fed is None:
                             continue
                         turn_events, event_map = fed
@@ -2622,7 +2714,7 @@ class LangGraphServerGateway:
                 for interrupt in _state_interrupts(state):
                     envelope = _input_requested_event_from_interrupt(interrupt)
                     state_events.extend(tracker.process_recovered(envelope))
-                    state_events.extend(await processor.process(envelope))
+                    state_events.extend(processor.process(_as_stream_part(envelope)))
                 # A prompt the read-back already holds is a result too: the
                 # state's copy of it is not emitted twice.
                 if (
@@ -2760,16 +2852,11 @@ class LangGraphServerGateway:
                 yield event
             raise
         finally:
-            if (
-                run_attempted
-                and not run_completed
-                and not emitted_interrupt
-                and not run_cleaned_up
-                and not run_ended
-            ):
-                await self._cancel_incomplete_run(
-                    request.thread_id,
-                    run_id,
-                    request_id,
-                )
+            if emitted_interrupt and request.turn_pause is not None:
+                request.turn_pause.run_id = run_id
+            if not (run_completed or emitted_interrupt or run_cleaned_up or run_ended):
+                if run_attempted or not new_message:
+                    await self._stop_stream_run(
+                        request, run_id, request_id if run_attempted else None
+                    )
         yield emitter.done(processor.full_response).data
