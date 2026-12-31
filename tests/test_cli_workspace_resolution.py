@@ -472,7 +472,7 @@ def test_webui_mode_run_works_in_root(monkeypatch, tmp_path):
     monkeypatch.setattr(
         webui_mod,
         "run_webui",
-        lambda _config, *, workspace_dir: launched.append(workspace_dir),
+        lambda _config, *, workspace_dir, **_k: launched.append(workspace_dir),
     )
 
     _run(monkeypatch, _config(ui_backend="webui"), mode="run")
