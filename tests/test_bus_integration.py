@@ -205,7 +205,6 @@ async def _chats(consumer):
 async def test_stop_before_sending_the_resume(workspace, monkeypatch, phase):
     no_config_rule(monkeypatch)
     waiting = asyncio.Event()
-    stopped = asyncio.Event()
 
     async def stream(request):
         yield interrupt_event(1)
@@ -216,13 +215,7 @@ async def test_stop_before_sending_the_resume(workspace, monkeypatch, phase):
 
     gateway = FakeGraphGateway(stream=stream)
     gateway.idle = False
-    consumer = stub_consumer(
-        workspace,
-        gateway,
-        on_message_received=lambda msg: (
-            stopped.set() if msg.content == "/stop" else None
-        ),
-    )
+    consumer = stub_consumer(workspace, gateway)
     if phase == "status":
         monkeypatch.setattr(gateway, "wait_until_idle", read_status)
     else:
@@ -232,10 +225,7 @@ async def test_stop_before_sending_the_resume(workspace, monkeypatch, phase):
         async def send_notice(msg):
             if msg.content == blocked:
                 waiting.set()
-                if phase == "feedback":
-                    await stopped.wait()
-                else:
-                    await asyncio.Event().wait()
+                await asyncio.Event().wait()
             await publish(msg)
 
         monkeypatch.setattr(consumer.bus, "publish_outbound", send_notice)
@@ -246,10 +236,45 @@ async def test_stop_before_sending_the_resume(workspace, monkeypatch, phase):
         await send("1")
         await waiting.wait()
         await send("/stop")
-        assert await receive() == APPROVED_FEEDBACK
+        if phase != "feedback":
+            assert await receive() == APPROVED_FEEDBACK
         assert await receive() == "Stop requested."
         assert gateway.cancelled == [gateway.requests[0].thread_id]
         assert len(gateway.requests) == 1
+
+
+@pytest.mark.parametrize("reply", ["1", "blue"])
+async def test_stop_right_behind_a_reply(workspace, monkeypatch, reply):
+    no_config_rule(monkeypatch)
+
+    async def stream(request):
+        if reply == "blue":
+            yield {
+                "type": "ask_user",
+                "interrupt_id": "q1",
+                "questions": [{"question": "Which color?"}],
+            }
+        else:
+            yield interrupt_event(1)
+
+    gateway = FakeGraphGateway(stream=stream)
+    consumer = stub_consumer(workspace, gateway)
+    async with _chats(consumer) as (send, receive):
+        await send("start")
+        await receive()
+        await send(reply)
+        await send("/stop")
+        while await receive() != "Stop requested.":
+            pass
+        assert gateway.cancelled == [gateway.requests[0].thread_id]
+        gateway.idle = False
+        await send("again")
+        await receive()
+        await send(reply)
+        while await receive() != RESUME_WAIT_NOTICE:
+            pass
+        texts = [r.message for r in gateway.requests if isinstance(r.message, str)]
+        assert texts == ["start", "again"]
 
 
 async def test_early_stop_stays_an_ordinary_follow_up(workspace, monkeypatch):
@@ -372,8 +397,18 @@ async def _approve(send, receive, started):
     await started.wait()
 
 
-async def test_stop_while_queued_preserves_follow_ups(workspace, queued_answer):
+async def test_stop_while_queued_preserves_follow_ups(
+    workspace, monkeypatch, queued_answer
+):
     gateway, started, closed = queued_answer
+    cancel, cancelling, release = gateway.cancel, asyncio.Event(), asyncio.Event()
+
+    async def slow_cancel(target, thread_id):
+        cancelling.set()
+        await release.wait()
+        await cancel(target, thread_id)
+
+    monkeypatch.setattr(gateway, "cancel", slow_cancel)
     consumer = stub_consumer(workspace, gateway, max_concurrent=1, max_pending=2)
     async with _chats(consumer) as (send, receive):
         await _approve(send, receive, started)
@@ -384,14 +419,19 @@ async def test_stop_while_queued_preserves_follow_ups(workspace, queued_answer):
         assert await receive() == BUSY_THREAD_WAIT_NOTICE
         await send("other", "second")
         assert await receive() == "other"
+        await send("/stop")
+        await cancelling.wait()
+        await send("/stop")
         await send("overflow")
         assert await receive() == BUSY_THREAD_GAVE_UP_NOTICE
-        await send("/stop")
+        release.set()
         assert await receive() == "Stop requested."
         assert closed.is_set()
         assert gateway.cancelled == [gateway.requests[0].thread_id]
         assert [await receive(), await receive()] == ["one", "two"]
         assert [r.message for r in gateway.requests[2:]] == ["other", "one", "two"]
+        await send("/stop")
+        assert await receive() == "/stop"
 
 
 @pytest.mark.parametrize("limit", ["full", "held", "backlog"])

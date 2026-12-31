@@ -13,7 +13,12 @@ import asyncio
 import logging
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable, Collection
-from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager
+from contextlib import (
+    AbstractAsyncContextManager,
+    aclosing,
+    asynccontextmanager,
+    nullcontext,
+)
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -39,7 +44,6 @@ from .interaction import (
     PendingReplyRegistry,
     agent_message_text,
     is_stop_command,
-    parse_approval_reply,
     resolve_approval,
     resolve_ask_user,
 )
@@ -55,7 +59,7 @@ logger = logging.getLogger(__name__)
 BUSY_THREAD_RETRY_SECONDS = 600.0
 RESUME_WAIT_NOTICE = (
     "The other tasks of this step are still running; your answer is applied "
-    "when they finish."
+    "when they finish. Send /stop to cancel them."
 )
 BUSY_THREAD_WAIT_NOTICE = (
     "An earlier task is still running in this conversation. "
@@ -229,20 +233,31 @@ class _ConsumerIO(InteractionIO):
         self.base_metadata = msg.metadata
 
     async def send(self, content: str, *, metadata: dict | None = None) -> bool:
-        await self._consumer.bus.publish_outbound(
-            OutboundMessage(
-                channel=self._msg.channel,
-                chat_id=self._msg.chat_id,
-                content=content,
-                metadata=metadata if metadata is not None else self._msg.metadata,
+        # A full outbound queue can block feedback after wait_reply returns.
+        async with (
+            self._consumer._interruptible_resume(self._session_key)
+            if self.last_reply is not None
+            else nullcontext()
+        ):
+            await self._consumer.bus.publish_outbound(
+                OutboundMessage(
+                    channel=self._msg.channel,
+                    chat_id=self._msg.chat_id,
+                    content=content,
+                    metadata=metadata if metadata is not None else self._msg.metadata,
+                )
             )
-        )
         return True
 
     async def wait_reply(self, *, timeout: float) -> str | None:
-        reply = await self._consumer._reply_registry.wait_event(
-            self._session_key, timeout
-        )
+        consumer, key = self._consumer, self._session_key
+        try:
+            reply = await consumer._reply_registry.wait_event(key, timeout)
+            if key in consumer._stopped_replies:
+                raise _ResumeStopped
+        finally:
+            consumer._resume_stops.pop(key, None)
+            consumer._stopped_replies.discard(key)
         self.last_reply = None if reply is None else reply.content
         if reply is None:
             self._last_reply_message = None
@@ -345,7 +360,7 @@ class InboundConsumer:
         # One task per admitted chat, with follow-ups kept in arrival order.
         self._held: dict[str, deque[InboundMessage]] = {}
         self._resume_stops: dict[str, Callable[[], None]] = {}
-        self._approval_stops: dict[str, asyncio.Event] = {}
+        self._stopped_replies: set[str] = set()
 
         # Inference timeout
         self._inference_timeout = inference_timeout
@@ -409,10 +424,8 @@ class InboundConsumer:
         try:
             while not self._stopping:
                 try:
-                    msg = await asyncio.wait_for(
-                        self.bus.consume_inbound(),
-                        timeout=1.0,
-                    )
+                    async with asyncio.timeout(1.0):
+                        msg = await self.bus.consume_inbound()
                 except TimeoutError:
                     continue
                 except asyncio.CancelledError:
@@ -495,14 +508,9 @@ class InboundConsumer:
             key, msg.content, context=msg
         )
         if replied:
-            # Arm the stop synchronously, before the worker wakes to send
-            # approval feedback. Earlier stops stay in the ordinary queue.
-            pending = self._approval_stops.get(key)
-            if pending is not None and parse_approval_reply(msg.content) in (
-                "approve",
-                "auto",
-            ):
-                self._resume_stops[key] = pending.set
+            # Arm the stop before the worker wakes: one can follow the reply
+            # in the same step. Earlier stops stay in the ordinary queue.
+            self._resume_stops[key] = lambda: self._stopped_replies.add(key)
         else:
             stop = self._resume_stops.get(key)
             if not stop or not is_stop_command(msg.content):
@@ -1014,25 +1022,18 @@ class InboundConsumer:
                     # the approval prompt (with capability-driven buttons), the
                     # reply wait, parsing (incl. /stop), and feedback strings.
                     io = _ConsumerIO(self, msg, session_key)
-                    stop_requested = self._approval_stops[session_key] = asyncio.Event()
-                    try:
-                        outcome = await resolve_approval(
-                            pause.get("action_requests", []),
-                            io,
-                            self._approval_policy,
-                            session_key,
-                            timeout=HITL_APPROVAL_TIMEOUT,
-                            human_budget_exhausted=hitl_budget_stop(
-                                human_rounds=_human_rounds,
-                                total_rounds=_hitl_round,
-                                needs_human=True,
-                            ),
-                        )
-                    finally:
-                        del self._approval_stops[session_key]
-                        self._resume_stops.pop(session_key, None)
-                    if stop_requested.is_set():
-                        raise _ResumeStopped
+                    outcome = await resolve_approval(
+                        pause.get("action_requests", []),
+                        io,
+                        self._approval_policy,
+                        session_key,
+                        timeout=HITL_APPROVAL_TIMEOUT,
+                        human_budget_exhausted=hitl_budget_stop(
+                            human_rounds=_human_rounds,
+                            total_rounds=_hitl_round,
+                            needs_human=True,
+                        ),
+                    )
                     if outcome.budget_exhausted:
                         ending = "round_limit"
                         break
@@ -1111,7 +1112,12 @@ class InboundConsumer:
         except _ResumeStopped:
             from ..backends import stop_thread_runs
 
-            await stop_thread_runs(self.graph_gateway, self._target, thread_id)
+            # A second /stop meanwhile is not a message for the agent.
+            self._resume_stops[session_key] = lambda: None
+            try:
+                await stop_thread_runs(self.graph_gateway, self._target, thread_id)
+            finally:
+                del self._resume_stops[session_key]
             await self._reply(msg, "Stop requested.")
             if refeed_msg is not None:
                 await self._reply(msg, REFEED_NOT_SENT_NOTICE)
