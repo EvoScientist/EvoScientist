@@ -568,7 +568,7 @@ def cmd_interactive(
                 f"[red]failed:[/red] {escape(detail)}"
             )
 
-    def _on_agent_loaded(agent: Any) -> None:
+    def _show_sandbox() -> None:
         # The build decided the session's sandbox (or the server answered
         # it): the badge, and the full line once when it says more.
         from .commands import print_sandbox
@@ -579,6 +579,9 @@ def cmd_interactive(
         )
         state["sandbox_badge"] = None if view is None else view.badge
         show_once(view, state["sandbox_said"], print_sandbox)
+
+    def _on_agent_loaded(agent: Any) -> None:
+        _show_sandbox()
         # The start-up refresh ran without an agent: read the thread's
         # checklists now that state can be read (the badge only; a turn may
         # already be building the rest of the status bar).
@@ -1174,6 +1177,8 @@ def cmd_interactive(
                             from ..EvoScientist import _ensure_config
 
                             agent_loader.adopt(ctx.agent)
+                            # /model does not wait for the first load.
+                            _show_sandbox()
                             cfg = _ensure_config()
                             model = cfg.model
                             state["status_base_snapshot"] = make_empty_status_snapshot(
@@ -1749,6 +1754,7 @@ def cmd_interactive(
                                 from ..EvoScientist import _ensure_config
 
                                 agent_loader.adopt(ctx.agent)
+                                _show_sandbox()
                                 cfg = _ensure_config()
                                 model = cfg.model
                                 state["status_base_snapshot"] = (

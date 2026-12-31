@@ -362,6 +362,8 @@ async def _sync_tui_command_completion(
         update_model = getattr(app, "update_status_after_model_change", None)
         if callable(update_model):
             update_model(cfg.model, cfg.provider)
+        # /model does not wait for the first load, whose callback says it.
+        app._show_sandbox()
         app._schedule_channel_start()
 
     # Rebind the runtime whenever the agent OR thread_id may have moved
