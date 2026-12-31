@@ -207,13 +207,17 @@ def _require_own_server(url: str, *, timeout: float = INSTANCE_TIMEOUT) -> str:
     return secret
 
 
-def secret_headers(url: str) -> dict[str, str]:
+def secret_headers(url: str, *, timeout: float = INSTANCE_TIMEOUT) -> dict[str, str]:
     """Headers carrying the local secret for the server at *url*, once it
-    answers with this data folder's ``instance`` (see ``_post_with_secret``)."""
+    answers with this data folder's ``instance`` (see ``_post_with_secret``)
+    within *timeout*."""
     from ..local_secret import HEADER
     from .sdk import LANGGRAPH_DEV_AUTH_HEADERS
 
-    return {**LANGGRAPH_DEV_AUTH_HEADERS, HEADER: _require_own_server(url)}
+    return {
+        **LANGGRAPH_DEV_AUTH_HEADERS,
+        HEADER: _require_own_server(url, timeout=timeout),
+    }
 
 
 def _post_with_secret(
@@ -229,8 +233,9 @@ def _post_with_secret(
     user's, another data folder's) does not get it. The instance is public, so
     this catches a mix-up, not a process that copied it. ``OlderServerError``
     for a server too old to have an instance; ``RegistrationError`` when the
-    request cannot be made."""
-    headers = secret_headers(url)
+    request cannot be made. A *timeout* shorter than the instance check's
+    bounds that check too."""
+    headers = secret_headers(url, timeout=min(timeout, INSTANCE_TIMEOUT))
     try:
         return httpx.post(
             f"{url}{path}",

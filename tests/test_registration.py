@@ -33,14 +33,22 @@ def secret(monkeypatch, tmp_path) -> str:
 
 
 def _answer(
-    monkeypatch, status: int, body: dict | None = None, *, instance: str = "s3cret"
+    monkeypatch,
+    status: int,
+    body: dict | None = None,
+    *,
+    instance: str = "s3cret",
+    gets: list[dict] | None = None,
 ) -> list[dict]:
     """Fake a server holding the secret *instance* and its answer to the
-    registration; return the registrations sent."""
+    registration; return the registrations sent (and the instance checks
+    in *gets*)."""
     sent: list[dict] = []
 
-    def get(url, **_kwargs):
+    def get(url, **kwargs):
         assert url.endswith("/api/instance")
+        if gets is not None:
+            gets.append(kwargs)
         return httpx.Response(
             200, json={"instance": local_secret.instance_of(instance)}
         )
@@ -124,11 +132,18 @@ def test_read_local_secret_empty_file_reads_none(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_register_folder_sends_project_root_and_secret(monkeypatch, secret, tmp_path):
-    sent = _answer(monkeypatch, 200, {"workspace_dir": "x"})
+@pytest.mark.parametrize("timeout", [None, 3.0])
+def test_register_folder_sends_project_root_and_secret(
+    monkeypatch, secret, tmp_path, timeout
+):
+    gets: list[dict] = []
+    sent = _answer(monkeypatch, 200, {"workspace_dir": "x"}, gets=gets)
     workspace = Workspace(tmp_path)
 
-    real_register(workspace, url=URL)
+    if timeout is None:
+        real_register(workspace, url=URL)
+    else:
+        real_register(workspace, url=URL, timeout=timeout)
 
     (request,) = sent
     assert request["url"] == f"{URL}/api/workspaces"
@@ -136,7 +151,13 @@ def test_register_folder_sends_project_root_and_secret(monkeypatch, secret, tmp_
     assert request["headers"][local_secret.HEADER] == secret
     # Loopback: a system proxy must not intercept it.
     assert request["trust_env"] is False
-    assert request["timeout"] == registration.REGISTRATION_TIMEOUT
+    if timeout is None:
+        assert request["timeout"] == registration.REGISTRATION_TIMEOUT
+        assert gets[0]["timeout"] == registration.INSTANCE_TIMEOUT
+    else:
+        # A short wait holds for the instance check before it too.
+        assert request["timeout"] == timeout
+        assert gets[0]["timeout"] <= timeout
 
 
 @pytest.mark.parametrize(
