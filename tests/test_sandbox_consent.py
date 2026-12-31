@@ -628,6 +628,32 @@ async def test_creating_a_task_says_when_the_server_will_refuse_its_commands(
     assert asked[0] < registration.REGISTRATION_TIMEOUT
 
 
+@pytest.mark.parametrize(
+    ("sub", "noted"), [("run", True), ("resume", True), ("pause", False)]
+)
+async def test_running_or_resuming_a_task_says_it_too(workspace, sub, noted):
+    """What a user tries when a task from before the update stopped working."""
+    from unittest.mock import MagicMock
+
+    from EvoScientist.commands.base import CommandContext
+    from EvoScientist.commands.implementation.schedule import ScheduleCommand
+
+    record = {"cron_id": "c-1", "metadata": {"prompt": "do x"}}
+    ui = MagicMock()
+    ctx = CommandContext(dirs=SessionDirs(workspace), agent=None, thread_id="t", ui=ui)
+    with (
+        patch("EvoScientist.cron.schedule.is_available", return_value=True),
+        patch("EvoScientist.cron.schedule.list_schedules", return_value=[record]),
+        patch("EvoScientist.cron.schedule.run_now", return_value={"run_id": "r"}),
+        patch("EvoScientist.cron.schedule.set_enabled"),
+        patch("EvoScientist.cron.schedule.unattended_note", return_value="THE NOTE"),
+    ):
+        await ScheduleCommand().execute(ctx, [sub, "c-1"])
+
+    told = " ".join(c.args[0] for c in ui.append_system.call_args_list)
+    assert ("THE NOTE" in told) is noted
+
+
 @pytest.mark.parametrize(("dangerous", "noted"), [(False, True), (True, False)])
 async def test_inside_the_server_a_task_follows_its_own_state(
     monkeypatch, unattended_consent, workspace, dangerous, noted
