@@ -26,7 +26,7 @@ from ._linux import (
     read_report,
 )
 from .launcher import SandboxRefused, Wrapped, make_missing_folders
-from .scope import EVO_ROLES, Entry, Role, WriteScope, protectable, resolved
+from .scope import EVO_ROLES, Entry, Role, WriteScope, is_kept, resolved
 from .state import RESTART, Code, Reason
 
 logger = logging.getLogger(__name__)
@@ -173,9 +173,7 @@ def arguments(
     # file (`git config --global`, `ssh-keygen -R`) would fail with EBUSY.
     extras = [e.path for e in scope.extra]
     kept = tuple(
-        e
-        for e in scope.protected
-        if not _inside(e.path, extras) and protectable(e, scope)
+        e for e in scope.protected if not _inside(e.path, extras) and is_kept(e, scope)
     )
     args += _protect(kept, mounts)
     for entry in scope.reopened:
@@ -193,9 +191,7 @@ def arguments(
                 _inside(entry.path.parent, extras) or _writable(entry.path, before)
             ):
                 args += _bind("--bind", entry)
-        evo = [
-            e for e in scope.protected if e.role in EVO_ROLES and protectable(e, scope)
-        ]
+        evo = [e for e in scope.protected if e.role in EVO_ROLES and is_kept(e, scope)]
         args += _protect(evo, mounts)
         for entry in scope.reopened:
             if _inside(entry.path, [e.path for e in evo]):

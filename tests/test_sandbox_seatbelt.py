@@ -187,8 +187,8 @@ def _allowed(scope: WriteScope, operation: str, path: Path) -> bool:
         ),
         # Started in the folder a listed link points to (`~/.config/fish`).
         ("linked to the workspace", "ws/f", "ws/skills/f", ""),
-        # Denied again after an extra path, it would turn the workspace read-only.
-        ("memories linked above the workspace, extra", "ws/f other/f", "", ""),
+        # The next start reads it there: denied.
+        ("config linked to the workspace", "", "ws/config.yaml", ""),
     ],
 )
 def test_the_rules_follow_the_scope(tmp_path, home, case, writable, refused, kept):
@@ -208,10 +208,10 @@ def test_the_rules_follow_the_scope(tmp_path, home, case, writable, refused, kep
                 link.symlink_to(target)
             except OSError:
                 pytest.skip("this account may not create symlinks")
-    if case.startswith("memories"):
-        evo["data_dir"].mkdir(parents=True)
+    if case.startswith("config"):
+        ws.mkdir()
         try:
-            evo["memories_dir"].symlink_to(tmp_path)
+            evo["config_dir"].symlink_to(ws)
         except OSError:
             pytest.skip("this account may not create symlinks")
     if case == "run folder":
@@ -226,7 +226,6 @@ def test_the_rules_follow_the_scope(tmp_path, home, case, writable, refused, kep
         "extra": [str(tmp_path)],
         "linked, extra": [str(evo["research_env"] / "conf" / "rc")],
         "linked, extra above": [str(evo["research_env"])],
-        "memories linked above the workspace, extra": [str(tmp_path / "other")],
     }.get(case, [])
     git_dir = resolved(tmp_path / "main" / ".git") if case == "workspace" else None
     scope = scope_of(evo, folders, extra=extra, git_dir=git_dir)
@@ -243,6 +242,27 @@ def test_the_rules_follow_the_scope(tmp_path, home, case, writable, refused, kep
     # Neither renamed nor replaced: the rules name paths.
     assert those(kept, "file-write-unlink", True) == []
     assert those(kept, "file-write-create", True) == []
+
+
+@POSIX
+def test_a_listed_file_linked_to_a_device_leaves_the_device_writable(tmp_path, home):
+    """Denied, `/dev/null` would break `2>/dev/null` and git."""
+    link = next(
+        f.entry.path
+        for f in listed_files()
+        if f.entry.role is Role.STARTUP and f.entry.kind is Kind.FILE
+    )
+    link.symlink_to("/dev/null")
+    scope = scope_of(evo_folders(tmp_path), SessionFolders(tmp_path / "ws", None, None))
+
+    _, profile, *params = seatbelt.arguments(scope)
+
+    named = {p.removeprefix("-D").split("=", 1)[1]: p[2:].split("=")[0] for p in params}
+    denied = [
+        line for line in profile.splitlines() if line.startswith("(deny file-write*")
+    ]
+    device = named.get(str(resolved("/dev/null")))
+    assert device is None or not any(f'"{device}"' in line for line in denied)
 
 
 # --------------------------------------------------------------------------- #

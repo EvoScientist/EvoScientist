@@ -59,6 +59,8 @@ class Role(StrEnum):
 # EvoScientist's own folders: read-only again after an extra path (see
 # Launcher.wrap).
 EVO_ROLES = (Role.EVO_CONFIG, Role.EVO_DATA, Role.MEMORIES)
+# The roles of `listed_files`.
+LISTED_ROLES = (Role.STARTUP, Role.CREDENTIALS)
 
 
 @dataclass(frozen=True)
@@ -104,18 +106,32 @@ def resolved(path: str | Path) -> Path:
     return Path(os.path.realpath(os.path.expanduser(str(path))))
 
 
-def protectable(entry: Entry, scope: WriteScope) -> bool:
+def is_link(path: Path) -> bool:
+    """Whether *path* is a link itself, a Windows junction included."""
+    try:
+        os.readlink(path)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def is_kept(entry: Entry, scope: WriteScope) -> bool:
     """Whether a launcher keeps a not-writable entry's target read-only. Not
     the target of a link that is or holds the workspace, which would turn the
-    workspace read-only (`ln -s ~ ~/.zlogin`), nor a folder that a link named
-    as a file leads to; the launcher then keeps only the link itself in place.
-    A link above the entry (a linked home folder) is not the entry's own."""
-    if entry.link is None or not os.path.islink(entry.link):
+    workspace read-only (`ln -s ~ ~/.zlogin`), nor a device (`ln -s /dev/null
+    ~/.zlogout`), nor a target of another kind than the entry (a folder that a
+    link named as a file leads to); the launcher then keeps only the link
+    itself in place. A link above the entry (a linked home folder) is not the
+    entry's own."""
+    if entry.link is None or not is_link(entry.link):
         return True
+    target = entry.path
     work = [e.path for e in scope.writable if e.role is Role.WORKSPACE]
-    if any(w == entry.path or entry.path in w.parents for w in work):
+    if any(w == target or target in w.parents for w in work):
         return False
-    return not (entry.kind is Kind.FILE and os.path.isdir(entry.path))
+    if not os.path.exists(target) or os.path.isfile(target):
+        return True
+    return entry.kind is Kind.DIR and os.path.isdir(target)
 
 
 @dataclass(frozen=True)
