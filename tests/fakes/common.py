@@ -396,6 +396,7 @@ class FakeGraphGateway(GraphGateway):
         self.idle_waits: list[tuple[str, float]] = []
         # The threads ``cancel`` was called for.
         self.cancelled: list[str] = []
+        self.stop_confirmed = True
         # ``queue_close`` calls as (thread_id, reason, interrupt_ids), and the
         # runs ``join_run`` waited for. A queued close closes the checkpoint
         # at once, as the server does on an idle thread; with ``hold_close``
@@ -560,8 +561,9 @@ class FakeGraphGateway(GraphGateway):
             return timeout > REJECT_WAIT_NOTICE_GRACE_SECONDS
         return self.idle
 
-    async def cancel(self, target: GraphTarget, thread_id: str) -> None:
+    async def cancel(self, target: GraphTarget, thread_id: str) -> bool:
         self.cancelled.append(thread_id)
+        return self.stop_confirmed
 
     async def queue_close(
         self,
@@ -1186,7 +1188,15 @@ class _FakeLangGraphRunsClient:
         raise NotFoundError("not found", response=_not_found_response(), body=None)
 
     async def cancel_many(self, *, thread_id: str, run_ids: list[str]) -> None:
+        from langgraph_sdk.errors import NotFoundError
+
         self.cancelled.append((thread_id, list(run_ids)))
+        active = [
+            *await self.list(thread_id, status="pending"),
+            *await self.list(thread_id, status="running"),
+        ]
+        if not any(run["run_id"] in run_ids for run in active):
+            raise NotFoundError("not found", response=_not_found_response(), body=None)
 
     async def list(
         self,

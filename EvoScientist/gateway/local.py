@@ -237,12 +237,13 @@ class LocalGraphGateway:
     async def join_run(self, target: GraphTarget, thread_id: str, run_id: str) -> str:
         raise NotImplementedError("The local backend queues no runs")
 
-    async def cancel(self, target: GraphTarget, thread_id: str) -> None:
+    async def cancel(self, target: GraphTarget, thread_id: str) -> bool:
         from ..backends import close_parked_checkpoint
 
         await close_parked_checkpoint(
             self, target, thread_id, reason="stopped", wait_seconds=0
         )
+        return True
 
     async def update_state_values(
         self,

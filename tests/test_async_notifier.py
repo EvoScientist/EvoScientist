@@ -835,7 +835,7 @@ def test_a_follow_up_turn_keeps_the_chats_approve_all(
 def test_a_chats_stop_ends_a_follow_up_turn(
     monkeypatch, workspace, slack_chat, surface
 ):
-    """The agent went on after the chat was told "Stopped."."""
+    """The agent went on after the chat was told "Stop requested."."""
     from EvoScientist.cli import channel as channel_mod
     from tests.fakes.tui import scripted_stream
 
@@ -851,11 +851,11 @@ def test_a_chats_stop_ends_a_follow_up_turn(
         monkeypatch,
         workspace,
         gateway,
-        # The question, "Stopped." and the turn's own last message.
+        # The question, "Stop requested." and the turn's own last message.
         ended=lambda: len(slack_chat.sent) == 3,
     )
 
-    assert "Stopped." in [message.content for message in slack_chat.sent]
+    assert "Stop requested." in [message.content for message in slack_chat.sent]
     assert len(gateway.requests) == 1
     # A later one finds no turn to stop.
     assert channel_mod._cancel_channel_session("slack", "c1") == (0, 0)

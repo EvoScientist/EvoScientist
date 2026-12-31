@@ -1366,7 +1366,7 @@ async def _handle_bus_message(bus, manager, msg) -> None:
                 OutboundMessage(
                     channel=msg.channel,
                     chat_id=msg.chat_id,
-                    content="Stopped.",
+                    content="Stop requested." if active_count else "Stopped.",
                     reply_to=msg.message_id or None,
                     metadata=msg.metadata,
                 )

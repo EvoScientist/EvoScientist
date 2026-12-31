@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +23,7 @@ from EvoScientist.gateway import (
     LocalGraphGateway,
     RunRequest,
     RuntimeGateways,
+    TurnPause,
     create_runtime_gateways,
 )
 from EvoScientist.gateway.server import _THREAD_SEARCH_LIMIT
@@ -3231,7 +3233,21 @@ async def test_langgraph_server_gateway_repair_swallows_update_state_failure(
     )
 
 
-async def test_langgraph_server_gateway_cancels_only_its_run_on_consumer_abort():
+@pytest.mark.parametrize(
+    ("status", "cancel_error"),
+    [
+        ("interrupted", None),
+        ("running", None),
+        ("success", "gone"),
+        (None, "gone"),
+        ("running", "gone"),
+        ("running", "offline"),
+    ],
+)
+async def test_langgraph_server_gateway_cancels_only_its_run_on_consumer_abort(
+    monkeypatch, caplog, status, cancel_error
+):
+    monkeypatch.setattr("EvoScientist.gateway.server._CANCEL_SECONDS", 0.05)
     stream = FakeLangGraphThreadStream(
         "abc12345",
         events=[
@@ -3267,6 +3283,15 @@ async def test_langgraph_server_gateway_cancels_only_its_run_on_consumer_abort()
 
         async def cancel_many(self, *, thread_id: str, run_ids):
             cancel_calls.append((thread_id, list(run_ids)))
+            if cancel_error == "gone":
+                raise _cancel_not_found()
+            if cancel_error:
+                raise ConnectionError("cancel failed")
+
+        async def get(self, thread_id, run_id):
+            if status is None:
+                raise _cancel_not_found()
+            return {"status": status if run_id == "run-1" else "running"}
 
     client.runs = _FakeRunsClient()
 
@@ -3274,11 +3299,17 @@ async def test_langgraph_server_gateway_cancels_only_its_run_on_consumer_abort()
         LangGraphServerThreadStore(client=client),
     )
 
-    gen = gateway.stream_events(RunRequest(message="hi", thread_id="abc12345"))
+    warned = asyncio.Event()
+    gen = gateway.stream_events(
+        RunRequest(message="hi", thread_id="abc12345", on_stop_unconfirmed=warned.set)
+    )
     await gen.__anext__()
     await gen.aclose()
 
     assert cancel_calls == [("abc12345", ["run-1"])]
+    assert warned.is_set() == (status == "running")
+    if cancel_error == "gone":
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 _PAUSE_VALUE = {
@@ -3348,7 +3379,10 @@ async def test_server_gateway_does_not_cancel_a_run_paused_at_an_interrupt(
     gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
     message = Command(resume={"interrupt-1": _RESUME_DECISIONS}) if resume else "hi"
 
-    gen = gateway.stream_events(RunRequest(message=message, thread_id="abc12345"))
+    pause_owner = TurnPause()
+    gen = gateway.stream_events(
+        RunRequest(message=message, thread_id="abc12345", turn_pause=pause_owner)
+    )
     interrupt = None
     async for event in gen:
         if event["type"] == "interrupt":
@@ -3360,6 +3394,7 @@ async def test_server_gateway_does_not_cancel_a_run_paused_at_an_interrupt(
     assert interrupt["interrupt_id"] == "interrupt-2"
     # The finally would cancel the run by its id if the gate let it.
     assert client.runs.cancelled == []
+    assert pause_owner.run_id == stream.run.run_id
 
 
 @pytest.mark.parametrize("ours_active", [True, False], ids=["active", "finished"])
@@ -3423,6 +3458,123 @@ async def test_server_gateway_cancels_a_resume_without_run_id_by_its_request_id(
     await gen.aclose()
 
     assert cancel_calls == ([("abc12345", ["our-resume"])] if ours_active else [])
+
+
+async def test_interrupting_stop_confirmation_warns_and_propagates():
+    stream = FakeLangGraphThreadStream("thread", events=[_root_text_delta("partial")])
+    client = FakeLangGraphClient(FakeLangGraphThreadsClient(streams={"thread": stream}))
+    gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
+    warned = MagicMock()
+    gen = gateway.stream_events(
+        RunRequest(message="hi", thread_id="thread", on_stop_unconfirmed=warned)
+    )
+    await anext(gen)
+    client.runs.get = AsyncMock(side_effect=asyncio.CancelledError)
+    with pytest.raises(asyncio.CancelledError):
+        await gen.aclose()
+    warned.assert_called_once_with()
+
+
+@pytest.mark.parametrize("resume_status", [None, "pending", "running"])
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_terminal_stop_before_resume_events_only_stops_this_turn(
+    monkeypatch, caplog, resume_status, confirmed
+):
+    from langgraph.types import Command
+
+    stream = FakeLangGraphThreadStream("thread", events=[], live_limit=0)
+    # The resume may already be running even though its first event is late.
+    stream.run.status = resume_status
+    paused = {
+        "run_id": "paused",
+        "status": "running" if resume_status != "running" else "success",
+    }
+    other = {"run_id": "other-client", "status": "pending"}
+    stream.run.earlier_runs.extend([paused, other])
+    state = paused_thread_state("interrupt-1")
+    state["values"] = {"messages": []}
+    threads = FakeLangGraphThreadsClient(
+        threads=[{"thread_id": "thread", "status": "busy"}],
+        states={"thread": state},
+        streams={"thread": stream},
+    )
+    reached = asyncio.Event()
+    if resume_status is None:
+
+        async def reading_status(thread_id):
+            reached.set()
+            await asyncio.Event().wait()
+
+        threads.get = reading_status
+
+    client = FakeLangGraphClient(threads)
+    gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
+    monkeypatch.setattr("EvoScientist.gateway.server._CANCEL_SECONDS", 0.05)
+    cancel_many = client.runs.cancel_many
+
+    async def cancel(*, thread_id, run_ids):
+        await cancel_many(thread_id=thread_id, run_ids=run_ids)
+        if confirmed:
+            for run_id in run_ids:
+                run = await client.runs.get(thread_id, run_id)
+                if run["status"] in {"pending", "running"}:
+                    run["status"] = "interrupted"
+
+    client.runs.cancel_many = cancel
+    warned = asyncio.Event()
+    request = RunRequest(
+        message=Command(resume={"interrupt-1": {"decisions": [{"type": "approve"}]}}),
+        thread_id="thread",
+        on_stop_unconfirmed=warned.set,
+        turn_pause=TurnPause(run_id="paused"),
+    )
+    gen = gateway.stream_events(request)
+    task = asyncio.create_task(anext(gen))
+    await asyncio.wait_for((stream.run.started if resume_status else reached).wait(), 3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    cancelled = [rid for _, ids in client.runs.cancelled for rid in ids]
+    assert cancelled == (["run-1", "paused"] if resume_status else ["paused"])
+    assert other["status"] == "pending"
+    assert warned.is_set() is not confirmed
+    # A warning in the log reaches the terminal too.
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize("own_pause", [True, False])
+async def test_stop_before_submission_only_closes_a_known_pause(monkeypatch, own_pause):
+    from langgraph.types import Command
+
+    interrupt_id = "a" * 32
+    stream = FakeLangGraphThreadStream("thread", events=[])
+    stream.run.earlier_runs.append({"run_id": "paused", "status": "interrupted"})
+    client = FakeLangGraphClient(FakeLangGraphThreadsClient(streams={"thread": stream}))
+    gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
+    close = AsyncMock()
+    monkeypatch.setattr("EvoScientist.backends.close_parked_checkpoint", close)
+    warned = MagicMock()
+    request = RunRequest(
+        message=Command(resume={interrupt_id: _RESUME_DECISIONS}),
+        thread_id="thread",
+        turn_pause=TurnPause(run_id="paused" if own_pause else None),
+        on_stop_unconfirmed=warned,
+    )
+    await gateway._stop_stream_run(request)
+    if own_pause:
+        close.assert_awaited_once_with(
+            gateway,
+            request.target,
+            "thread",
+            reason="stopped",
+            wait_seconds=0,
+            interrupt_ids=(interrupt_id,),
+        )
+        warned.assert_not_called()
+    else:
+        assert client.runs.cancelled == []
+        close.assert_not_awaited()
+        warned.assert_called_once_with()
 
 
 async def test_server_gateway_cancels_the_resumed_run_by_its_id_on_consumer_abort():

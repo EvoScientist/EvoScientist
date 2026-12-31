@@ -10,6 +10,8 @@ from typer.testing import CliRunner
 import EvoScientist.cli.commands  # noqa: F401 - registers commands on app
 from EvoScientist.cli import commands
 from EvoScientist.cli._app import app
+from EvoScientist.cli.tui_runtime import STREAM_CANCEL_SETTLE_TIMEOUT
+from EvoScientist.gateway.server import _CANCEL_SECONDS
 
 
 @pytest.mark.parametrize("args", [["sessions"], ["sessions", "stats"]])
@@ -105,6 +107,10 @@ def test_channel_setup_shares_and_closes_cli_runtime(monkeypatch):
 
 def test_cli_reports_runtime_close_timeout_and_keeps_the_exit_code(monkeypatch):
     class _TimeoutRuntime:
+        def __init__(self, *, cancellation_timeout):
+            # Between the server's time to confirm a stop and the turn's to settle.
+            assert _CANCEL_SECONDS < cancellation_timeout < STREAM_CANCEL_SETTLE_TIMEOUT
+
         def run_sync(self, _factory):
             raise typer.Exit(3)
 

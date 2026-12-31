@@ -674,6 +674,7 @@ class InboundConsumer:
         from ..backends import (
             QUEUED_CLOSE_NOTICE,
             QUEUED_CLOSE_REASONS,
+            STOP_UNCONFIRMED,
             close_parked_checkpoint,
             close_stopped_pause,
             is_interrupt_id,
@@ -696,9 +697,10 @@ class InboundConsumer:
                 on_busy=_notify,
             )
             return
+        confirmed = True
         try:
             if stopped:
-                await close_stopped_pause(
+                confirmed = await close_stopped_pause(
                     self.graph_gateway, self._target, thread_id, reason=reason
                 )
             else:
@@ -712,6 +714,9 @@ class InboundConsumer:
                 thread_id,
                 exc_info=True,
             )
+            confirmed = False
+        if stopped and not confirmed:
+            await self._reply(msg, STOP_UNCONFIRMED)
 
     async def _stream_with_hitl(
         self,
@@ -1114,15 +1119,17 @@ class InboundConsumer:
             await io.send(HITL_BUDGET_STOP_NOTICE)
 
         except _ResumeStopped:
-            from ..backends import stop_thread_runs
+            from ..backends import STOP_UNCONFIRMED, stop_thread_runs
 
             # A second /stop meanwhile is not a message for the agent.
             self._resume_stops[session_key] = lambda: None
             try:
-                await stop_thread_runs(self.graph_gateway, self._target, thread_id)
+                confirmed = await stop_thread_runs(
+                    self.graph_gateway, self._target, thread_id
+                )
             finally:
                 del self._resume_stops[session_key]
-            await self._reply(msg, "Stop requested.")
+            await self._reply(msg, "Stop requested." if confirmed else STOP_UNCONFIRMED)
             if refeed_msg is not None:
                 await self._reply(msg, REFEED_NOT_SENT_NOTICE)
 

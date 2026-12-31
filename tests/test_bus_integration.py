@@ -397,16 +397,20 @@ async def _approve(send, receive, started):
     await started.wait()
 
 
+@pytest.mark.parametrize("confirmed", [True, False])
 async def test_stop_while_queued_preserves_follow_ups(
-    workspace, monkeypatch, queued_answer
+    workspace, monkeypatch, queued_answer, confirmed
 ):
+    from EvoScientist.backends import STOP_UNCONFIRMED
+
     gateway, started, closed = queued_answer
+    gateway.stop_confirmed = confirmed
     cancel, cancelling, release = gateway.cancel, asyncio.Event(), asyncio.Event()
 
     async def slow_cancel(target, thread_id):
         cancelling.set()
         await release.wait()
-        await cancel(target, thread_id)
+        return await cancel(target, thread_id)
 
     monkeypatch.setattr(gateway, "cancel", slow_cancel)
     consumer = stub_consumer(workspace, gateway, max_concurrent=1, max_pending=2)
@@ -425,7 +429,7 @@ async def test_stop_while_queued_preserves_follow_ups(
         await send("overflow")
         assert await receive() == BUSY_THREAD_GAVE_UP_NOTICE
         release.set()
-        assert await receive() == "Stop requested."
+        assert await receive() == ("Stop requested." if confirmed else STOP_UNCONFIRMED)
         assert closed.is_set()
         assert gateway.cancelled == [gateway.requests[0].thread_id]
         assert [await receive(), await receive()] == ["one", "two"]
@@ -779,7 +783,7 @@ class TestBusInboundConsumer:
         )
 
         ack = await asyncio.wait_for(bus.consume_outbound(), timeout=1.0)
-        assert ack.content == "Stopped."
+        assert ack.content == "Stop requested."
         assert ack.reply_to == "msg-stop-active"
         assert display_mod.is_stream_cancel_requested(cancel_scope)
 

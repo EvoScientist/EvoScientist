@@ -1566,7 +1566,7 @@ class LangGraphServerGateway:
             await asyncio.sleep(_IDLE_POLL_SECONDS)
         return True
 
-    async def cancel(self, target: GraphTarget, thread_id: str) -> None:
+    async def cancel(self, target: GraphTarget, thread_id: str) -> bool:
         from ..backends import close_parked_checkpoint
 
         try:
@@ -1578,10 +1578,12 @@ class LangGraphServerGateway:
                 except NotFoundError:
                     # The listed runs have ended, or the thread is gone.
                     pass
-                if not await self.wait_until_idle(
-                    target, thread_id, timeout=_CANCEL_SECONDS
-                ):
-                    raise TimeoutError
+                # A failed status read is not evidence that the run stopped.
+                threads = self.thread_store.client.threads
+                while (await threads.get(thread_id))["status"] == "busy":
+                    await asyncio.sleep(_IDLE_POLL_SECONDS)
+        except NotFoundError:
+            return True  # The thread is gone.
         except TimeoutError:
             logger.warning(
                 "Stopping thread %s took more than %g s; its runs may still be "
@@ -1590,7 +1592,7 @@ class LangGraphServerGateway:
                 thread_id,
                 _CANCEL_SECONDS,
             )
-            return
+            return False
         # Outside the deadline: on an idle thread the close is a few state
         # writes, and a close cut part way leaves calls with no result. It
         # also closes calls a run cut mid-step left; a clean thread gets no
@@ -1598,6 +1600,7 @@ class LangGraphServerGateway:
         await close_parked_checkpoint(
             self, target, thread_id, reason="stopped", wait_seconds=0
         )
+        return True
 
     async def queue_close(
         self,
@@ -1720,6 +1723,8 @@ class LangGraphServerGateway:
                 thread_id=thread_id,
                 run_ids=[resolved_run_id],
             )
+        except NotFoundError:
+            return None  # The run has already ended.
         except Exception:
             logger.warning(
                 "Failed to cancel incomplete run %s on thread %s",
@@ -1729,6 +1734,100 @@ class LangGraphServerGateway:
             )
             return None
         return resolved_run_id
+
+    async def _wait_for_run_stop(self, thread_id: str, run_id: str) -> None:
+        """A finished or missing run confirms a stop, even after a cancel 404."""
+        while True:
+            try:
+                run = await self.thread_store.client.runs.get(thread_id, run_id)
+            except NotFoundError:
+                return
+            if run["status"] not in _ACTIVE_RUN_STATUSES:
+                return
+            await asyncio.sleep(_IDLE_POLL_SECONDS)
+
+    async def _close_turn_pause(self, request: RunRequest) -> None:
+        """Leave a newer prompt or another client's active turn alone."""
+        from ..backends import close_parked_checkpoint, is_interrupt_id
+
+        if not isinstance(request.message, Command):
+            return
+        answer = request.message.resume
+        if (
+            not isinstance(answer, Mapping)
+            or not answer
+            or not all(map(is_interrupt_id, answer))
+        ):
+            return
+        try:
+            await close_parked_checkpoint(
+                self,
+                request.target,
+                request.thread_id,
+                reason="stopped",
+                wait_seconds=0,
+                interrupt_ids=tuple(answer),
+            )
+        except ThreadBusyError:
+            # A new run started after we confirmed our own stopped.
+            return
+
+    async def _stop_stream_run(
+        self,
+        request: RunRequest,
+        run_id: str | None = None,
+        request_id: str | None = None,
+    ) -> None:
+        """Stop only the runs owned by this turn, even before its first event."""
+        warn = request.on_stop_unconfirmed
+        if warn is None:
+            await self._cancel_incomplete_run(request.thread_id, run_id, request_id)
+            return
+        paused_id = (
+            request.turn_pause.run_id
+            if request.turn_pause is not None and isinstance(request.message, Command)
+            else None
+        )
+        try:
+            async with asyncio.timeout(_CANCEL_SECONDS):
+                # Cancel the queued answer before releasing the paused run.
+                # A lost response can still be checked by its known run id.
+                stopped_id = (
+                    await self._cancel_incomplete_run(
+                        request.thread_id, run_id, request_id
+                    )
+                    or run_id
+                )
+                if paused_id and paused_id != stopped_id:
+                    await self._cancel_incomplete_run(
+                        request.thread_id, paused_id, None
+                    )
+                if stopped_id:
+                    await self._wait_for_run_stop(request.thread_id, stopped_id)
+                if paused_id:
+                    await self._wait_for_run_stop(request.thread_id, paused_id)
+                # A missing id after submission leaves the answer unaccounted for.
+                if not stopped_id and (request_id is not None or not paused_id):
+                    raise RuntimeError("Could not identify the stopped run")
+                if not paused_id:
+                    return
+                remaining = await self._list_active_runs(request.thread_id)
+                if remaining is None or remaining:
+                    return
+            # Do not interrupt checkpoint writes at the cancellation deadline.
+            await self._close_turn_pause(request)
+            return
+        except asyncio.CancelledError:
+            warn()
+            raise
+        except Exception:
+            # A warning would show in the terminal as a second notice.
+            logger.debug(
+                "Could not confirm the stop on thread %s",
+                request.thread_id,
+                exc_info=True,
+            )
+        warn()
 
     async def _has_other_active_runs(self, thread_id: str, run_id: str) -> bool:
         """Conservatively protect another request before repairing thread state."""
@@ -2175,6 +2274,10 @@ class LangGraphServerGateway:
             existing_summarization_event = _find_summarization_event_payload(
                 state_values
             )
+        except asyncio.CancelledError:
+            if not new_message:
+                await self._stop_stream_run(request)
+            raise
         except (ThreadBusyError, PauseNotClosedError) as exc:
             yield emitter.error(str(exc)).data
             raise
@@ -2749,16 +2852,11 @@ class LangGraphServerGateway:
                 yield event
             raise
         finally:
-            if (
-                run_attempted
-                and not run_completed
-                and not emitted_interrupt
-                and not run_cleaned_up
-                and not run_ended
-            ):
-                await self._cancel_incomplete_run(
-                    request.thread_id,
-                    run_id,
-                    request_id,
-                )
+            if emitted_interrupt and request.turn_pause is not None:
+                request.turn_pause.run_id = run_id
+            if not (run_completed or emitted_interrupt or run_cleaned_up or run_ended):
+                if run_attempted or not new_message:
+                    await self._stop_stream_run(
+                        request, run_id, request_id if run_attempted else None
+                    )
         yield emitter.done(processor.full_response).data

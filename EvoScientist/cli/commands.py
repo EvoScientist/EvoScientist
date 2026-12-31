@@ -116,7 +116,8 @@ def _get_cli_async_runtime(ctx: typer.Context) -> AsyncRuntime:
     root = ctx.find_root()
     runtime = root.meta.get(_ASYNC_RUNTIME_META_KEY)
     if runtime is None:
-        runtime = AsyncRuntime()
+        # Longer than the server gateway waits for a stop to be confirmed.
+        runtime = AsyncRuntime(cancellation_timeout=4.0)
         root.meta[_ASYNC_RUNTIME_META_KEY] = runtime
         root.call_on_close(lambda: _close_cli_async_runtime(runtime))
     if not isinstance(runtime, AsyncRuntime):  # pragma: no cover - defensive
