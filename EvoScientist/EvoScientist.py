@@ -723,8 +723,6 @@ def _build_agent_kwargs(
     registry = {"think_tool": think_tool}
     if os.environ.get("TAVILY_API_KEY"):
         registry["tavily_search"] = tavily_search
-    for tools in mcp_by_agent.values():
-        registry.update({t.name: t for t in tools})
     mcp_main = mcp_by_agent.pop("main", [])
 
     subs = load_subagents(

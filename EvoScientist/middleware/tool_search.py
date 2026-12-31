@@ -26,7 +26,7 @@ from langchain_core.tools import BaseTool
 
 from .session_mcp import session_tools
 from .tool_history_repair import _is_blank_tool_call_id
-from .utils import _tool_name
+from .utils import _tool_name, is_mcp_tool
 
 # Up to this many MCP tools are listed like the built-in ones.
 MCP_TOOL_THRESHOLD = 12
@@ -88,10 +88,10 @@ _SEARCH_DESCRIPTION = (
 
 def _searched(mcp_tools: Iterable[BaseTool]) -> dict[str, BaseTool]:
     """*mcp_tools* and the editor's by name, or nothing if they are few enough to list."""
-    # Of two tools with one name, the agent runs its own, not the editor's.
+    # Of two tools with one name, the agent runs the editor's.
     tools = {
         tool.name: tool
-        for tool in (*session_tools(), *mcp_tools)
+        for tool in (*mcp_tools, *session_tools())
         if tool.name not in BUILT_IN_TOOLS
     }
     # The search cannot share the names of its two tools with an MCP tool.
@@ -102,9 +102,7 @@ def _searched(mcp_tools: Iterable[BaseTool]) -> dict[str, BaseTool]:
 
 def listed_tools(tools: Sequence[Any]) -> list[Any]:
     """*tools* without the MCP tools that the model has to search for."""
-    searched = _searched(
-        tool for tool in tools if "mcp" in (getattr(tool, "metadata", None) or {})
-    )
+    searched = _searched(tool for tool in tools if is_mcp_tool(tool))
     return [tool for tool in tools if _tool_name(tool) not in searched]
 
 
