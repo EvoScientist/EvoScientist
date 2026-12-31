@@ -333,6 +333,7 @@ def test_the_sandbox_is_a_badge_and_once_a_line_when_off(monkeypatch, tmp_path, 
     agent is loaded, and the full line is printed once, not again after
     ``/new`` loads the agent again."""
     from EvoScientist.cli import interactive
+    from EvoScientist.cli._agent_loader import BackgroundAgentLoader
     from EvoScientist.config import EvoScientistConfig
     from EvoScientist.gateway import RuntimeGateways
     from EvoScientist.paths import SessionDirs, Workspace
@@ -341,13 +342,25 @@ def test_the_sandbox_is_a_badge_and_once_a_line_when_off(monkeypatch, tmp_path, 
     store = FakeThreadStore(resolved_thread_id="tid", messages=[])
     lines = ["/new"]
     badges: list = []
+    loaded: list = []  # each finished load, after its callback ran
+
+    class CountedLoader(BackgroundAgentLoader):
+        def __init__(self, *args, on_success, **kwargs):
+            def counted(agent):
+                on_success(agent)
+                loaded.append(agent)
+
+            super().__init__(*args, on_success=counted, **kwargs)
 
     async def typed(*_a, bottom_toolbar, **_kw):
-        for _ in range(500):  # until the load decided the sandbox
-            fragments = bottom_toolbar()
-            if any(text.startswith("sandbox:") for _s, text in fragments):
+        # Until this prompt's load (the first one, then the one /new starts)
+        # has decided the sandbox: the badge reads the same both times.
+        wanted = 2 - len(lines)
+        for _ in range(500):
+            if len(loaded) >= wanted:
                 break
             await asyncio.sleep(0.01)
+        fragments = bottom_toolbar()
         badges.append([f for f in fragments if f[1].startswith("sandbox:")])
         if lines:
             return lines.pop(0)
@@ -364,6 +377,7 @@ def test_the_sandbox_is_a_badge_and_once_a_line_when_off(monkeypatch, tmp_path, 
         "_load_agent": lambda **_kw: object(),
         "create_runtime_gateways_for_config": gateways,
         "build_session_status_snapshot": AsyncMock(return_value=status_snapshot()),
+        "BackgroundAgentLoader": CountedLoader,
     }.items():
         monkeypatch.setattr(interactive, name, fake)
     interactive.cmd_interactive(
@@ -371,6 +385,7 @@ def test_the_sandbox_is_a_badge_and_once_a_line_when_off(monkeypatch, tmp_path, 
     )
 
     shown = plain(capsys.readouterr().out)
+    assert len(loaded) == 2
     assert badges[-1] == [("class:status-bar-warn", "sandbox: off")]
     assert shown.count("Sandbox: off.") == 1
     assert "From v0.5.0" in shown

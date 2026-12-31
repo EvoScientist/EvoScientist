@@ -68,20 +68,26 @@ async def test_the_sessions_sandbox_is_a_badge_and_once_a_chat_line_when_off(
     monkeypatch.setattr(
         "EvoScientist.cli.sandbox_notice.session_view", lambda *_a, **_k: view
     )
-    async with app.run_test(size=(80, 24)) as pilot:
+
+    def said() -> int:
+        return sum(
+            "Sandbox: the line." in str(w.render()) for w in app.query(SystemMessage)
+        )
+
+    badge = "sandbox: landlock" if on else "sandbox: off"
+    # Wide enough for the status bar to show the badge.
+    async with app.run_test(size=(160, 24)) as pilot:
         await app._agent_loader.await_ready()
         await pilot.pause()
+        # What the start-up load shows by itself.
+        assert said() == (0 if on else 1)
+        assert badge in str(app.query_one("#status").render())
+
         # /new or /resume reads it again: an unchanged message is not repeated.
         app._show_sandbox()
         await pilot.pause()
 
-        said = [
-            w
-            for w in app.query(SystemMessage)
-            if "Sandbox: the line." in str(w.render())
-        ]
-        assert len(said) == (0 if on else 1)
-        assert app._sandbox_badge == ("sandbox: landlock" if on else "sandbox: off")
+        assert said() == (0 if on else 1)
 
 
 async def test_tui_session_runs_inside_the_context(monkeypatch, workspace, console):

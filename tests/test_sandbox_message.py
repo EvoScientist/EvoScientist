@@ -195,6 +195,9 @@ def test_a_landlock_run_after_apparmor_fits_one_line(monkeypatch, tmp_path, work
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    # Landlock runs on Linux: on macOS the built-ins would add the per-user
+    # temp folder, which holds tmp_path.
+    monkeypatch.setattr("EvoScientist.sandbox.scope._darwin_user_dirs", list)
     monkeypatch.setattr(ll, "landlock_abi", lambda: 4)
     monkeypatch.setattr(ll, "filesystem_type", lambda path: None)
     monkeypatch.setattr(
