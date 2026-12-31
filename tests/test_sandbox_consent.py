@@ -8,6 +8,7 @@ import logging
 from unittest.mock import patch
 
 import pytest
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from rich.console import Console
 from typer.testing import CliRunner
 
@@ -15,7 +16,9 @@ from EvoScientist.backends import build_autoskill_agent_backend
 from EvoScientist.cli.commands import config_app
 from EvoScientist.config import EvoScientistConfig
 from EvoScientist.config.store import read_config_mapping
+from EvoScientist.langgraph_dev import factories
 from EvoScientist.middleware.background import _make_run_in_background
+from EvoScientist.paths import SessionDirs
 from EvoScientist.sandbox.consent import Consent
 from tests.fakes.sandbox import (
     STUB_RUNTIME,
@@ -240,3 +243,26 @@ def test_the_answer_is_read_from_config_yaml_at_each_command(
 
     config_file.write_text(f"{KEY}: [true\n", encoding="utf-8")
     assert "cannot be read" in backend.execute("echo ok").output
+
+
+@pytest.mark.usefixtures("no_mcp")
+@pytest.mark.parametrize("graph_id", sorted(factories.BUILDERS))
+def test_only_the_main_agent_has_the_background_process_tools(
+    monkeypatch, workspace, graph_id
+):
+    """``run_in_background`` takes a run that never pauses from the run's
+    config only (``auto_mode``, ``auto_approve``), not from a graph built as
+    one: that holds because no graph served apart from the main agent's,
+    each of which never pauses, carries it."""
+    model = GenericFakeChatModel(messages=iter([]))
+    monkeypatch.setattr("EvoScientist.EvoScientist._ensure_chat_model", lambda: model)
+    monkeypatch.setattr(
+        "EvoScientist.EvoScientist._ensure_auxiliary_chat_model", lambda: model
+    )
+    monkeypatch.setattr("EvoScientist.EvoScientist._chat_model", model)
+
+    graph = factories.BUILDERS[graph_id](SessionDirs(workspace))
+
+    tools = graph.nodes.get("tools")
+    names = set(tools.bound.tools_by_name) if tools is not None else set()
+    assert ("run_in_background" in names) is (graph_id == "EvoScientist")
