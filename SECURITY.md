@@ -26,7 +26,7 @@ Behavior that follows directly from this model (such as a command running withou
 
 The sandbox is there to catch mistakes, not to stop a determined attacker. [The sandbox guide](docs/guides/sandbox.md) has the details per platform.
 
-- **What it confines:** writes. Commands read everything and use the network, and write only to the workspace, the commands' `$TMPDIR`, the research environment, the package caches and the folders you add (`sandbox_writable_paths`, or `extra_write_paths` for one approved command).
+- **What it confines:** writes. Commands read everything and use the network, and write only to the workspace, the commands' `$TMPDIR`, the research environment, the package caches, a few tools' own folders, and the folders you add (`sandbox_writable_paths`, or `extra_write_paths` for one approved command). The guide has [the full list](docs/guides/sandbox.md#what-commands-may-write); `EvoSci config get sandbox_writable_paths` prints it for your machine.
 - **Where it runs:** on Linux under bubblewrap, or under Landlock where bubblewrap cannot start (Ubuntu 24.04 before an administrator allows it, most containers); on macOS under Seatbelt. It does not run on native Windows, in the official Docker image (the container is the boundary), on Linux where neither launcher can run, or in `dangerous_mode`. EvoScientist says at start-up which one runs, or why none does.
 - **What guards a run without one:** approvals, the always-refused list above and, until v0.5.0, the command checks and rewriting.
 - **Secrets:** the sandbox keeps files from being changed, not secrets from being read and sent out. Reads and the network stay open, and commands keep the environment's variables, API keys included.

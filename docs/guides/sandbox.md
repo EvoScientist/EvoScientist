@@ -24,11 +24,14 @@ By default, sandboxed commands may write:
 
 - the workspace (in `--mode=run`, the run folder), apart from its `skills/` and `media/` folders;
 - their own `$TMPDIR`, a private folder EvoScientist makes for each process (use it instead of `/tmp`);
-- the research environment and the package caches (`~/.cache`, `~/.npm`, conda's `pkgs`, and the folders their variables name, such as `PIP_CACHE_DIR` or `HF_HOME`);
+- the research environment and the package caches (`~/.cache`, `~/.npm`, conda's `pkgs`, Triton's kernel cache on Linux, `~/Library/Caches` on macOS, and the folders their variables name, such as `PIP_CACHE_DIR` or `HF_HOME`);
+- Jupyter's data folder, matplotlib's config folder and uv's Python downloads (on Linux `~/.local/share/jupyter`, `~/.config/matplotlib`, `~/.local/share/uv/python`; on macOS `~/Library/Jupyter`, `~/.matplotlib` and the same uv folder), so that `python -m ipykernel install --user` and `uv python install` work;
+- the Node that `EvoSci setup` installs, which is npm's global prefix, so `npm install -g` works;
 - the agent's Python environment when it is a venv or conda environment of its own, and the repository's git folder when it lies outside the workspace (a workspace in a subfolder of a repository, a worktree or a submodule);
+- on Linux, a `TMPDIR` EvoScientist was started with, as clusters give each job (never `/tmp` itself);
 - `~/.ssh/known_hosts`, which can be appended to but not replaced through a temporary file: `ssh-keygen -R` needs `~/.ssh` in `extra_write_paths`.
 
-Everything else is read-only for commands, including the rest of your home folder, EvoScientist's config, data and memories folders, and the files listed in [SECURITY.md](../../SECURITY.md) (shell start-up files, programs started at login, git and credential files). So by default commands cannot, for example, run `git config --global`, `pip install --user`, `uv tool install`, or `conda create` into your home folder. The agent's prompt names the folders its commands may write.
+`EvoSci config get sandbox_writable_paths` prints the list for your machine, with your changes applied. Everything else is read-only for commands, including the rest of your home folder, EvoScientist's config, data and memories folders, and the files listed in [SECURITY.md](../../SECURITY.md) (shell start-up files, programs started at login, git and credential files). So by default commands cannot, for example, run `git config --global`, `pip install --user`, `uv tool install`, or `conda create` into your home folder. The agent's prompt names the folders its commands may write.
 
 A folder from this list that does not exist yet is made before a sandboxed command runs, so the first command after a fresh install may leave new empty folders such as `~/.npm`. Under bubblewrap, a read-only path that does not exist yet (such as the workspace's `skills/`) can be created by a command; it is protected from the next command on.
 
@@ -159,7 +162,7 @@ When a shell start-up file (such as `~/.bashrc`) is a link in a folder commands 
 <details>
 <summary>Old threads and scheduled tasks that use <code>/</code> paths</summary>
 
-Before the sandbox, commands and file tools saw the workspace as `/` (`/report.md`). On a sandboxed run they use real paths. A file tool given `/report.md` by a saved scheduled task or an old thread refuses it and names the path to use; a command reads `/report.md` at the root of the machine instead, and cannot write there. Update the task's prompt to a path relative to the workspace (`report.md`), or to its full path, before it runs again.
+Before the sandbox, commands and file tools saw the workspace as `/` (`/report.md`). On a sandboxed run they use real paths. A file tool given `/report.md` by a saved scheduled task or an old thread refuses it and names the path to use; a command reads `/report.md` at the root of the machine instead, and cannot write there (on Landlock ABI 2 it can still [truncate](#landlock-limits) a file there that you may write). Update the task's prompt to a path relative to the workspace (`report.md`), or to its full path, before it runs again.
 
 </details>
 
