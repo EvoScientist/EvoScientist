@@ -2697,11 +2697,14 @@ def config_list():
 @config_app.command("get")
 def config_get(key: str = typer.Argument(..., help="Configuration key to get")):
     """Get a single configuration value"""
+    from dataclasses import fields
+
     from ..config import get_config_value
-    from ..config.settings import display_config_value
+    from ..config.settings import EvoScientistConfig, display_config_value
 
     value = get_config_value(key)
-    if value is None:
+    # A field can hold None too ("not answered").
+    if value is None and key not in {f.name for f in fields(EvoScientistConfig)}:
         console.print(f"[red]Unknown key: {key}[/red]")
         raise typer.Exit(1)
 
