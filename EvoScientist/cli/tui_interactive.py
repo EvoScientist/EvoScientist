@@ -176,7 +176,7 @@ def _agent_shell_notices(
         from .sandbox_notice import server_line
 
         server = server_line(dangerous=dangerous)
-        notices.append(None if server is None else server.line)
+        notices.append(None if server is None else server.message)
     exposure = exposure_messages(lg_manager.SERVER_EXPOSURE)
     return [n for n in notices if n is not None] + exposure
 

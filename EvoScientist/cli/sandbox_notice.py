@@ -59,11 +59,14 @@ def server_line(*, dangerous: bool) -> View | None:
     if own is not None and _fact(own) == _fact(server):
         return None
     words = message.view(server)
+    # The consent too: a `--dangerous` session needs none, but the server's
+    # unattended runs do.
     return View(
         words.launcher,
         words.code,
         "The background server (async sub-agents, scheduled tasks, the "
         f"WebUI's turns): {words.line}",
+        consent=words.consent,
     )
 
 

@@ -216,22 +216,40 @@ def test_cli_prints_the_server_python_warning(monkeypatch, drift):
 
 
 @pytest.mark.parametrize(
-    ("session_dangerous", "server_dangerous", "shown"),
+    ("session_dangerous", "server_dangerous", "shown", "answered"),
     [
-        (True, False, True),
-        (False, True, True),
-        (False, False, False),
-        (True, None, False),
+        (True, False, True, True),
+        (True, False, True, False),
+        (False, True, True, False),
+        (False, False, False, True),
+        (True, None, False, True),
     ],
-    ids=["session only", "server only", "same", "older server"],
+    ids=[
+        "session only",
+        "session only, consent not answered",
+        "server only",
+        "same",
+        "older server",
+    ],
 )
 def test_a_server_sandboxed_otherwise_than_the_session_is_named(
-    monkeypatch, session_dangerous, server_dangerous, shown
+    monkeypatch,
+    unattended_consent,
+    session_dangerous,
+    server_dangerous,
+    shown,
+    answered,
 ):
     """Async sub-agents, scheduled tasks and the WebUI's turns run in the
-    server, whose sandbox the session's --dangerous does not change."""
+    server, whose sandbox the session's --dangerous does not change; nor does
+    it consent for the server's unattended runs."""
     from EvoScientist import sandbox
     from EvoScientist.langgraph_dev import manager, server_record
+    from EvoScientist.sandbox.consent import Consent
+    from EvoScientist.sandbox.message import ALLOW_SENTENCE
+
+    if not answered:
+        unattended_consent(Consent.NOT_ANSWERED)
 
     fields = (
         {}
@@ -253,6 +271,9 @@ def test_a_server_sandboxed_otherwise_than_the_session_is_named(
     printed = _run_ensure_backend(monkeypatch, config, exposure=ServerExposure())
 
     assert any("The background server" in line for line in printed) is shown
+    # A dangerous server refuses nothing, so it asks for nothing.
+    asks = shown and not answered and not server_dangerous
+    assert any(ALLOW_SENTENCE in line for line in printed) is asks
 
 
 def test_background_agent_server_starts_even_when_async_subagents_disabled(

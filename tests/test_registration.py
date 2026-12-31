@@ -707,16 +707,27 @@ def test_dangerous_flag_note_for_webui():
 
 
 @pytest.mark.parametrize(
-    ("backend", "named"), [("local", True), ("langgraph_server", False)]
+    ("backend", "dangerous", "named"),
+    [
+        ("local", "server", True),
+        ("langgraph_server", "server", False),
+        ("local", "session", True),
+    ],
 )
-def test_tui_notices_name_a_server_sandboxed_otherwise(monkeypatch, backend, named):
-    """The server runs in dangerous_mode, this session does not. On the server
-    backend the session's turns run there too, and its own line says so."""
+def test_tui_notices_name_a_server_sandboxed_otherwise(
+    monkeypatch, unattended_consent, backend, dangerous, named
+):
+    """One side runs in dangerous_mode. On the server backend the session's
+    turns run there too, and its own line says so. A dangerous session needs
+    no consent, the server's unattended runs do."""
     from EvoScientist import sandbox
     from EvoScientist.cli.tui_interactive import _agent_shell_notices
     from EvoScientist.langgraph_dev import manager, server_record
+    from EvoScientist.sandbox.consent import Consent
+    from EvoScientist.sandbox.message import ALLOW_SENTENCE
 
-    facts = sandbox.process_facts(dangerous=True)
+    unattended_consent(Consent.NOT_ANSWERED)
+    facts = sandbox.process_facts(dangerous=dangerous == "server")
     monkeypatch.setattr(
         manager,
         "read_record",
@@ -728,9 +739,11 @@ def test_tui_notices_name_a_server_sandboxed_otherwise(monkeypatch, backend, nam
         ),
     )
 
-    notices = _agent_shell_notices(backend, dangerous=False)
+    notices = _agent_shell_notices(backend, dangerous=dangerous == "session")
 
     assert any(n.startswith("The background server") for n in notices) is named
+    asks = dangerous == "session"
+    assert any(ALLOW_SENTENCE in n for n in notices) is asks
 
 
 def test_tui_notices_name_config_drift(monkeypatch):
