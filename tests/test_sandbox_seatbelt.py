@@ -23,7 +23,14 @@ from EvoScientist import agent_shell, paths, sandbox
 from EvoScientist import background as bg
 from EvoScientist.sandbox import launcher as launcher_mod
 from EvoScientist.sandbox import seatbelt
-from EvoScientist.sandbox.scope import SessionFolders, WriteScope, resolved
+from EvoScientist.sandbox.scope import (
+    Kind,
+    Role,
+    SessionFolders,
+    WriteScope,
+    listed_files,
+    resolved,
+)
 from EvoScientist.sandbox.state import Code
 from tests.fakes.sandbox import (
     POSIX,
@@ -159,10 +166,40 @@ def _allowed(scope: WriteScope, operation: str, path: Path) -> bool:
             "data/f data/memories/f config/f",
             "data config",
         ),
+        # Start-up files linked into the research environment.
+        (
+            "linked",
+            "data/envs/default/f",
+            "data/envs/default/rc data/envs/default/conf/f",
+            "",
+        ),
+        (
+            "linked, extra",
+            "data/envs/default/conf/rc",
+            "data/envs/default/rc data/envs/default/conf/f",
+            "",
+        ),
+        (
+            "linked, extra above",
+            "data/envs/default/rc data/envs/default/conf/f",
+            "",
+            "",
+        ),
     ],
 )
 def test_the_rules_follow_the_scope(tmp_path, home, case, writable, refused, kept):
     evo, ws = evo_folders(tmp_path), tmp_path / "ws"
+    if case.startswith("linked"):
+        env = evo["research_env"]
+        (env / "conf").mkdir(parents=True)
+        startup = [f.entry for f in listed_files() if f.entry.role is Role.STARTUP]
+        for kind, target in ((Kind.FILE, env / "rc"), (Kind.DIR, env / "conf")):
+            link = next(e.path for e in startup if e.kind is kind)
+            link.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                link.symlink_to(target)
+            except OSError:
+                pytest.skip("this system does not allow symlinks")
     if case == "run folder":
         folders = SessionFolders(ws / "runs" / "r1", ws / "skills", ws / "media")
     elif case == "autoskills":
@@ -171,7 +208,11 @@ def test_the_rules_follow_the_scope(tmp_path, home, case, writable, refused, kep
     else:
         root = home if case == "home" else ws
         folders = SessionFolders(root, root / "skills", root / "media")
-    extra = [str(tmp_path)] if case == "extra" else []
+    extra = {
+        "extra": [str(tmp_path)],
+        "linked, extra": [str(evo["research_env"] / "conf" / "rc")],
+        "linked, extra above": [str(evo["research_env"])],
+    }.get(case, [])
     git_dir = resolved(tmp_path / "main" / ".git") if case == "workspace" else None
     scope = scope_of(evo, folders, extra=extra, git_dir=git_dir)
 

@@ -118,13 +118,23 @@ def arguments(scope: WriteScope) -> list[str]:
 
     reopened, extras = _paths(scope.reopened), _paths(scope.extra)
     evo = _paths(e for e in scope.protected if e.role in EVO_ROLES)
+    # A not-writable path inside a writable-again folder (`~/.bashrc` linked
+    # into the research environment) is denied again after it.
+    again = [
+        p
+        for p in _paths(scope.protected)
+        if not _inside(p, extras) and not {*p.parents}.isdisjoint(reopened)
+    ]
     rule("allow file-write*", "subpath", _paths(scope.writable))
     rule("deny file-write*", "subpath", _paths(scope.protected))
     rule("allow file-write*", "subpath", reopened)
+    rule("deny file-write*", "subpath", again)
     if extras:
         rule("allow file-write*", "subpath", extras)
         rule("deny file-write*", "subpath", evo)
         rule("allow file-write*", "subpath", reopened)
+        rule("deny file-write*", "subpath", again)
+        rule("allow file-write*", "subpath", [x for x in extras if _inside(x, again)])
 
     # An extra path opens what lies in it, apart from EvoScientist's folders.
     fixed = [
