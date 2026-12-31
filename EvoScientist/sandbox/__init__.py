@@ -223,9 +223,25 @@ def git_folders(work_dir: str | Path) -> tuple[Path | None, Path | None]:
     git = shutil.which("git")
     if git is None:
         return None, None
+    # Asked one at a time: a path may hold a newline, so two answers in one
+    # output could not be told apart.
+    common_dir = _rev_parse(git, work_dir, "--git-common-dir")
+    if not common_dir:
+        return None, None
+    # A relative answer is relative to the folder git ran in.
+    common = resolved(Path(work_dir) / common_dir)
+    prefix = (_rev_parse(git, work_dir, "--show-prefix") or "").strip("/")
+    if not prefix:
+        return common, None
+    return common, resolved(work_dir).parents[len(Path(prefix).parts) - 1]
+
+
+def _rev_parse(git: str, work_dir: str | Path, flag: str) -> str | None:
+    """What ``git rev-parse <flag>`` prints in ``work_dir``, without its final
+    newline; None when it fails."""
     try:
         result = subprocess.run(
-            [git, "rev-parse", "--git-common-dir", "--show-prefix"],
+            [git, "rev-parse", flag],
             cwd=str(work_dir),
             capture_output=True,
             stdin=subprocess.DEVNULL,
@@ -234,18 +250,11 @@ def git_folders(work_dir: str | Path) -> tuple[Path | None, Path | None]:
             timeout=_GIT_TIMEOUT,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        logger.debug(f"git rev-parse --git-common-dir in {work_dir}: {exc}")
-        return None, None
-    # One line each; the prefix's is empty at the top.
-    lines = result.stdout.splitlines()
-    if result.returncode != 0 or not lines or not lines[0].strip():
-        return None, None
-    # A relative answer is relative to the folder git ran in.
-    common = resolved(Path(work_dir) / lines[0].strip())
-    prefix = lines[1].strip().strip("/") if len(lines) > 1 else ""
-    if not prefix:
-        return common, None
-    return common, resolved(work_dir).parents[len(Path(prefix).parts) - 1]
+        logger.debug(f"git rev-parse {flag} in {work_dir}: {exc}")
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout.removesuffix("\n")
 
 
 def _git_name(work_dir: Path, found: Path) -> Path:

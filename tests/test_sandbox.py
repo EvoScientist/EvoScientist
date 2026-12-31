@@ -1731,3 +1731,14 @@ def test_the_git_common_folder(monkeypatch, tmp_path):
         None,
     )
     assert sandbox.git_folders(outside) == (None, None)
+    if sys.platform != "win32":  # a Windows name cannot hold a newline
+        # A worktree gets its main repository's git folder as a full path.
+        odd = tmp_path / "re\npo"
+        odd.mkdir()
+        _git(odd, "init", "-q")
+        _git(odd, "commit", "-q", "--allow-empty", "-m", "x")
+        _git(odd, "worktree", "add", "-q", str(tmp_path / "odd-wt"))
+        assert sandbox.git_folders(tmp_path / "odd-wt") == (
+            resolved(odd / ".git"),
+            None,
+        )
