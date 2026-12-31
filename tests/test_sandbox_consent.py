@@ -86,16 +86,21 @@ def test_config_set_takes_only_true_or_false(config_file, given, stored):
         (f"{KEY}: 1\n", "not answered", True),
     ],
 )
-def test_config_shows_the_answer(config_file, caplog, command, line, shown, warned):
+def test_config_shows_the_answer(
+    monkeypatch, config_file, caplog, command, line, shown, warned
+):
+    monkeypatch.setattr("EvoScientist.config.settings._consent_warned", set())
     config_file.write_text(line, encoding="utf-8")
 
     with caplog.at_level(logging.WARNING, logger="EvoScientist.config.settings"):
         code, text = _config(*(["get", KEY] if command == "get" else ["list"]))
+        # Every load reads the file; the warning is said once.
+        _config("get", KEY)
 
     assert code == 0, text
     row = next(r for r in text.splitlines() if KEY in r)
     assert row.split(KEY, 1)[1].strip(" :│|") == shown
-    assert (f"config set {KEY} true" in caplog.text) is warned
+    assert caplog.text.count(f"config set {KEY} true") == int(warned)
 
 
 # ── The check, through execute and run_in_background ──────────────

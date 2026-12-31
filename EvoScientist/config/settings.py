@@ -932,12 +932,19 @@ def secret_hint(key: str, value: str) -> str | None:
     return None
 
 
+_consent_warned: set[str] = set()
+
+
 def unattended_consent(value: object) -> bool | None:
     """``allow_unattended_without_sandbox`` as stored: only a real boolean
     counts; anything else (a quoted ``"false"``, ``1``) is not an answer,
-    and a warning says how to fix it."""
+    and a warning says how to fix it, once per process and value (every
+    load of the file reads it)."""
     if value is None or isinstance(value, bool):
         return value
+    if repr(value) in _consent_warned:
+        return None
+    _consent_warned.add(repr(value))
     logging.getLogger(__name__).warning(
         "Ignoring allow_unattended_without_sandbox %r in config.yaml: expected "
         "true or false, so it counts as not answered. Fix it with `EvoSci "
