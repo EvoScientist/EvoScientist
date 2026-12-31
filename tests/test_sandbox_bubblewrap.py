@@ -514,6 +514,27 @@ def test_a_linked_evoscientist_folder_that_holds_the_workspace_is_not_bound(
 
 
 @POSIX
+@pytest.mark.parametrize("ws", [".ssh", ".config/evoscientist"])
+def test_a_workspace_in_a_protected_folder_under_a_linked_home_stays_read_only(
+    monkeypatch, tmp_path, home, ws
+):
+    # Common on clusters; the folders below the link are no links themselves.
+    link = tmp_path / "home-link"
+    link.symlink_to(home)
+    monkeypatch.setenv("HOME", str(link))
+    evo = {**evo_folders(tmp_path), "config_dir": link / ".config" / "evoscientist"}
+    work = link / ws
+    work.mkdir(parents=True)
+    scope = scope_of(evo, SessionFolders(work, None, None))
+
+    args = bw.arguments(["true"], scope, [])
+
+    path = str(resolved(work))
+    over = [args[i] for i in range(len(args) - 2) if args[i + 1] == path == args[i + 2]]
+    assert over[-1] == "--ro-bind-try"
+
+
+@POSIX
 def test_a_linked_evoscientist_folder_in_an_extra_path_is_refused(tmp_path, home):
     # A command could replace the link, and EvoScientist would read its own
     # folder from there at the next start.

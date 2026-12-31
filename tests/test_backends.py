@@ -3491,6 +3491,25 @@ class TestListedFilesInWorkspace:
 
         assert backend.write("/notes.md", "new").error is None
 
+    def test_a_workspace_in_a_listed_folder_under_a_linked_home_is_refused(
+        self, home, monkeypatch, tmp_path
+    ):
+        from EvoScientist.sandbox.scope import Kind, listed_files
+
+        link = tmp_path / "home-link"
+        try:
+            link.symlink_to(home)
+        except OSError:
+            pytest.skip("this system does not allow symlinks")
+        monkeypatch.setenv("HOME", str(link))
+        monkeypatch.setenv("USERPROFILE", str(link))
+        folder = next(f.entry.path for f in listed_files() if f.entry.kind is Kind.DIR)
+        folder.mkdir(parents=True)
+        backend = CustomSandboxBackend(root_dir=str(folder))
+
+        assert backend.write("/x", "new").error
+        assert not (folder / "x").exists()
+
     def test_file_tools_refuse_a_link_to_a_listed_file_and_its_target(self, home):
         from EvoScientist.sandbox.scope import Kind, listed_files
 

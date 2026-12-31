@@ -4196,9 +4196,14 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
         for listed in listed_files():
             entry = listed.entry
             # A listed link to the workspace or a folder above it would refuse
-            # every file in the workspace; commands keep it writable too.
-            if entry.link is not None and any(
-                _same_path(entry.path, p) for p in (self.cwd, *self.cwd.parents)
+            # every file in the workspace; commands keep it writable too. A
+            # link above it (a linked home folder) is not the entry's own.
+            if (
+                entry.link is not None
+                and os.path.islink(entry.link)
+                and any(
+                    _same_path(entry.path, p) for p in (self.cwd, *self.cwd.parents)
+                )
             ):
                 continue
             if any(

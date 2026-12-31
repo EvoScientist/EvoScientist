@@ -326,8 +326,9 @@ def _bound(entry: Entry, scope: WriteScope) -> bool:
     the target of a link that is or holds the workspace, which would turn
     the workspace read-only (`ln -s ~ ~/.zlogin`), nor a folder that a link
     named as a file leads to; the link itself is then what
-    :func:`_replaceable_links` finds."""
-    if entry.link is None:
+    :func:`_replaceable_links` finds. A link above the entry (a linked home
+    folder) is not the entry's own."""
+    if entry.link is None or not os.path.islink(entry.link):
         return True
     work = [e.path for e in scope.writable if e.role is Role.WORKSPACE]
     if any(_inside(w, [entry.path]) for w in work):
