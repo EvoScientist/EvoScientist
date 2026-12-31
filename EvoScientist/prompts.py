@@ -312,7 +312,7 @@ _SHELL_GUIDELINES_REAL_PATHS_HEADER = """# Shell Execution Guidelines
 
 **Skills and memories in commands**: `/skills/` and `/memories/` exist only for the file tools. In commands, use the real folders: skills are in {skills_dirs} (the first that has a skill wins), memories in `{memories_dir}`. `/large_tool_results/` and `/conversation_history/` are folders in the work folder: in commands, leave out the leading `/`.
 
-**Sandbox**: Commands run in an OS sandbox. They can read anywhere, but write only in the work folder, `$TMPDIR` (not `/tmp`){write_folders}. The workspace's `skills/` and `media/` folders are read-only for commands. When a command must write elsewhere, write in the work folder instead, ask the user to add the folder to `sandbox_writable_paths` in their config (it applies after EvoScientist restarts), or, where a person approves commands, call `execute` again with `extra_write_paths`.{launcher}{repository}
+**Sandbox**: Commands run in an OS sandbox. They can read anywhere, but write only in the work folder, `$TMPDIR` (not `/tmp`){write_folders}.{protected} When a command must write elsewhere, write in the work folder instead, ask the user to add the folder to `sandbox_writable_paths` in their config (it applies after EvoScientist restarts), or, where a person approves commands, call `execute` again with `extra_write_paths`.{launcher}{repository}
 
 When using the `execute` tool for shell commands:
 
@@ -326,6 +326,15 @@ _SHELL_GUIDELINES_LAUNCHER = {
         "long jobs with `run_in_background` and stop them with `stop_process`."
     ),
 }
+
+# Landlock grants the whole work folder, so it cannot keep these two read-only.
+_SHELL_GUIDELINES_PROTECTED = (
+    " The workspace's `skills/` and `media/` folders are read-only for commands."
+)
+_SHELL_GUIDELINES_UNPROTECTED = (
+    " The workspace's `skills/` and `media/` folders are not protected from "
+    "commands here: do not change them with commands."
+)
 
 
 _SHELL_GUIDELINES_REPOSITORY = (
@@ -357,6 +366,11 @@ def _sandboxed_shell_guidelines(run: SandboxedRun) -> str:
         skills_dirs=", ".join(f"`{folder}`" for folder in run.skills_dirs),
         memories_dir=run.memories_dir,
         write_folders="".join(f", {folder}" for folder in run.write_folders),
+        protected=(
+            _SHELL_GUIDELINES_UNPROTECTED
+            if run.launcher == "landlock"
+            else _SHELL_GUIDELINES_PROTECTED
+        ),
         launcher=_SHELL_GUIDELINES_LAUNCHER.get(run.launcher, ""),
         repository=(
             ""

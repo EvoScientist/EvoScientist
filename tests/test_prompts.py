@@ -200,16 +200,23 @@ class TestSandboxedShellGuidelines:
         assert "git repository" not in self._sandboxed()
 
     @pytest.mark.parametrize(
-        ("launcher", "kill"),
-        [("bubblewrap", True), ("landlock", True), ("seatbelt", False)],
+        ("launcher", "kill", "protected"),
+        [
+            ("bubblewrap", True, True),
+            ("landlock", True, False),
+            ("seatbelt", False, True),
+        ],
     )
-    def test_background_jobs_by_the_process_tools(self, launcher, kill):
+    def test_what_each_launcher_allows(self, launcher, kill, protected):
         result = self._sandboxed(launcher)
 
         assert "`check_process(<id>)`" in result
         assert "`stop_process(<id>)`" in result
         # On a sandboxed Mac a command cannot stop a job an earlier one started.
         assert ("kill <PID>" in result) is kill
+        # Landlock grants the whole work folder, skills/ and media/ included.
+        assert ("`media/` folders are read-only for commands" in result) is protected
+        assert ("not protected from commands here" in result) is not protected
 
     @pytest.mark.parametrize(
         "variant", ["default", "dangerous", "bash on windows", "dangerous on windows"]
