@@ -27,7 +27,11 @@ def resolve_subagent_tools(
         return subagent
 
     resolved = list(subagent.get("tools", []))
+    # An MCP server exposed to the agent may offer a tool of that name.
+    injected = {getattr(tool, "name", None) for tool in resolved}
     for tool_name in tool_names:
+        if tool_name in injected:
+            continue
         if tool_name in tool_registry:
             resolved.append(tool_registry[tool_name])
         else:

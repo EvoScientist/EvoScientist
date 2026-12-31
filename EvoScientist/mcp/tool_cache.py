@@ -54,9 +54,6 @@ class ToolCache:
             if isinstance(result, list):
                 self._tools[name] = result
             else:
-                # It keeps its place: the order of the agents decides which of
-                # two tools with the same name is used.
-                self._tools[name] = []
                 next_wait = min(2 * wait, _LONGEST_WAIT)
                 self._failed[name] = (monotonic() + wait, next_wait)
 

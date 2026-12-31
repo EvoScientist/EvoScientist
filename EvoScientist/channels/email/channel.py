@@ -9,7 +9,9 @@ import imaplib
 import logging
 import re
 import smtplib
+import socket
 import ssl
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from email import encoders
@@ -157,15 +159,22 @@ class EmailChannel(Channel, PollingMixin):
         "credential",
     )
 
+    _imap_timeout: float = 30
+
     def __init__(self, config: EmailConfig):
         super().__init__(config)
         self._imap: imaplib.IMAP4_SSL | imaplib.IMAP4 | None = None
+        self._imap_lock = threading.Lock()
+        self._imap_generation: int = 0
+        self._pending_imap: imaplib.IMAP4_SSL | imaplib.IMAP4 | None = None
+        self._worker_state = threading.local()
         self._refused: set[str] = set()
 
     async def start(self) -> None:
         cfg = self.config
         if not cfg.imap_host or not cfg.imap_username:
             raise ChannelError("Email imap_host and imap_username are required")
+        gen = self._imap_generation
         if self._restricts_senders() and not self._auth_server():
             logger.warning(
                 "Email: the sender's address is not verified, so a forged From "
@@ -174,7 +183,9 @@ class EmailChannel(Channel, PollingMixin):
                 "/blob/main/EvoScientist/channels/README.md#email-imap--smtp"
             )
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, self._connect_imap)
+        await loop.run_in_executor(None, self._connect_imap_for, gen)
+        if self._imap_generation != gen:
+            return
         self._running = True
         logger.info(
             f"Email channel started (IMAP: {cfg.imap_host}, poll {cfg.poll_interval}s)"
@@ -197,162 +208,283 @@ class EmailChannel(Channel, PollingMixin):
         return name or known
 
     async def _cleanup(self) -> None:
+        with self._imap_lock:
+            self._imap_generation += 1
+            active, self._imap = self._imap, None
+            pending, self._pending_imap = self._pending_imap, None
+        if pending is not None and pending is not active:
+            self._interrupt_imap_socket(pending)
+        if active is not None:
+            self._interrupt_imap_socket(active)
         await self._stop_polling()
-        if self._imap:
+        if active is not None:
+            loop = asyncio.get_running_loop()
+            loop.run_in_executor(None, self._discard_imap, active)
+        logger.info("Email channel stopped")
+
+    @staticmethod
+    def _interrupt_imap_socket(
+        conn: imaplib.IMAP4_SSL | imaplib.IMAP4 | None,
+    ) -> None:
+        if conn is None:
+            return
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            with contextlib.suppress(Exception):
+                # SSLSocket.shutdown() drops TLS first, while a login may be on its way.
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            with contextlib.suppress(Exception):
+                sock.close()
+
+    def _discard_imap(
+        self, conn: imaplib.IMAP4_SSL | imaplib.IMAP4 | None = None
+    ) -> None:
+        with self._imap_lock:
+            target = conn if conn is not None else self._imap
+            if target is self._imap:
+                self._imap = None
+            if target is self._pending_imap:
+                self._pending_imap = None
+        if target is not None:
+            self._interrupt_imap_socket(target)
             try:
-                self._imap.close()
-                self._imap.logout()
+                target.shutdown()
             except Exception:
                 pass
-            self._imap = None
-        logger.info("Email channel stopped")
+
+    def _connect_imap_for(self, generation: int) -> None:
+        prev = getattr(self._worker_state, "generation", None)
+        self._worker_state.generation = generation
+        try:
+            self._connect_imap()
+        finally:
+            self._worker_state.generation = prev
 
     def _connect_imap(self) -> None:
         cfg = self.config
+        gen = getattr(self._worker_state, "generation", None)
+        with self._imap_lock:
+            if gen is None:
+                gen = self._imap_generation
+            elif self._imap_generation != gen:
+                return
+        conn: imaplib.IMAP4_SSL | imaplib.IMAP4 | None = None
         try:
             if cfg.imap_use_ssl:
-                self._imap = imaplib.IMAP4_SSL(
+                conn = imaplib.IMAP4_SSL(
                     cfg.imap_host,
                     cfg.imap_port,
                     ssl_context=ssl.create_default_context(),
+                    timeout=self._imap_timeout,
                 )
             else:
-                self._imap = imaplib.IMAP4(cfg.imap_host, cfg.imap_port)
-            self._imap.login(cfg.imap_username, cfg.imap_password)
-            self._imap.select(cfg.imap_mailbox)
+                conn = imaplib.IMAP4(
+                    cfg.imap_host,
+                    cfg.imap_port,
+                    timeout=self._imap_timeout,
+                )
+            with self._imap_lock:
+                if self._imap_generation != gen:
+                    stale = True
+                else:
+                    self._pending_imap = conn
+                    stale = False
+            if stale:
+                self._discard_imap(conn)
+                return
+            conn.login(cfg.imap_username, cfg.imap_password)
+            select_res = conn.select(cfg.imap_mailbox)
+            if isinstance(select_res, tuple) and select_res and select_res[0] != "OK":
+                raise imaplib.IMAP4.error(
+                    f"SELECT {cfg.imap_mailbox} failed: {select_res[1:]}"
+                )
+            with self._imap_lock:
+                if self._pending_imap is conn:
+                    self._pending_imap = None
+                if self._imap_generation != gen:
+                    stale = True
+                else:
+                    self._imap = conn
+                    stale = False
+            if stale:
+                self._discard_imap(conn)
         except Exception as e:
+            with self._imap_lock:
+                was_stopped = self._imap_generation != gen
+                if self._pending_imap is conn:
+                    self._pending_imap = None
+                if self._imap is conn:
+                    self._imap = None
+            if conn is not None:
+                self._discard_imap(conn)
+            if was_stopped:
+                return
             raise ChannelError(f"IMAP failed: {e}") from e
 
     def _reconnect_imap(self) -> None:
-        try:
-            if self._imap:
-                self._imap.noop()
+        gen = getattr(self._worker_state, "generation", None)
+        with self._imap_lock:
+            if gen is not None and self._imap_generation != gen:
                 return
-        except Exception:
-            pass
+            conn = self._imap
+        if conn is not None:
+            try:
+                noop_res = conn.noop()
+                if noop_res is None or (
+                    isinstance(noop_res, tuple) and noop_res and noop_res[0] == "OK"
+                ):
+                    return
+            except Exception:
+                pass
+            self._discard_imap(conn)
         self._connect_imap()
 
     async def _poll_once(self) -> None:
+        gen = self._imap_generation
         loop = asyncio.get_running_loop()
-        messages = await loop.run_in_executor(None, self._fetch_unseen)
+        messages = await loop.run_in_executor(None, self._fetch_unseen, gen)
+        if self._imap_generation != gen:
+            return
         for m in messages:
             await self._process_email(m)
 
-    def _fetch_unseen(self) -> list[dict]:
-        self._reconnect_imap()
-        results = []
-        try:
-            st, data = self._imap.search(None, "UNSEEN")
-            if st != "OK":
+    def _fetch_unseen(self, generation: int | None = None) -> list[dict]:
+        with self._imap_lock:
+            gen = self._imap_generation if generation is None else generation
+            if self._imap_generation != gen:
                 return []
-            for mid in data[0].split()[-20:]:
-                st, msg_data = self._imap.fetch(mid, "(RFC822)")
+        prev_gen = getattr(self._worker_state, "generation", None)
+        self._worker_state.generation = gen
+        try:
+            self._reconnect_imap()
+            with self._imap_lock:
+                if self._imap_generation != gen or self._imap is None:
+                    return []
+                conn = self._imap
+            results = []
+            try:
+                st, data = conn.search(None, "UNSEEN")
                 if st != "OK":
-                    continue
-                raw = msg_data[0][1]
-                msg = email_lib.message_from_bytes(raw)
-                from_name, from_addr = parseaddr(_one_line(msg.get("From", "")))
-                if self._restricts_senders():
-                    auth_server = self._auth_server()
-                    listed = from_addr in self.config.allowed_senders
-                    # A server can read ``X-Note : hi``, or a stray CR or LF, as part
-                    # of a header that nobody signed. For Python, the text starts there.
-                    plain = re.match(
-                        rb"(([!-9;-~]+:|[ \t])[^\r\n]*\r\n)++(\r\n|\Z)", raw
-                    )
-                    accepted = listed and (
-                        not auth_server
-                        or (plain and _sender_verified(msg, auth_server))
-                    )
-                    # Refused mail that stays unread comes back at every poll.
-                    key = str(msg.get("Message-ID") or mid)
-                    if listed and not accepted and key not in self._refused:
-                        self._refused.add(key)
-                        logger.warning(
-                            f"Email from {from_addr} ignored: no result from "
-                            f"{auth_server} verifies its sender. If that address "
-                            "really sent it, set up DKIM or DMARC for its domain, or "
-                            "turn the check off with `EvoSci config set "
-                            "email_auth_server off` and restart. Then have the email "
-                            "sent again."
-                        )
-                    if not accepted:
-                        self._trace_event(
-                            "inbound_refused", sender_id=from_addr, listed=listed
-                        )
-                        if self.config.mark_seen:
-                            self._imap.store(mid, "+FLAGS", "\\Seen")
+                    return []
+                for mid in data[0].split()[-20:]:
+                    if self._imap_generation != gen:
+                        break
+                    st, msg_data = conn.fetch(mid, "(RFC822)")
+                    if st != "OK":
                         continue
-                body = self._extract_body(msg)
-                if len(body) > self.config.max_body_chars:
-                    body = body[: self.config.max_body_chars] + "\n[...truncated]"
-                # Extract attachments and inline images
-                attachments = []
-                if msg.is_multipart():
-                    for index, part in enumerate(msg.walk()):
-                        content_disp = part.get("Content-Disposition") or ""
-                        content_type = part.get_content_type() or ""
-                        is_attachment = "attachment" in content_disp.lower()
-                        is_inline_image = (
-                            "inline" in content_disp.lower()
-                            and content_type.startswith("image/")
+                    raw = msg_data[0][1]
+                    msg = email_lib.message_from_bytes(raw)
+                    from_name, from_addr = parseaddr(_one_line(msg.get("From", "")))
+                    if self._restricts_senders():
+                        auth_server = self._auth_server()
+                        listed = from_addr in self.config.allowed_senders
+                        # A server can read ``X-Note : hi``, or a stray CR or LF, as part
+                        # of a header that nobody signed. For Python, the text starts there.
+                        plain = re.match(
+                            rb"(([!-9;-~]+:|[ \t])[^\r\n]*\r\n)++(\r\n|\Z)", raw
                         )
-                        # Also detect non-text parts with a filename but no
-                        # Content-Disposition header (common for PDFs, docs,
-                        # etc. sent by some email clients).
-                        is_named_file = (
-                            not is_attachment
-                            and not is_inline_image
-                            and part.get_filename()
-                            and not content_type.startswith("multipart/")
-                            and not content_type.startswith("text/")
+                        accepted = listed and (
+                            not auth_server
+                            or (plain and _sender_verified(msg, auth_server))
                         )
-                        if is_attachment or is_inline_image or is_named_file:
-                            filename = part.get_filename() or "attachment"
-                            filename = _decode_hdr(filename)
-                            payload_data = part.get_payload(decode=True)
-                            if payload_data:
-                                from ..base import MAX_ATTACHMENT_BYTES
+                        # Refused mail that stays unread comes back at every poll.
+                        key = str(msg.get("Message-ID") or mid)
+                        if listed and not accepted and key not in self._refused:
+                            self._refused.add(key)
+                            logger.warning(
+                                f"Email from {from_addr} ignored: no result from "
+                                f"{auth_server} verifies its sender. If that address "
+                                "really sent it, set up DKIM or DMARC for its domain, or "
+                                "turn the check off with `EvoSci config set "
+                                "email_auth_server off` and restart. Then have the email "
+                                "sent again."
+                            )
+                        if not accepted:
+                            self._trace_event(
+                                "inbound_refused",
+                                sender_id=from_addr,
+                                listed=listed,
+                            )
+                            if self.config.mark_seen:
+                                conn.store(mid, "+FLAGS", "\\Seen")
+                            continue
+                    body = self._extract_body(msg)
+                    if len(body) > self.config.max_body_chars:
+                        body = body[: self.config.max_body_chars] + "\n[...truncated]"
+                    # Extract attachments and inline images
+                    attachments = []
+                    if msg.is_multipart():
+                        for index, part in enumerate(msg.walk()):
+                            content_disp = part.get("Content-Disposition") or ""
+                            content_type = part.get_content_type() or ""
+                            is_attachment = "attachment" in content_disp.lower()
+                            is_inline_image = (
+                                "inline" in content_disp.lower()
+                                and content_type.startswith("image/")
+                            )
+                            # Also detect non-text parts with a filename but no
+                            # Content-Disposition header (common for PDFs, docs,
+                            # etc. sent by some email clients).
+                            is_named_file = (
+                                not is_attachment
+                                and not is_inline_image
+                                and part.get_filename()
+                                and not content_type.startswith("multipart/")
+                                and not content_type.startswith("text/")
+                            )
+                            if is_attachment or is_inline_image or is_named_file:
+                                filename = part.get_filename() or "attachment"
+                                filename = _decode_hdr(filename)
+                                payload_data = part.get_payload(decode=True)
+                                if payload_data:
+                                    from ..base import MAX_ATTACHMENT_BYTES
 
-                                if len(payload_data) > MAX_ATTACHMENT_BYTES:
-                                    attachments.append(
-                                        {
-                                            "annotation": f"[attachment: {filename} - too large ({len(payload_data)} bytes)]"
-                                        }
-                                    )
-                                else:
-                                    local_path = self._media_path(
-                                        f"email_{attachment_filename(filename, msg.get('Message-ID') or '', index)}"
-                                    )
-                                    local_path.write_bytes(payload_data)
-                                    label = (
-                                        "inline-image"
-                                        if is_inline_image
-                                        else "attachment"
-                                    )
-                                    attachments.append(
-                                        {
-                                            "path": str(local_path),
-                                            "annotation": f"[{label}: {local_path}]",
-                                        }
-                                    )
-                if self.config.mark_seen:
-                    self._imap.store(mid, "+FLAGS", "\\Seen")
-                results.append(
-                    {
-                        "from_addr": from_addr,
-                        "from_name": _decode_hdr(from_name),
-                        "subject": _decode_hdr(msg.get("Subject", "")),
-                        "body": body,
-                        "message_id": msg.get("Message-ID", ""),
-                        "date": msg.get("Date", ""),
-                        "references": msg.get("References", ""),
-                        "attachments": attachments,
-                    }
-                )
-        except Exception as e:
-            logger.error(f"IMAP fetch: {e}")
-        return results
+                                    if len(payload_data) > MAX_ATTACHMENT_BYTES:
+                                        attachments.append(
+                                            {
+                                                "annotation": f"[attachment: {filename} - too large ({len(payload_data)} bytes)]"
+                                            }
+                                        )
+                                    else:
+                                        local_path = self._media_path(
+                                            f"email_{attachment_filename(filename, msg.get('Message-ID') or '', index)}"
+                                        )
+                                        local_path.write_bytes(payload_data)
+                                        label = (
+                                            "inline-image"
+                                            if is_inline_image
+                                            else "attachment"
+                                        )
+                                        attachments.append(
+                                            {
+                                                "path": str(local_path),
+                                                "annotation": f"[{label}: {local_path}]",
+                                            }
+                                        )
+                    if self._imap_generation != gen:
+                        break
+                    results.append(
+                        {
+                            "from_addr": from_addr,
+                            "from_name": _decode_hdr(from_name),
+                            "subject": _decode_hdr(msg.get("Subject", "")),
+                            "body": body,
+                            "message_id": msg.get("Message-ID", ""),
+                            "date": msg.get("Date", ""),
+                            "references": msg.get("References", ""),
+                            "attachments": attachments,
+                        }
+                    )
+                    if self.config.mark_seen:
+                        conn.store(mid, "+FLAGS", "\\Seen")
+            except (OSError, EOFError, imaplib.IMAP4.error) as e:
+                logger.error(f"IMAP fetch: {e}")
+                self._discard_imap(conn)
+            except Exception as e:
+                logger.error(f"IMAP fetch: {e}")
+            return results
+        finally:
+            self._worker_state.generation = prev_gen
 
     def _extract_body(self, msg) -> str:
         if msg.is_multipart():
@@ -373,7 +505,10 @@ class EmailChannel(Channel, PollingMixin):
         if not payload:
             return ""
         charset = part.get_content_charset() or "utf-8"
-        return payload.decode(charset, errors="replace")
+        try:
+            return payload.decode(charset, errors="replace")
+        except LookupError:
+            return payload.decode("utf-8", errors="replace")
 
     async def _process_email(self, m: dict) -> None:
         subject = m["subject"]
