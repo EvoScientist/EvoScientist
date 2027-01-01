@@ -500,7 +500,8 @@ def _serve_uid_mailbox(
                     )
                     return
                 conn.sendall(
-                    f"* 1 FETCH (UID {uid} RFC822 {{{len(raw)}}}\r\n".encode()
+                    b"* 2 FETCH (FLAGS (\\Seen))\r\n"
+                    + f"* 1 FETCH (UID {uid} RFC822 {{{len(raw)}}}\r\n".encode()
                     + raw
                     + b")\r\n"
                     + f"{tag} OK UID FETCH completed\r\n".encode()

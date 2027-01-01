@@ -351,15 +351,9 @@ class EmailChannel(Channel, PollingMixin):
             await self._process_email(m)
 
     def _record_fetch_failure(self, uid: bytes) -> None:
-        if uid not in self._retry_uids:
-            if self._max_fetch_retries > 0:
-                self._retry_uids[uid] = self._max_fetch_retries
-        else:
-            remaining = self._retry_uids[uid] - 1
-            if remaining > 0:
-                self._retry_uids[uid] = remaining
-            else:
-                self._retry_uids.pop(uid, None)
+        self._retry_uids[uid] = self._retry_uids.get(uid, 0) + 1
+        if self._retry_uids[uid] > self._max_fetch_retries:
+            del self._retry_uids[uid]
 
     def _fetch_unseen(self, generation: int | None = None) -> list[dict]:
         with self._imap_lock:
@@ -391,15 +385,11 @@ class EmailChannel(Channel, PollingMixin):
                     if st != "OK":
                         self._record_fetch_failure(uid)
                         continue
-                    if (
-                        not msg_data
-                        or not isinstance(msg_data[0], tuple)
-                        or len(msg_data[0]) < 2
-                    ):
-                        self._retry_uids.pop(uid, None)
-                        continue
                     self._retry_uids.pop(uid, None)
-                    raw = msg_data[0][1]
+                    raw = next((p[1] for p in msg_data if isinstance(p, tuple)), None)
+                    if raw is None:
+                        logger.warning(f"IMAP fetch: no content for UID {uid.decode()}")
+                        continue
                     msg = email_lib.message_from_bytes(raw)
                     from_name, from_addr = parseaddr(_one_line(msg.get("From", "")))
                     if self._restricts_senders():
