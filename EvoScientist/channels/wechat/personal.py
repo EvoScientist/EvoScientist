@@ -954,18 +954,6 @@ class WeixinPersonalChannel(Channel):
         item_list = message.get("item_list") or []
         text = _extract_text(item_list)
 
-        if text:
-            content_key = (
-                f"content:{sender_id}:{hashlib.md5(text.encode()).hexdigest()}"
-            )
-            if self._text_dedup.is_duplicate(content_key):
-                logger.debug(
-                    "personal-wechat: dropped repeated text from %s within %ss",
-                    _safe_id(sender_id),
-                    MESSAGE_TEXT_DEDUP_TTL_SECONDS,
-                )
-                return
-
         chat_type, effective_chat_id = _guess_chat_type(message, self._account_id)
         is_group = chat_type == "group"
         if is_group:
@@ -987,6 +975,22 @@ class WeixinPersonalChannel(Channel):
                     "set wechat_allowed_senders <id1,id2>` with this ID added, "
                     "then restart.",
                     sender_id,
+                )
+                return
+
+        if text:
+            # Recorded only after the policy checks pass, and per chat, so an
+            # ignored group message cannot use up a DM's text window.
+            digest = hashlib.md5(text.encode()).hexdigest()
+            content_key = (
+                f"content:{chat_type}:{effective_chat_id}:{sender_id}:{digest}"
+            )
+            if self._text_dedup.is_duplicate(content_key):
+                logger.debug(
+                    "personal-wechat: dropped repeated text from %s in %s within %ss",
+                    _safe_id(sender_id),
+                    _safe_id(effective_chat_id),
+                    MESSAGE_TEXT_DEDUP_TTL_SECONDS,
                 )
                 return
 
