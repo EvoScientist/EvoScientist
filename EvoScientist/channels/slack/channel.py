@@ -8,6 +8,7 @@ from datetime import datetime
 from ..base import Channel, ChannelError, RawIncoming
 from ..capabilities import SLACK as SLACK_CAPS
 from ..config import BaseChannelConfig, secret_field
+from ..middleware import DedupCache
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +45,7 @@ class SlackChannel(Channel):
         self._web_client = None
         self._typing_posts: dict[str, asyncio.Task] = {}
         self._hint_cleanups: set[asyncio.Task] = set()
+        self._seen_deliveries = DedupCache()
 
     async def start(self) -> None:
         if not self.config.bot_token:
@@ -310,6 +312,16 @@ class SlackChannel(Channel):
             logger.debug(f"Skipping message from channel not allowed: {channel_id}")
             return
 
+        # A mention arrives as both a message and an app_mention with the same
+        # ts. Skip the second delivery so attachments are not downloaded twice
+        # before the middleware dedup runs.
+        ts = event.get("ts", "")
+        if ts and self._seen_deliveries.is_duplicate((channel_id, ts)):
+            logger.debug(
+                f"Skipping duplicate Slack delivery: channel={channel_id} ts={ts}"
+            )
+            return
+
         text = event.get("text", "")
 
         annotations: list[str] = []
@@ -345,7 +357,6 @@ class SlackChannel(Channel):
                         f"[attachment: {filename} - not downloaded: {url or 'no link'}]"
                     )
 
-        ts = event.get("ts", "")
         thread_ts = event.get("thread_ts") or ts
         try:
             timestamp = datetime.fromtimestamp(float(ts)) if ts else datetime.now()
