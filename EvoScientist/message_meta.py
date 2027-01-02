@@ -93,6 +93,17 @@ def encodable(value: Any) -> Any:
     return value
 
 
+def leading_skill_slashes(text: str) -> str:
+    """The leading ``/name`` words of *text*, in the form the sender typed."""
+    kept: list[str] = []
+    for word in text.split():
+        match = _SKILL_SLASH.fullmatch(word)
+        if match is None or len(match.group(1)) > _MAX_SKILL_NAME:
+            break
+        kept.append(word)
+    return " ".join(kept)
+
+
 def parse_skill_slashes(text: str) -> list[str]:
     """Return the skill names given by the leading ``/name`` words of *text*."""
     names: list[str] = []

@@ -373,9 +373,56 @@ async def test_skill_slash_keeps_the_subject_for_the_agent(tmp_path):
         assert "/paper-writing draft the intro" in queued.agent_text
         assert parse_skill_slashes(queued.agent_text) == ["paper-writing"]
         assert parse_skill_slashes(msg.agent_content) == ["paper-writing"]
+        assert queued.agent_text.count("draft the intro") == 1
     finally:
         consumer.cancel()
         try:
             await consumer
         except asyncio.CancelledError:
             pass
+
+
+def test_html_quote_without_an_attribution_is_not_the_answer():
+    from email.message import EmailMessage
+
+    from EvoScientist.channels.email.channel import typed_reply
+
+    mail = EmailMessage()
+    mail.set_content(
+        "<div>1</div><blockquote>Approve?</blockquote>",
+        subtype="html",
+    )
+    channel = EmailChannel(
+        EmailConfig(imap_host="imap.example.com", imap_username="bot@example.com")
+    )
+    body = channel._extract_body(mail)
+    assert "Approve?" in body
+    assert typed_reply(channel._extract_reply_source(mail)) == "1"
+
+    quoted = EmailMessage()
+    quoted.set_content('<blockquote type="cite">1</blockquote>', subtype="html")
+    assert typed_reply(channel._extract_reply_source(quoted)) == ""
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "Name <a@example.com> 于2026年1月5日周一 10:00写道：",
+        "From: Bot <bot@example.com>\nSent: Saturday, January 2, 2027 1:45 PM",
+        "From: Bot <bot@example.com>\nDate: Saturday, January 2, 2027",
+        "Le sam. 2 janv. 2027 à 13:45, Bot <bot@example.com> a écrit :",
+    ],
+    ids=["chinese yu", "outlook sent", "outlook date", "french"],
+)
+def test_typed_reply_stops_at_other_quote_headers(header):
+    from EvoScientist.channels.email.channel import typed_reply
+
+    body = "1\n\n" + header + "\n> Approve?\n"
+    assert typed_reply(body) == "1"
+
+
+def test_typed_reply_keeps_a_sentence_that_starts_with_from():
+    from EvoScientist.channels.email.channel import typed_reply
+
+    body = "From: the notes I sent yesterday, please use option 1"
+    assert typed_reply(body) == body

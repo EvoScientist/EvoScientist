@@ -23,6 +23,7 @@ from email.mime.text import MIMEText
 from email.utils import getaddresses, parseaddr
 from pathlib import Path
 
+from ...message_meta import leading_skill_slashes
 from ..base import Channel, ChannelError, RawIncoming, attachment_filename
 from ..capabilities import EMAIL as EMAIL_CAPS
 from ..config import BaseChannelConfig, secret_field
@@ -36,6 +37,21 @@ def _decode_hdr(raw: str) -> str:
         return str(make_header(decode_header(raw))) if raw else ""
     except Exception:
         return raw or ""
+
+
+_BLOCKQUOTE = re.compile(
+    r"<blockquote\b[^>]*>.*?</blockquote>", re.IGNORECASE | re.DOTALL
+)
+_BLOCKQUOTE_OPEN = re.compile(r"<blockquote\b[^>]*>.*", re.IGNORECASE | re.DOTALL)
+
+
+def _drop_blockquotes(text: str) -> str:
+    """Remove quoted HTML blocks. Nested quotes are removed from the inside out."""
+    previous = None
+    while previous != text:
+        previous = text
+        text = _BLOCKQUOTE.sub("\n", text)
+    return _BLOCKQUOTE_OPEN.sub("\n", text)
 
 
 def _strip_html(text: str) -> str:
@@ -66,6 +82,13 @@ _QUOTE_START = re.compile(
 )
 _ON_ATTRIBUTION = re.compile(r"^On .+(?:wrote|写道)[:：]\s*$", re.IGNORECASE)
 _ON_ATTRIBUTION_START = re.compile(r"^On\b", re.IGNORECASE)
+# Gmail in Chinese writes the date after 于. French clients use "a écrit".
+_OTHER_ATTRIBUTION = re.compile(
+    r"^(?:.+于.+写道[:：]|Le .+ a écrit\s*:)\s*$",
+    re.IGNORECASE,
+)
+_FROM_LINE = re.compile(r"^From:\s*\S", re.IGNORECASE)
+_SENT_OR_DATE = re.compile(r"^(?:Sent|Date):\s*\S", re.IGNORECASE)
 # A wrapped attribution still names a date, a time, or an address.
 _ATTRIBUTION_DETAIL = re.compile(
     r"@|<[^>\s]+@[^>\s]+>|\b(?:19|20)\d{2}\b|\b\d{1,2}:\d{2}\b"
@@ -82,6 +105,16 @@ def _quote_line_count(lines: list[str], index: int) -> int:
     """How many lines the quoted mail occupies from *index*, or 0."""
     line = lines[index].strip()
     if _QUOTE_START.match(line):
+        return 1
+    # Outlook quotes the earlier mail with a From line and then Sent or Date.
+    # A typed sentence that only starts with From is left in the reply.
+    if (
+        _FROM_LINE.match(line)
+        and index + 1 < len(lines)
+        and _SENT_OR_DATE.match(lines[index + 1].strip())
+    ):
+        return 1
+    if _OTHER_ATTRIBUTION.match(line) and _ATTRIBUTION_DETAIL.search(line):
         return 1
     if not _ON_ATTRIBUTION_START.match(line):
         return 0
@@ -477,8 +510,14 @@ class EmailChannel(Channel, PollingMixin):
                                 conn.store(mid, "+FLAGS", "\\Seen")
                             continue
                     body = self._extract_body(msg)
+                    reply_source = self._extract_reply_source(msg)
                     if len(body) > self.config.max_body_chars:
                         body = body[: self.config.max_body_chars] + "\n[...truncated]"
+                    if len(reply_source) > self.config.max_body_chars:
+                        reply_source = (
+                            reply_source[: self.config.max_body_chars]
+                            + "\n[...truncated]"
+                        )
                     # Extract attachments and inline images
                     attachments = []
                     if msg.is_multipart():
@@ -537,6 +576,7 @@ class EmailChannel(Channel, PollingMixin):
                             "from_name": _decode_hdr(from_name),
                             "subject": _decode_hdr(msg.get("Subject", "")),
                             "body": body,
+                            "reply_source": reply_source,
                             "message_id": msg.get("Message-ID", ""),
                             "date": msg.get("Date", ""),
                             "references": msg.get("References", ""),
@@ -553,6 +593,21 @@ class EmailChannel(Channel, PollingMixin):
             return results
         finally:
             self._worker_state.generation = prev_gen
+
+    def _extract_reply_source(self, msg) -> str:
+        """HTML with quoted blocks removed. Plain text is unchanged."""
+        if msg.is_multipart():
+            for part in msg.walk():
+                if part.get_content_type() == "text/plain":
+                    return self._decode_payload(part)
+            for part in msg.walk():
+                if part.get_content_type() == "text/html":
+                    return _strip_html(_drop_blockquotes(self._decode_payload(part)))
+            return "[no text content]"
+        text = self._decode_payload(msg)
+        if msg.get_content_type() == "text/html":
+            return _strip_html(_drop_blockquotes(text))
+        return text
 
     def _extract_body(self, msg) -> str:
         if msg.is_multipart():
@@ -581,11 +636,16 @@ class EmailChannel(Channel, PollingMixin):
     async def _process_email(self, m: dict) -> None:
         subject = m["subject"]
         body = m["body"]
-        reply = typed_reply(body)
+        reply_source = (
+            m["reply_source"] if isinstance(m.get("reply_source"), str) else body
+        )
+        reply = typed_reply(reply_source)
         text = f"[邮件] 主题: {subject}\n\n{body}" if subject else body
         # Skill pinning reads the leading /name. Keep the subject after it.
-        if reply.lstrip().startswith("/") and not text.lstrip().startswith("/"):
-            text = f"{reply}\n\n{text}"
+        # Only those tokens move forward, so the typed instruction stays once.
+        prefix = leading_skill_slashes(reply)
+        if prefix and not text.lstrip().startswith("/"):
+            text = f"{prefix}\n\n{text}"
         try:
             ts = email_lib.utils.parsedate_to_datetime(m["date"])
         except Exception:
