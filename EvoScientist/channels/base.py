@@ -123,7 +123,7 @@ def chunk_text(text: str, limit: int) -> list[str]:
         suffix = "\n```" if ends_in_code else ""
 
         final_chunk = prefix + chunk_raw + suffix
-        if final_chunk.strip():
+        if re.sub(r"```\w*\n\s*```", "", final_chunk).strip():
             chunks.append(final_chunk)
 
         remaining = remaining[best:].lstrip("\n")

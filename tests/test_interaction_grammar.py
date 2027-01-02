@@ -231,8 +231,8 @@ class TestApprovalPromptFormat:
                 {"name": "delete", "args": {"file_path": "/out.txt"}},
             ]
         )
-        assert "execute: ls" in got
-        assert "delete: /out.txt" in got
+        assert "execute:\n```\nls\n```" in got
+        assert "delete:\n```\n/out.txt\n```" in got
         # The offered options must match what parse_approval_reply accepts.
         for option in ("1=Approve", "2=Reject", "3=Approve all"):
             assert option in got
@@ -285,7 +285,7 @@ class TestApprovalPromptFormat:
     )
     def test_shows_what_the_call_does(self, name, args, shown):
         got = I.format_approval_prompt([{"name": name, "args": args}])
-        assert f"{name}: {shown}" in got
+        assert f"{name}:\n```\n{shown}\n```" in got
 
     def test_metadata_no_buttons(self):
         assert I.approval_prompt_metadata({"k": "v"}, with_buttons=False) == {"k": "v"}
@@ -348,3 +348,23 @@ class TestChoiceNormalization:
         assert "B. ImageNet" in got
         kind, value = I.parse_choice_answer("a", choices)
         assert (kind, value) == ("answer", "CIFAR-10")
+
+
+class TestCommandFormatting:
+    @pytest.mark.parametrize("reader", ["html", "plain", "slack_mrkdwn", "feishu"])
+    def test_command_is_shown_as_written(self, reader):
+        import html
+
+        from EvoScientist.channels.feishu.channel import _markdown_to_feishu_post
+        from EvoScientist.channels.formatter import UnifiedFormatter
+
+        command = "tee a.md <<'END'\n'```'\n```sh\nls _old_ x/** y/**\n```\n``````\nEND"
+        prompt = I.format_approval_prompt(
+            [{"name": "execute", "args": {"command": command}}]
+        )
+        if reader == "feishu":
+            paragraphs = _markdown_to_feishu_post(prompt)["zh_cn"]["content"]
+            [shown] = [e["text"] for [e] in paragraphs if e["tag"] == "code_block"]
+        else:
+            shown = html.unescape(UnifiedFormatter(reader).format(prompt))
+        assert command in shown.replace("\u200b", "")

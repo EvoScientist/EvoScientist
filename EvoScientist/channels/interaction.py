@@ -10,6 +10,7 @@ and ask_user flows. Drivers provide transport-specific IO through
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -269,7 +270,10 @@ def format_approval_prompt(
         name = req.get("name", "")
         target = approval_target(name, req.get("args"))
         if target:
-            lines.append(f"  {i}. {name}: {target}")
+            # Channels convert Markdown, except in a code block. The zero-width
+            # space keeps a ``` in the text from ending the block.
+            code = re.sub("``(?=`)", "``\u200b", target)
+            lines.append(f"  {i}. {name}:\n```\n{code}\n```")
         else:
             lines.append(f"  {i}. {name}")
         lines.extend(

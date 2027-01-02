@@ -2458,3 +2458,12 @@ class TestStoredErrorsHideSecrets:
         stored = mgr.get_detailed_status()["stub"]["health"]["last_failure_error"]
         assert stored.startswith(error[:3])
         assert secret not in stored
+
+
+class TestLongCodeLine:
+    @pytest.mark.parametrize("lang", ["", "json"])
+    def test_long_code_line_leaves_no_empty_code_block(self, lang):
+        chunks = chunk_text(f"```{lang}\n{'x' * 100}\n```", 60)
+        counts = [c.count("x") for c in chunks]
+        assert all(counts)
+        assert sum(counts) == 100
