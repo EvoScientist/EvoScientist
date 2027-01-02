@@ -1245,6 +1245,14 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
             return
 
         _logger.info(f"Processing {len(messages)} merged message(s) from {key[1]}")
+        # Each email reply stores its own typed answer. Joining the batch keeps
+        # the first answer and drops a later one sent before the flush.
+        if len(messages) > 1 and all(
+            isinstance(message.metadata.get("reply_text"), str) for message in messages
+        ):
+            for message in messages:
+                await self._bus.publish_inbound(message)
+            return
         inbound = replace(
             messages[0],
             content="\n".join(m.content for m in messages if m.content),

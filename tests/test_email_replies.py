@@ -22,6 +22,12 @@ QUOTE = (
     "> Approval required\n"
     "> Reply: 1=Approve, 2=Reject, 3=Approve all\n"
 )
+WRAPPED_QUOTE = (
+    "\n\nOn Sat, 2 Jan 2027 at 13:45, EvoScientist Research Assistant <\n"
+    "assistant@example.com> wrote:\n"
+    "> Approval required\n"
+    "> Reply: 1=Approve, 2=Reject, 3=Approve all\n"
+)
 
 
 async def _inbound(body: str, subject: str) -> InboundMessage:
@@ -66,9 +72,10 @@ async def test_new_mail_still_gives_the_agent_the_subject():
     [
         "1",
         "1" + QUOTE,
+        "1" + WRAPPED_QUOTE,
         "1\n\n________________________________\nFrom: Bot\nSent: Saturday\n",
     ],
-    ids=["subject only", "quoted reply", "outlook quote"],
+    ids=["subject only", "quoted reply", "wrapped quote", "outlook quote"],
 )
 async def test_approval_reply_reaches_the_waiting_prompt(body, tmp_path):
     from EvoScientist.cli.channel import _bus_inbound_consumer
@@ -120,6 +127,18 @@ async def test_choice_reply_reaches_the_waiting_prompt(tmp_path):
             await consumer
         except asyncio.CancelledError:
             pass
+
+
+async def test_wrapped_stop_reply_is_not_held_by_debounce():
+    msg = await _inbound("/stop" + WRAPPED_QUOTE, "Re: Working")
+    channel = EmailChannel(
+        EmailConfig(imap_host="imap.example.com", imap_username="bot@example.com")
+    )
+    bus = MessageBus()
+    channel.set_bus(bus)
+    await channel.queue_message(msg)
+    published = await asyncio.wait_for(bus.consume_inbound(), timeout=0.5)
+    assert published.control_text.strip() == "/stop"
 
 
 async def test_stop_reply_is_not_held_by_debounce():
@@ -224,5 +243,74 @@ async def test_consumer_reads_an_email_approval_reply(tmp_path):
         task.cancel()
         try:
             await task
+        except asyncio.CancelledError:
+            pass
+
+
+def test_typed_reply_keeps_a_sentence_that_starts_with_on():
+    from EvoScientist.channels.email.channel import typed_reply
+
+    body = "On Tuesday I will send the draft.\nPlease wait until then."
+    assert typed_reply(body) == body
+
+
+def test_html_only_reply_keeps_the_typed_answer():
+    from email.message import EmailMessage
+
+    from EvoScientist.channels.email.channel import typed_reply
+
+    mail = EmailMessage()
+    mail.set_content(
+        "<div>1</div><div><div>On Mon, X wrote:<br></div>"
+        "<blockquote>Approve?</blockquote></div>",
+        subtype="html",
+    )
+    channel = EmailChannel(
+        EmailConfig(imap_host="imap.example.com", imap_username="bot@example.com")
+    )
+    assert typed_reply(channel._extract_body(mail)) == "1"
+
+
+async def test_debounced_replies_keep_the_later_answer():
+    first = await _inbound("1" + QUOTE, "Re: Approval required")
+    second = await _inbound("2" + QUOTE, "Re: Approval required")
+    channel = EmailChannel(
+        EmailConfig(imap_host="imap.example.com", imap_username="bot@example.com")
+    )
+    channel.initial_debounce = 0.05
+    bus = MessageBus()
+    channel.set_bus(bus)
+    await channel.queue_message(first)
+    await channel.queue_message(second)
+
+    published = [
+        await asyncio.wait_for(bus.consume_inbound(), timeout=1.0),
+        await asyncio.wait_for(bus.consume_inbound(), timeout=1.0),
+    ]
+    assert [msg.control_text.strip() for msg in published] == ["1", "2"]
+
+
+async def test_skill_slash_keeps_the_subject_for_the_agent(tmp_path):
+    from EvoScientist.cli.channel import _bus_inbound_consumer
+
+    msg = await _inbound("/paper-writing draft the intro", "Weekly notes")
+    bus = MessageBus()
+    manager = ChannelManager(bus, media_dir=tmp_path)
+    manager.register(QueueFakeChannel())
+
+    consumer = asyncio.create_task(_bus_inbound_consumer(bus, manager))
+    try:
+        await bus.publish_inbound(msg)
+        queued = await asyncio.wait_for(
+            asyncio.to_thread(channel_mod._message_queue.get, True, 2.0),
+            timeout=2.0,
+        )
+        assert queued.content.strip() == "/paper-writing draft the intro"
+        assert "Weekly notes" in queued.agent_text
+        assert "/paper-writing draft the intro" in queued.agent_text
+    finally:
+        consumer.cancel()
+        try:
+            await consumer
         except asyncio.CancelledError:
             pass

@@ -76,11 +76,15 @@ class ChannelMessage:
     message_id: str | None = None
     media: list[str] = field(default_factory=list)
     is_group: bool = False
+    # Set when dispatch reads a slash command and the agent still needs the
+    # original prompt, including an email subject.
+    agent_prompt: str | None = None
 
     @property
     def agent_text(self) -> str:
         """The text a turn sends to the agent; ``content`` is what is shown."""
-        return agent_message_text(self.content, self.sender, is_group=self.is_group)
+        text = self.content if self.agent_prompt is None else self.agent_prompt
+        return agent_message_text(text, self.sender, is_group=self.is_group)
 
 
 # Thread-safe queue: bus → main
@@ -1386,9 +1390,11 @@ async def _handle_bus_message(bus, manager, msg) -> None:
                 )
         return
 
-    content = msg.agent_content
+    agent_prompt = msg.agent_content
+    content = agent_prompt
     # Slash dispatch reads ChannelMessage.content. An email reply keeps the
-    # subject on the agent text, so the command itself has to be what is queued.
+    # subject on the agent text, so the command itself has to be what dispatch
+    # sees. A skill slash is left for the agent, which still needs the subject.
     if is_slash_command(msg.control_text):
         content = msg.control_text
     if not content and not msg.media:
@@ -1412,6 +1418,7 @@ async def _handle_bus_message(bus, manager, msg) -> None:
         chat_id=msg.chat_id,
         message_id=msg.message_id,
         is_group=msg.is_group,
+        agent_prompt=None if content == agent_prompt else agent_prompt,
     )
     response_waiter = _enqueue_channel_message(cm)
 

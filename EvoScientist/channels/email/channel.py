@@ -39,9 +39,21 @@ def _decode_hdr(raw: str) -> str:
 
 
 def _strip_html(text: str) -> str:
+    # The quoted mail is usually inside a blockquote. Drop it so the typed
+    # answer is not glued to that earlier text.
+    text = re.sub(
+        r"<blockquote\b[^>]*>.*?</blockquote>",
+        "\n",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
     text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
-    text = re.sub(r"<p[^>]*>", "\n", text, flags=re.IGNORECASE)
-    text = re.sub(r"</p>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(
+        r"</?(?:p|div|li|tr|h[1-6])\b[^>]*>",
+        "\n",
+        text,
+        flags=re.IGNORECASE,
+    )
     text = re.sub(r"<[^>]+>", "", text)
     return html.unescape(text).strip()
 
@@ -58,15 +70,43 @@ _QUOTE_START = re.compile(
     r")",
     re.IGNORECASE,
 )
+_ON_ATTRIBUTION = re.compile(r"^On .+(?:wrote|写道)[:：]\s*$", re.IGNORECASE)
+_ON_ATTRIBUTION_START = re.compile(r"^On\b", re.IGNORECASE)
+# A wrapped attribution still names a date, a time, or an address.
+_ATTRIBUTION_DETAIL = re.compile(
+    r"@|<[^>\s]+@[^>\s]+>|\b(?:19|20)\d{2}\b|\b\d{1,2}:\d{2}\b"
+)
+
+
+def _quote_line_count(lines: list[str], index: int) -> int:
+    """How many lines the quoted mail occupies from *index*, or 0."""
+    line = lines[index].strip()
+    if _QUOTE_START.match(line):
+        return 1
+    if not _ON_ATTRIBUTION_START.match(line):
+        return 0
+    joined = line
+    # Gmail and similar clients wrap a long attribution onto the next line.
+    for extra in (1, 2):
+        nxt = index + extra
+        if nxt >= len(lines):
+            break
+        joined = f"{joined} {lines[nxt].strip()}"
+        if _ON_ATTRIBUTION.match(joined) and _ATTRIBUTION_DETAIL.search(joined):
+            return extra + 1
+    return 0
 
 
 def typed_reply(body: str) -> str:
     """The text a sender typed above the quoted mail."""
+    lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     kept: list[str] = []
-    for line in body.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        if _QUOTE_START.match(line.strip()):
+    index = 0
+    while index < len(lines):
+        if _quote_line_count(lines, index):
             break
-        kept.append(line)
+        kept.append(lines[index])
+        index += 1
     return "\n".join(kept).strip()
 
 
