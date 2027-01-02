@@ -420,3 +420,167 @@ class TestSlackRetryWithRawClientResponse:
             assert calls == 3
         finally:
             await runner.cleanup()
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("slack_sdk") is None
+    or importlib.util.find_spec("aiohttp") is None,
+    reason="slack_sdk or aiohttp not installed",
+)
+class TestSlackMessageSubtypes:
+    @staticmethod
+    async def _start(monkeypatch, config=None):
+        web_client = AsyncMock()
+        web_client.auth_test.return_value = {"user_id": "UBOT"}
+        socket_client = AsyncMock(socket_mode_request_listeners=[])
+        monkeypatch.setattr(
+            "slack_sdk.web.async_client.AsyncWebClient", lambda **_: web_client
+        )
+        monkeypatch.setattr(
+            "slack_sdk.socket_mode.aiohttp.SocketModeClient", lambda **_: socket_client
+        )
+        channel = SlackChannel(
+            config or SlackConfig(bot_token="xoxb-test", app_token="xapp-test")
+        )
+        await channel.start()
+        return channel, socket_client
+
+    @staticmethod
+    async def _deliver(socket_client, event):
+        request = SimpleNamespace(
+            type="events_api", envelope_id=event["ts"], payload={"event": event}
+        )
+        for listener in socket_client.socket_mode_request_listeners:
+            await listener(socket_client, request)
+
+    async def test_dm_file_share_is_queued_with_text_and_file(self, monkeypatch):
+        channel, socket_client = await self._start(monkeypatch)
+        channel._download_attachment = AsyncMock(
+            return_value=("/tmp/doc.pdf", "[file: /tmp/doc.pdf]")
+        )
+        await self._deliver(
+            socket_client,
+            {
+                "type": "message",
+                "subtype": "file_share",
+                "channel_type": "im",
+                "channel": "D1",
+                "user": "U1",
+                "ts": "1.0",
+                "text": "summarize this",
+                "files": [
+                    {
+                        "id": "F1",
+                        "name": "doc.pdf",
+                        "size": 10,
+                        "url_private_download": "https://files.slack.com/doc",
+                    }
+                ],
+            },
+        )
+        msg = await anext(channel.receive())
+        assert msg.content.splitlines() == [
+            "summarize this",
+            "[file: /tmp/doc.pdf]",
+        ]
+        assert msg.media == ["/tmp/doc.pdf"]
+        channel._download_attachment.assert_awaited_once()
+        await channel.stop()
+
+    @pytest.mark.parametrize(
+        ("chat", "sender", "settings", "queued"),
+        [
+            (
+                "D1",
+                "U1",
+                {"allowed_senders": {"U1"}, "allowed_channels": {"D1"}},
+                True,
+            ),
+            ("D1", "U1", {"allowed_senders": {"UOK"}}, False),
+            ("D1", "U1", {"allowed_senders": {"UOK"}, "dm_policy": "open"}, True),
+            ("C1", "U1", {}, False),
+            ("C1", "U1", {"require_mention": "off"}, True),
+            (
+                "C1",
+                "U1",
+                {"require_mention": "off", "allowed_channels": {"COK"}},
+                False,
+            ),
+            (
+                "C1",
+                "U1",
+                {
+                    "require_mention": "off",
+                    "allowed_senders": {"UOK"},
+                    "dm_policy": "open",
+                },
+                False,
+            ),
+            ("C1", "UBOT", {"require_mention": "off"}, False),
+        ],
+    )
+    async def test_file_is_downloaded_only_when_the_message_is_queued(
+        self, monkeypatch, chat, sender, settings, queued
+    ):
+        config = SlackConfig(bot_token="xoxb-test", app_token="xapp-test", **settings)
+        channel, socket_client = await self._start(monkeypatch, config)
+        channel._download_attachment = AsyncMock(return_value=(None, None))
+        await self._deliver(
+            socket_client,
+            {
+                "type": "message",
+                "subtype": "file_share",
+                "channel_type": "im" if chat == "D1" else "channel",
+                "channel": chat,
+                "user": sender,
+                "ts": "2.0",
+                "text": "a file, no mention",
+                "files": [
+                    {
+                        "id": "F1",
+                        "name": "doc.pdf",
+                        "size": 10,
+                        "url_private_download": "https://files.slack.com/doc",
+                    }
+                ],
+            },
+        )
+        assert channel._queue.empty() is not queued
+        assert channel._download_attachment.await_count == int(queued)
+        await channel.stop()
+
+    @pytest.mark.parametrize(
+        "event_types", [("message", "app_mention"), ("app_mention", "message")]
+    )
+    async def test_mentioned_file_is_downloaded_once_for_both_events(
+        self, monkeypatch, event_types
+    ):
+        config = SlackConfig(
+            bot_token="xoxb-test", app_token="xapp-test", require_mention="off"
+        )
+        channel, socket_client = await self._start(monkeypatch, config)
+        channel._download_attachment = AsyncMock(return_value=(None, None))
+        for event_type in event_types:
+            await self._deliver(
+                socket_client,
+                {
+                    "type": event_type,
+                    "subtype": "file_share" if event_type == "message" else None,
+                    "channel_type": "channel",
+                    "channel": "C1",
+                    "user": "U1",
+                    "ts": "4.0",
+                    "text": "<@UBOT> look",
+                    "files": [
+                        {
+                            "id": "F1",
+                            "name": "doc.pdf",
+                            "size": 10,
+                            "url_private_download": "https://files.slack.com/doc",
+                        }
+                    ],
+                },
+            )
+        assert channel._download_attachment.await_count == 1
+        assert channel._queue.qsize() == 1
+        await channel.stop()

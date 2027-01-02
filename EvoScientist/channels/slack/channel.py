@@ -8,6 +8,7 @@ from datetime import datetime
 from ..base import Channel, ChannelError, RawIncoming
 from ..capabilities import SLACK as SLACK_CAPS
 from ..config import BaseChannelConfig, secret_field
+from ..middleware import DedupCache
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +45,7 @@ class SlackChannel(Channel):
         self._web_client = None
         self._typing_posts: dict[str, asyncio.Task] = {}
         self._hint_cleanups: set[asyncio.Task] = set()
+        self._seen_deliveries = DedupCache()
 
     async def start(self) -> None:
         if not self.config.bot_token:
@@ -102,8 +104,16 @@ class SlackChannel(Channel):
             if req.type == "events_api":
                 event = req.payload.get("event", {})
                 event_type = event.get("type", "")
-                if event_type == "message" and "subtype" not in event:
-                    is_dm = event.get("channel_type") == "im"
+                is_dm = event.get("channel_type") == "im"
+                subtype = event.get("subtype")
+                # A file sent in a DM arrives as a file_share message and has
+                # no app_mention event to carry it. In channels the app_mention
+                # event still covers a mentioned file, and require_mention off
+                # takes every message.
+                accepted_message = "subtype" not in event or (
+                    subtype == "file_share" and (is_dm or self.require_mention == "off")
+                )
+                if event_type == "message" and accepted_message:
                     # A mention also arrives as an app_mention with the same ts,
                     # in either order, and dedup keeps only the first of the two.
                     mentions_bot = f"<@{self._bot_user_id}>" in event.get("text", "")
@@ -293,6 +303,25 @@ class SlackChannel(Channel):
 
         channel_id = event.get("channel", "")
 
+        # Check the allow-list before downloading attachments, because the
+        # middleware runs after files are already saved to disk.
+        if (is_group or self.dm_policy != "open") and not self.is_allowed(user_id):
+            logger.debug(f"Skipping message from sender not in allow-list: {user_id}")
+            return
+        if not self.is_channel_allowed(channel_id):
+            logger.debug(f"Skipping message from channel not allowed: {channel_id}")
+            return
+
+        # A mention arrives as both a message and an app_mention with the same
+        # ts. Skip the second delivery so attachments are not downloaded twice
+        # before the middleware dedup runs.
+        ts = event.get("ts", "")
+        if ts and self._seen_deliveries.is_duplicate((channel_id, ts)):
+            logger.debug(
+                f"Skipping duplicate Slack delivery: channel={channel_id} ts={ts}"
+            )
+            return
+
         text = event.get("text", "")
 
         annotations: list[str] = []
@@ -328,7 +357,6 @@ class SlackChannel(Channel):
                         f"[attachment: {filename} - not downloaded: {url or 'no link'}]"
                     )
 
-        ts = event.get("ts", "")
         thread_ts = event.get("thread_ts") or ts
         try:
             timestamp = datetime.fromtimestamp(float(ts)) if ts else datetime.now()
