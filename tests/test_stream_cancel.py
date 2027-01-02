@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sys
 import threading
 import time
@@ -278,13 +279,51 @@ async def test_a_stop_from_another_thread_ends_the_wait_for_the_next_event():
     task = asyncio.current_task()
     assert task is not None
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(5) as limit:
             async for event in display_mod.iter_with_stream_cancel(_events(), scope):
                 seen.append(event)
+        # The stop itself woke the loop, not the timeout.
+        assert asyncio.get_running_loop().time() < limit.when()
         assert seen == [1]
         assert closed_in == [task]
         assert task.cancelling() == 0
         assert scope not in display_mod._stream_cancel_handles
+    finally:
+        display_mod.discard_stream_cancel(scope)
+
+
+async def test_a_stop_while_an_event_is_handled_ends_the_next_wait():
+    scope = "scope:busy"
+
+    async def _events():
+        yield 1
+        await asyncio.Event().wait()
+
+    try:
+        async with asyncio.timeout(2):
+            async for _ in display_mod.iter_with_stream_cancel(_events(), scope):
+                display_mod.request_stream_cancel(scope)
+                await asyncio.sleep(0.01)  # The wake finds nobody waiting.
+    finally:
+        display_mod.discard_stream_cancel(scope)
+
+
+async def test_a_stop_that_meets_a_timeout_in_the_source_ends_the_wait():
+    scope = "scope:timeout"
+
+    async def _events():
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(0):
+                # The timeout cancels the task just before the stop looks at it.
+                display_mod.request_stream_cancel(scope)
+                await asyncio.Event().wait()
+        await asyncio.Event().wait()
+        yield 1
+
+    try:
+        async with asyncio.timeout(2):
+            async for _ in display_mod.iter_with_stream_cancel(_events(), scope):
+                pass
     finally:
         display_mod.discard_stream_cancel(scope)
 
@@ -303,7 +342,7 @@ async def test_ctrl_c_with_a_stop_still_cancels_the_turn(order):
             await asyncio.Event().wait()
             yield 1
         finally:
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.15)  # Longer than a stop waits to look again.
             cleaned_up = True
 
     async def _turn() -> None:

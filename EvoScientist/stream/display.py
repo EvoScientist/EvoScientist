@@ -769,11 +769,16 @@ async def iter_with_stream_cancel(
     woken = False
 
     def _wake() -> None:
-        # Ctrl+C cancels the task itself: leave that cancel and its cleanup alone.
         nonlocal woken
-        if waiting is not None and waiting.cancelling() == already_cancelling:
+        if waiting is None:
+            return
+        if waiting.cancelling() == already_cancelling:
             woken = True
             waiting.cancel()
+        else:
+            # Ctrl+C, whose cleanup must not be cut, or a timeout in the source,
+            # which passes: look again.
+            loop.call_later(0.05, _wake)
 
     stop: RuntimeHandle[None] = RuntimeHandle(name="stream-stop")
     stop.add_done_callback(lambda _: loop.call_soon_threadsafe(_wake))
