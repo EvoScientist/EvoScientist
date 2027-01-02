@@ -291,8 +291,7 @@ def _sandbox_off(monkeypatch):
     from EvoScientist.sandbox import launcher, scope
 
     def clear():
-        sandbox._opted_in.cache_clear()
-        launcher.pick.cache_clear()
+        launcher._picked.cache_clear()
         sandbox._session_sandbox.cache_clear()
         sandbox._first_place.clear()
         scope._known_folder.cache_clear()

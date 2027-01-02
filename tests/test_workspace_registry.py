@@ -539,12 +539,85 @@ def test_register_workspace_route_sets_project_up(
     )
 
     assert response.status_code == 200
-    assert response.json() == {
+    body = response.json()
+    # The tests' sandbox is off.
+    assert body.pop("sandbox")["launcher"] is None
+    assert body == {
         "workspace_dir": workspace.key,
         "host": "0.0.0.0",
         "tunnel": tunnel,
     }
     assert registered == [SessionDirs(workspace)]
+
+
+class _Counted:
+    """A launcher that runs here and counts its per-session checks."""
+
+    name = "stand-in"
+
+    def __init__(self):
+        self.checks = 0
+
+    def probe(self):
+        return None
+
+    def check(self, scope):
+        self.checks += 1
+        return ()
+
+
+@pytest.fixture
+def _fresh_sandbox(monkeypatch, tmp_path):
+    from tests.fakes.sandbox import fresh_sandbox
+
+    yield from fresh_sandbox(monkeypatch, tmp_path)
+
+
+@pytest.mark.parametrize("case", ["readable", "unreadable", "config edited"])
+@pytest.mark.usefixtures("_fresh_sandbox")
+def test_register_workspace_route_answers_the_projects_sandbox(
+    server, secret, monkeypatch, workspace, case
+):
+    import EvoScientist.EvoScientist as agent_module
+    from EvoScientist import backends
+    from EvoScientist.EvoScientist import _ensure_config, _get_default_backend
+    from EvoScientist.sandbox import message
+    from tests.fakes.sandbox import use_launcher
+
+    async def register(dirs):
+        pass
+
+    monkeypatch.setattr(workspace_setup, "register_workspace", register)
+    launcher = use_launcher(monkeypatch, _Counted())
+    readable = case != "unreadable"
+    if case == "config edited":
+        # The server's graphs keep the config they started with; dangerous_mode
+        # set since then takes a restart, so the answer must not say it.
+        monkeypatch.setattr(agent_module, "_config", None)
+        assert not _ensure_config().dangerous_mode
+        monkeypatch.setenv("EVOSCIENTIST_DANGEROUS_MODE", "true")
+    if not readable:
+
+        def broken(*_a, **_k):
+            raise RuntimeError("git hung")
+
+        monkeypatch.setattr(backends, "session_sandbox_state", broken)
+
+    response = server.post(
+        "/api/workspaces", json={"workspace_dir": workspace.key}, headers=secret
+    )
+
+    assert response.status_code == 200
+    if not readable:
+        # Registered all the same; the client shows nothing for it.
+        assert "sandbox" not in response.json()
+        return
+    answered = message.answered(response.json()["sandbox"])
+    assert answered.badge == "sandbox: stand-in"
+    # The chat graph's backend reads the state the registration decided.
+    state = _get_default_backend(workspace).default._sandbox.state
+    assert answered == message.view(state)
+    assert launcher.checks == 1
 
 
 def test_register_workspace_route_reports_failed_setup(

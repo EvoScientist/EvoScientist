@@ -352,3 +352,56 @@ class TestRubricBadge:
         )
         assert "rubric: next" in text.plain
         assert text.spans
+
+
+class TestSandboxBadge:
+    @pytest.mark.parametrize(
+        ("badge", "style", "width"),
+        [
+            ("sandbox: bubblewrap", "class:status-bar-dim", 120),
+            ("sandbox: landlock", "class:status-bar-dim", 120),
+            # Off stands out: the full line went into the chat once.
+            ("sandbox: off", "class:status-bar-warn", 120),
+            # Left out of narrow bars, as the rubric badge is.
+            ("sandbox: off", None, 60),
+            # Not known yet: the agent is still loading.
+            (None, None, 120),
+        ],
+    )
+    def test_badge_says_where_commands_run(self, badge, style, width):
+        frags = build_status_fragments(
+            status_snapshot(), datetime.now(), width, sandbox_badge=badge
+        )
+        shown = [f for f in frags if f[1].startswith("sandbox:")]
+        assert shown == ([] if style is None else [(style, badge)])
+
+    @pytest.mark.parametrize(
+        ("badge", "kept"), [("sandbox: bubblewrap", False), ("sandbox: off", True)]
+    )
+    def test_a_running_sandbox_gives_way_on_a_full_bar(self, badge, kept):
+        """Without it the bar fits and keeps its colours; "off" stays, cut."""
+        import dataclasses
+
+        now, width = datetime.now(), 76  # the narrowest bar that shows badges
+        # Long enough that either badge overflows the bar.
+        snapshot = dataclasses.replace(
+            status_snapshot(), model_short="sonnet-4-6-with-a-tail"
+        )
+        full = build_status_fragments(snapshot, now, width, rubric_badge="goal: active")
+        assert len(full) > 1  # it fits
+
+        frags = build_status_fragments(
+            snapshot, now, width, rubric_badge="goal: active", sandbox_badge=badge
+        )
+
+        if kept:
+            # "Off" does not give way: the whole bar is cut to one string.
+            assert len(frags) == 1
+        else:
+            assert frags == full
+
+    def test_rich_text_carries_the_badge(self):
+        text = build_status_text(
+            status_snapshot(), datetime.now(), 120, sandbox_badge="sandbox: off"
+        )
+        assert "sandbox: off" in text.plain

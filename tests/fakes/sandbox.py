@@ -81,7 +81,6 @@ class StandIn:
 
 def use_launcher(monkeypatch, launcher):
     """Turn the sandbox on with ``launcher`` as this platform's only one."""
-    monkeypatch.setenv(sandbox.OPT_IN, "1")
     monkeypatch.setattr(launcher_mod, "LAUNCHERS", {sys.platform: [lambda: launcher]})
     return launcher
 

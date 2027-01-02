@@ -4683,16 +4683,24 @@ def sandboxed_shell(backend: Any) -> CustomSandboxBackend | None:
     return None
 
 
-def session_sandboxed(dirs: paths.SessionDirs, *, dangerous: bool) -> bool:
-    """Whether this process runs *dirs*' session sandboxed, for code that holds
-    no backend (a person's slash command): the state of the sandbox that a
-    :class:`CustomSandboxBackend` rooted at ``dirs.work_dir`` wraps commands in."""
+def session_sandbox_state(
+    dirs: paths.SessionDirs, *, dangerous: bool
+) -> sandbox.SandboxState:
+    """The state of the sandbox that a :class:`CustomSandboxBackend` rooted
+    at ``dirs.work_dir`` wraps commands in, for code that holds no backend:
+    the same cached object an agent build reads."""
     return sandbox.for_session(
         dirs.work_dir,
         dirs.workspace.skills_dir,
         dirs.sandbox_media_dir,
         dangerous=dangerous,
-    ).state.on
+    ).state
+
+
+def session_sandboxed(dirs: paths.SessionDirs, *, dangerous: bool) -> bool:
+    """Whether this process runs *dirs*' session sandboxed, for code that holds
+    no backend (a person's slash command)."""
+    return session_sandbox_state(dirs, dangerous=dangerous).on
 
 
 def sandboxed_work_dir(backend: Any) -> str | None:
@@ -4700,6 +4708,15 @@ def sandboxed_work_dir(backend: Any) -> str | None:
     :func:`sandboxed_shell`), else None."""
     shell = sandboxed_shell(backend)
     return shell.cwd.as_posix() if shell is not None else None
+
+
+def sandboxed_write_folders(backend: Any) -> list[str] | None:
+    """The other folders commands may write on a sandboxed run, named (see
+    :func:`EvoScientist.sandbox.message.write_folders`), else None."""
+    from .sandbox.message import write_folders
+
+    shell = sandboxed_shell(backend)
+    return None if shell is None else write_folders(shell.command_sandbox.state)
 
 
 def _routed_file_path(

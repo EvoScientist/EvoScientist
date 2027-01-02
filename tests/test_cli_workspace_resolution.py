@@ -285,9 +285,16 @@ def _run_prompt(
 
 
 def test_one_shot_resume_uses_thread_workspace(monkeypatch, tmp_path):
+    from EvoScientist.sandbox.message import View
+
     launch, other = tmp_path / "launch", tmp_path / "other"
     launch.mkdir()
     monkeypatch.chdir(launch)
+    # The server started for the thread's folders is sandboxed otherwise.
+    monkeypatch.setattr(
+        "EvoScientist.cli.sandbox_notice.server_line",
+        lambda **_k: View(None, None, "The background server: Sandbox: off."),
+    )
 
     got = _run_prompt(
         monkeypatch,
@@ -302,8 +309,9 @@ def test_one_shot_resume_uses_thread_workspace(monkeypatch, tmp_path):
     assert Path(got["agent_work_dir"]) == other.resolve()
     assert got["run_dirs"] == restored
     assert got["synced"] == [restored]
-    # The server is started once, for the thread's folders.
+    # The server is started once, for the thread's folders, and named.
     assert got["prespawned"] == []
+    assert any("The background server" in line for line in got["printed"])
 
 
 def test_one_shot_in_process_opens_the_checkpointer_for_the_agent(
@@ -414,6 +422,45 @@ def test_one_shot_new_thread_keeps_launch_dirs(monkeypatch, tmp_path):
     assert got["run_dirs"] == SessionDirs(Workspace(tmp_path))
     assert got["prespawned"] == [SessionDirs(Workspace(tmp_path))]
     assert got["synced"] == []
+
+
+@pytest.mark.parametrize(
+    ("backend", "on_server", "off"),
+    [
+        ("local", False, True),
+        ("langgraph_server", True, False),
+        # The server did not come up: the turns run in this process.
+        ("langgraph_server", False, True),
+    ],
+    ids=["local", "server", "server fell back"],
+)
+def test_one_shot_says_the_sandbox_of_the_process_running_its_turns(
+    monkeypatch, tmp_path, caplog, backend, on_server, off
+):
+    """This process's sandbox is off (the tests' default); the server's
+    registration answered "on"."""
+    from EvoScientist.langgraph_dev import manager
+    from EvoScientist.langgraph_dev.registration import ServerExposure
+    from EvoScientist.sandbox import message
+    from EvoScientist.sandbox.state import SandboxState
+
+    monkeypatch.chdir(tmp_path)
+    on = message.answer(SandboxState("bubblewrap", None, None, None, ""))
+    monkeypatch.setattr(
+        manager, "SERVER_EXPOSURE", ServerExposure.of("127.0.0.1", False, on)
+    )
+    with caplog.at_level("WARNING", logger="EvoScientist.cli.commands"):
+        _run_prompt(
+            monkeypatch,
+            _config(),
+            thread_id=None,
+            stored=None,
+            backend=backend,
+            executes_on_server=on_server,
+        )
+
+    # Logged when off, never printed next to the answer.
+    assert any(m.startswith("Sandbox: off.") for m in caplog.messages) is off
 
 
 def test_webui_mode_run_works_in_root(monkeypatch, tmp_path):

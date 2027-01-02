@@ -303,7 +303,9 @@ async def register_workspace(request: Request) -> JSONResponse:
     with ``{"workspace_dir": <key>, "host": <bind address>, "tunnel":
     <bool>}`` (whether it has a public tunnel): the client warns when the
     server, which serves every project, can be reached from other machines.
-    A folder that does not exist is
+    ``sandbox`` is the sandbox the project's sessions get in this server
+    (:func:`~EvoScientist.sandbox.message.answer`), left out when it cannot
+    be read. A folder that does not exist is
     refused, and never created; a setup that fails answers ``500`` (a project
     that was not registered stays unregistered). Needs the local secret.
     """
@@ -326,6 +328,15 @@ async def register_workspace(request: Request) -> JSONResponse:
     # boundary lets requests through.
     cfg = await asyncio.to_thread(get_effective_config)
     exposure = {"host": cfg.langgraph_dev_host, "tunnel": tunnel_host() is not None}
+    # Before the setup, whose chat graph build then reads the same cached
+    # state, with the config the graphs were built with (a dangerous_mode set
+    # since then applies after a restart).
+    from EvoScientist.EvoScientist import _ensure_config
+
+    graphs_cfg = await asyncio.to_thread(_ensure_config)
+    sandbox = await asyncio.to_thread(
+        _sandbox_answer, workspace, graphs_cfg.dangerous_mode
+    )
     try:
         async with workspace_setup.registration_lock():
             if (refused := await _moving_away(workspace)) is not None:
@@ -338,7 +349,30 @@ async def register_workspace(request: Request) -> JSONResponse:
         return JSONResponse(
             {"error": "setup_failed", "detail": str(exc)}, status_code=500
         )
-    return JSONResponse({"workspace_dir": workspace.key} | exposure)
+    answer = {"workspace_dir": workspace.key} | exposure
+    if sandbox is not None:
+        answer["sandbox"] = sandbox
+    return JSONResponse(answer)
+
+
+def _sandbox_answer(workspace: Workspace, dangerous: bool) -> dict | None:
+    """The sandbox of *workspace*'s sessions in this server, for the client
+    to show; None, which leaves it out, when its folder is missing or the
+    state cannot be read."""
+    from EvoScientist.backends import session_sandbox_state
+    from EvoScientist.paths import SessionDirs
+    from EvoScientist.sandbox import message
+
+    if not workspace.root.is_dir():
+        return None
+    try:
+        state = session_sandbox_state(SessionDirs(workspace), dangerous=dangerous)
+        return message.answer(state)
+    except Exception:
+        logger.warning(
+            "Could not read the sandbox of %s.", workspace.key, exc_info=True
+        )
+        return None
 
 
 async def _moving_away(workspace: Workspace) -> JSONResponse | None:

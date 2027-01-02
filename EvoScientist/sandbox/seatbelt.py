@@ -12,26 +12,15 @@ import subprocess
 from collections.abc import Iterable
 from pathlib import Path
 
-from .launcher import Wrapped, make_missing_folders
-from .scope import (
-    EVO_ROLES,
-    LISTED_ROLES,
-    Entry,
-    Role,
-    WriteScope,
-    is_kept,
-    way,
-)
-from .state import Code, Reason
+from .launcher import MAY_BE_REMADE, Wrapped, make_missing_folders
+from .scope import EVO_ROLES, LISTED_ROLES, Entry, WriteScope, is_kept, way
+from .state import Code, Note, Reason
 
 # By its full path: a command could put another one on PATH.
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 _PROBE_TIMEOUT = 10.0
 # sandbox-exec's exit code when macOS refuses to apply a profile.
 _CANNOT_APPLY = 71
-# A command may remove these and make them again (a clone, a new venv). They are
-# looked up once per session, so a link in their place opens nothing.
-_MAY_BE_REMADE = (Role.GIT, Role.AGENT_ENV)
 
 # The last rule that matches decides. PyTorch's OpenMP library registers itself
 # in a file in /tmp and warns on every run when it cannot. ps is setuid, and
@@ -54,7 +43,6 @@ class Seatbelt:
     """The launcher for macOS (see :class:`~.launcher.Launcher`)."""
 
     name = "seatbelt"
-    skipped: tuple[Reason, ...] = ()
 
     def probe(self) -> Reason | None:
         try:
@@ -89,7 +77,7 @@ class Seatbelt:
             failure = f"exits {result.returncode} at start: {said}"
         return Reason(Code.SANDBOX_EXEC_FAILED, f"{SANDBOX_EXEC} {failure}")
 
-    def check(self, scope: WriteScope) -> tuple[str, ...]:
+    def check(self, scope: WriteScope) -> tuple[Note, ...]:
         return ()
 
     def refusal(self, scope: WriteScope) -> None:
@@ -97,11 +85,7 @@ class Seatbelt:
         may be a link."""
 
     def wrap(self, argv: list[str], scope: WriteScope, cwd: Path) -> Wrapped:
-        make_missing_folders(
-            e
-            for e in (*scope.writable, *scope.reopened)
-            if e.role not in _MAY_BE_REMADE
-        )
+        make_missing_folders((*scope.writable, *scope.reopened))
         return Wrapped([SANDBOX_EXEC, *arguments(scope), *argv])
 
 
@@ -155,7 +139,7 @@ def arguments(scope: WriteScope) -> list[str]:
     fixed = [
         part
         for entry in (*scope.writable, *scope.protected, *scope.reopened)
-        if entry.role not in _MAY_BE_REMADE
+        if entry.role not in MAY_BE_REMADE
         and (_inside(entry.path, evo) or not _inside(entry.path, extras))
         for part in way(entry.link or entry.path)
     ]

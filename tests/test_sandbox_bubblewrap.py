@@ -31,7 +31,7 @@ from EvoScientist.sandbox.scope import (
     listed_files,
     resolved,
 )
-from EvoScientist.sandbox.state import Code
+from EvoScientist.sandbox.state import Code, Note, NoteKind
 from tests.fakes.sandbox import (
     LINKED_ENTRIES,
     POSIX,
@@ -82,7 +82,6 @@ def home(monkeypatch, tmp_path):
 def _turn_on(monkeypatch):
     """bubblewrap as the only launcher, so these tests never run under the
     Landlock fallback where bubblewrap cannot start."""
-    monkeypatch.setenv(sandbox.OPT_IN, "1")
     monkeypatch.setattr(
         launcher_mod, "LAUNCHERS", {"linux": [launcher_mod._bubblewrap]}
     )
@@ -258,6 +257,8 @@ def test_missing_paths_are_made_before_the_launch(tmp_path, home, workspace_is_h
         evo_folders(tmp_path),
         SessionFolders(ws, ws / "skills", ws / "media"),
         "~/data/new",
+        git_dir=tmp_path / "repo" / ".git",
+        agent_env=tmp_path / "repo" / ".venv",
     )
 
     wrapped = bw.Bubblewrap().wrap(["true"], scope, ws)
@@ -270,6 +271,9 @@ def test_missing_paths_are_made_before_the_launch(tmp_path, home, workspace_is_h
     # also when the workspace holds it.
     for missing in (
         ws / "skills",
+        # An empty one would be in the way of a clone or a new environment.
+        tmp_path / "repo" / ".git",
+        tmp_path / "repo" / ".venv",
         home / ".netrc",
         home / ".ssh",
         home / ".config/git",
@@ -404,8 +408,13 @@ def test_a_linked_start_up_file_keeps_the_sandbox_on_and_is_named(
     args = bw.arguments(["true"], scope, [])
 
     assert checked == (
-        f"{startup.path} is a link in a folder commands may write, so a command "
-        "can replace it.",
+        Note(
+            NoteKind.LINKED_STARTUP,
+            f"{startup.path} is a link in a folder commands may write, so a "
+            "command can replace it.",
+            startup.path,
+            startup.kind is Kind.DIR,
+        ),
     )
     assert bw.Bubblewrap().refusal(scope) is None
     # What it leads to stays read-only, unless that is the workspace itself.
@@ -426,8 +435,14 @@ def test_a_linked_zdotdir_is_named_once_for_its_files(monkeypatch, tmp_path, hom
     checked = bw.Bubblewrap().check(scope)
 
     assert checked == (
-        f"{home / 'zdot'} is a link in a folder commands may write, so a command "
-        f"can replace it and change {zsh[0].link}.",
+        Note(
+            NoteKind.LINKED_STARTUP,
+            f"{home / 'zdot'} is a link in a folder commands may write, so a "
+            f"command can replace it and change {zsh[0].link}.",
+            home / "zdot",
+            # A folder on the way to the listed files.
+            True,
+        ),
     )
 
 
@@ -592,7 +607,7 @@ def test_an_extra_path_that_does_not_exist_is_refused(tmp_path, home):
         ("the official image", Code.OFFICIAL_IMAGE, False),
         ("no bwrap", Code.BWRAP_MISSING, False),
         ("a container", Code.IN_CONTAINER, False),
-        ("AppArmor's restriction", Code.USERNS_BLOCKED, True),
+        ("AppArmor's restriction", Code.APPARMOR_USERNS, True),
         ("anything else", Code.USERNS_BLOCKED, False),
     ],
 )
@@ -641,7 +656,6 @@ def test_the_state_says_why_bubblewrap_cannot_run(
     reason="the CI step that runs before bubblewrap's AppArmor profile is loaded",
 )
 def test_ubuntus_apparmor_restriction_hands_over_to_landlock(monkeypatch, tmp_path):
-    monkeypatch.setenv(sandbox.OPT_IN, "1")
     monkeypatch.setattr(launcher_mod, "LAUNCHERS", REAL_LAUNCHERS)
     work = tmp_path / "ws"
     work.mkdir()
@@ -649,10 +663,13 @@ def test_ubuntus_apparmor_restriction_hands_over_to_landlock(monkeypatch, tmp_pa
     reason = bw.Bubblewrap().probe()
     state = sandbox.for_session(work, None, None, dangerous=False).state
 
-    assert reason.code is Code.USERNS_BLOCKED
+    assert reason.code is Code.APPARMOR_USERNS
     assert "AppArmor" in reason.text
     assert state.launcher == "landlock"
-    assert "bubblewrap cannot start here (userns_blocked)" in state.notes[0]
+    assert state.skipped == (reason,)
+    from EvoScientist.sandbox import message
+
+    assert message.docs_link("ubuntu-apparmor") in message.describe(state)
 
 
 # --------------------------------------------------------------------------- #
@@ -733,7 +750,8 @@ def work(monkeypatch, tmp_path, home):
     """The sandbox on with the registered launcher, or a skip (a failure in
     the CI job) where bubblewrap cannot start."""
     _turn_on(monkeypatch)
-    launcher, reason = launcher_mod.pick()
+    picked = launcher_mod.pick()
+    launcher, reason = picked.launcher, picked.reason
     if launcher is None:
         if os.environ.get("EVO_TEST_BWRAP") == "required":
             pytest.fail(f"bubblewrap cannot start: {reason.text}")
@@ -932,6 +950,17 @@ def test_evoscientists_python_in_a_fixed_folder_stays_read_only(
     assert (big / "kept").exists()
     assert not (evo / "changed").exists()
     assert "Read-only file system" in result.output
+
+
+def test_a_real_bubblewrap_state_in_one_start_up_line(work):
+    from EvoScientist.sandbox import message
+
+    state = sandbox.for_session(work, None, None, dangerous=False).state
+
+    # bubblewrap keeps the workspace's own folders read-only, and the tests'
+    # shell has no python to leave out: nothing more to say.
+    assert message.describe(state) == "Sandbox: commands run under bubblewrap."
+    assert message.upgrade_notice(state) is None
 
 
 def test_a_listed_file_in_a_home_workspace_stays_as_it_is(home, work):

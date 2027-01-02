@@ -568,7 +568,20 @@ def cmd_interactive(
                 f"[red]failed:[/red] {escape(detail)}"
             )
 
+    def _show_sandbox() -> None:
+        # The build decided the session's sandbox (or the server answered
+        # it): the badge, and the full line once when it says more.
+        from .commands import print_sandbox
+        from .sandbox_notice import session_view, show_once
+
+        view = session_view(
+            state["dirs"], dangerous=config.dangerous_mode, gateway=graph_gateway
+        )
+        state["sandbox_badge"] = None if view is None else view.badge
+        show_once(view, state["sandbox_said"], print_sandbox)
+
     def _on_agent_loaded(agent: Any) -> None:
+        _show_sandbox()
         # The start-up refresh ran without an agent: read the thread's
         # checklists now that state can be read (the badge only; a turn may
         # already be building the rest of the status bar).
@@ -617,6 +630,10 @@ def cmd_interactive(
         "status_last_input_tokens": None,
         # Status-bar badge per thread: which acceptance checklists it holds.
         "rubric_badges": {},
+        # The session's sandbox, once its agent is loaded, and the "off"
+        # messages already shown.
+        "sandbox_badge": None,
+        "sandbox_said": set(),
     }
 
     def _on_status_after_compact(input_tokens: int) -> None:
@@ -758,6 +775,7 @@ def cmd_interactive(
             state["status_started_at"],
             width,
             rubric_badge=state["rubric_badges"].get(state["thread_id"]),
+            sandbox_badge=state["sandbox_badge"],
         )
         if agent_loader.is_pending:
             # Per-server ✓/✗ lines are printed above the prompt by
@@ -785,6 +803,7 @@ def cmd_interactive(
             state["status_started_at"],
             console.size.width,
             rubric_badge=state["rubric_badges"].get(state["thread_id"]),
+            sandbox_badge=state["sandbox_badge"],
         )
 
     async def _handle_stream_status_event(event_type: str, stream_state) -> None:
@@ -1158,6 +1177,8 @@ def cmd_interactive(
                             from ..EvoScientist import _ensure_config
 
                             agent_loader.adopt(ctx.agent)
+                            # /model does not wait for the first load.
+                            _show_sandbox()
                             cfg = _ensure_config()
                             model = cfg.model
                             state["status_base_snapshot"] = make_empty_status_snapshot(
@@ -1733,6 +1754,7 @@ def cmd_interactive(
                                 from ..EvoScientist import _ensure_config
 
                                 agent_loader.adopt(ctx.agent)
+                                _show_sandbox()
                                 cfg = _ensure_config()
                                 model = cfg.model
                                 state["status_base_snapshot"] = (

@@ -312,7 +312,7 @@ _SHELL_GUIDELINES_REAL_PATHS_HEADER = """# Shell Execution Guidelines
 
 **Skills and memories in commands**: `/skills/` and `/memories/` exist only for the file tools. In commands, use the real folders: skills are in {skills_dirs} (the first that has a skill wins), memories in `{memories_dir}`. `/large_tool_results/` and `/conversation_history/` are folders in the work folder: in commands, leave out the leading `/`.
 
-**Sandbox**: Commands run in a sandbox. They can read anywhere, but write only in the work folder, `$TMPDIR` (not `/tmp`) and a few other folders. When a command must write elsewhere, write in the work folder instead, ask the user to add the folder to `sandbox_writable_paths` in their config, or, where a person approves commands, call `execute` again with `extra_write_paths`.{launcher}
+**Sandbox**: Commands run in an OS sandbox. They can read anywhere, but write only in the work folder, `$TMPDIR` (not `/tmp`){write_folders}.{protected} When a command must write elsewhere, write in the work folder instead, ask the user to add the folder to `sandbox_writable_paths` in their config (it applies after EvoScientist restarts), or, where a person approves commands, call `execute` again with `extra_write_paths`.{launcher}{repository}
 
 When using the `execute` tool for shell commands:
 
@@ -327,17 +327,38 @@ _SHELL_GUIDELINES_LAUNCHER = {
     ),
 }
 
+# Landlock grants the whole work folder, so it cannot keep these two read-only.
+_SHELL_GUIDELINES_PROTECTED = (
+    " The workspace's `skills/` and `media/` folders are read-only for commands: "
+    "where git tracks files in them, do not switch branches, pull, reset or stash."
+)
+_SHELL_GUIDELINES_UNPROTECTED = (
+    " The workspace's `skills/` and `media/` folders are not protected from "
+    "commands here: do not change them with commands."
+)
+
+
+_SHELL_GUIDELINES_REPOSITORY = (
+    " The work folder is a subfolder of the git repository `{repository}`, "
+    "whose other files are read-only for commands: do not switch branches, "
+    "reset or stash there."
+)
+
 
 @dataclass(frozen=True)
 class SandboxedRun:
     """What the prompt of a sandboxed run names: the work folder's real path,
     the skills folders in the order they are searched, the memories folder,
-    and the launcher."""
+    the launcher, the other folders commands may write (named, see
+    :func:`EvoScientist.sandbox.message.write_folders`) and the repository
+    the work folder is a subfolder of."""
 
     work_dir: str
     skills_dirs: tuple[str, ...]
     memories_dir: str
     launcher: str
+    write_folders: tuple[str, ...] = ()
+    repository: str | None = None
 
 
 def _sandboxed_shell_guidelines(run: SandboxedRun) -> str:
@@ -345,7 +366,18 @@ def _sandboxed_shell_guidelines(run: SandboxedRun) -> str:
         work_dir=run.work_dir,
         skills_dirs=", ".join(f"`{folder}`" for folder in run.skills_dirs),
         memories_dir=run.memories_dir,
+        write_folders="".join(f", {folder}" for folder in run.write_folders),
+        protected=(
+            _SHELL_GUIDELINES_UNPROTECTED
+            if run.launcher == "landlock"
+            else _SHELL_GUIDELINES_PROTECTED
+        ),
         launcher=_SHELL_GUIDELINES_LAUNCHER.get(run.launcher, ""),
+        repository=(
+            ""
+            if run.repository is None
+            else _SHELL_GUIDELINES_REPOSITORY.format(repository=run.repository)
+        ),
     )
     body = _shell_guidelines_core(
         None if run.launcher == "seatbelt" else "./output.log"

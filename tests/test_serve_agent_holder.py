@@ -372,6 +372,11 @@ async def test_serve_resume_callback_syncs_reloads_and_adopts_workspace():
     async def _sync_server(*_args, **_kwargs):
         call_order.append("sync")
 
+    from EvoScientist.sandbox.message import View
+
+    # The new workspace cannot be confined (Landlock, the home folder).
+    off = View(None, "workspace_holds_home", "Sandbox: off. Why.", "Notice.")
+    printed: list = []
     with (
         patch(
             "EvoScientist.cli.commands._register_project",
@@ -381,6 +386,8 @@ async def test_serve_resume_callback_syncs_reloads_and_adopts_workspace():
             "EvoScientist.cli.commands._load_agent",
             side_effect=_load_agent,
         ) as load_agent,
+        patch("EvoScientist.cli.sandbox_notice.session_view", return_value=off),
+        patch("EvoScientist.cli.commands.print_sandbox", side_effect=printed.append),
     ):
         await cb("new-tid", SessionDirs(Workspace("/new-ws")))
 
@@ -399,6 +406,7 @@ async def test_serve_resume_callback_syncs_reloads_and_adopts_workspace():
     assert state.agent is reloaded_agent
     assert runtime.thread_id == "new-tid"
     assert runtime.agent is reloaded_agent
+    assert printed == [off]
 
 
 async def test_serve_resume_forwards_resolved_backend_to_server_sync():

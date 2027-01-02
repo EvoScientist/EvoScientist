@@ -204,7 +204,7 @@ def _serve(ws: str, effective_port: int, effective_host: str, tunnel: bool) -> N
     console.print("[green]✓[/green] langgraph dev ready")
     from ..cli.commands import print_exposure_warnings
 
-    print_exposure_warnings(exposure, to=console)
+    print_exposure_warnings(exposure, to=console, sandbox=True)
     # The agent is built inside the server, so its own hint lands in the
     # server log; show it here.
     from ..agent_shell import setup_hint

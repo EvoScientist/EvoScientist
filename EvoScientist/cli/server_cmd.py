@@ -108,7 +108,7 @@ def start_background(workdir: str | None) -> None:
             "and keeps running for every EvoSci session until "
             "[bold]EvoSci server stop[/bold]."
         )
-    _print_server_notices()
+    _print_server_notices(sandbox=True)
 
 
 @server_app.command("status")
@@ -168,6 +168,8 @@ def server_status() -> None:
         if record.older:
             console.print(f"  [yellow]{escape(OLDER_SERVER_MESSAGE)}[/yellow]")
         if not record.older:
+            if record.phase == server_record.SERVING:
+                _print_sandbox(record)
             # An older release's server starts no ccproxy of its own.
             _print_ccproxy(config, record)
     else:
@@ -177,6 +179,35 @@ def server_status() -> None:
         )
     if running:
         _print_projects(langgraph_dev_url(port=port, host=host))
+
+
+def _print_sandbox(record) -> None:
+    """Show the server's sandbox, as its record has it: what holds for every
+    workspace it serves."""
+    from ..langgraph_dev import server_record
+    from ..sandbox import message
+
+    state = message.facts_state(record.fields.get(server_record.SANDBOX_KEY))
+    if state is None:
+        # The record says neither: a release before the sandbox facts, or a
+        # read that failed at start (logged in the server's log).
+        console.print(
+            "  sandbox:          [dim]not reported (a server from an older "
+            "release, or one that could not read it: see its log)[/dim]"
+        )
+        return
+    style = "green" if state.on else "yellow"
+    # The label already says it: "sandbox: off. <reason>".
+    words = message.describe(state).removeprefix("Sandbox: ")
+    # The terminal breaks it, not Rich: Rich would break inside the link.
+    console.print(
+        f"  sandbox:          [{style}]{escape(words)}[/{style}]", soft_wrap=True
+    )
+    if state.on:
+        console.print(
+            "                    [dim]A workspace the sandbox cannot confine still "
+            "runs without it; its session says so.[/dim]"
+        )
 
 
 def _print_ccproxy(config, record) -> None:

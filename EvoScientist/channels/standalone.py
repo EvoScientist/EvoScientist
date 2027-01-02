@@ -46,14 +46,31 @@ async def _create_standalone_agent(
     from ..cli.agent import _load_agent
 
     if config is None or backend == "langgraph_server":
-        return await asyncio.to_thread(
+        agent = await asyncio.to_thread(
             _load_agent, workspace=workspace, graph_gateway=graph_gateway
         )
-    config = copy.copy(config)
-    config.enable_async_subagents = False
-    return await asyncio.to_thread(
-        _load_agent, workspace=workspace, config=config, graph_gateway=graph_gateway
+    else:
+        config = copy.copy(config)
+        config.enable_async_subagents = False
+        agent = await asyncio.to_thread(
+            _load_agent, workspace=workspace, config=config, graph_gateway=graph_gateway
+        )
+    from ..gateway.types import runs_in_process
+
+    if config is None or not runs_in_process(graph_gateway):
+        return agent
+    # The turns run here (also when the server backend fell back to this
+    # process): this runner's own sandbox, logged only when off.
+    from ..backends import session_sandbox_state
+    from ..paths import SessionDirs
+    from ..sandbox.message import view
+
+    state = session_sandbox_state(
+        SessionDirs(workspace), dangerous=getattr(config, "dangerous_mode", False)
     )
+    if not state.on:
+        logger.warning(view(state).message)
+    return agent
 
 
 def _channel_trace_enabled(channel: Channel) -> bool:
@@ -318,7 +335,11 @@ def _ensure_standalone_dev_server(
         return
 
     from ..langgraph_dev import manager
-    from ..langgraph_dev.registration import ServerUnusableError, exposure_messages
+    from ..langgraph_dev.registration import (
+        ServerUnusableError,
+        exposure_messages,
+        sandbox_off,
+    )
     from ..paths import ensure_dirs
 
     ensure_dirs()
@@ -332,6 +353,9 @@ def _ensure_standalone_dev_server(
     # one too.
     for message in exposure_messages(manager.SERVER_EXPOSURE):
         logger.warning(message)
+    # The runner's turns run in the server: its sandbox is theirs.
+    if backend == "langgraph_server" and (off := sandbox_off(manager.SERVER_EXPOSURE)):
+        logger.warning(off.message)
 
 
 def run_standalone(

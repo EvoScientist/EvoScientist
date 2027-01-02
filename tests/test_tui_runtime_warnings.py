@@ -54,6 +54,77 @@ def _aborted(abort):
     return pytest.raises(ValueError, match="interrupted") if abort else nullcontext()
 
 
+@pytest.mark.parametrize(
+    ("launcher", "line", "shown"),
+    [
+        (None, "Sandbox: off. Why.", True),
+        ("landlock", "Sandbox: commands run under Landlock. Not protected: x/.", True),
+        ("bubblewrap", "Sandbox: commands run under bubblewrap.", False),
+    ],
+)
+async def test_the_sessions_sandbox_is_a_badge_and_once_a_chat_line_when_it_says_more(
+    monkeypatch, workspace, launcher, line, shown
+):
+    """A 20-second toast would be gone before it is read, and the badge
+    hides on narrow terminals: an "off" or a caveat goes into the chat, once."""
+    from EvoScientist.sandbox.message import View
+    from tests.fakes.tui import prepare_app, rubric_gateway, submit, system_lines
+
+    views = [View(launcher, None, line, None if launcher else "Notice.")]
+    app = await capture_app(monkeypatch, workspace)
+    monkeypatch.setattr(
+        "EvoScientist.cli.sandbox_notice.session_view", lambda *_a, **_k: views[-1]
+    )
+
+    def said(text: str) -> int:
+        return sum(text in s for s in system_lines(app))
+
+    # Wide enough for the status bar to show the badge.
+    async with app.run_test(size=(160, 24)) as pilot:
+        await app._agent_loader.await_ready()
+        await pilot.pause()
+        # What the start-up load shows by itself.
+        assert said(line) == shown
+        assert views[0].badge in str(app.query_one("#status").render())
+
+        # /new loads the agent again and reads the sandbox again: an
+        # unchanged message is not repeated, a changed one is shown.
+        prepare_app(app, workspace, rubric_gateway())
+        views.append(View(launcher, None, line, "Changed."))
+        await submit(app, "/new")
+        for _ in range(40):
+            await pilot.pause()
+            if said("Changed.") or (not shown and not app._busy):
+                break
+
+        assert said("Changed.") == shown, system_lines(app)
+
+
+async def test_a_session_with_the_agent_of_model_shows_the_sandbox(
+    monkeypatch, workspace
+):
+    """/model does not wait for the first load, and its agent replaces it."""
+    from EvoScientist.cli.tui_interactive import _sync_tui_command_completion
+    from EvoScientist.sandbox.message import View
+    from tests.fakes.tui import system_lines
+
+    app = await capture_app(monkeypatch, workspace)
+    monkeypatch.setattr(app, "_start_background_agent_load", lambda _dirs: None)
+    monkeypatch.setattr(
+        "EvoScientist.cli.sandbox_notice.session_view",
+        lambda *_a, **_k: View(None, None, "Sandbox: the line."),
+    )
+
+    async with app.run_test(size=(160, 24)) as pilot:
+        await _sync_tui_command_completion(
+            app, SimpleNamespace(agent=object()), None, None
+        )
+        await pilot.pause()
+
+        assert any("Sandbox: the line." in line for line in system_lines(app))
+        assert "sandbox: off" in str(app.query_one("#status").render())
+
+
 async def test_tui_session_runs_inside_the_context(monkeypatch, workspace, console):
     from EvoScientist.cli import tui_logging
 

@@ -35,6 +35,9 @@ class _StubApp:
         """Record channel startup requested by an adopted agent."""
         self.channel_starts += 1
 
+    def _show_sandbox(self) -> None:
+        pass
+
     def update_status_after_model_change(
         self,
         new_model: str,

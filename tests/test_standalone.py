@@ -47,17 +47,22 @@ def _patch_manager(monkeypatch, *, gateway_backend, default_workdir):
     return config, ensure_calls
 
 
-def test_ensure_dev_server_logs_server_exposure(monkeypatch, tmp_path, caplog):
+@pytest.mark.parametrize("sandbox", ["off", "on"])
+def test_ensure_dev_server_logs_server_exposure(monkeypatch, tmp_path, caplog, sandbox):
     import EvoScientist.langgraph_dev.manager as manager_mod
     from EvoScientist.langgraph_dev.registration import (
         ServerExposure,
         exposure_messages,
     )
+    from EvoScientist.sandbox.message import View
 
     config, _calls = _patch_manager(
         monkeypatch, gateway_backend="langgraph_server", default_workdir=str(tmp_path)
     )
-    exposure = ServerExposure.of("0.0.0.0", False)
+    view = View(
+        "bubblewrap" if sandbox == "on" else None, None, "Sandbox: the line.", None
+    )
+    exposure = ServerExposure("0.0.0.0", False, view)
     monkeypatch.setattr(manager_mod, "SERVER_EXPOSURE", exposure)
 
     with caplog.at_level("WARNING"):
@@ -66,6 +71,8 @@ def test_ensure_dev_server_logs_server_exposure(monkeypatch, tmp_path, caplog):
         )
 
     assert set(exposure_messages(exposure)) <= set(caplog.messages)
+    # The runner's turns run in the server: only a sandbox that is off is said.
+    assert ("Sandbox: the line." in caplog.messages) is (sandbox == "off")
 
 
 def test_ensure_dev_server_unusable_server_exits(monkeypatch, tmp_path):
@@ -123,7 +130,7 @@ def test_ensure_dev_server_spawns_on_local_backend_with_anthropic_oauth(
     ("backend", "async_subagents"), [("local", False), ("langgraph_server", True)]
 )
 async def test_standalone_agent_runs_subagents_in_turn_on_local_backend(
-    monkeypatch, workspace, backend, async_subagents
+    monkeypatch, workspace, caplog, backend, async_subagents
 ):
     import EvoScientist.EvoScientist as agent_module
 
@@ -133,17 +140,23 @@ async def test_standalone_agent_runs_subagents_in_turn_on_local_backend(
         agent_module, "create_cli_agent", lambda **kwargs: built.update(kwargs)
     )
 
-    await standalone._create_standalone_agent(workspace, config, backend)
+    with caplog.at_level("WARNING"):
+        await standalone._create_standalone_agent(workspace, config, backend)
 
     # No config passed: the build uses the user's (async sub-agents on).
     agent_config = built["config"] if built["config"] is not None else config
     assert agent_config.enable_async_subagents is async_subagents
     assert config.enable_async_subagents is True
+    # No server gateway: the turns run here, also on the server backend when
+    # its server did not come up, so this runner's sandbox (off in the
+    # tests) is logged.
+    off = [m for m in caplog.messages if m.startswith("Sandbox: off.")]
+    assert len(off) == 1
 
 
 @pytest.mark.parametrize("backend", ["local", "langgraph_server"])
 async def test_standalone_builds_no_agent_for_the_server_gateway(
-    monkeypatch, workspace, backend
+    monkeypatch, workspace, caplog, backend
 ):
     import EvoScientist.EvoScientist as agent_module
     from EvoScientist.gateway.server import LangGraphServerGateway
@@ -154,12 +167,15 @@ async def test_standalone_builds_no_agent_for_the_server_gateway(
     monkeypatch.setattr(agent_module, "apply_config_to_env", lambda _cfg: None)
     gateway = SimpleNamespace(execute_gateway=object.__new__(LangGraphServerGateway))
 
-    agent = await standalone._create_standalone_agent(
-        workspace, SimpleNamespace(enable_async_subagents=True), backend, gateway
-    )
+    with caplog.at_level("WARNING"):
+        agent = await standalone._create_standalone_agent(
+            workspace, SimpleNamespace(enable_async_subagents=True), backend, gateway
+        )
 
     assert agent is None
     assert built == []
+    # The server's registration answer covers its turns.
+    assert not any(m.startswith("Sandbox: off.") for m in caplog.messages)
 
 
 def test_run_standalone_dev_server_falls_back_to_cwd(monkeypatch):

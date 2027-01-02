@@ -553,7 +553,8 @@ class EvoScientistConfig:
     # environment variable sets it, so a workspace ``.env`` cannot widen it.
     backend_allowed_origins: str = ""
 
-    # Dangerous mode: real-filesystem access (no workspace confinement). The agent
+    # Dangerous mode: real-filesystem access (no workspace confinement, no
+    # command sandbox). The agent
     # operates on real absolute paths anywhere on disk; the privileged-command
     # blocklist (sudo/chmod/dd/...) still applies. Implies auto_approve.
     dangerous_mode: bool = False

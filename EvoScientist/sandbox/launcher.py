@@ -13,14 +13,15 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 from .. import uv_tool
-from .scope import Entry, Kind, WriteScope
-from .state import Code, Reason
+from .scope import Entry, Kind, Role, WriteScope
+from .state import Code, Note, Reason
 
 logger = logging.getLogger(__name__)
 
@@ -67,14 +68,12 @@ class Wrapped:
 
 class Launcher(Protocol):
     name: str
-    # Set by pick(): the reasons of the launchers tried before this one.
-    skipped: tuple[Reason, ...]
 
     def probe(self) -> Reason | None:
         """None when this machine can run the launcher, else why not.
         Called once per process."""
 
-    def check(self, scope: WriteScope) -> Reason | tuple[str, ...]:
+    def check(self, scope: WriteScope) -> Reason | tuple[Note, ...]:
         """Whether the launcher can confine this session's scope: a reason
         turns the sandbox off for the session (a workspace that holds the
         home folder or EvoScientist's own folders), otherwise the notes
@@ -95,6 +94,11 @@ class Launcher(Protocol):
         :class:`SandboxRefused` when the command cannot be confined."""
 
 
+# A command may remove these and make them again (a clone, a new venv). They are
+# looked up once per session, so a link in their place opens nothing.
+MAY_BE_REMADE = (Role.GIT, Role.AGENT_ENV)
+
+
 def make_missing_folders(entries: Iterable[Entry]) -> None:
     """Create the missing folders among ``entries`` before the launch, or
     leave one out when it cannot be (logged at debug level); nothing is
@@ -102,10 +106,13 @@ def make_missing_folders(entries: Iterable[Entry]) -> None:
 
     A missing ``sandbox_writable_paths`` entry cannot be told from a file, so
     it is created as a folder too. A missing writable file (``known_hosts``)
-    is not created.
+    is not created, nor a ``MAY_BE_REMADE`` folder: an empty one would be in
+    the way of a clone (`git clone <url> .`, `[ -d .git ] || git init`).
     """
     for entry in entries:
-        if entry.kind is Kind.DIR and not os.path.lexists(entry.path):
+        if entry.kind is not Kind.DIR or entry.role in MAY_BE_REMADE:
+            continue
+        if not os.path.lexists(entry.path):
             try:
                 os.makedirs(entry.path, exist_ok=True)
             except OSError as exc:
@@ -138,37 +145,65 @@ LAUNCHERS: dict[str, list[Callable[[], Launcher]]] = {
 }
 
 
+@dataclass(frozen=True)
+class Picked:
+    """The launcher this process uses (None: ``reason`` says why there is
+    none), and the reasons of the launchers tried before it decided."""
+
+    launcher: Launcher | None
+    reason: Reason | None
+    skipped: tuple[Reason, ...] = ()
+
+
+_pick_lock = threading.Lock()
+
+
+def pick() -> Picked:
+    """The launcher this process uses, or why there is none: decided once,
+    also when two threads ask first (a TUI reads the server's line while it
+    builds the agent), so each launcher is probed once."""
+    with _pick_lock:
+        return _picked()
+
+
 @functools.cache
-def pick() -> tuple[Launcher | None, Reason | None]:
+def _picked() -> Picked:
     """The launcher this process uses, or why there is none.
 
-    When no launcher can run, the last one's code is given, with the
-    distinct texts of every launcher tried: Landlock's reason alone would
-    hide how to get bubblewrap running. A launcher's text says why it cannot
-    run and how to fix that; that commands then run unconfined is said once
-    here, since a launcher tried later may still run them.
+    When no launcher can run, the reason is the last one's, and the earlier
+    ones are ``skipped``: Landlock's reason alone would hide how to get
+    bubblewrap running. A launcher's text says why it cannot run and how to
+    fix that; that commands then run unconfined is said once here, since a
+    launcher tried later may still run them.
     """
     factories = LAUNCHERS.get(sys.platform, [])
     if factories and uv_tool.docker_image():
-        return None, Reason(
-            Code.OFFICIAL_IMAGE,
-            "EvoScientist runs in its official Docker image, where the "
-            "container is the boundary, so commands run without a sandbox.",
+        return Picked(
+            None,
+            Reason(
+                Code.OFFICIAL_IMAGE,
+                "EvoScientist runs in its official Docker image, where the "
+                "container is the boundary, so commands run without a sandbox.",
+            ),
         )
-    reason = Reason(
-        Code.NO_LAUNCHER,
-        f"No sandbox launcher exists for this platform ({sys.platform}) yet.",
-    )
-    skipped: list[Reason] = []
+    tried: list[Reason] = []
     for factory in factories:
         launcher = factory()
         refused = launcher.probe()
         if refused is None:
-            launcher.skipped = tuple(skipped)
-            return launcher, None
-        skipped.append(refused)
-    if skipped:
-        texts = [*dict.fromkeys(r.text for r in skipped)]
-        texts.append("Commands run without the sandbox.")
-        reason = Reason(skipped[-1].code, " ".join(texts))
-    return None, reason
+            return Picked(launcher, None, tuple(tried))
+        tried.append(refused)
+    if not tried:
+        return Picked(
+            None,
+            Reason(
+                Code.NO_LAUNCHER,
+                f"No sandbox launcher exists for this platform ({sys.platform}) yet.",
+            ),
+        )
+    last = tried.pop()
+    return Picked(
+        None,
+        Reason(last.code, f"{last.text} Commands run without the sandbox."),
+        tuple(tried),
+    )

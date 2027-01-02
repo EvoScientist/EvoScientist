@@ -160,6 +160,29 @@ def test_register_folder_returns_server_exposure(
     assert (answered.public_host is not None, answered.tunnel) == (public, tunnel)
 
 
+@pytest.mark.parametrize("answered", ["off", "older server", "garbled"])
+def test_register_folder_returns_the_projects_sandbox(
+    monkeypatch, secret, tmp_path, answered
+):
+    from EvoScientist.sandbox import message
+    from EvoScientist.sandbox.state import Code, Reason, SandboxState
+
+    state = SandboxState(None, Reason(Code.NO_LAUNCHER, "Why."), None, None, "")
+    sandbox = {
+        "off": message.answer(state),
+        "older server": None,
+        "garbled": {"line": 3},
+    }[answered]
+    body = {"workspace_dir": "x"} | ({} if sandbox is None else {"sandbox": sandbox})
+    _answer(monkeypatch, 200, body)
+
+    exposure = real_register(Workspace(tmp_path), url=URL)
+
+    expected = message.view(state) if answered == "off" else None
+    assert exposure.sandbox == expected
+    assert registration.sandbox_off(exposure) == expected
+
+
 @pytest.mark.parametrize(
     ("status", "body", "error", "match"),
     [
@@ -660,6 +683,33 @@ def test_dangerous_flag_note_for_webui():
     settings.record_env_origin("EVOSCIENTIST_DANGEROUS_MODE", "cli")
     note = commands.dangerous_flag_note("langgraph_server", webui=True)
     assert "has no effect here" in note
+
+
+@pytest.mark.parametrize(
+    ("backend", "named"), [("local", True), ("langgraph_server", False)]
+)
+def test_tui_notices_name_a_server_sandboxed_otherwise(monkeypatch, backend, named):
+    """The server runs in dangerous_mode, this session does not. On the server
+    backend the session's turns run there too, and its own line says so."""
+    from EvoScientist import sandbox
+    from EvoScientist.cli.tui_interactive import _agent_shell_notices
+    from EvoScientist.langgraph_dev import manager, server_record
+
+    facts = sandbox.process_facts(dangerous=True)
+    monkeypatch.setattr(
+        manager,
+        "read_record",
+        lambda **_k: manager.ServerRecord(
+            pid=1,
+            port=6174,
+            host="127.0.0.1",
+            fields={server_record.SANDBOX_KEY: facts},
+        ),
+    )
+
+    notices = _agent_shell_notices(backend, dangerous=False)
+
+    assert any(n.startswith("The background server") for n in notices) is named
 
 
 def test_tui_notices_name_config_drift(monkeypatch):

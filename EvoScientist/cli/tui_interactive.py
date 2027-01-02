@@ -131,10 +131,14 @@ def _shorten_path(path: str) -> str:
     return _sp(path)
 
 
-def _agent_shell_notices(backend: str | None = None) -> list[str]:
+def _agent_shell_notices(
+    backend: str | None = None, *, dangerous: bool = False
+) -> list[str]:
     """The server's ccproxy missing, the server's drift warnings, a server
-    unavailable for this project, one reachable from other machines and where
-    a ``--dangerous`` flag applies (for turns on *backend*), when they apply.
+    unavailable for this project, one reachable from other machines, where
+    a ``--dangerous`` flag applies (for turns on *backend*) and, for turns
+    that run here, the server's sandbox when it differs from this session's
+    (*dangerous* is this session's ``dangerous_mode``), when they apply.
 
     They also go to the terminal, which Textual hides while the app runs, so
     the TUI shows them as notifications. The agent shell's setup hint is
@@ -168,6 +172,11 @@ def _agent_shell_notices(backend: str | None = None) -> list[str]:
         unavailable,
         dangerous_flag_note(backend),
     ]
+    if backend != "langgraph_server":
+        from .sandbox_notice import server_line
+
+        server = server_line(dangerous=dangerous)
+        notices.append(None if server is None else server.line)
     exposure = exposure_messages(lg_manager.SERVER_EXPOSURE)
     return [n for n in notices if n is not None] + exposure
 
@@ -353,6 +362,8 @@ async def _sync_tui_command_completion(
         update_model = getattr(app, "update_status_after_model_change", None)
         if callable(update_model):
             update_model(cfg.model, cfg.provider)
+        # /model does not wait for the first load, whose callback says it.
+        app._show_sandbox()
         app._schedule_channel_start()
 
     # Rebind the runtime whenever the agent OR thread_id may have moved
@@ -740,6 +751,10 @@ def run_textual_interactive(
             ] = []  # queued messages to send after current turn
             # Status-bar badge per thread: which acceptance checklists it holds.
             self._rubric_badges: dict[str, str | None] = {}
+            # The session's sandbox once its agent is loaded, and the "off"
+            # messages already shown.
+            self._sandbox_badge: str | None = None
+            self._sandbox_said: set[str] = set()
             self._comp_items: list = []
             self._comp_index: int = -1
             self._comp_base: str = ""
@@ -804,6 +819,7 @@ def run_textual_interactive(
             if _channels_is_running():
                 self._channel_runtime.bind(agent, self._conversation_tid)
             self._finish_loader_widget()
+            self._show_sandbox()
             self._render_status()
             # The start-up refresh ran without an agent: read the thread's
             # checklists now that state can be read (the badge only; a turn
@@ -812,6 +828,24 @@ def run_textual_interactive(
             self._background_tasks.add(task)
             task.add_done_callback(self._background_tasks.discard)
             self._schedule_channel_start()
+
+        def _show_sandbox(self) -> None:
+            """The badge, and the full line in the chat once when it says
+            more (off, or Landlock's caveats): a warning toast would be gone
+            in seconds."""
+            from .sandbox_notice import session_view, show_once
+
+            view = session_view(
+                self._dirs,
+                dangerous=config.dangerous_mode,
+                gateway=self._graph_gateway(),
+            )
+            self._sandbox_badge = None if view is None else view.badge
+
+            def show(said: Any) -> None:
+                self._append_system(said.message, style="yellow")
+
+            show_once(view, self._sandbox_said, show)
 
         def _on_agent_load_failure(self, exc: BaseException) -> None:
             self._append_system(f"Agent failed to load: {exc}", style="red")
@@ -1212,7 +1246,11 @@ def run_textual_interactive(
         async def _check_agent_shell(self) -> None:
             """Notify the notices from :func:`_agent_shell_notices`."""
             try:
-                notices = await asyncio.to_thread(_agent_shell_notices, gateway_backend)
+                notices = await asyncio.to_thread(
+                    _agent_shell_notices,
+                    gateway_backend,
+                    dangerous=config.dangerous_mode,
+                )
                 for message in notices:
                     # Paths may contain "[", which markup would eat.
                     self.notify(message, severity="warning", timeout=20, markup=False)
@@ -4802,6 +4840,7 @@ def run_textual_interactive(
                 self._status_started_at,
                 remaining_width,
                 rubric_badge=self._rubric_badges.get(self._conversation_tid),
+                sandbox_badge=self._sandbox_badge,
             )
             line = Text(no_wrap=True, overflow="crop")
             line.append_text(hint)

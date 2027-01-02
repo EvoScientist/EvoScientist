@@ -128,7 +128,7 @@ Remove `%USERPROFILE%\.local\bin` from your user `PATH` if no other tools live t
 
 ## Docker
 
-A pre-built image on [GitHub Container Registry](https://github.com/EvoScientist/EvoScientist/pkgs/container/evoscientist) bundles EvoScientist with the cross-platform channel extras (`all-channels`), `uv`, and Node.js/`npx` for MCP servers. File edits and shell commands stay confined to the volumes you mount. *(iMessage needs macOS's Messages.app and doesn't work in the container.)*
+A pre-built image on [GitHub Container Registry](https://github.com/EvoScientist/EvoScientist/pkgs/container/evoscientist) bundles EvoScientist with the cross-platform channel extras (`all-channels`), `uv`, and Node.js/`npx` for MCP servers. The container keeps the host out of reach: file edits and shell commands reach only the volumes you mount. Inside it no command sandbox runs (the container is the boundary), so the mounted workspace and data volume are guarded by approvals and the command checks; see the [sandbox guide](sandbox.md#docker). *(iMessage needs macOS's Messages.app and doesn't work in the container.)*
 
 ```bash
 mkdir -p workspace   # create first on Linux so Docker doesn't make it root-owned

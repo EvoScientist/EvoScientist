@@ -59,6 +59,9 @@ CCPROXY_CREATE_TIME_KEY = "ccproxy_create_time"
 # deploy``, the desktop app) and stops it: once that is gone, the server is
 # its leftover, which ``EvoSci server stop`` may stop.
 OWNER_PID_KEY = "owner_pid"
+# What holds for every session the server runs: dangerous_mode, the launcher
+# or why there is none (:func:`EvoScientist.sandbox.process_facts`).
+SANDBOX_KEY = "sandbox"
 
 # How far up from itself the server looks for the process its starter
 # started: on Windows ``langgraph.exe`` is a launcher whose child runs Python,
@@ -267,10 +270,26 @@ def record_ccproxy(pid: int, created: float | None) -> None:
     _written = record
 
 
+def _sandbox_facts() -> dict | None:
+    """The server's sandbox facts (:func:`~EvoScientist.sandbox.process_facts`);
+    None when they cannot be read, which leaves them out of the record. From
+    the config the graphs build with, not the file as it is now: an edit
+    since the first build reaches neither."""
+    from .. import sandbox
+    from ..EvoScientist import _ensure_config
+
+    try:
+        return sandbox.process_facts(dangerous=_ensure_config().dangerous_mode)
+    except Exception:
+        logger.warning("Could not read the server's sandbox.", exc_info=True)
+        return None
+
+
 def mark_serving() -> None:
     """Rewrite the record as ``serving``, once the server serves, with the
-    ``python`` and shell its agents got, for the drift checks. A failure is
-    logged only: a client finds the server answering all the same."""
+    ``python`` and shell its agents got, for the drift checks, and its
+    sandbox facts. A failure is logged only: a client finds the server
+    answering all the same."""
     from ..agent_shell import SIDECAR_KEY as BASH_KEY
     from ..agent_shell import sidecar_bash
     from ..setup.research_env import SIDECAR_KEY as PYTHON_KEY
@@ -285,6 +304,9 @@ def mark_serving() -> None:
         PYTHON_KEY: _resolved(agent_python),
         BASH_KEY: _resolved(sidecar_bash),
     }
+    facts = _sandbox_facts()
+    if facts is not None:
+        record[SANDBOX_KEY] = facts
     try:
         _write(record)
     except OSError:

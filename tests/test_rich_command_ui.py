@@ -328,6 +328,86 @@ class TestPhaseCMigrated:
         picker.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    ("launcher", "line", "count"),
+    [
+        # The tests' own sandbox: off, no launcher.
+        (None, "Sandbox: off.", 1),
+        ("landlock", "Sandbox: commands run under Landlock. Not protected: x/.", 1),
+        ("bubblewrap", "Sandbox: commands run under bubblewrap.", 0),
+    ],
+)
+def test_the_sandbox_is_a_badge_and_once_a_line_when_it_says_more(
+    monkeypatch, tmp_path, capsys, launcher, line, count
+):
+    """The toolbar shows the sandbox once the agent is loaded, and a line that
+    says more than the badge (off, or a caveat) is printed once, not again
+    after ``/new`` loads the agent again."""
+    from EvoScientist.cli import interactive
+    from EvoScientist.cli._agent_loader import BackgroundAgentLoader
+    from EvoScientist.config import EvoScientistConfig
+    from EvoScientist.gateway import RuntimeGateways
+    from EvoScientist.paths import SessionDirs, Workspace
+    from EvoScientist.sandbox.message import View
+
+    if launcher is not None:
+        monkeypatch.setattr(
+            "EvoScientist.cli.sandbox_notice.session_view",
+            lambda *_a, **_k: View(launcher, None, line),
+        )
+    monkeypatch.chdir(tmp_path)
+    store = FakeThreadStore(resolved_thread_id="tid", messages=[])
+    lines = ["/new"]
+    badges: list = []
+    loaded: list = []  # each finished load, after its callback ran
+
+    class CountedLoader(BackgroundAgentLoader):
+        def __init__(self, *args, on_success, **kwargs):
+            def counted(agent):
+                on_success(agent)
+                loaded.append(agent)
+
+            super().__init__(*args, on_success=counted, **kwargs)
+
+    async def typed(*_a, bottom_toolbar, **_kw):
+        # Until this prompt's load (the first one, then the one /new starts)
+        # has decided the sandbox: the badge reads the same both times.
+        wanted = 2 - len(lines)
+        for _ in range(500):
+            if len(loaded) >= wanted:
+                break
+            await asyncio.sleep(0.01)
+        fragments = bottom_toolbar()
+        badges.append([f for f in fragments if f[1].startswith("sandbox:")])
+        if lines:
+            return lines.pop(0)
+        raise EOFError
+
+    def gateways(*_a, **_kw):
+        gateway = FakeGraphGateway(thread_store=store)
+        return RuntimeGateways(graph_gateway=gateway, thread_store=store)
+
+    for name, fake in {
+        "PromptSession": lambda **_kw: SimpleNamespace(prompt_async=typed),
+        "patch_stdout": lambda **_kw: nullcontext(),
+        "get_checkpointer": nullcontext,
+        "_load_agent": lambda **_kw: object(),
+        "create_runtime_gateways_for_config": gateways,
+        "build_session_status_snapshot": AsyncMock(return_value=status_snapshot()),
+        "BackgroundAgentLoader": CountedLoader,
+    }.items():
+        monkeypatch.setattr(interactive, name, fake)
+    interactive.cmd_interactive(
+        dirs=SessionDirs(Workspace(tmp_path)), config=EvoScientistConfig()
+    )
+
+    shown = plain(capsys.readouterr().out)
+    assert len(loaded) == 2
+    assert [b[1] for b in badges[-1]] == [f"sandbox: {launcher or 'off'}"]
+    assert shown.count(line) == count
+    assert ("From v0.5.0" in shown) is (launcher is None)
+
+
 def test_a_session_shows_square_brackets(monkeypatch, tmp_path, capsys):
     from EvoScientist.cli import channel, interactive
     from EvoScientist.config import EvoScientistConfig

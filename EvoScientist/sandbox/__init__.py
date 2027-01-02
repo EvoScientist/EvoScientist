@@ -5,10 +5,7 @@ through :meth:`Sandbox.wrap` between ``agent_shell.prepare`` and ``Popen``.
 Reads and the network stay open; writes are limited to the session's
 :class:`~.scope.WriteScope`. A platform launcher (:mod:`.launcher`) enforces
 the scope; where none can run, the state is off with the reason and commands
-run as before.
-
-Until the sandbox is on by default, it runs only with ``EVOSCIENTIST_SANDBOX=1``
-in the environment EvoScientist (and its background server) started with.
+run as before. ``dangerous_mode`` is the only way to turn it off.
 """
 
 from __future__ import annotations
@@ -39,7 +36,15 @@ from .scope import (
     build_scope,
     resolved,
 )
-from .state import RESTART, Code, Reason, SandboxState
+from .state import (
+    DANGEROUS_TEXT,
+    RESTART,
+    Code,
+    Note,
+    NoteKind,
+    Reason,
+    SandboxState,
+)
 
 if TYPE_CHECKING:
     from ..agent_shell import ShellLaunch
@@ -50,6 +55,8 @@ __all__ = [
     "Entry",
     "Kind",
     "Launcher",
+    "Note",
+    "NoteKind",
     "Reason",
     "Role",
     "Sandbox",
@@ -60,12 +67,12 @@ __all__ = [
     "WriteScope",
     "agent_environment",
     "for_session",
-    "git_common_dir",
+    "git_folders",
+    "process_facts",
 ]
 
 logger = logging.getLogger(__name__)
 
-OPT_IN = "EVOSCIENTIST_SANDBOX"
 # A short folder: a Unix socket path is limited to about 100 bytes, and a
 # TMPDIR inside a deep workspace breaks multiprocessing managers on Python 3.12.
 TMP_ROOT = "/tmp"
@@ -76,16 +83,6 @@ TMP_ROOT = "/tmp"
 _MAX_SITE_ROOT = 46
 _GIT_TIMEOUT = 10
 _PYTHON_TIMEOUT = 10
-
-
-@functools.cache
-def _opted_in() -> bool:
-    value = os.environ.get(OPT_IN, "").strip()
-    if value and value != "1":
-        logger.warning(
-            f"{OPT_IN}={value!r} is ignored; set it to 1 to try the sandbox."
-        )
-    return value == "1"
 
 
 # --------------------------------------------------------------------------- #
@@ -217,16 +214,34 @@ def _ready_tmpdir(path: Path) -> None:
 # --------------------------------------------------------------------------- #
 # Per-session lookups
 # --------------------------------------------------------------------------- #
-def git_common_dir(work_dir: str | Path) -> Path | None:
+def git_folders(work_dir: str | Path) -> tuple[Path | None, Path | None]:
     """The repository's git folder for ``work_dir`` as git reports it (the
     main repository's for a worktree, ``.git/modules/...`` for a submodule),
-    or None outside a repository or without git."""
+    and the repository's top folder when ``work_dir`` is a subfolder of it
+    (None at a repository's, a worktree's or a submodule's top); both None
+    outside a repository or without git."""
     git = shutil.which("git")
     if git is None:
-        return None
+        return None, None
+    # Asked one at a time: a path may hold a newline, so two answers in one
+    # output could not be told apart.
+    common_dir = _rev_parse(git, work_dir, "--git-common-dir")
+    if not common_dir:
+        return None, None
+    # A relative answer is relative to the folder git ran in.
+    common = resolved(Path(work_dir) / common_dir)
+    prefix = (_rev_parse(git, work_dir, "--show-prefix") or "").strip("/")
+    if not prefix:
+        return common, None
+    return common, resolved(work_dir).parents[len(Path(prefix).parts) - 1]
+
+
+def _rev_parse(git: str, work_dir: str | Path, flag: str) -> str | None:
+    """What ``git rev-parse <flag>`` prints in ``work_dir``, without its final
+    newline; None when it fails."""
     try:
         result = subprocess.run(
-            [git, "rev-parse", "--git-common-dir"],
+            [git, "rev-parse", flag],
             cwd=str(work_dir),
             capture_output=True,
             stdin=subprocess.DEVNULL,
@@ -235,13 +250,11 @@ def git_common_dir(work_dir: str | Path) -> Path | None:
             timeout=_GIT_TIMEOUT,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        logger.debug(f"git rev-parse --git-common-dir in {work_dir}: {exc}")
+        logger.debug(f"git rev-parse {flag} in {work_dir}: {exc}")
         return None
-    out = result.stdout.strip()
-    if result.returncode != 0 or not out:
+    if result.returncode != 0:
         return None
-    # A relative answer is relative to the folder git ran in.
-    return resolved(Path(work_dir) / out)
+    return result.stdout.removesuffix("\n")
 
 
 def _git_name(work_dir: Path, found: Path) -> Path:
@@ -282,7 +295,8 @@ def _python_prefix(python: str, cwd: Path) -> str | None:
 def agent_environment(
     python: str | None, prefix: str | None, own_prefixes: Sequence[str]
 ) -> tuple[Path | None, str]:
-    """The agent's Python environment when it may be written, and why or why not.
+    """The agent's Python environment when it may be written, and why or why not
+    (no reason when the agent's shell has no ``python``).
 
     ``prefix`` is the ``sys.prefix`` the agent's ``python`` reports. A venv,
     a conda environment, or a Python installation this user owns (pyenv's)
@@ -291,7 +305,8 @@ def agent_environment(
     (``own_prefixes``: its venv and that venv's base) are not.
     """
     if python is None:
-        return None, "the agent's shell has no python"
+        # Nothing was left out, so there is nothing to say.
+        return None, ""
     if prefix is None:
         return None, f"{python} did not say where it is installed"
     root = Path(prefix)
@@ -360,45 +375,52 @@ class Sandbox:
         self.folders = folders
         self._dangerous = dangerous
         self._session: _Session | None = None
+        self._state: SandboxState | None = None
+        # The first read runs the git and Python lookups: the server's
+        # registration and its graph build may both make it.
+        self._state_lock = threading.Lock()
 
-    def _off(self, code: Code, text: str) -> SandboxState:
+    def _off(
+        self, code: Code, text: str, skipped: tuple[Reason, ...] = ()
+    ) -> SandboxState:
         return SandboxState(
             launcher=None,
             reason=Reason(code, text),
             scope=None,
             agent_python=None,
             agent_python_note="",
+            skipped=skipped,
         )
 
-    @functools.cached_property
+    @property
     def state(self) -> SandboxState:
         """Decided on first read, which is when an agent is built: the
         state picks the run's mode (real paths or the rewritten ones), so
         the git lookup, the commands' temporary folder and the launcher's
-        check run then, not at the first command."""
-        if not _opted_in():
-            return self._off(
-                Code.NOT_ENABLED,
-                f"The sandbox is not enabled yet. To try it, start EvoScientist with "
-                f"{OPT_IN}=1 (run `EvoSci server stop` first, so the background "
-                "server starts with it too).",
-            )
+        check run then, not at the first command. Read once also when two
+        threads read it first."""
+        if self._state is None:
+            with self._state_lock:
+                if self._state is None:
+                    self._state = self._decide()
+        return self._state
+
+    def _decide(self) -> SandboxState:
         if self._dangerous:
-            return self._off(
-                Code.DANGEROUS_MODE,
-                "dangerous_mode is on, so commands run without the sandbox.",
-            )
-        launcher, reason = pick()
+            return self._off(Code.DANGEROUS_MODE, DANGEROUS_TEXT)
+        picked = pick()
+        launcher, skipped = picked.launcher, picked.skipped
         if launcher is None:
-            assert reason is not None
-            return self._off(reason.code, reason.text)
+            assert picked.reason is not None
+            return self._off(picked.reason.code, picked.reason.text, skipped)
         try:
             tmpdir = _process_tmpdir()
         except OSError as exc:
             return self._off(
                 Code.TMPDIR_UNAVAILABLE,
                 f"Could not create the commands' temporary folder in {TMP_ROOT} "
-                f"({exc}). {_tmp_fix(exc)}, then {RESTART}.",
+                f"({exc.strerror or exc}). {_tmp_fix(exc)}, then {RESTART}.",
+                skipped,
             )
         from ..config.settings import load_config
         from ..setup.research_env import agent_python
@@ -410,7 +432,7 @@ class Sandbox:
         agent_env, note = agent_environment(
             python, prefix, (sys.prefix, sys.base_prefix)
         )
-        git_dir = git_common_dir(self.folders.work_dir)
+        git_dir, repository = git_folders(self.folders.work_dir)
         session = _Session(
             launcher=launcher,
             tmpdir=tmpdir,
@@ -431,7 +453,7 @@ class Sandbox:
         self._session = session
         checked = launcher.check(scope)
         if isinstance(checked, Reason):
-            return self._off(checked.code, checked.text)
+            return self._off(checked.code, checked.text, skipped)
         return SandboxState(
             launcher=launcher.name,
             reason=None,
@@ -439,6 +461,8 @@ class Sandbox:
             agent_python=agent_env,
             agent_python_note=note,
             notes=tuple(checked),
+            skipped=skipped,
+            repository=repository,
         )
 
     def _scope(self, extra: Sequence[str] = ()) -> WriteScope:
@@ -604,6 +628,32 @@ def _warn_moved(path: Path) -> None:
         f"through a link made since the session started. If that change is "
         f"wanted, {RESTART}."
     )
+
+
+def process_facts(*, dangerous: bool) -> dict:
+    """What holds for every session of this process, for the server's
+    record: ``dangerous_mode``, and without it the launcher (None when there
+    is none) with the reason and the launchers tried before. A workspace can
+    still run without the sandbox (Landlock and a workspace at the home
+    folder); only its own state says so."""
+    if dangerous:
+        return {
+            "dangerous_mode": True,
+            "launcher": None,
+            "code": Code.DANGEROUS_MODE.value,
+            "text": DANGEROUS_TEXT,
+            "skipped": [],
+        }
+    picked = pick()
+    facts: dict = {
+        "dangerous_mode": False,
+        "launcher": picked.launcher.name if picked.launcher is not None else None,
+        "skipped": [[r.code.value, r.text] for r in picked.skipped],
+    }
+    if picked.reason is not None:
+        facts["code"] = picked.reason.code.value
+        facts["text"] = picked.reason.text
+    return facts
 
 
 def _launcher_failed(name: str, exc: Exception) -> SandboxRefused:

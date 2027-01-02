@@ -14,6 +14,13 @@ Events:
   or when cloudflared could not create the tunnel, which adds a warning).
   ``owned`` is true when this command started the backend and stops it on
   exit, false when it attached to a running one and leaves it running.
+  ``sandbox_notice`` (an object: ``id``, ``text``) is there when the
+  workspace's commands run without a sandbox in the backend: ``text`` says
+  why, links the docs and what v0.5.0 changes; ``id`` changes whenever
+  ``text`` does, so an app that shows it once per ``id`` shows a new one
+  again. It is not in ``warnings``, which an app shows at every start;
+  under ``dangerous_mode`` the sandbox line joins the DANGEROUS MODE warning
+  instead.
   ``url`` is where the backend answers: this data folder's backend is
   attached to on whatever port it runs, which may differ from ``starting``'s
   ``port`` (``warnings`` then says so). ``workspace`` is the project this
@@ -104,7 +111,11 @@ from collections.abc import Iterator
 from typing import Any
 
 from ..langgraph_dev.assistants import chat_assistant_id
-from ..langgraph_dev.registration import ServerExposure, exposure_messages
+from ..langgraph_dev.registration import (
+    ServerExposure,
+    exposure_messages,
+    sandbox_off,
+)
 from ..paths import Workspace
 from ..setup.protocol import PROTOCOL, JsonEmitter, stdin_is_pipe, watch_stdin
 
@@ -330,6 +341,7 @@ class _Run:
                     return
         if hint is not None:
             warnings.append(hint)
+        notice = _sandbox_notice(exposure, warnings)
 
         fields: dict[str, Any] = {
             "url": lgm._base_url(self.port, self.host),
@@ -343,6 +355,8 @@ class _Run:
         }
         if tunnel:
             fields["public_url"] = public_url
+        if notice is not None:
+            fields["sandbox_notice"] = notice
         self.events("ready", **fields)
 
     def _register(self, ws: str) -> ServerExposure:
@@ -471,6 +485,30 @@ class _Run:
         finally:
             if self.job is not None:
                 self.job.close()
+
+
+def _sandbox_notice(
+    exposure: ServerExposure, warnings: list[str]
+) -> dict[str, str] | None:
+    """``ready.sandbox_notice`` when the workspace's sessions in the backend
+    run without a sandbox, else None. Under ``dangerous_mode`` the line joins
+    the DANGEROUS MODE warning, which the app shows at every start anyway; a
+    reused backend in ``dangerous_mode`` gets that warning here, since only a
+    started one has it already."""
+    from ..cli._constants import DANGEROUS_BANNER_LABEL, DANGEROUS_BANNER_MESSAGE
+    from ..sandbox.state import Code
+
+    off = sandbox_off(exposure)
+    if off is None:
+        return None
+    if off.code != Code.DANGEROUS_MODE:
+        return {"id": off.key, "text": off.message}
+    for i, warning in enumerate(warnings):
+        if warning.startswith(f"{DANGEROUS_BANNER_LABEL}:"):
+            warnings[i] = f"{warning} {off.line}"
+            return None
+    warnings.append(f"{DANGEROUS_BANNER_LABEL}: {DANGEROUS_BANNER_MESSAGE} {off.line}")
+    return None
 
 
 def _check_sign_in(config: Any) -> None:

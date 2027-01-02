@@ -182,23 +182,36 @@ class Checked(InPlace):
         return self.result
 
 
+def test_the_sandbox_is_on_by_default_where_a_launcher_runs(monkeypatch, tmp_path):
+    # Nothing set in the environment: the variable that turned it on in
+    # earlier releases is not read either way.
+    monkeypatch.delenv("EVOSCIENTIST_SANDBOX", raising=False)
+    use_launcher(monkeypatch, InPlace())
+    work = tmp_path / "ws"
+    work.mkdir()
+
+    state = sandbox.for_session(work, None, None, dangerous=False).state
+
+    assert (state.launcher, state.reason) == ("stand-in", None)
+    monkeypatch.setenv("EVOSCIENTIST_SANDBOX", "0")
+    other = tmp_path / "other"
+    other.mkdir()
+    assert sandbox.for_session(other, None, None, dangerous=False).state.on
+
+
 @pytest.mark.parametrize(
-    ("opt_in", "dangerous", "launchers", "tmp_ok", "code"),
+    ("dangerous", "launchers", "tmp_ok", "code"),
     [
-        (None, False, "in-place", True, Code.NOT_ENABLED),
-        ("true", False, "in-place", True, Code.NOT_ENABLED),
-        ("1", True, "in-place", True, Code.DANGEROUS_MODE),
-        ("1", False, "none", True, Code.NO_LAUNCHER),
-        ("1", False, "unavailable", True, Code.USERNS_BLOCKED),
-        ("1", False, "in-place", False, Code.TMPDIR_UNAVAILABLE),
-        ("1", False, "session refused", True, Code.WORKSPACE_HOLDS_HOME),
+        (True, "in-place", True, Code.DANGEROUS_MODE),
+        (False, "none", True, Code.NO_LAUNCHER),
+        (False, "unavailable", True, Code.USERNS_BLOCKED),
+        (False, "in-place", False, Code.TMPDIR_UNAVAILABLE),
+        (False, "session refused", True, Code.WORKSPACE_HOLDS_HOME),
     ],
 )
 def test_state_is_off_with_its_reason_and_the_launch_is_unchanged(
-    monkeypatch, tmp_path, opt_in, dangerous, launchers, tmp_ok, code
+    monkeypatch, tmp_path, dangerous, launchers, tmp_ok, code
 ):
-    if opt_in is not None:
-        monkeypatch.setenv(sandbox.OPT_IN, opt_in)
     table = {
         "in-place": [InPlace],
         "none": [],
@@ -222,10 +235,10 @@ def test_state_is_off_with_its_reason_and_the_launch_is_unchanged(
     assert not box.state.on
     assert box.state.reason.code is code
     if launchers == "unavailable":
-        # Every launcher's cause, then once what that means.
-        assert box.state.reason.text == (
-            "no bwrap blocked Commands run without the sandbox."
-        )
+        # The last launcher's cause and once what that means; the earlier
+        # ones kept apart, for the start-up line and its links.
+        assert box.state.reason.text == "blocked Commands run without the sandbox."
+        assert box.state.skipped == (sandbox.Reason(Code.BWRAP_MISSING, "no bwrap"),)
     from EvoScientist.agent_shell import ShellLaunch
 
     launch = ShellLaunch(args="echo hi", env=None)
@@ -247,7 +260,7 @@ def test_state_is_off_with_its_reason_and_the_launch_is_unchanged(
 )
 def test_a_tmpdir_that_cannot_be_created_names_the_cause(monkeypatch, error, fix):
     def mkdtemp(**kwargs):
-        raise OSError(error, os.strerror(error))
+        raise OSError(error, os.strerror(error), "/tmp/evo-x7q2")
 
     use_launcher(monkeypatch, InPlace())
     monkeypatch.setattr(sandbox.tempfile, "mkdtemp", mkdtemp)
@@ -256,6 +269,9 @@ def test_a_tmpdir_that_cannot_be_created_names_the_cause(monkeypatch, error, fix
 
     assert reason.code is Code.TMPDIR_UNAVAILABLE
     assert fix in reason.text
+    # The folder mkdtemp tried has a random name: in the text it would give
+    # the notice a new id at each start.
+    assert "evo-x7q2" not in reason.text
     # A background server keeps the old state until it is stopped.
     assert "EvoSci server stop" in reason.text
 
@@ -304,27 +320,100 @@ def test_the_tmpdir_folder_goes_into_a_short_inherited_tmpdir(
 
 
 def test_the_launchers_session_check_gives_the_states_notes(monkeypatch, tmp_path):
-    stand_in = use_launcher(monkeypatch, Checked(("skills/ stays writable",)))
+    note = sandbox.Note(sandbox.NoteKind.UNPROTECTED, "skills/ stays writable")
+    stand_in = use_launcher(monkeypatch, Checked((note,)))
     work = tmp_path / "ws"
     work.mkdir()
 
     state = sandbox.for_session(work, None, None, dangerous=False).state
 
     assert state.on
-    assert state.notes == ("skills/ stays writable",)
+    assert state.notes == (note,)
     assert stand_in.scopes == [state.scope]
 
 
-def test_a_project_env_file_cannot_turn_the_sandbox_on(monkeypatch, tmp_path):
+def test_two_first_reads_decide_the_state_once(monkeypatch, tmp_path):
+    """The server's registration and its graph build may read a new
+    session's state at once; its git and Python lookups run once."""
+    import threading
+
+    entered = threading.Event()
+    second = threading.Event()
+
+    class Slow(Checked):
+        def check(self, scope):
+            if entered.is_set():
+                second.set()
+            entered.set()
+            # Without the lock the second reader comes in here; with it, the
+            # first one goes on after the wait. Never red on a slow host.
+            second.wait(1)
+            return super().check(scope)
+
+    stand_in = use_launcher(monkeypatch, Slow(()))
+    work = tmp_path / "ws"
+    work.mkdir()
+    box = sandbox.for_session(work, None, None, dangerous=False)
+    states = []
+    readers = [threading.Thread(target=lambda: states.append(box.state)) for _ in "ab"]
+
+    readers[0].start()
+    assert entered.wait(5)
+    readers[1].start()
+    for reader in readers:
+        reader.join(5)
+
+    assert len(stand_in.scopes) == 1
+    assert states[0] is states[1]
+
+
+def test_two_first_picks_probe_the_launcher_once(monkeypatch):
+    """A TUI start reads the server's line while it builds the agent: both
+    ask which launcher runs, and it is probed once."""
+    import threading
+
+    entered = threading.Event()
+    second = threading.Event()
+    probes = []
+
+    class Slow(InPlace):
+        def probe(self):
+            probes.append(self)
+            if entered.is_set():
+                second.set()
+            entered.set()
+            # As above: without the lock the second caller probes too.
+            second.wait(1)
+            return None
+
+    monkeypatch.setattr(launcher_mod, "LAUNCHERS", {sys.platform: [Slow]})
+    picks = []
+    callers = [
+        threading.Thread(target=lambda: picks.append(launcher_mod.pick())) for _ in "ab"
+    ]
+
+    callers[0].start()
+    assert entered.wait(5)
+    callers[1].start()
+    for caller in callers:
+        caller.join(5)
+
+    assert len(probes) == 1
+    assert picks[0] is picks[1]
+
+
+def test_a_project_env_file_cannot_turn_the_sandbox_off(monkeypatch, tmp_path):
     from EvoScientist.config.settings import get_effective_config
 
     use_launcher(monkeypatch, InPlace())
-    monkeypatch.delenv(sandbox.OPT_IN)
+    monkeypatch.delenv("EVOSCIENTIST_DANGEROUS_MODE", raising=False)
     project = tmp_path / "project"
     project.mkdir()
     dotenv = project / ".env"
     dotenv.write_text(
-        f"{sandbox.OPT_IN}=1\nEVOSCIENTIST_LOG_LEVEL=debug\n", encoding="utf-8"
+        "EVOSCIENTIST_DANGEROUS_MODE=true\nEVOSCIENTIST_SANDBOX=0\n"
+        "EVOSCIENTIST_LOG_LEVEL=debug\n",
+        encoding="utf-8",
     )
     monkeypatch.chdir(project)
     # Undo conftest's stand-in, so the merge really reads this file; a server
@@ -337,11 +426,15 @@ def test_a_project_env_file_cannot_turn_the_sandbox_on(monkeypatch, tmp_path):
 
     merged = get_effective_config()
 
-    # The file was read: a key it may set applies.
+    # The file was read: a key it may set applies; dangerous_mode, the only
+    # way to turn the sandbox off, is not one.
     assert merged.log_level == "debug"
-    assert sandbox.OPT_IN not in os.environ
-    state = sandbox.for_session(project, None, None, dangerous=False).state
-    assert state.reason.code is Code.NOT_ENABLED
+    assert merged.dangerous_mode is False
+    assert "EVOSCIENTIST_DANGEROUS_MODE" not in os.environ
+    state = sandbox.for_session(
+        project, None, None, dangerous=merged.dangerous_mode
+    ).state
+    assert state.on
 
 
 # --------------------------------------------------------------------------- #
@@ -1260,6 +1353,7 @@ def test_each_backend_builder_hands_its_folders_to_the_sandbox(
         ("system", False),
         ("own venv", False),
         ("no prefix reported", False),
+        ("no python", False),
         pytest.param("own installation", False, marks=POSIX),
         pytest.param("installation", True, marks=POSIX),
         pytest.param("installation of another user", False, marks=POSIX),
@@ -1294,12 +1388,16 @@ def test_the_agents_environment(monkeypatch, tmp_path, layout, added):
     if layout == "own installation":  # the base of EvoScientist's venv
         base = str(prefix)
 
-    reported = None if layout == "no prefix reported" else str(prefix)
+    reported = None if layout in ("no prefix reported", "no python") else str(prefix)
+    if layout == "no python":
+        python = None
 
     env, note = sandbox.agent_environment(python, reported, (venv, base))
 
     assert (env == resolved(prefix)) if added else (env is None)
-    assert note
+    # Why it was left out, which the start-up line says; nothing was left out
+    # of a shell without python.
+    assert bool(note) is (layout != "no python")
 
 
 @POSIX
@@ -1623,9 +1721,27 @@ def test_the_git_common_folder(monkeypatch, tmp_path):
     _git(main, "worktree", "add", "-q", str(tmp_path / "wt"))
     _git(main, "submodule", "add", "-q", str(lib), "mod")
 
-    assert sandbox.git_common_dir(main / "sub") == resolved(main / ".git")
-    assert sandbox.git_common_dir(tmp_path / "wt") == resolved(main / ".git")
-    assert sandbox.git_common_dir(main / "mod") == resolved(
-        main / ".git" / "modules" / "mod"
+    (main / "sub" / "deep").mkdir()
+
+    # The repository's top is named only for a subfolder of it.
+    git = resolved(main / ".git")
+    assert sandbox.git_folders(main) == (git, None)
+    assert sandbox.git_folders(main / "sub") == (git, resolved(main))
+    assert sandbox.git_folders(main / "sub" / "deep") == (git, resolved(main))
+    assert sandbox.git_folders(tmp_path / "wt") == (git, None)
+    assert sandbox.git_folders(main / "mod") == (
+        resolved(main / ".git" / "modules" / "mod"),
+        None,
     )
-    assert sandbox.git_common_dir(outside) is None
+    assert sandbox.git_folders(outside) == (None, None)
+    if sys.platform != "win32":  # a Windows name cannot hold a newline
+        # A worktree gets its main repository's git folder as a full path.
+        odd = tmp_path / "re\npo"
+        odd.mkdir()
+        _git(odd, "init", "-q")
+        _git(odd, "commit", "-q", "--allow-empty", "-m", "x")
+        _git(odd, "worktree", "add", "-q", str(tmp_path / "odd-wt"))
+        assert sandbox.git_folders(tmp_path / "odd-wt") == (
+            resolved(odd / ".git"),
+            None,
+        )

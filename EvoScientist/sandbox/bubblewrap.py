@@ -26,8 +26,8 @@ from ._linux import (
     read_report,
 )
 from .launcher import SandboxRefused, Wrapped, make_missing_folders
-from .scope import EVO_ROLES, Entry, Role, WriteScope, is_kept, resolved
-from .state import RESTART, Code, Reason
+from .scope import EVO_ROLES, Entry, Kind, Role, WriteScope, is_kept, resolved
+from .state import RESTART, Code, Note, NoteKind, Reason
 
 logger = logging.getLogger(__name__)
 
@@ -84,20 +84,30 @@ class Bubblewrap:
             return None
         return _failure_reason(failure)
 
-    def check(self, scope: WriteScope) -> Reason | tuple[str, ...]:
+    def check(self, scope: WriteScope) -> Reason | tuple[Note, ...]:
         link = _replaceable_link(scope)
         if link is None:
             # Start-up files keep the sandbox on: a command can create a
             # missing one too.
             # One note per link, naming the first listed file behind it.
-            notes: dict[Path, str] = {}
+            notes: dict[Path, Note] = {}
             for entry, part in _replaceable_links(scope):
                 if entry.role is Role.STARTUP:
                     notes.setdefault(
                         part,
-                        f"{part} is a link in a folder commands may write, so a "
-                        "command can replace it"
-                        + ("." if part == entry.link else f" and change {entry.link}."),
+                        Note(
+                            NoteKind.LINKED_STARTUP,
+                            f"{part} is a link in a folder commands may write, "
+                            "so a command can replace it"
+                            + (
+                                "."
+                                if part == entry.link
+                                else f" and change {entry.link}."
+                            ),
+                            part,
+                            # A folder on the way, or the listed path itself.
+                            part != entry.link or entry.kind is Kind.DIR,
+                        ),
                     )
             return tuple(notes.values())
         return Reason(
@@ -292,7 +302,7 @@ def _failure_reason(failure: str) -> Reason:
         restricted = False
     if restricted:
         return Reason(
-            Code.USERNS_BLOCKED,
+            Code.APPARMOR_USERNS,
             f"Ubuntu's AppArmor restriction on user namespaces blocks "
             f"bubblewrap ({failure}). An "
             "administrator can allow it once with an AppArmor profile for "

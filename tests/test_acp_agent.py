@@ -2918,6 +2918,144 @@ async def test_drift_found_by_one_session_reaches_open_ones_once(
     assert editor.messages().count(_DRIFT) == 1
 
 
+@pytest.mark.parametrize("on", [False, True])
+async def test_a_session_whose_commands_run_without_a_sandbox_is_told(
+    monkeypatch, tmp_path, config, on
+):
+    from EvoScientist.langgraph_dev import manager
+    from EvoScientist.langgraph_dev.registration import ServerExposure
+
+    gateway = FakeGraphGateway(stream=scripted_stream([[DONE]]))
+    editor = FakeEditor()
+    agent = await _agent(monkeypatch, config, gateway, editor)
+    answer = {
+        "launcher": "bubblewrap" if on else None,
+        "line": "Sandbox: the line.",
+        "notice": None if on else "The notice.",
+    }
+
+    other = {"launcher": None, "line": "Another folder's.", "notice": "Its notice."}
+    if not on:
+        other = {"launcher": "bubblewrap", "line": "Another folder's.", "notice": None}
+
+    def serve(_config, _folder):
+        manager.SERVER_EXPOSURE = ServerExposure.of("127.0.0.1", False, answer)
+        return ServerResult(served=True)
+
+    note_drift = agent._note_drift
+
+    def then_another_registration(result):
+        # Another folder registers as soon as the lock is free.
+        note_drift(result)
+        manager.SERVER_EXPOSURE = ServerExposure.of("127.0.0.1", False, other)
+
+    monkeypatch.setattr(manager, "SERVER_EXPOSURE", None)
+    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
+    monkeypatch.setattr(agent, "_note_drift", then_another_registration)
+
+    sid = (await agent.new_session(cwd=str(tmp_path))).session_id
+    await agent.prompt(session_id=sid, prompt=_text("hi"))
+
+    said = editor.messages()
+    assert ("Sandbox: the line.\nThe notice." in said) is not on
+    assert ("Sandbox: the line." in said) is not on
+    assert "Another folder's." not in said
+
+
+async def test_two_sessions_opened_at_once_in_one_folder_are_both_told(
+    monkeypatch, tmp_path, config
+):
+    """The second registration can answer before the first one reads its
+    answer: both read the folder's answer, and neither clears the notice."""
+    from EvoScientist.langgraph_dev import manager
+    from EvoScientist.langgraph_dev.registration import ServerExposure
+
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[DONE]] * 2), generated_thread_ids=["s-1", "s-2"]
+    )
+    editor = FakeEditor()
+    agent = await _agent(monkeypatch, config, gateway, editor)
+    off = {"launcher": None, "line": "Sandbox: off.", "notice": "The notice."}
+
+    def serve(_config, _folder):
+        manager.SERVER_EXPOSURE = ServerExposure.of("127.0.0.1", False, off)
+        return ServerResult(served=True)
+
+    registered, second_done = [], asyncio.Event()
+    register = agent._serve
+
+    async def first_reads_last(folder):
+        result = await register(folder)
+        if folder is not None:
+            registered.append(folder)
+            if len(registered) == 1:
+                await second_done.wait()
+            else:
+                second_done.set()
+        return result
+
+    monkeypatch.setattr(manager, "SERVER_EXPOSURE", None)
+    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
+    monkeypatch.setattr(agent, "_serve", first_reads_last)
+    first, second = await asyncio.wait_for(
+        asyncio.gather(
+            agent.new_session(cwd=str(tmp_path)), agent.new_session(cwd=str(tmp_path))
+        ),
+        10,
+    )
+    for session in (first, second):
+        await agent.prompt(session_id=session.session_id, prompt=_text("hi"))
+
+    assert editor.messages().count("Sandbox: off.\nThe notice.") == 2
+
+
+async def test_a_server_started_again_tells_open_sessions_its_new_sandbox(
+    monkeypatch, tmp_path, config
+):
+    """The server stopped, and the one started again answers "off". The
+    prompt that finds it stopped is in one folder; a session open in another
+    hears it too."""
+    from EvoScientist.langgraph_dev import manager
+    from EvoScientist.langgraph_dev.registration import ServerExposure
+
+    gateway = FakeGraphGateway(
+        stream=scripted_stream([[DONE]] * 4),
+        generated_thread_ids=["s-1", "s-2", "s-3"],
+    )
+    editor = FakeEditor()
+    agent = await _agent(monkeypatch, config, gateway, editor)
+    on = {"launcher": "bubblewrap", "line": "Sandbox: on.", "notice": None}
+    off = {"launcher": None, "line": "Sandbox: off now.", "notice": "The notice."}
+    restarted: list[bool] = []
+
+    def serve(_config, folder):
+        if folder is not None:  # a registration, not the start alone
+            answer = off if restarted else on
+            manager.SERVER_EXPOSURE = ServerExposure.of("127.0.0.1", False, answer)
+        return ServerResult(served=True)
+
+    monkeypatch.setattr(manager, "SERVER_EXPOSURE", None)
+    monkeypatch.setattr("EvoScientist.langgraph_dev.manager.serve_project", serve)
+    folders = [tmp_path / "a", tmp_path / "b"]
+    sids = []
+    for folder in folders:
+        folder.mkdir()
+        sids.append((await agent.new_session(cwd=str(folder))).session_id)
+        await agent.prompt(session_id=sids[-1], prompt=_text("hi"))
+    assert "Sandbox:" not in editor.messages()
+
+    restarted.append(True)
+    refusals = iter(["refused"])  # only the first prompt finds it stopped
+    monkeypatch.setattr(
+        "EvoScientist.langgraph_dev.manager.ask",
+        lambda _url: next(refusals, "answered"),
+    )
+    for sid in sids:
+        await agent.prompt(session_id=sid, prompt=_text("again"))
+
+    assert editor.messages().count("Sandbox: off now.\nThe notice.") == 2
+
+
 @pytest.mark.parametrize("editor_mcp", [False, True])
 async def test_an_approval_resumes_after_the_server_was_stopped_meanwhile(
     monkeypatch, tmp_path, config, editor_mcp

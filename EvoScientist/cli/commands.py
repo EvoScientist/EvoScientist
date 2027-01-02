@@ -9,7 +9,7 @@ import queue
 import re
 import sys
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, cast
@@ -856,13 +856,27 @@ def _ensure_async_subagent_server(
         if _lg_manager.SERVER_UNAVAILABLE_REASON is not None:
             console.print(f"[dim]{escape(_lg_manager.SERVER_UNAVAILABLE_REASON)}[/dim]")
     _print_server_notices()
+    _print_server_sandbox(config, backend)
 
 
-def print_exposure_warnings(exposure: Any, *, to: Any = None) -> None:
+def _print_server_sandbox(config: Any, backend: str | None) -> None:
+    """The server's sandbox when this session's turns run here and it
+    differs: what runs in the server (async sub-agents, scheduled tasks) may
+    be sandboxed otherwise."""
+    if backend != "langgraph_server":
+        from .sandbox_notice import server_line
+
+        print_sandbox(server_line(dangerous=getattr(config, "dangerous_mode", False)))
+
+
+def print_exposure_warnings(
+    exposure: Any, *, to: Any = None, sandbox: bool = False
+) -> None:
     """Print the warnings for a server with *exposure* (a
     :class:`~EvoScientist.langgraph_dev.registration.ServerExposure`, or
     ``None``) on the console *to* (this module's by default), as every
-    terminal surface shows them."""
+    terminal surface shows them; with *sandbox*, also the sandbox the server
+    gives the registered project, for a surface whose turns all run there."""
     from ..langgraph_dev.registration import exposure_warnings
 
     for label, message in exposure_warnings(exposure):
@@ -870,12 +884,31 @@ def print_exposure_warnings(exposure: Any, *, to: Any = None) -> None:
             f"[bold white on red] ⚠ {label} [/bold white on red] "
             f"[bold red]{escape(message)}[/bold red]"
         )
+    if sandbox and exposure is not None:
+        print_sandbox(exposure.sandbox, to=to)
 
 
-def _print_server_notices() -> None:
+def print_sandbox(view: Any, *, to: Any = None) -> None:
+    """Print a sandbox :class:`~EvoScientist.sandbox.message.View` (None:
+    nothing to say) on a terminal: the line when on; the line and the v0.5.0
+    notice as a warning when off."""
+    if view is None:
+        return
+    out = to or console
+    # The terminal breaks the lines, not Rich: Rich would break inside a link.
+    if view.on:
+        out.print(f"[dim]{escape(view.line)}[/dim]", soft_wrap=True)
+        return
+    out.print(f"[yellow]⚠ {escape(view.line)}[/yellow]", soft_wrap=True)
+    if view.notice is not None:
+        out.print(f"[yellow]{escape(view.notice)}[/yellow]", soft_wrap=True)
+
+
+def _print_server_notices(*, sandbox: bool = False) -> None:
     """What the user should know about the server a start found or started:
     its ccproxy missing, an older release's server, drift since its launch,
-    and a public bind or tunnel."""
+    and a public bind or tunnel; with *sandbox*, the project's sandbox there
+    (``EvoSci server start``: sessions show their own)."""
     from ..langgraph_dev import manager as _lg_manager
 
     if _lg_manager.CCPROXY_MISSING is not None:
@@ -890,7 +923,7 @@ def _print_server_notices() -> None:
     # The server serves every project, so a public bind or tunnel, whichever
     # session started it, exposes this one too; the server said so when it
     # registered the project.
-    print_exposure_warnings(_lg_manager.SERVER_EXPOSURE)
+    print_exposure_warnings(_lg_manager.SERVER_EXPOSURE, sandbox=sandbox)
 
 
 def dangerous_flag_note(backend: str | None, *, webui: bool = False) -> str | None:
@@ -1468,6 +1501,9 @@ class ServeRuntimeState:
     async_runtime: AsyncRuntime
     resume_warning_thread_id: str | None = None
     gateway_backend: str | None = None
+    # The sandbox messages said so far: a /resume into other folders says a
+    # new one (a workspace Landlock cannot confine), not the same one again.
+    sandbox_said: set[str] = field(default_factory=set)
 
     def set_agent(
         self,
@@ -1650,6 +1686,17 @@ async def _apply_serve_resume_state(
         runtime_state.dirs = updated_dirs
         _set_channels_media_dir(updated_dirs.workspace.media_dir)
         runtime_state.set_agent(updated_agent, channel_runtime)
+        from .sandbox_notice import session_view, show_once
+
+        show_once(
+            session_view(
+                updated_dirs,
+                dangerous=getattr(effective_config, "dangerous_mode", False),
+                gateway=runtime_state.runtime_gateways.graph_gateway,
+            ),
+            runtime_state.sandbox_said,
+            print_sandbox,
+        )
 
     # Tell the proactive cron which threads serve can now deliver to. Last, so
     # the thread, folders and agent are already the new ones. Idempotent:
@@ -2295,7 +2342,7 @@ def serve(
     dangerous: bool = typer.Option(
         False,
         "--dangerous",
-        help="DANGEROUS: real-filesystem access (no workspace confinement); implies --auto-approve",
+        help="DANGEROUS: real-filesystem access (no workspace confinement, no command sandbox); implies --auto-approve",
     ),
     debug: bool = typer.Option(
         False,
@@ -2388,6 +2435,14 @@ def serve(
         runtime=async_runtime,
         graph_gateway=runtime_gateways.graph_gateway,
     )
+    from .sandbox_notice import session_view
+
+    started = session_view(
+        dirs,
+        dangerous=getattr(config, "dangerous_mode", False),
+        gateway=runtime_gateways.graph_gateway,
+    )
+    print_sandbox(started)
     tid = async_runtime.run_sync(
         lambda: runtime_gateways.graph_gateway.create_thread(
             GraphTarget(**dirs.metadata())
@@ -2405,6 +2460,7 @@ def serve(
         runtime_gateways=runtime_gateways,
         async_runtime=async_runtime,
         gateway_backend=gateway_backend,
+        sandbox_said=set() if started is None else {started.key},
     )
 
     channel_runtime = ChannelRuntime(agent=agent, thread_id=tid)
@@ -3242,7 +3298,7 @@ def _main_callback(
     dangerous: bool = typer.Option(
         False,
         "--dangerous",
-        help="DANGEROUS: real-filesystem access (no workspace confinement); implies --auto-approve",
+        help="DANGEROUS: real-filesystem access (no workspace confinement, no command sandbox); implies --auto-approve",
     ),
     auth_mode: str | None = typer.Option(
         None,
@@ -3585,6 +3641,9 @@ def _main_callback(
                             config=config,
                             backend=gateway_backend,
                         )
+                        if not prespawn:
+                            # The server started only now, for these folders.
+                            _print_server_sandbox(config, gateway_backend)
                     elif resolution.matches:
                         console.print(
                             f"[yellow]Ambiguous thread ID '{escape(thread_id)}'. Matches:[/yellow]"
@@ -3613,6 +3672,17 @@ def _main_callback(
                     runtime=async_runtime,
                     graph_gateway=graph_gateway,
                 )
+                # Logged, as the agent's setup hint is, and only when off:
+                # a dim warning in text mode, stderr under stream-json.
+                from .sandbox_notice import session_view
+
+                view = session_view(
+                    session_dirs,
+                    dangerous=getattr(config, "dangerous_mode", False),
+                    gateway=graph_gateway,
+                )
+                if view is not None and not view.on:
+                    logging.getLogger(__name__).warning(view.message)
                 rubric_result: str | None = None
                 try:
                     if effective_output_format == "stream-json":
