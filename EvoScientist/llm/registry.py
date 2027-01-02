@@ -193,6 +193,7 @@ _MODEL_ENTRIES: list[tuple[str, str, str]] = [
     ("gemini-3.8-flash", "google/gemini-3.8-flash", "openrouter"),
     ("gemini-3.5-flash-lite", "google/gemini-3.5-flash-lite", "openrouter"),
     ("kimi-k3.1-pro", "moonshotai/kimi-k3.1-pro", "openrouter"),
+    ("kimi-k3.2-flash", "moonshotai/kimi-k3.2-flash", "openrouter"),
     ("kimi-k3", "moonshotai/kimi-k3", "openrouter"),
     ("glm-5.3", "z-ai/glm-5.3", "openrouter"),
     ("glm-5.3-flash", "z-ai/glm-5.3-flash", "openrouter"),
@@ -206,6 +207,7 @@ _MODEL_ENTRIES: list[tuple[str, str, str]] = [
     ("mimo-v2.6-flash", "xiaomi/mimo-v2.6-flash", "openrouter"),
     ("grok-4.7", "x-ai/grok-4.7", "openrouter"),
     ("hy4", "tencent/hy4", "openrouter"),
+    ("hy4.1-flash", "tencent/hy4.1-flash", "openrouter"),
     ("hy4-flash", "tencent/hy4-flash", "openrouter"),
     ("qwen4-max", "qwen/qwen4-max", "openrouter"),
     ("qwen3.8-max", "qwen/qwen3.8-max-0902", "openrouter"),
@@ -276,6 +278,7 @@ _MODEL_ENTRIES: list[tuple[str, str, str]] = [
     ("deepseek-v4-pro", "deepseek-v4-pro", "deepseek"),
     # Moonshot (OpenAI-compatible)
     ("kimi-k3.1-pro", "kimi-k3.1-pro", "moonshot"),
+    ("kimi-k3.2-flash", "kimi-k3.2-flash", "moonshot"),
     ("kimi-k3", "kimi-k3", "moonshot"),
     # Kimi Coding Plan (Anthropic-compatible)
     ("kimi-for-coding", "kimi-for-coding", "kimi-coding"),
