@@ -1186,7 +1186,7 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         # Slash commands are control messages, not prompt fragments. Flush any
         # prompt this sender has waiting in this chat, then publish the command as
         # its own message so either arrival order cannot newline-merge them.
-        if is_slash_command(msg.content) and self._bus:
+        if is_slash_command(msg.control_text) and self._bus:
             # A flush removes itself from this mapping before awaiting the bus
             # publish.  Therefore a task still present here has not detached
             # its buffered payload yet and is safe to cancel; an in-flight,

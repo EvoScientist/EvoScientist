@@ -504,8 +504,9 @@ class InboundConsumer:
     def _try_control(self, msg: InboundMessage) -> bool:
         """Route a prompt reply or stop without scheduling a turn."""
         key = msg.session_key
-        replied = msg.content and self._reply_registry.try_resolve(
-            key, msg.content, context=msg
+        control = msg.control_text
+        replied = control and self._reply_registry.try_resolve(
+            key, control, context=msg
         )
         if replied:
             # Arm the stop before the worker wakes: one can follow the reply
@@ -513,7 +514,7 @@ class InboundConsumer:
             self._resume_stops[key] = lambda: self._stopped_replies.add(key)
         else:
             stop = self._resume_stops.get(key)
-            if not stop or not is_stop_command(msg.content):
+            if not stop or not is_stop_command(control):
                 return False
             stop()
         self._received(msg)

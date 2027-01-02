@@ -1311,8 +1311,9 @@ async def _bus_inbound_consumer(bus, manager) -> None:
             # while waiting for approvals/questions.  If a prompt wait is
             # pending, still deliver /stop into it so the blocking engine
             # unwinds immediately (it treats /stop as a clean cancel).
-            if is_stop_command(msg.content):
-                if _reply_registry.try_resolve(session_key, msg.content, context=msg):
+            control = msg.control_text
+            if is_stop_command(control):
+                if _reply_registry.try_resolve(session_key, control, context=msg):
                     _channel_logger.info(
                         f"[bus] stop request released interaction wait for "
                         f"{msg.channel}:{msg.chat_id}"
@@ -1325,8 +1326,8 @@ async def _bus_inbound_consumer(bus, manager) -> None:
             # Reply interception sits ahead of normal enqueue — if a prompt
             # is waiting on this chat, the next message is its reply and
             # must NOT be enqueued as a fresh agent turn.
-            if msg.content and _reply_registry.try_resolve(
-                session_key, msg.content, context=msg
+            if control and _reply_registry.try_resolve(
+                session_key, control, context=msg
             ):
                 _channel_logger.info(
                     f"[bus] interaction reply from {msg.channel}:{msg.sender_id}: "
@@ -1357,7 +1358,7 @@ async def _handle_bus_message(bus, manager, msg) -> None:
     # Fast-path: /stop intercept. Handle on the bus task itself so we
     # don't deadlock behind the main-thread stream we're trying to
     # interrupt. No typing indicator, no queue entry.
-    if is_stop_command(msg.content):
+    if is_stop_command(msg.control_text):
         cancelled_count, active_count = _cancel_channel_session(
             msg.channel, msg.chat_id
         )
@@ -1386,6 +1387,10 @@ async def _handle_bus_message(bus, manager, msg) -> None:
         return
 
     content = msg.agent_content
+    # Slash dispatch reads ChannelMessage.content. An email reply keeps the
+    # subject on the agent text, so the command itself has to be what is queued.
+    if is_slash_command(msg.control_text):
+        content = msg.control_text
     if not content and not msg.media:
         return
     channel = manager.get_channel(msg.channel)

@@ -46,6 +46,30 @@ def _strip_html(text: str) -> str:
     return html.unescape(text).strip()
 
 
+# A reply client puts the earlier mail under the typed answer. These are
+# the lines that start that quote.
+_QUOTE_START = re.compile(
+    r"^(?:"
+    r">"
+    r"|On .+(?:wrote|写道)[:：]\s*$"
+    r"|在 .+写道[:：]\s*$"
+    r"|-+\s*Original Message\s*-+\s*$"
+    r"|_{5,}\s*$"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def typed_reply(body: str) -> str:
+    """The text a sender typed above the quoted mail."""
+    kept: list[str] = []
+    for line in body.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if _QUOTE_START.match(line.strip()):
+            break
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
 # The name each provider's mail servers put at the start of their
 # ``Authentication-Results`` header, by IMAP host.
 _AUTH_SERVERS = {
@@ -512,7 +536,8 @@ class EmailChannel(Channel, PollingMixin):
 
     async def _process_email(self, m: dict) -> None:
         subject = m["subject"]
-        text = f"[邮件] 主题: {subject}\n\n{m['body']}" if subject else m["body"]
+        body = m["body"]
+        text = f"[邮件] 主题: {subject}\n\n{body}" if subject else body
         try:
             ts = email_lib.utils.parsedate_to_datetime(m["date"])
         except Exception:
@@ -540,6 +565,9 @@ class EmailChannel(Channel, PollingMixin):
                     "original_message_id": m["message_id"],
                     "references": m["references"],
                     "backend": "email",
+                    # Answers and commands are read from this, not from the
+                    # subject line or the quoted mail under it.
+                    "reply_text": typed_reply(body),
                 },
             )
         )
