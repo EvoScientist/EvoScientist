@@ -399,6 +399,46 @@ def test_stop_during_login_leaves_channel_stopped(monkeypatch, login_error):
 
     asyncio.run(_run())
     assert not ch._running
-    fake_conn.shutdown.assert_called()
+    assert ch._imap is None
     assert ch._pending_imap is None
+    fake_conn.shutdown.assert_called()
+
+
+def test_stop_during_poll_skips_stale_delivery(monkeypatch):
+    """Mail that a poll still returns after stop() is not delivered."""
+    entered_fetch = threading.Event()
+    release_fetch = threading.Event()
+    delivered: list[dict] = []
+
+    ch = EmailChannel(
+        EmailConfig(
+            imap_host="imap.example.com",
+            imap_port=143,
+            imap_username="bot@example.com",
+            imap_password="secret",
+            imap_use_ssl=False,
+        )
+    )
+
+    def _slow_fetch(_gen):
+        entered_fetch.set()
+        release_fetch.wait(timeout=10)
+        return [{"from_addr": "alice@example.com", "body": "stale"}]
+
+    async def _record(m):
+        delivered.append(m)
+
+    monkeypatch.setattr(ch, "_connect_imap", lambda: None)
+    monkeypatch.setattr(ch, "_fetch_unseen", _slow_fetch)
+    monkeypatch.setattr(ch, "_process_email", _record)
+
+    async def _run():
+        await ch.start()
+        assert await asyncio.to_thread(entered_fetch.wait, 10)
+        await ch.stop()
+        release_fetch.set()
+        await asyncio.get_running_loop().shutdown_default_executor()
+
+    asyncio.run(_run())
+    assert delivered == []
     assert ch._imap is None
