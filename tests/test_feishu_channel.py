@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import queue
 import sys
 import threading
 from types import SimpleNamespace
@@ -850,8 +851,6 @@ class TestFeishuWebSocketMode:
 
     async def test_on_lark_sdk_message_bridges_to_on_message(self):
         """Test that _on_lark_sdk_message enqueues event dict via queue."""
-        import queue as queue_mod
-
         config = FeishuConfig(app_id="test-app", app_secret="test-secret")
         channel = FeishuChannel(config)
         channel._running = True
@@ -859,7 +858,7 @@ class TestFeishuWebSocketMode:
         channel._access_token = "fake-token"
         channel._token_expires = 9999999999
         channel._enqueue_raw = AsyncMock()
-        channel._ws_event_queue = queue_mod.Queue()
+        channel._ws_event_queue = queue.Queue()
 
         # Build a mock SDK event object matching lark_oapi structure
         mock_sender_id = MagicMock()
@@ -1068,6 +1067,7 @@ class TestFeishuWebhookSignatureBypass:
             verification_token=verification_token,
         )
         channel = FeishuChannel(config)
+        channel._ws_event_queue = queue.Queue()
         channel._running = True
         channel._http_client = MagicMock()
         channel._access_token = "fake-token"
@@ -1082,6 +1082,7 @@ class TestFeishuWebhookSignatureBypass:
             app_id="id", app_secret="secret", verification_token=verification_token
         )
         channel = FeishuChannel(config)
+        channel._ws_event_queue = queue.Queue()
         channel._running = True
         channel._http_client = MagicMock()
         channel._access_token = "fake-token"
@@ -1089,10 +1090,19 @@ class TestFeishuWebhookSignatureBypass:
         channel._on_message = AsyncMock()  # type: ignore[assignment]
         return channel
 
+    async def _push(self, channel: FeishuChannel, *request):
+        """Push an event, then let the consumer handle it if it was accepted."""
+        resp = await channel._handle_event(_FakeFeishuRequest(*request))
+        consumer = asyncio.create_task(channel._consume_ws_events())
+        while not channel._ws_event_queue.empty():
+            await asyncio.sleep(0)
+        consumer.cancel()
+        return resp
+
     async def test_plaintext_rejected_when_encrypt_key_configured(self):
         """Plaintext POST with no `encrypt` field → 403, agent not reached."""
         channel = self._make_channel_with_encrypt_key()
-        resp = await channel._handle_event(_FakeFeishuRequest(self.FORGED_V2_EVENT))
+        resp = await self._push(channel, self.FORGED_V2_EVENT)
         assert resp.status == 403
         channel._on_message.assert_not_called()
 
@@ -1100,7 +1110,7 @@ class TestFeishuWebhookSignatureBypass:
         """Defensive: a non-dict JSON body (list/str/etc.) → 403."""
         channel = self._make_channel_with_encrypt_key()
         for junk in ([1, 2, 3], "string-body", 42):
-            resp = await channel._handle_event(_FakeFeishuRequest(junk))
+            resp = await self._push(channel, junk)
             assert resp.status == 403, f"body={junk!r} should be rejected"
         channel._on_message.assert_not_called()
 
@@ -1121,7 +1131,7 @@ class TestFeishuWebhookSignatureBypass:
     ):
         channel = self._make_channel_with_encrypt_key(token)
         body = _encrypted(event, "my-encrypt-key")
-        resp = await channel._handle_event(_FakeFeishuRequest(body, signed_with))
+        resp = await self._push(channel, body, signed_with)
         assert resp.status == status
         if "challenge" in event:
             assert resp.text == '{"challenge": "c"}'
@@ -1145,10 +1155,54 @@ class TestFeishuWebhookSignatureBypass:
             **self.FORGED_V2_EVENT,
             "header": {**self.FORGED_V2_EVENT["header"], "token": sent},
         }
-        resp = await channel._handle_event(_FakeFeishuRequest(event))
+        resp = await self._push(channel, event)
         assert resp.status == status
         assert channel._on_message.await_count == (status == 200)
         challenge = {"type": "url_verification", "challenge": "c", "token": sent}
         resp = await channel._handle_event(_FakeFeishuRequest(challenge))
         assert resp.status == status
         assert (resp.text == '{"challenge": "c"}') == (status == 200)
+
+    async def test_answers_before_the_download_and_keeps_the_order(self):
+        """Feishu pushes an event again when the answer takes over 3 seconds."""
+        channel = FeishuChannel(
+            FeishuConfig(app_id="id", app_secret="secret", verification_token="any")
+        )
+        downloading, downloaded = asyncio.Event(), asyncio.Event()
+        both_handled = asyncio.Event()
+        handled = []
+
+        async def on_message(event):
+            message_id = event["message"]["message_id"]
+            if message_id == "picture":
+                downloading.set()
+                await downloaded.wait()
+            handled.append(message_id)
+            if len(handled) == 2:
+                both_handled.set()
+
+        async def push(message_id):
+            event = {"message": {"message_id": message_id}}
+            request = _FakeFeishuRequest({**self.FORGED_V2_EVENT, "event": event})
+            return (await channel._handle_event(request)).status
+
+        async def refresh_token():
+            # The start may still fail, so Feishu has to push it again.
+            assert await push("early") == 503
+
+        channel._on_message = on_message
+        with (
+            patch.object(channel, "_start_webhook_server", AsyncMock()),
+            patch.object(channel, "_refresh_token", refresh_token),
+            patch.object(channel, "_ensure_bot_open_id", AsyncMock()),
+        ):
+            await channel.start()
+        async with asyncio.timeout(5):
+            assert await push("picture") == 200
+            assert await push("question") == 200
+            await downloading.wait()
+            downloaded.set()
+            await both_handled.wait()
+        assert handled == ["picture", "question"]
+        await channel.stop()
+        assert await push("late") == 503

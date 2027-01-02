@@ -391,7 +391,9 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
         await self._refresh_token()
         await self._ensure_bot_open_id()
 
+        self._ws_event_queue = queue.Queue()
         self._running = True
+        self._ws_consumer_task = asyncio.create_task(self._consume_ws_events())
         logger.info(
             f"Feishu channel started (webhook on port {self.config.webhook_port})"
         )
@@ -596,24 +598,21 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
                 try:
                     await self._on_message(event_dict)
                 except Exception:
-                    logger.exception("Feishu WS event processing error")
+                    logger.exception("Feishu event processing error")
             except queue.Empty:
                 await asyncio.sleep(0.05)
 
     async def _cleanup(self) -> None:
+        # Tell the SDK thread first: it confirms every message it still
+        # receives, and Feishu does not send a confirmed one again.
+        if self._lark_ws_stop:
+            self._lark_ws_stop.set()
+            self._lark_ws_stop = None
+        if self._ws_consumer_task:
+            self._ws_consumer_task.cancel()
+            await asyncio.gather(self._ws_consumer_task, return_exceptions=True)
+            self._ws_consumer_task = None
         if self.config.subscription_mode == "websocket":
-            # Tell the SDK thread first: it confirms every message it still
-            # receives, and Feishu does not send a confirmed one again.
-            if self._lark_ws_stop:
-                self._lark_ws_stop.set()
-                self._lark_ws_stop = None
-            if self._ws_consumer_task:
-                self._ws_consumer_task.cancel()
-                try:
-                    await self._ws_consumer_task
-                except asyncio.CancelledError:
-                    pass
-                self._ws_consumer_task = None
             if self._http_client:
                 await self._http_client.aclose()
                 self._http_client = None
@@ -623,6 +622,7 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             self._main_loop = None
             self._ws_event_queue = None
         else:
+            self._ws_event_queue = None
             await self._stop_webhook_server()
         self._access_token = None
         logger.info("Feishu channel stopped")
@@ -1042,10 +1042,11 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             event_type = header.get("event_type", "")
             logger.info(f"Feishu v2 event received: {event_type}")
             if event_type == "im.message.receive_v1":
-                try:
-                    await self._on_message(body.get("event", {}))
-                except Exception:
-                    logger.exception("Feishu _on_message failed")
+                if self._ws_event_queue is None:
+                    return web.Response(status=503)  # Feishu pushes it again
+                # Without a 200 within 3 seconds Feishu pushes the event again,
+                # so media is downloaded after the answer.
+                self._ws_event_queue.put(body.get("event", {}))
 
         # ── v1 event schema (legacy) ──
         elif "event" in body:
@@ -1198,7 +1199,6 @@ class FeishuChannel(Channel, WebhookMixin, TokenMixin):
             timestamp = datetime.now()
 
         # Placeholders are numbered per message, so never keep the last message's.
-        # Set after the downloads: another message may arrive while they run.
         self._mention_names = bot_keys
         await self._enqueue_raw(
             RawIncoming(
