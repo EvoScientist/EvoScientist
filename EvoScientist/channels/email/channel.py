@@ -39,11 +39,71 @@ def _decode_hdr(raw: str) -> str:
 
 
 def _strip_html(text: str) -> str:
+    text = re.sub(
+        r"<(style|script)\b[^>]*>.*?</\1>",
+        "",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
     text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
-    text = re.sub(r"<p[^>]*>", "\n", text, flags=re.IGNORECASE)
-    text = re.sub(r"</p>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(
+        r"</?(?:p|div|blockquote|tr|li|h[1-6])\b[^>]*>",
+        "\n",
+        text,
+        flags=re.IGNORECASE,
+    )
     text = re.sub(r"<[^>]+>", "", text)
     return html.unescape(text).strip()
+
+
+_OUTLOOK_DIVIDER_RE = re.compile(
+    r"^-{2,}\s*(?:Original Message|原始邮件)\s*-{2,}\s*$",
+    re.IGNORECASE,
+)
+_OUTLOOK_RULE_RE = re.compile(r"^_{8,}\s*$")
+_HEADER_LINE_RE = re.compile(r"^(?:From|发件人)\s*[:：]", re.IGNORECASE)
+_EN_ATTR_START_RE = re.compile(r"^On\b", re.IGNORECASE)
+_EN_ATTR_END_RE = re.compile(r"\bwrote:\s*$", re.IGNORECASE)
+_ZH_ATTR_START_RE = re.compile(r"^(?:在\s*)?\d{4}年\d{1,2}月\d{1,2}日")
+_ZH_ATTR_END_RE = re.compile(r"(?:写道|寫道)\s*[:：]\s*$")
+
+
+def _strip_quoted_reply(text: str) -> str:
+    """Drop trailing quoted email blocks while keeping inline ``>`` quotes."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    n = len(lines)
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if _OUTLOOK_DIVIDER_RE.match(stripped):
+            return "\n".join(lines[:i]).strip()
+        if _OUTLOOK_RULE_RE.match(stripped):
+            j = i + 1
+            while j < n and not lines[j].strip():
+                j += 1
+            if j < n and _HEADER_LINE_RE.match(lines[j].strip()):
+                return "\n".join(lines[:i]).strip()
+        if _EN_ATTR_START_RE.match(stripped):
+            for span in range(1, 4):
+                if i + span > n:
+                    break
+                block = "\n".join(lines[i : i + span]).strip()
+                if _EN_ATTR_END_RE.search(block) and (
+                    "@" in block or re.search(r"\b\d{1,2}:\d{2}\b", block)
+                ):
+                    return "\n".join(lines[:i]).strip()
+                if span > 1 and not lines[i + span - 1].strip():
+                    break
+        if _ZH_ATTR_START_RE.match(stripped):
+            for span in range(1, 4):
+                if i + span > n:
+                    break
+                block = "\n".join(lines[i : i + span]).strip()
+                if _ZH_ATTR_END_RE.search(block):
+                    return "\n".join(lines[:i]).strip()
+                if span > 1 and not lines[i + span - 1].strip():
+                    break
+    return normalized.strip()
 
 
 # The name each provider's mail servers put at the start of their
@@ -408,7 +468,7 @@ class EmailChannel(Channel, PollingMixin):
                             if self.config.mark_seen:
                                 conn.store(mid, "+FLAGS", "\\Seen")
                             continue
-                    body = self._extract_body(msg)
+                    body = _strip_quoted_reply(self._extract_body(msg))
                     if len(body) > self.config.max_body_chars:
                         body = body[: self.config.max_body_chars] + "\n[...truncated]"
                     # Extract attachments and inline images
@@ -472,6 +532,7 @@ class EmailChannel(Channel, PollingMixin):
                             "message_id": msg.get("Message-ID", ""),
                             "date": msg.get("Date", ""),
                             "references": msg.get("References", ""),
+                            "in_reply_to": msg.get("In-Reply-To", ""),
                             "attachments": attachments,
                         }
                     )
@@ -512,7 +573,19 @@ class EmailChannel(Channel, PollingMixin):
 
     async def _process_email(self, m: dict) -> None:
         subject = m["subject"]
-        text = f"[邮件] 主题: {subject}\n\n{m['body']}" if subject else m["body"]
+        body = m["body"]
+        attachments = m.get("attachments", [])
+        is_reply = bool(
+            m.get("in_reply_to")
+            or m.get("references")
+            or re.match(r"^(?:re|回复|答复)\s*[:：]", subject, flags=re.IGNORECASE)
+        )
+        if not body and not attachments:
+            if not subject or is_reply:
+                return
+            text = f"[邮件] 主题: {subject}"
+        else:
+            text = body
         try:
             ts = email_lib.utils.parsedate_to_datetime(m["date"])
         except Exception:
@@ -520,7 +593,7 @@ class EmailChannel(Channel, PollingMixin):
         # Process attachments
         media_paths: list[str] = []
         annotations: list[str] = []
-        for att in m.get("attachments", []):
+        for att in attachments:
             if att.get("path"):
                 media_paths.append(att["path"])
             if att.get("annotation"):
