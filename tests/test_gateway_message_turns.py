@@ -315,6 +315,17 @@ async def test_a_stream_lost_after_a_prompt_keeps_the_pause():
     assert client.threads.state_updates == []
 
 
+async def test_a_stalled_server_does_not_hold_a_prompt_back():
+    """The dialog opens when the turn is over."""
+    gateway, client = fake_server([_PROMPT])
+    client.runs.get = lambda *_: asyncio.Event().wait()
+
+    async with asyncio.timeout(5):
+        events = await server_turn(gateway)
+
+    assert [event["type"] for event in events] == ["interrupt", "done"]
+
+
 # --- results that come after a pause --------------------------------------------
 
 

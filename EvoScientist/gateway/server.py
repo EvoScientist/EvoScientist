@@ -1400,11 +1400,6 @@ class LangGraphServerGateway:
                         break
                     if part is None:
                         run_over = True
-                        # A server that restarted has lost the run's events, not
-                        # its status.
-                        run = await self.thread_store.client.runs.get(thread_id, run_id)
-                        if run["status"] in ("error", "timeout"):
-                            raise _RunFailedError(_run_failure_message(None))
                         break
                     self._deliver_custom_middleware_events(part)
                     for event in processor.process(part):
@@ -1413,6 +1408,11 @@ class LangGraphServerGateway:
                         yield event
                         if is_prompt:
                             leave_at = loop.time() + _PROMPT_SETTLE_SECONDS
+            if not prompted:
+                # A server that restarted has lost the run's events, not its status.
+                run = await self.thread_store.client.runs.get(thread_id, run_id)
+                if run["status"] in ("error", "timeout"):
+                    raise _RunFailedError(_run_failure_message(None))
             for event in processor.subagents.finish(detached=not run_over):
                 yield event
         except Exception as exc:
