@@ -89,6 +89,8 @@ READ_ONLY_FIELDS: frozenset[str] = frozenset(
         "shell_allow_list",
         # What sandboxed commands may write.
         "sandbox_writable_paths",
+        # Whether runs nobody approves may run commands without a sandbox.
+        "allow_unattended_without_sandbox",
         "langgraph_dev_host",
         "webui_host",
         "backend_allowed_origins",

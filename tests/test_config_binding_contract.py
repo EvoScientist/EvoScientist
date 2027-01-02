@@ -65,6 +65,8 @@ FIELD_CHANNELS: dict[str, str] = {
     " project's cron (config.settings.LIVE_FIELDS)",
     "memory_skill_synthesis_time": "live-applied: the save reconciles each"
     " project's cron (config.settings.LIVE_FIELDS)",
+    "allow_unattended_without_sandbox": "live-applied: read from config.yaml at"
+    " each command it decides (sandbox.consent, config.settings.LIVE_FIELDS)",
 }
 
 #: Channel justification for each prefix-based exclusion.

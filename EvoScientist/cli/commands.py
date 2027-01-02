@@ -890,8 +890,8 @@ def print_exposure_warnings(
 
 def print_sandbox(view: Any, *, to: Any = None) -> None:
     """Print a sandbox :class:`~EvoScientist.sandbox.message.View` (None:
-    nothing to say) on a terminal: the line when on; the line and the v0.5.0
-    notice as a warning when off."""
+    nothing to say) on a terminal: the line when on; its whole message
+    (line, consent sentence, v0.5.0 notice) as a warning when off."""
     if view is None:
         return
     out = to or console
@@ -899,9 +899,10 @@ def print_sandbox(view: Any, *, to: Any = None) -> None:
     if view.on:
         out.print(f"[dim]{escape(view.line)}[/dim]", soft_wrap=True)
         return
-    out.print(f"[yellow]⚠ {escape(view.line)}[/yellow]", soft_wrap=True)
-    if view.notice is not None:
-        out.print(f"[yellow]{escape(view.notice)}[/yellow]", soft_wrap=True)
+    first, *rest = view.message.split("\n")
+    out.print(f"[yellow]⚠ {escape(first)}[/yellow]", soft_wrap=True)
+    for line in rest:
+        out.print(f"[yellow]{escape(line)}[/yellow]", soft_wrap=True)
 
 
 def _print_server_notices(*, sandbox: bool = False) -> None:
@@ -2697,11 +2698,14 @@ def config_list():
 @config_app.command("get")
 def config_get(key: str = typer.Argument(..., help="Configuration key to get")):
     """Get a single configuration value"""
+    from dataclasses import fields
+
     from ..config import get_config_value
-    from ..config.settings import display_config_value
+    from ..config.settings import EvoScientistConfig, display_config_value
 
     value = get_config_value(key)
-    if value is None:
+    # A field can hold None too ("not answered").
+    if value is None and key not in {f.name for f in fields(EvoScientistConfig)}:
         console.print(f"[red]Unknown key: {key}[/red]")
         raise typer.Exit(1)
 
@@ -3567,7 +3571,11 @@ def _main_callback(
                 )
             # The WebUI's turns run in the background server.
             _print_dangerous_flag_note("langgraph_server", webui=True)
-            run_webui(config, workspace_dir=str(workspace.root))
+            run_webui(
+                config,
+                workspace_dir=str(workspace.root),
+                interactive=_interactive_start(prompt),
+            )
             return
         config.ui_backend = "cli"
 
@@ -3598,6 +3606,19 @@ def _main_callback(
     prespawn = not (prompt and thread_id) or gateway_backend == "langgraph_server"
     if prespawn:
         _ensure_async_subagent_server(config, dirs=dirs, backend=gateway_backend)
+    if _interactive_start(prompt):
+        # Before the UI, while this is still a plain terminal, once the
+        # server (when one serves this session) has answered for the
+        # workspace. A session on the server gateway shows that answer, so it
+        # gets the stored one.
+        from ..langgraph_dev import manager as _lg_manager
+        from .sandbox_notice import ask_unattended_consent
+
+        _lg_manager.SERVER_EXPOSURE = ask_unattended_consent(
+            _lg_manager.SERVER_EXPOSURE,
+            dangerous=bool(getattr(config, "dangerous_mode", False)),
+            out=console,
+        )
 
     if prompt:
         # Single-shot mode: wrap in persistent checkpointer

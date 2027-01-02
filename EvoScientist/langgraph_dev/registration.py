@@ -207,13 +207,17 @@ def _require_own_server(url: str, *, timeout: float = INSTANCE_TIMEOUT) -> str:
     return secret
 
 
-def secret_headers(url: str) -> dict[str, str]:
+def secret_headers(url: str, *, timeout: float = INSTANCE_TIMEOUT) -> dict[str, str]:
     """Headers carrying the local secret for the server at *url*, once it
-    answers with this data folder's ``instance`` (see ``_post_with_secret``)."""
+    answers with this data folder's ``instance`` (see ``_post_with_secret``)
+    within *timeout*."""
     from ..local_secret import HEADER
     from .sdk import LANGGRAPH_DEV_AUTH_HEADERS
 
-    return {**LANGGRAPH_DEV_AUTH_HEADERS, HEADER: _require_own_server(url)}
+    return {
+        **LANGGRAPH_DEV_AUTH_HEADERS,
+        HEADER: _require_own_server(url, timeout=timeout),
+    }
 
 
 def _post_with_secret(
@@ -229,8 +233,9 @@ def _post_with_secret(
     user's, another data folder's) does not get it. The instance is public, so
     this catches a mix-up, not a process that copied it. ``OlderServerError``
     for a server too old to have an instance; ``RegistrationError`` when the
-    request cannot be made."""
-    headers = secret_headers(url)
+    request cannot be made. A *timeout* shorter than the instance check's
+    bounds that check too."""
+    headers = secret_headers(url, timeout=min(timeout, INSTANCE_TIMEOUT))
     try:
         return httpx.post(
             f"{url}{path}",
@@ -406,6 +411,15 @@ def sandbox_off(exposure: ServerExposure | None) -> View | None:
     return exposure.sandbox
 
 
+def asks_unattended_consent(exposure: ServerExposure | None) -> bool:
+    """Whether the server's answer for the registered project calls for
+    asking the user's consent to unattended runs without a sandbox; False
+    for an older server's answer, which says nothing about its sandbox."""
+    return (
+        exposure is not None and exposure.sandbox is not None and exposure.sandbox.asks
+    )
+
+
 def apply_autoskills_settings(config: object) -> str | None:
     """Ask the running server (the one its record names, else the one
     *config* names) to reconcile every project's AutoSkills cron with the
@@ -497,10 +511,13 @@ def move_folder(old: Workspace, new: Workspace, *, url: str) -> dict[str, Any]:
     )
 
 
-def register_folder(workspace: Workspace, *, url: str) -> ServerExposure:
+def register_folder(
+    workspace: Workspace, *, url: str, timeout: float = REGISTRATION_TIMEOUT
+) -> ServerExposure:
     """Register *workspace* (a project root, never a run folder) with the
     langgraph dev server at *url*; how that server, which now serves it, can
-    be reached from other machines.
+    be reached from other machines. *timeout* bounds the wait for the
+    server's answer.
 
     The local secret goes only to a server that answers with the same
     ``instance``, so a different server on the port does not get it (see
@@ -517,6 +534,7 @@ def register_folder(workspace: Workspace, *, url: str) -> ServerExposure:
         "/api/workspaces",
         {"workspace_dir": workspace.key},
         what=f"register {workspace.root} with",
+        timeout=timeout,
     )
     try:
         body = response.json()

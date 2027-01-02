@@ -122,6 +122,14 @@ class ScheduleCommand(Command):
             "Runs unattended in the background.",
             style="green",
         )
+        await self._unattended_note(ctx, crons)
+
+    async def _unattended_note(self, ctx: CommandContext, crons) -> None:
+        """Whether the task's runs will have their commands refused: they
+        run unattended, where no sandbox may run."""
+        note = await asyncio.to_thread(crons.unattended_note, workspace=ctx.workspace)
+        if note is not None:
+            ctx.ui.append_system(note, style="yellow")
 
     async def _list(self, ctx: CommandContext, crons) -> None:
         # B1: guard SDK call — backend may die after the is_available() check.
@@ -245,6 +253,8 @@ class ScheduleCommand(Command):
             "Any output goes wherever the task's instruction specifies.",
             style="green",
         )
+        # What a user tries when a task stopped producing output.
+        await self._unattended_note(ctx, crons)
 
     async def _set_enabled(
         self, ctx: CommandContext, crons, prefix: str, enabled: bool
@@ -266,6 +276,8 @@ class ScheduleCommand(Command):
         ctx.ui.append_system(
             f"{'Resumed' if enabled else 'Paused'} schedule {cron_id}.", style="green"
         )
+        if enabled:
+            await self._unattended_note(ctx, crons)
 
 
 # Register schedule command

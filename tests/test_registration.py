@@ -33,14 +33,22 @@ def secret(monkeypatch, tmp_path) -> str:
 
 
 def _answer(
-    monkeypatch, status: int, body: dict | None = None, *, instance: str = "s3cret"
+    monkeypatch,
+    status: int,
+    body: dict | None = None,
+    *,
+    instance: str = "s3cret",
+    gets: list[dict] | None = None,
 ) -> list[dict]:
     """Fake a server holding the secret *instance* and its answer to the
-    registration; return the registrations sent."""
+    registration; return the registrations sent (and the instance checks
+    in *gets*)."""
     sent: list[dict] = []
 
-    def get(url, **_kwargs):
+    def get(url, **kwargs):
         assert url.endswith("/api/instance")
+        if gets is not None:
+            gets.append(kwargs)
         return httpx.Response(
             200, json={"instance": local_secret.instance_of(instance)}
         )
@@ -124,11 +132,18 @@ def test_read_local_secret_empty_file_reads_none(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_register_folder_sends_project_root_and_secret(monkeypatch, secret, tmp_path):
-    sent = _answer(monkeypatch, 200, {"workspace_dir": "x"})
+@pytest.mark.parametrize("timeout", [None, 3.0])
+def test_register_folder_sends_project_root_and_secret(
+    monkeypatch, secret, tmp_path, timeout
+):
+    gets: list[dict] = []
+    sent = _answer(monkeypatch, 200, {"workspace_dir": "x"}, gets=gets)
     workspace = Workspace(tmp_path)
 
-    real_register(workspace, url=URL)
+    if timeout is None:
+        real_register(workspace, url=URL)
+    else:
+        real_register(workspace, url=URL, timeout=timeout)
 
     (request,) = sent
     assert request["url"] == f"{URL}/api/workspaces"
@@ -136,7 +151,13 @@ def test_register_folder_sends_project_root_and_secret(monkeypatch, secret, tmp_
     assert request["headers"][local_secret.HEADER] == secret
     # Loopback: a system proxy must not intercept it.
     assert request["trust_env"] is False
-    assert request["timeout"] == registration.REGISTRATION_TIMEOUT
+    if timeout is None:
+        assert request["timeout"] == registration.REGISTRATION_TIMEOUT
+        assert gets[0]["timeout"] == registration.INSTANCE_TIMEOUT
+    else:
+        # A short wait holds for the instance check before it too.
+        assert request["timeout"] == timeout
+        assert gets[0]["timeout"] <= timeout
 
 
 @pytest.mark.parametrize(
@@ -686,16 +707,27 @@ def test_dangerous_flag_note_for_webui():
 
 
 @pytest.mark.parametrize(
-    ("backend", "named"), [("local", True), ("langgraph_server", False)]
+    ("backend", "dangerous", "named"),
+    [
+        ("local", "server", True),
+        ("langgraph_server", "server", False),
+        ("local", "session", True),
+    ],
 )
-def test_tui_notices_name_a_server_sandboxed_otherwise(monkeypatch, backend, named):
-    """The server runs in dangerous_mode, this session does not. On the server
-    backend the session's turns run there too, and its own line says so."""
+def test_tui_notices_name_a_server_sandboxed_otherwise(
+    monkeypatch, unattended_consent, backend, dangerous, named
+):
+    """One side runs in dangerous_mode. On the server backend the session's
+    turns run there too, and its own line says so. A dangerous session needs
+    no consent, the server's unattended runs do."""
     from EvoScientist import sandbox
     from EvoScientist.cli.tui_interactive import _agent_shell_notices
     from EvoScientist.langgraph_dev import manager, server_record
+    from EvoScientist.sandbox.consent import Consent
+    from EvoScientist.sandbox.message import ALLOW_SENTENCE
 
-    facts = sandbox.process_facts(dangerous=True)
+    unattended_consent(Consent.NOT_ANSWERED)
+    facts = sandbox.process_facts(dangerous=dangerous == "server")
     monkeypatch.setattr(
         manager,
         "read_record",
@@ -707,9 +739,11 @@ def test_tui_notices_name_a_server_sandboxed_otherwise(monkeypatch, backend, nam
         ),
     )
 
-    notices = _agent_shell_notices(backend, dangerous=False)
+    notices = _agent_shell_notices(backend, dangerous=dangerous == "session")
 
     assert any(n.startswith("The background server") for n in notices) is named
+    asks = dangerous == "session"
+    assert any(ALLOW_SENTENCE in n for n in notices) is asks
 
 
 def test_tui_notices_name_config_drift(monkeypatch):

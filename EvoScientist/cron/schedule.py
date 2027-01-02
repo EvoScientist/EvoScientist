@@ -28,6 +28,7 @@ from ..langgraph_dev.sdk import (
     messages_input,
 )
 from ..paths import SessionDirs, Workspace
+from ..sandbox.consent import Consent
 
 SCHEDULER_GRAPH_ID = "scheduler"
 SCHEDULED_RUN_KIND = "scheduled_task"
@@ -263,6 +264,65 @@ def create_schedule(
         metadata=_scheduled_metadata(name=name, prompt=prompt, rubric=rubric),
         timezone=timezone or _default_timezone(),
     )
+
+
+REFUSED_NOTE = (
+    "Its commands will be refused: the background server runs this workspace "
+    "without a sandbox, and runs nobody approves may not run commands there "
+    "until you allow it with `EvoSci config set allow_unattended_without_sandbox "
+    "true`."
+)
+# `config set` fails on a file that does not parse, so the fix comes first.
+UNREADABLE_NOTE = (
+    "Its commands will be refused: the background server runs this workspace "
+    "without a sandbox, and config.yaml cannot be read to see whether runs "
+    "nobody approves may run commands there. Fix the file, then allow them "
+    "with `EvoSci config set allow_unattended_without_sandbox true`."
+)
+
+
+def unattended_note(*, workspace: Workspace) -> str | None:
+    """:data:`REFUSED_NOTE` (:data:`UNREADABLE_NOTE` when config.yaml does
+    not parse) when the server, which runs *workspace*'s
+    scheduled tasks, will refuse their commands: no sandbox there, and the
+    user has not allowed it (a stored no too, which says nothing at start).
+    None otherwise, also when the server cannot say.
+
+    Inside the server, its own state for the workspace; elsewhere the
+    server's answer to registering it (registered already, so nothing
+    changes), since this process's state can differ (``--dangerous``). The
+    task exists by now, so a failure here is logged and says nothing, and a
+    busy server is not waited for long."""
+    import logging
+
+    from .. import paths
+
+    try:
+        if paths.SERVER_PROCESS:
+            from ..backends import session_sandbox_state
+            from ..EvoScientist import _ensure_config
+            from ..sandbox.message import view
+
+            state = session_sandbox_state(
+                SessionDirs(workspace), dangerous=_ensure_config().dangerous_mode
+            )
+            shown = view(state)
+        else:
+            from ..langgraph_dev.registration import STATUS_TIMEOUT, register_folder
+
+            shown = register_folder(
+                workspace, url=_scheduler_url(), timeout=STATUS_TIMEOUT
+            ).sandbox
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "Could not learn the sandbox of %s in the server: %s", workspace.root, exc
+        )
+        return None
+    if shown is None or not shown.refuses_unattended:
+        return None
+    if shown.consent == Consent.UNREADABLE:
+        return UNREADABLE_NOTE
+    return REFUSED_NOTE
 
 
 def list_schedules(*, workspace: Workspace) -> list[Cron]:

@@ -43,6 +43,13 @@ def interrupt_stop_signal(signum: int, frame: Any) -> None:
     signal.default_int_handler(signum, frame)
 
 
+def stop_signalled() -> bool:
+    """Whether a stop signal has ended the command: the first one switches
+    the rest to :func:`ignore_stop_signal`. A ``KeyboardInterrupt`` without it
+    came from the keyboard."""
+    return signal.getsignal(signal.SIGTERM) is ignore_stop_signal
+
+
 def ignore_further_stop_signals() -> None:
     """Shield cleanup without replacing inherited or caller-owned handlers.
 

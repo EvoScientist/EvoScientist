@@ -15,11 +15,16 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from prompt_toolkit.application import create_app_session
+from prompt_toolkit.input import DummyInput
+from prompt_toolkit.output import DummyOutput
 
 from EvoScientist.deploy import webui as webui_mod
 
 NODE = "/opt/node/bin/node"
 APP = "/data/tools/webui/0.3.1"
+# Marks in the printed lines where wait_ready() ran.
+WAIT_READY = "<wait_ready>"
 
 
 @pytest.fixture(autouse=True)
@@ -107,6 +112,7 @@ def _run_webui_once(
     signal_on: tuple[str, int] | None = None,
     ignored_hangup: bool = False,
     closed_terminal: bool = False,
+    interactive: bool = False,
 ):
     """Run ``run_webui`` with every external dependency mocked.
 
@@ -202,6 +208,8 @@ def _run_webui_once(
     )
 
     def _wait_ready(self, *a, **k):
+        # On the output's timeline: the real one opens the browser.
+        captured["printed"].append(WAIT_READY)
         _deliver("readiness")
         return self._result()
 
@@ -285,10 +293,14 @@ def _run_webui_once(
     try:
         if interrupt_on or (signal_on and signal_on[0] != "wait"):
             with pytest.raises(KeyboardInterrupt):
-                webui_mod.run_webui(config, workspace_dir="/tmp/ws")
+                webui_mod.run_webui(
+                    config, workspace_dir="/tmp/ws", interactive=interactive
+                )
         else:
             try:
-                webui_mod.run_webui(config, workspace_dir="/tmp/ws")
+                webui_mod.run_webui(
+                    config, workspace_dir="/tmp/ws", interactive=interactive
+                )
             except KeyboardInterrupt:
                 pytest.fail("a normal WebUI stop must return without an interrupt")
     finally:
@@ -453,18 +465,59 @@ def test_public_bind_warning_when_backend_exposed(monkeypatch):
     assert any("PUBLIC BIND" in line for line in captured["printed"])
 
 
-def test_the_webui_launcher_shows_the_workspaces_sandbox(monkeypatch):
-    from EvoScientist.langgraph_dev import registration
+@pytest.mark.parametrize(
+    ("terminal", "reply"), [(True, None), (True, True), (False, None)]
+)
+def test_the_webui_launcher_shows_the_workspaces_sandbox(monkeypatch, terminal, reply):
+    """At a terminal it asks for consent to unattended runs once the backend
+    has answered, before the browser opens; what it shows after follows the
+    answer."""
+    import questionary
 
-    answer = {"launcher": None, "code": "no_launcher", "line": "Sandbox: off. Why."}
+    from EvoScientist.langgraph_dev import registration
+    from EvoScientist.sandbox.message import ALLOW_SENTENCE
+
+    answer = {
+        "launcher": None,
+        "code": "no_launcher",
+        "line": "Sandbox: off. Why.",
+        "consent": "not_answered",
+    }
     monkeypatch.setattr(
         registration,
         "register_folder",
         lambda *_a, **_k: registration.ServerExposure.of("127.0.0.1", False, answer),
     )
-    captured = _run_webui_once(monkeypatch, _make_config())
+    asked: list[str] = []
 
-    assert any("Sandbox: off. Why." in line for line in captured["printed"])
+    class Confirm:
+        def __init__(self, message, **_k):
+            asked.append(message)
+
+        def unsafe_ask(self):
+            if reply is None:
+                raise KeyboardInterrupt  # Ctrl+C: nothing is stored
+            return reply
+
+    monkeypatch.setattr(questionary, "confirm", Confirm)
+    # The answer is saved without the test touching a real config.yaml.
+    monkeypatch.setattr(
+        "EvoScientist.config.settings.set_config_values", lambda _c: (None, {})
+    )
+    # The question reads the terminal first; Windows has no console here.
+    with create_app_session(input=DummyInput(), output=DummyOutput()):
+        captured = _run_webui_once(monkeypatch, _make_config(), interactive=terminal)
+
+    printed = captured["printed"]
+    assert any("Sandbox: off. Why." in line for line in printed)
+    assert len(asked) == int(terminal)
+    banner = [i for i, line in enumerate(printed) if "EvoScientist WebUI" in line]
+    after = printed[banner[0] :]
+    assert any(ALLOW_SENTENCE in line for line in after) is (reply is None)
+    if terminal:
+        lines = [i for i, line in enumerate(printed) if "top-level command" in line]
+        # Answered before wait_ready() opens the browser.
+        assert lines[0] < printed.index(WAIT_READY)
 
 
 def test_no_public_bind_warning_when_backend_on_loopback(monkeypatch):

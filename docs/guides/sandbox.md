@@ -6,13 +6,13 @@ The sections below keep their links when their headings change, so a message fro
 
 ## Where it runs
 
-| Platform | Commands run under | Notes |
-|---|---|---|
-| Linux | bubblewrap | Where it can start: installed, and user namespaces allowed. |
-| Linux, bubblewrap blocked | Landlock | Ubuntu 24.04 before an [administrator allows bubblewrap](#ubuntu-apparmor), most containers. Linux 5.19 or later; [leaves some paths open](#landlock-limits). |
-| macOS | Seatbelt | `/usr/bin/sandbox-exec`, which macOS ships. |
-| Native Windows | no sandbox | Approvals and the command checks. For a sandbox, use WSL2 (it runs as Linux) or Docker. |
-| EvoScientist's Docker image | no sandbox | The container is the boundary. |
+| Platform | Commands run under | [Runs nobody approves](#unattended-runs) | Notes |
+|---|---|---|---|
+| Linux | bubblewrap | run | Where it can start: installed, and user namespaces allowed. |
+| Linux, bubblewrap blocked | Landlock | run | Ubuntu 24.04 before an [administrator allows bubblewrap](#ubuntu-apparmor), most containers. Linux 5.19 or later; [leaves some paths open](#landlock-limits). |
+| macOS | Seatbelt | run | `/usr/bin/sandbox-exec`, which macOS ships. |
+| Native Windows | no sandbox | run once you consent | Approvals and the command checks. For a sandbox, use WSL2 (it runs as Linux) or Docker. |
+| EvoScientist's Docker image | no sandbox | run, unless you say no | The container is the boundary. |
 
 Everywhere, `dangerous_mode` turns the sandbox off for the session. It is the only way to turn it off, and it also turns approvals off.
 
@@ -49,6 +49,25 @@ There are two ways, so that turning the sandbox off is never the only one:
   It is read when EvoScientist starts: run `EvoSci server stop` and start again. The WebUI cannot change it.
 - **A folder for one command:** the agent can ask to run a command with `extra_write_paths`, which you approve on the card like any other command. Everything below such a path is writable for that command apart from EvoScientist's config, data and memories folders: with `~` named and the workspace under it, the workspace's `skills/` is writable too. On a Landlock run, a path that holds one of those folders, such as `~`, is refused. Runs that never pause for a person (scheduled tasks, background agents) cannot use it.
 
+<a id="unattended-runs"></a>
+## Runs nobody approves
+
+Some runs never pause for a person: `auto_approve`, `auto_mode` (also the default of `-p --output-format stream-json`), the editor's Auto-approve mode, async sub-agents, scheduled tasks, the async expert container and AutoSkills. Where such a run has no sandbox, its commands run only once you have consented, once for this machine:
+
+```bash
+EvoSci config set allow_unattended_without_sandbox true    # allow
+EvoSci config set allow_unattended_without_sandbox false   # refuse
+EvoSci config get allow_unattended_without_sandbox         # true, false or not answered
+```
+
+- **When you are asked:** the first `EvoSci` start at a terminal (TUI, classic CLI, WebUI launcher) asks when the workspace has no sandbox and the setting is not answered; Ctrl+C leaves it unanswered. Starts that cannot ask (`-p`, `serve`, `deploy`, the desktop app) say at start-up how to allow it, until you answer.
+- **Until you allow it,** each such command is refused with one line that names why and the command above, and the run's agent reports it. Creating a scheduled task that will be refused says so.
+- **What a yes covers:** every run on this machine without a sandbox, whatever the reason: the machine has none (native Windows, a container where neither bubblewrap nor Landlock runs), this workspace cannot have one ([a workspace Landlock cannot confine](#landlock-workspace), [a link](#protected-links)), or a passing condition ([no temporary folder](#temporary-folder)). Where the reason has a fix, the fix gives the run its sandbox back.
+- **What still guards a consented run:** the always-refused list and the dangerous-command check, which refuses a pipe into an interpreter or a network tool. That check looks at the top-level command only, not inside a quoted payload such as `bash -c '...'` or `ssh host '...'`.
+- **No consent is needed** on a sandboxed run, on a run that pauses for approval (also when you answer "approve all" or the command is on `shell_allow_list`), or with `dangerous_mode`, which counts as consent as the process started with it (after changing it, restart). In [EvoScientist's Docker image](#docker) "not answered" counts as yes.
+
+The setting is read from `config.yaml` at each command, so a change applies at once, also in a background server that is already running. No environment variable or project `.env` sets it, and the WebUI cannot change it.
+
 ## Why commands run without the sandbox
 
 <a id="dangerous-mode"></a>
@@ -59,12 +78,12 @@ There are two ways, so that turning the sandbox off is never the only one:
 <a id="windows"></a>
 ### Native Windows
 
-Native Windows has no sandbox. Commands run with approvals and the command checks. For a sandbox, run EvoScientist under WSL2, which runs as Linux, or in Docker.
+Native Windows has no sandbox. Commands run with approvals and the command checks, and runs nobody approves need your [consent](#unattended-runs). For a sandbox, run EvoScientist under WSL2, which runs as Linux, or in Docker.
 
 <a id="other-platforms"></a>
 ### Other platforms
 
-EvoScientist has a sandbox for Linux and macOS only. On other platforms commands run with approvals and the command checks.
+EvoScientist has a sandbox for Linux and macOS only. On other platforms commands run with approvals and the command checks, and runs nobody approves need your [consent](#unattended-runs).
 
 <a id="macos"></a>
 ### macOS: `sandbox-exec` does not start
@@ -113,7 +132,7 @@ In most containers (devcontainers, Codespaces, most pods) bubblewrap cannot star
 <a id="docker"></a>
 ### EvoScientist's Docker image
 
-In the official image the container is the boundary, and no sandbox runs inside it. The host stays protected. The mounted workspace and the data volume (memories, settings, sessions) are guarded by approvals and the command checks.
+In the official image the container is the boundary, and no sandbox runs inside it. The host stays protected. The mounted workspace and the data volume (memories, settings, sessions) are guarded by approvals and the command checks. Runs nobody approves run commands here unless you refuse them with `EvoSci config set allow_unattended_without_sandbox false` in the container (see [Runs nobody approves](#unattended-runs)).
 
 <a id="protected-links"></a>
 ### A link the sandbox cannot protect
@@ -170,4 +189,4 @@ Before the sandbox, commands and file tools saw the workspace as `/` (`/report.m
 <a id="v0-5-0"></a>
 ## What changes in v0.5.0
 
-On a run without a sandbox, v0.5.0 removes the command rewrite and the text checks on commands. Approvals and the always-refused list stay. Runs that never pause for a person (scheduled tasks, unattended channels) run commands only once you have consented; the official Docker image consents by default.
+On a run without a sandbox, v0.5.0 removes the command rewrite and the text checks on commands. Approvals and the always-refused list stay. Runs that never pause for a person (scheduled tasks, async sub-agents, unattended channels) [run commands only once you have consented](#unattended-runs); the official Docker image consents by default.

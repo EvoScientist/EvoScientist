@@ -20,6 +20,15 @@ class TestGetSystemPrompt:
         assert '`status="untracked"`' in result
         assert "do not wait for it to finish" in result
 
+    def test_passes_on_how_to_allow_unattended_runs(self):
+        # A refusal for want of consent names this command; nothing the
+        # agent rewrites or runs itself gets past it.
+        from EvoScientist.sandbox.consent import ALLOW_COMMAND
+
+        result = " ".join(get_system_prompt().split())
+        assert f"pass on the `{ALLOW_COMMAND}` line to the user" in result
+        assert "don't try a workaround" in result
+
     def test_no_numeric_limits(self):
         result = get_system_prompt()
         assert "{max_concurrent}" not in result

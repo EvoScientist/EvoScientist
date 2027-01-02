@@ -52,9 +52,10 @@ def _invoke_main(monkeypatch, argv):
         cfg.ui_backend = overrides.get("ui_backend") or "webui"
         return cfg
 
-    def _fake_run_webui(config, **_kw):
+    def _fake_run_webui(config, **kw):
         calls["dispatch"] = "webui"
         calls["webui_config"] = config
+        calls["webui_interactive"] = kw.get("interactive", False)
 
     monkeypatch.setattr(cfg_mod, "get_effective_config", _fake_config)
     monkeypatch.setattr(cfg_mod, "apply_config_to_env", lambda cfg: None)
@@ -78,6 +79,18 @@ def test_main_callback_launches_webui_for_fresh_session(monkeypatch):
     assert calls.get("dispatch") == "webui"
     assert "webui_host" not in calls["overrides"]
     assert calls["webui_config"].webui_host == "127.0.0.1"
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+def test_the_webui_launcher_asks_only_at_a_terminal(monkeypatch, terminal):
+    import EvoScientist.cli.commands as cmds
+
+    monkeypatch.setattr(cmds, "_interactive_start", lambda _p: terminal)
+
+    calls, result = _invoke_main(monkeypatch, [])
+
+    assert result.exit_code == 0
+    assert calls["webui_interactive"] is terminal
 
 
 def test_main_callback_resume_falls_back_to_cli(monkeypatch):
@@ -203,22 +216,40 @@ def test_cli_prints_the_server_python_warning(monkeypatch, drift):
 
 
 @pytest.mark.parametrize(
-    ("session_dangerous", "server_dangerous", "shown"),
+    ("session_dangerous", "server_dangerous", "shown", "answered"),
     [
-        (True, False, True),
-        (False, True, True),
-        (False, False, False),
-        (True, None, False),
+        (True, False, True, True),
+        (True, False, True, False),
+        (False, True, True, False),
+        (False, False, False, True),
+        (True, None, False, True),
     ],
-    ids=["session only", "server only", "same", "older server"],
+    ids=[
+        "session only",
+        "session only, consent not answered",
+        "server only",
+        "same",
+        "older server",
+    ],
 )
 def test_a_server_sandboxed_otherwise_than_the_session_is_named(
-    monkeypatch, session_dangerous, server_dangerous, shown
+    monkeypatch,
+    unattended_consent,
+    session_dangerous,
+    server_dangerous,
+    shown,
+    answered,
 ):
     """Async sub-agents, scheduled tasks and the WebUI's turns run in the
-    server, whose sandbox the session's --dangerous does not change."""
+    server, whose sandbox the session's --dangerous does not change; nor does
+    it consent for the server's unattended runs."""
     from EvoScientist import sandbox
     from EvoScientist.langgraph_dev import manager, server_record
+    from EvoScientist.sandbox.consent import Consent
+    from EvoScientist.sandbox.message import ALLOW_SENTENCE
+
+    if not answered:
+        unattended_consent(Consent.NOT_ANSWERED)
 
     fields = (
         {}
@@ -240,6 +271,9 @@ def test_a_server_sandboxed_otherwise_than_the_session_is_named(
     printed = _run_ensure_backend(monkeypatch, config, exposure=ServerExposure())
 
     assert any("The background server" in line for line in printed) is shown
+    # A dangerous server refuses nothing, so it asks for nothing.
+    asks = shown and not answered and not server_dangerous
+    assert any(ALLOW_SENTENCE in line for line in printed) is asks
 
 
 def test_background_agent_server_starts_even_when_async_subagents_disabled(

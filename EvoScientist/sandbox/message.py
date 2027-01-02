@@ -15,6 +15,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import consent
 from .scope import Kind, Role, resolved
 from .state import Code, Note, NoteKind, Reason, SandboxState
 
@@ -22,6 +23,7 @@ DOCS_URL = (
     "https://github.com/EvoScientist/EvoScientist/blob/main/docs/guides/sandbox.md"
 )
 UPGRADE_ANCHOR = "v0-5-0"
+CONSENT_ANCHOR = "unattended-runs"
 
 _ANCHORS: dict[Code, str] = {
     Code.DANGEROUS_MODE: "dangerous-mode",
@@ -103,14 +105,9 @@ def note_anchor(kind: NoteKind) -> str:
 def describe(state: SandboxState, *, platform: str | None = None) -> str:
     """The state in one line: the sandbox and what it leaves out, or the
     reason there is none with the guide's section for it."""
-    skipped = " ".join(_skipped(r, platform) for r in state.skipped)
     if not state.on:
-        assert state.reason is not None
-        parts = ["Sandbox: off.", skipped, state.reason.text]
-        anchor = reason_anchor(state.reason.code, platform)
-        if anchor is not None:
-            parts.append(f"See {docs_link(anchor)}")
-        return " ".join(p for p in parts if p)
+        return f"Sandbox: off. {off_reason(state, platform=platform)}"
+    skipped = " ".join(_skipped(r, platform) for r in state.skipped)
     assert state.launcher is not None
     parts = [_on_line(state.launcher), skipped]
     if state.agent_python is None and state.agent_python_note:
@@ -127,25 +124,66 @@ def _on_line(launcher: str) -> str:
     return f"Sandbox: commands run under {name}."
 
 
+def off_reason(state: SandboxState, *, platform: str | None = None) -> str:
+    """Why a run has no sandbox: the launchers skipped, the reason with its
+    fix, and the guide's section for it."""
+    assert state.reason is not None
+    parts = [" ".join(_skipped(r, platform) for r in state.skipped), state.reason.text]
+    anchor = reason_anchor(state.reason.code, platform)
+    if anchor is not None:
+        parts.append(f"See {docs_link(anchor)}")
+    return " ".join(p for p in parts if p)
+
+
+ALLOW_SENTENCE = (
+    f"Unattended commands are refused until you allow them: `{consent.ALLOW_COMMAND}`."
+)
+UNREADABLE_SENTENCE = (
+    "Unattended commands are refused: config.yaml cannot be read to see whether "
+    "you allow them. Fix the file."
+)
+_CONSENT_SENTENCES = {
+    consent.Consent.NOT_ANSWERED: ALLOW_SENTENCE,
+    consent.Consent.UNREADABLE: UNREADABLE_SENTENCE,
+}
+
+
 @dataclass(frozen=True)
 class View:
     """What a surface shows for a session's sandbox: the launcher (None
-    when off), the reason's code, the line and the v0.5.0 notice."""
+    when off), the reason's code, the line, the v0.5.0 notice, and the
+    answer that decides its runs nobody approves (a
+    :class:`~EvoScientist.sandbox.consent.Consent` value; None where none is
+    needed)."""
 
     launcher: str | None
     code: str | None
     line: str
     notice: str | None = None
+    consent: str | None = None
 
     @property
     def on(self) -> bool:
         return self.launcher is not None
 
     @property
+    def asks(self) -> bool:
+        """Whether a start with a person at the terminal asks for consent:
+        no sandbox, and the setting not answered yet."""
+        return self.consent == consent.Consent.NOT_ANSWERED
+
+    @property
+    def refuses_unattended(self) -> bool:
+        """Whether runs nobody approves have their commands refused."""
+        return self.consent not in (None, consent.Consent.YES)
+
+    @property
     def message(self) -> str:
-        """The line and the notice, for a surface that shows one string; one
-        line each, as the line can end in a link."""
-        return self.line if self.notice is None else f"{self.line}\n{self.notice}"
+        """The line, how to allow unattended runs while that is not answered
+        (or cannot be read), and the notice, for a surface that shows one
+        string; one line each, as the line can end in a link."""
+        parts = [self.line, _CONSENT_SENTENCES.get(self.consent), self.notice]
+        return "\n".join(p for p in parts if p is not None)
 
     @property
     def key(self) -> str:
@@ -165,11 +203,14 @@ class View:
 
 
 def view(state: SandboxState, *, platform: str | None = None) -> View:
+    """The words for *state*; the consent is read from config.yaml now."""
+    answer = consent.unattended(state)
     return View(
         state.launcher,
         None if state.reason is None else str(state.reason.code),
         describe(state, platform=platform),
         upgrade_notice(state),
+        None if answer is None else answer.value,
     )
 
 
@@ -181,15 +222,19 @@ def answer(state: SandboxState) -> dict:
 
 def answered(value: object) -> View | None:
     """The :class:`View` in an :func:`answer`; None for anything else, such
-    as an older server's answer without one."""
+    as an older server's answer without one. A consent value this release
+    does not know is left out."""
     if not isinstance(value, dict) or not isinstance(value.get("line"), str):
         return None
-    launcher, code, notice = (value.get(k) for k in ("launcher", "code", "notice"))
+    launcher, code, notice, answer = (
+        value.get(k) for k in ("launcher", "code", "notice", "consent")
+    )
     return View(
         launcher if isinstance(launcher, str) else None,
         code if isinstance(code, str) else None,
         value["line"],
         notice if isinstance(notice, str) else None,
+        answer if isinstance(answer, str) and answer in set(consent.Consent) else None,
     )
 
 
@@ -314,23 +359,16 @@ def _reason(code: object, text: object) -> Reason:
 
 def upgrade_notice(state: SandboxState) -> str | None:
     """What v0.5.0 changes for this run: only for a run without a sandbox,
-    outside ``dangerous_mode``. The official image consents to unattended
-    runs by default, so it is not told to."""
+    outside ``dangerous_mode``. Consent is said by :data:`ALLOW_SENTENCE`,
+    while it is not answered."""
     if state.on:
         return None
     assert state.reason is not None
-    code = state.reason.code
-    if code is Code.DANGEROUS_MODE:
+    if state.reason.code is Code.DANGEROUS_MODE:
         return None
-    consent = (
-        ""
-        if code is Code.OFFICIAL_IMAGE
-        else ", and runs that never pause for a person run commands only "
-        "once you have consented"
-    )
     return (
         "From v0.5.0, runs without a sandbox lose the command rewrite and the "
-        f"text checks; approvals and the always-refused list stay{consent}. "
+        "text checks; approvals and the always-refused list stay. "
         f"See {docs_link(UPGRADE_ANCHOR)}"
     )
 

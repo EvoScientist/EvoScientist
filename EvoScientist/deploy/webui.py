@@ -72,7 +72,9 @@ def _render_launcher_error(exc: LauncherError) -> None:
     )
 
 
-def run_webui(config: Any, workspace_dir: str | None = None) -> None:
+def run_webui(
+    config: Any, workspace_dir: str | None = None, *, interactive: bool = False
+) -> None:
     """Start the deploy-style backend + the WebUI front-end, then block.
 
     Thin terminal adapter over :class:`~EvoScientist.deploy.launcher.WebUILauncher`.
@@ -82,6 +84,8 @@ def run_webui(config: Any, workspace_dir: str | None = None) -> None:
             but re-applied here so this is safe to call standalone).
         workspace_dir: Resolved workspace path; falls back to
             ``config.default_workdir`` then cwd.
+        interactive: A person is at the terminal: ask for consent to
+            unattended runs without a sandbox when the backend says so.
 
     Blocks until Ctrl+C / SIGTERM / SIGHUP, or the front-end exits, then stops
     the front-end. The shared backend keeps running. An inherited ignored
@@ -176,6 +180,17 @@ def run_webui(config: Any, workspace_dir: str | None = None) -> None:
             for warning in result.warnings:
                 # Warnings can carry paths; a segment like "[lab]" is not markup.
                 console.print(f"[yellow]⚠ {escape(warning)}[/yellow]")
+            exposure = result.exposure
+            if interactive:
+                # The backend has answered for the workspace; the browser has
+                # not opened yet.
+                from ..cli.sandbox_notice import ask_unattended_consent
+
+                exposure = ask_unattended_consent(
+                    exposure,
+                    dangerous=bool(getattr(config, "dangerous_mode", False)),
+                    out=console,
+                )
 
             # The launcher opens the browser once the WebUI answers.
             try:
@@ -238,7 +253,7 @@ def run_webui(config: Any, workspace_dir: str | None = None) -> None:
 
             # The backend as it answered the registration: it may be one another
             # session started.
-            print_exposure_warnings(result.exposure, to=console, sandbox=True)
+            print_exposure_warnings(exposure, to=console, sandbox=True)
             if not is_loopback_host(cfg.webui_host):
                 console.print(
                     "[bold white on red] ⚠ PUBLIC BIND [/bold white on red] "

@@ -496,6 +496,27 @@ class Sandbox:
             fixed_writable=fixed_writable,
         )
 
+    def unattended_refusal(self, *, never_pauses: bool) -> str | None:
+        """The refusal of a command on a run that never pauses for a person
+        (*never_pauses*) where this sandbox is off and the user has not
+        consented to that (:mod:`.consent`), or None: the command may go on
+        to the other checks."""
+        if not never_pauses:
+            return None
+        if self.folders.autoskill:
+            # Never built dangerous; dangerous_mode as this process started
+            # with it, as every other agent of the process has it.
+            from ..EvoScientist import _ensure_config
+
+            if _ensure_config().dangerous_mode:
+                return None
+        from . import consent
+
+        answer = consent.unattended(self.state)
+        if answer is None or answer is consent.Consent.YES:
+            return None
+        return consent.refusal(self.state, answer)
+
     def refusal(self, extra_write_paths: Sequence[str]) -> str | None:
         """Why the launcher would refuse a command given ``extra_write_paths``
         (absolute paths), or None. Only for a sandbox that is on."""

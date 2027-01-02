@@ -16,11 +16,21 @@ Events:
   exit, false when it attached to a running one and leaves it running.
   ``sandbox_notice`` (an object: ``id``, ``text``) is there when the
   workspace's commands run without a sandbox in the backend: ``text`` says
-  why, links the docs and what v0.5.0 changes; ``id`` changes whenever
-  ``text`` does, so an app that shows it once per ``id`` shows a new one
-  again. It is not in ``warnings``, which an app shows at every start;
-  under ``dangerous_mode`` the sandbox line joins the DANGEROUS MODE warning
+  why, links the docs, says how to allow unattended runs while that is not
+  answered, and what v0.5.0 changes; ``id`` changes whenever ``text`` does,
+  so an app that shows it once per ``id`` shows a new one again. It is not
+  in ``warnings``, which an app shows at every start; under
+  ``dangerous_mode`` the sandbox line joins the DANGEROUS MODE warning
   instead.
+  ``ask_unattended_consent`` (a boolean, always there) is true when the app
+  should ask the user whether runs nobody approves may run commands without
+  a sandbox: the backend runs this workspace's commands without one, not for
+  ``dangerous_mode`` or the official Docker image, and
+  ``allow_unattended_without_sandbox`` is not answered. False for a backend
+  that does not report its sandbox (a start at a terminal then asks where no
+  sandbox can run). An app that asks
+  stores the answer with ``EvoSci config set allow_unattended_without_sandbox
+  true`` (or ``false``).
   ``url`` is where the backend answers: this data folder's backend is
   attached to on whatever port it runs, which may differ from ``starting``'s
   ``port`` (``warnings`` then says so). ``workspace`` is the project this
@@ -113,6 +123,7 @@ from typing import Any
 from ..langgraph_dev.assistants import chat_assistant_id
 from ..langgraph_dev.registration import (
     ServerExposure,
+    asks_unattended_consent,
     exposure_messages,
     sandbox_off,
 )
@@ -352,6 +363,7 @@ class _Run:
             "config_dir": config_dir,
             "log_file": str(self.log_file),
             "warnings": warnings,
+            "ask_unattended_consent": asks_unattended_consent(exposure),
         }
         if tunnel:
             fields["public_url"] = public_url

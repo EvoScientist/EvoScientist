@@ -566,6 +566,11 @@ class EvoScientistConfig:
     # separates two paths. `EvoSci config get sandbox_writable_paths`
     # shows the resulting list. Read from config.yaml only, after a restart.
     sandbox_writable_paths: str = ""
+    # Whether runs that never pause for a person (auto_approve, auto_mode,
+    # async sub-agents, scheduled tasks, AutoSkills) may run commands where
+    # no sandbox runs. None: not answered yet (the official Docker image
+    # counts that as yes). Read from config.yaml only.
+    allow_unattended_without_sandbox: bool | None = None
 
     # Agent features
     enable_ask_user: bool = True  # Enable ask_user tool for agent-initiated questions
@@ -671,6 +676,9 @@ class EvoScientistConfig:
                 self.sandbox_writable_paths,
             )
             self.sandbox_writable_paths = ""
+        self.allow_unattended_without_sandbox = unattended_consent(
+            self.allow_unattended_without_sandbox
+        )
 
         # auto_mode and dangerous_mode both imply auto_approve regardless of
         # source (CLI, env, config file, direct construction) — done here so the
@@ -924,8 +932,32 @@ def secret_hint(key: str, value: str) -> str | None:
     return None
 
 
+_consent_warned: set[str] = set()
+
+
+def unattended_consent(value: object) -> bool | None:
+    """``allow_unattended_without_sandbox`` as stored: only a real boolean
+    counts; anything else (a quoted ``"false"``, ``1``) is not an answer,
+    and a warning says how to fix it, once per process and value (every
+    load of the file reads it)."""
+    if value is None or isinstance(value, bool):
+        return value
+    if repr(value) in _consent_warned:
+        return None
+    _consent_warned.add(repr(value))
+    logging.getLogger(__name__).warning(
+        "Ignoring allow_unattended_without_sandbox %r in config.yaml: expected "
+        "true or false, so it counts as not answered. Fix it with `EvoSci "
+        "config set allow_unattended_without_sandbox true` (or false).",
+        value,
+    )
+    return None
+
+
 def display_config_value(key: str, value: Any) -> str:
     """A value for printing: secrets masked, an empty value as ``(not set)``."""
+    if key == "allow_unattended_without_sandbox":
+        return "not answered" if value is None else str(value).lower()
     if value == "" or value is None:
         return "(not set)"
     if key in SECRET_FIELDS:
@@ -967,6 +999,14 @@ def _coerce_value(value: Any, field_type: Any) -> Any:
         if text is None:
             raise ValueError(f"expected one of {allowed}, got {value!r}")
         return text
+    if _is_optional_bool(field_type):
+        # Strict: a three-valued answer must not read "no" as yes.
+        if isinstance(value, bool):
+            return value
+        text = str(value).strip().lower()
+        if text not in ("true", "false"):
+            raise ValueError(f"expected true or false, got {value!r}")
+        return text == "true"
     if field_type == "bool" or field_type is bool:
         if isinstance(value, str):
             return value.lower() in ("true", "1", "yes", "on")
@@ -996,6 +1036,10 @@ def _config_field_type(key: str, fallback: Any) -> Any:
 
 def _is_str_enum_type(field_type: Any) -> bool:
     return isinstance(field_type, type) and issubclass(field_type, StrEnum)
+
+
+def _is_optional_bool(field_type: Any) -> bool:
+    return set(get_args(field_type)) == {bool, type(None)}
 
 
 def _normalize_str_enum_fields(config: EvoScientistConfig) -> None:
@@ -1119,7 +1163,11 @@ def validate_setting(key: str, value: Any) -> tuple[Any, str | None]:
     try:
         value = _coerce_value(value, field_type)
     except (ValueError, TypeError) as e:
-        if get_origin(field_type) is Literal or _is_str_enum_type(field_type):
+        if (
+            get_origin(field_type) is Literal
+            or _is_str_enum_type(field_type)
+            or _is_optional_bool(field_type)
+        ):
             raise ValueError(str(e)) from None
         raise ValueError(
             f"expected {getattr(field_type, '__name__', field_type)}"
@@ -1459,6 +1507,8 @@ LIVE_FIELDS: frozenset[str] = frozenset(
         "memory_skill_synthesis_mode",
         "memory_skill_synthesis_cadence",
         "memory_skill_synthesis_time",
+        # Read from config.yaml at each command it decides.
+        "allow_unattended_without_sandbox",
     }
 )
 
