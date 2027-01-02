@@ -39,17 +39,11 @@ def _decode_hdr(raw: str) -> str:
 
 
 def _strip_html(text: str) -> str:
-    # The quoted mail is usually inside a blockquote. Drop it so the typed
-    # answer is not glued to that earlier text.
-    text = re.sub(
-        r"<blockquote\b[^>]*>.*?</blockquote>",
-        "\n",
-        text,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
     text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
+    # Keep the quoted text. A new mail can ask the agent to read it.
+    # The line breaks let typed_reply find the attribution above that quote.
     text = re.sub(
-        r"</?(?:p|div|li|tr|h[1-6])\b[^>]*>",
+        r"</?(?:p|div|blockquote|li|tr|h[1-6])\b[^>]*>",
         "\n",
         text,
         flags=re.IGNORECASE,
@@ -75,6 +69,12 @@ _ON_ATTRIBUTION_START = re.compile(r"^On\b", re.IGNORECASE)
 # A wrapped attribution still names a date, a time, or an address.
 _ATTRIBUTION_DETAIL = re.compile(
     r"@|<[^>\s]+@[^>\s]+>|\b(?:19|20)\d{2}\b|\b\d{1,2}:\d{2}\b"
+)
+# Phone clients put this footer under the typed answer. A longer sentence
+# that only starts with the same words is left in the reply.
+_MOBILE_FOOTER = re.compile(
+    r"^Sent from my (?:iPhone|iPad|iPod|Galaxy|Android|Huawei|Pixel|phone)\b.*$",
+    re.IGNORECASE,
 )
 
 
@@ -103,9 +103,13 @@ def typed_reply(body: str) -> str:
     kept: list[str] = []
     index = 0
     while index < len(lines):
+        line = lines[index]
+        # The signature delimiter is "-- " before the line is trimmed.
+        if line.rstrip() == "--" or _MOBILE_FOOTER.match(line.strip()):
+            break
         if _quote_line_count(lines, index):
             break
-        kept.append(lines[index])
+        kept.append(line)
         index += 1
     return "\n".join(kept).strip()
 
@@ -577,7 +581,11 @@ class EmailChannel(Channel, PollingMixin):
     async def _process_email(self, m: dict) -> None:
         subject = m["subject"]
         body = m["body"]
+        reply = typed_reply(body)
         text = f"[邮件] 主题: {subject}\n\n{body}" if subject else body
+        # Skill pinning reads the leading /name. Keep the subject after it.
+        if reply.lstrip().startswith("/") and not text.lstrip().startswith("/"):
+            text = f"{reply}\n\n{text}"
         try:
             ts = email_lib.utils.parsedate_to_datetime(m["date"])
         except Exception:
@@ -607,7 +615,7 @@ class EmailChannel(Channel, PollingMixin):
                     "backend": "email",
                     # Answers and commands are read from this, not from the
                     # subject line or the quoted mail under it.
-                    "reply_text": typed_reply(body),
+                    "reply_text": reply,
                 },
             )
         )

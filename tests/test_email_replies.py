@@ -254,6 +254,33 @@ def test_typed_reply_keeps_a_sentence_that_starts_with_on():
     assert typed_reply(body) == body
 
 
+def test_signed_approval_and_stop_drop_the_signature():
+    from EvoScientist.channels.email.channel import typed_reply
+
+    quote = (
+        "\n\nOn Sat, 2 Jan 2027 at 13:45, Bot <bot@example.com> wrote:\n> Approve?\n"
+    )
+    assert typed_reply("1\n\nSent from my iPhone" + quote) == "1"
+    assert typed_reply("/stop\n\n-- \nRaj" + quote) == "/stop"
+    assert typed_reply("Sent from my office yesterday.") == (
+        "Sent from my office yesterday."
+    )
+
+
+def test_html_mail_keeps_a_quoted_passage_for_the_agent():
+    from email.message import EmailMessage
+
+    mail = EmailMessage()
+    mail.set_content(
+        "Please summarize:<blockquote>42 participants</blockquote>",
+        subtype="html",
+    )
+    channel = EmailChannel(
+        EmailConfig(imap_host="imap.example.com", imap_username="bot@example.com")
+    )
+    assert "42 participants" in channel._extract_body(mail)
+
+
 def test_html_only_reply_keeps_the_typed_answer():
     from email.message import EmailMessage
 
@@ -269,6 +296,40 @@ def test_html_only_reply_keeps_the_typed_answer():
         EmailConfig(imap_host="imap.example.com", imap_username="bot@example.com")
     )
     assert typed_reply(channel._extract_body(mail)) == "1"
+
+
+async def test_voice_transcript_can_answer_when_the_body_is_empty():
+    from unittest.mock import AsyncMock, patch
+
+    channel = EmailChannel(
+        EmailConfig(imap_host="imap.example.com", imap_username="bot@example.com")
+    )
+    channel._stt_enabled = True
+    channel._stt_language = ""
+    channel._stt_model = ""
+    channel._stt_device = "cpu"
+    channel._stt_compute_type = "int8"
+    channel._running = True
+    with (
+        patch(
+            "EvoScientist.stt.transcribe_file",
+            new=AsyncMock(return_value="1"),
+        ),
+        patch("EvoScientist.stt.is_audio_file", return_value=True),
+    ):
+        await channel._process_email(
+            {
+                "subject": "",
+                "body": "",
+                "date": "Sat, 02 Jan 2027 13:45:00 +0000",
+                "from_addr": "a@example.com",
+                "message_id": "<voice@example.com>",
+                "references": "",
+                "attachments": [{"path": "/tmp/voice.ogg"}],
+            }
+        )
+    msg = await asyncio.wait_for(anext(channel.receive()), 2)
+    assert msg.control_text.strip() == "1"
 
 
 async def test_debounced_replies_keep_the_later_answer():
@@ -305,9 +366,13 @@ async def test_skill_slash_keeps_the_subject_for_the_agent(tmp_path):
             asyncio.to_thread(channel_mod._message_queue.get, True, 2.0),
             timeout=2.0,
         )
+        from EvoScientist.message_meta import parse_skill_slashes
+
         assert queued.content.strip() == "/paper-writing draft the intro"
         assert "Weekly notes" in queued.agent_text
         assert "/paper-writing draft the intro" in queued.agent_text
+        assert parse_skill_slashes(queued.agent_text) == ["paper-writing"]
+        assert parse_skill_slashes(msg.agent_content) == ["paper-writing"]
     finally:
         consumer.cancel()
         try:

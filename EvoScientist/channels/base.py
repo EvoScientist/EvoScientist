@@ -1141,6 +1141,11 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
             if transcripts:
                 prefix = "\n".join(transcripts)
                 raw.text = (prefix + "\n" + raw.text).strip() if raw.text else prefix
+                # Email answers are read from reply_text. A voice note can be
+                # the whole answer when the typed body is empty.
+                reply = raw.metadata.get("reply_text")
+                if isinstance(reply, str) and not reply.strip():
+                    raw.metadata["reply_text"] = prefix
                 # Remove annotations for transcribed files (exact path match)
                 # so the agent does not attempt to process the audio file itself
                 raw.content_annotations = [
