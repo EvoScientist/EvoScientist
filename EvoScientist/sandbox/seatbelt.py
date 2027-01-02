@@ -13,7 +13,15 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from .launcher import Wrapped, make_missing_folders
-from .scope import EVO_ROLES, Entry, Role, WriteScope, way
+from .scope import (
+    EVO_ROLES,
+    LISTED_ROLES,
+    Entry,
+    Role,
+    WriteScope,
+    is_kept,
+    way,
+)
 from .state import Code, Reason
 
 # By its full path: a command could put another one on PATH.
@@ -118,13 +126,30 @@ def arguments(scope: WriteScope) -> list[str]:
 
     reopened, extras = _paths(scope.reopened), _paths(scope.extra)
     evo = _paths(e for e in scope.protected if e.role in EVO_ROLES)
+    # A rule denies the path, not a mount that covers the workspace: only a
+    # listed file's target is left to the link itself. EvoScientist's folders
+    # stay denied even when one leads to the workspace, since the next start
+    # reads them there.
+    protected = [
+        e for e in scope.protected if e.role not in LISTED_ROLES or is_kept(e, scope)
+    ]
+    # A not-writable path inside a writable-again folder (`~/.bashrc` linked
+    # into the research environment) is denied again after it.
+    again = [
+        p
+        for p in _paths(protected)
+        if not _inside(p, extras) and not {*p.parents}.isdisjoint(reopened)
+    ]
     rule("allow file-write*", "subpath", _paths(scope.writable))
-    rule("deny file-write*", "subpath", _paths(scope.protected))
+    rule("deny file-write*", "subpath", _paths(protected))
     rule("allow file-write*", "subpath", reopened)
+    rule("deny file-write*", "subpath", again)
     if extras:
         rule("allow file-write*", "subpath", extras)
         rule("deny file-write*", "subpath", evo)
         rule("allow file-write*", "subpath", reopened)
+        rule("deny file-write*", "subpath", again)
+        rule("allow file-write*", "subpath", [x for x in extras if _inside(x, again)])
 
     # An extra path opens what lies in it, apart from EvoScientist's folders.
     fixed = [

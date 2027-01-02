@@ -23,7 +23,14 @@ from EvoScientist import agent_shell, paths, sandbox
 from EvoScientist import background as bg
 from EvoScientist.sandbox import launcher as launcher_mod
 from EvoScientist.sandbox import seatbelt
-from EvoScientist.sandbox.scope import SessionFolders, WriteScope, resolved
+from EvoScientist.sandbox.scope import (
+    Kind,
+    Role,
+    SessionFolders,
+    WriteScope,
+    listed_files,
+    resolved,
+)
 from EvoScientist.sandbox.state import Code
 from tests.fakes.sandbox import (
     POSIX,
@@ -159,10 +166,54 @@ def _allowed(scope: WriteScope, operation: str, path: Path) -> bool:
             "data/f data/memories/f config/f",
             "data config",
         ),
+        # Start-up files linked into the research environment.
+        (
+            "linked",
+            "data/envs/default/f",
+            "data/envs/default/rc data/envs/default/conf/f",
+            "",
+        ),
+        (
+            "linked, extra",
+            "data/envs/default/conf/rc",
+            "data/envs/default/rc data/envs/default/conf/f",
+            "",
+        ),
+        (
+            "linked, extra above",
+            "data/envs/default/rc data/envs/default/conf/f",
+            "",
+            "",
+        ),
+        # Started in the folder a listed link points to (`~/.config/fish`).
+        ("linked to the workspace", "ws/f", "ws/skills/f", ""),
+        # The next start reads it there: denied.
+        ("config linked to the workspace", "", "ws/config.yaml", ""),
     ],
 )
 def test_the_rules_follow_the_scope(tmp_path, home, case, writable, refused, kept):
     evo, ws = evo_folders(tmp_path), tmp_path / "ws"
+    if case.startswith("linked"):
+        env = evo["research_env"]
+        (env / "conf").mkdir(parents=True)
+        ws.mkdir()
+        startup = [f.entry for f in listed_files() if f.entry.role is Role.STARTUP]
+        targets = {Kind.FILE: env / "rc", Kind.DIR: env / "conf"}
+        if case == "linked to the workspace":
+            targets = {Kind.FILE: ws, Kind.DIR: ws}
+        for kind, target in targets.items():
+            link = next(e.path for e in startup if e.kind is kind)
+            link.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                link.symlink_to(target)
+            except OSError:
+                pytest.skip("this account may not create symlinks")
+    if case.startswith("config"):
+        ws.mkdir()
+        try:
+            evo["config_dir"].symlink_to(ws)
+        except OSError:
+            pytest.skip("this account may not create symlinks")
     if case == "run folder":
         folders = SessionFolders(ws / "runs" / "r1", ws / "skills", ws / "media")
     elif case == "autoskills":
@@ -171,7 +222,11 @@ def test_the_rules_follow_the_scope(tmp_path, home, case, writable, refused, kep
     else:
         root = home if case == "home" else ws
         folders = SessionFolders(root, root / "skills", root / "media")
-    extra = [str(tmp_path)] if case == "extra" else []
+    extra = {
+        "extra": [str(tmp_path)],
+        "linked, extra": [str(evo["research_env"] / "conf" / "rc")],
+        "linked, extra above": [str(evo["research_env"])],
+    }.get(case, [])
     git_dir = resolved(tmp_path / "main" / ".git") if case == "workspace" else None
     scope = scope_of(evo, folders, extra=extra, git_dir=git_dir)
 
@@ -187,6 +242,27 @@ def test_the_rules_follow_the_scope(tmp_path, home, case, writable, refused, kep
     # Neither renamed nor replaced: the rules name paths.
     assert those(kept, "file-write-unlink", True) == []
     assert those(kept, "file-write-create", True) == []
+
+
+@POSIX
+def test_a_listed_file_linked_to_a_device_leaves_the_device_writable(tmp_path, home):
+    """Denied, `/dev/null` would break `2>/dev/null` and git."""
+    link = next(
+        f.entry.path
+        for f in listed_files()
+        if f.entry.role is Role.STARTUP and f.entry.kind is Kind.FILE
+    )
+    link.symlink_to("/dev/null")
+    scope = scope_of(evo_folders(tmp_path), SessionFolders(tmp_path / "ws", None, None))
+
+    _, profile, *params = seatbelt.arguments(scope)
+
+    named = {p.removeprefix("-D").split("=", 1)[1]: p[2:].split("=")[0] for p in params}
+    denied = [
+        line for line in profile.splitlines() if line.startswith("(deny file-write*")
+    ]
+    device = named.get(str(resolved("/dev/null")))
+    assert device is None or not any(f'"{device}"' in line for line in denied)
 
 
 # --------------------------------------------------------------------------- #

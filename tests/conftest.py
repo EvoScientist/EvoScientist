@@ -22,7 +22,8 @@ def pytest_configure(config):
 
     ``EvoScientist.paths`` resolves the data and config folders from it at
     import, so a fixture would act too late. ``XDG_CONFIG_HOME`` and
-    ``EVOSCIENTIST_DATA_DIR`` would override it, so they go too.
+    ``EVOSCIENTIST_DATA_DIR`` would override it, so they go too, as does
+    ``ZDOTDIR``, which moves listed start-up files out of it.
     """
     global _test_home
     if "EvoScientist" in sys.modules:
@@ -33,7 +34,7 @@ def pytest_configure(config):
     _test_home = Path(tempfile.mkdtemp(prefix="evosci-test-home-"))
     os.environ["HOME"] = str(_test_home)
     os.environ["USERPROFILE"] = str(_test_home)
-    for name in ("XDG_CONFIG_HOME", "EVOSCIENTIST_DATA_DIR"):
+    for name in ("XDG_CONFIG_HOME", "EVOSCIENTIST_DATA_DIR", "ZDOTDIR"):
         os.environ.pop(name, None)
     # The shared Rich console takes its width from COLUMNS when it is created;
     # pin it so printed output wraps the same everywhere.
@@ -282,18 +283,19 @@ def _fresh_langgraph_dev_state(monkeypatch):
 @pytest.fixture(autouse=True)
 def _sandbox_off(monkeypatch):
     """Every test starts with the sandbox off: no launcher is listed, and the
-    per-process launcher and session caches, and the record of where shared
-    writable folders first led, are empty before and after it,
+    per-process launcher, session and known-folder caches, and the record of
+    where shared writable folders first led, are empty before and after it,
     so one test's state never reaches the next on the same worker. The
     ``sandboxed`` fixture turns it on."""
     from EvoScientist import sandbox
-    from EvoScientist.sandbox import launcher
+    from EvoScientist.sandbox import launcher, scope
 
     def clear():
         sandbox._opted_in.cache_clear()
         launcher.pick.cache_clear()
         sandbox._session_sandbox.cache_clear()
         sandbox._first_place.clear()
+        scope._known_folder.cache_clear()
 
     clear()
     monkeypatch.setattr(launcher, "LAUNCHERS", {})

@@ -1,6 +1,7 @@
 """Tests for EvoScientist/backends.py — validate_command, path conversion, resolve_path."""
 
 import asyncio
+import contextlib
 import json
 import locale
 import re
@@ -3386,6 +3387,195 @@ class TestOwnFoldersInWorkspace:
         backend = CustomSandboxBackend(root_dir=str(home), dangerous=True)
         target = paths.CONFIG_DIR / "config.yaml"
         assert backend.write(paths.file_tool_path(target), "new").error is None
+
+
+class TestListedFilesInWorkspace:
+    """A workspace at the home folder holds the files a later shell, login or
+    git run reads; file tools refuse them on every run but a dangerous one."""
+
+    @pytest.fixture
+    def home(self, tmp_path, monkeypatch):
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        # Windows' Documents and Startup inside it too.
+        monkeypatch.setattr(
+            "EvoScientist.sandbox.scope._shell_folder", lambda guid: str(home / guid)
+        )
+        return home
+
+    @staticmethod
+    def _picked(home):
+        """A file of each group, or a folder where it lists none."""
+        from EvoScientist.sandbox.scope import Kind, listed_files
+
+        picked = {}
+        for listed in reversed(listed_files()):
+            entry = listed.entry
+            if picked.get(listed.group, entry).kind is Kind.DIR:
+                picked[listed.group] = entry
+        return [
+            entry.path / "x" if entry.kind is Kind.DIR else entry.path
+            for entry in picked.values()
+        ]
+
+    @pytest.mark.parametrize("exists", [True, False])
+    @pytest.mark.parametrize("spell", [str, str.upper])
+    def test_file_tools_refuse_a_listed_file(self, home, exists, spell):
+        backend = CustomSandboxBackend(root_dir=str(home))
+        picked = self._picked(home)
+        assert len(picked) == 3
+        for target in picked:
+            if exists:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("old")
+            path = spell("/" + target.relative_to(home).as_posix())
+
+            for result in (
+                backend.write(path, "new"),
+                backend.edit(path, "old", "new"),
+            ):
+                assert "is read by a later shell, login or git run" in result.error
+                assert "run a shell command" in result.error
+            assert target.exists() is exists
+            if exists:
+                assert target.read_text() == "old"
+        assert backend.write("/notes.md", "new").error is None
+        dangerous = CustomSandboxBackend(root_dir=str(home), dangerous=True)
+        for target in picked:
+            assert dangerous.write(paths.file_tool_path(target), "new").error is None
+
+    @pytest.mark.parametrize("link", ["the file", "a folder", "a link to a link"])
+    def test_file_tools_refuse_a_file_through_a_link_in_a_listed_folder(
+        self, home, link
+    ):
+        from EvoScientist.sandbox.scope import Kind, listed_files
+
+        folder = next(f.entry.path for f in listed_files() if f.entry.kind is Kind.DIR)
+        folder.mkdir(parents=True)
+        outside = home / "dotfiles"
+        outside.mkdir()
+        (outside / "rc").write_text("old")
+        try:
+            if link == "the file":
+                (folder / "rc").symlink_to(outside / "rc")
+            else:
+                (folder / "sub").symlink_to(outside)
+            if link == "a link to a link":
+                # Resolved at once, the path skips the listed folder.
+                (home / "alias").symlink_to(folder / "sub")
+        except OSError:
+            pytest.skip("this system does not allow symlinks")
+        named = {
+            "the file": folder / "rc",
+            "a folder": folder / "sub" / "rc",
+            "a link to a link": home / "alias" / "rc",
+        }[link]
+        path = "/" + named.relative_to(home).as_posix()
+        backend = CustomSandboxBackend(root_dir=str(home))
+
+        assert backend.write(path, "new").error
+        assert backend.edit(path, "old", "new").error
+        assert (outside / "rc").read_text() == "old"
+
+    def test_a_listed_folder_linked_to_the_workspace_leaves_it_writable(self, home):
+        from EvoScientist.sandbox.scope import Kind, listed_files
+
+        folder = next(f.entry.path for f in listed_files() if f.entry.kind is Kind.DIR)
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            folder.symlink_to(home)
+        except OSError:
+            pytest.skip("this system does not allow symlinks")
+        backend = CustomSandboxBackend(root_dir=str(home))
+
+        assert backend.write("/notes.md", "new").error is None
+
+    def test_a_workspace_in_a_listed_folder_under_a_linked_home_is_refused(
+        self, home, monkeypatch, tmp_path
+    ):
+        from EvoScientist.sandbox.scope import Kind, listed_files
+
+        link = tmp_path / "home-link"
+        try:
+            link.symlink_to(home)
+        except OSError:
+            pytest.skip("this system does not allow symlinks")
+        monkeypatch.setenv("HOME", str(link))
+        monkeypatch.setenv("USERPROFILE", str(link))
+        folder = next(f.entry.path for f in listed_files() if f.entry.kind is Kind.DIR)
+        folder.mkdir(parents=True)
+        backend = CustomSandboxBackend(root_dir=str(folder))
+
+        assert backend.write("/x", "new").error
+        assert not (folder / "x").exists()
+
+    def test_file_tools_refuse_a_link_to_a_listed_file_and_its_target(self, home):
+        from EvoScientist.sandbox.scope import Kind, listed_files
+
+        rc = next(f.entry.path for f in listed_files() if f.entry.kind is Kind.FILE)
+        dotfile = home / "dotfiles" / "rc"
+        dotfile.parent.mkdir()
+        dotfile.write_text("old")
+        try:
+            rc.symlink_to(dotfile)
+            (home / "rc-link").symlink_to(rc)
+        except OSError:
+            pytest.skip("this system does not allow symlinks")
+        backend = CustomSandboxBackend(root_dir=str(home))
+
+        for path in (f"/{rc.name}", "/dotfiles/rc", "/rc-link"):
+            assert backend.write(path, "new").error
+            assert backend.edit(path, "old", "new").error
+        assert dotfile.read_text() == "old"
+
+    # What the refusal names, from the listed folder ("" is the folder, "it"
+    # the file); None is a plain command.
+    @pytest.mark.parametrize(
+        ("path", "exists", "linux", "macos"),
+        [
+            ("x", "x", "it", "it"),
+            # bubblewrap mounts nothing over a missing folder.
+            ("x", None, None, ""),
+            # Linux takes no extra path that does not exist yet.
+            ("x", ".", "", "it"),
+            ("sub/x", ".", "", "sub"),
+            # A listed file, not one in a listed folder.
+            (None, None, None, "it"),
+        ],
+    )
+    @pytest.mark.parametrize("launcher", ["bubblewrap", "seatbelt"])
+    def test_a_sandboxed_run_names_the_command_for_the_case(
+        self, sandboxed, home, launcher, path, exists, linux, macos
+    ):
+        from EvoScientist.sandbox.scope import Kind, listed_files
+
+        listed = [f.entry for f in listed_files()]
+        kind = Kind.FILE if path is None else Kind.DIR
+        folder = next(e.path for e in listed if e.kind is kind)
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        if exists is not None:
+            folder.mkdir()
+        if exists == "x":
+            (folder / "x").write_text("old")
+        if path is None:
+            # A listed link to the workspace changes nothing for the others.
+            other = [e.path for e in listed if e.kind is kind][1]
+            with contextlib.suppress(OSError):
+                other.symlink_to(home)
+        sandboxed.name = launcher
+        backend = CustomSandboxBackend(root_dir=str(home), virtual_mode=True)
+        assert backend.sandboxed
+
+        error = backend.write((folder / (path or "")).as_posix(), "new").error
+
+        named = macos if launcher == "seatbelt" else linux
+        if named is None:
+            assert "run a shell command" in error
+        else:
+            place = "it" if named == "it" else folder / named
+            assert f"`extra_write_paths` naming {place};" in error
 
 
 class TestResolvePathDangerous:

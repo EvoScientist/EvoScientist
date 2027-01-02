@@ -7,7 +7,9 @@ with stand-in launchers plugged into ``launcher.LAUNCHERS``.
 from __future__ import annotations
 
 import errno
+import itertools
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -24,6 +26,7 @@ from EvoScientist.sandbox.scope import (
     Role,
     SessionFolders,
     effective_writable,
+    listed_files,
     resolved,
 )
 from EvoScientist.sandbox.state import Code
@@ -595,14 +598,8 @@ def test_the_three_layers(tmp_path, evo, case):
     # Not writable, even when the workspace holds them; skills/ is missing.
     assert not (ws / "skills").exists()
     assert _paths(scope.protected, Role.WS_SKILLS) == {resolved(ws / "skills")}
-    assert {e.path: e.kind for e in scope.protected if e.role is Role.CREDENTIALS} == {
-        resolved(home / ".netrc"): Kind.FILE,
-        resolved(home / ".gitconfig"): Kind.FILE,
-        resolved(home / ".config" / "git" / "config"): Kind.FILE,
-        resolved(home / ".config" / "git" / "credentials"): Kind.FILE,
-        resolved(home / ".git-credentials"): Kind.FILE,
-        resolved(home / ".ssh"): Kind.DIR,
-    }
+    # Every listed file, also when the workspace is the home folder.
+    assert {f.entry for f in listed_files()} <= set(scope.protected)
     assert _paths(scope.protected, Role.EVO_CONFIG) == {resolved(evo["config_dir"])}
     assert _paths(scope.protected, Role.EVO_DATA) == {resolved(evo["data_dir"])}
     assert _paths(scope.protected, Role.MEMORIES) == {resolved(evo["memories_dir"])}
@@ -627,14 +624,90 @@ def test_the_whole_git_folder_is_writable(tmp_path, evo):
     assert not [e for e in scope.protected if resolved(git) in e.path.parents]
 
 
-def test_git_follows_xdg_config_home(monkeypatch, tmp_path, evo):
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+def _windows_answers(monkeypatch, answer):
+    """Windows' known folders stood in: each under ``answer``, or the call
+    fails. Returns the calls made."""
+    calls = []
 
-    scope = scope_of(evo, SessionFolders(tmp_path / "ws", None, None))
+    def shell_folder(guid):
+        calls.append(guid)
+        if answer is None:
+            raise OSError("stood in")
+        return str(answer / guid)
 
-    assert {
-        resolved(tmp_path / "xdg" / "git" / name) for name in ("config", "credentials")
-    } <= _paths(scope.protected, Role.CREDENTIALS)
+    monkeypatch.setattr("EvoScientist.sandbox.scope._shell_folder", shell_folder)
+    return calls
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+@pytest.mark.parametrize("variable", ["XDG_CONFIG_HOME", "ZDOTDIR"])
+def test_listed_files_follow_their_variable(monkeypatch, tmp_path, platform, variable):
+    home = resolved("~")
+    _windows_answers(monkeypatch, home)
+    unset = listed_files(platform)
+    monkeypatch.setenv(variable, str(tmp_path / "moved"))
+
+    listed = listed_files(platform)
+
+    moved = [f for f in listed if f.env == variable]
+    assert moved
+    assert all(resolved(tmp_path / "moved") in f.entry.path.parents for f in moved)
+    # zsh reads both; ~/.config is replaced.
+    others = [f for f in unset if f.env != variable]
+    assert [f for f in listed if f.env != variable] == others
+    assert all(home in f.entry.path.parents for f in unset)
+    if variable == "ZDOTDIR":
+        assert not [f for f in unset if f.env == variable]
+
+
+@pytest.mark.parametrize("answers", [True, False])
+def test_windows_says_where_documents_and_startup_are(
+    monkeypatch, tmp_path, caplog, answers
+):
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
+    calls = _windows_answers(monkeypatch, tmp_path / "known" if answers else None)
+
+    listed = listed_files("win32")
+    listed_files("win32")
+
+    documents = [f.entry.path for f in listed if f.written.startswith("<Documents>")]
+    startup = [f.entry.path for f in listed if f.written.startswith("<Startup>")]
+    assert len(documents) == 2
+    assert len(startup) == 1
+    if answers:
+        assert {p.parent for p in documents} | set(startup) == {
+            resolved(tmp_path / "known" / guid) for guid in calls
+        }
+    else:
+        # The default places, and a warning per folder.
+        assert all(resolved("~") in p.parents for p in documents)
+        assert resolved(tmp_path / "roaming") in startup[0].parents
+        assert caplog.text.count("Could not ask Windows where the") == 2
+    # Asked once per process.
+    assert len(calls) == 2
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="asks Windows itself")
+def test_windows_answers_where_its_known_folders_are(caplog):
+    listed = listed_files()
+
+    assert [f for f in listed if f.written.startswith("<")]
+    assert "Could not ask Windows" not in caplog.text
+
+
+def test_each_platform_lists_its_own_programs_started_at_login():
+    platforms = ("linux", "darwin", "win32")
+    groups = [{} for _ in platforms]
+    for by_group, platform in zip(groups, platforms, strict=True):
+        for listed in listed_files(platform):
+            by_group.setdefault(listed.group, set()).add(listed.written)
+    every = set.intersection(*(set().union(*g.values()) for g in groups))
+
+    assert len({frozenset(set().union(*g.values())) for g in groups}) == len(platforms)
+    # A platform's own rows are its alone, group by group.
+    for group in groups[0]:
+        own = [g.get(group, set()) - every for g in groups]
+        assert all(a.isdisjoint(b) for a, b in itertools.combinations(own, 2))
 
 
 @POSIX
@@ -720,8 +793,7 @@ def test_an_added_home_or_gitconfig_leaves_the_not_writable_paths_refused(
         resolved(home),
         resolved(home / ".gitconfig"),
     }
-    assert resolved(home / ".gitconfig") in _paths(scope.protected, Role.CREDENTIALS)
-    assert resolved(home / ".ssh") in _paths(scope.protected, Role.CREDENTIALS)
+    assert {f.entry for f in listed_files()} <= set(scope.protected)
     reopened = {e.path for e in scope.reopened}
     assert resolved(home / ".gitconfig") not in reopened
 
@@ -902,6 +974,9 @@ def test_native_windows_has_no_built_in_folders():
         ),
         ("/missing\0/x", "NUL byte", None),
         ("~/not-there-yet", None, "does not exist yet"),
+        # On the list or in a listed folder: never "counts once created".
+        ("~/.ssh/sockets", None, "stays read-only"),
+        ("~/.bashrc", None, "stays read-only"),
         ("-/somewhere/else", None, "has no effect"),
         ("-~/.npm", None, None),
     ],
@@ -924,6 +999,8 @@ def test_the_setting_is_validated(monkeypatch, value, error, warning):
         value = value.replace("-/", "-C:/")
     _, got = validate_setting("sandbox_writable_paths", value)
     assert (got is None) if warning is None else (warning in got)
+    if warning == "stays read-only":
+        assert "does not exist yet" not in got
 
 
 _NOT_ROOT = pytest.mark.skipif(
@@ -1024,8 +1101,12 @@ def test_config_get_shows_the_built_in_folders_with_the_changes(
 
     assert result.exit_code == 0, result.output
     text = "\n".join(str(c.args[0]) for c in printed.call_args_list)
+    # The files file tools refuse, on every platform.
+    for listed in listed_files():
+        assert f"{listed.group}: " in text
+        assert listed.written in text
     if platform == "win32":
-        # An add does not make a sandbox: nothing is listed.
+        # An add does not make a sandbox: no folder is listed.
         assert "No sandbox on this platform" in text
         assert "Built-in folders" not in text
         return
@@ -1033,6 +1114,32 @@ def test_config_get_shows_the_built_in_folders_with_the_changes(
     assert str(resolved(added)) in text
     assert str(resolved("~/.cache")) in text
     assert str(resolved("~/.npm")) not in text
+
+
+def test_security_md_names_exactly_the_listed_files(monkeypatch, tmp_path):
+    monkeypatch.setenv("ZDOTDIR", str(tmp_path / "zdot"))
+    monkeypatch.setattr(
+        "EvoScientist.sandbox.scope._shell_folder", lambda guid: str(tmp_path / guid)
+    )
+    text = (Path(__file__).parents[1] / "SECURITY.md").read_text(encoding="utf-8")
+
+    written = {
+        f.written
+        for platform in ("linux", "darwin", "win32")
+        for f in listed_files(platform)
+    }
+
+    # The paths in item 3's three groups, one bullet each: a row dropped from
+    # the table, or one added, fails here.
+    bullets = [line for line in text.splitlines() if line.startswith("   - **")]
+    named = {
+        name
+        for line in bullets
+        for name in re.findall(r"`([^`]+)`", line)
+        if name.startswith(("~/", "$ZDOTDIR/", "<"))
+    }
+    assert len(bullets) == 3
+    assert named == written
 
 
 def test_config_get_with_a_value_of_the_wrong_type(config_file):

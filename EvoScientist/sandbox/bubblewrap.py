@@ -12,10 +12,11 @@ the command.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import logging
 import os
 import subprocess
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 
 from ._linux import (
@@ -25,7 +26,7 @@ from ._linux import (
     read_report,
 )
 from .launcher import SandboxRefused, Wrapped, make_missing_folders
-from .scope import EVO_ROLES, Entry, Role, WriteScope, resolved
+from .scope import EVO_ROLES, Entry, Role, WriteScope, is_kept, resolved
 from .state import RESTART, Code, Reason
 
 logger = logging.getLogger(__name__)
@@ -86,7 +87,19 @@ class Bubblewrap:
     def check(self, scope: WriteScope) -> Reason | tuple[str, ...]:
         link = _replaceable_link(scope)
         if link is None:
-            return ()
+            # Start-up files keep the sandbox on: a command can create a
+            # missing one too.
+            # One note per link, naming the first listed file behind it.
+            notes: dict[Path, str] = {}
+            for entry, part in _replaceable_links(scope):
+                if entry.role is Role.STARTUP:
+                    notes.setdefault(
+                        part,
+                        f"{part} is a link in a folder commands may write, so a "
+                        "command can replace it"
+                        + ("." if part == entry.link else f" and change {entry.link}."),
+                    )
+            return tuple(notes.values())
         return Reason(
             Code.PROTECTED_LINK,
             f"Commands run without the sandbox: {link} Then {RESTART}.",
@@ -139,8 +152,9 @@ def arguments(
 
     bubblewrap applies mounts in order and a later one covers an earlier one:
     the base, the GPU ``devices``, then the writable folders, the not-writable
-    paths inside them, the writable entries inside those, ``scope.extra``,
-    and after an extra path EvoScientist's own folders read-only again. A
+    paths inside them, the writable entries inside those and the not-writable
+    paths inside these again, ``scope.extra``, and after an extra path
+    EvoScientist's own folders read-only again. A
     not-writable path that neither lies in nor holds a writable mount needs
     no mount: the read-only root covers it.
     """
@@ -158,11 +172,18 @@ def arguments(
     # own would stay under the extra bind, and a program that replaces the
     # file (`git config --global`, `ssh-keygen -R`) would fail with EBUSY.
     extras = [e.path for e in scope.extra]
-    kept = tuple(e for e in scope.protected if not _inside(e.path, extras))
+    kept = tuple(
+        e for e in scope.protected if not _inside(e.path, extras) and is_kept(e, scope)
+    )
+    args += _in_place(kept, mounts)
     args += _protect(kept, mounts)
     for entry in scope.reopened:
         if not _inside(entry.path.parent, extras):
             args += _bind("--bind-try", entry)
+    # A not-writable path inside a writable-again folder (`~/.bashrc` linked
+    # into the research environment) is bound read-only again after it.
+    again = [e for e in kept if any(r.path in e.path.parents for r in scope.reopened)]
+    args += _protect(again, mounts)
     if scope.extra:
         before = dataclasses.replace(scope, protected=kept, extra=())
         for entry in scope.extra:
@@ -171,12 +192,38 @@ def arguments(
                 _inside(entry.path.parent, extras) or _writable(entry.path, before)
             ):
                 args += _bind("--bind", entry)
-        evo = [e for e in scope.protected if e.role in EVO_ROLES]
+        evo = [e for e in scope.protected if e.role in EVO_ROLES and is_kept(e, scope)]
+        args += _in_place(evo, mounts)
         args += _protect(evo, mounts)
         for entry in scope.reopened:
             if _inside(entry.path, [e.path for e in evo]):
                 args += _bind("--bind-try", entry)
+        args += _protect(again, mounts)
+        # An extra path inside one of those stays writable for this command.
+        for entry in scope.extra:
+            if _inside(entry.path, [e.path for e in again]):
+                args += _bind("--bind", entry)
     return [*args, *_PRIVILEGE, "--", *argv]
+
+
+def _in_place(entries: Sequence[Entry], mounts: list[Path]) -> list[str]:
+    """Each folder on the way from a writable mount to one of EvoScientist's
+    own folders among ``entries``, mounted on itself so that a command cannot
+    rename it (EBUSY): renamed, ``~/.config`` would take the config folder
+    with it, and a command could make another in its place for the next
+    start. Seatbelt's last rule does the same. A bare ``rename()`` between
+    that folder and the one above then fails with EXDEV; ``mv`` copies. A
+    folder that is an entry itself (the data folder above memories) gets a
+    mount of its own anyway."""
+    own = {entry.path for entry in entries}
+    way = {
+        folder
+        for entry in entries
+        if entry.role in EVO_ROLES
+        for folder in entry.path.parents
+        if _inside(folder, mounts) and folder not in mounts and folder not in own
+    }
+    return [arg for folder in sorted(way) for arg in ("--bind-try", *[str(folder)] * 2)]
 
 
 def _protect(entries: Sequence[Entry], mounts: list[Path]) -> list[str]:
@@ -260,11 +307,29 @@ def _failure_reason(failure: str) -> Reason:
 
 def _replaceable_link(scope: WriteScope) -> str | None:
     """Why and how to fix it, when a link on the way to a not-writable path
-    lies in a folder commands may write: bubblewrap cannot mount on a link,
-    so a command could replace it and the path would lead to a file of its
-    own. A link in a folder an extra path grants is writable for that
-    command, unless it leads to one of EvoScientist's folders."""
+    other than a start-up file lies in a folder commands may write."""
+    for entry, part in _replaceable_links(scope):
+        if entry.role is not Role.STARTUP:
+            return (
+                f"{part} is a link in a folder commands may write, so a "
+                f"command could replace it and change {entry.link}, which "
+                "must stay read-only. Replace the link with what it points "
+                f"to ({resolved(part)}), or work in a folder that does not "
+                "hold it."
+            )
+    return None
+
+
+def _replaceable_links(scope: WriteScope) -> Iterator[tuple[Entry, Path]]:
+    """Each not-writable entry with a link on its way that lies in a folder
+    commands may write: bubblewrap cannot mount on a link, so a command
+    could replace it and the path would lead to a file of its own. A link in
+    a folder an extra path grants is writable for that command, unless it
+    leads to one of EvoScientist's folders."""
     extras = [e.path for e in scope.extra]
+    # Each call builds every mount; with a linked home folder all entries ask
+    # about the same folder.
+    writable = functools.cache(lambda folder: _writable(folder, scope))
     for entry in scope.protected:
         if entry.link is None or entry.role in _LINK_MAY_CHANGE:
             continue
@@ -278,15 +343,8 @@ def _replaceable_link(scope: WriteScope) -> str | None:
             folder = resolved(part.parent)
             if entry.role not in EVO_ROLES and _inside(folder, extras):
                 continue
-            if _writable(folder, scope):
-                return (
-                    f"{part} is a link in a folder commands may write, so a "
-                    f"command could replace it and change {entry.link}, which "
-                    "must stay read-only. Replace the link with what it points "
-                    f"to ({resolved(part)}), or work in a folder that does not "
-                    "hold it."
-                )
-    return None
+            if writable(folder):
+                yield entry, part
 
 
 def _writable(folder: Path, scope: WriteScope) -> bool:
@@ -301,15 +359,20 @@ def _writable(folder: Path, scope: WriteScope) -> bool:
 
 
 def _without_missing(scope: WriteScope) -> WriteScope:
-    """The scope without the writable entries still missing: bubblewrap skips
-    a ``--bind-try`` source only when its lookup fails with ``ENOENT``, and
-    one under a file (``ENOTDIR``) would refuse every command."""
+    """The scope without the entries still missing: bubblewrap skips a
+    ``--bind-try`` or ``--ro-bind-try`` source only when its lookup fails with
+    ``ENOENT``, and one under a file (``ENOTDIR``, a file at
+    ``~/.config/systemd``) would refuse every command. A missing not-writable
+    path holds nothing to protect."""
 
     def present(entries: tuple[Entry, ...]) -> tuple[Entry, ...]:
         return tuple(e for e in entries if os.path.exists(e.path))
 
     return dataclasses.replace(
-        scope, writable=present(scope.writable), reopened=present(scope.reopened)
+        scope,
+        writable=present(scope.writable),
+        protected=present(scope.protected),
+        reopened=present(scope.reopened),
     )
 
 

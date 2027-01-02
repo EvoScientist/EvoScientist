@@ -1,8 +1,9 @@
 """The write scope: which paths an agent command may write.
 
 The scope comes in three ordered layers. Layer 1 holds what is writable,
-layer 2 what stays refused even inside layer 1 (credentials, EvoScientist's
-own folders, the workspace's ``skills/`` and ``media/``), and layer 3 the few
+layer 2 what stays refused even inside layer 1 (the home folder files a later
+shell, login or git run reads, EvoScientist's own folders, the workspace's
+``skills/`` and ``media/``), and layer 3 the few
 entries inside a layer-2 folder that are writable again. A path in
 ``sandbox_writable_paths`` lands in layer 1 only, so the not-writable paths
 win over the setting too.
@@ -42,6 +43,7 @@ class Role(StrEnum):
     GIT = "git"
     USER_ADDED = "user_added"
     HOME_FILE = "home_file"
+    STARTUP = "startup"  # a later shell or login runs it
     CREDENTIALS = "credentials"
     EVO_CONFIG = "evo_config"
     EVO_DATA = "evo_data"
@@ -57,6 +59,8 @@ class Role(StrEnum):
 # EvoScientist's own folders: read-only again after an extra path (see
 # Launcher.wrap).
 EVO_ROLES = (Role.EVO_CONFIG, Role.EVO_DATA, Role.MEMORIES)
+# The roles of `listed_files`.
+LISTED_ROLES = (Role.STARTUP, Role.CREDENTIALS)
 
 
 @dataclass(frozen=True)
@@ -100,6 +104,34 @@ class SessionFolders:
 def resolved(path: str | Path) -> Path:
     """``path`` with ``~`` expanded, made absolute, symlinks resolved."""
     return Path(os.path.realpath(os.path.expanduser(str(path))))
+
+
+def is_link(path: Path) -> bool:
+    """Whether *path* is a link itself, a Windows junction included."""
+    try:
+        os.readlink(path)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def is_kept(entry: Entry, scope: WriteScope) -> bool:
+    """Whether a launcher keeps a not-writable entry's target read-only. Not
+    the target of a link that is or holds the workspace, which would turn the
+    workspace read-only (`ln -s ~ ~/.zlogin`), nor a device (`ln -s /dev/null
+    ~/.zlogout`), nor a target of another kind than the entry (a folder that a
+    link named as a file leads to); the launcher then keeps only the link
+    itself in place. A link above the entry (a linked home folder) is not the
+    entry's own."""
+    if entry.link is None or not is_link(entry.link):
+        return True
+    target = entry.path
+    work = [e.path for e in scope.writable if e.role is Role.WORKSPACE]
+    if any(w == target or target in w.parents for w in work):
+        return False
+    if not os.path.exists(target) or os.path.isfile(target):
+        return True
+    return entry.kind is Kind.DIR and os.path.isdir(target)
 
 
 @dataclass(frozen=True)
@@ -173,6 +205,166 @@ _BUILTINS: dict[str, tuple[_Row, ...]] = {
         _UV_PYTHON,
     ),
 }
+
+
+@dataclass(frozen=True)
+class ListedFile:
+    """A home folder file or folder that a later shell, login or git run
+    reads: sandboxed commands may not write it, and file tools refuse it."""
+
+    written: str  # as `config get` and SECURITY.md name it
+    group: str
+    env: str | None  # the variable that moves it
+    entry: Entry
+
+
+@dataclass(frozen=True)
+class _Listed:
+    # The folder it lies in: None for the home folder, a variable, or one of
+    # Windows' known folders.
+    folder: str | None
+    name: str
+    kind: Kind
+    role: Role
+    group: str
+    platforms: tuple[str, ...] = ("linux", "darwin", "win32")
+
+    @property
+    def written(self) -> str:
+        if self.folder in _KNOWN_FOLDERS:
+            folder = f"<{self.folder}>"
+        else:
+            folder = {None: "~", "XDG_CONFIG_HOME": "~/.config"}.get(
+                self.folder, f"${self.folder}"
+            )
+        name = f"{folder}/{self.name}" if self.name else folder
+        return name + ("/" if self.kind is Kind.DIR else "")
+
+
+# The variable's folder when it is unset; None: the rows are left out.
+_LISTED_FOLDERS = {"XDG_CONFIG_HOME": "~/.config", "ZDOTDIR": None}
+# Windows' FOLDERID_Documents and FOLDERID_Startup.
+_KNOWN_FOLDERS = {
+    "Documents": "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}",
+    "Startup": "{B97D20BB-F46A-4C97-BA10-5E3608430854}",
+}
+_SHELLS = "Shell start-up files"
+_LOGIN = "Programs started at login"
+_GIT = "Git and credentials"
+_ZSH = (".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout")
+_BASH = (".profile", ".bash_profile", ".bash_login", ".bashrc", ".bash_logout")
+_LISTED = (
+    *(_Listed(None, name, Kind.FILE, Role.STARTUP, _SHELLS) for name in _BASH),
+    *(_Listed(None, name, Kind.FILE, Role.STARTUP, _SHELLS) for name in _ZSH),
+    *(_Listed("ZDOTDIR", name, Kind.FILE, Role.STARTUP, _SHELLS) for name in _ZSH),
+    _Listed("XDG_CONFIG_HOME", "fish", Kind.DIR, Role.STARTUP, _SHELLS),
+    *(
+        _Listed("Documents", name, Kind.DIR, Role.STARTUP, _SHELLS, ("win32",))
+        for name in ("PowerShell", "WindowsPowerShell")
+    ),
+    _Listed("Startup", "", Kind.DIR, Role.STARTUP, _LOGIN, ("win32",)),
+    _Listed(None, "Library/LaunchAgents", Kind.DIR, Role.STARTUP, _LOGIN, ("darwin",)),
+    _Listed("XDG_CONFIG_HOME", "autostart", Kind.DIR, Role.STARTUP, _LOGIN, ("linux",)),
+    _Listed(
+        "XDG_CONFIG_HOME", "systemd/user", Kind.DIR, Role.STARTUP, _LOGIN, ("linux",)
+    ),
+    _Listed(None, ".gitconfig", Kind.FILE, Role.CREDENTIALS, _GIT),
+    # git's other global config, and its credential stores: git writes
+    # ~/.git-credentials unless only the XDG one exists.
+    _Listed("XDG_CONFIG_HOME", "git/config", Kind.FILE, Role.CREDENTIALS, _GIT),
+    _Listed("XDG_CONFIG_HOME", "git/credentials", Kind.FILE, Role.CREDENTIALS, _GIT),
+    _Listed(None, ".git-credentials", Kind.FILE, Role.CREDENTIALS, _GIT),
+    _Listed(None, ".netrc", Kind.FILE, Role.CREDENTIALS, _GIT),
+    _Listed(None, ".ssh", Kind.DIR, Role.CREDENTIALS, _GIT),
+)
+
+
+def listed_files(platform: str | None = None) -> tuple[ListedFile, ...]:
+    """The listed files on ``platform``, each moved by its variable when that
+    is set. Not complete: a file that one of them loads is not listed."""
+    platform = platform or sys.platform
+    key = platform if platform in ("darwin", "win32") else "linux"
+    home = os.path.expanduser("~")
+    listed = []
+    for row in _LISTED:
+        if key not in row.platforms:
+            continue
+        env = row.folder if row.folder in _LISTED_FOLDERS else None
+        if row.folder is None:
+            folder = home
+        elif env is None:
+            folder = _known_folder(row.folder)
+        else:
+            folder = os.environ.get(env, "").strip() or _LISTED_FOLDERS[env]
+            if folder is None:
+                continue
+        path = os.path.join(os.path.expanduser(folder), row.name)
+        entry = _entry(path, row.kind, row.role)
+        listed.append(ListedFile(row.written, row.group, env, entry))
+    return tuple(listed)
+
+
+@functools.cache
+def _known_folder(name: str) -> str:
+    """Where Windows keeps the user's ``name`` folder, which the user can
+    move (Documents into OneDrive). Its default place, with a warning, when
+    Windows does not say."""
+    try:
+        return _shell_folder(_KNOWN_FOLDERS[name])
+    except (OSError, AttributeError) as exc:  # AttributeError: not Windows
+        if name == "Documents":
+            default = os.path.join("~", "Documents")
+        else:
+            roaming = os.environ.get("APPDATA") or os.path.join(
+                "~", "AppData", "Roaming"
+            )
+            default = os.path.join(
+                roaming, "Microsoft", "Windows", "Start Menu", "Programs", "Startup"
+            )
+        logger.warning(
+            f"Could not ask Windows where the {name} folder is ({exc}); "
+            f"protecting {default} instead."
+        )
+        return default
+
+
+def _shell_folder(guid: str) -> str:
+    """``SHGetKnownFolderPath`` for the known folder ``guid``."""
+    import ctypes
+    import uuid
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_uint8 * 8),
+        ]
+
+    shell32 = ctypes.WinDLL("shell32")
+    ole32 = ctypes.WinDLL("ole32")
+    shell32.SHGetKnownFolderPath.argtypes = [
+        ctypes.POINTER(GUID),
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    ole32.CoTaskMemFree.restype = None
+    folder_id = GUID.from_buffer_copy(uuid.UUID(guid).bytes_le)
+    out = ctypes.c_void_p()
+    # KF_FLAG_DONT_VERIFY: a folder that does not exist yet (no Startup folder,
+    # or a home folder set elsewhere through USERPROFILE) is still the answer.
+    result = shell32.SHGetKnownFolderPath(
+        ctypes.byref(folder_id), 0x4000, None, ctypes.byref(out)
+    )
+    try:
+        if result != 0:
+            raise OSError(f"SHGetKnownFolderPath returned 0x{result & 0xFFFFFFFF:08X}")
+        return ctypes.wstring_at(out.value)
+    finally:
+        ole32.CoTaskMemFree(out)
 
 
 def _platform_key(platform: str) -> str | None:
@@ -290,7 +482,24 @@ def check_writable_paths(value: str) -> tuple[str, str | None]:
                 f"(~/...): {path}"
             )
     notes = []
-    missing = [p for p in adds if not os.path.exists(os.path.expanduser(p))]
+    listed = [
+        p
+        for p in adds
+        if any(
+            resolved(p) == f.entry.path or f.entry.path in resolved(p).parents
+            for f in listed_files()
+        )
+    ]
+    if listed:
+        notes.append(
+            f"{', '.join(listed)} is a file a later shell, login or git run reads, "
+            "or lies in a folder of them, so it stays read-only for commands "
+            "whatever this setting says; for one command, approve it in "
+            "`extra_write_paths`"
+        )
+    missing = [
+        p for p in adds if p not in listed and not os.path.exists(os.path.expanduser(p))
+    ]
     if missing:
         notes.append(
             f"{', '.join(missing)} does not exist yet; a sandboxed command "
@@ -452,16 +661,8 @@ def build_scope(
         if git_dir is not None:
             writable.append(_entry(git_dir, Kind.DIR, Role.GIT))
 
-    xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip() or home / ".config"
     protected = [
-        _entry(home / ".netrc", Kind.FILE, Role.CREDENTIALS),
-        _entry(home / ".gitconfig", Kind.FILE, Role.CREDENTIALS),
-        # git's other global config, and its credential stores: git writes
-        # ~/.git-credentials unless only the XDG one exists.
-        _entry(Path(xdg_config) / "git" / "config", Kind.FILE, Role.CREDENTIALS),
-        _entry(Path(xdg_config) / "git" / "credentials", Kind.FILE, Role.CREDENTIALS),
-        _entry(home / ".git-credentials", Kind.FILE, Role.CREDENTIALS),
-        _entry(home / ".ssh", Kind.DIR, Role.CREDENTIALS),
+        *(listed.entry for listed in listed_files()),
         _entry(config_dir, Kind.DIR, Role.EVO_CONFIG),
         _entry(data_dir, Kind.DIR, Role.EVO_DATA),
         _entry(memories_dir, Kind.DIR, Role.MEMORIES),

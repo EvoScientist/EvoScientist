@@ -101,6 +101,11 @@ class SandboxedFilePathMiddleware(AgentMiddleware):
         if root == work and _as_written(path):
             # The routing would take it; `/x` is the work folder's own `x`.
             path = posixpath.normpath(f"/{inner}")
+        if tool in ("write_file", "edit_file"):
+            # Here, while the path still shows a link in a listed folder: the
+            # resolved one no longer does.
+            if listed := self._shell._listed_file_error(path, written):
+                return None, listed
         return path, None
 
     def _routed(self, value: str, tool: str, route: str, root: Path, inner: str) -> str:

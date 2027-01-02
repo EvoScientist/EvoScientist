@@ -41,6 +41,7 @@ from deepagents.backends.protocol import (
 from . import paths, sandbox, shell_syntax
 from .cancellation import bind_cancel_event, current_cancel_event
 from .sandbox import SandboxRefused
+from .sandbox.scope import Kind, is_kept, is_link, listed_files
 
 if TYPE_CHECKING:
     from langgraph.types import Command
@@ -3168,6 +3169,24 @@ def _file_mutation_lock(
         return _FILE_MUTATION_LOCKS.setdefault(key, threading.Lock())
 
 
+def _link_steps(path: Path) -> list[Path]:
+    """*path* and each path it leads to, one link at a time: a link that
+    passes through another (``/alias`` to ``~/.config/fish/conf.d``, itself a
+    link elsewhere) names every folder on its way."""
+    steps = [path]
+    done, rest = Path(path.anchor), list(path.parts[1:])
+    for _ in range(40):  # Linux's own limit on links followed
+        while rest and not os.path.islink(done / rest[0]):
+            done = done / rest.pop(0)
+        if not rest:
+            break
+        link = done / rest.pop(0)
+        target = Path(os.path.normpath(done / os.readlink(link)))
+        done, rest = Path(target.anchor), [*target.parts[1:], *rest]
+        steps.append(done.joinpath(*rest))
+    return steps
+
+
 def _same_path(a: Path, b: Path) -> bool:
     """Whether two resolved paths name one file. When one does not exist yet
     they compare without case, since the disk may ignore it."""
@@ -4154,6 +4173,94 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
                 return True
         return False
 
+    def _listed_file_error(
+        self, file_path: str, named: Path | None = None
+    ) -> str | None:
+        """The refusal for a path on the list of home folder files a later
+        shell, login or git run reads (``sandbox.scope.listed_files``), also
+        through a link and when it does not exist yet; None for any other.
+
+        Every step from the path as named to the file it resolves to is
+        checked: a link inside a listed folder (``~/.config/fish/conf.d``)
+        leads out of it, yet the shell reads the file through it. *named* is
+        the host path as the agent named it, when *file_path* is resolved
+        already (a sandboxed run's file tools)."""
+        if self._dangerous:
+            return None
+        try:
+            target = self._resolve_path(file_path)
+        except (OSError, RuntimeError, ValueError):
+            # The write or edit reports the path itself.
+            return None
+        if named is None:
+            named = Path(
+                os.path.abspath(self.cwd / self._workspace_key(file_path).lstrip("/"))
+            )
+        route = dict.fromkeys(_link_steps(named))
+        route.setdefault(target)
+        for listed in listed_files():
+            entry = listed.entry
+            # A listed link to the workspace or a folder above it would refuse
+            # every file in the workspace; commands keep it writable too. A
+            # link above it (a linked home folder) is not the entry's own.
+            if (
+                entry.link is not None
+                and is_link(entry.link)
+                and any(
+                    _same_path(entry.path, p) for p in (self.cwd, *self.cwd.parents)
+                )
+            ):
+                continue
+            if any(
+                _same_path(q, entry.path)
+                for step in route
+                for q in ((step,) if entry.kind is Kind.FILE else (step, *step.parents))
+            ):
+                break
+        else:
+            return None
+        blocked = (
+            f"Blocked: {file_path} is read by a later shell, login or git run, "
+            "so file tools do not change it."
+        )
+        missing = not os.path.lexists(target)
+        if not self.sandboxed or (missing and self._commands_may_create(target)):
+            return f"{blocked} To change it, run a shell command."
+        place = target
+        if missing:
+            # The path an approved command can be given: Seatbelt takes the
+            # first missing folder; bubblewrap and Landlock only one that
+            # exists.
+            while not os.path.lexists(place.parent):
+                place = place.parent
+            if not self._rules_by_path:
+                place = place.parent
+        return (
+            f"{blocked} To change it, run a command with `extra_write_paths` "
+            f"naming {'it' if place == target else place}; the user approves it."
+        )
+
+    @property
+    def _rules_by_path(self) -> bool:
+        """Seatbelt confines a path whether it exists or not; bubblewrap
+        mounts only what exists, and an extra path must exist."""
+        return self._sandbox.state.launcher == "seatbelt"
+
+    def _commands_may_create(self, path: Path) -> bool:
+        """Whether the session's commands may create ``path``, which lies in
+        the workspace as everything file tools write does: no not-writable
+        entry the launcher keeps is it or holds it. bubblewrap does not mount
+        a missing one, so a command can make it there; Seatbelt goes by the
+        path."""
+        scope = self._sandbox.state.scope
+        assert scope is not None
+        return not any(
+            _same_path(p, e.path)
+            for e in scope.protected
+            if is_kept(e, scope) and (self._rules_by_path or os.path.lexists(e.path))
+            for p in (path, *path.parents)
+        )
+
     def _tool_paths(self, items: list | None) -> list | None:
         """Spell result paths the way the file tools accept them: on a
         sandboxed run by the real path, or by the route of their folder.
@@ -4256,6 +4363,8 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
             return WriteResult(error=self._MEDIA_READ_ONLY_ERROR)
         if self._is_own_file(file_path):
             return WriteResult(error=self._OWN_FILES_ERROR)
+        if listed := self._listed_file_error(file_path):
+            return WriteResult(error=listed)
         return super().write(file_path, content)
 
     def edit(
@@ -4269,6 +4378,8 @@ class CustomSandboxBackend(_EncodableTextMixin, LocalShellBackend):
             return EditResult(error=self._MEDIA_READ_ONLY_ERROR)
         if self._is_own_file(file_path):
             return EditResult(error=self._OWN_FILES_ERROR)
+        if listed := self._listed_file_error(file_path):
+            return EditResult(error=listed)
         return super().edit(file_path, old_string, new_string, replace_all)
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:

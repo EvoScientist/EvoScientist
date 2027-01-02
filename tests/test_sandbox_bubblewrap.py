@@ -24,7 +24,13 @@ from EvoScientist import background as bg
 from EvoScientist.sandbox import _linux as linux
 from EvoScientist.sandbox import bubblewrap as bw
 from EvoScientist.sandbox import launcher as launcher_mod
-from EvoScientist.sandbox.scope import SessionFolders, resolved
+from EvoScientist.sandbox.scope import (
+    Kind,
+    Role,
+    SessionFolders,
+    listed_files,
+    resolved,
+)
 from EvoScientist.sandbox.state import Code
 from tests.fakes.sandbox import (
     LINKED_ENTRIES,
@@ -174,8 +180,13 @@ def test_the_mounts_follow_the_layers(tmp_path, home, case):
     elif case == "run folder":
         assert options(ws / "skills") == []
     elif case == "home":
-        for path in (".netrc", ".gitconfig", ".ssh", "skills", ".config/git/config"):
-            assert options(home / path) == ["--ro-bind-try"]
+        # Windows' known folders lie outside this home folder.
+        listed = [f.entry.path for f in listed_files()]
+        for path in [
+            ws / "skills",
+            *(p for p in listed if resolved(home) in p.parents),
+        ]:
+            assert options(path) == ["--ro-bind-try"]
         # The folders above one stay plain folders of the workspace.
         assert options(home / ".config") == options(home / ".config" / "git") == []
     elif case == "autoskills":
@@ -305,6 +316,8 @@ def test_a_writable_folder_that_cannot_be_made_is_left_out(tmp_path, home):
         # Common, so they are left as they are.
         ("a linked skills folder in the workspace", None),
         ("a link to uv's Python", None),
+        # Bound, it would turn the workspace read-only.
+        ("a .netrc linked to the workspace", ".netrc"),
     ],
 )
 def test_a_replaceable_link_to_a_protected_path_turns_the_sandbox_off(
@@ -315,7 +328,9 @@ def test_a_replaceable_link_to_a_protected_path_turns_the_sandbox_off(
     (dotfiles / "gitconfig").write_text("")
     ws = home
     evo = evo_folders(tmp_path)
-    if layout.startswith("a linked .gitconfig"):
+    if layout.startswith("a .netrc"):
+        (home / ".netrc").symlink_to(home)
+    elif layout.startswith("a linked .gitconfig"):
         (home / ".gitconfig").symlink_to(dotfiles / "gitconfig")
         if "outside" in layout:
             ws = tmp_path / "ws"
@@ -352,6 +367,171 @@ def test_a_replaceable_link_to_a_protected_path_turns_the_sandbox_off(
             bw.Bubblewrap().wrap(["true"], scope, ws)
     else:
         assert checked == ()
+
+
+@POSIX
+@pytest.mark.parametrize(
+    ("kind", "target", "bound"),
+    [
+        (Kind.FILE, "a file in the workspace", True),
+        (Kind.FILE, "the workspace", False),
+        (Kind.FILE, "a folder", False),
+        (Kind.DIR, "the workspace", False),
+        (Kind.DIR, "a folder", True),
+    ],
+)
+def test_a_linked_start_up_file_keeps_the_sandbox_on_and_is_named(
+    tmp_path, home, kind, target, bound
+):
+    startup = next(
+        f.entry
+        for f in listed_files()
+        if f.entry.role is Role.STARTUP and f.entry.kind is kind
+    )
+    files = {
+        "a file in the workspace": home / "dotfiles" / "rc",
+        "the workspace": home,
+        "a folder": home / "rc-folder",
+    }
+    (home / "dotfiles").mkdir()
+    (home / "dotfiles" / "rc").write_text("")
+    (home / "rc-folder").mkdir()
+    startup.path.parent.mkdir(parents=True, exist_ok=True)
+    startup.path.symlink_to(files[target])
+    scope = scope_of(evo_folders(tmp_path), SessionFolders(home, None, None))
+
+    checked = bw.Bubblewrap().check(scope)
+    args = bw.arguments(["true"], scope, [])
+
+    assert checked == (
+        f"{startup.path} is a link in a folder commands may write, so a command "
+        "can replace it.",
+    )
+    assert bw.Bubblewrap().refusal(scope) is None
+    # What it leads to stays read-only, unless that is the workspace itself.
+    mounted = [
+        args[i - 1] for i, a in enumerate(args) if a == str(resolved(files[target]))
+    ]
+    assert ("--ro-bind-try" in mounted) is bound
+
+
+@POSIX
+def test_a_linked_zdotdir_is_named_once_for_its_files(monkeypatch, tmp_path, home):
+    (home / "dotfiles" / "zsh").mkdir(parents=True)
+    (home / "zdot").symlink_to(home / "dotfiles" / "zsh")
+    monkeypatch.setenv("ZDOTDIR", str(home / "zdot"))
+    zsh = [f.entry for f in listed_files() if f.env == "ZDOTDIR"]
+    scope = scope_of(evo_folders(tmp_path), SessionFolders(home, None, None))
+
+    checked = bw.Bubblewrap().check(scope)
+
+    assert checked == (
+        f"{home / 'zdot'} is a link in a folder commands may write, so a command "
+        f"can replace it and change {zsh[0].link}.",
+    )
+
+
+@POSIX
+@pytest.mark.parametrize("extra", [False, True])
+def test_a_start_up_file_linked_into_the_research_environment_stays_read_only(
+    tmp_path, home, extra
+):
+    evo = evo_folders(tmp_path)
+    evo["research_env"].mkdir(parents=True)
+    rc = evo["research_env"] / "rc"
+    rc.write_text("")
+    startup = next(f.entry for f in listed_files() if f.entry.role is Role.STARTUP)
+    startup.path.symlink_to(rc)
+    # An extra path binds EvoScientist's folders and the environment again.
+    named = [str(tmp_path / "other")] if extra else []
+    scope = scope_of(evo, SessionFolders(tmp_path / "ws", None, None), extra=named)
+
+    args = bw.arguments(["true"], scope, [])
+
+    mounts = [
+        (args[i - 1], a)
+        for i, a in enumerate(args)
+        if a in {str(resolved(rc)), str(resolved(evo["research_env"]))}
+    ][::2]
+    # The last mount over the file is read-only.
+    last = max(i for i, (_, p) in enumerate(mounts) if p == str(resolved(rc)))
+    assert mounts[last][0] == "--ro-bind-try"
+    assert last == len(mounts) - 1
+
+
+@POSIX
+@pytest.mark.parametrize("extra", [False, True])
+def test_an_extra_path_in_a_start_up_folder_linked_into_the_research_environment(
+    tmp_path, home, extra
+):
+    evo = evo_folders(tmp_path)
+    linked = evo["research_env"] / "conf"
+    linked.mkdir(parents=True)
+    rc = linked / "rc"
+    rc.write_text("")
+    folder = next(
+        f.entry
+        for f in listed_files()
+        if f.entry.role is Role.STARTUP and f.entry.kind is Kind.DIR
+    )
+    folder.path.parent.mkdir(parents=True, exist_ok=True)
+    folder.path.symlink_to(linked)
+    named = [str(rc)] if extra else []
+    scope = scope_of(evo, SessionFolders(tmp_path / "ws", None, None), extra=named)
+
+    args = bw.arguments(["true"], scope, [])
+
+    target = resolved(rc)
+    over = [
+        args[i]
+        for i in range(len(args) - 2)
+        if "bind" in args[i]
+        and args[i + 1] == args[i + 2]
+        and (Path(args[i + 1]) == target or Path(args[i + 1]) in target.parents)
+    ]
+    # The last mount over the file decides: the approved one stays writable.
+    assert over[-1] == ("--bind" if extra else "--ro-bind-try")
+
+
+@POSIX
+@pytest.mark.parametrize("extra", [False, True])
+def test_a_linked_evoscientist_folder_that_holds_the_workspace_is_not_bound(
+    tmp_path, home, extra
+):
+    # The link lies in the data folder, which commands may not write.
+    evo = evo_folders(tmp_path)
+    ws = tmp_path / "top" / "ws"
+    for folder in (ws, evo["data_dir"], tmp_path / "other"):
+        folder.mkdir(parents=True)
+    evo["memories_dir"].symlink_to(tmp_path / "top")
+    named = [str(tmp_path / "other")] if extra else []
+    scope = scope_of(evo, SessionFolders(ws, None, None), extra=named)
+
+    args = bw.arguments(["true"], scope, [])
+
+    # Bound, it would turn the workspace read-only, also after an extra path.
+    assert str(resolved(tmp_path / "top")) not in args
+
+
+@POSIX
+@pytest.mark.parametrize("ws", [".ssh", ".config/evoscientist"])
+def test_a_workspace_in_a_protected_folder_under_a_linked_home_stays_read_only(
+    monkeypatch, tmp_path, home, ws
+):
+    # Common on clusters; the folders below the link are no links themselves.
+    link = tmp_path / "home-link"
+    link.symlink_to(home)
+    monkeypatch.setenv("HOME", str(link))
+    evo = {**evo_folders(tmp_path), "config_dir": link / ".config" / "evoscientist"}
+    work = link / ws
+    work.mkdir(parents=True)
+    scope = scope_of(evo, SessionFolders(work, None, None))
+
+    args = bw.arguments(["true"], scope, [])
+
+    path = str(resolved(work))
+    over = [args[i] for i in range(len(args) - 2) if args[i + 1] == path == args[i + 2]]
+    assert over[-1] == "--ro-bind-try"
 
 
 @POSIX
@@ -563,6 +743,38 @@ def work(monkeypatch, tmp_path, home):
     return path
 
 
+@pytest.mark.parametrize("named", [[], ["~"]], ids=["plain", "extra ~"])
+def test_the_folder_above_evoscientists_config_stays_in_place(
+    monkeypatch, home, work, named
+):
+    """Renamed, it would take the config folder with it, and the next start
+    would read one a command made in its place."""
+    from EvoScientist import paths
+
+    config = home / ".config" / "evoscientist"
+    config.mkdir(parents=True)
+    (config / "config.yaml").write_text("mine: true\n")
+    monkeypatch.setattr(paths, "CONFIG_DIR", config)
+    box = sandbox.for_session(home, None, None, dangerous=False)
+    command = "mv ~/.config ~/.config.moved; touch ~/.config/other && echo TOUCHED"
+    launch = box.wrap(
+        agent_shell.prepare(command, None),
+        extra_write_paths=[os.path.expanduser(p) for p in named],
+    )
+    proc = subprocess.Popen(
+        launch.args, env=launch.env, cwd=home, pass_fds=launch.pass_fds,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )  # fmt: skip
+    launch.close_pass_fds()
+    launch.pid(proc)
+    out = proc.communicate(timeout=60)[0]
+    launch.cleanup()
+
+    assert "TOUCHED" in out.split(), out
+    assert (config / "config.yaml").read_text() == "mine: true\n"
+    assert not (home / ".config.moved").exists()
+
+
 def _run(work: Path, body: str, **kwargs):
     # As a script the agent wrote and runs.
     (work / "probe.sh").write_text(body)
@@ -720,6 +932,59 @@ def test_evoscientists_python_in_a_fixed_folder_stays_read_only(
     assert (big / "kept").exists()
     assert not (evo / "changed").exists()
     assert "Read-only file system" in result.output
+
+
+def test_a_listed_file_in_a_home_workspace_stays_as_it_is(home, work):
+    listed = listed_files()
+    # A file and a folder of each group that has one; the rest are missing.
+    picked = {(f.group, f.entry.kind): f.entry.path for f in reversed(listed)}
+    for (_, kind), path in picked.items():
+        if kind is Kind.FILE:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("kept\n")
+        else:
+            path.mkdir(parents=True)
+    missing = [f.entry.path for f in listed if f.entry.path not in picked.values()]
+    body = "".join(
+        f'echo x >> "{p}"; rm -f "{p}"; echo x > new; mv -f new "{p}"; '
+        if kind is Kind.FILE
+        else f'touch "{p}/x"; rm -rf "{p}"; mv "{p}" "{p}.moved"; '
+        for (_, kind), p in picked.items()
+    )
+
+    result = _run(home, body)
+
+    for (_, kind), path in picked.items():
+        if kind is Kind.FILE:
+            assert path.read_text() == "kept\n", result.output
+        else:
+            assert os.listdir(path) == [], result.output
+            assert not os.path.lexists(f"{path}.moved")
+    # The launch made none of the missing ones.
+    assert not [p for p in missing if os.path.lexists(p)]
+
+
+def test_a_file_where_a_listed_folder_would_be_leaves_commands_running(home, work):
+    # bubblewrap skips a missing source only for ENOENT, not for ENOTDIR.
+    nested = next(
+        f.entry.path for f in listed_files() if f.entry.path.parent != resolved(home)
+    )
+    nested.parent.write_text("a file, not a folder\n")
+
+    result = _run(home, "touch inside.txt && echo RAN")
+
+    assert result.exit_code == 0, result.output
+
+
+def test_a_start_up_file_linked_to_the_workspace_leaves_it_writable(home, work):
+    startup = next(f.entry for f in listed_files() if f.entry.role is Role.STARTUP)
+    startup.path.symlink_to(home)
+
+    result = _run(home, f'touch written && rm "{startup.path}"')
+
+    assert result.exit_code == 0, result.output
+    assert (home / "written").exists()
+    assert not os.path.lexists(startup.path)
 
 
 @pytest.mark.skipif(
