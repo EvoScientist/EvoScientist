@@ -160,6 +160,7 @@ class EmailChannel(Channel, PollingMixin):
     )
 
     _imap_timeout: float = 30
+    _max_fetch_retries: int = 3
 
     def __init__(self, config: EmailConfig):
         super().__init__(config)
@@ -169,6 +170,7 @@ class EmailChannel(Channel, PollingMixin):
         self._pending_imap: imaplib.IMAP4_SSL | imaplib.IMAP4 | None = None
         self._worker_state = threading.local()
         self._refused: set[str] = set()
+        self._retry_uids: dict[bytes, int] = {}
 
     async def start(self) -> None:
         cfg = self.config
@@ -348,6 +350,11 @@ class EmailChannel(Channel, PollingMixin):
         for m in messages:
             await self._process_email(m)
 
+    def _record_fetch_failure(self, uid: bytes) -> None:
+        self._retry_uids[uid] = self._retry_uids.get(uid, 0) + 1
+        if self._retry_uids[uid] > self._max_fetch_retries:
+            del self._retry_uids[uid]
+
     def _fetch_unseen(self, generation: int | None = None) -> list[dict]:
         with self._imap_lock:
             gen = self._imap_generation if generation is None else generation
@@ -362,17 +369,27 @@ class EmailChannel(Channel, PollingMixin):
                     return []
                 conn = self._imap
             results = []
+            fetching_uid: bytes | None = None
             try:
-                st, data = conn.search(None, "UNSEEN")
+                st, data = conn.uid("SEARCH", None, "UNSEEN")
                 if st != "OK":
                     return []
-                for mid in data[0].split()[-20:]:
+                unseen_uids = data[0].split()[-20:] if data and data[0] else []
+                uids_to_fetch = list(dict.fromkeys([*self._retry_uids, *unseen_uids]))
+                for uid in uids_to_fetch:
                     if self._imap_generation != gen:
                         break
-                    st, msg_data = conn.fetch(mid, "(RFC822)")
+                    fetching_uid = uid
+                    st, msg_data = conn.uid("FETCH", uid, "(RFC822)")
+                    fetching_uid = None
                     if st != "OK":
+                        self._record_fetch_failure(uid)
                         continue
-                    raw = msg_data[0][1]
+                    self._retry_uids.pop(uid, None)
+                    raw = next((p[1] for p in msg_data if isinstance(p, tuple)), None)
+                    if raw is None:
+                        logger.warning(f"IMAP fetch: no content for UID {uid.decode()}")
+                        continue
                     msg = email_lib.message_from_bytes(raw)
                     from_name, from_addr = parseaddr(_one_line(msg.get("From", "")))
                     if self._restricts_senders():
@@ -388,7 +405,7 @@ class EmailChannel(Channel, PollingMixin):
                             or (plain and _sender_verified(msg, auth_server))
                         )
                         # Refused mail that stays unread comes back at every poll.
-                        key = str(msg.get("Message-ID") or mid)
+                        key = str(msg.get("Message-ID") or uid)
                         if listed and not accepted and key not in self._refused:
                             self._refused.add(key)
                             logger.warning(
@@ -406,7 +423,7 @@ class EmailChannel(Channel, PollingMixin):
                                 listed=listed,
                             )
                             if self.config.mark_seen:
-                                conn.store(mid, "+FLAGS", "\\Seen")
+                                conn.uid("STORE", uid, "+FLAGS", "\\Seen")
                             continue
                     body = self._extract_body(msg)
                     if len(body) > self.config.max_body_chars:
@@ -476,8 +493,10 @@ class EmailChannel(Channel, PollingMixin):
                         }
                     )
                     if self.config.mark_seen:
-                        conn.store(mid, "+FLAGS", "\\Seen")
+                        conn.uid("STORE", uid, "+FLAGS", "\\Seen")
             except (OSError, EOFError, imaplib.IMAP4.error) as e:
+                if fetching_uid is not None:
+                    self._record_fetch_failure(fetching_uid)
                 logger.error(f"IMAP fetch: {e}")
                 self._discard_imap(conn)
             except Exception as e:

@@ -31,16 +31,24 @@ def make_channel(tmp_path, monkeypatch):
     channel.set_media_dir(tmp_path)
     monkeypatch.setattr(channel, "_reconnect_imap", lambda: None)
     channel._imap = Mock()
-    channel._imap.search.return_value = ("OK", [b"1"])
-    channel._imap.store.return_value = ("OK", [])
+    channel._imap._fetch_payload = None
+
+    def _uid(cmd, *args):
+        cmd_u = cmd.upper()
+        if cmd_u == "SEARCH":
+            return ("OK", [b"1"])
+        if cmd_u == "FETCH":
+            return ("OK", [(b"1 (RFC822)", channel._imap._fetch_payload)])
+        if cmd_u == "STORE":
+            return ("OK", [])
+        raise AssertionError(f"Unexpected UID command: {cmd}")
+
+    channel._imap.uid.side_effect = _uid
     return channel
 
 
 def fetch(channel, message_id, filenames, disposition="attachment"):
-    channel._imap.fetch.return_value = (
-        "OK",
-        [(b"1 (RFC822)", make_message(message_id, filenames, disposition))],
-    )
+    channel._imap._fetch_payload = make_message(message_id, filenames, disposition)
     results = channel._fetch_unseen()
     assert len(results) == 1
     paths = [Path(item["path"]) for item in results[0]["attachments"]]

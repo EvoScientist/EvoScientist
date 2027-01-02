@@ -116,6 +116,9 @@ def _serve_session(
         parts = line.split(None, 2)
         tag = parts[0]
         cmd = parts[1].upper() if len(parts) > 1 else ""
+        if cmd == "UID" and len(parts) > 2:
+            sub = parts[2].split(None, 1)
+            cmd = sub[0].upper()
 
         if cmd == "CAPABILITY":
             conn.sendall(b"* CAPABILITY IMAP4rev1\r\n")
@@ -439,3 +442,185 @@ def test_stop_during_poll_skips_stale_delivery(monkeypatch):
     asyncio.run(_run())
     assert delivered == []
     assert ch._imap is None
+
+
+def _serve_uid_mailbox(
+    conn: socket.socket,
+    stop: threading.Event,
+    *,
+    mailbox: dict,
+    drop_fetch: bool = False,
+) -> None:
+    r"""Fake IMAP server that marks mail \Seen on UID FETCH and can drop mid-body."""
+    conn.settimeout(2.0)
+    conn.sendall(b"* OK local fake IMAP ready\r\n")
+    while not stop.is_set():
+        try:
+            line = _readline(conn)
+        except OSError:
+            return
+        if not line:
+            return
+        parts = line.split(None, 3)
+        tag = parts[0]
+        cmd = parts[1].upper() if len(parts) > 1 else ""
+        if cmd == "CAPABILITY":
+            conn.sendall(b"* CAPABILITY IMAP4rev1\r\n")
+            conn.sendall(f"{tag} OK CAPABILITY completed\r\n".encode())
+        elif cmd == "LOGIN":
+            conn.sendall(f"{tag} OK LOGIN completed\r\n".encode())
+        elif cmd == "SELECT":
+            conn.sendall(f"* {len(mailbox['messages'])} EXISTS\r\n".encode())
+            conn.sendall(f"{tag} OK [READ-WRITE] SELECT completed\r\n".encode())
+        elif cmd == "NOOP":
+            conn.sendall(f"{tag} OK NOOP completed\r\n".encode())
+        elif cmd == "UID" and len(parts) >= 3:
+            subcmd = parts[2].upper()
+            arg = parts[3] if len(parts) > 3 else ""
+            if subcmd == "SEARCH":
+                unseen = [
+                    str(uid)
+                    for uid in sorted(mailbox["messages"])
+                    if uid not in mailbox["seen"]
+                ]
+                ids = (" " + " ".join(unseen)).encode() if unseen else b""
+                conn.sendall(b"* SEARCH" + ids + b"\r\n")
+                conn.sendall(f"{tag} OK UID SEARCH completed\r\n".encode())
+            elif subcmd == "FETCH":
+                uid = int(arg.split()[0])
+                mailbox["fetch_attempts"].append(uid)
+                # Server marks the mail as \Seen when FETCH (RFC822) starts.
+                mailbox["seen"].add(uid)
+                raw = mailbox["messages"][uid]
+                if drop_fetch:
+                    # Send header + half of the literal, then close the socket.
+                    conn.sendall(
+                        f"* 1 FETCH (UID {uid} RFC822 {{{len(raw)}}}\r\n".encode()
+                        + raw[: len(raw) // 2]
+                    )
+                    return
+                conn.sendall(
+                    b"* 2 FETCH (FLAGS (\\Seen))\r\n"
+                    + f"* 1 FETCH (UID {uid} RFC822 {{{len(raw)}}}\r\n".encode()
+                    + raw
+                    + b")\r\n"
+                    + f"{tag} OK UID FETCH completed\r\n".encode()
+                )
+            elif subcmd == "STORE":
+                uid = int(arg.split()[0])
+                mailbox["seen"].add(uid)
+                conn.sendall(f"{tag} OK UID STORE completed\r\n".encode())
+        elif cmd == "LOGOUT":
+            conn.sendall(b"* BYE logging out\r\n")
+            conn.sendall(f"{tag} OK LOGOUT completed\r\n".encode())
+            return
+        else:
+            conn.sendall(f"{tag} OK {cmd} completed\r\n".encode())
+
+
+def test_interrupted_fetch_retried_by_uid_even_when_marked_seen():
+    r"""If the connection drops mid-FETCH after the server marks the mail \Seen,
+    the next poll retries that UID and delivers the mail."""
+    mailbox = {
+        "messages": {42: _sample_rfc822("do not lose me", "<uid-42@example.com>")},
+        "seen": set(),
+        "fetch_attempts": [],
+    }
+    server = _LocalIMAPServer(
+        [
+            lambda c, s: _serve_uid_mailbox(c, s, mailbox=mailbox, drop_fetch=True),
+            lambda c, s: _serve_uid_mailbox(c, s, mailbox=mailbox, drop_fetch=False),
+        ]
+    )
+    try:
+        ch = EmailChannel(
+            EmailConfig(
+                imap_host=server.host,
+                imap_port=server.port,
+                imap_username="bot@example.com",
+                imap_password="secret",
+                imap_use_ssl=False,
+            )
+        )
+        ch._connect_imap()
+
+        # Poll 1: server marks UID 42 as \Seen, sends half of RFC822, drops connection.
+        assert ch._fetch_unseen() == []
+        assert 42 in mailbox["seen"]
+        assert mailbox["fetch_attempts"] == [42]
+
+        # Poll 2: UID SEARCH UNSEEN is empty, but UID 42 is retried and delivered.
+        msgs = ch._fetch_unseen()
+        assert len(msgs) == 1
+        assert "do not lose me" in msgs[0]["body"]
+        assert mailbox["fetch_attempts"] == [42, 42]
+
+        # Poll 3: already delivered and cleared from retry queue; not fetched again.
+        assert ch._fetch_unseen() == []
+        assert mailbox["fetch_attempts"] == [42, 42]
+    finally:
+        server.close()
+
+
+def test_interrupted_fetch_stops_after_three_retries():
+    """A mail whose FETCH keeps failing is retried at most three more times."""
+    mailbox = {
+        "messages": {99: _sample_rfc822("always drops", "<uid-99@example.com>")},
+        "seen": set(),
+        "fetch_attempts": [],
+    }
+    server = _LocalIMAPServer(
+        [
+            lambda c, s: _serve_uid_mailbox(c, s, mailbox=mailbox, drop_fetch=True)
+            for _ in range(5)
+        ]
+    )
+    try:
+        ch = EmailChannel(
+            EmailConfig(
+                imap_host=server.host,
+                imap_port=server.port,
+                imap_username="bot@example.com",
+                imap_password="secret",
+                imap_use_ssl=False,
+            )
+        )
+        ch._connect_imap()
+
+        # Initial poll + 3 retries = 4 FETCH attempts total.
+        for _ in range(4):
+            assert ch._fetch_unseen() == []
+        assert mailbox["fetch_attempts"] == [99, 99, 99, 99]
+
+        # Poll 5: retry budget exhausted, no more FETCH attempts for UID 99.
+        assert ch._fetch_unseen() == []
+        assert mailbox["fetch_attempts"] == [99, 99, 99, 99]
+    finally:
+        server.close()
+
+
+def test_failed_store_after_fetch_does_not_redeliver(monkeypatch):
+    """If UID STORE fails after UID FETCH succeeded, the mail is returned once
+    and is not queued for retry."""
+    ch = EmailChannel(EmailConfig(mark_seen=True))
+    monkeypatch.setattr(ch, "_reconnect_imap", lambda: None)
+    raw = _sample_rfc822("delivered once", "<once@example.com>")
+    conn = Mock()
+
+    def _uid(cmd, *args):
+        cmd_u = cmd.upper()
+        if cmd_u == "SEARCH":
+            return ("OK", [b"7"])
+        if cmd_u == "FETCH":
+            return ("OK", [(b"1 (UID 7 RFC822)", raw)])
+        if cmd_u == "STORE":
+            raise imaplib.IMAP4.error("store failed")
+        raise AssertionError(f"Unexpected UID command: {cmd}")
+
+    conn.uid.side_effect = _uid
+    ch._imap = conn
+
+    msgs = ch._fetch_unseen()
+    assert len(msgs) == 1
+    assert "delivered once" in msgs[0]["body"]
+    assert ch._retry_uids == {}
