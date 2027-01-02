@@ -343,8 +343,6 @@ class EmailChannel(Channel, PollingMixin):
         gen = self._imap_generation
         loop = asyncio.get_running_loop()
         messages = await loop.run_in_executor(None, self._fetch_unseen, gen)
-        if self._imap_generation != gen:
-            return
         for m in messages:
             await self._process_email(m)
 
