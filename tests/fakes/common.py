@@ -795,7 +795,8 @@ class FakeLangGraphRunsClient:
                 item = server_event(item, str(number))
             match item:
                 case StreamPart(event="error"):
-                    run["status"] = "error"
+                    stopped = item.data["error"] == "UserInterrupt"
+                    run["status"] = "interrupted" if stopped else "error"
                     yield item
                     return
                 case StreamPart():
@@ -806,7 +807,8 @@ class FakeLangGraphRunsClient:
                     raise item
                 case _:
                     item()
-        run["status"] = "success"
+        if run["status"] == "running":
+            run["status"] = "success"
 
     async def get(self, thread_id: str, run_id: str) -> dict[str, Any]:
         for run in self.rows:

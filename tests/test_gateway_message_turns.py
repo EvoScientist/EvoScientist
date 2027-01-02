@@ -205,6 +205,24 @@ async def test_an_error_without_an_id_of_its_own_ends_the_turn():
         await server_turn(gateway)
 
 
+@pytest.mark.parametrize(
+    ("status", "end"),
+    [("error", "error"), ("timeout", "error"), ("interrupted", "done")],
+)
+async def test_a_run_that_failed_while_nobody_read_is_an_error(status, end):
+    """A server that restarted since has lost the run's events, not its status."""
+    gateway, client = fake_server(
+        [message_delta("half"), lambda: client.runs.rows[0].update(status=status)]
+    )
+    shown: list[dict[str, Any]] = []
+
+    failed = pytest.raises(RuntimeError, match="Run failed on the server")
+    with failed if end == "error" else nullcontext():
+        await server_turn(gateway, shown=shown)
+
+    assert [event["type"] for event in shown] == ["text", end]
+
+
 async def test_a_turn_ends_at_its_prompts_while_another_subagent_works(short_settle):
     """Prompts that come together are all shown; the run goes on without the turn."""
     coder = FakeSubagent(("tools:task-3",), "code", "call-3")
