@@ -34,6 +34,7 @@ class SignalChannel(Channel):
     capabilities = SIGNAL_CAPS
     _non_retryable_patterns = (
         *Channel._non_retryable_patterns,
+        "signal channel stopped",
         "unregistered",
         "auth",
     )
@@ -85,10 +86,10 @@ class SignalChannel(Channel):
         if background:
             await asyncio.gather(*background, return_exceptions=True)
         self._background_tasks.clear()
-        # Cancel any pending RPC futures
+        # A stopped connection fails the send without cancelling the dispatcher.
         for fut in self._pending_rpcs.values():
             if not fut.done():
-                fut.cancel()
+                fut.set_exception(ChannelError("Signal channel stopped"))
         self._pending_rpcs.clear()
         if self._writer:
             self._writer.close()
@@ -467,15 +468,12 @@ class SignalChannel(Channel):
 
         line = json.dumps(request) + "\n"
 
-        async def _exchange() -> dict | None:
-            # The write and drain share the timeout: a peer that stops
-            # reading must not leave this call waiting forever.
-            writer.write(line.encode())
-            await writer.drain()
-            return await fut
-
         try:
-            return await asyncio.wait_for(_exchange(), timeout=timeout)
+            # Keep the write and response in the caller's cancellation scope.
+            async with asyncio.timeout(timeout):
+                writer.write(line.encode())
+                await writer.drain()
+                return await fut
         except TimeoutError:
             logger.warning(f"Signal RPC '{method}' timed out after {timeout}s")
             return None

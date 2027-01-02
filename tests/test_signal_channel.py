@@ -139,3 +139,49 @@ async def test_send_returns_when_signal_cli_stops_reading(monkeypatch):
     )
 
     assert len(writer.writes) == 1
+
+
+class _SilentWriter(_StalledWriter):
+    """Socket writer to a signal-cli that takes requests and never answers."""
+
+    async def drain(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    async def wait_closed(self) -> None:
+        pass
+
+
+async def _send_waiting_for_signal_cli() -> tuple[SignalChannel, asyncio.Task]:
+    channel = SignalChannel(SignalConfig(phone_number="+15550001111"))
+    channel._writer = _SilentWriter()
+    send = asyncio.create_task(
+        channel.send(
+            OutboundMessage(channel="signal", chat_id="+15559990000", content="hi")
+        )
+    )
+    async with asyncio.timeout(2.0):
+        while not channel._writer.writes:
+            await asyncio.sleep(0)
+    return channel, send
+
+
+async def test_stop_fails_a_waiting_send_instead_of_cancelling_it():
+    channel, send = await _send_waiting_for_signal_cli()
+
+    await channel.stop()
+
+    assert await asyncio.wait_for(send, timeout=2.0) is False
+
+
+async def test_a_send_cancelled_right_after_stop_ends_as_cancelled():
+    """The standalone runner stops the channel, then cancels its dispatcher."""
+    channel, send = await _send_waiting_for_signal_cli()
+
+    await channel.stop()
+    send.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(send, timeout=2.0)
