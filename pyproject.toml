@@ -1,6 +1,6 @@
 [project]
 name = "EvoScientist"
-version = "0.4.9"
+version = "0.4.10"
 description = "EvoScientist: Towards Self-Evolving AI Scientists for End-to-End Scientific Discovery"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -16,7 +16,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
 ]
 dependencies = [
-    "deepagents[quickjs]~=0.7.56",
+    "deepagents[quickjs]~=0.7.58",
     "langchain-quickjs>=0.4.0",
     "langchain>=1.6.0",
     # >=1.3.5 names the tool call that started a sub-agent's run
@@ -99,7 +99,8 @@ qq = [
     "cryptography>=41.0",
     "qrcode>=7.4",
 ]
-stt = ["faster-whisper>=1.0"]
+# av <19: 19 removed an argument that faster-whisper 1.2.1, the newest, passes to av.open()
+stt = ["faster-whisper>=1.0", "av<19"]
 oauth = ["ccproxy-api>=0.2.10"]
 all-channels = [
     "python-telegram-bot>=21.0",
