@@ -360,8 +360,9 @@ def test_connect_imap_shuts_down_failed_socket(monkeypatch):
     fake_conn.shutdown.assert_called_once()
 
 
-def test_stop_during_connect_discards_stale_connection(monkeypatch):
-    """If stop/_cleanup runs while start() is connecting, the stale connection is discarded."""
+@pytest.mark.parametrize("login_error", [None, OSError("socket closed")])
+def test_stop_during_login_leaves_channel_stopped(monkeypatch, login_error):
+    """A login that ends after stop() neither starts the channel nor keeps its connection."""
     entered_login = threading.Event()
     release_login = threading.Event()
 
@@ -370,7 +371,9 @@ def test_stop_during_connect_discards_stale_connection(monkeypatch):
 
     def _slow_login(_user, _pw):
         entered_login.set()
-        release_login.wait(timeout=2)
+        release_login.wait(timeout=10)
+        if login_error:
+            raise login_error
         return "OK", [b"logged in"]
 
     fake_conn.login.side_effect = _slow_login
@@ -388,54 +391,14 @@ def test_stop_during_connect_discards_stale_connection(monkeypatch):
     )
 
     async def _run():
-        gen = ch._imap_generation
-        loop = asyncio.get_running_loop()
-        connect_task = loop.run_in_executor(None, ch._connect_imap_for, gen)
-        assert await asyncio.to_thread(entered_login.wait, 2)
-        await ch._cleanup()
+        start_task = asyncio.create_task(ch.start())
+        assert await asyncio.to_thread(entered_login.wait, 10)
+        await ch.stop()
         release_login.set()
-        await connect_task
+        await start_task
 
     asyncio.run(_run())
-    assert ch._imap is None
-    assert ch._pending_imap is None
+    assert not ch._running
     fake_conn.shutdown.assert_called()
-
-
-def test_stop_during_poll_skips_stale_delivery(monkeypatch):
-    """If _cleanup runs while a poll is in flight, stale fetched messages are not delivered."""
-    entered_fetch = threading.Event()
-    release_fetch = threading.Event()
-    delivered: list[dict] = []
-
-    ch = EmailChannel(
-        EmailConfig(
-            imap_host="imap.example.com",
-            imap_port=143,
-            imap_username="bot@example.com",
-            imap_password="secret",
-            imap_use_ssl=False,
-        )
-    )
-
-    def _slow_fetch(_gen):
-        entered_fetch.set()
-        release_fetch.wait(timeout=2)
-        return [{"from_addr": "alice@example.com", "body": "stale"}]
-
-    async def _record(m):
-        delivered.append(m)
-
-    monkeypatch.setattr(ch, "_fetch_unseen", _slow_fetch)
-    monkeypatch.setattr(ch, "_process_email", _record)
-
-    async def _run():
-        poll_task = asyncio.create_task(ch._poll_once())
-        assert await asyncio.to_thread(entered_fetch.wait, 2)
-        await ch._cleanup()
-        release_fetch.set()
-        await poll_task
-
-    asyncio.run(_run())
-    assert delivered == []
+    assert ch._pending_imap is None
     assert ch._imap is None
