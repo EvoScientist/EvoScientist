@@ -1141,6 +1141,11 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
             if transcripts:
                 prefix = "\n".join(transcripts)
                 raw.text = (prefix + "\n" + raw.text).strip() if raw.text else prefix
+                # Email answers are read from reply_text. A voice note can be
+                # the whole answer when the typed body is empty.
+                reply = raw.metadata.get("reply_text")
+                if isinstance(reply, str) and not reply.strip():
+                    raw.metadata["reply_text"] = prefix
                 # Remove annotations for transcribed files (exact path match)
                 # so the agent does not attempt to process the audio file itself
                 raw.content_annotations = [
@@ -1186,7 +1191,7 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
         # Slash commands are control messages, not prompt fragments. Flush any
         # prompt this sender has waiting in this chat, then publish the command as
         # its own message so either arrival order cannot newline-merge them.
-        if is_slash_command(msg.content) and self._bus:
+        if is_slash_command(msg.control_text) and self._bus:
             # A flush removes itself from this mapping before awaiting the bus
             # publish.  Therefore a task still present here has not detached
             # its buffered payload yet and is safe to cancel; an in-flight,
@@ -1245,6 +1250,14 @@ class Channel(TraceMixin, ChannelPlugin, ABC):
             return
 
         _logger.info(f"Processing {len(messages)} merged message(s) from {key[1]}")
+        # Each email reply stores its own typed answer. Joining the batch keeps
+        # the first answer and drops a later one sent before the flush.
+        if len(messages) > 1 and all(
+            isinstance(message.metadata.get("reply_text"), str) for message in messages
+        ):
+            for message in messages:
+                await self._bus.publish_inbound(message)
+            return
         inbound = replace(
             messages[0],
             content="\n".join(m.content for m in messages if m.content),

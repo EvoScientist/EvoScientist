@@ -76,11 +76,15 @@ class ChannelMessage:
     message_id: str | None = None
     media: list[str] = field(default_factory=list)
     is_group: bool = False
+    # Set when dispatch reads a slash command and the agent still needs the
+    # original prompt, including an email subject.
+    agent_prompt: str | None = None
 
     @property
     def agent_text(self) -> str:
         """The text a turn sends to the agent; ``content`` is what is shown."""
-        return agent_message_text(self.content, self.sender, is_group=self.is_group)
+        text = self.content if self.agent_prompt is None else self.agent_prompt
+        return agent_message_text(text, self.sender, is_group=self.is_group)
 
 
 # Thread-safe queue: bus → main
@@ -1311,8 +1315,9 @@ async def _bus_inbound_consumer(bus, manager) -> None:
             # while waiting for approvals/questions.  If a prompt wait is
             # pending, still deliver /stop into it so the blocking engine
             # unwinds immediately (it treats /stop as a clean cancel).
-            if is_stop_command(msg.content):
-                if _reply_registry.try_resolve(session_key, msg.content, context=msg):
+            control = msg.control_text
+            if is_stop_command(control):
+                if _reply_registry.try_resolve(session_key, control, context=msg):
                     _channel_logger.info(
                         f"[bus] stop request released interaction wait for "
                         f"{msg.channel}:{msg.chat_id}"
@@ -1325,8 +1330,8 @@ async def _bus_inbound_consumer(bus, manager) -> None:
             # Reply interception sits ahead of normal enqueue — if a prompt
             # is waiting on this chat, the next message is its reply and
             # must NOT be enqueued as a fresh agent turn.
-            if msg.content and _reply_registry.try_resolve(
-                session_key, msg.content, context=msg
+            if control and _reply_registry.try_resolve(
+                session_key, control, context=msg
             ):
                 _channel_logger.info(
                     f"[bus] interaction reply from {msg.channel}:{msg.sender_id}: "
@@ -1357,7 +1362,7 @@ async def _handle_bus_message(bus, manager, msg) -> None:
     # Fast-path: /stop intercept. Handle on the bus task itself so we
     # don't deadlock behind the main-thread stream we're trying to
     # interrupt. No typing indicator, no queue entry.
-    if is_stop_command(msg.content):
+    if is_stop_command(msg.control_text):
         cancelled_count, active_count = _cancel_channel_session(
             msg.channel, msg.chat_id
         )
@@ -1385,7 +1390,13 @@ async def _handle_bus_message(bus, manager, msg) -> None:
                 )
         return
 
-    content = msg.agent_content
+    agent_prompt = msg.agent_content
+    content = agent_prompt
+    # Slash dispatch reads ChannelMessage.content. An email reply keeps the
+    # subject on the agent text, so the command itself has to be what dispatch
+    # sees. A skill slash is left for the agent, which still needs the subject.
+    if is_slash_command(msg.control_text):
+        content = msg.control_text
     if not content and not msg.media:
         return
     channel = manager.get_channel(msg.channel)
@@ -1407,6 +1418,7 @@ async def _handle_bus_message(bus, manager, msg) -> None:
         chat_id=msg.chat_id,
         message_id=msg.message_id,
         is_group=msg.is_group,
+        agent_prompt=None if content == agent_prompt else agent_prompt,
     )
     response_waiter = _enqueue_channel_message(cm)
 

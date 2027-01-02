@@ -44,6 +44,19 @@ class InboundMessage:
         return self.content
 
     @property
+    def control_text(self) -> str:
+        """Text used for approvals, choices, and slash commands.
+
+        Email stores the typed reply here so a subject line or a quoted
+        earlier message does not hide ``1``, ``B``, ``/stop`` or ``/new``.
+        Other channels use the message content.
+        """
+        reply = self.metadata.get("reply_text")
+        if isinstance(reply, str):
+            return reply
+        return self.content
+
+    @property
     def sender(self) -> str:
         """Alias for ``sender_id``."""
         return self.sender_id
