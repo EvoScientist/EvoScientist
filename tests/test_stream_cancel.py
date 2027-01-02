@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from EvoScientist.backends import CustomSandboxBackend
+from EvoScientist.backends import STOP_UNCONFIRMED, CustomSandboxBackend
 from EvoScientist.cancellation import current_cancel_event
 from EvoScientist.runtime import AsyncRuntime
 from EvoScientist.stream import display as display_mod
@@ -95,6 +95,52 @@ def test_cancel_interrupts_stalled_stream_and_closes_it_in_consumer_task():
     assert stream_closed.is_set()
     assert tasks["closer"] is tasks["consumer"]
     assert result["response"] == "[Stopped.]"
+
+
+@pytest.mark.parametrize("unsettled", [False, True])
+def test_stopped_stream_warns_the_terminal_and_chat(monkeypatch, unsettled):
+    from concurrent.futures import ThreadPoolExecutor
+
+    started = threading.Event()
+    printed = []
+    monkeypatch.setattr(
+        display_mod.console, "print", lambda text, **kw: printed.append(str(text))
+    )
+
+    publish = MagicMock()
+    monkeypatch.setattr("EvoScientist.cli.channel.publish_to_channel_origin", publish)
+
+    async def stream(request):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+            yield {}
+        finally:
+            if unsettled:
+                await asyncio.Event().wait()
+            request.on_stop_unconfirmed()
+
+    with (
+        AsyncRuntime(cancellation_timeout=0 if unsettled else 2) as runtime,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        worker = pool.submit(
+            display_mod._run_streaming,
+            None,
+            "hello",
+            "t1",
+            False,
+            True,
+            runtime=runtime,
+            gateway=FakeGraphGateway(stream=stream),
+            hitl_outcome_fn=MagicMock(),
+            cancel_scope="unsettled",
+        )
+        assert started.wait(2)
+        display_mod.request_stream_cancel("unsettled")
+        worker.result(timeout=2)
+        assert sum("may still be running" in line for line in printed) == 1
+        publish.assert_called_once_with("t1", STOP_UNCONFIRMED)
 
 
 def test_cancelled_stream_does_not_repaint_final_live_frame():

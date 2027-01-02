@@ -20,6 +20,7 @@ import weakref
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar
 
@@ -31,7 +32,7 @@ from rich.spinner import Spinner  # type: ignore[import-untyped]
 from rich.text import Text  # type: ignore[import-untyped]
 
 from ..cancellation import bind_cancel_event
-from ..gateway import GraphGateway, GraphRunInput, GraphTarget, RunRequest
+from ..gateway import GraphGateway, GraphRunInput, GraphTarget, RunRequest, TurnPause
 from ..runtime import AsyncRuntime, RuntimeHandle
 from .console import console
 from .diff_format import build_edit_diff, diff_text
@@ -164,10 +165,9 @@ def resolve_media_path(
 
     The path is mapped as the sandbox maps it (see
     :func:`~EvoScientist.backends.sandbox_file_path`), so only a file inside
-    ``work_dir`` or ``media_dir`` is found, and a host-looking path names the
-    workspace file at that path as written, never the host file. In
-    dangerous mode a host path is the real file it names. A path
-    under one of the agent's *routes* names that route's tier file instead.
+    ``work_dir`` or ``media_dir`` is found. In dangerous mode a host path is
+    the real file it names. A path under one of the agent's *routes* names
+    that route's tier file instead.
     """
     if work_dir is None:
         return ""
@@ -254,7 +254,7 @@ def forward_media_result(
     ):
         return
     path = tool_result_file_path(state, event)
-    if not path or path in media_sent:
+    if not path:
         return
     if os.path.splitext(path)[1].lower() not in _MEDIA_EXTENSIONS:
         return
@@ -266,7 +266,7 @@ def forward_media_result(
         routes=routes,
         tool_name=event.get("name"),
     )
-    if not real_path:
+    if not real_path or real_path in media_sent:
         return
     if event.get("name") == "read_file" and received_files:
         state_now = _file_state(real_path)
@@ -277,8 +277,59 @@ def forward_media_result(
         state.failed_media_copies.add(real_path)
         return
     state.failed_media_copies.discard(real_path)
-    media_sent.add(path)
+    media_sent.add(real_path)
     send_fn(snapshot)
+
+
+async def forward_async_writes(
+    gateway: GraphGateway,
+    target: GraphTarget,
+    thread_id: str,
+    media_sent: set[str],
+    send_fn: Callable[[str], Any],
+    work_dir: str | Path | None,
+    *,
+    since: str,
+    announced: dict[str, str] | None,
+    media_dir: str | Path | None,
+    routes: dict[str, Any] | None,
+    received_files: ReceivedFiles | None,
+    failed_media_copies: set[str],
+) -> None:
+    """Forward media opened or written by the sub-agent runs this turn reports.
+
+    See :func:`~EvoScientist.cli.async_notifier.runs_reported_by_turn` for
+    *since* and *announced*. The runs used the server's sandbox.
+    """
+    from ..cli.async_notifier import runs_reported_by_turn
+
+    runs = await runs_reported_by_turn(
+        gateway, target, thread_id, since=since, announced=announced
+    )
+    for task_id, run_id in runs.items():
+        try:
+            events = await gateway.get_run_events(task_id, run_id)
+        except Exception:
+            _logger.warning(
+                "Could not read async run %s for media", run_id, exc_info=True
+            )
+            continue
+        child = StreamState()
+        child.failed_media_copies = failed_media_copies
+        for event in events:
+            if event.get("name") not in _MEDIA_TOOLS:
+                continue
+            child.handle_event(event)
+            forward_media_result(
+                child,
+                event,
+                media_sent,
+                send_fn,
+                work_dir,
+                media_dir=media_dir,
+                routes=routes,
+                received_files=received_files,
+            )
 
 
 class _ApprovalUnanswered(Exception):
@@ -1391,7 +1442,6 @@ def create_streaming_display(
     total_output_tokens: int = 0,
     summarization_text: str = "",
     is_summarizing: bool = False,
-    selected_tools: list | None = None,
     status_footer: Any | None = None,
     rubric_evaluations: list | None = None,
     rubric_checking: bool = False,
@@ -1444,18 +1494,6 @@ def create_streaming_display(
                 Text(display_thinking, style="dim"),
                 title=thinking_title,
                 border_style="blue",
-                padding=(0, 1),
-            )
-        )
-
-    # Selected tools panel (from LLMToolSelectorMiddleware)
-    if selected_tools:
-        tools_str = ", ".join(selected_tools)
-        elements.append(
-            Panel(
-                Text(tools_str, style="cyan"),
-                title=f"Adaptive Selected Tools ({len(selected_tools)})",
-                border_style="#2d7d46",
                 padding=(0, 1),
             )
         )
@@ -1957,7 +1995,10 @@ def _resolve_hitl_approval(
     # Session "approve all" is an explicit human opt-in → blanket-approve
     # everything (dangerous set included), unlike unattended auto_approve below.
     # Read here, before any prompt: the prompt is where the grant gets set.
-    if _session_auto_approve:
+    # The grant does not cover a card with extra_write_paths.
+    from ..backends import asks_a_person
+
+    if _session_auto_approve and not asks_a_person(action_requests):
         return _HitlResolution(
             [{"type": "approve"} for _ in action_requests],
             human_prompted=False,
@@ -2027,6 +2068,7 @@ def _prompt_hitl_approval(
 
     import questionary  # type: ignore[import-untyped]
 
+    from ..backends import asks_a_person, shown_extra_write_paths
     from ..cli.widgets.thread_selector import PICKER_STYLE as _PICKER_STYLE
 
     console.print()
@@ -2038,6 +2080,14 @@ def _prompt_hitl_approval(
         if panel_text.plain:
             panel_text.append("\n")
         panel_text.append(f"  {i + 1}. {desc}", style="yellow")
+        for path in shown_extra_write_paths(req):
+            panel_text.append(f"\n       extra write path: {path}", style="yellow")
+    if asks_a_person(action_requests):
+        panel_text.append(
+            '\n  "Approve all (session)" approves this card too; later calls with '
+            "extra write paths still ask.",
+            style="dim",
+        )
 
     console.print(
         Panel(
@@ -2336,8 +2386,12 @@ def _run_streaming(
     state = _state if _state is not None else StreamState()
     if _media_sent is None:
         _media_sent = set()
+    turn_started = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     _MIN_THINKING_LEN = 200
     typed: list[Any] = []  # Keys for the next input prompt, unless the turn is stopped.
+
+    stop_unconfirmed = threading.Event()
+    turn_pause = TurnPause()
 
     def _stopped_response() -> str:
         _, final_text = build_stopped_response_text(state.response_text)
@@ -2351,6 +2405,23 @@ def _run_streaming(
     # each answer is built, never from the flag at a round's top.
     turn_granted = approve_all_at_start
     approve_all_carry = turn_granted or _session_auto_approve
+
+    async def _send_child_media() -> None:
+        if on_file_write:
+            await forward_async_writes(
+                gateway,
+                _graph_target_for_local_agent(agent, metadata),
+                thread_id,
+                _media_sent,
+                on_file_write,
+                work_dir,
+                since=turn_started,
+                announced=notified_async_runs,
+                media_dir=media_dir,
+                routes=routes,
+                received_files=received_files,
+                failed_media_copies=state.failed_media_copies,
+            )
 
     async def _consume() -> None:
         nonlocal _sent_thinking_text, _todo_sent
@@ -2369,6 +2440,8 @@ def _run_streaming(
                 goal_request=goal_request,
                 bg_processes=bg_processes,
                 notified_async_runs=notified_async_runs,
+                on_stop_unconfirmed=stop_unconfirmed.set,
+                turn_pause=turn_pause,
             )
         )
         try:
@@ -2424,6 +2497,14 @@ def _run_streaming(
                         dangerous=dangerous,
                         received_files=received_files,
                     )
+
+                # A resumed run may still revise a child's file.
+                if (
+                    event_type == "done"
+                    and state.pending_ask_user is None
+                    and state.pending_interrupt is None
+                ):
+                    await _send_child_media()
 
                 if on_stream_event is not None:
                     callback_result = on_stream_event(event_type, state)
@@ -2545,7 +2626,11 @@ def _run_streaming(
             from .replay import late_results
 
             if stopped:
-                await close_stopped_pause(gateway, target, thread_id, reason=reason)
+                if not await close_stopped_pause(
+                    gateway, target, thread_id, reason=reason
+                ):
+                    stop_unconfirmed.set()
+                closed = True
                 return
             if queued and not joined:
                 await queue_pause_close(
@@ -2597,18 +2682,27 @@ def _run_streaming(
 
         try:
             runtime.run_sync(_run_close, on_submitted=_register_close)
+            if not stopped and not is_stream_cancel_requested(cancel_scope):
+                runtime.run_sync(_send_child_media)
             if joined:
                 _show_detached_ends(cut=False)
         except concurrent.futures.CancelledError:
             if not is_stream_cancel_requested(cancel_scope):
                 raise
             _stopped_response()
-            if queued and not closed:
+            if stopped and not closed:
+                stop_unconfirmed.set()
+            elif queued and not closed:
                 from ..backends import stop_thread_runs
 
-                runtime.run_sync(lambda: stop_thread_runs(gateway, target, thread_id))
+                if not runtime.run_sync(
+                    lambda: stop_thread_runs(gateway, target, thread_id)
+                ):
+                    stop_unconfirmed.set()
                 _show_detached_ends(cut=True)
         except Exception:
+            if stopped:
+                stop_unconfirmed.set()
             # The close logged why (a close run on the server logs it there);
             # the turn ends either way.
             _logger.debug(
@@ -2727,6 +2821,10 @@ def _run_streaming(
                 except concurrent.futures.CancelledError:
                     if not is_stream_cancel_requested(cancel_scope):
                         raise
+                    # The runtime can stop waiting for cancellation before the
+                    # server's deadline. Do not lose the notice on loop shutdown.
+                    if stream_handle is not None and not stream_handle.wait_settled(0):
+                        stop_unconfirmed.set()
                     _stopped_response()
                 finally:
                     if stream_handle is not None:
@@ -2864,6 +2962,14 @@ def _run_streaming(
             terminal = get_app_session().input
             store_typeahead(terminal, typed + get_typeahead(terminal))
         discard_stream_cancel(cancel_scope)
+        if stop_unconfirmed.is_set():
+            from ..backends import STOP_UNCONFIRMED
+
+            console.print(f"[yellow]{STOP_UNCONFIRMED}[/yellow]")
+            if hitl_outcome_fn is not None or ask_user_prompt_fn is not None:
+                from ..cli.channel import publish_to_channel_origin
+
+                publish_to_channel_origin(thread_id, STOP_UNCONFIRMED)
 
 
 # ---------------------------------------------------------------------------

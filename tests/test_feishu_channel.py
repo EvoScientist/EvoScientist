@@ -5,6 +5,8 @@ import base64
 import hashlib
 import json
 import sys
+import threading
+from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -536,12 +538,22 @@ class TestFeishuSendErrorCodes:
         [
             # IP not allowed: plain text would fail too, so no fallback, no retry.
             ([99991401], None, False, []),
+            # A different message format or a new message cannot restore access.
+            ([230002], "om_1", False, []),
+            ([230006], None, False, []),
+            ([230013], None, False, []),
+            ([230018], "om_1", False, []),
+            ([230027], None, False, []),
+            ([230035], "om_1", False, []),
+            ([230053], None, False, []),
+            ([232009], "om_1", False, []),
             # Rate limited: one post per attempt, retried after the rate-limit delay.
             ([99991400, 99991400], None, False, [FeishuChannel._rate_limit_delay]),
             # A rejected rich-text body: plain text goes through.
             ([230001, 0], None, True, []),
             # A rate-limited reply is retried as a reply, not posted outside the thread.
             ([99991400, 0], "om_1", True, [FeishuChannel._rate_limit_delay]),
+            ([230020, 0], "om_1", True, [FeishuChannel._rate_limit_delay]),
         ],
     )
     async def test_error_code_decides_the_fallback_and_the_retry(
@@ -563,6 +575,64 @@ class TestFeishuSendErrorCodes:
         assert [c.args[0] for c in sleep.await_args_list] == delays
         if reply_to:
             assert all(c.args[0].endswith(f"/{reply_to}/reply") for c in posts)
+
+    @pytest.mark.parametrize("reply_to", [None, "om_1"])
+    async def test_a_rejected_token_is_renewed_for_the_retry(
+        self, monkeypatch, reply_to
+    ):
+        channel = self._channel([99991663, 0])
+        channel._fetch_token = AsyncMock(return_value=("new-token", 7200))
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+        result = await channel.send(
+            OutboundMessage(
+                channel="feishu", chat_id="oc_1", content="hi", reply_to=reply_to
+            )
+        )
+
+        assert result is True
+        posts = channel._http_client.post.await_args_list
+        assert [c.kwargs["headers"]["Authorization"] for c in posts] == [
+            "Bearer fake-token",
+            "Bearer new-token",
+        ]
+        # The retry sends the same form; no fallback goes out with the old token.
+        assert posts[0].args == posts[1].args
+        assert posts[0].kwargs["json"] == posts[1].kwargs["json"]
+
+    async def test_a_token_rejected_every_time_stops_after_the_retries(
+        self, monkeypatch
+    ):
+        channel = self._channel([99991663, 99991663])
+        channel._fetch_token = AsyncMock(return_value=("new-token", 7200))
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+        result = await channel.send(
+            OutboundMessage(channel="feishu", chat_id="oc_1", content="hi")
+        )
+
+        assert result is False
+        assert channel._http_client.post.await_count == 2
+        channel._fetch_token.assert_awaited_once()
+
+    async def test_a_late_rejection_of_an_old_token_keeps_the_new_one(self):
+        channel = self._channel([99991663])
+
+        with pytest.raises(RuntimeError, match="99991663"):
+            await channel._feishu_send("url", {}, {"Authorization": "Bearer old-token"})
+
+        channel._fetch_token = AsyncMock()
+        assert await channel._ensure_token() == "fake-token"
+        channel._fetch_token.assert_not_awaited()
+
+    async def test_an_upload_with_a_rejected_token_renews_it(self, tmp_path):
+        channel = self._channel([99991663])
+        channel._fetch_token = AsyncMock(return_value=("new-token", 7200))
+        file = tmp_path / "report.pdf"
+        file.write_bytes(b"report")
+
+        assert await channel.send_media("oc_1", str(file)) is False
+        assert await channel._ensure_token() == "new-token"
 
     @pytest.mark.parametrize(
         ("codes", "sent"),
@@ -735,6 +805,39 @@ class TestFeishuWebSocketMode:
             with pytest.raises(ChannelError, match="lark-oapi"):
                 await channel.start()
 
+    async def test_websocket_connection_is_requested_from_feishu_domain(self, caplog):
+        pytest.importorskip("lark_oapi")
+        from lark_oapi.ws.exception import ClientException
+
+        channel = FeishuChannel(
+            FeishuConfig(
+                app_id="test-id",
+                app_secret="test-secret",
+                subscription_mode="websocket",
+                feishu_domain="https://open.larksuite.com",
+            )
+        )
+        channel._bot_open_id = "ou_bot"
+        asked: list[str] = []
+
+        def refuse(url, **_kwargs):
+            asked.append(url)
+            # The SDK gives up on a ClientException instead of reconnecting.
+            raise ClientException(1, "offline test")
+
+        with (
+            patch.object(channel, "_refresh_token", AsyncMock()),
+            patch("lark_oapi.ws.client.requests.post", side_effect=refuse),
+            caplog.at_level("ERROR"),
+        ):
+            await channel.start()
+            await asyncio.to_thread(channel._lark_ws_thread.join, 5)
+        await channel.stop()
+
+        assert len(asked) == 1
+        assert asked[0].startswith("https://open.larksuite.com/")
+        assert "feishu_domain (https://open.larksuite.com)" in caplog.text
+
     async def test_invalid_subscription_mode_raises(self):
         config = FeishuConfig(
             app_id="test-id",
@@ -827,6 +930,78 @@ class TestFeishuWebSocketMode:
         assert channel._main_loop is None
         assert channel._ws_event_queue is None
         assert channel._access_token is None
+
+    @pytest.fixture
+    async def sdk(self, monkeypatch):
+        """The real SDK client, connecting to a local server that lists its connections."""
+        client = pytest.importorskip("lark_oapi.ws.client")
+        from websockets import serve
+
+        connections: list = []
+
+        async def handler(connection):
+            connections.append(connection)
+            await connection.wait_closed()
+
+        async with serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            url = f"ws://127.0.0.1:{port}/?device_id=1&service_id=1"
+            get_url = MagicMock(return_value=url)
+            monkeypatch.setattr(client.Client, "_get_conn_url", lambda _self: get_url())
+            yield SimpleNamespace(get_url=get_url, connections=connections)
+
+    @staticmethod
+    async def _start_websocket_channel() -> FeishuChannel:
+        channel = FeishuChannel(
+            FeishuConfig(
+                app_id="test-id",
+                app_secret="test-secret",
+                subscription_mode="websocket",
+            )
+        )
+        with (
+            patch.object(channel, "_refresh_token", AsyncMock()),
+            patch.object(channel, "_ensure_bot_open_id", AsyncMock()),
+        ):
+            await channel.start()
+        return channel
+
+    async def test_stop_closes_the_websocket_connection(self, sdk):
+        channel = await self._start_websocket_channel()
+        thread = channel._lark_ws_thread
+        try:
+            async with asyncio.timeout(10):
+                while not sdk.connections:
+                    await asyncio.sleep(0.01)
+        finally:
+            await channel.stop()
+
+        assert not thread.is_alive()
+        async with asyncio.timeout(5):
+            await sdk.connections[0].wait_closed()
+        assert sdk.connections[0].close_code == 1000
+        assert sdk.get_url.call_count == 1
+
+    async def test_stop_during_a_failing_connect_does_not_reconnect(self, sdk):
+        asked, answer = threading.Event(), threading.Event()
+
+        def fail(*_args):
+            asked.set()
+            answer.wait(10)
+            raise RuntimeError("offline test")
+
+        sdk.get_url.side_effect = fail
+        channel = await self._start_websocket_channel()
+        thread = channel._lark_ws_thread
+        connecting = await asyncio.to_thread(asked.wait, 10)
+
+        # The request fails while the channel is stopping.
+        asyncio.get_running_loop().call_later(0.1, answer.set)
+        await channel.stop()
+
+        assert connecting
+        assert not thread.is_alive()
+        assert sdk.get_url.call_count == 1
 
 
 # ── Webhook signature bypass regression (issue #392) ──────────────

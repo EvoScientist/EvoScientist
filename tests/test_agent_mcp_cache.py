@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
@@ -25,7 +26,6 @@ class TestMcpToolCaching:
         self.threads = set()
         self.meanwhile = None
         self.down = set()
-        self.tool_name = "lookup"
 
         def load_config():
             self.config_loads += 1
@@ -39,7 +39,7 @@ class TestMcpToolCaching:
                 await asyncio.to_thread(meanwhile)
             if connection["url"] in self.down:
                 raise ConnectionError("refused")
-            return [SimpleNamespace(name=self.tool_name, url=connection["url"])]
+            return [SimpleNamespace(name="lookup", url=connection["url"])]
 
         monkeypatch.setattr("EvoScientist.mcp.client.load_mcp_config", load_config)
         monkeypatch.setattr("EvoScientist.mcp.client._list_server_tools", list_tools)
@@ -47,14 +47,14 @@ class TestMcpToolCaching:
 
     def load(self, **options) -> dict[str, list[str]]:
         """Build the agent. Returns the URLs behind each agent's MCP tools."""
-        kwargs = agent_module.load_mcp_and_build_kwargs(
-            None,
-            [],
-            workspace=self.workspace,
-            cfg=EvoScientistConfig(enable_async_subagents=False),
-            chat_model=FakeListChatModel(responses=[]),
-            **options,
-        )
+        with patch("deepagents.create_deep_agent") as create:
+            agent_module.create_cli_agent(
+                workspace=self.workspace,
+                config=EvoScientistConfig(enable_async_subagents=False),
+                chat_model=FakeListChatModel(responses=[]),
+                **options,
+            )
+        kwargs = create.call_args.kwargs
         agents = [{"name": "main", "tools": kwargs["tools"]}, *kwargs["subagents"]]
         return {
             agent["name"]: urls
@@ -98,25 +98,13 @@ class TestMcpToolCaching:
 
     def test_a_new_order_needs_no_reload(self):
         """Of two tools with one name, the last one is used."""
-        self.tool_name = "skill_manager"  # the scheduler agent asks for it by name
         a, b = ({"transport": "http", "url": url} for url in "ab")
         self.config = {"a": a, "b": b}
-        assert self.load() == {"main": ["a", "b"], "scheduler": ["b"]}
+        assert self.load() == {"main": ["a", "b"]}
         self.config = {"b": b, "a": a}
 
-        assert self.load() == {"main": ["b", "a"], "scheduler": ["a"]}
+        assert self.load() == {"main": ["b", "a"]}
         assert len(self.contacted) == 2
-
-    def test_a_failed_server_keeps_its_place(self):
-        """Of two agents' tools with one name, the last agent's is used."""
-        self.tool_name = "skill_manager"  # the scheduler agent asks for it by name
-        self.config = {
-            url: {"transport": "http", "url": url, "expose_to": agent}
-            for url, agent in [("down", "main"), ("a", "code-agent"), ("b", "main")]
-        }
-        self.down = {"down"}
-
-        assert self.load() == {"main": ["b"], "code-agent": ["a"], "scheduler": ["a"]}
 
     def test_loads_on_the_runtime_of_the_caller(self):
         with AsyncRuntime(thread_name="session") as runtime:

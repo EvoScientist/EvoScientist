@@ -10,7 +10,6 @@ compatible endpoints) and convenient short names for common models.
 
 from __future__ import annotations
 
-import functools
 import os
 import re
 import warnings
@@ -18,7 +17,6 @@ from typing import Any
 from urllib.parse import urlparse
 
 from langchain.chat_models import init_chat_model
-from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage
 from langchain_core.prompt_values import ChatPromptValue
 
@@ -30,14 +28,13 @@ from ..config.settings import (
 from ..message_meta import encodable
 from .context_window import apply_known_context_window
 from .deepseek import EvoChatDeepSeek
+from .openai_compat import StreamedCallsMixin, mix_in
 from .patches import (
     _from_anthropic_compatible,
     _patch_anthropic_strip_foreign_reasoning,
-    _patch_anthropic_structured_output,
     _patch_anthropic_thinking_binding,
     _patch_openai_compat_content,
     _patch_openrouter_native_finish_reason,
-    _patch_openrouter_structured_output,
 )
 from .registry import (
     _ANTHROPIC_ROUTED_PROVIDERS,
@@ -51,7 +48,6 @@ from .registry import (
     REASONING_LEVELS,
     UnknownModelError,
     _is_mandatory_thinking_kimi,
-    _openrouter_needs_json_schema,  # noqa: F401 — re-exported
     get_model_info,  # noqa: F401 — re-exported for existing import sites
     get_models_for_provider,  # noqa: F401 — re-exported for existing import sites
     list_model_picker_entries,  # noqa: F401 — re-exported for existing import sites
@@ -414,12 +410,6 @@ def _readable_by(model: Any, message: BaseMessage) -> BaseMessage:
     return message
 
 
-@functools.cache
-def _sendable_class(cls: type) -> type:
-    """The mixin applied to *cls*, keeping the identity that libraries and traces read."""
-    return type(cls.__name__, (_SendableMixin, cls), {"__module__": cls.__module__})
-
-
 def _apply_auto_config(
     provider: str,
     model_id: str,
@@ -452,7 +442,7 @@ def _apply_auto_config(
             _is_proxy = False
         if _is_proxy or (is_third_party and not _supports_thinking):
             # Mandatory-thinking Kimi models (K3 / Kimi For Coding) must declare
-            # thinking so with_structured_output avoids forced tool_choice (400).
+            # thinking so that langchain-anthropic drops a forced tool_choice (400).
             # max_tokens must exceed budget_tokens (default resolves to 4096).
             if is_third_party and _is_mandatory_thinking_kimi(model_id):
                 kwargs["thinking"] = {"type": "enabled", "budget_tokens": 10000}
@@ -709,7 +699,6 @@ def get_chat_model(
             _app_categories = _app_categories[:_limit]
         if _app_categories:
             kwargs.setdefault("app_categories", _app_categories)
-        _patch_openrouter_structured_output()
         _patch_openrouter_native_finish_reason()
 
     # Anthropic-routed providers → route through Anthropic provider with base_url
@@ -827,16 +816,16 @@ def get_chat_model(
         # Anthropic-routed providers accept media in tool results natively;
         # only OpenAI-compatible providers need tool-media hoisting.
         _patch_openai_compat_content(chat_model)
+    elif provider in ("nvidia", "openai"):
+        mix_in(StreamedCallsMixin, chat_model)
 
     if provider == "anthropic":
         _patch_anthropic_strip_foreign_reasoning()
-        _patch_anthropic_structured_output()
         _patch_anthropic_thinking_binding()
         _fill_claude_structured_output(chat_model, model_id)
         _fit_claude_effort(chat_model)
 
     apply_known_context_window(chat_model)
 
-    if isinstance(chat_model, BaseChatModel):
-        chat_model.__class__ = _sendable_class(type(chat_model))
+    mix_in(_SendableMixin, chat_model)
     return chat_model

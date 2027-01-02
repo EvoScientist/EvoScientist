@@ -138,7 +138,13 @@ def approval_interrupt(n: int) -> dict:
     return {
         "type": "interrupt",
         "interrupt_id": f"approval-{n}",
-        "action_requests": [{"name": "execute", "args": {"command": f"echo {n}"}}],
+        "action_requests": [
+            {
+                "name": "execute",
+                "args": {"command": f"echo {n}"},
+                "tool_call_id": f"sub-{n}",
+            }
+        ],
     }
 
 

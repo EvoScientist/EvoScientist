@@ -666,7 +666,8 @@ async def move_project(old: Workspace, new: Workspace) -> MoveReport:
                 f"The move of {pending[0]} to {pending[1]} is not done yet: run "
                 "it again to finish it.",
             )
-        move = Move(Workspace.as_stored(pending[0]), Workspace(pending[1]))
+        destination = await asyncio.to_thread(Workspace, pending[1])
+        move = Move(Workspace.as_stored(pending[0]), destination)
         await asyncio.to_thread(_check_folders, move, resuming=True)
     if await _busy(move):
         raise MoveRefusedError(
@@ -735,8 +736,9 @@ async def resume_pending_move() -> None:
     pending = await asyncio.to_thread(REGISTRY.pending_move)
     if pending is None:
         return
-    move = Move(Workspace.as_stored(pending[0]), Workspace(pending[1]))
     try:
+        destination = await asyncio.to_thread(Workspace, pending[1])
+        move = Move(Workspace.as_stored(pending[0]), destination)
         await asyncio.to_thread(_check_folders, move, resuming=True)
         report = await _run(move)
     except Exception:

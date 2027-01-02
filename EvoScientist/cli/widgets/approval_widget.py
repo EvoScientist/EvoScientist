@@ -14,6 +14,7 @@ from textual.containers import Container  # type: ignore[import-untyped]
 from textual.message import Message  # type: ignore[import-untyped]
 from textual.widgets import Static  # type: ignore[import-untyped]
 
+from ...backends import asks_a_person, shown_extra_write_paths
 from ...stream.utils import approval_target
 from .answer_list import AnswerList
 
@@ -47,6 +48,15 @@ class ApprovalWidget(AnswerList):
     ApprovalWidget .approval-command {
         height: auto;
         margin: 0 0 0 2;
+    }
+    ApprovalWidget .approval-path {
+        height: auto;
+        margin: 0 0 0 4;
+    }
+    ApprovalWidget .approval-note {
+        height: auto;
+        color: $text-muted;
+        text-style: italic;
     }
     ApprovalWidget .approval-options {
         height: auto;
@@ -109,6 +119,14 @@ class ApprovalWidget(AnswerList):
                 target = f"{i}. {name}: {target}"
             yield Static(
                 Text(target or name, style="bold #f59e0b"), classes="approval-command"
+            )
+            for path in shown_extra_write_paths(req):
+                yield Static(Text(f"extra write path: {path}"), classes="approval-path")
+        if asks_a_person(self._action_requests):
+            yield Static(
+                "Auto-approve for this session approves this card too; later "
+                "calls with extra write paths still ask.",
+                classes="approval-note",
             )
 
         # Options as Static text (not buttons)

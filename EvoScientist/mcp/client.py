@@ -7,6 +7,7 @@ and routes the resulting LangChain tools to the appropriate agents.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fnmatch
 import logging
 import os
@@ -232,7 +233,50 @@ def _fastmcp_client(connection: dict[str, Any]) -> Any:
     return ServerClient(target, timeout=None, mode="legacy")
 
 
-async def _server_tool(mcp_tool: Any, client: Any, connection: dict[str, Any]) -> Any:
+def _without_empty(schema: dict[str, Any]) -> dict[str, Any]:
+    """*schema* without ``properties`` and ``required`` that are empty or null."""
+    return {k: v for k, v in schema.items() if v or k not in ("properties", "required")}
+
+
+async def _langchain_tool(mcp_tool: Any, client: Any, server: str) -> Any | None:
+    """The LangChain tool for *mcp_tool* of the server the user calls *server*.
+
+    ``None`` if LangChain cannot read its parameters: every model call with the
+    tool would fail, and so would every search that finds it.
+    """
+    from langchain.mcp import as_langchain_tool
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+    from langchain_core.utils.json_schema import dereference_refs
+
+    tool = await as_langchain_tool(mcp_tool, client)
+    # Tool search shows this name. The server's own may be a default, for some
+    # with a new random part at each start.
+    tool.metadata["mcp"]["server"]["name"] = server
+    # A tool without parameters may leave them out or send null, and then every
+    # search fails (langchain-ai/langchain#42626) or the call ends the turn.
+    schema = _without_empty(tool.args_schema)
+    if "$ref" in schema:
+        # Empty ``properties`` would win over those it refers to. A reference that
+        # cannot be resolved must not cost the server's other tools.
+        with contextlib.suppress(Exception):
+            schema = _without_empty(dereference_refs(schema))
+    tool.args_schema = {"properties": {}, **schema}
+    try:
+        convert_to_openai_tool(tool)
+    except Exception as exc:
+        logger.warning(
+            "MCP server %r: skipping tool %r, its parameters cannot be read: %r",
+            server,
+            tool.name,
+            exc,
+        )
+        return None
+    return _with_server_message(tool)
+
+
+async def _server_tool(
+    mcp_tool: Any, client: Any, server: str, connection: dict[str, Any]
+) -> Any | None:
     """The LangChain tool for *mcp_tool*, with its own connection for each call.
 
     Overlapping calls on one FastMCP client share its session, and so a stdio
@@ -240,7 +284,9 @@ async def _server_tool(mcp_tool: Any, client: Any, connection: dict[str, Any]) -
     """
     from langchain.mcp import as_langchain_tool
 
-    tool = _with_server_message(await as_langchain_tool(mcp_tool, client))
+    tool = await _langchain_tool(mcp_tool, client, server)
+    if tool is None:
+        return None
 
     async def call(**arguments: Any) -> Any:
         own = await as_langchain_tool(mcp_tool, _fastmcp_client(connection))
@@ -287,8 +333,9 @@ async def _list_server_tools(name: str, connection: dict[str, Any]) -> list:
     try:
         async with client:
             return [
-                await _server_tool(tool, client, connection)
-                for tool in await client.list_tools()
+                tool
+                for mcp_tool in await client.list_tools()
+                if (tool := await _server_tool(mcp_tool, client, name, connection))
             ]
     except BaseException:
         await asyncio.shield(client.close())
@@ -1367,12 +1414,19 @@ def load_server_tools(
         return {}
 
     if runtime is None:
-        with AsyncRuntime(thread_name="evosci-mcp-runtime") as owned_runtime:
+        owned_runtime = AsyncRuntime(thread_name="evosci-mcp-runtime")
+        owned_runtime.start()
+        try:
             return load_server_tools(
                 config,
                 on_progress=on_progress,
                 runtime=owned_runtime,
             )
+        finally:
+            # A name lookup that hangs cannot be cancelled. It must not cost the
+            # loaded tools: the runtime ends by itself once the lookup returns.
+            with contextlib.suppress(TimeoutError):
+                owned_runtime.close()
 
     try:
         return runtime.run_sync(lambda: _load_tools(config, on_progress=on_progress))

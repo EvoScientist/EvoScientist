@@ -182,7 +182,8 @@ def attachment_filename(filename: str, message_id: str, index: int) -> str:
     suffix = suffix.encode()[:budget].decode(errors="ignore")
     stem_budget = budget - len(suffix.encode())
     stem = stem.encode()[:stem_budget].decode(errors="ignore")
-    return f"{prefix}{stem}{suffix}"
+    # The file tools refuse a path with ".." anywhere in it
+    return re.sub(r"\.{2,}", ".", f"{prefix}{stem}{suffix}")
 
 
 def check_attachment_size(file_size: int, filename: str) -> str | None:

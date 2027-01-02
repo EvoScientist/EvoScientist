@@ -38,6 +38,44 @@ async def test_read_async_tasks_from_gateway_reads_state_values():
     assert tasks == {"task-1": {"status": "success"}}
 
 
+async def test_a_turn_reports_the_runs_it_announces_or_first_sees_finished():
+    def task(run_id, status="success", updated="2026-01-01T00:00:05Z"):
+        return {"run_id": run_id, "status": status, "last_updated_at": updated}
+
+    gateway = FakeGraphGateway(
+        state_values={
+            "async_tasks": {
+                "announced": task("a", "running"),
+                "checked": task("b"),
+                "earlier": task("c", updated="2026-01-01T00:00:03Z"),
+                "still-running": task("d", "running"),
+                "failed": task("e", "error"),
+                "told-before": task("f"),
+                "revised": task("h", "running"),
+            },
+            "notified_async_runs": {
+                "a": "announced",
+                "f": "told-before",
+                "g": "revised",
+            },
+        }
+    )
+
+    async def reported():
+        return await async_notifier.runs_reported_by_turn(
+            gateway,
+            GraphTarget(),
+            "tid",
+            since="2026-01-01T00:00:04Z",
+            announced={"a": "announced", "g": "revised"},
+        )
+
+    assert await reported() == {"announced": "a", "checked": "b"}
+
+    gateway.get_state_values = AsyncMock(side_effect=TimeoutError)
+    assert await reported() == {"announced": "a", "revised": "g"}
+
+
 # ============================================================================
 # Tests for drain_notifications, dedup_notifications, format_batch_message
 # ============================================================================
@@ -797,7 +835,7 @@ def test_a_follow_up_turn_keeps_the_chats_approve_all(
 def test_a_chats_stop_ends_a_follow_up_turn(
     monkeypatch, workspace, slack_chat, surface
 ):
-    """The agent went on after the chat was told "Stopped."."""
+    """The agent went on after the chat was told "Stop requested."."""
     from EvoScientist.cli import channel as channel_mod
     from tests.fakes.tui import scripted_stream
 
@@ -813,11 +851,11 @@ def test_a_chats_stop_ends_a_follow_up_turn(
         monkeypatch,
         workspace,
         gateway,
-        # The question, "Stopped." and the turn's own last message.
+        # The question, "Stop requested." and the turn's own last message.
         ended=lambda: len(slack_chat.sent) == 3,
     )
 
-    assert "Stopped." in [message.content for message in slack_chat.sent]
+    assert "Stop requested." in [message.content for message in slack_chat.sent]
     assert len(gateway.requests) == 1
     # A later one finds no turn to stop.
     assert channel_mod._cancel_channel_session("slack", "c1") == (0, 0)

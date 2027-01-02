@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Collection, Mapping
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Callable, Collection, Mapping
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias
 
 if TYPE_CHECKING:
@@ -103,6 +103,13 @@ class GraphTarget:
     local_graph: CompiledStateGraph | None = None
 
 
+@dataclass(slots=True)
+class TurnPause:
+    """Shared only by a terminal turn and its successive answers."""
+
+    run_id: str | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class RunRequest:
     """A graph turn request, independent of the UI that initiated it."""
@@ -127,6 +134,11 @@ class RunRequest:
     """Terminal process records to checkpoint with a notification message."""
     notified_async_runs: dict[str, str] | None = None
     """Map of async run IDs to task IDs announced in this notification message."""
+    on_stop_unconfirmed: Callable[[], None] | None = field(
+        default=None, compare=False, repr=False
+    )
+    """Notify a terminal that closing its stream did not confirm its run stopped."""
+    turn_pause: TurnPause | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,16 +313,16 @@ class GraphGateway(Protocol):
         has nothing in flight between turns and returns ``True`` at once.
         """
 
-    async def cancel(self, target: GraphTarget, thread_id: str) -> None:
+    async def cancel(self, target: GraphTarget, thread_id: str) -> bool:
         """Stop what runs on the thread and close what it left open as stopped.
 
         Closes a pause, and the calls a run cut mid-step left without a
         result; a clean thread with nothing running is left as it is. Raises
         when the thread could not be closed. A stop that does not settle
-        within a few seconds is logged: the runs may still be going, and the
+        within a few seconds returns ``False``: the runs may still be going, and the
         next message closes the pause once the thread is idle.
         A local backend's run is stopped by cancelling its task, so there it
-        only closes the thread.
+        only closes the thread. Returns ``True`` on confirmation.
         """
 
     async def queue_close(
@@ -367,6 +379,9 @@ class GraphGateway(Protocol):
         not found) like the other state reads; the reader treats a failed read
         as "not yet terminal".
         """
+
+    async def get_run_events(self, thread_id: str, run_id: str) -> list[GraphEvent]:
+        """Replay just the messages produced by this async sub-agent run."""
 
     async def get_process_status(
         self,

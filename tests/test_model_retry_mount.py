@@ -241,7 +241,6 @@ def test_default_middleware_mounts_the_boundary_inside_the_fallback_chain(worksp
     assert boundary > _index_of(mw, "model_fallback")
     assert boundary > _index_of(mw, "error_normalization")
     assert boundary > _index_of(mw, "context_overflow_mapper")
-    assert boundary > _index_of(mw, "conditional_tool_selector")
 
 
 def test_subagent_lists_get_the_boundary_inside_the_normalization_layer(workspace):

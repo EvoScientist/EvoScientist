@@ -361,8 +361,8 @@ def format_tool_compact(name: str, args: dict | None) -> str:
             target = target[:57] + "\u2026"
         return f"{name}({target})"
 
-    # Web search
-    if name_lower in ("tavily_search", "internet_search"):
+    # Web search, MCP tool search
+    if name_lower in ("tavily_search", "internet_search", "tool_search"):
         query = _text_arg(args, "query")
         if len(query) > 40:
             query = query[:37] + "\u2026"
@@ -406,7 +406,7 @@ def format_tool_compact_with_result(
     result_content = result_content or ""
 
     if name_lower in ("write_file", "edit_file"):
-        if "/memories/" in result_content:
+        if "/memories/" in result_content and is_success(result_content):
             return "Updating memory"
     elif name_lower == "read_file":
         path = _tool_path_arg(args)

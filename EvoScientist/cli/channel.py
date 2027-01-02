@@ -658,8 +658,8 @@ def _hitl_result_timeout() -> float:
 # Later, when an async sub-agent notification fires a synthetic agent turn
 # for that same thread_id, the notifier path pushes the synthesized final
 # response back to the same chat — otherwise the follow-up would only render
-# locally and the channel user would never see it. v1 forwards only the
-# final response (no mid-turn thinking/todo/media).
+# locally and the channel user would never see it. It carries the final
+# response and the turn's media files (no mid-turn thinking/todo).
 
 
 @dataclass(frozen=True)
@@ -670,6 +670,7 @@ class _ChannelOrigin:
     chat_id: str
     sender: str
     metadata: dict | None = None
+    received_files: ReceivedFiles | None = None
 
 
 _thread_channel_origins: dict[str, _ChannelOrigin] = {}
@@ -678,24 +679,33 @@ _terminal_asks: set[str] = set()
 _thread_channel_origins_lock = threading.Lock()
 
 
-def remember_channel_origin(thread_id: str | None, msg: ChannelMessage) -> None:
+def remember_channel_origin(
+    thread_id: str | None, msg: ChannelMessage
+) -> ReceivedFiles:
     """Record that ``thread_id`` is currently bound to ``msg``'s channel chat.
 
     Called on entry to each channel-triggered agent turn (Rich CLI / TUI /
     serve). The latest channel turn for a given thread wins — re-registering
     is intentional, since the user can keep talking on the same thread from
-    the same channel and we always want the most recent metadata.
+    the same channel and we always want the most recent metadata. Share the
+    return value with ask_user so later notifications also recognise files
+    the user supplied while answering a question.
     """
+    from ..stream.display import received_media_state
+
+    received = received_media_state(msg.media)
     if not thread_id:
-        return
+        return received
     with _thread_channel_origins_lock:
         _thread_channel_origins[thread_id] = _ChannelOrigin(
+            received_files=received,
             channel_type=msg.channel_type,
             chat_id=msg.chat_id,
             sender=msg.sender,
             metadata=dict(msg.metadata) if msg.metadata else None,
         )
         _terminal_asks.discard(thread_id)
+    return received
 
 
 def restore_channel_origin(
@@ -705,15 +715,18 @@ def restore_channel_origin(
     chat_id: str,
     sender: str,
     metadata: dict | None,
+    received_files: ReceivedFiles | None = None,
 ) -> None:
-    """Record a channel origin read back after a restart (no inbound message).
+    """Restore a channel origin after a restart or an in-memory rollback.
 
     Serve uses it for a conversation armed for proactive pushes, whose origin
-    it stored in checkpoint metadata. A later channel turn overwrites it.
+    it stored in checkpoint metadata. Only an in-memory rollback carries
+    received file identities. A later channel turn overwrites the origin.
     """
     with _thread_channel_origins_lock:
         _thread_channel_origins[thread_id] = _ChannelOrigin(
             channel_type=channel_type,
+            received_files=received_files,
             chat_id=chat_id,
             sender=sender,
             metadata=dict(metadata) if metadata else None,
@@ -759,7 +772,9 @@ def channel_origin_message(thread_id: str | None) -> ChannelMessage | None:
 
 
 @contextmanager
-def origin_prompt_options(thread_id: str | None) -> Iterator[dict[str, Any]]:
+def origin_prompt_options(
+    thread_id: str | None, *, received_files: ReceivedFiles | None = None
+) -> Iterator[dict[str, Any]]:
     """``run_streaming`` options that send a turn's approvals and questions to
     the chat remembered for ``thread_id``, which can also stop the turn.
     Empty without one: the terminal asks."""
@@ -776,7 +791,9 @@ def origin_prompt_options(thread_id: str | None) -> Iterator[dict[str, Any]]:
 
     def ask_user(ask_user_data: dict) -> dict:
         console.print("[dim italic]Waiting for channel user input...[/]")
-        return channel_ask_user_prompt(ask_user_data, chat)
+        return channel_ask_user_prompt(
+            ask_user_data, chat, received_files=received_files
+        )
 
     with chat_can_stop_turn(chat):
         yield {
@@ -795,12 +812,56 @@ def forget_channel_origin(thread_id: str | None) -> None:
         _terminal_asks.discard(thread_id)
 
 
-def publish_to_channel_origin(thread_id: str | None, content: str) -> bool:
+class NotificationReply:
+    """The chat a notification turn answers, and the media files it will get."""
+
+    def __init__(self, thread_id: str | None) -> None:
+        self.thread_id = thread_id
+        # Fixed here: another chat can write on the thread before the reply goes.
+        self.origin = get_channel_origin(thread_id)
+        self.received_files = self.origin.received_files if self.origin else None
+        if self.origin and self.received_files is None:
+            self.received_files = {}
+        self.media: list[str] = []
+        self.on_media = self.media.append if self.origin else None
+
+    def rich_media_options(
+        self, dirs: SessionDirs, gateway: GraphGateway, config: Any
+    ) -> dict[str, Any]:
+        """The ``run_streaming`` options that collect the turn's media files."""
+        if self.origin is None:
+            return {}
+        from ..EvoScientist import file_tool_routes
+        from ..gateway.runtime import sandbox_dangerous_mode
+
+        return {
+            "on_file_write": self.on_media,
+            "received_files": self.received_files,
+            "work_dir": str(dirs.work_dir),
+            "media_dir": dirs.sandbox_media_dir,
+            "routes": file_tool_routes(dirs.workspace),
+            "dangerous": sandbox_dangerous_mode(gateway, config),
+        }
+
+    def publish(self, content: str) -> bool:
+        # A copy: a stopped worker may still add a file.
+        return self.origin is not None and publish_to_channel_origin(
+            self.thread_id, content, media=[*self.media], origin=self.origin
+        )
+
+
+def publish_to_channel_origin(
+    thread_id: str | None,
+    content: str,
+    *,
+    media: list[str] | None = None,
+    origin: _ChannelOrigin | None = None,
+) -> bool:
     """Schedule pushing ``content`` to the channel remembered for ``thread_id``.
 
     Fire-and-forget: returns ``True`` iff a publish coroutine was scheduled
     on the bus loop; returns ``False`` if no origin is registered, the bus
-    isn't running, ``content`` is empty/whitespace, or scheduling itself
+    isn't running, the reply has neither text nor media, or scheduling itself
     fails. The publish runs asynchronously — failures inside the coroutine
     are logged via a done-callback so callers (which are often on event
     loops that must not block) don't pay any latency.
@@ -808,8 +869,12 @@ def publish_to_channel_origin(thread_id: str | None, content: str) -> bool:
     from ..channels.bus.events import OutboundMessage
 
     if not content or not content.strip():
-        return False
-    origin = get_channel_origin(thread_id)
+        if not media:
+            return False
+        # The dispatcher skips the text send for an empty string.
+        content = ""
+    if origin is None:
+        origin = get_channel_origin(thread_id)
     if origin is None:
         return False
     loop = _bus_loop
@@ -826,6 +891,7 @@ def publish_to_channel_origin(thread_id: str | None, content: str) -> bool:
                 channel=origin.channel_type,
                 chat_id=origin.chat_id,
                 content=content,
+                media=media or [],
                 metadata=origin.metadata or {},
             )
         )
@@ -1300,7 +1366,7 @@ async def _handle_bus_message(bus, manager, msg) -> None:
                 OutboundMessage(
                     channel=msg.channel,
                     chat_id=msg.chat_id,
-                    content="Stopped.",
+                    content="Stop requested." if active_count else "Stopped.",
                     reply_to=msg.message_id or None,
                     metadata=msg.metadata,
                 )
