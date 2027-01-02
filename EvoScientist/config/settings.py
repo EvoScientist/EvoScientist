@@ -1452,7 +1452,7 @@ def is_client_only(field: str) -> bool:
 
 # Read anew at every AutoSkills submission and run, and the save itself
 # reconciles each project's cron, so the server needs no restart for them.
-LIVE_FIELDS: frozenset[str] = frozenset(
+_AUTOSKILLS_LIVE_FIELDS: frozenset[str] = frozenset(
     {
         "memory_skill_synthesis_enabled",
         "memory_skill_synthesis_mode",
@@ -1460,6 +1460,26 @@ LIVE_FIELDS: frozenset[str] = frozenset(
         "memory_skill_synthesis_time",
     }
 )
+
+# Taken into the server's active configuration when config.yaml changes; the
+# graphs it built are then dropped, so the next access builds them with the
+# new values (``langgraph_dev.factories.GraphCache``). A run in progress
+# keeps its graph and model. An environment variable still wins over the file.
+# A move to a provider whose key, base URL or auth mode was saved since the
+# start waits for the restart (``langgraph_dev.settings_api.held_until_restart``).
+RELOADED_FIELDS: frozenset[str] = frozenset(
+    {
+        "model",
+        "provider",
+        "auxiliary_model",
+        "auxiliary_provider",
+        "model_fallbacks",
+        "recursion_limit",
+    }
+)
+
+# Settings a running server applies without a restart.
+LIVE_FIELDS: frozenset[str] = _AUTOSKILLS_LIVE_FIELDS | RELOADED_FIELDS
 
 
 # What a project ``.env`` may set: settings that change only how the EvoSci

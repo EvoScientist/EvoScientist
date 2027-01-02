@@ -141,6 +141,37 @@ def _ensure_config(config=None):
     return _config
 
 
+def reload_active_config(fresh) -> list[str]:
+    """Take the reloadable settings of *fresh* into the active config.
+
+    The server calls it when ``config.yaml`` changes, holding its build lock
+    (``langgraph_dev.factories.GraphCache``). Only
+    :data:`~EvoScientist.config.settings.RELOADED_FIELDS` are taken; every
+    other setting keeps the value it started with. The chat and auxiliary
+    models follow at the next build, as their caches are keyed on the model
+    and provider, and the fallback chain is seeded again from *fresh*.
+    Returns the names of the settings that changed.
+    """
+    from dataclasses import replace
+
+    from .config.settings import RELOADED_FIELDS
+    from .middleware.model_fallback import reseed_fallback_chain
+
+    current = _ensure_config()
+    changed = sorted(
+        name
+        for name in RELOADED_FIELDS
+        if getattr(fresh, name) != getattr(current, name)
+    )
+    if changed:
+        set_active_config(
+            replace(current, **{name: getattr(fresh, name) for name in changed})
+        )
+        if "model_fallbacks" in changed:
+            reseed_fallback_chain(fresh)
+    return changed
+
+
 def _build_chat_model(cfg):
     """Build a chat model from *cfg* without writing any module globals.
 

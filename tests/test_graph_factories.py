@@ -794,3 +794,243 @@ async def test_a_stopping_server_ends_the_running_retries(
     late_build = await asyncio.to_thread(mcp.graphs.get, "EvoScientist", late)
     assert late_build == {"main": ["tool"]}
     assert _mcp_warnings(caplog) == []
+
+
+# ---------------------------------------------------------------------------
+# config.yaml edits apply the reloaded settings
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def built_with(monkeypatch):
+    """Record the active config each build reads, as the real builders do."""
+    from EvoScientist import EvoScientist as evosci
+    from EvoScientist.langgraph_dev import settings_api
+    from EvoScientist.middleware import model_fallback
+
+    # The fallback chain and the restart baseline are process-wide: start each
+    # test unseeded.
+    monkeypatch.setattr(model_fallback, "_fallback_chain", [])
+    monkeypatch.setattr(model_fallback, "_chain_initialized", False)
+    monkeypatch.setattr(settings_api, "_baseline", None)
+    seen = []
+
+    def build(graph_id, dirs):
+        seen.append(evosci._ensure_config())
+        return object()
+
+    monkeypatch.setattr(factories, "_build", build)
+    return seen
+
+
+def _save_config(values: dict, tick: int):
+    """Save *values* as ``EvoSci config set`` does, with an mtime of *tick*
+    seconds, so consecutive saves differ however coarse the clock is."""
+    import os
+
+    from EvoScientist.config.settings import get_config_path, set_config_values
+
+    set_config_values(values)
+    path = get_config_path()
+    os.utime(path, ns=(tick * 10**9, tick * 10**9))
+    return path
+
+
+@pytest.mark.parametrize(
+    ("field", "before", "after"),
+    [
+        ("model", "claude-sonnet-4-6", "gpt-5.5"),
+        ("auxiliary_model", "claude-haiku-4-5", "gpt-5-mini"),
+        ("recursion_limit", 500, 900),
+    ],
+)
+def test_graph_cache_rebuilds_with_a_saved_setting(
+    built_with, tmp_path, field, before, after
+):
+    """A saved model or recursion limit reaches the next access: the cached
+    graph is dropped and built again with the new value."""
+    _save_config({field: before}, 1)
+    graphs = GraphCache()
+    dirs = SessionDirs(Workspace(tmp_path))
+    first = graphs.get("EvoScientist", dirs)
+    _save_config({field: after}, 2)
+    assert graphs.get("EvoScientist", dirs) is not first
+    assert [getattr(cfg, field) for cfg in built_with] == [before, after]
+
+
+def test_graph_cache_seeds_the_fallback_chain_again(built_with, tmp_path):
+    from EvoScientist.middleware.model_fallback import (
+        get_fallback_chain,
+        seed_fallback_chain,
+    )
+
+    _save_config({"model_fallbacks": "gpt-5.5:openai"}, 1)
+    graphs = GraphCache()
+    dirs = SessionDirs(Workspace(tmp_path))
+    graphs.get("EvoScientist", dirs)
+    seed_fallback_chain(built_with[-1])
+    _save_config({"model_fallbacks": "deepseek-chat:deepseek"}, 2)
+    graphs.get("EvoScientist", dirs)
+    assert get_fallback_chain() == [("deepseek-chat", "deepseek")]
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        {"openai_api_key": "sk-saved-after-start"},
+        {"anthropic_base_url": "https://proxy.example/v1"},
+        {"anthropic_auth_mode": "oauth"},
+    ],
+)
+@pytest.mark.parametrize("earlier", [False, True])
+def test_graph_cache_keeps_the_model_while_its_provider_waits_for_a_restart(
+    built_with, tmp_path, setup, earlier
+):
+    """A move to a provider whose key, base URL or auth mode was saved since
+    the server started, in the same save or an earlier one, keeps the current
+    model: the server still has the provider's old ones until it restarts."""
+    from EvoScientist import EvoScientist as evosci
+    from EvoScientist.langgraph_dev import settings_api
+
+    _save_config({"provider": "deepseek", "model": "deepseek-chat"}, 1)
+    settings_api.capture_restart_baseline()
+    graphs = GraphCache()
+    dirs = SessionDirs(Workspace(tmp_path))
+    first = graphs.get("EvoScientist", dirs)
+    provider = "openai" if "openai_api_key" in setup else "anthropic"
+    model = "gpt-5.5" if provider == "openai" else "claude-sonnet-4-6"
+    if earlier:
+        _save_config(setup, 2)
+        assert graphs.get("EvoScientist", dirs) is first
+        _save_config({"provider": provider, "model": model}, 3)
+    else:
+        _save_config({"provider": provider, "model": model, **setup}, 2)
+    assert graphs.get("EvoScientist", dirs) is first
+    active = evosci._ensure_config()
+    assert (active.provider, active.model) == ("deepseek", "deepseek-chat")
+
+
+def test_graph_cache_keeps_the_auxiliary_model_while_its_provider_waits(
+    built_with, tmp_path
+):
+    from EvoScientist import EvoScientist as evosci
+    from EvoScientist.langgraph_dev import settings_api
+
+    _save_config({"provider": "deepseek", "model": "deepseek-chat"}, 1)
+    settings_api.capture_restart_baseline()
+    graphs = GraphCache()
+    dirs = SessionDirs(Workspace(tmp_path))
+    graphs.get("EvoScientist", dirs)
+    _save_config(
+        {
+            "auxiliary_provider": "openai",
+            "auxiliary_model": "gpt-5-mini",
+            "openai_api_key": "sk-saved-after-start",
+            "recursion_limit": 900,
+        },
+        2,
+    )
+    graphs.get("EvoScientist", dirs)
+    active = evosci._ensure_config()
+    assert (active.auxiliary_provider, active.auxiliary_model) == ("", "")
+    assert active.recursion_limit == 900
+
+
+def test_graph_cache_moves_to_a_provider_set_up_before_the_start(built_with, tmp_path):
+    from EvoScientist.langgraph_dev import settings_api
+
+    _save_config(
+        {
+            "provider": "deepseek",
+            "model": "deepseek-chat",
+            "openai_api_key": "sk-saved-before-start",
+        },
+        1,
+    )
+    settings_api.capture_restart_baseline()
+    graphs = GraphCache()
+    dirs = SessionDirs(Workspace(tmp_path))
+    first = graphs.get("EvoScientist", dirs)
+    _save_config({"provider": "openai", "model": "gpt-5.5"}, 2)
+    assert graphs.get("EvoScientist", dirs) is not first
+    assert [(cfg.provider, cfg.model) for cfg in built_with][-1] == (
+        "openai",
+        "gpt-5.5",
+    )
+
+
+def test_graph_cache_keeps_graphs_for_a_setting_that_needs_a_restart(
+    built_with, tmp_path
+):
+    """Only the reloaded settings are taken; anything else keeps the value
+    the server started with, and the graphs stay."""
+    _save_config({"sandbox_execute_timeout": 300}, 1)
+    graphs = GraphCache()
+    dirs = SessionDirs(Workspace(tmp_path))
+    first = graphs.get("EvoScientist", dirs)
+    _save_config({"sandbox_execute_timeout": 600}, 2)
+    assert graphs.get("EvoScientist", dirs) is first
+    graphs.get("EvoScientist", SessionDirs(Workspace(tmp_path / "other")))
+    assert [cfg.sandbox_execute_timeout for cfg in built_with] == [300, 300]
+
+
+def test_graph_cache_keeps_settings_while_config_yaml_does_not_parse(
+    built_with, tmp_path
+):
+    """A file that does not parse reads as the defaults, so it changes
+    nothing; once it parses, its settings apply."""
+    import os
+
+    path = _save_config({"model": "gpt-5.5"}, 1)
+    graphs = GraphCache()
+    dirs = SessionDirs(Workspace(tmp_path))
+    first = graphs.get("EvoScientist", dirs)
+    path.write_text("model: [unclosed\n", encoding="utf-8")
+    os.utime(path, ns=(2 * 10**9, 2 * 10**9))
+    assert graphs.get("EvoScientist", dirs) is first
+    path.write_text("model: deepseek-chat\n", encoding="utf-8")
+    os.utime(path, ns=(3 * 10**9, 3 * 10**9))
+    assert graphs.get("EvoScientist", dirs) is not first
+    assert [cfg.model for cfg in built_with] == ["gpt-5.5", "deepseek-chat"]
+
+
+def test_graph_cache_keeps_a_setting_the_environment_sets(
+    built_with, tmp_path, monkeypatch
+):
+    """The environment wins over the file, so a saved value it overrides
+    changes nothing."""
+    monkeypatch.setenv("EVOSCIENTIST_RECURSION_LIMIT", "700")
+    _save_config({"recursion_limit": 500}, 1)
+    graphs = GraphCache()
+    dirs = SessionDirs(Workspace(tmp_path))
+    first = graphs.get("EvoScientist", dirs)
+    _save_config({"recursion_limit": 900}, 2)
+    assert graphs.get("EvoScientist", dirs) is first
+    assert [cfg.recursion_limit for cfg in built_with] == [700]
+
+
+def test_graph_cache_edit_while_the_config_is_read_is_read_again(
+    built_with, monkeypatch, tmp_path
+):
+    """A save that lands while the server reads the file is read at the next
+    access, even if its stamp was already seen."""
+    from EvoScientist.config import settings
+
+    _save_config({"model": "gpt-5.5"}, 1)
+    graphs = GraphCache()
+    dirs = SessionDirs(Workspace(tmp_path))
+    first = graphs.get("EvoScientist", dirs)
+    real = settings.get_effective_config
+    saves = iter([3])
+
+    def read_during_a_save(*args, **kwargs):
+        config = real(*args, **kwargs)
+        for tick in saves:
+            _save_config({"model": "deepseek-chat"}, tick)
+        return config
+
+    monkeypatch.setattr(settings, "get_effective_config", read_during_a_save)
+    _save_config({"model": "kimi-k2"}, 2)
+    assert graphs.get("EvoScientist", dirs) is first
+    assert graphs.get("EvoScientist", dirs) is not first
+    assert [cfg.model for cfg in built_with] == ["gpt-5.5", "deepseek-chat"]

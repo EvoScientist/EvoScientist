@@ -150,6 +150,17 @@ def seed_fallback_chain(config: Any = None) -> None:
         _ensure_chain_initialized(config)
 
 
+def reseed_fallback_chain(config: Any) -> None:
+    """Replace the chain with the one ``config`` sets.
+
+    Unlike :func:`seed_fallback_chain`, this also replaces a chain already
+    seeded: the server calls it when ``model_fallbacks`` changes in
+    ``config.yaml``. Pure in memory, like the first seeding.
+    """
+    raw = getattr(config, "model_fallbacks", "")
+    set_fallback_chain(_parse_fallback_chain(raw) if isinstance(raw, str) else [])
+
+
 def set_fallback_chain(chain: list[tuple[str, str]]) -> None:
     """Replace the entire fallback chain.
 
