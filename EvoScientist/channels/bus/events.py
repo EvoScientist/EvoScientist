@@ -34,14 +34,22 @@ class InboundMessage:
     @cached_property
     def agent_content(self) -> str:
         """Attach context once, reusing the same prompt on a busy-thread retry."""
-        if self.group_history and not is_slash_command(self.content):
+        if is_slash_command(self.content):
+            return self.content
+        content = self.content
+        if self.metadata.get("backend") == "email":
+            subject = self.metadata.get("subject", "")
+            header = f"[邮件] 主题: {subject}" if subject else ""
+            if header and not content.startswith(header):
+                content = f"{header}\n\n{content}" if content else header
+        if self.group_history:
             history = self.group_history()
             if history:
-                if not self.content:
+                if not content:
                     return history
                 label = current_message_label(self.sender_id)
-                return f"{history}\n\n{label}\n{self.content}"
-        return self.content
+                return f"{history}\n\n{label}\n{content}"
+        return content
 
     @property
     def sender(self) -> str:
