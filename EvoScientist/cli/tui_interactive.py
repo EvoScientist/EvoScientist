@@ -39,11 +39,9 @@ from ..commands import manager as cmd_manager
 from ..gateway import (
     GraphGateway,
     GraphTarget,
-    PauseNotClosedError,
     RunRequest,
     RuntimeGateways,
     ThreadBusyError,
-    TurnPause,
     create_runtime_gateways_for_config,
 )
 from ..message_meta import encodable
@@ -2029,8 +2027,6 @@ def run_textual_interactive(
                         thread_id_override or self._conversation_tid, STOP_UNCONFIRMED
                     )
 
-            turn_pause = TurnPause()
-
             async def _mark_cancelled_response() -> str:
                 previous_text = state.response_text or ""
                 current, final_segment, final_text = _stopped_response_after_narration(
@@ -2396,7 +2392,6 @@ def run_textual_interactive(
                                 bg_processes=bg_processes,
                                 notified_async_runs=notified_async_runs,
                                 on_stop_unconfirmed=_warn_unconfirmed,
-                                turn_pause=turn_pause,
                             )
                         ),
                         cancel_scope,
@@ -3197,17 +3192,14 @@ def run_textual_interactive(
                     await _mark_cancelled_response()
                     raise
                 except Exception as exc:
-                    if (
-                        isinstance(exc, ThreadBusyError)
-                        and on_request_refused is not None
-                    ):
-                        on_request_refused()
                     response = f"Error: {exc}"
                     self._append_system(response, style="red")
-                    if isinstance(exc, (ThreadBusyError, PauseNotClosedError)):
+                    if isinstance(exc, ThreadBusyError):
                         # An expected refusal, not a failure: returned (to a
                         # channel too) in its own wording.
                         response = str(exc)
+                        if on_request_refused is not None:
+                            on_request_refused()
                     elif is_key_error(exc):
                         self._append_system(
                             "Run EvoSci onboard to set up your API key.",

@@ -32,7 +32,7 @@ from rich.spinner import Spinner  # type: ignore[import-untyped]
 from rich.text import Text  # type: ignore[import-untyped]
 
 from ..cancellation import bind_cancel_event
-from ..gateway import GraphGateway, GraphRunInput, GraphTarget, RunRequest, TurnPause
+from ..gateway import GraphGateway, GraphRunInput, GraphTarget, RunRequest
 from ..runtime import AsyncRuntime, RuntimeHandle
 from .console import console
 from .diff_format import build_edit_diff, diff_text
@@ -2354,7 +2354,6 @@ def _run_streaming(
     typed: list[Any] = []  # Keys for the next input prompt, unless the turn is stopped.
 
     stop_unconfirmed = threading.Event()
-    turn_pause = TurnPause()
 
     def _stopped_response() -> str:
         _, final_text = build_stopped_response_text(state.response_text)
@@ -2404,7 +2403,6 @@ def _run_streaming(
                 bg_processes=bg_processes,
                 notified_async_runs=notified_async_runs,
                 on_stop_unconfirmed=stop_unconfirmed.set,
-                turn_pause=turn_pause,
             )
         )
         try:

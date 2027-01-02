@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import io
 import json
 import re
@@ -14,7 +15,10 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import httpx
+from langchain_core.messages import BaseMessage
 from langgraph_sdk.client import LangGraphClient
+from langgraph_sdk.errors import APIStatusError, ConflictError, NotFoundError
+from langgraph_sdk.schema import StreamPart
 from rich.console import Console
 
 from EvoScientist.backends import REJECT_WAIT_NOTICE_GRACE_SECONDS
@@ -26,6 +30,8 @@ from EvoScientist.gateway import (
     GraphGateway,
     GraphStateValues,
     GraphTarget,
+    LangGraphServerGateway,
+    LangGraphServerThreadStore,
     RunRequest,
     ThreadResolution,
     ThreadStore,
@@ -705,241 +711,152 @@ def paused_thread_state(*interrupt_ids: str) -> dict[str, Any]:
     return {"values": {}, "interrupts": [{"id": i} for i in interrupt_ids]}
 
 
-class FakeLangGraphRunModule:
-    """Fake thread-stream run controller for server gateway tests.
+def _json_fields(value: Any) -> dict[str, Any]:
+    """An object of a stream part, as the server's JSON holds it."""
+    if isinstance(value, BaseMessage):
+        return value.model_dump()
+    return {f.name: getattr(value, f.name) for f in dataclasses.fields(value)}
 
-    Each ``start`` and each accepted ``input.respond`` is a new run:
-    ``run-1``, ``run-2``, ... ``runs`` holds them as ``runs.list`` rows.
+
+def server_event(part: Mapping[str, Any], event_id: str) -> StreamPart:
+    """A local run's stream *part* (``tests.fakes.stream``), as the server sends it."""
+    name = "|".join([part["type"], *part["ns"]])
+    data = json.loads(json.dumps(part["data"], default=_json_fields))
+    return StreamPart(name, data, event_id)
+
+
+def sdk_error(error: type[APIStatusError], status: int, text: str) -> APIStatusError:
+    """What the SDK raises when the server answers with *status*."""
+    request = httpx.Request("POST", "http://127.0.0.1:2024/threads")
+    response = httpx.Response(status, request=request)
+    return error(text, response=response, body=None)
+
+
+def not_found() -> APIStatusError:
+    return sdk_error(NotFoundError, 404, "not found")
+
+
+class FakeLangGraphRunsClient:
+    """``client.runs``: each ``stream`` starts a run, ``run-1``, ``run-2``, ...,
+    that streams the next of *scripts* and ends; with none left, a step that
+    shows nothing.
+
+    A script lists stream parts, of which the client gets those it asked for.
+    An exception in it is raised there, an ``asyncio.Event`` awaited, a
+    function called; an ``error`` part ends the run. An exception in place of
+    a script refuses the run.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *scripts: Iterable[Any] | Exception) -> None:
+        self.scripts = list(scripts)
         self.starts: list[dict[str, Any]] = []
-        self.responds: list[dict[str, Any]] = []
-        self.runs: list[dict[str, Any]] = []
-        # Runs from before this fake, oldest first: listed and read like
-        # ``runs``, and not counted in the ids of new ones.
-        self.earlier_runs: list[dict[str, Any]] = []
-        # Set to an error envelope to refuse the next ``input.respond``.
-        self.respond_reply: dict[str, Any] | None = None
-        # Set to an error envelope to refuse the next ``run.start``.
-        self.start_reply: dict[str, Any] | None = None
-        # The multitask strategy each ``run.start`` command asked for.
-        self.start_strategies: list[str | None] = []
-        # The status ``runs.get`` and ``runs.list`` report for a new run.
-        self.status = "success"
-        self.started = asyncio.Event()
+        self.rows: list[dict[str, Any]] = []  # oldest first
+        self.cancelled: list[tuple[str, list[str]]] = []
+        # Unset, the client never learns the id of the run it starts, or a
+        # cancelled run goes on.
+        self.announces = True
+        self.stops = True
 
-    @property
-    def run_id(self) -> str:
-        """The id of the latest run started."""
-        return f"run-{len(self.runs)}"
-
-    def _add_run(self, metadata: dict[str, Any] | None) -> None:
-        self.runs.append(
-            {
-                "run_id": f"run-{len(self.runs) + 1}",
-                "status": self.status,
-                "metadata": metadata or {},
-            }
-        )
-        self.started.set()
-
-    async def start(
-        self,
-        *,
-        input: object = None,
-        config: dict[str, Any] | None = None,
-        metadata: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        self.starts.append(
-            {
-                "input": input,
-                "config": config,
-                "metadata": metadata,
-            }
-        )
-        self._add_run(metadata)
-        return {"run_id": self.run_id}
-
-    async def start_command(self, params: dict[str, Any]) -> dict[str, Any]:
-        """``run.start`` posted to ``/threads/{id}/commands``; recorded by ``start``."""
-        self.start_strategies.append(params.get("multitaskStrategy"))
-        if self.start_reply is not None:
-            return self.start_reply
-        result = await self.start(
-            input=params.get("input"),
-            config=params.get("config"),
-            metadata=params.get("metadata"),
-        )
-        return {"type": "success", "id": 1, "result": result}
-
-    async def respond_command(self, params: dict[str, Any]) -> dict[str, Any]:
-        """``input.respond`` posted to ``/threads/{id}/commands``.
-
-        A ``responses`` batch is recorded as one respond, merged into one
-        resume as the server does; its ``namespace`` lists each entry's.
-        """
-        entries = params.get("responses") or [params]
-        self.responds.append(
-            {
-                "input": {e["interrupt_id"]: e["response"] for e in entries},
-                "namespace": (
-                    [e["namespace"] for e in entries]
-                    if "responses" in params
-                    else params["namespace"]
-                ),
-                "config": params["config"],
-                "metadata": params["metadata"],
-            }
-        )
-        if self.respond_reply is not None:
-            return self.respond_reply
-        self._add_run(params["metadata"])
-        return {"type": "success", "id": 1, "result": {}}
-
-
-def _is_root_lifecycle_stop(event: Mapping[str, Any]) -> bool:
-    if event.get("method") != "lifecycle":
-        return False
-    params = event.get("params") or {}
-    if not isinstance(params, Mapping) or params.get("namespace"):
-        return False
-    data = params.get("data")
-    return isinstance(data, Mapping) and data.get("event") in {
-        "completed",
-        "failed",
-        "interrupted",
-    }
-
-
-class FakeLangGraphThreadStream:
-    """Finite fake of the LangGraph SDK thread stream."""
-
-    def __init__(
+    async def stream(
         self,
         thread_id: str,
-        events: Iterable[dict[str, Any]] | None = None,
+        assistant_id: str,
         *,
-        interrupts: list[dict[str, Any]] | None = None,
-        interrupted: bool = False,
-        replay: Iterable[dict[str, Any]] | None = None,
-        stay_open: bool = False,
-        live_limit: int | None = None,
-        read_back_limit: int | None = None,
-        live_end: BaseException | bool | None = None,
-    ) -> None:
-        self.thread_id = thread_id
-        self.queued_events = list(events or [])
-        self.interrupts = interrupts or []
-        self.interrupted = interrupted
-        self.run = FakeLangGraphRunModule()
-        self.entered = False
-        self.exited = False
-        self.closes = 0
-        # ``events`` only: earlier runs' envelopes sent first on every new
-        # connection, and whether the SSE stays open after the queued run.
-        self.replay = list(replay or [])
-        self.stay_open = stay_open
-        self.event_streams_opened = 0
-        self.lost_live_events = False
-        # ``live_limit``: the connection that reads the run live delivers only
-        # this many of its envelopes and then stays silent. Setting it (or
-        # ``read_back_limit``) also makes a connection opened after the run
-        # started replay the run, as the server does for a finished run:
-        # all of it, or its first ``read_back_limit`` envelopes.
-        self.live_limit = live_limit
-        self.read_back_limit = read_back_limit
-        # After ``live_limit`` envelopes the live connection stays silent;
-        # with ``live_end`` it ends instead (``True``) or raises the error.
-        self.live_end = live_end
+        metadata: dict[str, Any],
+        stream_mode: list[str],
+        stream_subgraphs: bool = False,
+        on_run_created: Callable[[dict[str, Any]], None],
+        **options: Any,
+    ) -> AsyncIterator[StreamPart]:
+        self.starts.append(
+            {
+                "thread_id": thread_id,
+                "assistant_id": assistant_id,
+                "metadata": metadata,
+                **options,
+            }
+        )
+        sent_as = {"messages-tuple": "messages", "messages": "messages/partial"}
+        kinds = {sent_as.get(mode, mode) for mode in stream_mode} | {"error"}
+        step = {"type": "updates", "ns": (), "data": {}}
+        script = self.scripts.pop(0) if self.scripts else [step]
+        if isinstance(script, Exception):
+            raise script
+        run_id = f"run-{len(self.starts)}"
+        run = {"run_id": run_id, "status": "running", "metadata": metadata}
+        self.rows.append(run)
+        if self.announces:
+            on_run_created({"run_id": run_id, "thread_id": thread_id})
+            yield StreamPart("metadata", {"run_id": run_id}, "0")
+        for number, item in enumerate(script, start=1):
+            if isinstance(item, dict):
+                if item["type"] not in kinds or (item["ns"] and not stream_subgraphs):
+                    continue
+                item = server_event(item, str(number))
+            match item:
+                case StreamPart(event="error"):
+                    stopped = item.data["error"] == "UserInterrupt"
+                    run["status"] = "interrupted" if stopped else "error"
+                    yield item
+                    return
+                case StreamPart():
+                    yield item
+                case asyncio.Event():
+                    await item.wait()
+                case Exception():
+                    raise item
+                case _:
+                    item()
+        if run["status"] == "running":
+            run["status"] = "success"
 
-    async def __aenter__(self) -> FakeLangGraphThreadStream:
-        self.entered = True
-        return self
+    async def get(self, thread_id: str, run_id: str) -> dict[str, Any]:
+        for run in self.rows:
+            if run["run_id"] == run_id:
+                return run
+        raise not_found()
 
-    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
-        self.exited = True
+    def active(self) -> list[dict[str, Any]]:
+        return [run for run in self.rows if run["status"] in ("pending", "running")]
 
-    async def close(self) -> None:
-        """``AsyncThreadStream.close``: what ``__aexit__`` does, callable early."""
-        self.closes += 1
+    async def cancel_many(self, *, thread_id: str, run_ids: list[str]) -> None:
+        self.cancelled.append((thread_id, list(run_ids)))
+        runs = [run for run in self.active() if run["run_id"] in run_ids]
+        if not runs:
+            raise not_found()
+        for run in runs if self.stops else ():
+            run["status"] = "interrupted"
 
-    async def _iter_events(self) -> AsyncIterator[dict[str, Any]]:
-        for event in self.queued_events:
-            yield event
-
-    @property
-    def events(self) -> AsyncIterator[dict[str, Any]]:
-        """All-channel thread SSE, shaped like langgraph-api's inmem runtime.
-
-        It replays ``replay`` first and registers for live envelopes only
-        after that, so a run started before the replay ends loses its
-        envelopes (and, with ``stay_open``, the stream never ends).
-        """
-        self.event_streams_opened += 1
-        if self.live_limit is not None or self.read_back_limit is not None:
-            return self._lossy_events(self.run.started.is_set())
-        return self._thread_events()
-
-    async def _lossy_events(self, run_started: bool) -> AsyncIterator[dict[str, Any]]:
-        """A connection that loses the run live, or replays it once it has started."""
-        for event in self.replay:
-            yield event
-        if run_started:
-            # A finished run is part of what a new connection replays.
-            for event in self.queued_events[: self.read_back_limit]:
-                yield event
-        else:
-            await self.run.started.wait()
-            for event in self.queued_events[: self.live_limit]:
-                yield event
-            self.lost_live_events = True
-            if isinstance(self.live_end, BaseException):
-                raise self.live_end
-            if self.live_end:
-                return
-        await asyncio.Event().wait()
-
-    async def _thread_events(self) -> AsyncIterator[dict[str, Any]]:
-        for event in self.replay:
-            yield event
-        if self.replay and self.run.started.is_set():
-            self.lost_live_events = True
-        else:
-            await self.run.started.wait()
-            last: dict[str, Any] | None = None
-            async for event in self._iter_events():
-                last = event
-                yield event
-            if last is None or not _is_root_lifecycle_stop(last):
-                # The server always ends a run with a root lifecycle event.
-                yield {
-                    "method": "lifecycle",
-                    "params": {"namespace": [], "data": {"event": "completed"}},
-                    "event_id": f"synth:{self.run.run_id}:lc::completed",
-                }
-        if self.stay_open:
-            await asyncio.Event().wait()
+    async def list(
+        self,
+        thread_id: str,
+        *,
+        limit: int = 10,
+        offset: int = 0,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        runs = [run for run in reversed(self.rows) if status in (None, run["status"])]
+        return runs[offset : offset + limit]
 
 
 class FakeLangGraphThreadsClient:
-    """Fake LangGraph ``client.threads`` surface."""
+    """Fake LangGraph ``client.threads`` surface.
+
+    While one of its client's *runs* is active, the thread is busy and
+    refuses state writes.
+    """
+
+    runs: FakeLangGraphRunsClient | None = None
 
     def __init__(
         self,
         *,
         threads: list[dict[str, Any]] | None = None,
         states: dict[str, dict[str, Any]] | None = None,
-        streams: dict[str, FakeLangGraphThreadStream] | None = None,
         copy_response: object = _DEFAULT_COPY_RESPONSE,
-        paused_by_run: bool = False,
     ) -> None:
         self.threads = threads or []
         self.states = states or {}
-        # The pause a state lists is the one the turn's run will end at: it
-        # is hidden until the thread's stream has started a run.
-        self.paused_by_run = paused_by_run
-        self.streams = streams or {}
         self.copy_response = copy_response
         self.created: list[dict[str, Any]] = []
         self.copied: list[str] = []
@@ -947,15 +864,11 @@ class FakeLangGraphThreadsClient:
         self.deleted: list[str] = []
         self.gets: list[str] = []
         self.state_gets: list[str] = []
-        # Checkpoints ``get_history`` returns for a run id (its last one, and
-        # its input one), and its calls.
+        # Checkpoints ``get_history`` returns for a run id: its last one, and
+        # its input one.
         self.run_states: dict[tuple[str, str], dict[str, Any]] = {}
         self.input_states: dict[tuple[str, str], dict[str, Any]] = {}
-        # A subgraph's last state by checkpoint namespace (a sub-agent's).
-        self.subgraph_states: dict[tuple[str, str], dict[str, Any]] = {}
-        self.history_gets: list[tuple[str, int, dict[str, Any] | None]] = []
         self.searches: list[dict[str, Any]] = []
-        self.stream_calls: list[tuple[str, str]] = []
         self.state_updates: list[tuple[str, GraphStateValues, str | None]] = []
 
     async def create(
@@ -1011,17 +924,22 @@ class FakeLangGraphThreadsClient:
             ]
         return rows[offset : offset + limit]
 
-    async def get(self, thread_id: str) -> dict[str, Any]:
-        from langgraph_sdk.errors import NotFoundError
+    def _busy(self) -> bool:
+        return self.runs is not None and bool(self.runs.active())
 
+    def _row(self, thread_id: str) -> dict[str, Any]:
         self.gets.append(thread_id)
         for thread in self.threads:
             if thread.get("thread_id") == thread_id:
                 return thread
-        raise NotFoundError("not found", response=_not_found_response(), body=None)
+        raise not_found()
+
+    async def get(self, thread_id: str) -> dict[str, Any]:
+        thread = self._row(thread_id)
+        return {**thread, "status": "busy"} if self._busy() else thread
 
     async def copy(self, thread_id: str) -> object:
-        source = await self.get(thread_id)
+        source = self._row(thread_id)
         self.copied.append(thread_id)
         if self.copy_response is not _DEFAULT_COPY_RESPONSE:
             return self.copy_response
@@ -1038,7 +956,7 @@ class FakeLangGraphThreadsClient:
         *,
         metadata: dict[str, Any],
     ) -> dict[str, Any]:
-        thread = await self.get(thread_id)
+        thread = self._row(thread_id)
         existing_metadata = thread.get("metadata")
         merged = {
             **(existing_metadata if isinstance(existing_metadata, dict) else {}),
@@ -1049,52 +967,25 @@ class FakeLangGraphThreadsClient:
         return thread
 
     async def get_state(self, thread_id: str) -> dict[str, Any]:
-        from langgraph_sdk.errors import NotFoundError
-
         self.state_gets.append(thread_id)
         if thread_id in self.states:
-            state = self.states[thread_id]
-            stream = self.streams.get(thread_id)
-            if self.paused_by_run and not (stream is not None and stream.run.runs):
-                return {
-                    key: value
-                    for key, value in state.items()
-                    if key not in ("interrupts", "tasks", "next")
-                }
-            return state
-        raise NotFoundError("not found", response=_not_found_response(), body=None)
+            return self.states[thread_id]
+        raise not_found()
 
     async def get_history(
         self,
         thread_id: str,
         *,
         limit: int = 10,
-        metadata: dict[str, Any] | None = None,
-        checkpoint: dict[str, Any] | None = None,
+        metadata: dict[str, Any],
     ) -> list[dict[str, Any]]:
-        """The thread's state, or with a ``run_id`` filter that run's last
-        checkpoint from ``run_states``, with ``source: "input"`` its input
-        checkpoint from ``input_states`` (none: an empty list). With a
-        ``checkpoint`` namespace, that subgraph's last state from
-        ``subgraph_states``."""
-        from langgraph_sdk.errors import NotFoundError
-
-        self.history_gets.append((thread_id, limit, metadata))
-        if thread_id not in self.states:
-            raise NotFoundError("not found", response=_not_found_response(), body=None)
-        if checkpoint is not None:
-            state = self.subgraph_states.get((thread_id, checkpoint["checkpoint_ns"]))
-            return [state][:limit] if state is not None else []
-        run_id = (metadata or {}).get("run_id")
-        if run_id is None:
-            return [self.states[thread_id]][:limit]
+        """A run's last checkpoint from ``run_states``, or with ``source: "input"``
+        its input one from ``input_states`` (none: an empty list)."""
         checkpoints = (
-            self.input_states
-            if (metadata or {}).get("source") == "input"
-            else self.run_states
+            self.input_states if metadata.get("source") == "input" else self.run_states
         )
-        checkpoint = checkpoints.get((thread_id, run_id))
-        return [checkpoint][:limit] if checkpoint is not None else []
+        checkpoint = checkpoints.get((thread_id, metadata["run_id"]))
+        return [] if checkpoint is None else [checkpoint]
 
     async def update_state(
         self,
@@ -1103,6 +994,8 @@ class FakeLangGraphThreadsClient:
         *,
         as_node: str | None = None,
     ) -> dict[str, Any]:
+        if self._busy():
+            raise sdk_error(ConflictError, 409, "Thread is already running a task.")
         self.state_updates.append((thread_id, values, as_node))
         state = self.states.get(thread_id)
         if state is not None:
@@ -1123,106 +1016,58 @@ class FakeLangGraphThreadsClient:
         return {"checkpoint": {"thread_id": thread_id}}
 
     async def delete(self, thread_id: str) -> None:
-        await self.get(thread_id)
+        self._row(thread_id)
         self.deleted.append(thread_id)
         self.threads = [
             thread for thread in self.threads if thread.get("thread_id") != thread_id
         ]
 
-    def stream(
-        self,
-        thread_id: str | None = None,
-        *,
-        assistant_id: str,
-    ) -> FakeLangGraphThreadStream:
-        assert thread_id is not None
-        self.stream_calls.append((thread_id, assistant_id))
-        return self.streams[thread_id]
-
 
 class FakeLangGraphClient(LangGraphClient):
     """Fake LangGraph SDK async client."""
 
-    def __init__(self, threads: FakeLangGraphThreadsClient) -> None:
-        self.threads = threads
-        self.http = _FakeLangGraphHttp(threads)
-        self.runs = _FakeLangGraphRunsClient(threads)
-
-
-class _FakeLangGraphHttp:
-    """``client.http``: routes ``run.start`` and ``input.respond`` commands to
-    the thread's stream."""
-
-    def __init__(self, threads: FakeLangGraphThreadsClient) -> None:
-        self.threads = threads
-
-    async def post(self, path: str, *, json: dict[str, Any]) -> dict[str, Any]:
-        _, resource, thread_id, action = path.split("/")
-        assert (resource, action) == ("threads", "commands")
-        run = self.threads.streams[thread_id].run
-        if json["method"] == "run.start":
-            return await run.start_command(json["params"])
-        assert json["method"] == "input.respond"
-        return await run.respond_command(json["params"])
-
-
-class _FakeLangGraphRunsClient:
-    """``client.runs`` over the runs the fake streams started, newest first."""
-
-    def __init__(self, threads: FakeLangGraphThreadsClient) -> None:
-        self.threads = threads
-        self.cancelled: list[tuple[str, list[str]]] = []
-        self.gets: list[tuple[str, str]] = []
-
-    async def get(self, thread_id: str, run_id: str) -> dict[str, Any]:
-        from langgraph_sdk.errors import NotFoundError
-
-        self.gets.append((thread_id, run_id))
-        stream = self.threads.streams.get(thread_id)
-        runs = (
-            [*stream.run.earlier_runs, *stream.run.runs] if stream is not None else []
-        )
-        for run in runs:
-            if run["run_id"] == run_id:
-                return run
-        raise NotFoundError("not found", response=_not_found_response(), body=None)
-
-    async def cancel_many(self, *, thread_id: str, run_ids: list[str]) -> None:
-        from langgraph_sdk.errors import NotFoundError
-
-        self.cancelled.append((thread_id, list(run_ids)))
-        active = [
-            *await self.list(thread_id, status="pending"),
-            *await self.list(thread_id, status="running"),
-        ]
-        if not any(run["run_id"] in run_ids for run in active):
-            raise NotFoundError("not found", response=_not_found_response(), body=None)
-
-    async def list(
+    def __init__(
         self,
-        thread_id: str,
-        *,
-        limit: int = 10,
-        offset: int = 0,
-        status: str | None = None,
-        select: list[str] | None = None,
-    ) -> list[dict[str, Any]]:
-        stream = self.threads.streams.get(thread_id)
-        runs = (
-            list(reversed([*stream.run.earlier_runs, *stream.run.runs]))
-            if stream is not None
-            else []
+        threads: FakeLangGraphThreadsClient,
+        runs: FakeLangGraphRunsClient | None = None,
+    ) -> None:
+        self.threads = threads
+        self.runs = threads.runs = runs or FakeLangGraphRunsClient()
+
+
+THREAD_ID = "abc12345"
+
+
+def fake_server(
+    *scripts: Iterable[Any] | Exception,
+    state: dict[str, Any] | None = None,
+    threads: FakeLangGraphThreadsClient | None = None,
+    events: Any = None,
+) -> tuple[LangGraphServerGateway, FakeLangGraphClient]:
+    """A gateway to a server whose runs stream *scripts*; ``THREAD_ID`` is in *state*."""
+    if threads is None:
+        threads = FakeLangGraphThreadsClient(
+            states={THREAD_ID: {"values": {}, **(state or {})}}
         )
-        if status is not None:
-            runs = [run for run in runs if run["status"] == status]
-        if select is not None:
-            runs = [{key: run[key] for key in select if key in run} for run in runs]
-        return runs[offset : offset + limit]
+    client = FakeLangGraphClient(threads, FakeLangGraphRunsClient(*scripts))
+    store = LangGraphServerThreadStore(client=client)
+    return LangGraphServerGateway(store, events=events), client
 
 
-def _not_found_response() -> httpx.Response:
-    request = httpx.Request("GET", "https://test.local/not-found")
-    return httpx.Response(404, request=request)
+async def server_turn(
+    gateway: LangGraphServerGateway,
+    message: Any = "hi",
+    *,
+    shown: list[dict[str, Any]] | None = None,
+    **request: Any,
+) -> list[dict[str, Any]]:
+    """The events of a turn on ``THREAD_ID``; *shown* gets them also when it fails."""
+    events = [] if shown is None else shown
+    run = RunRequest(message=message, thread_id=THREAD_ID, **request)
+    async with asyncio.timeout(30):
+        async for event in gateway.stream_events(run):
+            events.append(event)
+    return events
 
 
 def deepseek_tool_call_response(name: str, args: dict[str, Any]) -> dict[str, Any]:

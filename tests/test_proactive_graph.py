@@ -126,7 +126,7 @@ class _FakeThreads:
         return self._threads[thread_id]["state"]
 
 
-def _thread(workspace, *, armed=True, status="idle", last_id="m2"):
+def _thread(workspace, *, armed=True, status="idle", last_id="m2", interrupts=()):
     return {
         "thread": {
             "metadata": {
@@ -144,7 +144,7 @@ def _thread(workspace, *, armed=True, status="idle", last_id="m2"):
                 ]
             },
             "checkpoint": {"checkpoint_id": "h1"},
-            "interrupts": [],
+            "interrupts": list(interrupts),
         },
     }
 
@@ -247,6 +247,7 @@ def test_a_new_message_makes_the_thread_a_candidate_again(tick, workspace):
         ({"armed": False}, "not_armed"),
         ({"status": "busy"}, "in_flight"),
         ({"status": "interrupted"}, "in_flight"),
+        ({"interrupts": [{"id": "i-1"}]}, "in_flight"),
     ],
 )
 def test_gated_threads_get_no_shadow_turn(tick, workspace, thread_kwargs, reason):

@@ -616,6 +616,9 @@ ParkedCloseReason = Literal["round_limit", "rejected", "unanswered", "stopped"]
 # paused run, it closes once the other tasks of the step finish
 # (``GraphGateway.queue_close``). It can only refuse calls, never approve one.
 CLOSE_PAUSE_KEY = "evoscientist_close_pause"
+# Reserved run ``configurable`` key: the served graph streams what our own
+# gateway reads beside what other clients get (``_EvoFilteredGraph.astream``).
+GATEWAY_STREAM_KEY = "__evoscientist_gateway_stream"
 QUEUED_CLOSE_REASONS: tuple[ParkedCloseReason, ...] = ("rejected", "unanswered")
 
 HITL_ROUND_LIMIT_REJECT_MESSAGE = "approval round limit reached"

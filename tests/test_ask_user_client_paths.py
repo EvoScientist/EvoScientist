@@ -216,29 +216,11 @@ class TestTuiAskUserResume:
 )
 async def test_server_gateway_posts_the_answer_for_its_interrupt_only(answer):
     from EvoScientist.backends import build_ask_user_resume
-    from EvoScientist.gateway.server import (
-        LangGraphServerGateway,
-        LangGraphServerThreadStore,
-    )
-    from EvoScientist.gateway.types import RunRequest
-    from tests.fakes.common import (
-        FakeLangGraphClient,
-        FakeLangGraphThreadsClient,
-        FakeLangGraphThreadStream,
-        paused_thread_state,
-    )
+    from tests.fakes.common import fake_server, paused_thread_state, server_turn
 
-    stream = FakeLangGraphThreadStream("t1", events=[])
-    threads = FakeLangGraphThreadsClient(
-        threads=[{"thread_id": "t1", "metadata": {"graph_id": "EvoScientist"}}],
-        states={"t1": paused_thread_state("id-1", "id-2")},
-        streams={"t1": stream},
-    )
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=FakeLangGraphClient(threads))
-    )
-    request = RunRequest(message=build_ask_user_resume("id-2", answer), thread_id="t1")
+    gateway, client = fake_server(state=paused_thread_state("id-1", "id-2"))
 
-    [event async for event in gateway.stream_events(request)]
+    await server_turn(gateway, build_ask_user_resume("id-2", answer))
 
-    assert [respond["input"] for respond in stream.run.responds] == [{"id-2": answer}]
+    (start,) = client.runs.starts
+    assert start["command"] == {"resume": {"id-2": answer}}

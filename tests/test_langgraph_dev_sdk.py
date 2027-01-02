@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import gc
 
 import httpx
 import pytest
-from langgraph_sdk.stream.transport import ProtocolSseTransport
 
 from EvoScientist.langgraph_dev import sdk
 from EvoScientist.langgraph_dev.sdk import (
@@ -90,92 +88,6 @@ def test_importing_server_manager_does_not_import_langgraph_sdk():
     assert result.stdout.strip() == "False"
 
 
-@pytest.mark.parametrize(
-    "shape",
-    ["no transport module", "no open_event_stream", "no ready", "ready not a future"],
-)
-def test_a_reshaped_sdk_still_gives_a_client_and_its_stream_handle(monkeypatch, shape):
-    """The patch only quiets a warning: an SDK that moved what it wraps must
-    still give a client, and a stream handle of another shape comes back as is."""
-    import sys
-    from types import SimpleNamespace
-
-    handle = SimpleNamespace()
-    if shape == "ready not a future":
-        handle.ready = object()
-    if shape == "no transport module":
-        monkeypatch.setitem(sys.modules, "langgraph_sdk.stream.transport", None)
-    elif shape == "no open_event_stream":
-        monkeypatch.delattr(ProtocolSseTransport, "open_event_stream")
-    else:
-        monkeypatch.setattr(
-            ProtocolSseTransport, "open_event_stream", lambda self, params: handle
-        )
-
-    assert sdk.get_langgraph_async_client(url="http://test") is not None
-    if "ready" in shape:
-        assert ProtocolSseTransport.open_event_stream(None, {}) is handle
-
-
-@pytest.mark.parametrize("failure", ["read_error", "error_status", "left_early"])
-async def test_thread_stream_pre_headers_failure_leaves_no_unretrieved_future(
-    monkeypatch, failure
-):
-    """A thread stream whose SSE fails before its headers, or that is closed
-    before they arrive, must leave asyncio nothing to report once it is GC'd."""
-    from langgraph_sdk._async.http import HttpClient
-    from langgraph_sdk._async.threads import ThreadsClient
-
-    async def respond(request: httpx.Request) -> httpx.Response:
-        if failure == "read_error":
-            raise httpx.ReadError("boom", request=request)
-        if failure == "left_early":
-            await asyncio.Event().wait()
-        return httpx.Response(503, request=request)
-
-    # Start from the SDK's own method, whatever an earlier test left there;
-    # building a client is what applies the patch, once.
-    current = ProtocolSseTransport.open_event_stream
-    monkeypatch.setattr(
-        ProtocolSseTransport,
-        "open_event_stream",
-        getattr(current, "__wrapped__", current),
-    )
-    sdk.get_langgraph_async_client(url="http://test")
-    patched = ProtocolSseTransport.open_event_stream
-    sdk.get_langgraph_async_client(url="http://test")
-    assert ProtocolSseTransport.open_event_stream is patched
-    loop = asyncio.get_running_loop()
-    loop_errors = []
-    previous_handler = loop.get_exception_handler()
-    loop.set_exception_handler(lambda _loop, context: loop_errors.append(context))
-    raw = httpx.AsyncClient(
-        base_url="http://test",
-        transport=httpx.MockTransport(respond),
-    )
-    try:
-        threads = ThreadsClient(HttpClient(raw))
-        # A thread id starts the SDK's lifecycle watcher, which awaits its own
-        # ready future; leaving before the headers cancels that future.
-        stream = threads.stream(
-            "t-1" if failure == "left_early" else None, assistant_id="agent"
-        )
-        async with stream:
-            events = stream.events
-            if failure == "left_early":
-                await asyncio.sleep(0)
-            else:
-                assert [event async for event in events] == []
-        del stream, events
-        gc.collect()
-        await asyncio.sleep(0)
-
-        assert loop_errors == []
-    finally:
-        loop.set_exception_handler(previous_handler)
-        await raw.aclose()
-
-
 # --- #880: one client, several event loops -----------------------------------
 
 
@@ -220,7 +132,6 @@ def keep_alive_url():
 def _use_on_two_loops(client) -> dict:
     """Create a thread on one loop and, while it stays alive, read state on
     another loop in a worker thread: the Rich CLI's shape. Closes the client."""
-    import asyncio
 
     result: dict = {}
 
@@ -253,9 +164,7 @@ def test_one_client_works_from_two_event_loops(keep_alive_url):
 
 def test_each_event_loop_gets_its_own_pool_and_keeps_it(monkeypatch, keep_alive_url):
     """One pool per loop, built like the transport ``get_client`` uses."""
-    import asyncio
 
-    import httpx
     from langgraph_sdk import get_client
 
     sdk_retries = get_client(url=keep_alive_url).http.client._transport._pool._retries
@@ -305,7 +214,6 @@ def test_closing_the_client_closes_this_loops_pool_and_forgets_the_others(
 ):
     """``async with client`` (``arun_autoskill_now``) closes the calling loop's
     connections; another loop's pool is dropped without being touched."""
-    import asyncio
 
     client = sdk.get_langgraph_async_client(url=keep_alive_url)
     transport = client.http.client._transport

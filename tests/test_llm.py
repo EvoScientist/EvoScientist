@@ -2414,8 +2414,8 @@ async def test_the_fragments_of_a_streamed_call_stay_together(
         reply = reduce(add, chunks)
         made = reply.invalid_tool_calls + reply.tool_calls
         assert [(c["id"], c["name"], c["args"]) for c in made] == calls
-        # LangGraph's v3 events, which the server gateway reads, keep the last id
-        # and name that an index gets.
+        # LangGraph's v3 events, which an SDK client of the server can ask for,
+        # keep the last id and name that an index gets.
         parts = [part for chunk in chunks for part in chunk.tool_call_chunks]
         last = {part["index"]: part["id"] for part in parts}
         assert list(last.values()) == [call_id for call_id, *_ in calls][-len(last) :]

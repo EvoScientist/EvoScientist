@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import httpx
 import pytest
 import typer
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.types import Command
 from langgraph_sdk.errors import NotFoundError
 from rich.console import Console
 
@@ -23,7 +25,6 @@ from EvoScientist.gateway import (
     LocalGraphGateway,
     RunRequest,
     RuntimeGateways,
-    TurnPause,
     create_runtime_gateways,
 )
 from EvoScientist.gateway.server import _THREAD_SEARCH_LIMIT
@@ -32,29 +33,23 @@ from EvoScientist.paths import SessionDirs, Workspace
 from EvoScientist.stream import display as display_mod
 from tests.fakes.common import (
     TEST_WORKSPACE,
+    THREAD_ID,
     FakeGraphGateway,
     FakeLangGraphClient,
     FakeLangGraphThreadsClient,
-    FakeLangGraphThreadStream,
     FakeThreadStore,
-    _not_found_response,
+    fake_server,
+    not_found,
     paused_thread_state,
+    server_turn,
 )
-
-
-@pytest.fixture(autouse=True)
-def _fast_thread_replay_skip_timeouts(monkeypatch):
-    """Keep the replay skip and the wait for a run off the wall clock.
-
-    Production defaults stay in ``EvoScientist.gateway.server``; skip_replay
-    and the status wait read them at call time.
-    """
-    monkeypatch.setattr("EvoScientist.gateway.server._REPLAY_QUIET_SECONDS", 0.01)
-    monkeypatch.setattr("EvoScientist.gateway.server._REPLAY_FIRST_EVENT_SECONDS", 0.05)
-    monkeypatch.setattr("EvoScientist.gateway.server._REPLAY_MAX_SECONDS", 0.5)
-    # A turn that loses its stream waits for the run by its status.
-    monkeypatch.setattr("EvoScientist.gateway.server._QUIET_POLL_SECONDS", 0.02)
-    monkeypatch.setattr("EvoScientist.gateway.server._FINISHED_GRACE_SECONDS", 0.02)
+from tests.fakes.stream import (
+    FakeSubagent,
+    approval_prompt,
+    message_delta,
+    message_finish,
+    stream_part,
+)
 
 
 async def test_local_gateway_streams_from_injected_streamer():
@@ -1008,62 +1003,49 @@ async def test_langgraph_server_gateway_updates_state_values():
     ]
 
 
-async def test_langgraph_server_gateway_streams_root_protocol_events():
-    stream = FakeLangGraphThreadStream(
-        "abc12345",
-        events=[
-            {
-                "method": "messages",
-                "params": {
-                    "namespace": [],
-                    "data": {
-                        "event": "content-block-delta",
-                        "delta": {"type": "text-delta", "text": "hello"},
-                    },
-                },
-            },
-            {
-                "method": "messages",
-                "params": {
-                    "namespace": [],
-                    "data": {"event": "message-finish"},
-                },
-            },
-        ],
-    )
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={"abc12345": {"values": {}}},
-        streams={"abc12345": stream},
-    )
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(
-            client=FakeLangGraphClient(threads),
-        )
-    )
+_ANSWER = Command(resume={"interrupt-1": {"decisions": [{"type": "approve"}]}})
+_message_or_answer = pytest.mark.parametrize(
+    "message", ["hi", _ANSWER], ids=["new-message", "resume"]
+)
 
-    async def _collect():
-        return [
-            event
-            async for event in gateway.stream_events(
-                RunRequest(
-                    message="hi",
-                    thread_id="abc12345",
-                    metadata={"workspace_dir": "/tmp/ws"},
-                    target=GraphTarget(graph_id="writing-agent"),
-                )
-            )
-        ]
+_HELLO = [message_delta("hello"), message_finish()]
+_HELLO_EVENTS = [
+    {"type": "text", "content": "hello"},
+    {"type": "done", "content": "hello", "response": "hello"},
+]
 
-    live_cfg = SimpleNamespace(
+
+def _server_for(message: object, *scripts, state=None):
+    """A server whose thread is paused at the prompt that an answer is for."""
+    if isinstance(message, Command):
+        state = {**(state or {}), **paused_thread_state("interrupt-1")}
+    return fake_server(*scripts, state=state)
+
+
+@pytest.fixture
+def live_config(monkeypatch):
+    """The session's config, which every run reads when it starts."""
+    config = SimpleNamespace(
         model="live-model", provider="live-provider", recursion_limit=4242
     )
-    with patch("EvoScientist.EvoScientist._ensure_config", return_value=live_cfg):
-        events = await _collect()
+    monkeypatch.setattr("EvoScientist.EvoScientist._ensure_config", lambda *_: config)
+    return config
 
-    assert len(threads.created) == 1
-    assert threads.created[0]["thread_id"] == "abc12345"
-    created_metadata = threads.created[0]["metadata"]
+
+async def test_a_turn_on_the_server_is_one_run(live_config):
+    gateway, client = fake_server(_HELLO)
+
+    events = await server_turn(
+        gateway,
+        metadata={"workspace_dir": "/tmp/ws"},
+        target=GraphTarget(graph_id="writing-agent"),
+    )
+
+    assert events == _HELLO_EVENTS
+    threads = client.threads
+    (created,) = threads.created
+    assert created["thread_id"] == THREAD_ID
+    created_metadata = created["metadata"]
     assert created_metadata["graph_id"] == "writing-agent"
     assert created_metadata["agent_name"] is None
     assert created_metadata["workspace_dir"] == "/tmp/ws"
@@ -1071,133 +1053,47 @@ async def test_langgraph_server_gateway_streams_root_protocol_events():
     # The refresh never writes the request's folders; this thread is unbound.
     assert threads.metadata_updates == [
         (
-            "abc12345",
+            THREAD_ID,
             {
                 key: value
-                for key, value in threads.created[0]["metadata"].items()
+                for key, value in created_metadata.items()
                 if key != "workspace_dir"
             },
         )
     ]
-    assert threads.stream_calls == [("abc12345", "writing-agent")]
-    run_request_id = stream.run.starts[0]["metadata"].get(
-        "_evoscientist_gateway_request_id"
-    )
-    assert isinstance(run_request_id, str)
-    assert run_request_id
-    assert stream.run.starts == [
-        {
-            "input": {
-                "messages": [{"role": "user", "content": "hi"}],
-                "goal_request": None,
+    (start,) = client.runs.starts
+    request_id = start["metadata"]["_evoscientist_gateway_request_id"]
+    assert request_id
+    assert start == {
+        "thread_id": THREAD_ID,
+        "assistant_id": "writing-agent",
+        "input": {
+            "messages": [{"role": "user", "content": "hi"}],
+            "goal_request": None,
+        },
+        "config": {
+            "configurable": {
+                "model": "live-model",
+                "model_provider": "live-provider",
+                "hitl_suppressed": False,
+                "model_retry": {"unattended": False, "wait_budget_seconds": 0},
+                "thread_id": THREAD_ID,
+                "__evoscientist_gateway_stream": True,
             },
-            "config": {
-                "configurable": {
-                    "model": "live-model",
-                    "model_provider": "live-provider",
-                    "hitl_suppressed": False,
-                    "model_retry": {"unattended": False, "wait_budget_seconds": 0},
-                    "thread_id": "abc12345",
-                },
-                "recursion_limit": 4242,
-            },
-            "metadata": {
-                "workspace_dir": "/tmp/ws",
-                "_evoscientist_gateway_request_id": run_request_id,
-            },
-        }
-    ]
-    assert events == [
-        {"type": "text", "content": "hello"},
-        {"type": "done", "content": "hello", "response": "hello"},
-    ]
-
-
-async def test_langgraph_server_gateway_forwards_configurable_extra():
-    stream = FakeLangGraphThreadStream(
-        "abc12345",
-        events=[
-            {
-                "method": "messages",
-                "params": {
-                    "namespace": [],
-                    "data": {
-                        "event": "content-block-delta",
-                        "delta": {"type": "text-delta", "text": "hello"},
-                    },
-                },
-            },
-            {
-                "method": "messages",
-                "params": {
-                    "namespace": [],
-                    "data": {"event": "message-finish"},
-                },
-            },
-        ],
-    )
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={"abc12345": {"values": {}}},
-        streams={"abc12345": stream},
-    )
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(
-            client=FakeLangGraphClient(threads),
-        )
-    )
-
-    async def _collect():
-        return [
-            event
-            async for event in gateway.stream_events(
-                RunRequest(
-                    message="hi",
-                    thread_id="abc12345",
-                    configurable_extra={
-                        "active_teams": ["code-agent"],
-                        "custom_key": "custom_value",
-                    },
-                )
-            )
-        ]
-
-    live_cfg = SimpleNamespace(
-        model="live-model", provider="live-provider", recursion_limit=4242
-    )
-    with patch("EvoScientist.EvoScientist._ensure_config", return_value=live_cfg):
-        events = await _collect()
-
-    run_request_id = stream.run.starts[0]["metadata"].get(
-        "_evoscientist_gateway_request_id"
-    )
-    assert isinstance(run_request_id, str)
-    assert run_request_id
-    assert stream.run.starts == [
-        {
-            "input": {
-                "messages": [{"role": "user", "content": "hi"}],
-                "goal_request": None,
-            },
-            "config": {
-                "configurable": {
-                    "model": "live-model",
-                    "model_provider": "live-provider",
-                    "hitl_suppressed": False,
-                    "model_retry": {"unattended": False, "wait_budget_seconds": 0},
-                    "active_teams": ["code-agent"],
-                    "custom_key": "custom_value",
-                    "thread_id": "abc12345",
-                },
-                "recursion_limit": 4242,
-            },
-            "metadata": {"_evoscientist_gateway_request_id": run_request_id},
-        }
-    ]
-    assert events == [
-        {"type": "text", "content": "hello"},
-        {"type": "done", "content": "hello", "response": "hello"},
-    ]
+            "recursion_limit": 4242,
+        },
+        "metadata": {
+            "workspace_dir": "/tmp/ws",
+            "_evoscientist_gateway_request_id": request_id,
+        },
+        "multitask_strategy": "reject",
+        # The run outlives a dropped connection, and the client reads on from
+        # where it was: from the start when nothing had come yet.
+        "on_disconnect": "continue",
+        "stream_resumable": True,
+        "headers": {"Last-Event-ID": "-1"},
+    }
+    assert client.runs.cancelled == []
 
 
 class _RecordingSessionEvents:
@@ -1210,115 +1106,43 @@ class _RecordingSessionEvents:
         self.calls.append((text, style))
 
 
-def _custom_stream_event(payload: object) -> dict:
-    return {"method": "custom", "params": {"data": payload}}
-
-
 async def test_langgraph_server_gateway_delivers_custom_middleware_events():
     """Tagged middleware payloads on the ``custom`` channel reach the
     gateway's ``events`` sink — the delivery path for server-side
     fallback narration (StreamBroadcastSink mirror)."""
-    stream = FakeLangGraphThreadStream(
-        "abc12345",
-        events=[
-            {
-                "method": "messages",
-                "params": {
-                    "namespace": [],
-                    "data": {
-                        "event": "content-block-delta",
-                        "delta": {"type": "text-delta", "text": "hello"},
-                    },
-                },
-            },
-            _custom_stream_event(
-                {
-                    "evoscientist": {
-                        "kind": "fallback_notice",
-                        "text": "fb",
-                        "style": "red",
-                    }
-                }
-            ),
-            {
-                "method": "messages",
-                "params": {
-                    "namespace": [],
-                    "data": {"event": "message-finish"},
-                },
-            },
-        ],
-    )
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={"abc12345": {"values": {}}},
-        streams={"abc12345": stream},
-    )
-    # Real session sink: fallback renders via the callback.
-    fallback_lines: list[tuple[str, str]] = []
     from EvoScientist.stream.sink import SessionEventSink
 
+    # Real session sink: fallback renders via the callback.
+    lines: list[tuple[str, str]] = []
     sink = SessionEventSink(
-        fallback_display=lambda text, style: fallback_lines.append((text, style))
+        fallback_display=lambda text, style: lines.append((text, style))
     )
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=FakeLangGraphClient(threads)),
-        events=sink,
+    notice = {"kind": "fallback_notice", "text": "fb", "style": "red"}
+    gateway, _ = fake_server(
+        [stream_part("custom", {"evoscientist": notice}), *_HELLO], events=sink
     )
 
-    events = [
-        event
-        async for event in gateway.stream_events(
-            RunRequest(message="hi", thread_id="abc12345")
-        )
-    ]
-
-    assert fallback_lines == [("fb", "red")]
-    # Normal graph events unaffected.
-    assert [e["type"] for e in events] == ["text", "done"]
+    assert await server_turn(gateway) == _HELLO_EVENTS
+    assert lines == [("fb", "red")]
 
 
 async def test_langgraph_server_gateway_ignores_untagged_custom_events():
     """Custom-channel traffic without the middleware tag is not ours, and a
     tagged event may be of a kind that only an older server sends: both are
     ignored instead of failing the run."""
-    stream = FakeLangGraphThreadStream(
-        "abc12345",
-        events=[
-            _custom_stream_event({"someone_else": {"kind": "fallback_notice"}}),
-            _custom_stream_event(
-                {"evoscientist": {"kind": "tool_selection_started", "total_tools": 9}}
-            ),
-            _custom_stream_event({"evoscientist": "not-a-mapping"}),
-            {
-                "method": "messages",
-                "params": {
-                    "namespace": [],
-                    "data": {"event": "message-finish"},
-                },
-            },
-        ],
-    )
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={"abc12345": {"values": {}}},
-        streams={"abc12345": stream},
-    )
+    payloads = [
+        {"someone_else": {"kind": "fallback_notice"}},
+        {"evoscientist": {"kind": "tool_selection_started", "total_tools": 9}},
+        {"evoscientist": "not-a-mapping"},
+    ]
     sink = _RecordingSessionEvents()
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=FakeLangGraphClient(threads)),
+    gateway, _ = fake_server(
+        [*(stream_part("custom", payload) for payload in payloads), *_HELLO],
         events=sink,
     )
 
-    events = [
-        event
-        async for event in gateway.stream_events(
-            RunRequest(message="hi", thread_id="abc12345")
-        )
-    ]
-
+    assert await server_turn(gateway) == _HELLO_EVENTS
     assert sink.calls == []
-    assert events[-1]["type"] == "done"
 
 
 @pytest.mark.parametrize(
@@ -1326,38 +1150,12 @@ async def test_langgraph_server_gateway_ignores_untagged_custom_events():
 )
 async def test_a_notice_that_cannot_be_shown_does_not_end_the_run(sink):
     """A headless run has no sink, and a closed terminal refuses the text."""
-    stream = FakeLangGraphThreadStream(
-        "abc12345",
-        events=[
-            _custom_stream_event(
-                {"evoscientist": {"kind": "fallback_notice", "text": "fb"}}
-            ),
-            {
-                "method": "messages",
-                "params": {
-                    "namespace": [],
-                    "data": {"event": "message-finish"},
-                },
-            },
-        ],
-    )
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={"abc12345": {"values": {}}},
-        streams={"abc12345": stream},
-    )
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=FakeLangGraphClient(threads)), events=sink
+    notice = {"kind": "fallback_notice", "text": "fb"}
+    gateway, _ = fake_server(
+        [stream_part("custom", {"evoscientist": notice}), *_HELLO], events=sink
     )
 
-    events = [
-        event
-        async for event in gateway.stream_events(
-            RunRequest(message="hi", thread_id="abc12345")
-        )
-    ]
-
-    assert events[-1]["type"] == "done"
+    assert await server_turn(gateway) == _HELLO_EVENTS
 
 
 async def test_resolve_per_run_config_extras_win_over_per_run_overrides():
@@ -1438,68 +1236,32 @@ def test_resolve_per_run_config_caller_extra_overrides_suppression():
     assert run_config["configurable"]["hitl_suppressed"] is False
 
 
-async def test_server_gateway_resolves_per_run_overrides_from_live_session_config():
-    """The gateway reads the live session config and forwards model/provider
-    per run; an invalid recursion_limit is filtered out."""
-    cfg = SimpleNamespace(model="m", provider="p", recursion_limit=0)
-    stream = FakeLangGraphThreadStream("abc12345", events=[])
-    threads = FakeLangGraphThreadsClient(
-        threads=[{"thread_id": "abc12345", "metadata": {"graph_id": "EvoScientist"}}],
-        states={"abc12345": {"values": {}}},
-        streams={"abc12345": stream},
-    )
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=FakeLangGraphClient(threads))
-    )
-    with patch("EvoScientist.EvoScientist._ensure_config", return_value=cfg):
-        async for _event in gateway.stream_events(
-            RunRequest(message="hi", thread_id="abc12345")
-        ):
-            pass
+async def test_server_gateway_leaves_out_an_invalid_recursion_limit(live_config):
+    live_config.recursion_limit = 0
+    gateway, client = fake_server()
 
-    (start,) = stream.run.starts
-    assert start["config"]["configurable"]["model"] == "m"
-    assert start["config"]["configurable"]["model_provider"] == "p"
-    assert start["config"]["configurable"]["thread_id"] == "abc12345"
+    await server_turn(gateway)
+
+    (start,) = client.runs.starts
     assert "recursion_limit" not in start["config"]
 
 
-@pytest.mark.parametrize("resume", [False, True], ids=["new-message", "resume"])
-async def test_server_gateway_streams_on_target_workspace_assistant(resume):
+@_message_or_answer
+async def test_server_gateway_streams_on_target_workspace_assistant(message):
     """A turn, a resume included, names its project by the target's workspace
     assistant and forwards its folders as a new message does."""
-    from langgraph.types import Command
-
     from EvoScientist.langgraph_dev.assistants import workspace_assistant_id
 
-    stream = FakeLangGraphThreadStream("abc12345", events=[])
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={
-            "abc12345": paused_thread_state("interrupt-1") if resume else {"values": {}}
-        },
-        streams={"abc12345": stream},
-    )
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=FakeLangGraphClient(threads))
-    )
-    message = (
-        Command(resume={"interrupt-1": {"decisions": [{"type": "approve"}]}})
-        if resume
-        else "hi"
-    )
-    request = RunRequest(
-        message=message,
-        thread_id="abc12345",
+    gateway, client = _server_for(message)
+
+    await server_turn(
+        gateway,
+        message,
         target=GraphTarget(workspace_dir="/ws", run_dir="/ws/runs/r1"),
     )
-    async for _event in gateway.stream_events(request):
-        pass
 
-    assert threads.stream_calls == [
-        ("abc12345", workspace_assistant_id("EvoScientist", "/ws"))
-    ]
-    (start,) = stream.run.responds if resume else stream.run.starts
+    (start,) = client.runs.starts
+    assert start["assistant_id"] == workspace_assistant_id("EvoScientist", "/ws")
     assert {
         key: start["config"]["configurable"].get(key)
         for key in ("workspace_dir", "run_dir")
@@ -1507,183 +1269,69 @@ async def test_server_gateway_streams_on_target_workspace_assistant(resume):
 
 
 async def test_server_gateway_target_without_workspace_runs_on_graph():
-    stream = FakeLangGraphThreadStream("abc12345", events=[])
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={"abc12345": {"values": {}}},
-        streams={"abc12345": stream},
-    )
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=FakeLangGraphClient(threads))
-    )
-    async for _event in gateway.stream_events(
-        RunRequest(message="hi", thread_id="abc12345")
-    ):
-        pass
+    gateway, client = fake_server()
 
-    assert threads.stream_calls == [("abc12345", "EvoScientist")]
+    await server_turn(gateway)
+
+    (start,) = client.runs.starts
+    assert start["assistant_id"] == "EvoScientist"
 
 
-@pytest.mark.parametrize("resume", [False, True])
-async def test_metadata_refresh_failure_does_not_drop_turn(resume, caplog):
-    from langgraph.types import Command
+@_message_or_answer
+async def test_metadata_refresh_failure_does_not_drop_turn(message, caplog):
+    gateway, client = _server_for(message, _HELLO)
+    client.threads.update = AsyncMock(side_effect=RuntimeError("metadata unavailable"))
 
-    stream = FakeLangGraphThreadStream("abc12345", events=[])
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={"abc12345": paused_thread_state("first") if resume else {"values": {}}},
-        streams={"abc12345": stream},
-    )
-    threads.update = AsyncMock(side_effect=RuntimeError("metadata unavailable"))
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=FakeLangGraphClient(threads))
-    )
-    message = (
-        Command(resume={"first": {"decisions": [{"type": "approve"}]}})
-        if resume
-        else "hi"
-    )
-    events = [
-        event
-        async for event in gateway.stream_events(
-            RunRequest(message=message, thread_id="abc12345")
-        )
-    ]
-    assert events[-1]["type"] == "done"
+    assert await server_turn(gateway, message) == _HELLO_EVENTS
+
     records = [r for r in caplog.records if r.name == "EvoScientist.gateway.server"]
     assert any(
-        r.levelno == logging.WARNING and "abc12345" in r.getMessage() for r in records
+        r.levelno == logging.WARNING and THREAD_ID in r.getMessage() for r in records
     )
-    assert len(threads.created) == 1
-    if resume:
-        assert [respond["input"] for respond in stream.run.responds] == [
-            {"first": {"decisions": [{"type": "approve"}]}}
-        ]
-    else:
-        assert stream.run.starts[0]["input"] == {
-            "messages": [{"role": "user", "content": "hi"}],
-            "goal_request": None,
-        }
+    assert len(client.threads.created) == 1
 
 
-async def test_metadata_best_effort_does_not_swallow_thread_registration_failure():
-    """Guard against a future over-wide try that swallows registration errors."""
-    stream = FakeLangGraphThreadStream("thread", events=[])
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={"thread": {"values": {}}},
-        streams={"thread": stream},
-    )
-    threads.create = AsyncMock(side_effect=RuntimeError("registration failed"))
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=FakeLangGraphClient(threads))
-    )
-    with pytest.raises(RuntimeError, match="registration failed"):
-        async for _ in gateway.stream_events(
-            RunRequest(message="hi", thread_id="thread")
-        ):
-            pass
-    assert stream.run.starts == []
+@pytest.mark.parametrize("second", ["again", _ANSWER], ids=["new-message", "resume"])
+async def test_metadata_refresh_carries_the_model_of_each_turn(second):
+    """Every turn refreshes the metadata, not only the one that registers the
+    thread, and its run carries it too."""
+    gateway, client = fake_server()
+    threads = client.threads
 
-
-@pytest.mark.parametrize("resume", [False, True], ids=["new-message", "resume"])
-async def test_metadata_refresh_carries_the_model_of_each_turn(resume):
-    """Every turn refreshes the metadata, not only the one that registers the thread."""
-    from langgraph.types import Command
-
-    stream = FakeLangGraphThreadStream("abc12345", events=[])
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={"abc12345": {"values": {}}},
-        streams={"abc12345": stream},
-    )
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=FakeLangGraphClient(threads))
-    )
-
-    async for _event in gateway.stream_events(
-        RunRequest(message="hi", thread_id="abc12345", metadata={"model": "model-a"})
-    ):
-        pass
-    if resume:
-        threads.states["abc12345"] = paused_thread_state("first")
-    second = (
-        Command(resume={"first": {"decisions": [{"type": "approve"}]}})
-        if resume
-        else "again"
-    )
-    async for _event in gateway.stream_events(
-        RunRequest(message=second, thread_id="abc12345", metadata={"model": "model-b"})
-    ):
-        pass
+    await server_turn(gateway, metadata={"model": "model-a"})
+    if isinstance(second, Command):
+        threads.states[THREAD_ID] = paused_thread_state("interrupt-1")
+    await server_turn(gateway, second, metadata={"model": "model-b"})
 
     assert len(threads.created) == 1
-    assert [
-        (thread_id, metadata["model"])
-        for thread_id, metadata in threads.metadata_updates
-    ] == [("abc12345", "model-a"), ("abc12345", "model-b")]
-    assert threads.threads[0]["metadata"]["model"] == "model-b"
-    if resume:
-        assert len(stream.run.starts) == 1
-        (second_run,) = stream.run.responds
-        assert second_run["input"] == {"first": {"decisions": [{"type": "approve"}]}}
-    else:
-        assert len(stream.run.starts) == 2
-        second_run = stream.run.starts[1]
-    # The resumed run carries this turn's metadata like a new-message run.
-    assert second_run["metadata"]["model"] == "model-b"
+    models = ["model-a", "model-b"]
+    assert [metadata["model"] for _, metadata in threads.metadata_updates] == models
+    assert [start["metadata"]["model"] for start in client.runs.starts] == models
 
 
-async def test_server_gateway_suppresses_hitl_for_auto_mode_session():
+async def test_server_gateway_suppresses_hitl_for_auto_mode_session(live_config):
     """The gateway derives the run's HITL suppression from the live session
     config's auto_mode and forwards it per run."""
-    cfg = SimpleNamespace(model="m", provider="p", auto_mode=True)
-    stream = FakeLangGraphThreadStream("abc12345", events=[])
-    threads = FakeLangGraphThreadsClient(
-        threads=[{"thread_id": "abc12345", "metadata": {"graph_id": "EvoScientist"}}],
-        states={"abc12345": {"values": {}}},
-        streams={"abc12345": stream},
-    )
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=FakeLangGraphClient(threads))
-    )
-    with patch("EvoScientist.EvoScientist._ensure_config", return_value=cfg):
-        async for _event in gateway.stream_events(
-            RunRequest(message="hi", thread_id="abc12345")
-        ):
-            pass
+    live_config.auto_mode = True
+    gateway, client = fake_server()
 
-    (start,) = stream.run.starts
+    await server_turn(gateway)
+
+    (start,) = client.runs.starts
     assert start["config"]["configurable"]["hitl_suppressed"] is True
 
 
-async def test_server_gateway_never_forwards_the_session_grant():
-    """A keyed fresh run on a thread parked at a declined approval would run the
-    declined batch on the server, so this gateway drops the key from every run."""
-    cfg = SimpleNamespace(model="m", provider="p", auto_mode=False, auto_approve=False)
-    stream = FakeLangGraphThreadStream("abc12345", events=[])
-    threads = FakeLangGraphThreadsClient(
-        threads=[{"thread_id": "abc12345", "metadata": {"graph_id": "EvoScientist"}}],
-        states={"abc12345": {"values": {}}},
-        streams={"abc12345": stream},
-    )
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=FakeLangGraphClient(threads))
-    )
-    with patch("EvoScientist.EvoScientist._ensure_config", return_value=cfg):
-        async for _event in gateway.stream_events(
-            RunRequest(
-                message="hi",
-                thread_id="abc12345",
-                configurable_extra={
-                    "hitl_approve_all": True,
-                    "active_teams": ["reviewer"],
-                },
-            )
-        ):
-            pass
+async def test_server_gateway_never_forwards_the_session_grant(live_config):
+    """An answer that carries it skips the pause, so a declined call would run:
+    this gateway drops the key from every run."""
+    gateway, client = fake_server()
 
-    (start,) = stream.run.starts
+    await server_turn(
+        gateway,
+        configurable_extra={"hitl_approve_all": True, "active_teams": ["reviewer"]},
+    )
+
+    (start,) = client.runs.starts
     configurable = start["config"]["configurable"]
     assert "hitl_approve_all" not in configurable
     assert configurable["active_teams"] == ["reviewer"]
@@ -1700,1027 +1348,181 @@ def test_local_run_config_carries_the_session_grant():
     assert run_config["configurable"]["hitl_suppressed"] is False
 
 
-async def test_langgraph_server_gateway_warns_on_pre_run_state_fetch_failure(
-    caplog: pytest.LogCaptureFixture,
-):
-    class _StateErrorThreadsClient(FakeLangGraphThreadsClient):
-        async def get_state(self, thread_id: str) -> dict[str, Any]:
-            raise RuntimeError("connection reset")
+async def test_a_message_is_sent_although_the_thread_cannot_be_read(caplog):
+    gateway, client = fake_server(_HELLO)
+    client.threads.get_state = AsyncMock(side_effect=RuntimeError("connection reset"))
 
-    stream = FakeLangGraphThreadStream(
-        "abc12345",
-        events=[
-            {
-                "method": "messages",
-                "params": {
-                    "namespace": [],
-                    "data": {
-                        "event": "content-block-delta",
-                        "delta": {"type": "text-delta", "text": "hello"},
-                    },
-                },
-            },
-            {
-                "method": "messages",
-                "params": {"namespace": [], "data": {"event": "message-finish"}},
-            },
-        ],
-    )
-    threads = _StateErrorThreadsClient(
-        threads=[],
-        streams={"abc12345": stream},
-    )
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(
-            client=FakeLangGraphClient(threads),
-        )
-    )
-
-    with caplog.at_level("WARNING", logger="EvoScientist.gateway.server"):
-        events = [
-            event
-            async for event in gateway.stream_events(
-                RunRequest(message="hi", thread_id="abc12345")
-            )
-        ]
+    assert await server_turn(gateway) == _HELLO_EVENTS
 
     assert any(
-        "value-message processing disabled" in record.message
-        and "abc12345" in record.message
-        for record in caplog.records
+        r.levelno == logging.WARNING and THREAD_ID in r.getMessage()
+        for r in caplog.records
     )
-    assert events == [
-        {"type": "text", "content": "hello"},
-        {"type": "done", "content": "hello", "response": "hello"},
-    ]
-
-
-_OLD_AI = {"type": "ai", "content": "old", "id": "old-ai"}
-_HUMAN = {"type": "human", "content": "hi", "id": "human-1"}
-_NEW_AI = {"type": "ai", "content": "new", "id": "new-ai"}
-
-
-def _repair_updates(thread_id: str) -> list[tuple[str, None, str]]:
-    """The repair of a thread parked with no unanswered call: an end that
-    commits finished writes, no patch, then the closing end."""
-    return [(thread_id, None, "__end__"), (thread_id, None, "__end__")]
-
-
-def _value_snapshot(
-    messages: list[dict[str, object]],
-    *,
-    namespace: list[str] | None = None,
-) -> dict[str, object]:
-    return {
-        "method": "values",
-        "params": {
-            "namespace": namespace or [],
-            "data": {"messages": messages},
-        },
-    }
-
-
-def _root_message_event(event: str, **data) -> dict[str, object]:
-    return {
-        "method": "messages",
-        "params": {"namespace": [], "data": {"event": event, **data}},
-    }
-
-
-def _root_text_delta(text: str) -> dict[str, object]:
-    delta = {"type": "text-delta", "text": text}
-    return _root_message_event("content-block-delta", delta=delta)
-
-
-def _root_message_finish() -> dict[str, object]:
-    return _root_message_event("message-finish")
-
-
-async def _collect_server_gateway_stream(
-    events: list[dict[str, object]],
-    *,
-    state_messages: list[dict[str, object]] | None = None,
-) -> list[dict[str, Any]]:
-    stream = FakeLangGraphThreadStream("abc12345", events=events)
-    state_values: dict[str, object] = {}
-    if state_messages is not None:
-        state_values["messages"] = state_messages
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={"abc12345": {"values": state_values}},
-        streams={"abc12345": stream},
-    )
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(
-            client=FakeLangGraphClient(threads),
-        )
-    )
-
-    async def _collect():
-        return [
-            event
-            async for event in gateway.stream_events(
-                RunRequest(message="hi", thread_id="abc12345")
-            )
-        ]
-
-    return await _collect()
-
-
-async def test_langgraph_server_gateway_streams_value_message_snapshots():
-    events = await _collect_server_gateway_stream(
-        [
-            _value_snapshot([_OLD_AI, _HUMAN]),
-            _value_snapshot([_OLD_AI, _HUMAN, _NEW_AI]),
-        ],
-        state_messages=[_OLD_AI],
-    )
-
-    assert events == [
-        {"type": "text", "content": "new"},
-        {"type": "done", "content": "new", "response": "new"},
-    ]
-
-
-async def test_langgraph_server_gateway_registers_thread_before_state_read():
-    """A thread missing from the registry must not replay prior turns (#490).
-
-    Checkpoints can exist while the server's thread registry lacks the
-    thread (local backend + dev server share one checkpointer), so the
-    pre-run state read only succeeds after registration. Without the early
-    ensure, the read fails with NotFoundError, the suppression baselines
-    stay empty, and the first values snapshot re-emits prior messages.
-    """
-
-    class _RegistryBackedStateThreadsClient(FakeLangGraphThreadsClient):
-        async def get_state(self, thread_id: str) -> dict[str, Any]:
-            from langgraph_sdk.errors import NotFoundError
-
-            if all(thread.get("thread_id") != thread_id for thread in self.threads):
-                raise NotFoundError(
-                    "not found", response=_not_found_response(), body=None
-                )
-            return await super().get_state(thread_id)
-
-    stream = FakeLangGraphThreadStream(
-        "abc12345",
-        events=[_value_snapshot([_OLD_AI, _HUMAN, _NEW_AI])],
-    )
-    threads = _RegistryBackedStateThreadsClient(
-        threads=[],
-        states={"abc12345": {"values": {"messages": [_OLD_AI]}}},
-        streams={"abc12345": stream},
-    )
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(
-            client=FakeLangGraphClient(threads),
-        )
-    )
-
-    create_calls = 0
-    original_create = threads.create
-
-    async def _counting_create(**kwargs):
-        nonlocal create_calls
-        create_calls += 1
-        return await original_create(**kwargs)
-
-    threads.create = _counting_create
-
-    events = [
-        event
-        async for event in gateway.stream_events(
-            RunRequest(message="hi", thread_id="abc12345")
-        )
-    ]
-
-    # One create: the pre-run ensure. The start/resume path must not
-    # repeat it once registration succeeded. The state read happens
-    # after that create, which is what lets the old turn be suppressed.
-    assert create_calls == 1
-    assert len(threads.created) == 1
-    assert threads.state_gets
-    assert events == [
-        {"type": "text", "content": "new"},
-        {"type": "done", "content": "new", "response": "new"},
-    ]
-
-
-async def test_langgraph_server_gateway_values_do_not_duplicate_message_stream():
-    events = await _collect_server_gateway_stream(
-        [
-            _root_text_delta("new"),
-            _root_message_finish(),
-            _value_snapshot([_OLD_AI, _HUMAN, _NEW_AI]),
-        ],
-        state_messages=[_OLD_AI],
-    )
-
-    assert events == [
-        {"type": "text", "content": "new"},
-        {"type": "done", "content": "new", "response": "new"},
-    ]
-
-
-async def test_langgraph_server_gateway_keeps_messages_apart():
-    """Also when only the start of the next message marks the end of one."""
-    events = await _collect_server_gateway_stream(
-        [
-            _root_text_delta("Checking."),
-            _root_text_delta("\n"),
-            _root_message_event(
-                "content-block-finish", content={"type": "text", "text": "Checking.\n"}
-            ),
-            _root_message_event("message-start", role="ai", id="ai-2"),
-            _root_text_delta("Done."),
-            _root_message_finish(),
-        ]
-    )
-
-    assert events[-1]["response"] == "Checking.\n\nDone."
-
-
-async def test_langgraph_server_gateway_ignores_non_root_value_messages():
-    events = await _collect_server_gateway_stream(
-        [
-            _value_snapshot(
-                [{"type": "ai", "content": "subagent text", "id": "subagent-ai"}],
-                namespace=["research:task-1"],
-            )
-        ],
-    )
-
-    assert not any(event.get("type") == "text" for event in events)
-    assert events[-1] == {"type": "done", "content": "", "response": ""}
-
-
-async def test_langgraph_server_gateway_emits_state_interrupt_before_done():
-    # Pause on the new-message path seen only as a root ``interrupted``: no
-    # envelope carries the prompt, so it comes from thread state.
-    stream = FakeLangGraphThreadStream(
-        "abc12345",
-        events=[
-            {
-                "method": "lifecycle",
-                "params": {"namespace": [], "data": {"event": "running"}},
-                "event_id": "synth:run-1:lc::running",
-            },
-            {
-                "method": "lifecycle",
-                "params": {"namespace": [], "data": {"event": "interrupted"}},
-                "event_id": "synth:run-1:lc::interrupted",
-            },
-        ],
-        stay_open=True,
-    )
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={
-            "abc12345": {
-                "values": {},
-                "interrupts": [
-                    {
-                        "id": "interrupt-1",
-                        "value": {
-                            "action_requests": [
-                                {
-                                    "name": "execute",
-                                    "args": {"command": "echo hello"},
-                                    "id": "tool-1",
-                                }
-                            ],
-                            "review_configs": [
-                                {
-                                    "action_name": "execute",
-                                    "allowed_decisions": ["approve", "reject"],
-                                }
-                            ],
-                        },
-                    }
-                ],
-            }
-        },
-        streams={"abc12345": stream},
-        paused_by_run=True,
-    )
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(
-            client=FakeLangGraphClient(threads),
-        )
-    )
-
-    async def _collect():
-        return [
-            event
-            async for event in gateway.stream_events(
-                RunRequest(message="hi", thread_id="abc12345")
-            )
-        ]
-
-    events = await _collect()
-
-    assert events == [
-        {
-            "type": "interrupt",
-            "interrupt_id": "interrupt-1",
-            "action_requests": [
-                {
-                    "name": "execute",
-                    "args": {"command": "echo hello"},
-                    "id": "tool-1",
-                }
-            ],
-            "review_configs": [
-                {
-                    "action_name": "execute",
-                    "allowed_decisions": ["approve", "reject"],
-                }
-            ],
-        },
-        {"type": "done", "content": "", "response": ""},
-    ]
-
-
-def test_the_server_tracker_does_not_call_a_child_paused_when_the_stream_stops():
-    """A child that is still open when the stream ends gets an end event, and
-    nothing says that it paused."""
-    from EvoScientist.gateway.server import _ServerSubagentTracker
-    from EvoScientist.stream.emitter import StreamEventEmitter
-    from EvoScientist.stream.events import _SubagentRegistry
-
-    tracker = _ServerSubagentTracker(
-        emitter=StreamEventEmitter(), registry=_SubagentRegistry()
-    )
-    started = {
-        "method": "lifecycle",
-        "params": {"namespace": ["tools:task-1"], "data": {"event": "started"}},
-    }
-    events = [*tracker.process(started), *tracker.finish()]
-    (end,) = [event for event in events if event["type"] == "subagent_end"]
-    assert "paused" not in end
-
-
-async def test_langgraph_server_gateway_streams_subagent_protocol_events():
-    stream = FakeLangGraphThreadStream(
-        "abc12345",
-        events=[
-            {
-                "method": "lifecycle",
-                "params": {
-                    "namespace": ["data-analysis-agent:tool-1"],
-                    "data": {"event": "started"},
-                },
-            },
-            {
-                "method": "messages",
-                "params": {
-                    "namespace": ["data-analysis-agent:tool-1"],
-                    "data": {
-                        "event": "content-block-delta",
-                        "delta": {"type": "text-delta", "text": "sub text"},
-                    },
-                },
-            },
-            {
-                "method": "lifecycle",
-                "params": {
-                    "namespace": ["data-analysis-agent:tool-1"],
-                    "data": {"event": "completed"},
-                },
-            },
-        ],
-    )
-    threads = FakeLangGraphThreadsClient(
-        threads=[{"thread_id": "abc12345", "metadata": {"graph_id": "EvoScientist"}}],
-        states={"abc12345": {"values": {}}},
-        streams={"abc12345": stream},
-    )
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(
-            client=FakeLangGraphClient(threads),
-        )
-    )
-
-    async def _collect():
-        return [
-            event
-            async for event in gateway.stream_events(
-                RunRequest(message="hi", thread_id="abc12345")
-            )
-        ]
-
-    events = await _collect()
-
-    assert events == [
-        {
-            "type": "subagent_start",
-            "name": "data-analysis-agent",
-            "description": "",
-            "instance_id": "data-analysis-agent:tool-1",
-            "tool_call_id": "tool-1",
-        },
-        {
-            "type": "subagent_text",
-            "subagent": "data-analysis-agent",
-            "content": "sub text",
-            "instance_id": "data-analysis-agent:tool-1",
-        },
-        {
-            "type": "subagent_end",
-            "name": "data-analysis-agent",
-            "instance_id": "data-analysis-agent:tool-1",
-            "tool_call_id": "tool-1",
-        },
-        {"type": "done", "content": "", "response": ""},
-    ]
-
-
-async def test_langgraph_server_gateway_names_a_subagent_in_server_order():
-    """A real server sends the child's input values before its lifecycle start
-    and mirrors the task result to messages under ``tools:<call id>``."""
-    child = ["tools:task-1"]
-    mirror = ["tools:call-1"]
-    events = await _collect_server_gateway_stream(
-        [
-            _value_snapshot([], namespace=child),
-            {
-                "method": "lifecycle",
-                "params": {
-                    "namespace": child,
-                    "data": {
-                        "event": "started",
-                        "graph_name": "code-agent",
-                        "trigger_call_id": "task-1",
-                        "cause": {"type": "toolCall", "tool_call_id": "call-1"},
-                    },
-                },
-            },
-            {
-                "method": "messages",
-                "params": {
-                    "namespace": child,
-                    "data": {
-                        "event": "content-block-delta",
-                        "delta": {"type": "text-delta", "text": "sub text"},
-                    },
-                },
-            },
-            {
-                "method": "messages",
-                "params": {
-                    "namespace": mirror,
-                    "data": {
-                        "event": "message-start",
-                        "role": "tool",
-                        "tool_call_id": "call-1",
-                    },
-                },
-            },
-            {
-                "method": "lifecycle",
-                "params": {
-                    "namespace": child,
-                    "data": {"event": "completed"},
-                },
-            },
-        ]
-    )
-
-    assert events == [
-        {
-            "type": "subagent_start",
-            "name": "code-agent",
-            "description": "",
-            "instance_id": "tools:task-1",
-            "tool_call_id": "call-1",
-        },
-        {
-            "type": "subagent_text",
-            "subagent": "code-agent",
-            "content": "sub text",
-            "instance_id": "tools:task-1",
-        },
-        {
-            "type": "subagent_end",
-            "name": "code-agent",
-            "instance_id": "tools:task-1",
-            "tool_call_id": "call-1",
-        },
-        {"type": "done", "content": "", "response": ""},
-    ]
-
-
-def _resume_gateway(
-    *interrupt_ids: str,
-    interrupts: list[dict[str, Any]] | None = None,
-    paused_by_run: bool = False,
-) -> tuple[LangGraphServerGateway, FakeLangGraphThreadStream]:
-    """A gateway on a thread paused at *interrupt_ids*; *interrupts* is the replay."""
-    stream = FakeLangGraphThreadStream("abc12345", events=[], interrupts=interrupts)
-    threads = FakeLangGraphThreadsClient(
-        threads=[{"thread_id": "abc12345", "metadata": {"graph_id": "EvoScientist"}}],
-        states={"abc12345": paused_thread_state(*interrupt_ids)},
-        streams={"abc12345": stream},
-        paused_by_run=paused_by_run,
-    )
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=FakeLangGraphClient(threads))
-    )
-    return gateway, stream
-
-
-async def _resume(gateway: LangGraphServerGateway, request: RunRequest) -> list[dict]:
-    return [event async for event in gateway.stream_events(request)]
-
-
-async def test_langgraph_server_gateway_resumes_interrupt_with_thread_stream():
-    from langgraph.types import Command
-
-    gateway, stream = _resume_gateway("interrupt-1")
-
-    events = await _resume(
-        gateway,
-        RunRequest(
-            message=Command(resume={"interrupt-1": {"decisions": [{"allowed": True}]}}),
-            thread_id="abc12345",
-        ),
-    )
-
-    assert stream.run.starts == []
-    (respond,) = stream.run.responds
-    assert respond["input"] == {"interrupt-1": {"decisions": [{"allowed": True}]}}
-    assert respond["namespace"] == []
-    assert respond["metadata"]["_evoscientist_gateway_request_id"]
-    assert events == [{"type": "done", "content": "", "response": ""}]
-
-
-async def test_server_gateway_raises_when_the_server_refuses_the_answer():
-    """A refused ``input.respond`` (an id answered meanwhile) comes back as an
-    error envelope with a success status; the turn fails instead of waiting."""
-    from langgraph.types import Command
-
-    gateway, stream = _resume_gateway("interrupt-1")
-    stream.run.respond_reply = {
-        "type": "error",
-        "id": 1,
-        "error": "no_such_interrupt",
-        "message": "Unknown or already-consumed interrupt: interrupt-1",
-    }
-
-    with pytest.raises(RuntimeError, match=r"refused the answer.*no_such_interrupt"):
-        await _resume(
-            gateway,
-            RunRequest(
-                message=Command(resume={"interrupt-1": {"decisions": []}}),
-                thread_id="abc12345",
-            ),
-        )
-    assert len(stream.run.responds) == 1
-    assert stream.run.runs == []
-
-
-@pytest.mark.parametrize("found", [True, False])
-async def test_server_gateway_finds_the_resumed_run_by_request_id(found, monkeypatch):
-    """The command's result has no run id: the run is found by its request id,
-    among finished runs too, across pages."""
-    monkeypatch.setattr("EvoScientist.gateway.server._RUN_LOOKUP_PAGE_SIZE", 2)
-    gateway, stream = _resume_gateway("interrupt-1")
-    key = "_evoscientist_gateway_request_id"
-    stream.run.runs = [
-        {
-            "run_id": "ours",
-            "status": "success",
-            "metadata": {key: "ours" if found else "x"},
-        },
-        {"run_id": "older", "status": "success", "metadata": {key: "older"}},
-        {"run_id": "newer", "status": "running", "metadata": {key: "newer"}},
-        {"run_id": "newest", "status": "pending", "metadata": {}},
-    ]
-
-    run_id = await gateway._find_run_for_request("abc12345", "ours")
-
-    assert run_id == ("ours" if found else None)
-
-
-async def test_server_gateway_resume_carries_the_config_of_a_new_message_run():
-    """#482: a resume runs with the same per-run config as a new message, read
-    when the answer is sent: a ``/model`` switch made while the thread is
-    parked reaches the resumed run."""
-    from langgraph.types import Command
-
-    gateway, stream = _resume_gateway("interrupt-1", paused_by_run=True)
-    live_cfg = SimpleNamespace(
-        model="live-model",
-        provider="live-provider",
-        recursion_limit=4242,
-        auto_mode=True,
-    )
-    extra = {
-        "active_teams": ["code-agent"],
-        "rubric_run": {"mode": "thread"},
-        "hitl_approve_all": True,
-    }
-    with patch("EvoScientist.EvoScientist._ensure_config", return_value=live_cfg):
-        await _resume(
-            gateway,
-            RunRequest(message="hi", thread_id="abc12345", configurable_extra=extra),
-        )
-        # The session config is mutated in place, as ``/model`` does.
-        live_cfg.model = "switched-model"
-        await _resume(
-            gateway,
-            RunRequest(
-                message=Command(
-                    resume={"interrupt-1": {"decisions": [{"type": "approve"}]}}
-                ),
-                thread_id="abc12345",
-                configurable_extra=extra,
-            ),
-        )
-
-    new_message = stream.run.starts[0]["config"]
-    resume = stream.run.responds[0]["config"]
-    assert new_message["configurable"]["model"] == "live-model"
-    assert resume["configurable"]["model"] == "switched-model"
-    assert resume == {
-        **new_message,
-        "configurable": {**new_message["configurable"], "model": "switched-model"},
-    }
-    assert resume["recursion_limit"] == 4242
-    assert {
-        key: resume["configurable"].get(key)
-        for key in (
-            "model",
-            "model_provider",
-            "active_teams",
-            "rubric_run",
-            "hitl_suppressed",
-            "hitl_approve_all",
-        )
-    } == {
-        "model": "switched-model",
-        "model_provider": "live-provider",
-        "active_teams": ["code-agent"],
-        "rubric_run": {"mode": "thread"},
-        "hitl_suppressed": True,
-        # The session grant stays off the server on a resume too.
-        "hitl_approve_all": None,
-    }
-    assert "model_retry" in resume["configurable"]
-
-
-async def test_server_gateway_resume_answers_the_pending_interrupt_not_a_replayed_one():
-    """#706: a new stream replays answered interrupts too; thread state decides."""
-    from langgraph.types import Command
-
-    answer = {"answers": ["yes"], "status": "answered"}
-    gateway, stream = _resume_gateway(
-        "interrupt-2",
-        interrupts=[{"interrupt_id": "answered-1"}, {"interrupt_id": "interrupt-2"}],
-    )
-
-    await _resume(
-        gateway, RunRequest(message=Command(resume=answer), thread_id="abc12345")
-    )
-
-    assert [respond["input"] for respond in stream.run.responds] == [
-        {"interrupt-2": answer}
-    ]
-
-
-@pytest.mark.parametrize(
-    "pending", [[], ["interrupt-1"], ["interrupt-a", "interrupt-b"]]
-)
-async def test_langgraph_server_gateway_resume_sends_an_unlisted_keyed_answer_as_keyed(
-    pending,
-):
-    """An answer keyed by an id the state does not list is not unwrapped onto
-    the pending interrupt, whatever the answer's shape: it goes out keyed, and
-    the server refuses a stale id."""
-    from langgraph.types import Command
-
-    answer = {"decisions": [{"allowed": True}]}
-    gateway, stream = _resume_gateway(*pending)
-    stream.run.respond_reply = {
-        "type": "error",
-        "id": 1,
-        "error": "no_such_interrupt",
-        "message": "Unknown or already-consumed interrupt: stale-interrupt",
-    }
-
-    with pytest.raises(RuntimeError, match=r"refused the answer.*no_such_interrupt"):
-        await _resume(
-            gateway,
-            RunRequest(
-                message=Command(resume={"stale-interrupt": answer}),
-                thread_id="abc12345",
-            ),
-        )
-    assert [respond["input"] for respond in stream.run.responds] == [
-        {"stale-interrupt": answer}
-    ]
-
-
-async def test_langgraph_server_gateway_resume_answers_a_single_key_list_payload():
-    """``{"answers": [...]}`` alone is single-key but not keyed by an id."""
-    from langgraph.types import Command
-
-    gateway, stream = _resume_gateway("interrupt-1")
-
-    await _resume(
-        gateway,
-        RunRequest(message=Command(resume={"answers": ["yes"]}), thread_id="abc12345"),
-    )
-
-    assert [respond["input"] for respond in stream.run.responds] == [
-        {"interrupt-1": {"answers": ["yes"]}}
-    ]
-
-
-async def test_langgraph_server_gateway_resume_keys_a_non_hitl_single_key_payload(
-    caplog,
-):
-    """ask_user resumes ({"status": "cancelled"}) are single-key but keyed by
-    their own schema, not the interrupt id: they answer the pending interrupt
-    without a warning."""
-    from langgraph.types import Command
-
-    gateway, stream = _resume_gateway("interrupt-1")
-
-    with caplog.at_level(logging.WARNING, logger="EvoScientist.gateway.server"):
-        await _resume(
-            gateway,
-            RunRequest(
-                message=Command(resume={"status": "cancelled"}),
-                thread_id="abc12345",
-            ),
-        )
-
-    assert [respond["input"] for respond in stream.run.responds] == [
-        {"interrupt-1": {"status": "cancelled"}}
-    ]
-    assert not [r for r in caplog.records if r.name == "EvoScientist.gateway.server"]
-
-
-async def test_langgraph_server_gateway_resume_matches_one_of_multiple_interrupts():
-    from langgraph.types import Command
-
-    gateway, stream = _resume_gateway("interrupt-a", "interrupt-b")
-
-    await _resume(
-        gateway,
-        RunRequest(
-            message=Command(resume={"interrupt-a": {"decisions": [{"allowed": True}]}}),
-            thread_id="abc12345",
-        ),
-    )
-
-    assert [respond["input"] for respond in stream.run.responds] == [
-        {"interrupt-a": {"decisions": [{"allowed": True}]}}
-    ]
 
 
 _ID_A = "a" * 32
 _ID_B = "b" * 32
+_APPROVE = {"decisions": [{"type": "approve"}]}
+_ANSWERS = {"answers": ["yes"], "status": "answered"}
+
+
+@pytest.mark.parametrize("answered", [1, 2])
+async def test_an_answer_resumes_the_prompts_it_names(answered):
+    answers = dict([(_ID_A, _APPROVE), (_ID_B, _ANSWERS)][:answered])
+    gateway, client = fake_server(_HELLO, state=paused_thread_state(_ID_A, _ID_B))
+
+    assert await server_turn(gateway, Command(resume=answers)) == _HELLO_EVENTS
+
+    (start,) = client.runs.starts
+    assert start["command"] == {"resume": answers}
+    assert "input" not in start
+    # Another task of the paused run can still be at work.
+    assert start["multitask_strategy"] == "enqueue"
+
+
+async def test_server_gateway_resume_carries_the_config_of_a_new_message_run(
+    live_config,
+):
+    """A resume runs with the same per-run config as a new message, read when
+    the answer is sent: a ``/model`` switch made while the thread is parked
+    reaches the resumed run."""
+    live_config.auto_mode = True
+    extra = {
+        "active_teams": ["code-agent"],
+        "rubric_run": {"mode": "thread"},
+        # Stays off the server on a resume too.
+        "hitl_approve_all": True,
+    }
+    gateway, client = fake_server()
+
+    await server_turn(gateway, configurable_extra=extra)
+    client.threads.states[THREAD_ID] = paused_thread_state("interrupt-1")
+    # The session config is mutated in place, as ``/model`` does.
+    live_config.model = "switched-model"
+    await server_turn(gateway, _ANSWER, configurable_extra=extra)
+
+    new_message, resume = (start["config"] for start in client.runs.starts)
+    assert new_message["configurable"]["model"] == "live-model"
+    assert new_message["configurable"]["active_teams"] == ["code-agent"]
+    assert new_message["configurable"]["rubric_run"] == {"mode": "thread"}
+    assert resume == {
+        **new_message,
+        "configurable": {**new_message["configurable"], "model": "switched-model"},
+    }
 
 
 @pytest.mark.parametrize(
-    "pending",
+    "answers",
+    [{_ID_B: _APPROVE}, {_ID_A: _APPROVE, _ID_B: _ANSWERS}],
+    ids=["one", "several"],
+)
+async def test_an_answer_may_wait_for_the_run_that_asked(monkeypatch, answers):
+    """Thread state lists a sub-agent's prompt only once the tasks beside it
+    have finished."""
+    monkeypatch.setattr("EvoScientist.gateway.server._PROMPT_SETTLE_SECONDS", 0)
+    gateway, client = fake_server(
+        [*map(approval_prompt, answers), asyncio.Event()], _HELLO
+    )
+    await server_turn(gateway)
+
+    assert await server_turn(gateway, Command(resume=answers)) == _HELLO_EVENTS
+
+    assert client.runs.starts[1]["command"] == {"resume": answers}
+
+
+async def test_an_answer_never_waits_for_another_run(monkeypatch):
+    """Another client has answered the prompt first. Were its run stopped, a
+    second answer would start its commands again."""
+    monkeypatch.setattr("EvoScientist.gateway.server._PROMPT_SETTLE_SECONDS", 0)
+    gateway, client = fake_server([approval_prompt(_ID_A), asyncio.Event()])
+    await server_turn(gateway)
+    client.threads.states[THREAD_ID] = paused_thread_state(_ID_A)
+    client.runs.rows.append({"run_id": "other", "status": "pending"})
+
+    with pytest.raises(RuntimeError, match="no longer open"):
+        await server_turn(gateway, Command(resume={_ID_A: _APPROVE}))
+
+    assert len(client.runs.starts) == 1
+
+
+@pytest.mark.parametrize(
+    "answer", [{"answers": ["yes"]}, {"status": "cancelled"}, _ANSWERS]
+)
+async def test_an_answer_without_an_id_is_for_the_only_open_prompt(answer, caplog):
+    """The answers of ``ask_user`` are keyed by their own schema."""
+    state = paused_thread_state("interrupt-1")
+    # Only ``id`` names an interrupt in thread state.
+    state["interrupts"].insert(0, {"interrupt_id": "other"})
+    gateway, client = fake_server(state=state)
+
+    await server_turn(gateway, Command(resume=answer))
+
+    (start,) = client.runs.starts
+    assert start["command"] == {"resume": {"interrupt-1": answer}}
+    assert not [r for r in caplog.records if r.name == "EvoScientist.gateway.server"]
+
+
+@pytest.mark.parametrize(
+    ("pending", "answer", "error"),
     [
-        pytest.param([], id="none-listed"),
-        # Thread state lists a sub-graph's interrupt only once its other
-        # tasks finish: the map was once passed whole as this id's answer.
-        pytest.param([_ID_A], id="one-listed"),
-        pytest.param([_ID_A, _ID_B], id="both-listed"),
+        pytest.param([], {"stale": _APPROVE}, "no longer open", id="closed"),
+        pytest.param([_ID_A], {"stale": _APPROVE}, "no longer open", id="another-open"),
+        pytest.param(
+            [_ID_A],
+            {_ID_A: _APPROVE, _ID_B: _ANSWERS},
+            "no longer open",
+            id="half-open",
+        ),
+        pytest.param(
+            [_ID_A], {_ID_A: _APPROVE, "default": {}}, "other keys too", id="mixed-keys"
+        ),
+        pytest.param([_ID_A, _ID_B], _ANSWERS, "2 pending interrupts", id="no-id"),
+        pytest.param([], _ANSWERS, "no pending interrupt", id="nothing-open"),
     ],
 )
-async def test_server_gateway_resume_sends_several_answers_as_one_batch(pending):
-    """#629: answers to several pauses of a stopped run go out as one
-    ``input.respond`` batch, which the server merges into one resume."""
-    from langgraph.types import Command
+async def test_an_answer_that_fits_no_open_prompt_is_refused(pending, answer, error):
+    gateway, client = fake_server(state=paused_thread_state(*pending))
 
-    approve = {"decisions": [{"type": "approve"}]}
-    question = {"answers": ["yes"], "status": "answered"}
-    gateway, stream = _resume_gateway(*pending)
+    with pytest.raises(RuntimeError, match=error):
+        await server_turn(gateway, Command(resume=answer))
 
-    await _resume(
-        gateway,
-        RunRequest(
-            message=Command(resume={_ID_A: approve, _ID_B: question}),
-            thread_id="abc12345",
-        ),
-    )
-
-    (respond,) = stream.run.responds
-    assert respond["input"] == {_ID_A: approve, _ID_B: question}
-    assert respond["namespace"] == [[], []]
-    assert respond["metadata"]["_evoscientist_gateway_request_id"]
-    assert respond["config"]["configurable"]
+    assert client.runs.starts == []
 
 
-async def test_server_gateway_resume_refuses_a_map_mixing_ids_and_other_keys():
-    """A mixed map is neither one id's answer nor a batch: nothing is sent."""
-    from langgraph.types import Command
-
-    gateway, stream = _resume_gateway(_ID_A)
-
-    with pytest.raises(RuntimeError, match="other keys too"):
-        await _resume(
-            gateway,
-            RunRequest(
-                message=Command(resume={_ID_A: {"decisions": []}, "default": {}}),
-                thread_id="abc12345",
-            ),
-        )
-    assert stream.run.responds == []
-
-
-async def test_langgraph_server_gateway_resume_raises_on_unkeyed_multiple_interrupts():
-    from langgraph.types import Command
-
-    gateway, stream = _resume_gateway("interrupt-a", "interrupt-b")
-
-    with pytest.raises(RuntimeError, match="2 pending interrupts"):
-        await _resume(
-            gateway,
-            RunRequest(
-                message=Command(resume={"answers": ["yes"], "status": "answered"}),
-                thread_id="abc12345",
-            ),
-        )
-    assert stream.run.responds == []
-
-
-async def test_server_gateway_resume_skips_a_state_interrupt_without_an_id():
-    """Only interrupts with an ``id`` count as pending (``threads.get_state``
-    shape; ``stream.interrupts`` uses ``interrupt_id``)."""
-    from langgraph.types import Command
-
-    gateway, stream = _resume_gateway("interrupt-1")
-    state = gateway.thread_store.client.threads.states["abc12345"]
-    state["interrupts"].insert(0, {"interrupt_id": "not-a-state-id", "value": {}})
-
-    await _resume(
-        gateway,
-        RunRequest(
-            message=Command(resume={"status": "cancelled"}), thread_id="abc12345"
-        ),
-    )
-
-    assert [respond["input"] for respond in stream.run.responds] == [
-        {"interrupt-1": {"status": "cancelled"}}
-    ]
-
-
-async def test_langgraph_server_gateway_resume_raises_on_no_interrupt():
-    """An unkeyed answer on a thread with nothing pending has nothing to
-    answer: the resume is refused before the command is sent."""
-    from langgraph.types import Command
-
-    gateway, stream = _resume_gateway(
-        interrupts=[{"interrupt_id": "answered-1"}],
-    )
-
-    with pytest.raises(RuntimeError, match="no pending interrupt"):
-        await _resume(
-            gateway,
-            RunRequest(
-                message=Command(resume={"answers": ["yes"], "status": "answered"}),
-                thread_id="abc12345",
-            ),
-        )
-    assert stream.run.responds == []
-
-
-async def test_langgraph_server_gateway_abort_during_subagent_does_not_raise():
-    """aclose() mid-subagent must not raise RuntimeError from yields in finally."""
-    stream = FakeLangGraphThreadStream(
-        "abc12345",
-        events=[
-            {
-                "method": "lifecycle",
-                "params": {
-                    "namespace": ["data-analysis-agent:tool-1"],
-                    "data": {"event": "started"},
-                },
-            },
-            {
-                "method": "messages",
-                "params": {
-                    "namespace": ["data-analysis-agent:tool-1"],
-                    "data": {
-                        "event": "content-block-delta",
-                        "delta": {"type": "text-delta", "text": "partial"},
-                    },
-                },
-            },
-        ],
-    )
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={"abc12345": {"values": {}}},
-        streams={"abc12345": stream},
-    )
-    client = FakeLangGraphClient(threads)
-
-    class _FakeRunsClient:
-        async def list(self, thread_id: str, *, limit: int, offset: int, status: str):
-            return []
-
-        async def cancel_many(self, *, thread_id: str, run_ids):
-            pass
-
-    client.runs = _FakeRunsClient()
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=client),
-    )
-
-    gen = gateway.stream_events(RunRequest(message="hi", thread_id="abc12345"))
-    await gen.__anext__()
-    # Consumer aborts while a subagent is still tracked
-    await gen.aclose()
+# A thread that a failed run left mid-step.
+_STUCK = {"next": ("model",)}
+# Its repair, when no call lacks a result: an end that commits finished writes,
+# no patch, then the closing end.
+_REPAIR = [(THREAD_ID, None, "__end__"), (THREAD_ID, None, "__end__")]
+_CONNECTION_LOST = RuntimeError("provider connection lost")
 
 
 @pytest.mark.parametrize("stops", [True, False])
 async def test_langgraph_server_gateway_clears_stuck_state_after_run_failure(
     monkeypatch, stops
 ):
-    """The repair waits for the cancelled run; one that doesn't stop is left alone."""
-    monkeypatch.setattr("EvoScientist.gateway.server._IDLE_POLL_SECONDS", 0)
+    """The repair waits for the cancelled run, since a busy thread refuses it;
+    one that doesn't stop is left alone, without a warning: nobody stopped it."""
+    monkeypatch.setattr("EvoScientist.gateway.server._IDLE_POLL_SECONDS", 0.01)
     if not stops:
         monkeypatch.setattr("EvoScientist.gateway.server._CANCEL_SECONDS", 0)
 
-    class _FailingStream(FakeLangGraphThreadStream):
-        async def _iter_events(self):
-            for event in self.queued_events:
-                yield event
-            raise RuntimeError("provider connection lost")
+    def stop_soon():
+        (run,) = client.runs.rows
+        stop = functools.partial(run.update, status="interrupted")
+        asyncio.get_running_loop().call_later(0.05, stop)
 
-    failing_stream = _FailingStream(
-        "abc12345",
-        events=[
-            {
-                "method": "messages",
-                "params": {
-                    "namespace": [],
-                    "data": {
-                        "event": "content-block-delta",
-                        "delta": {"type": "text-delta", "text": "partial"},
-                    },
-                },
-            },
-        ],
+    gateway, client = fake_server(
+        [message_delta("partial"), stop_soon, _CONNECTION_LOST], state=_STUCK
     )
-
-    class _StoppingThreadsClient(FakeLangGraphThreadsClient):
-        """Busy, and refusing state writes, until the cancelled run has stopped."""
-
-        busy_reads = 0
-        refused_writes = 0
-
-        async def get(self, thread_id: str):
-            busy = self.busy_reads > 0
-            self.busy_reads -= busy
-            return {"thread_id": thread_id, "status": "busy" if busy else "idle"}
-
-        async def update_state(self, thread_id, values, *, as_node=None):
-            if self.busy_reads:
-                self.refused_writes += 1
-                raise RuntimeError("thread has in-flight runs")
-            return await super().update_state(thread_id, values, as_node=as_node)
-
-    threads = _StoppingThreadsClient(
-        threads=[],
-        states={
-            "abc12345": {
-                "values": {},
-                "next": ("model",),
-            }
-        },
-        streams={"abc12345": failing_stream},
-    )
-    client = FakeLangGraphClient(threads)
-
-    class _FakeRunsClient:
-        async def list(self, thread_id: str, *, limit: int, offset: int, status: str):
-            return []
-
-        async def cancel_many(self, *, thread_id: str, run_ids):
-            threads.busy_reads = 2 if stops else 10**6
-
-    client.runs = _FakeRunsClient()
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=client),
-    )
+    client.runs.stops = False
+    warned = MagicMock()
 
     with pytest.raises(RuntimeError, match="provider connection lost"):
-        async for _event in gateway.stream_events(
-            RunRequest(message="hi", thread_id="abc12345")
-        ):
-            pass
+        await server_turn(gateway, on_stop_unconfirmed=warned)
 
-    assert threads.state_updates == (_repair_updates("abc12345") if stops else [])
-    assert threads.refused_writes == 0
+    assert client.threads.state_updates == (_REPAIR if stops else [])
+    warned.assert_not_called()
 
 
 async def test_server_gateway_failure_closes_unanswered_calls_in_sdk_state():
@@ -2728,12 +1530,6 @@ async def test_server_gateway_failure_closes_unanswered_calls_in_sdk_state():
     keeps the finished call and closes the others, invalid calls included, with
     the interrupted result."""
     from EvoScientist.middleware.tool_history_repair import _INTERRUPTED_RESULT
-
-    class _FailingStream(FakeLangGraphThreadStream):
-        async def _iter_events(self):
-            for event in self.queued_events:
-                yield event
-            raise RuntimeError("provider connection lost")
 
     calls = [
         {
@@ -2744,60 +1540,33 @@ async def test_server_gateway_failure_closes_unanswered_calls_in_sdk_state():
         }
         for i, p in enumerate(["a.py", "b.py", "c.py"], start=1)
     ]
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={
-            "abc12345": {
-                "values": {
-                    "messages": [
-                        {"type": "human", "content": "apply", "id": "h1"},
-                        {
-                            "type": "ai",
-                            "content": "",
-                            "id": "a1",
-                            "tool_calls": calls,
-                            "invalid_tool_calls": [
-                                {
-                                    "name": "slow_edit",
-                                    "args": "{",
-                                    "id": "call_4",
-                                    "error": "bad json",
-                                }
-                            ],
-                        },
-                        {
-                            "type": "tool",
-                            "content": "edited a.py",
-                            "tool_call_id": "call_1",
-                            "id": "t1",
-                        },
-                    ]
-                },
-                "next": ("tools", "tools"),
-            }
+    invalid = {"name": "slow_edit", "args": "{", "id": "call_4", "error": "bad json"}
+    messages = [
+        {"type": "human", "content": "apply", "id": "h1"},
+        {
+            "type": "ai",
+            "content": "",
+            "id": "a1",
+            "tool_calls": calls,
+            "invalid_tool_calls": [invalid],
         },
-        streams={"abc12345": _FailingStream("abc12345", events=[])},
+        {
+            "type": "tool",
+            "content": "edited a.py",
+            "tool_call_id": "call_1",
+            "id": "t1",
+        },
+    ]
+    gateway, client = fake_server(
+        [_CONNECTION_LOST],
+        state={"values": {"messages": messages}, "next": ("tools", "tools")},
     )
-    client = FakeLangGraphClient(threads)
-
-    class _FakeRunsClient:
-        async def list(self, thread_id: str, *, limit: int, offset: int, status: str):
-            return []
-
-        async def cancel_many(self, *, thread_id: str, run_ids):
-            pass
-
-    client.runs = _FakeRunsClient()
-    gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
 
     with pytest.raises(RuntimeError, match="provider connection lost"):
-        async for _event in gateway.stream_events(
-            RunRequest(message="hi", thread_id="abc12345")
-        ):
-            pass
+        await server_turn(gateway)
 
-    first, patch_update, last = threads.state_updates
-    assert first == last == ("abc12345", None, "__end__")
+    first, patch_update, last = client.threads.state_updates
+    assert first == last == (THREAD_ID, None, "__end__")
     _, values, as_node = patch_update
     assert as_node == "tools"
     assert [(m.tool_call_id, m.status, m.content) for m in values["messages"]] == [
@@ -2807,424 +1576,152 @@ async def test_server_gateway_failure_closes_unanswered_calls_in_sdk_state():
     ]
 
 
-async def test_server_gateway_failure_on_a_deleted_thread_repairs_nothing(
-    caplog: pytest.LogCaptureFixture,
-):
+async def test_server_gateway_failure_on_a_deleted_thread_repairs_nothing(caplog):
     """A thread deleted (e.g. from the WebUI) while its turn fails is left be,
     without a WARNING."""
-    states = {"abc12345": {"values": {}, "next": ("tools",)}}
-
-    class _DeletedThenFailingStream(FakeLangGraphThreadStream):
-        async def _iter_events(self):
-            states.clear()
-            raise RuntimeError("provider connection lost")
-            yield  # pragma: no cover
-
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states=states,
-        streams={"abc12345": _DeletedThenFailingStream("abc12345", events=[])},
+    gateway, client = fake_server(
+        [lambda: client.threads.states.clear(), _CONNECTION_LOST], state=_STUCK
     )
-    client = FakeLangGraphClient(threads)
 
-    class _FakeRunsClient:
-        async def list(self, thread_id: str, *, limit: int, offset: int, status: str):
-            return []
+    with pytest.raises(RuntimeError, match="provider connection lost"):
+        await server_turn(gateway)
 
-        async def cancel_many(self, *, thread_id: str, run_ids):
-            pass
-
-    client.runs = _FakeRunsClient()
-    gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
-
-    with caplog.at_level("WARNING"):
-        with pytest.raises(RuntimeError, match="provider connection lost"):
-            async for _event in gateway.stream_events(
-                RunRequest(message="hi", thread_id="abc12345")
-            ):
-                pass
-
-    assert threads.state_updates == []
+    assert client.threads.state_updates == []
     assert "repair" not in caplog.text
     assert "recover" not in caplog.text
 
 
-def _run_lifecycle(phase: str, *, namespace=(), error=None) -> dict[str, Any]:
-    data: dict[str, Any] = {"event": phase}
-    if error is not None:
-        data["error"] = error
-    return {
-        "method": "lifecycle",
-        "params": {"namespace": list(namespace), "data": data},
-    }
+def _other_run() -> dict[str, Any]:
+    """An active run that another client started."""
+    metadata = {"_evoscientist_gateway_request_id": "other"}
+    return {"run_id": "other-run", "status": "running", "metadata": metadata}
 
 
-@pytest.mark.parametrize("hidden", [False, True], ids=["server-error", "hidden-error"])
+@pytest.mark.parametrize("server_error", ["boom", "An internal error occurred", ""])
 @pytest.mark.parametrize(
     "other_run_active", [False, True], ids=["idle", "other-run-active"]
 )
 async def test_langgraph_server_gateway_reports_a_failed_server_run_as_an_error(
-    hidden, other_run_active
+    server_error, other_run_active
 ):
     """A run that raises on the server ends the turn with an error, not done,
     without cancelling the run that has already ended; the thread is repaired
     unless another request's run is still active."""
     from EvoScientist.langgraph_dev.manager import RUNTIME
 
-    server_error = "An internal error occurred" if hidden else "RuntimeError('boom')"
     expected = (
-        f"Run failed on the server; the cause is in {RUNTIME.log_file}"
-        if hidden
-        else "Run failed: RuntimeError('boom')"
+        "Run failed: boom"
+        if server_error == "boom"
+        else f"Run failed on the server; the cause is in {RUNTIME.log_file}"
     )
-    stream = FakeLangGraphThreadStream(
-        "abc12345",
-        events=[
-            {
-                "method": "messages",
-                "params": {
-                    "namespace": [],
-                    "data": {
-                        "event": "content-block-delta",
-                        "delta": {"type": "text-delta", "text": "partial"},
-                    },
-                },
-            },
-            _run_lifecycle("failed", error=server_error),
-        ],
-    )
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={"abc12345": {"values": {}, "next": ("boom",)}},
-        streams={"abc12345": stream},
-    )
-    client = FakeLangGraphClient(threads)
-    cancel_calls: list[list[str]] = []
+    failed = stream_part("error", {"error": "ValueError", "message": server_error})
+    script: list[Any] = [message_delta("partial"), failed]
 
-    class _EndedRunsClient:
-        async def list(self, thread_id: str, *, limit: int, offset: int, status: str):
-            if other_run_active and status == "running" and offset == 0:
-                return [{"run_id": "other-run", "status": "running"}]
-            return []
+    def another_client_starts():
+        other = _other_run()
+        client.runs.rows.append(other)
+        end = functools.partial(other.update, status="success")
+        asyncio.get_running_loop().call_later(0.05, end)
 
-        async def cancel_many(self, *, thread_id: str, run_ids):
-            cancel_calls.append(list(run_ids))
-
-    client.runs = _EndedRunsClient()
-    gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
-
-    events: list[dict[str, Any]] = []
-
-    async def collect() -> None:
-        async for event in gateway.stream_events(
-            RunRequest(message="hi", thread_id="abc12345")
-        ):
-            events.append(event)
+    if other_run_active:
+        script.insert(0, another_client_starts)
+    gateway, client = fake_server(script, state=_STUCK)
+    shown: list[dict[str, Any]] = []
 
     with pytest.raises(RuntimeError) as raised:
-        await collect()
+        await server_turn(gateway, shown=shown)
 
     assert str(raised.value) == expected
-    types = [event["type"] for event in events]
-    assert "done" not in types
-    (error,) = [event for event in events if event["type"] == "error"]
-    assert error["message"] == expected
-    assert cancel_calls == []
-    assert threads.state_updates == (
-        [] if other_run_active else _repair_updates("abc12345")
-    )
+    assert [event["type"] for event in shown] == ["text", "error"]
+    assert shown[-1]["message"] == expected
+    assert client.runs.cancelled == []
+    assert client.threads.state_updates == ([] if other_run_active else _REPAIR)
+
+
+async def test_a_run_that_another_client_stopped_ends_the_turn_quietly():
+    stopped = stream_part("error", {"error": "UserInterrupt", "message": "stopped"})
+    gateway, client = fake_server([message_delta("partial"), stopped])
+
+    events = await server_turn(gateway)
+
+    assert [event["type"] for event in events] == ["text", "done"]
+    assert client.runs.cancelled == []
 
 
 @pytest.mark.parametrize(
-    "event",
+    ("failure", "attempted"),
     [
-        _run_lifecycle("completed"),
-        _run_lifecycle("failed", namespace=["research-agent:tool-1"], error="x"),
-    ],
-    ids=["root-completed", "subagent-failed"],
-)
-async def test_langgraph_server_gateway_finishes_normally_without_a_root_failure(
-    event,
-):
-    """Only a root-namespace failure fails the turn: a completed run, or a
-    sub-agent whose own run failed, still ends with done."""
-    stream = FakeLangGraphThreadStream("abc12345", events=[event])
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={"abc12345": {"values": {}}},
-        streams={"abc12345": stream},
-    )
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=FakeLangGraphClient(threads))
-    )
-
-    events = [
-        event
-        async for event in gateway.stream_events(
-            RunRequest(message="hi", thread_id="abc12345")
-        )
-    ]
-
-    types = [event["type"] for event in events]
-    assert types[-1] == "done"
-    assert "error" not in types
-    assert threads.state_updates == []
-
-
-@pytest.mark.parametrize(
-    "failure",
-    [
-        "registration",
-        "input",
-        "resume-validation",
-        "non-resume-command",
-        "unmatched-id-keyed",
-        "wrong-hitl-id",
-        "refused-unlisted-id",
-        "start",
-        "resume-start",
-        "multi-resume-start",
+        ("registration", False),
+        ("input", False),
+        ("refused-answer", False),
+        ("non-resume-command", False),
+        ("start", True),
+        ("resume-start", True),
     ],
 )
 async def test_state_repair_requires_this_request_to_attempt_a_run(
-    monkeypatch, failure
+    monkeypatch, failure, attempted
 ):
-    from langgraph.types import Command
+    message: Any = "hi"
+    if failure == "refused-answer":
+        message = Command(resume={"stale": _APPROVE})
+    elif failure == "non-resume-command":
+        message = Command(update={"configurable": {"model": "test"}})
+    elif failure == "resume-start":
+        message = _ANSWER
 
-    stream = FakeLangGraphThreadStream("thread", events=[])
-    state: dict[str, Any] = {"values": {}, "next": ("model",)}
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={"thread": state},
-        streams={"thread": stream},
-    )
-    client = FakeLangGraphClient(threads)
+    # An answer that the server took consumed the pause.
+    def accepted():
+        client.threads.states[THREAD_ID].pop("interrupts", None)
 
-    class _FakeRunsClient:
-        async def list(self, thread_id: str, *, limit: int, offset: int, status: str):
-            return []
-
-        async def cancel_many(self, *, thread_id: str, run_ids):
-            pass
-
-    client.runs = _FakeRunsClient()
-    gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
-    message = "hi"
+    gateway, client = _server_for(message, [accepted, _CONNECTION_LOST], state=_STUCK)
     if failure == "registration":
-        threads.create = AsyncMock(side_effect=RuntimeError("before run"))
+        client.threads.create = AsyncMock(side_effect=RuntimeError("before run"))
     elif failure == "input":
         monkeypatch.setattr(
             "EvoScientist.gateway.server.build_agent_stream_input",
             AsyncMock(side_effect=RuntimeError("before run")),
         )
-    elif failure == "resume-validation":
-        message = Command(resume={"answer": "yes"})
-    elif failure == "non-resume-command":
-        message = Command(update={"configurable": {"model": "test"}})
-    elif failure in {"unmatched-id-keyed", "wrong-hitl-id", "refused-unlisted-id"}:
-        # An id the state does not list goes to the server, which refuses it
-        # and starts no run; with nothing listed, a repair would clear ``next``.
-        if failure != "refused-unlisted-id":
-            state["interrupts"] = [{"id": "first"}]
-        if failure == "unmatched-id-keyed":
-            state["interrupts"].append({"id": "second"})
-        message = Command(resume={"wrong": {"decisions": [{"type": "approve"}]}})
-        stream.run.respond_reply = {
-            "type": "error",
-            "id": 1,
-            "error": "no_such_interrupt",
-            "message": "Unknown or already-consumed interrupt: wrong",
-        }
-    elif failure == "start":
-        stream.run.start = AsyncMock(side_effect=RuntimeError("start attempted"))
-    else:
-        state["interrupts"] = [{"id": "first"}]
-        if failure == "multi-resume-start":
-            state["interrupts"].append({"id": "second"})
-        message = Command(resume={"first": {"decisions": [{"type": "approve"}]}})
 
-        async def resume_then_fail(params):
-            # The resumed run consumed the pause, then failed mid-step.
-            state.pop("interrupts")
-            raise RuntimeError("start attempted")
-
-        stream.run.respond_command = resume_then_fail
     with pytest.raises(RuntimeError):
-        async for _ in gateway.stream_events(
-            RunRequest(message=message, thread_id="thread")
-        ):
-            pass
-    expected = (
-        _repair_updates("thread")
-        if failure in {"start", "resume-start", "multi-resume-start"}
-        else []
-    )
-    assert threads.state_updates == expected
+        await server_turn(gateway, message)
+
+    assert bool(client.runs.starts) is attempted
+    assert client.threads.state_updates == (_REPAIR if attempted else [])
 
 
 async def test_langgraph_server_gateway_repairs_state_when_consumer_closes_after_error_event():
     """A consumer that stops iterating once it has the error event triggers
     GeneratorExit at the yield - the repair must already have run."""
+    gateway, client = fake_server([_CONNECTION_LOST], state=_STUCK)
+    gen = gateway.stream_events(RunRequest(message="hi", thread_id=THREAD_ID))
 
-    class _FailingStream(FakeLangGraphThreadStream):
-        async def _iter_events(self):
-            for event in self.queued_events:
-                yield event
-            raise RuntimeError("provider connection lost")
-
-    failing_stream = _FailingStream(
-        "abc12345",
-        events=[],
-    )
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={
-            "abc12345": {
-                "values": {},
-                "next": ("model",),
-            }
-        },
-        streams={"abc12345": failing_stream},
-    )
-    client = FakeLangGraphClient(threads)
-
-    class _FakeRunsClient:
-        async def list(self, thread_id: str, *, limit: int, offset: int, status: str):
-            return []
-
-        async def cancel_many(self, *, thread_id: str, run_ids):
-            pass
-
-    client.runs = _FakeRunsClient()
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=client),
-    )
-
-    gen = gateway.stream_events(RunRequest(message="hi", thread_id="abc12345"))
-    async for event in gen:
-        assert event["type"] == "error"
-        break  # consumer abandons the generator after the error event
+    assert (await anext(gen))["type"] == "error"
     await gen.aclose()
 
-    assert threads.state_updates == [
-        *_repair_updates("abc12345"),
-    ]
+    assert client.threads.state_updates == _REPAIR
 
 
 async def test_langgraph_server_gateway_preserves_hitl_interrupt_after_run_failure():
-    class _FailingStream(FakeLangGraphThreadStream):
-        async def _iter_events(self):
-            for event in self.queued_events:
-                yield event
-            raise RuntimeError("provider connection lost")
+    """The run paused, but its prompt did not arrive."""
 
-    failing_stream = _FailingStream(
-        "abc12345",
-        events=[
-            {
-                "method": "messages",
-                "params": {
-                    "namespace": [],
-                    "data": {
-                        "event": "content-block-delta",
-                        "delta": {"type": "text-delta", "text": "partial"},
-                    },
-                },
-            },
-        ],
-    )
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={
-            "abc12345": {
-                "values": {},
-                "next": ("model",),
-                "interrupts": [
-                    {"id": "hitl-interrupt-1", "value": None},
-                ],
-            }
-        },
-        streams={"abc12345": failing_stream},
-        paused_by_run=True,
-    )
-    client = FakeLangGraphClient(threads)
+    def pause():
+        client.threads.states[THREAD_ID]["interrupts"] = [{"id": "i-1", "value": None}]
 
-    class _FakeRunsClient:
-        async def list(self, thread_id: str, *, limit: int, offset: int, status: str):
-            return []
-
-        async def cancel_many(self, *, thread_id: str, run_ids):
-            pass
-
-    client.runs = _FakeRunsClient()
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=client),
-    )
+    gateway, client = fake_server([pause, _CONNECTION_LOST], state=_STUCK)
 
     with pytest.raises(RuntimeError, match="provider connection lost"):
-        async for _event in gateway.stream_events(
-            RunRequest(message="hi", thread_id="abc12345")
-        ):
-            pass
+        await server_turn(gateway)
 
-    assert threads.state_gets.count("abc12345") >= 2
-    assert threads.state_updates == []
+    assert client.threads.state_updates == []
 
 
-async def test_langgraph_server_gateway_repair_swallows_update_state_failure(
-    caplog: pytest.LogCaptureFixture,
-):
-    class _FailingStream(FakeLangGraphThreadStream):
-        async def _iter_events(self):
-            for event in self.queued_events:
-                yield event
-            raise RuntimeError("provider connection lost")
+async def test_langgraph_server_gateway_repair_swallows_update_state_failure(caplog):
+    gateway, client = fake_server([_CONNECTION_LOST], state=_STUCK)
+    client.threads.update_state = AsyncMock(side_effect=RuntimeError("reset"))
 
-    failing_stream = _FailingStream(
-        "abc12345",
-        events=[
-            {
-                "method": "messages",
-                "params": {
-                    "namespace": [],
-                    "data": {
-                        "event": "content-block-delta",
-                        "delta": {"type": "text-delta", "text": "partial"},
-                    },
-                },
-            },
-        ],
-    )
-
-    class _FailingUpdateThreadsClient(FakeLangGraphThreadsClient):
-        async def update_state(self, thread_id, values, *, as_node=None):
-            raise RuntimeError("repair-time connection reset")
-
-    threads = _FailingUpdateThreadsClient(
-        threads=[],
-        states={"abc12345": {"values": {}, "next": ("model",)}},
-        streams={"abc12345": failing_stream},
-    )
-    client = FakeLangGraphClient(threads)
-
-    class _FakeRunsClient:
-        async def list(self, thread_id: str, *, limit: int, offset: int, status: str):
-            return []
-
-        async def cancel_many(self, *, thread_id: str, run_ids):
-            pass
-
-    client.runs = _FakeRunsClient()
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=client),
-    )
-
-    with caplog.at_level("WARNING", logger="EvoScientist.stream.events"):
-        with pytest.raises(RuntimeError, match="provider connection lost"):
-            async for _event in gateway.stream_events(
-                RunRequest(message="hi", thread_id="abc12345")
-            ):
-                pass
+    with pytest.raises(RuntimeError, match="provider connection lost"):
+        await server_turn(gateway)
 
     assert any(
         record.name == "EvoScientist.stream.events"
@@ -3238,235 +1735,120 @@ async def test_langgraph_server_gateway_repair_swallows_update_state_failure(
     [
         ("interrupted", None),
         ("running", None),
-        ("success", "gone"),
-        (None, "gone"),
-        ("running", "gone"),
-        ("running", "offline"),
+        ("success", not_found()),
+        (None, not_found()),
+        ("running", not_found()),
+        ("running", ConnectionError("cancel failed")),
     ],
+    ids=["stopped", "goes-on", "over", "deleted", "still-listed", "offline"],
 )
 async def test_langgraph_server_gateway_cancels_only_its_run_on_consumer_abort(
     monkeypatch, caplog, status, cancel_error
 ):
+    """Also in the middle of a sub-agent's work, which gets no end event then."""
     monkeypatch.setattr("EvoScientist.gateway.server._CANCEL_SECONDS", 0.05)
-    stream = FakeLangGraphThreadStream(
-        "abc12345",
-        events=[
-            {
-                "method": "messages",
-                "params": {
-                    "namespace": [],
-                    "data": {
-                        "event": "content-block-delta",
-                        "delta": {"type": "text-delta", "text": "partial"},
-                    },
-                },
-            },
-        ],
-    )
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={"abc12345": {"values": {}}},
-        streams={"abc12345": stream},
-    )
-    client = FakeLangGraphClient(threads)
+    gateway, client = fake_server([FakeSubagent(("tools:1",)).started()])
+    cancelled: list[tuple[str, list[str]]] = []
 
-    cancel_calls: list[tuple[str, list[str]]] = []
+    async def cancel_many(*, thread_id, run_ids):
+        cancelled.append((thread_id, list(run_ids)))
+        (run,) = client.runs.rows
+        run["status"] = status
+        if status is None:
+            client.runs.rows.clear()
+        if cancel_error is not None:
+            raise cancel_error
 
-    class _FakeRunsClient:
-        async def list(self, thread_id: str, *, limit: int, offset: int, status: str):
-            if status == "running":
-                return [
-                    {"run_id": "run-1", "status": "running"},
-                    {"run_id": "other-run", "status": "running"},
-                ]
-            return []
-
-        async def cancel_many(self, *, thread_id: str, run_ids):
-            cancel_calls.append((thread_id, list(run_ids)))
-            if cancel_error == "gone":
-                raise _cancel_not_found()
-            if cancel_error:
-                raise ConnectionError("cancel failed")
-
-        async def get(self, thread_id, run_id):
-            if status is None:
-                raise _cancel_not_found()
-            return {"status": status if run_id == "run-1" else "running"}
-
-    client.runs = _FakeRunsClient()
-
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=client),
-    )
-
+    client.runs.cancel_many = cancel_many
     warned = asyncio.Event()
     gen = gateway.stream_events(
-        RunRequest(message="hi", thread_id="abc12345", on_stop_unconfirmed=warned.set)
+        RunRequest(message="hi", thread_id=THREAD_ID, on_stop_unconfirmed=warned.set)
     )
-    await gen.__anext__()
+
+    assert (await anext(gen))["type"] == "subagent_start"
     await gen.aclose()
 
-    assert cancel_calls == [("abc12345", ["run-1"])]
+    assert cancelled == [(THREAD_ID, ["run-1"])]
     assert warned.is_set() == (status == "running")
-    if cancel_error == "gone":
+    if isinstance(cancel_error, NotFoundError):
         assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
-_PAUSE_VALUE = {
-    "action_requests": [{"name": "execute", "args": {"command": "ls"}, "id": "t-1"}],
-    "review_configs": [{"action_name": "execute", "allowed_decisions": ["approve"]}],
-}
-_RESUME_DECISIONS = {"decisions": [{"type": "approve"}]}
-
-
-_ROOT_PAUSES = {
-    "input.requested": {
-        "method": "input.requested",
-        "params": {
-            "namespace": [],
-            "data": {"interrupt_id": "interrupt-2", "payload": _PAUSE_VALUE},
-        },
-        "event_id": "2-0",
-    },
-    "interrupted": {
-        "method": "lifecycle",
-        "params": {"namespace": [], "data": {"event": "interrupted"}},
-        "event_id": "2-0",
-    },
-}
-
-
-@pytest.mark.parametrize("resume", [False, True], ids=["new-message", "resume"])
-@pytest.mark.parametrize(
-    "pause",
-    [
-        # The envelope's prompt is emitted inside the loop, before the run is
-        # marked completed: only the ``emitted_interrupt`` gate keeps it.
-        "input.requested",
-        # A pause with no prompt in its envelope is read from state after the
-        # loop, once the run is marked completed: this case pins that ordering.
-        "interrupted",
-    ],
-)
-async def test_server_gateway_does_not_cancel_a_run_paused_at_an_interrupt(
-    resume, pause
-):
+@_message_or_answer
+async def test_server_gateway_does_not_cancel_a_run_paused_at_an_interrupt(message):
     """A consumer that stops at the interrupt event must leave the paused run alone."""
-    from langgraph.types import Command
+    gateway, client = _server_for(message, [approval_prompt("interrupt-2")])
+    gen = gateway.stream_events(RunRequest(message=message, thread_id=THREAD_ID))
 
-    stream = FakeLangGraphThreadStream("abc12345", events=[_ROOT_PAUSES[pause]])
-    # The ``interrupted`` cases read the pause from here.
-    paused_at_2 = [{"id": "interrupt-2", "value": _PAUSE_VALUE}]
-    state = {"values": {}, "next": ("tools",), "interrupts": paused_at_2}
-    if resume:
-        state["interrupts"] = [{"id": "interrupt-1"}]
-        respond = stream.run.respond_command
-
-        async def respond_and_pause(params):
-            # The resumed run pauses again on a new interrupt.
-            reply = await respond(params)
-            state["interrupts"] = paused_at_2
-            return reply
-
-        stream.run.respond_command = respond_and_pause
-    threads = FakeLangGraphThreadsClient(
-        threads=[{"thread_id": "abc12345", "metadata": {"graph_id": "EvoScientist"}}],
-        states={"abc12345": state},
-        streams={"abc12345": stream},
-        paused_by_run=not resume,
-    )
-    client = FakeLangGraphClient(threads)
-    gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
-    message = Command(resume={"interrupt-1": _RESUME_DECISIONS}) if resume else "hi"
-
-    pause_owner = TurnPause()
-    gen = gateway.stream_events(
-        RunRequest(message=message, thread_id="abc12345", turn_pause=pause_owner)
-    )
-    interrupt = None
-    async for event in gen:
-        if event["type"] == "interrupt":
-            interrupt = event
-            break
+    assert (await anext(gen))["interrupt_id"] == "interrupt-2"
     await gen.aclose()
 
-    assert interrupt is not None
-    assert interrupt["interrupt_id"] == "interrupt-2"
-    # The finally would cancel the run by its id if the gate let it.
     assert client.runs.cancelled == []
-    assert pause_owner.run_id == stream.run.run_id
 
 
-@pytest.mark.parametrize("ours_active", [True, False], ids=["active", "finished"])
-async def test_server_gateway_cancels_a_resume_without_run_id_by_its_request_id(
-    ours_active, monkeypatch
+@_message_or_answer
+@pytest.mark.parametrize("failure", ["timeout", "cancel"])
+@pytest.mark.parametrize("has_neighbour", [False, True])
+async def test_server_gateway_cleans_up_a_run_accepted_before_its_reply(
+    message, failure, has_neighbour, monkeypatch
 ):
-    """A resume whose command reply was lost is found by its request id, not
-    confused with another client's identical approval."""
-    from langgraph.types import Command
-
-    stream = FakeLangGraphThreadStream("abc12345", events=[_root_text_delta("partial")])
-    respond = stream.run.respond_command
-
-    async def respond_and_lose_the_reply(params):
-        await respond(params)
-        raise ConnectionError("reply lost")
-
-    stream.run.respond_command = respond_and_lose_the_reply
-    threads = FakeLangGraphThreadsClient(
-        states={"abc12345": paused_thread_state("interrupt-1")},
-        streams={"abc12345": stream},
-    )
-    client = FakeLangGraphClient(threads)
-    cancel_calls: list[tuple[str, list[str]]] = []
+    """The run is found by its request id, and another client's left alone."""
+    # One run per page, so that ours is not on the first.
     monkeypatch.setattr("EvoScientist.gateway.server._RUN_LOOKUP_PAGE_SIZE", 1)
-    answer = {"interrupt-1": {"decisions": [{"type": "approve"}]}}
+    accepted = asyncio.Event()
 
-    class _FakeRunsClient:
-        async def list(self, thread_id: str, *, limit: int, offset: int, status: str):
-            runs = [
-                {
-                    "run_id": "identical-resume",
-                    "status": "running",
-                    "metadata": {"_evoscientist_gateway_request_id": "other"},
-                    "kwargs": {"command": {"resume": answer}},
-                }
-            ]
-            if stream.run.responds and ours_active:
-                runs.append(
-                    {
-                        "run_id": "our-resume",
-                        "status": "pending",
-                        "metadata": stream.run.responds[0]["metadata"],
-                        "kwargs": {"command": {"resume": answer}},
-                    }
-                )
-            return [run for run in runs if run["status"] == status][
-                offset : offset + limit
-            ]
+    def accept():
+        # The answer consumed the pause; the run is left mid-step.
+        client.threads.states[THREAD_ID].pop("interrupts", None)
+        if has_neighbour:
+            client.runs.rows.append(_other_run())
+        accepted.set()
 
-        async def cancel_many(self, *, thread_id: str, run_ids):
-            cancel_calls.append((thread_id, list(run_ids)))
+    lost = TimeoutError("no reply") if failure == "timeout" else asyncio.Event()
+    gateway, client = _server_for(message, [accept, lost], state=_STUCK)
+    client.runs.announces = False
+    gen = gateway.stream_events(RunRequest(message=message, thread_id=THREAD_ID))
+    if failure == "timeout":
+        assert (await anext(gen))["type"] == "error"
+    else:
+        pending = asyncio.create_task(anext(gen))
+        await asyncio.wait_for(accepted.wait(), timeout=2)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
 
-    client.runs = _FakeRunsClient()
-    gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
-
-    gen = gateway.stream_events(
-        RunRequest(message=Command(resume=answer), thread_id="abc12345")
+    # On the error path this must already hold before the first yield, since
+    # the consumer may abandon the generator as soon as it receives the error.
+    assert client.runs.cancelled == [(THREAD_ID, ["run-1"])]
+    assert client.threads.state_updates == (
+        _REPAIR if failure == "timeout" and not has_neighbour else []
     )
-    assert (await gen.__anext__())["type"] == "error"
     await gen.aclose()
+    assert client.runs.cancelled == [(THREAD_ID, ["run-1"])]
 
-    assert cancel_calls == ([("abc12345", ["our-resume"])] if ours_active else [])
+
+async def test_a_stop_while_a_message_waits_for_the_thread_has_no_run_to_stop():
+    waits = asyncio.Event()
+    sink = MagicMock(**{"emit_notice.side_effect": lambda text: waits.set()})
+    gateway, client = fake_server(events=sink)
+    client.runs.rows.append(_other_run())
+    warned = MagicMock()
+
+    turn = asyncio.create_task(server_turn(gateway, on_stop_unconfirmed=warned))
+    await asyncio.wait_for(waits.wait(), 5)
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+
+    assert client.runs.cancelled == []
+    warned.assert_not_called()
 
 
 async def test_interrupting_stop_confirmation_warns_and_propagates():
-    stream = FakeLangGraphThreadStream("thread", events=[_root_text_delta("partial")])
-    client = FakeLangGraphClient(FakeLangGraphThreadsClient(streams={"thread": stream}))
-    gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
+    gateway, client = fake_server(_HELLO)
     warned = MagicMock()
     gen = gateway.stream_events(
-        RunRequest(message="hi", thread_id="thread", on_stop_unconfirmed=warned)
+        RunRequest(message="hi", thread_id=THREAD_ID, on_stop_unconfirmed=warned)
     )
     await anext(gen)
     client.runs.get = AsyncMock(side_effect=asyncio.CancelledError)
@@ -3476,494 +1858,117 @@ async def test_interrupting_stop_confirmation_warns_and_propagates():
 
 
 @pytest.mark.parametrize("resume_status", [None, "pending", "running"])
-@pytest.mark.parametrize("confirmed", [True, False])
+@pytest.mark.parametrize(
+    ("confirmed", "alone"), [(True, True), (True, False), (False, True)]
+)
 async def test_terminal_stop_before_resume_events_only_stops_this_turn(
-    monkeypatch, caplog, resume_status, confirmed
+    monkeypatch, caplog, resume_status, confirmed, alone
 ):
-    from langgraph.types import Command
-
-    stream = FakeLangGraphThreadStream("thread", events=[], live_limit=0)
-    # The resume may already be running even though its first event is late.
-    stream.run.status = resume_status
-    paused = {
-        "run_id": "paused",
-        "status": "running" if resume_status != "running" else "success",
-    }
-    other = {"run_id": "other-client", "status": "pending"}
-    stream.run.earlier_runs.extend([paused, other])
-    state = paused_thread_state("interrupt-1")
-    state["values"] = {"messages": []}
-    threads = FakeLangGraphThreadsClient(
-        threads=[{"thread_id": "thread", "status": "busy"}],
-        states={"thread": state},
-        streams={"thread": stream},
-    )
+    """Before the answer is sent, while its run waits behind the paused one, or
+    once that one is over and the answer's run works. The pause is closed once
+    nothing works on the thread any more."""
+    monkeypatch.setattr("EvoScientist.gateway.server._CANCEL_SECONDS", 0.05)
+    monkeypatch.setattr("EvoScientist.gateway.server._PROMPT_SETTLE_SECONDS", 0)
+    close = AsyncMock()
+    monkeypatch.setattr("EvoScientist.backends.close_parked_checkpoint", close)
     reached = asyncio.Event()
-    if resume_status is None:
+    other = {"run_id": "other-client", "status": "pending"}
 
-        async def reading_status(thread_id):
-            reached.set()
+    def reach():
+        if not alone:
+            client.runs.rows.append(other)
+        reached.set()
+
+    def start():
+        client.runs.rows[-1]["status"] = resume_status
+        reach()
+
+    gateway, client = fake_server(
+        [approval_prompt(_ID_A), asyncio.Event()], [start, asyncio.Event()]
+    )
+    client.runs.stops = confirmed
+    await server_turn(gateway)
+    client.threads.states[THREAD_ID] = paused_thread_state(_ID_A)
+    if resume_status == "running":
+        client.runs.rows[0]["status"] = "success"
+    elif resume_status is None:
+
+        async def read_state(thread_id):
+            reach()
             await asyncio.Event().wait()
 
-        threads.get = reading_status
-
-    client = FakeLangGraphClient(threads)
-    gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
-    monkeypatch.setattr("EvoScientist.gateway.server._CANCEL_SECONDS", 0.05)
-    cancel_many = client.runs.cancel_many
-
-    async def cancel(*, thread_id, run_ids):
-        await cancel_many(thread_id=thread_id, run_ids=run_ids)
-        if confirmed:
-            for run_id in run_ids:
-                run = await client.runs.get(thread_id, run_id)
-                if run["status"] in {"pending", "running"}:
-                    run["status"] = "interrupted"
-
-    client.runs.cancel_many = cancel
+        client.threads.get_state = read_state
     warned = asyncio.Event()
-    request = RunRequest(
-        message=Command(resume={"interrupt-1": {"decisions": [{"type": "approve"}]}}),
-        thread_id="thread",
-        on_stop_unconfirmed=warned.set,
-        turn_pause=TurnPause(run_id="paused"),
+    gen = gateway.stream_events(
+        RunRequest(
+            message=Command(resume={_ID_A: _APPROVE}),
+            thread_id=THREAD_ID,
+            on_stop_unconfirmed=warned.set,
+        )
     )
-    gen = gateway.stream_events(request)
     task = asyncio.create_task(anext(gen))
-    await asyncio.wait_for((stream.run.started if resume_status else reached).wait(), 3)
+    await asyncio.wait_for(reached.wait(), 3)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    cancelled = [rid for _, ids in client.runs.cancelled for rid in ids]
-    assert cancelled == (["run-1", "paused"] if resume_status else ["paused"])
+
+    cancelled = [run_id for _, run_ids in client.runs.cancelled for run_id in run_ids]
+    assert cancelled == (["run-2", "run-1"] if resume_status else ["run-1"])
     assert other["status"] == "pending"
     assert warned.is_set() is not confirmed
+    closing = {"reason": "stopped", "wait_seconds": 0, "interrupt_ids": (_ID_A,)}
+    closed = [call(gateway, None, THREAD_ID, **closing)] if confirmed and alone else []
+    assert close.await_args_list == closed
     # A warning in the log reaches the terminal too.
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
-@pytest.mark.parametrize("own_pause", [True, False])
-async def test_stop_before_submission_only_closes_a_known_pause(monkeypatch, own_pause):
-    from langgraph.types import Command
+async def test_a_stop_before_submission_leaves_an_unknown_pause_alone():
+    reached = asyncio.Event()
+    gateway, client = fake_server(state=paused_thread_state(_ID_A))
+    client.runs.rows.append({"run_id": "paused", "status": "interrupted"})
 
-    interrupt_id = "a" * 32
-    stream = FakeLangGraphThreadStream("thread", events=[])
-    stream.run.earlier_runs.append({"run_id": "paused", "status": "interrupted"})
-    client = FakeLangGraphClient(FakeLangGraphThreadsClient(streams={"thread": stream}))
-    gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
-    close = AsyncMock()
-    monkeypatch.setattr("EvoScientist.backends.close_parked_checkpoint", close)
-    warned = MagicMock()
-    request = RunRequest(
-        message=Command(resume={interrupt_id: _RESUME_DECISIONS}),
-        thread_id="thread",
-        turn_pause=TurnPause(run_id="paused" if own_pause else None),
-        on_stop_unconfirmed=warned,
-    )
-    await gateway._stop_stream_run(request)
-    if own_pause:
-        close.assert_awaited_once_with(
-            gateway,
-            request.target,
-            "thread",
-            reason="stopped",
-            wait_seconds=0,
-            interrupt_ids=(interrupt_id,),
-        )
-        warned.assert_not_called()
-    else:
-        assert client.runs.cancelled == []
-        close.assert_not_awaited()
-        warned.assert_called_once_with()
-
-
-async def test_server_gateway_cancels_the_resumed_run_by_its_id_on_consumer_abort():
-    """The resumed run's id is found right after the command, so an abort
-    cancels it by that id."""
-    from langgraph.types import Command
-
-    stream = FakeLangGraphThreadStream("thread", events=[_root_text_delta("partial")])
-    threads = FakeLangGraphThreadsClient(
-        states={"thread": paused_thread_state("interrupt-1")},
-        streams={"thread": stream},
-    )
-    client = FakeLangGraphClient(threads)
-    gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
-
-    gen = gateway.stream_events(
-        RunRequest(
-            message=Command(
-                resume={"interrupt-1": {"decisions": [{"type": "approve"}]}}
-            ),
-            thread_id="thread",
-        )
-    )
-    await gen.__anext__()
-    await gen.aclose()
-
-    assert client.runs.cancelled == [("thread", ["run-1"])]
-
-
-@pytest.mark.parametrize("multiple_interrupts", [False, True])
-async def test_server_gateway_successful_resume_does_not_list_active_runs(
-    multiple_interrupts,
-):
-    """A successful resume lists runs only to find its own, never the active
-    ones a cleanup reads, and only the fields it matches on."""
-    from langgraph.types import Command
-
-    interrupt_ids = ["interrupt-1"]
-    if multiple_interrupts:
-        interrupt_ids.append("interrupt-2")
-    stream = FakeLangGraphThreadStream("thread")
-    threads = FakeLangGraphThreadsClient(
-        states={"thread": paused_thread_state(*interrupt_ids)},
-        streams={"thread": stream},
-    )
-    client = FakeLangGraphClient(threads)
-    list_runs = client.runs.list
-    calls: list[tuple[str | None, list[str] | None]] = []
-
-    async def spy_list(thread_id, *, status=None, select=None, **kwargs):
-        calls.append((status, select))
-        return await list_runs(thread_id, status=status, select=select, **kwargs)
-
-    client.runs.list = spy_list
-    gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
-
-    async for _ in gateway.stream_events(
-        RunRequest(
-            message=Command(
-                resume={"interrupt-1": {"decisions": [{"type": "approve"}]}}
-            ),
-            thread_id="thread",
-        )
-    ):
-        pass
-
-    assert [respond["input"] for respond in stream.run.responds] == [
-        {"interrupt-1": {"decisions": [{"type": "approve"}]}}
-    ]
-    assert calls == [(None, ["run_id", "metadata"])]
-    assert client.runs.cancelled == []
-
-
-@pytest.mark.parametrize("failure", ["timeout", "cancel"])
-@pytest.mark.parametrize(
-    ("run_status", "multiple_interrupts", "response"),
-    [
-        ("pending", False, 0),
-        ("running", False, None),
-        ("pending", True, {"decisions": [{"type": "approve"}]}),
-        ("running", True, {"decisions": [{"type": "approve"}]}),
-    ],
-)
-@pytest.mark.parametrize("has_neighbour", [False, True])
-async def test_server_gateway_cleans_up_resume_accepted_before_its_reply(
-    failure, run_status, multiple_interrupts, response, has_neighbour, monkeypatch
-):
-    """A resume accepted before its command returns is found by its request id."""
-    import asyncio
-
-    from langgraph.types import Command
-
-    interrupt_ids = ["interrupt-1"]
-    if multiple_interrupts:
-        interrupt_ids.append("interrupt-2")
-    stream = FakeLangGraphThreadStream("thread")
-    accepted = asyncio.Event()
-    respond = stream.run.respond_command
-
-    state = {**paused_thread_state(*interrupt_ids), "next": ("model",)}
-
-    async def _accepted_then_interrupted(params):
-        await respond(params)
-        # The accepted resume consumed the pause; the run is left mid-step.
-        state.pop("interrupts")
-        accepted.set()
-        if failure == "timeout":
-            raise TimeoutError("input.respond reply timed out")
+    async def read_state(thread_id):
+        reached.set()
         await asyncio.Event().wait()
 
-    stream.run.respond_command = _accepted_then_interrupted
-    threads = FakeLangGraphThreadsClient(
-        states={"thread": state},
-        streams={"thread": stream},
-    )
-    client = FakeLangGraphClient(threads)
-    cancelled = False
-    cancel_calls = []
-    # Exercise pagination as well as both active statuses; the neighbour is
-    # another request's run and must never be cancelled.
-    monkeypatch.setattr("EvoScientist.gateway.server._RUN_LOOKUP_PAGE_SIZE", 1)
+    client.threads.get_state = read_state
+    warned = MagicMock()
+    answer = Command(resume={_ID_A: _APPROVE})
+    turn = asyncio.create_task(server_turn(gateway, answer, on_stop_unconfirmed=warned))
+    await asyncio.wait_for(reached.wait(), 3)
+    del client.threads.get_state
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
 
-    class _FakeRunsClient:
-        async def list(self, thread_id, *, limit, offset, status):
-            runs = []
-            if has_neighbour:
-                runs.append(
-                    {
-                        "run_id": "other-run",
-                        "status": "running",
-                        "metadata": {"_evoscientist_gateway_request_id": "other"},
-                    }
-                )
-            if accepted.is_set() and not cancelled:
-                runs.append(
-                    {
-                        "run_id": "accepted-resume",
-                        "status": run_status,
-                        "metadata": stream.run.responds[0]["metadata"],
-                    }
-                )
-            return [run for run in runs if run["status"] == status][
-                offset : offset + limit
-            ]
-
-        async def cancel_many(self, *, thread_id, run_ids):
-            nonlocal cancelled
-            cancel_calls.append((thread_id, list(run_ids)))
-            cancelled = True
-
-    client.runs = _FakeRunsClient()
-    gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
-    gen = gateway.stream_events(
-        RunRequest(
-            message=Command(resume={"interrupt-1": response}), thread_id="thread"
-        )
-    )
-    if failure == "timeout":
-        event = await gen.__anext__()
-        assert event["type"] == "error"
-    else:
-        pending = asyncio.create_task(gen.__anext__())
-        await asyncio.wait_for(accepted.wait(), timeout=2)
-        pending.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await pending
-
-    # On the error path this must already hold before the first yield, since
-    # the consumer may abandon the generator as soon as it receives the error.
-    assert cancel_calls == [("thread", ["accepted-resume"])]
-    assert threads.state_updates == (
-        _repair_updates("thread") if failure == "timeout" and not has_neighbour else []
-    )
-    await gen.aclose()
-    assert cancel_calls == [("thread", ["accepted-resume"])]
+    assert client.runs.cancelled == []
+    assert client.threads.state_updates == []
+    warned.assert_called_once_with()
 
 
 async def test_server_gateway_resume_cleanup_skips_incomplete_run_listing(
     monkeypatch, caplog
 ):
     """A matching first page is not enough if a later page cannot be read."""
-    from langgraph.types import Command
-
-    stream = FakeLangGraphThreadStream(
-        "thread",
-        events=[
-            {
-                "method": "messages",
-                "params": {
-                    "namespace": [],
-                    "data": {
-                        "event": "content-block-delta",
-                        "delta": {"type": "text-delta", "text": "partial"},
-                    },
-                },
-            }
-        ],
-    )
-    respond = stream.run.respond_command
-
-    async def respond_and_lose_the_reply(params):
-        await respond(params)
-        raise ConnectionError("reply lost")
-
-    stream.run.respond_command = respond_and_lose_the_reply
-    threads = FakeLangGraphThreadsClient(
-        states={"thread": paused_thread_state("interrupt-1")},
-        streams={"thread": stream},
-    )
-    client = FakeLangGraphClient(threads)
-    cancel = AsyncMock()
     monkeypatch.setattr("EvoScientist.gateway.server._RUN_LOOKUP_PAGE_SIZE", 1)
+    gateway, client = _server_for(_ANSWER, [_CONNECTION_LOST])
+    client.runs.announces = False
+    list_runs = client.runs.list
 
-    async def _list(thread_id, *, limit, offset, status):
-        if not stream.run.responds or status != "pending":
-            return []
+    async def list_first_page(thread_id, *, offset, **kwargs):
         if offset:
             raise TimeoutError("second page unavailable")
-        return [
-            {
-                "run_id": "matching-first-page",
-                "status": "pending",
-                "metadata": stream.run.responds[0]["metadata"],
-            }
-        ]
+        return await list_runs(thread_id, offset=offset, **kwargs)
 
-    client.runs = SimpleNamespace(list=_list, cancel_many=cancel)
-    gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
-    gen = gateway.stream_events(
-        RunRequest(message=Command(resume="yes"), thread_id="thread")
-    )
-    with caplog.at_level("WARNING", logger="EvoScientist.gateway.server"):
-        await gen.__anext__()
-        await gen.aclose()
+    client.runs.list = list_first_page
 
-    cancel.assert_not_awaited()
-    assert threads.state_updates == []
+    with pytest.raises(RuntimeError, match="provider connection lost"):
+        await server_turn(gateway, _ANSWER)
+
+    assert client.runs.cancelled == []
+    assert client.threads.state_updates == []
     assert any("Could not list active runs" in r.message for r in caplog.records)
-
-
-async def test_server_gateway_failure_does_not_cancel_or_repair_another_run():
-    class _FailingStream(FakeLangGraphThreadStream):
-        async def _iter_events(self):
-            raise RuntimeError("subscription failed")
-            yield  # pragma: no cover
-
-    stream = _FailingStream("abc12345")
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={"abc12345": {"values": {}, "next": ("slow",)}},
-        streams={"abc12345": stream},
-    )
-    client = FakeLangGraphClient(threads)
-    cancel_calls: list[tuple[str, list[str]]] = []
-
-    class _FakeRunsClient:
-        async def list(self, thread_id: str, *, limit: int, offset: int, status: str):
-            if status == "running":
-                return [{"run_id": "other-run", "status": "running"}]
-            if status == "pending":
-                return [{"run_id": "run-1", "status": "pending"}]
-            return []
-
-        async def cancel_many(self, *, thread_id: str, run_ids):
-            cancel_calls.append((thread_id, list(run_ids)))
-
-    client.runs = _FakeRunsClient()
-    gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
-
-    with pytest.raises(RuntimeError, match="subscription failed"):
-        async for _event in gateway.stream_events(
-            RunRequest(message="hi", thread_id="abc12345")
-        ):
-            pass
-
-    assert cancel_calls == [("abc12345", ["run-1"])]
-    assert threads.state_updates == []
-
-
-async def test_server_gateway_recovers_run_accepted_before_start_timeout():
-    stream = FakeLangGraphThreadStream("abc12345")
-
-    async def _accepted_then_timeout(**kwargs):
-        stream.run.starts.append(kwargs)
-        raise TimeoutError("run.start response timed out")
-
-    stream.run.start = _accepted_then_timeout
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={"abc12345": {"values": {}}},
-        streams={"abc12345": stream},
-    )
-    client = FakeLangGraphClient(threads)
-    cancel_calls: list[tuple[str, list[str]]] = []
-    cancelled = False
-
-    class _FakeRunsClient:
-        async def list(self, thread_id: str, *, limit: int, offset: int, status: str):
-            if cancelled or status != "running":
-                return []
-            return [
-                {
-                    "run_id": "accepted-run",
-                    "status": "running",
-                    "metadata": stream.run.starts[0]["metadata"],
-                },
-                {
-                    "run_id": "other-run",
-                    "status": "success",
-                    "metadata": {},
-                },
-            ]
-
-        async def cancel_many(self, *, thread_id: str, run_ids):
-            nonlocal cancelled
-            cancel_calls.append((thread_id, list(run_ids)))
-            cancelled = True
-
-    client.runs = _FakeRunsClient()
-    gateway = LangGraphServerGateway(LangGraphServerThreadStore(client=client))
-
-    with pytest.raises(TimeoutError, match=r"run\.start response timed out"):
-        async for _event in gateway.stream_events(
-            RunRequest(message="hi", thread_id="abc12345")
-        ):
-            pass
-
-    assert cancel_calls == [("abc12345", ["accepted-run"])]
-    metadata = stream.run.starts[0]["metadata"]
-    assert metadata["_evoscientist_gateway_request_id"]
-
-
-async def test_langgraph_server_gateway_does_not_cancel_on_normal_completion():
-    stream = FakeLangGraphThreadStream(
-        "abc12345",
-        events=[
-            {
-                "method": "messages",
-                "params": {
-                    "namespace": [],
-                    "data": {
-                        "event": "content-block-delta",
-                        "delta": {"type": "text-delta", "text": "hello"},
-                    },
-                },
-            },
-            {
-                "method": "messages",
-                "params": {
-                    "namespace": [],
-                    "data": {"event": "message-finish"},
-                },
-            },
-        ],
-    )
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={"abc12345": {"values": {}}},
-        streams={"abc12345": stream},
-    )
-    client = FakeLangGraphClient(threads)
-
-    cancel_calls: list[tuple[str, list[str]]] = []
-
-    class _FakeRunsClient:
-        async def list(self, thread_id: str, *, limit: int, offset: int, status: str):
-            return []
-
-        async def cancel_many(self, *, thread_id: str, run_ids):
-            cancel_calls.append((thread_id, list(run_ids)))
-
-    client.runs = _FakeRunsClient()
-
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=client),
-    )
-
-    events = [
-        event
-        async for event in gateway.stream_events(
-            RunRequest(message="hi", thread_id="abc12345")
-        )
-    ]
-
-    assert cancel_calls == []
-    assert events == [
-        {"type": "text", "content": "hello"},
-        {"type": "done", "content": "hello", "response": "hello"},
-    ]
 
 
 async def test_langgraph_server_thread_store_cancels_runs_before_delete():
@@ -4164,31 +2169,19 @@ def test_input_mode_wins_over_a_client_marker_but_keeps_its_changes():
 
 
 async def test_langgraph_server_gateway_marks_a_graded_run():
-    stream = FakeLangGraphThreadStream("abc12345", events=[])
-    threads = FakeLangGraphThreadsClient(
-        threads=[],
-        states={"abc12345": {"values": {}}},
-        streams={"abc12345": stream},
-    )
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=FakeLangGraphClient(threads))
-    )
-    live_cfg = SimpleNamespace(
-        model="live-model", provider="live-provider", recursion_limit=4242
-    )
-    with patch("EvoScientist.EvoScientist._ensure_config", return_value=live_cfg):
-        async for _event in gateway.stream_events(
-            RunRequest(
-                message="hi",
-                thread_id="abc12345",
-                rubric="- a",
-                bg_processes={"p1": {"status": "success"}},
-                notified_async_runs={"run-1": "task-1"},
-            )
-        ):
-            pass
+    gateway, client = fake_server()
 
-    start = stream.run.starts[0]
+    await server_turn(
+        gateway,
+        rubric="- a",
+        media=["/data/results.csv"],
+        bg_processes={"p1": {"status": "success"}},
+        notified_async_runs={"run-1": "task-1"},
+    )
+
+    (start,) = client.runs.starts
+    (message,) = start["input"]["messages"]
+    assert "/data/results.csv" in str(message["content"])
     assert start["input"]["rubric"] == "- a"
     assert start["input"]["bg_processes"] == {"p1": {"status": "success"}}
     assert start["input"]["notified_async_runs"] == {"run-1": "task-1"}
@@ -4212,96 +2205,6 @@ def test_server_gateway_run_carries_the_retry_key(monkeypatch):
         "unattended": True,
         "wait_budget_seconds": 1800,
     }
-
-
-def _model_call(phase: str, call: str, status: str | None = None) -> dict:
-    payload: dict[str, object] = {"type": "model_call", "phase": phase, "call": call}
-    if status is not None:
-        payload["status"] = status
-    return _custom_stream_event(payload)
-
-
-async def test_langgraph_server_gateway_recovers_a_whole_message_fallback_after_a_discard():
-    """The transport drops a non-streamed message, so the values snapshot must deliver it.
-
-    The failed primary's text had switched snapshot recovery off; once that
-    text is discarded the fallback's answer has no other way to arrive.
-    """
-    events = await _collect_server_gateway_stream(
-        [
-            _model_call("start", "1"),
-            _root_text_delta("WRO"),
-            _model_call("end", "1", "failed"),
-            _model_call("start", "2"),
-            _model_call("end", "2", "clean"),
-            _value_snapshot([_OLD_AI, _HUMAN, _NEW_AI]),
-        ],
-        state_messages=[_OLD_AI],
-    )
-
-    assert [event["type"] for event in events] == [
-        "text",
-        "model_output_discarded",
-        "text",
-        "done",
-    ]
-    assert events[-1]["response"] == "new"
-
-
-async def test_langgraph_server_gateway_recovery_after_a_discard_skips_streamed_messages():
-    first = {"type": "ai", "content": "first", "id": "ai-1"}
-    events = await _collect_server_gateway_stream(
-        [
-            _model_call("start", "1"),
-            _root_text_delta("first"),
-            _root_message_finish(),
-            _model_call("end", "1", "clean"),
-            _value_snapshot([_OLD_AI, _HUMAN, first]),
-            _model_call("start", "2"),
-            _root_text_delta("WRO"),
-            _model_call("end", "2", "failed"),
-            _model_call("start", "3"),
-            _model_call("end", "3", "clean"),
-            _value_snapshot([_OLD_AI, _HUMAN, first, _NEW_AI]),
-        ],
-        state_messages=[_OLD_AI],
-    )
-
-    texts = [event["content"] for event in events if event["type"] == "text"]
-    assert texts == ["first", "\n\nWRO", "\n\nnew"]
-    assert events[-1]["response"] == "first\n\nnew"
-
-
-async def test_langgraph_server_gateway_streamed_retry_after_a_discard_is_not_duplicated():
-    events = await _collect_server_gateway_stream(
-        [
-            _model_call("start", "1"),
-            _root_text_delta("WRO"),
-            _model_call("end", "1", "failed"),
-            _custom_stream_event(
-                {
-                    "type": "model_retry",
-                    "attempt": 2,
-                    "wait_seconds": 1.0,
-                    "reason": "503: starting up",
-                    "budget_left_seconds": 9.0,
-                    "cause": "exception",
-                }
-            ),
-            _model_call("start", "2"),
-            _root_text_delta("new"),
-            _root_message_finish(),
-            _model_call("end", "2", "clean"),
-            _value_snapshot([_OLD_AI, _HUMAN, _NEW_AI]),
-        ],
-        state_messages=[_OLD_AI],
-    )
-
-    texts = [event["content"] for event in events if event["type"] == "text"]
-    assert texts == ["WRO", "new"]
-    retry = next(event for event in events if event["type"] == "model_retry")
-    assert retry["discarded"]["text_chars"] == len("WRO")
-    assert events[-1]["response"] == "new"
 
 
 async def test_server_gateway_delete_missing_thread_stops_at_exact_lookup():
@@ -4358,21 +2261,11 @@ async def test_cancel_many_failure_keeps_server_registry_for_retry():
     client.threads.delete.assert_not_awaited()
 
 
-def _cancel_not_found():
-    return NotFoundError(
-        "not found",
-        response=httpx.Response(
-            404, request=httpx.Request("GET", "http://localhost/runs")
-        ),
-        body=None,
-    )
-
-
 async def test_runs_ending_before_cancel_still_delete_the_thread():
     client = SimpleNamespace(
         runs=SimpleNamespace(
             list=AsyncMock(return_value=[{"run_id": "r1"}]),
-            cancel_many=AsyncMock(side_effect=_cancel_not_found()),
+            cancel_many=AsyncMock(side_effect=not_found()),
         ),
         threads=SimpleNamespace(delete=AsyncMock()),
     )
@@ -4385,8 +2278,8 @@ async def test_runs_ending_before_cancel_still_delete_the_thread():
 
 async def test_thread_gone_before_cancel_still_attempts_delete_and_returns_false():
     client = SimpleNamespace(
-        runs=SimpleNamespace(list=AsyncMock(side_effect=_cancel_not_found())),
-        threads=SimpleNamespace(delete=AsyncMock(side_effect=_cancel_not_found())),
+        runs=SimpleNamespace(list=AsyncMock(side_effect=not_found())),
+        threads=SimpleNamespace(delete=AsyncMock(side_effect=not_found())),
     )
     assert not await LangGraphServerThreadStore(client=client).delete_thread(
         "11111111-1111-1111-1111-111111111111"
@@ -4397,7 +2290,7 @@ async def test_thread_gone_before_cancel_still_attempts_delete_and_returns_false
 async def test_cancel_list_not_found_does_not_hide_later_server_delete_error():
     error = RuntimeError("delete unavailable")
     client = SimpleNamespace(
-        runs=SimpleNamespace(list=AsyncMock(side_effect=_cancel_not_found())),
+        runs=SimpleNamespace(list=AsyncMock(side_effect=not_found())),
         threads=SimpleNamespace(delete=AsyncMock(side_effect=error)),
     )
     with pytest.raises(RuntimeError) as raised:
@@ -4438,6 +2331,15 @@ async def test_server_gateway_delete_uses_explicit_graph_target():
     assert threads.searches == []
 
 
+class _RegistryBackedThreadsClient(FakeLangGraphThreadsClient):
+    """Reads the state of a registered thread only, as the server does."""
+
+    async def get_state(self, thread_id: str) -> dict[str, Any]:
+        if all(thread["thread_id"] != thread_id for thread in self.threads):
+            raise not_found()
+        return await super().get_state(thread_id)
+
+
 @pytest.mark.parametrize(
     ("stored", "stamp", "requested", "written"),
     [
@@ -4447,37 +2349,31 @@ async def test_server_gateway_delete_uses_explicit_graph_target():
         ("/ws/b", {"workspace_dir": "/ws/a"}, "/ws/a", "/ws/a"),
         # Not bound yet: it keeps the folders it was created with.
         ("/ws/a", {}, "/ws/b", "/ws/a"),
+        # Its checkpoints exist, but the server does not know the thread yet.
+        (None, {"workspace_dir": "/ws/a"}, "/ws/b", "/ws/a"),
     ],
-    ids=["bound", "mislabelled", "unbound"],
+    ids=["bound", "mislabelled", "unbound", "unregistered"],
 )
 async def test_server_gateway_refresh_writes_the_threads_binding(
     stored, stamp, requested, written
 ):
-    stream = FakeLangGraphThreadStream("abc12345", events=[])
-    threads = FakeLangGraphThreadsClient(
-        threads=[{"thread_id": "abc12345", "metadata": {"workspace_dir": stored}}],
-        states={"abc12345": {"values": {}, "metadata": stamp}},
-        streams={"abc12345": stream},
+    row = {"thread_id": THREAD_ID, "metadata": {"workspace_dir": stored}}
+    threads = _RegistryBackedThreadsClient(
+        threads=[row] if stored else [],
+        states={THREAD_ID: {"values": {}, "metadata": stamp}},
     )
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=FakeLangGraphClient(threads))
+    gateway, _ = fake_server(threads=threads)
+
+    await server_turn(
+        gateway,
+        # The CLI sends its folders in the metadata too.
+        metadata={"workspace_dir": requested, "model": "m"},
+        target=GraphTarget(workspace_dir=requested),
     )
 
-    _ = [
-        event
-        async for event in gateway.stream_events(
-            RunRequest(
-                message="hi",
-                thread_id="abc12345",
-                # The CLI sends its folders in the metadata too.
-                metadata={"workspace_dir": requested, "model": "m"},
-                target=GraphTarget(workspace_dir=requested),
-            )
-        )
-    ]
-
-    assert threads.threads[0]["metadata"]["workspace_dir"] == written
-    assert threads.threads[0]["metadata"]["model"] == "m"
+    (thread,) = threads.threads
+    assert thread["metadata"]["workspace_dir"] == written
+    assert thread["metadata"]["model"] == "m"
 
 
 @pytest.mark.parametrize(
@@ -4490,31 +2386,17 @@ async def test_server_gateway_refresh_writes_the_threads_binding(
     ids=["bound to a run", "bound to the workspace", "unbound"],
 )
 async def test_server_gateway_refresh_writes_the_bindings_run_folder(stamp, written):
-    stream = FakeLangGraphThreadStream("abc12345", events=[])
+    stored = {"workspace_dir": "/ws/a", "run_dir": "/ws/a/runs/x"}
     threads = FakeLangGraphThreadsClient(
-        threads=[
-            {
-                "thread_id": "abc12345",
-                "metadata": {"workspace_dir": "/ws/a", "run_dir": "/ws/a/runs/x"},
-            }
-        ],
-        states={"abc12345": {"values": {}, "metadata": stamp}},
-        streams={"abc12345": stream},
+        threads=[{"thread_id": THREAD_ID, "metadata": stored}],
+        states={THREAD_ID: {"values": {}, "metadata": stamp}},
     )
-    gateway = LangGraphServerGateway(
-        LangGraphServerThreadStore(client=FakeLangGraphClient(threads))
-    )
+    gateway, _ = fake_server(threads=threads)
 
-    _ = [
-        event
-        async for event in gateway.stream_events(
-            RunRequest(
-                message="hi",
-                thread_id="abc12345",
-                metadata={"workspace_dir": "/ws/a", "run_dir": "/ws/a/runs/y"},
-                target=GraphTarget(workspace_dir="/ws/a", run_dir="/ws/a/runs/y"),
-            )
-        )
-    ]
+    await server_turn(
+        gateway,
+        metadata={"workspace_dir": "/ws/a", "run_dir": "/ws/a/runs/y"},
+        target=GraphTarget(workspace_dir="/ws/a", run_dir="/ws/a/runs/y"),
+    )
 
     assert threads.threads[0]["metadata"]["run_dir"] == written

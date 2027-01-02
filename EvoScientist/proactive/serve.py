@@ -747,8 +747,6 @@ class ProactiveServe:
 
     def _apply(self, decision: dict[str, Any]) -> str | None:
         """Apply one decision; return the thread written to, or None if skipped."""
-        from ..gateway.server import _state_interrupts
-
         proactive_id = str(decision.get("proactive_id") or "")
         thread_id = str(decision.get("thread_id") or "")
         text = str(decision.get("text") or "")
@@ -768,7 +766,7 @@ class ProactiveServe:
             return self._skip(proactive_id, thread_id, "no_origin")
         thread = self.client.threads.get(thread_id)
         state = self.client.threads.get_state(thread_id)
-        if thread.get("status") in ("busy", "interrupted") or _state_interrupts(state):
+        if thread.get("status") in ("busy", "interrupted") or state.get("interrupts"):
             return self._skip(proactive_id, thread_id, "in_flight")
         if _checkpoint_id(state) != decision.get("head"):
             return self._skip(proactive_id, thread_id, "stale")
@@ -863,15 +861,13 @@ def clear_post_append_next(
     Stricter than ``_repair_stuck_thread_state``, which closes out any thread
     left with pending tasks and no interrupt.
     """
-    from ..gateway.server import _state_interrupts
-
     state = client.threads.get_state(thread_id)
     if (
         written_checkpoint_id is None
         or _checkpoint_id(state) != written_checkpoint_id
         or frozenset(state.get("next") or []) != after_model
         or not after_model
-        or _state_interrupts(state)
+        or state.get("interrupts")
     ):
         logger.warning(
             "[proactive] thread %s changed after the push was appended; "

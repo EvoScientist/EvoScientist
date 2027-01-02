@@ -20,17 +20,16 @@ from ..message_meta import (
 )
 from ..middleware.tool_history_repair import _INTERRUPTED_RESULT
 from .emitter import StreamEventEmitter
-from .events import _as_message, _StreamEventProcessor
-from .state import paragraph_break
-from .summarization import _extract_summary_message_text
-from .tool_results import _extract_tool_content, is_file_change
-from .utils import tool_result_succeeded
-from .v3_payloads import (
-    _as_raw_map,
+from .events import _as_message
+from .payloads import (
     _reasoning_from_message,
     _strip_legacy_thinking_tags,
     _text_from_content,
 )
+from .state import paragraph_break
+from .summarization import _extract_summary_message_text
+from .tool_results import _extract_tool_content, is_file_change
+from .utils import tool_result_succeeded
 
 _emit = StreamEventEmitter
 logger = logging.getLogger(__name__)
@@ -126,18 +125,12 @@ def _ai_events(
     if text:
         text = paragraph_break(turn_text, text) + text
         events.append(_emit.text(text).data)
-    for raw_call in message.tool_calls:
-        call_map = _as_raw_map(raw_call)
-        call = (
-            _StreamEventProcessor._tool_call_from_message_block(call_map)
-            if call_map is not None
-            else None
-        )
-        if call is None:
+    for call in message.tool_calls:
+        name, call_id = call["name"], call["id"]
+        if not name or not call_id:
             continue
-        name, args, call_id = call
         call_names[call_id] = name
-        events.append(_emit.tool_call(name, args, call_id).data)
+        events.append(_emit.tool_call(name, dict(call["args"]), call_id).data)
     return events, text
 
 

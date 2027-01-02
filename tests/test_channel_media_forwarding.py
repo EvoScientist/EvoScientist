@@ -381,9 +381,14 @@ class TestRichLoop:
             + step("run", "execute", command="python plot.py")
             + step("plot", "read_file", file_path="/fig.png")
         )
+
+        def stored(messages):
+            """The server's JSON holds a message as plain fields."""
+            return {"values": {"messages": [m.model_dump() for m in messages]}}
+
         threads = FakeLangGraphThreadsClient(states={"child": {}})
-        threads.input_states["child", "revision"] = {"values": {"messages": old}}
-        threads.run_states["child", "revision"] = {"values": {"messages": current}}
+        threads.input_states["child", "revision"] = stored(old)
+        threads.run_states["child", "revision"] = stored(current)
         client = FakeLangGraphClient(threads)
         done = {"run_id": "revision", "status": "success"}
         replaced = {"run_id": "replaced", "status": "interrupted"}

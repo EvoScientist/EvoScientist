@@ -1738,9 +1738,9 @@ async def _restore_webui_threads_to_global_store(
             # .pckl registry loaded is then stale by definition.
             if await _table_exists(conn, "checkpoints"):
                 # The WebUI's thread list filters on graph_id (and workspace_dir for
-                # one project); an input.respond answer resumes on the thread's
-                # assistant_id. The fields come from the thread's newest root row that
-                # names its graph or agent; the folders are the thread's binding.
+                # one project); busy checks find a project's threads by assistant_id.
+                # The fields come from the thread's newest root row that names its
+                # graph or agent; the folders are the thread's binding.
                 query = f"""
                     SELECT c.thread_id,
                            json_extract(c.metadata, '$.updated_at') AS updated_at,

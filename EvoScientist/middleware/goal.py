@@ -30,7 +30,6 @@ from langgraph.types import Command, interrupt
 from ..message_meta import message_source, message_text
 from ..prompts import workspace_root_phrase
 from ..rubric_session import thread_goal
-from ..stream.v3_payloads import GOAL_DRAFT_TASK
 from .rubric import rubric_run_config
 
 if TYPE_CHECKING:
@@ -632,7 +631,7 @@ class GoalMiddleware(AgentMiddleware):
         )
         # A saved task result is replayed when a review pause resumes; a bare
         # call would draft again and pair the answer with another draft.
-        self._draft_task = task(self._draft, name=GOAL_DRAFT_TASK)
+        self._draft_task = task(self._draft, name="draft_goal")
 
     async def _draft(self, spec: dict[str, Any]) -> dict[str, str]:
         from langgraph.config import get_stream_writer

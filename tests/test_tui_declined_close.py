@@ -1862,9 +1862,6 @@ async def test_a_spent_budget_still_resumes_the_answers_it_holds(
     )
     assert len(turn.gateway.requests) == 2
     assert turn.gateway.requests[1].message.resume == {"1" * 32: {"decisions": APPROVE}}
-    pause = turn.gateway.requests[0].turn_pause
-    assert pause is not None
-    assert turn.gateway.requests[1].turn_pause is pause
     assert _closed(agent) == [ROUND_LIMIT]
     assert HITL_BUDGET_STOP_NOTICE in turn.response
 

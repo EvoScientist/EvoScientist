@@ -13,12 +13,7 @@ from langgraph.types import Command, Interrupt
 
 from EvoScientist.backends import CustomSandboxBackend
 from EvoScientist.middleware.ask_user import AskUserMiddleware
-from EvoScientist.stream.emitter import StreamEventEmitter
-from EvoScientist.stream.events import (
-    _StreamEventProcessor,
-    _SubagentRegistry,
-    stream_agent_events,
-)
+from EvoScientist.stream.events import stream_agent_events
 from EvoScientist.stream.summarization import (
     _extract_summary_message_text,
     _find_summarization_event_payload,
@@ -1056,7 +1051,7 @@ class TestStreamAgentEvents:
             if e.get("type") == "tool_result" and e.get("name") == "task"
         )
         assert subagent_start["name"] == "researcher"
-        assert subagent_start["description"] == ""
+        assert subagent_start["description"] == "find answer"
         assert subagent_start["instance_id"]
         assert subagent_start["tool_call_id"] == "call_task_1"
         assert subagent_end["instance_id"] == subagent_start["instance_id"]
@@ -1104,6 +1099,23 @@ class TestStreamAgentEvents:
         assert tool_call["args"] == {"command": "ls"}
 
     @pytest.mark.parametrize(
+        ("name", "call_id"), [("ls", None), ("", "tc1")], ids=["no id", "no name"]
+    )
+    async def test_an_incomplete_call_is_shown_once_its_tool_starts(
+        self, name, call_id
+    ):
+        """LangGraph gives a call without an id one of its own."""
+        agent = FakeStreamAgent(
+            [
+                message_tool_call(name, tool_call_id=call_id),
+                tool_started("ls", tool_call_id="run-1"),
+            ]
+        )
+        events = await collect_events(agent)
+
+        assert [e["id"] for e in events if e["type"] == "tool_call"] == ["run-1"]
+
+    @pytest.mark.parametrize(
         ("replies", "announced"),
         [
             ([["", '{"path": "a', '\n"}']], [{"path": "a\n"}]),
@@ -1145,21 +1157,19 @@ class TestStreamAgentEvents:
             ("call_tool", {"name": "find", "arguments": {"q": "x"}}, "error"),
         ],
     )
-    @pytest.mark.parametrize("reply", ["streamed", "whole", "from the server"])
+    @pytest.mark.parametrize("reply", ["streamed", "whole"])
     async def test_a_call_through_tool_search_shows_what_runs(
         self, ran, args, status, reply
     ):
         """The model writes ``call_tool``; the agent then runs the tool it names."""
         written = {"name": "find", "arguments": {"q": "x"}}
         call = {"name": "call_tool", "args": written, "id": "tc1", "type": "tool_call"}
-        block = {"event": "content-block-finish", "content": call}
         output = ToolMessage("said", tool_call_id="tc1", name=ran, status=status)
         agent = FakeStreamAgent(
             [
                 {
                     "streamed": message_tool_call("call_tool", written),
                     "whole": whole_message(AIMessage("", tool_calls=[call])),
-                    "from the server": stream_part("messages", block),
                 }[reply],
                 tool_started(ran, args),
                 tool_finished(output),
@@ -1170,24 +1180,6 @@ class TestStreamAgentEvents:
         assert (call["name"], call["args"]) == (ran, args)
         shown = (result["name"], result["content"], result["success"])
         assert shown == (ran, "said", status == "success")
-
-    def test_a_refused_call_is_shown_when_a_turn_is_read_back(self):
-        """Saved messages report no start of a tool, which shows the call live."""
-        call = {"name": "call_tool", "args": {"name": "find"}, "id": "tc1"}
-        output = ToolMessage("no", tool_call_id="tc1", name="call_tool", status="error")
-        processor = _StreamEventProcessor(
-            StreamEventEmitter(), _SubagentRegistry(), None
-        )
-
-        events = processor.complete_turn_from_messages(
-            [AIMessage("", tool_calls=[call]), output], []
-        )
-
-        shown = [(e["type"], e["name"], e["id"]) for e in events]
-        assert shown == [
-            ("tool_call", "call_tool", "tc1"),
-            ("tool_result", "call_tool", "tc1"),
-        ]
 
     async def test_a_subagents_events_name_it(self):
         """What happens in a sub-agent's run, between its start and its end, names it."""
@@ -1287,30 +1279,51 @@ class TestStreamAgentEvents:
         assert results[0]["instance_id"] == "tools:abc"
         assert results[0]["id"] == "sa-tc"
 
-    async def test_a_call_that_ends_without_an_event_shows_its_stored_result(self):
-        """As when LangChain can't turn a tool's output into text."""
+    @pytest.mark.parametrize(
+        "written",
+        [
+            lambda update: update,
+            lambda update: [{"jump_to": "end"}, update],
+            lambda update: None,
+        ],
+        ids=["one write", "several writes", "no write"],
+    )
+    @pytest.mark.parametrize("ran", [True, False], ids=["ran", "never ran"])
+    async def test_a_result_no_event_brings_comes_from_the_steps_update(
+        self, ran, written
+    ):
+        """As when LangChain can't turn a tool's output into text, or when a
+        middleware answers the call."""
         stored = ToolMessage("Error", name="count", tool_call_id="c1", status="error")
-        state = stream_part("values", {"messages": [stored]})
-        # A sub-agent's call can have the same id.
-        path = ("tools:abc",)
-        other = ToolMessage("Other", name="count", tool_call_id="c1")
+        node = written({"messages": [stored]})
+        call = tool_started if ran else message_tool_call
         agent = FakeStreamAgent(
             [
-                tool_started("count", tool_call_id="c1"),
-                tool_finished(other, tool_call_id="c1", namespace=path),
-                stream_part("values", {"messages": [other]}, path),
-                state,
-                state,
-            ],
-            subagents=[FakeSubagent(path)],
+                call("count", tool_call_id="c1"),
+                stream_part("updates", {"tools": node, "__metadata__": {}}),
+            ]
         )
         events = await collect_events(agent)
 
         assert [
-            (event["id"], event["success"], event["content"])
+            (event["id"], event["name"], event["success"], event["content"])
             for event in events
             if event["type"] == "tool_result"
-        ] == [("c1", False, "Error")]
+        ] == ([("c1", "count", False, "Error")] if node else [])
+
+    async def test_a_helpers_stored_result_belongs_to_the_call_it_started(self):
+        """The helpers of one sub-agent share its row and can use the same ids."""
+        row = ("tools:abc",)
+        parts = [tool_started("count", tool_call_id="c1", namespace=(*row, "1"))]
+        for helper in ("2", "1"):
+            result = ToolMessage(f"from {helper}", name="count", tool_call_id="c1")
+            update = {"tools": {"messages": [result]}}
+            parts.append(stream_part("updates", update, (*row, helper)))
+        agent = FakeStreamAgent(parts, subagents=[FakeSubagent(row)])
+        events = await collect_events(agent)
+
+        results = [e for e in events if e["type"].endswith("tool_result")]
+        assert [e["content"] for e in results] == ["from 1"]
 
     async def test_subagent_end_is_emitted_before_later_root_text(self):
         """Finished subagents stop showing as active while root streaming continues."""

@@ -146,12 +146,14 @@ def test_history_events_skips_a_message_it_cannot_read():
 
 
 def test_history_events_names_a_result_after_its_call():
-    messages = [
-        AIMessage("", tool_calls=[{"name": "execute", "args": {}, "id": "c1"}]),
-        ToolMessage("ok", tool_call_id="c1"),
-    ]
+    """A call without an id is left out: no result can be told to be its own."""
+    calls = [{"name": "execute", "args": {}, "id": call_id} for call_id in ("c1", None)]
+    messages = [AIMessage("", tool_calls=calls), ToolMessage("ok", tool_call_id="c1")]
 
-    assert history_events(messages)[-1]["name"] == "execute"
+    call, result = history_events(messages)
+
+    assert (call["id"], result["id"]) == ("c1", "c1")
+    assert result["name"] == "execute"
 
 
 def test_history_events_keeps_attachments_apart_from_the_typed_text():

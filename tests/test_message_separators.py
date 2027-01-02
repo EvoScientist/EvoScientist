@@ -324,33 +324,6 @@ def test_state_partial_discard_preserves_contiguous_resumed_text():
     assert state.response_text == "Before.\n\nKept. Good"
 
 
-def test_snapshot_messages_keep_distinct_paragraphs():
-    from EvoScientist.stream.emitter import StreamEventEmitter
-    from EvoScientist.stream.events import _StreamEventProcessor, _SubagentRegistry
-    from tests.fakes.stream import stream_part
-
-    processor = _StreamEventProcessor(
-        StreamEventEmitter(),
-        _SubagentRegistry(),
-        None,
-        existing_messages=[],
-        process_value_messages=True,
-    )
-    out = processor.process(
-        stream_part(
-            "values",
-            {
-                "messages": [
-                    {"type": "ai", "id": "a1", "content": "Checking."},
-                    {"type": "ai", "id": "a2", "content": "Done."},
-                ]
-            },
-        )
-    )
-    text = "".join(e["content"] for e in out if e["type"] == "text")
-    assert text == processor.full_response == "Checking.\n\nDone."
-
-
 def test_rich_loop_reply_keeps_paragraph_between_approval_rounds(monkeypatch):
     from unittest.mock import MagicMock
 

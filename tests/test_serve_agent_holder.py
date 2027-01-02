@@ -29,7 +29,6 @@ from EvoScientist.cli.commands import (
 from EvoScientist.commands.base import ChannelRuntime
 from EvoScientist.config import EvoScientistConfig
 from EvoScientist.gateway import (
-    PauseNotClosedError,
     RuntimeGateways,
     ThreadBusyError,
     ThreadStore,
@@ -698,7 +697,6 @@ def test_serve_process_message_reports_slash_dispatch_error_without_fallback():
     ("error", "reply", "hint"),
     [
         (ThreadBusyError("Still running."), "Still running.", False),
-        (PauseNotClosedError("Still paused."), "Still paused.", False),
         (RuntimeError("Error code: 401 [/x]"), "Error: Error code: 401 [/x]", True),
     ],
 )
